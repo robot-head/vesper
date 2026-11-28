@@ -27,6 +27,8 @@
 //! are also built with the passes off (`VESPER_CLIF_OPT=off`,
 //! `VESPER_VECTORIZE=off`), and the passes must change some of them, so
 //! the comparison covers them.
+#[path = "../../../tests/common/aggregate_facts.rs"]
+mod aggregate_facts;
 #[path = "../../../tests/common/check_harness.rs"]
 mod check_harness;
 #[path = "../../../tests/common/check_words.rs"]
@@ -187,11 +189,17 @@ thread_local! {
 fn walk_program(
     world: &vesper::check::World,
     program: &vesper::ir::Program,
+    optimize: bool,
 ) -> (Vec<u8>, HashSet<String>) {
     let mut planned = HashSet::new();
-    let Some((input, _)) = ir_words::program_input(world, program) else {
+    let Some((mut input, _)) = ir_words::program_input(world, program) else {
         return (vec![], planned);
     };
+    // The optimize path plans with the small-enum facts, as the hybrid's
+    // body hook does (crates/vesper-hybrid/src/swap/codegen_scalar.rs).
+    if optimize {
+        input.extend(aggregate_facts::facts(world, program));
+    }
     let names: Vec<&String> = program.functions.keys().collect();
     let words = vesper().plan.words(&input);
     let mut rest = &words[..];
@@ -243,6 +251,7 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
     let function = lent.site.function.to_owned();
     let world = lent.world;
     let program = lent.program;
+    let optimize = lent.optimize;
     let declared = declarations(&*lent.module);
     RECORD.with(|cell| {
         let mut r = cell.borrow_mut();
@@ -257,15 +266,19 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             }
         }
         if r.program.is_none() {
-            r.program = Some(walk_program(world, program));
+            r.program = Some(walk_program(world, program, optimize));
         }
         // The driver plans each body itself (slice 3a of #2349); a function
-        // without a plan stays with the walk.
-        if !r
-            .program
-            .as_ref()
-            .is_some_and(|(_, p)| p.contains(&function))
-        {
+        // without a plan stays with the walk. A generic instance (#2715) is
+        // planned from its own substituted program (#2737).
+        let planned = match codegen_swap::body_instance() {
+            Some((instance, name)) => walk_program(world, &instance, optimize).1.contains(&name),
+            None => r
+                .program
+                .as_ref()
+                .is_some_and(|(_, p)| p.contains(&function)),
+        };
+        if !planned {
             r.refused = Some(format!("{function}: no body plan"));
             return;
         }
@@ -288,20 +301,15 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: an inout scalar parameter"));
             return;
         }
-        // @vesper/native-lib reads no slice parameter at entry (#2653).
-        let views = codegen_swap::body::entry_views(args).unwrap_or_default();
-        if !views.is_empty() {
-            r.refused = Some(format!("{function}: a slice parameter read at entry"));
-            return;
-        }
         // @vesper/native-lib gives no sequence runtime words, so a body
         // that frees drop slots stays with the walk (#2653).
         if codegen_swap::body::defines_runtime(args) {
             r.refused = Some(format!("{function}: frees drop slots"));
             return;
         }
-        // @vesper/native-lib emits no handler (#2657), so it lists only
-        // the body's own callees.
+        // @vesper/native-lib plans a handler from Stage 2's handler facts
+        // (#2831), which a calls input from the Rust compiler does not
+        // carry, so a body with nested calls stays with the walk.
         if codegen_swap::body::nested_callees(args).is_some_and(|n| !n.is_empty()) {
             r.refused = Some(format!("{function}: a handler's nested calls"));
             return;
@@ -317,7 +325,10 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: another source-locations word"));
             return;
         }
-        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes);
+        // The slice parameters read once at entry, which @vesper/native-lib
+        // finds itself (#2653): their words after the view count.
+        let views = codegen_swap::body::entry_views(args).map_or(0, <[u64]>::len);
+        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes + views);
         r.defined.push(Defined {
             func,
             key: function,
