@@ -3240,9 +3240,10 @@ const MIN_GENERIC_INSTANCES: u64 = 14;
 /// (`read_in_place`); element writes `a[i] = v` and `a.set(i, v)` into a
 /// local array or an array field, whose pair is not built (`written_pair`);
 /// struct elements, copied out and in; and indexes `index_below` proves in
-/// bounds (a literal, a mask or a remainder by one), which have no check.
-/// A compound element write (`add_all`) and a mask wider than the array
-/// (`wide_mask`) stay with the walk.
+/// bounds (a literal, a mask or a remainder by one), which have no check;
+/// and compound element writes, checked where they may overflow (`add_all`,
+/// `signed_down`, `report_add`). A mask wider than the array (`wide_mask`)
+/// stays with the walk.
 const ARRAYS: &str = "
 fn total(in xs: [u64; 16]) -> u64 {
     let mut s: u64 = 0;
@@ -3349,6 +3350,17 @@ fn rem_pick(in xs: [u64; 4], i: u64) -> u64 {
 fn wide_mask(in xs: [u64; 4], i: u64) -> u64 eff [Fail[RuntimeError]] {
     xs[i & 7]
 }
+fn report_add(inout r: Report, at: u64, v: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    r.words[at] += v;
+}
+fn signed_down(n: i64) -> i64 eff [Fail[ArithOverflow]] {
+    let mut a: [i64; 2] = [5, 6];
+    for i in 0..2 {
+        a[i] -= n;
+        a[i] *= 2;
+    }
+    a[1]
+}
 fn caught(i: u64) -> u64 {
     let ys: [u64; 4] = [1, 2, 3, 4];
     let a = handle Fail[RuntimeError] in { pick(ys, i) } with { return v => v, raise(e, k) => 4242, };
@@ -3365,6 +3377,8 @@ fn caught(i: u64) -> u64 {
     masked_put(inout g, i, 3);
     let e = wrapping_add(e, board_covered(g));
     let e = wrapping_add(e, rem_pick(ys, i));
+    let e = wrapping_add(e, handle Fail[ArithOverflow] in { wrapping_u64(signed_down(wrapping_i64(i))) } with { return v => v, raise(x, k) => 4747, });
+    let e = wrapping_add(e, handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { report_add(inout r, i, 18446744073709551615); r.words[0] } with { return v => v, raise(x, k) => 4848, } } with { return v => v, raise(x, k) => 4949, });
     let e = wrapping_add(e, handle Fail[RuntimeError] in { wide_mask(ys, i) } with { return v => v, raise(x, k) => 4646, });
     wrapping_add(wrapping_add(a, wrapping_add(b, c)), wrapping_add(d, e))
 }
@@ -3394,9 +3408,9 @@ fn vesper_array_elements_match() {
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
         // total, pick, pick_safe, fill, put, bump, report_new, report_word,
         // report_set, report_put, reversed, board_new, board_covered,
-        // board_put, board_shift, masked_put and rem_pick, at least once in
-        // each build.
-        let min_emitted = if cross() { 17 } else { 34 };
+        // board_put, board_shift, masked_put, rem_pick, add_all, signed_down
+        // and report_add, at least once in each build.
+        let min_emitted = if cross() { 20 } else { 40 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} array functions came from Vesper (expected {min_emitted})"

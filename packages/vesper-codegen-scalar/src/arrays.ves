@@ -14,7 +14,7 @@ use @vesper/check-layout::{L_PRODUCT, layout_of};
 use @vesper/place-ir::{FnRow, InstRow};
 use @vesper/place-ir::codes::{Lit, Op, Tag};
 use super::{Gen};
-use super::body::{Header, LANE_I64, LANE_PRODUCT, PASS_IN, PASS_SINK};
+use super::body::{Header, LANE_I64, LANE_PRODUCT, NO_RAISE, PASS_IN, PASS_SINK};
 use super::tables::{INDEX_CHECKED, INDEX_RAISES, INDEX_TRAPS, INDEX_UNCHECKED, RESOLVE_BUDGET};
 
 const NONE32: u32 = 4294967295;
@@ -33,6 +33,14 @@ const READ_PROJECTIONS: u64 = 3;
 const WRITE_ASSIGN: u64 = 1;
 const WRITE_VALUE: u64 = 2;
 const PAIR_LEN: u64 = 2;
+// An element write's arithmetic (`array_write_op`): a plain store, or
+// the operator of a compound write (`+=`, `-=` and `*=`, the forms the
+// parser takes on an element), numbered as `checked_arithmetic`'s overflow
+// tests in the emitter.
+pub const AW_STORE: u64 = 0;
+pub const AW_ADD: u64 = 1;
+pub const AW_SUB: u64 = 2;
+pub const AW_MUL: u64 = 3;
 const PAIR_INDEX: u64 = 1;
 const PAIR_ELEMENT: u64 = 2;
 
@@ -200,6 +208,11 @@ impl Gen {
         {
             return false;
         }
+        let write_op = self.array_write_op(n32(self.program.op(add(i.a, WRITE_ASSIGN))));
+        let ik = self.kind_of(value_ty);
+        if write_op == NONE64 || (write_op != AW_STORE && (lane != LANE_I64 || ik == 0)) {
+            return false;
+        }
         let here = self.table_def(f, widen_u64(i.dest));
         let check = self.array_index_check(f, here, self.program.op(add(t.a, PAIR_INDEX)), len);
         if check == NONE64 {
@@ -213,17 +226,30 @@ impl Gen {
         extra.push(len);
         extra.push(lane);
         extra.push(stride);
+        let ops_s = self.ops;
         if check == INDEX_UNCHECKED {
             extra.push(INDEX_UNCHECKED);
-            return true;
-        }
-        if !self.ctx.world.is_partial(i.s0, i.s1) {
+        } else if !self.ctx.world.is_partial(i.s0, i.s1) {
             extra.push(INDEX_TRAPS);
+        } else {
+            extra.push(INDEX_RAISES);
+            if !self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra) {
+                return false;
+            }
+        }
+        // A compound write reads the element, then `checked_arithmetic`'s
+        // overflow test where the checker recorded a possible overflow,
+        // then `binary`, on one-word integers only.
+        extra.push(write_op);
+        if write_op == AW_STORE {
             return true;
         }
-        extra.push(INDEX_RAISES);
-        let ops_s = self.ops;
-        self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
+        extra.push(widen_u64(ik));
+        if self.ctx.world.may_overflow(i.s0, i.s1) {
+            return self.body_raise(in h, ops_s.arith_overflow, 0, inout extra);
+        }
+        extra.push(NO_RAISE);
+        true
     }
 
     // `native_arrays::written_pair` of the instruction at program index
@@ -505,5 +531,41 @@ impl Gen {
             return NONE64;
         }
         self.program.op(inc(x.a))
+    }
+}
+
+impl Gen {
+    // The arithmetic of an element write with operator `op`
+    // (`arrays::WRITE_PREFIX` then `=` or a compound assignment): `AW_*`,
+    // or NONE64 for one the plan does not cover.
+    fn array_write_op(in self, op: u32) -> u64 {
+        let ops_s = self.ops;
+        if op == ops_s.array_assign {
+            return AW_STORE;
+        }
+        if !self.array_prefixed(op) {
+            return NONE64;
+        }
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.ctx.names.write(op, inout text);
+        let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.ctx.names.write(ops_s.array_prefix, inout prefix);
+        let mut rest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for k in prefix.len()..text.len() {
+            match text.try_get(k) {
+                Option::Some(x) => rest.push(x),
+                Option::None => return NONE64,
+            }
+        }
+        let assign = self.ctx.names.lookup(in rest.as_slice());
+        if assign == ops_s.plus_eq {
+            AW_ADD
+        } else if assign == ops_s.minus_eq {
+            AW_SUB
+        } else if assign == ops_s.star_eq {
+            AW_MUL
+        } else {
+            NONE64
+        }
     }
 }
