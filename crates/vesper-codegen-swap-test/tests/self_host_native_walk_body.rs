@@ -1305,8 +1305,9 @@ fn vesper_explicit_raises_match() {
 /// element of a local's copy in place. The walk's `index_below` elides the
 /// check of an index it can bound: a literal or a mask by one of the same
 /// block (`fixed`, `masked`) has none from Vesper too, while a local's
-/// constant (`local_const`) stays with the walk, as does a narrow element
-/// (`small`).
+/// constant (`local_const`) stays with the walk. A narrow element (`small`)
+/// is narrowed once for the index and again where it leaves the function,
+/// as the walk does.
 const TABLES: &str = "
 const TABLE: [u64; 4] = [3, 5, 9, 17];
 const FLAGS: [bool; 3] = [true, false, true];
@@ -1414,9 +1415,10 @@ fn vesper_constant_tables_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        // look, look_raise, flag, real, whole, search, in_runs, fixed, masked
-        // and copied, in both builds (and again for the JIT runs off-cross).
-        let min_emitted = if cross() { 20 } else { 40 };
+        // look, look_raise, flag, real, whole, search, in_runs, fixed, masked,
+        // copied and small, in both builds (and again for the JIT runs
+        // off-cross).
+        let min_emitted = if cross() { 22 } else { 44 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} table functions came from Vesper (expected {min_emitted})"
@@ -3312,6 +3314,151 @@ fn vesper_fused_try_get_matches_match() {
     });
 }
 
+/// ChunkSeq values (#2750): a sequence is its header's handle word, read
+/// through `len`, a checked element and `as_slice`, kept in a register or
+/// a home slot as the walk keeps it, passed `in` and `inout`.
+const CHUNK_SEQS: &str = "
+fn count(in s: ChunkSeq[u64]) -> u64 {
+    s.len()
+}
+fn count_plus(in s: ChunkSeq[u8], k: u64) -> u64 {
+    wrapping_add(s.len(), k)
+}
+fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    s[i]
+}
+fn small_at(in s: ChunkSeq[u8], in t: ChunkSeq[u32], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    wrapping_add(widen_u64(s[i]), widen_u64(t[i]))
+}
+fn half_at(in s: ChunkSeq[u16], in z: ChunkSeq[i32], i: u64) -> i64 eff [Fail[RuntimeError]] {
+    wrapping_add(widen_i64(s[i]), widen_i64(z[i]))
+}
+fn float_at(in s: ChunkSeq[f64], i: u64) -> f64 eff [Fail[RuntimeError]] {
+    s[i] * 2.0
+}
+fn slice_len(in xs: Slice[u64]) -> u64 {
+    wrapping_mul(xs.len(), 3)
+}
+fn via_slice(in s: ChunkSeq[u64]) -> u64 {
+    slice_len(in s.as_slice())
+}
+fn inout_len(inout s: ChunkSeq[u64]) -> u64 {
+    s.len()
+}
+fn relay_len(in s: ChunkSeq[u64]) -> u64 {
+    wrapping_add(count(in s), 1)
+}
+fn pass_on(n: u64) -> ChunkSeq[u64] {
+    let t: ChunkSeq[u64] = made(n);
+    t
+}
+fn grow(inout s: ChunkSeq[u64], x: u64) {
+    s.push(x);
+}
+fn grow_twice(inout s: ChunkSeq[u32], x: u32) -> u64 {
+    s.push(x);
+    s.push(x);
+    s.len()
+}
+fn resize_to(inout s: ChunkSeq[u64], n: u64) {
+    if s.len() < n {
+        s.resize(n, 0);
+    }
+}
+fn set_at(inout s: ChunkSeq[u64], i: u64, x: u64) -> bool {
+    s.try_set(i, x)
+}
+fn put_at(inout s: ChunkSeq[u64], i: u64, x: u64) eff [Fail[RuntimeError]] {
+    s.set(i, x);
+}
+fn fresh() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+fn fresh_bytes() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+fn made(n: u64) -> ChunkSeq[u64] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s
+}
+fn main() -> i64 {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(7);
+    w.push(11);
+    let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    b.push(200);
+    b.push(3);
+    let mut q: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    q.push(70000);
+    q.push(5);
+    let mut h: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    h.push(300);
+    h.push(40000);
+    let mut z: ChunkSeq[i32] = ChunkSeq::new[i32]();
+    z.push(-3);
+    z.push(9);
+    let mut f: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    f.push(1.5);
+    f.push(-2.25);
+    grow(inout w, 13);
+    let g = grow_twice(inout q, 6);
+    resize_to(inout w, 6);
+    let ok = set_at(inout w, 4, 99);
+    let lens = count(in w) ^ count_plus(in b, 5) ^ via_slice(in w) ^ inout_len(inout w)
+        ^ relay_len(in w) ^ g ^ (if ok { 1 } else { 0 });
+    let m = pass_on(41);
+    let mut e = fresh();
+    grow(inout e, 3);
+    let mut eb = fresh_bytes();
+    eb.push(9);
+    handle Fail[RuntimeError] in {
+        put_at(inout w, 5, 17);
+        let a = word_at(in w, 1) ^ small_at(in b, in q, 0) ^ word_at(in m, 0) ^ word_at(in e, 0) ^ count_plus(in eb, 1);
+        let c = half_at(in h, in z, 1);
+        let d = saturating_i64(float_at(in f, 1));
+        let e = word_at(in w, 9);
+        wrapping_i64(a ^ lens ^ word_at(in w, 5)) ^ c ^ d ^ wrapping_i64(e)
+    } with {
+        return value => value,
+        raise(error, resume) => 4242,
+    }
+}
+";
+
+#[test]
+fn vesper_chunk_seq_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CHUNK_SEQS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("chunk_seqs", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "chunk_seqs: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_CHUNK_SEQ_EMITTED / 2
+        } else {
+            MIN_CHUNK_SEQ_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} ChunkSeq functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_CHUNK_SEQ_EMITTED: u64 = 54;
+
 /// Generic function instances (#2715), lent with their types substituted:
 /// type parameters at scalar arguments (`i64`, `u8`, `bool`, `f64`) and at
 /// a plain generic struct, a generic calling a non-generic function, and
@@ -3413,7 +3560,10 @@ const MIN_GENERIC_INSTANCES: u64 = 14;
 /// struct elements, copied out and in; and indexes `index_below` proves in
 /// bounds (a literal, a mask or a remainder by one), which have no check;
 /// and compound element writes, checked where they may overflow (`add_all`,
-/// `signed_down`, `report_add`). A mask wider than the array (`wide_mask`)
+/// `signed_down`, `report_add`). Narrow elements (`[u8; 32]`, `[i8; 4]`,
+/// `[u16; 4]`) are narrowed after each load and before each store, the way
+/// the walk coerces them (`digest_byte`, `digest_mark`, `digest_bump`,
+/// `signed_bytes`, `narrow_sum`). A mask wider than the array (`wide_mask`)
 /// stays with the walk.
 const ARRAYS: &str = "
 fn total(in xs: [u64; 16]) -> u64 {
@@ -3532,6 +3682,45 @@ fn signed_down(n: i64) -> i64 eff [Fail[ArithOverflow]] {
     }
     a[1]
 }
+copy struct Digest {
+    len: u64,
+    hash: [u8; 32]
+}
+fn digest_new(len: u64) -> Digest {
+    Digest { len: len, hash: [0; 32] }
+}
+fn digest_byte(in d: Digest, i: u64) -> u64 {
+    if i < 32 { widen_u64(d.hash[i]) } else { d.len }
+}
+fn digest_mark(inout d: Digest, at: u64, b: u8) {
+    d.hash[at & 31] = b;
+    d.hash[0] = 255;
+}
+fn digest_bump(inout d: Digest, at: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    d.hash[at] += 200;
+}
+fn signed_bytes(i: u64) -> i64 eff [Fail[ArithOverflow]] {
+    let mut a: [i8; 4] = [-3, 4, -5, 6];
+    for j in 0..4 {
+        a[j] -= 100;
+    }
+    if i < 4 { widen_i64(a[i]) } else { 0 }
+}
+fn narrow_sum(in xs: [u16; 4]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..4 {
+        s = wrapping_add(s, widen_u64(xs[i]));
+    }
+    s
+}
+fn digest_run(i: u64) -> u64 {
+    let mut d = digest_new(i);
+    digest_mark(inout d, i, 7);
+    let a = handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { digest_bump(inout d, i); 1 } with { return v => v, raise(x, k) => 5050, } } with { return v => v, raise(x, k) => 5151, };
+    let b = handle Fail[ArithOverflow] in { wrapping_u64(signed_bytes(i)) } with { return v => v, raise(x, k) => 5252, };
+    let hs: [u16; 4] = [1, 65535, 3, 4];
+    wrapping_add(wrapping_add(a, b), wrapping_add(digest_byte(d, i), wrapping_add(digest_byte(d, 0), narrow_sum(hs))))
+}
 fn caught(i: u64) -> u64 {
     let ys: [u64; 4] = [1, 2, 3, 4];
     let a = handle Fail[RuntimeError] in { pick(ys, i) } with { return v => v, raise(e, k) => 4242, };
@@ -3557,6 +3746,7 @@ fn main() -> u64 {
     let xs: [u64; 16] = [7; 16];
     let ys: [u64; 4] = [1, 2, 3, 4];
     let sum = wrapping_add(total(xs), wrapping_add(pick_safe(ys, 2), wrapping_add(fill(3), bump(5))));
+    let sum = wrapping_add(sum, wrapping_add(digest_run(0), wrapping_add(digest_run(3), digest_run(40))));
     wrapping_add(sum, wrapping_add(caught(1), caught(7)))
 }
 ";
@@ -3579,9 +3769,10 @@ fn vesper_array_elements_match() {
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
         // total, pick, pick_safe, fill, put, bump, report_new, report_word,
         // report_set, report_put, reversed, board_new, board_covered,
-        // board_put, board_shift, masked_put, rem_pick, add_all, signed_down
-        // and report_add, at least once in each build.
-        let min_emitted = if cross() { 20 } else { 40 };
+        // board_put, board_shift, masked_put, rem_pick, add_all, signed_down,
+        // report_add, digest_byte, digest_mark, digest_bump, signed_bytes and
+        // narrow_sum, at least once in each build.
+        let min_emitted = if cross() { 25 } else { 50 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} array functions came from Vesper (expected {min_emitted})"
