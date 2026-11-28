@@ -1987,17 +1987,20 @@ pub mod plan_probe {
     /// alone. `None` when
     /// no plan is installed or `effect` is no imported library's.
     ///
-    /// A plain call has the `direct` handler and no variadic tail or
-    /// mapping, a direct one no `@vesper-std/cpu` code or runtime-shared
+    /// A plain call has the `direct` handler, no mapping and no variadic
+    /// tail on an Apple target (elsewhere variadic words pass like fixed
+    /// ones), a direct one no `@vesper-std/cpu` code or runtime-shared
     /// symbol (an indirect one's first parameter is the pointer's handle),
-    /// its parameters are scalars, `bool`s, handles, slices or C strings
+    /// its parameters are scalars, `bool`s, handles, slices, C strings
     /// (a call taking one is refused, `Err`, when a string holds a NUL
-    /// byte) and its result is `Unit`, a scalar or a nullable handle (an
+    /// byte) or pointers to structs already in their C layout
+    /// (`identical_struct`, lent in place) and its result is `Unit`, a scalar or a nullable handle (an
     /// `Option` of its struct). Its words are the parameter count, then two
     /// words per parameter, its form ([`BODY_PARAM_SCALAR`],
-    /// [`BODY_PARAM_BOOL`], [`BODY_PARAM_HANDLE`], [`BODY_PARAM_SLICE`] or
-    /// [`BODY_PARAM_CSTR`]) and its word (`bits | signed << 8` for a
-    /// scalar, the element's bytes for a slice, 0 for the others), then
+    /// [`BODY_PARAM_BOOL`], [`BODY_PARAM_HANDLE`], [`BODY_PARAM_SLICE`],
+    /// [`BODY_PARAM_CSTR`] or [`BODY_PARAM_POINTER`]) and its word
+    /// (`bits | signed << 8` for a scalar, the element's bytes for a
+    /// slice, the struct's bytes for a pointer, 0 for the others), then
     /// the result's two: [`BODY_RESULT_UNIT`] and 0,
     /// [`BODY_RESULT_SCALAR`] and its scalar word, or
     /// [`BODY_RESULT_OPTION_HANDLE`] and 0, then how the call reads the
@@ -2012,7 +2015,9 @@ pub mod plan_probe {
         let plan = super::op_plan(effect, op).ok()?;
         let function = &plan.function;
         let symbol = function.link_symbol().to_owned();
-        let architecture = target.parse::<target_lexicon::Triple>().ok()?.architecture;
+        let triple = target.parse::<target_lexicon::Triple>().ok()?;
+        let architecture = triple.architecture;
+        let little = triple.endianness() == Ok(target_lexicon::Endianness::Little);
         let scalar = |s: sys::Scalar| u64::from(s.bits()) | u64::from(s.signed()) << SIGNED_SHIFT;
         // A callback type's call goes through the pointer its first
         // (handle) argument holds.
@@ -2035,6 +2040,14 @@ pub mod plan_probe {
                     words.extend([BODY_PARAM_SLICE, element.size() as u64])
                 }
                 ParameterType::CStr => words.extend([BODY_PARAM_CSTR, 0]),
+                // A struct already in its C layout is lent in place.
+                ParameterType::Pointer {
+                    pointee: sys::Pointee::Struct(w),
+                    nullable: false,
+                    ..
+                } if crate::native::ffi::identical_struct(w.layout(), little) => {
+                    words.extend([BODY_PARAM_POINTER, w.layout().size() as u64])
+                }
                 _ => return Some((symbol, vec![BODY_CALL_OTHER])),
             }
         }
@@ -2047,7 +2060,7 @@ pub mod plan_probe {
             _ => return Some((symbol, vec![BODY_CALL_OTHER])),
         }
         let errno = if function.reads_errno() {
-            match super::os_error_symbol(&target.parse::<target_lexicon::Triple>().ok()?) {
+            match super::os_error_symbol(&triple) {
                 Ok((super::ERRNO_LOCATION_SYMBOL, _)) => BODY_ERRNO_LOCATION,
                 Ok((super::ERROR_SYMBOL, _)) => BODY_ERRNO_ERROR,
                 Ok(_) => BODY_ERRNO_LAST_ERROR,
@@ -2057,8 +2070,12 @@ pub mod plan_probe {
             BODY_ERRNO_NONE
         };
         words.push(errno);
+        // Apple targets pass variadic arguments on the stack, after zero
+        // padding words (`sys::Variadic`); elsewhere a variadic call is a
+        // fixed one.
+        let apple = triple.vendor == target_lexicon::Vendor::Apple;
         let plain = plan.handler == Handler::Direct
-            && function.variadic_from().is_none()
+            && !(apple && function.variadic_from().is_some())
             && function.mapping_length().is_none()
             && (function.is_indirect()
                 || crate::native::ffi::runtime_import(&symbol).is_none()
@@ -2074,6 +2091,7 @@ pub mod plan_probe {
     pub const BODY_PARAM_HANDLE: u64 = 2;
     pub const BODY_PARAM_SLICE: u64 = 3;
     pub const BODY_PARAM_CSTR: u64 = 4;
+    pub const BODY_PARAM_POINTER: u64 = 5;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
