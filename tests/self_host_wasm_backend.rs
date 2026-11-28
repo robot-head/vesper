@@ -318,6 +318,7 @@ pub struct Tally {
 /// Every case under every configuration: Rust `compile` against the port.
 pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
+    check_default_handlers(&f);
     let mut t = Tally::default();
     for c in cases().iter().step_by(step) {
         for (k, o) in configs().iter().enumerate() {
@@ -446,6 +447,33 @@ fn port_matches_rust() {
         eprintln!("DIFF {d}");
     }
     assert!(t.diffs.is_empty(), "{} differences", t.diffs.len());
+}
+
+fn check_default_handlers(port: &Entry) {
+    const ABORT: &str = "
+        effect Stop { fn stop() -> Never; }
+        fn main() -> i64 {
+            handle Stop in { Stop::stop(); 99 }
+            with { return value => value, stop(resume) => 7, }
+        }
+    ";
+    let options = WasmOptions::default();
+    for src in [ABORT, include_str!("../examples/counter.ves")] {
+        let parsed = vesper::parser::parse(src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let world = &checked.world;
+        let rust =
+            wasm_backend::compile(world, "main", &options).expect("Rust compiles the handler");
+        assert!(!rust.stack_switching);
+        let ours = compile_with(world, "main", &options, |input| port.words(input))
+            .expect("Vesper compiles the handler");
+        assert_eq!(ours.handlers, rust.handlers);
+        assert_eq!(ours.core, rust.core);
+        assert_eq!(ours.wit, rust.wit);
+        assert_eq!(ours.component, rust.component);
+    }
 }
 
 /// ABBA timing over the cases the port compiles to a module, under the
