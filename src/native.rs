@@ -4453,9 +4453,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         args.push(own as u64 | (nested as u64) << crate::codegen_swap::body::NESTED_CALLS_SHIFT);
         args.extend(calls);
         // The result pointer, and the values `aggregates::plan` builds in it
-        // (by their index in the graph's values). Any other home (a field of
-        // a parent, a written place) or split local leaves the body to the
-        // walk.
+        // (by their index in the graph's values), around the graph's split
+        // locals (#2924), which the hook's planner splits alike. Any other
+        // home (a field of a parent, a written place) leaves the body to
+        // the walk.
         let mut result_homes = vec![];
         if self.operands_only {
             // The graph `ir_graph_at` lowers: small enums kept as words
@@ -4463,16 +4464,8 @@ impl<M: Module> Codegen<'_, '_, M> {
             let join = self.own_scalar_join(body);
             let scalar_graph = self.scalar_graph(body, join.as_ref());
             let graph = scalar_graph.as_ref().map_or(body, |s| &s.f);
-            if !aggregates::split_locals(self.world, graph, &self.generic_vars).is_empty() {
-                return Ok(false);
-            }
-            let homes = aggregates::plan(
-                self.world,
-                graph,
-                &self.generic_vars,
-                false,
-                &BTreeMap::new(),
-            );
+            let split = aggregates::split_locals(self.world, graph, &self.generic_vars);
+            let homes = aggregates::plan(self.world, graph, &self.generic_vars, false, &split);
             for (id, home) in &homes {
                 if *home != aggregates::Home::Result || sret.is_none() {
                     return Ok(false);

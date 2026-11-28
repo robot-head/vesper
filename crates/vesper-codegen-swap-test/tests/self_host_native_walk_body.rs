@@ -2529,12 +2529,12 @@ fn vesper_struct_field_reads_and_writes_match() {
 const MIN_FIELD_BODIES: u64 = 20;
 
 /// Struct fields of locals (#2895): fields of struct locals read by value
-/// and assigned, scalar, nested and whole-struct. On the optimize path a
-/// local the walk splits into word variables (`aggregates::split_locals`:
-/// `split_sum`, `kept`) or builds in place (`swap_halves`) keeps its graph
-/// on the walk, so those emit from Vesper only unoptimized; `wide`'s local
-/// is too wide to split and stays in memory at both settings. A loop
-/// keeps each callee a call.
+/// and assigned, scalar, nested and whole-struct. On the optimize path
+/// `split_sum`, `kept` and `swap_halves` build a constructor in its
+/// parent's storage, which keeps their graphs on the walk, so those emit
+/// from Vesper only unoptimized (`SPLIT_SOURCE` covers split locals);
+/// `wide`'s local is too wide to split and stays in memory at both
+/// settings. A loop keeps each callee a call.
 const LOCAL_FIELDS_SOURCE: &str = "
 copy struct Pair {
     lo: u64,
@@ -2691,6 +2691,174 @@ fn vesper_struct_local_fields_match() {
 /// both optimizer settings and `split_sum`, `kept`, `swap_halves` and
 /// `main` unoptimized, each compiled for its object and its run.
 const MIN_LOCAL_FIELD_BODIES: u64 = 24;
+
+/// Struct locals the optimize path splits into word variables (#2924,
+/// `aggregates::split_locals`): scalar fields read and assigned, struct
+/// fields and whole structs assigned (loaded from a copy), a split local
+/// bound to another (`split_copy`), whole reads passed to a call (fresh
+/// storage) and narrow, `bool`, `f32` and `f64` words. A loop keeps each
+/// callee a call and makes splitting the cheaper choice.
+const SPLIT_SOURCE: &str = "
+copy struct Pair {
+    lo: u64,
+    hi: u64,
+}
+copy struct Box2 {
+    a: Pair,
+    b: Pair,
+    k: u64,
+}
+copy struct Mix {
+    tag: u8,
+    on: bool,
+    w: f64,
+    h: f32,
+    n: i32,
+}
+fn make_pair(x: u64) -> Pair {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    Pair { lo: x, hi: wrapping_add(x, 1) }
+}
+fn make_mix(x: u8) -> Mix {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    Mix { tag: x, on: false, w: 0.5, h: 1.5, n: 3 }
+}
+fn total(t: Box2) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(t.a.lo, wrapping_add(t.b.hi, t.k))
+}
+fn sum_fields(b: Box2) -> u64 {
+    let mut t = b;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.a.lo = wrapping_add(t.a.lo, i);
+        t.k = wrapping_add(t.k, t.b.hi);
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(t.a.lo, t.k)
+}
+fn copy_split(b: Box2) -> u64 {
+    let mut t = b;
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.k = wrapping_add(t.k, t.a.hi);
+        let u = t;
+        s = wrapping_add(s, wrapping_add(u.k, u.b.lo));
+        i = wrapping_add(i, 1);
+    }
+    s
+}
+fn whole_writes(b: Box2) -> u64 {
+    let mut t = b;
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.a = make_pair(i);
+        t.b = t.a;
+        s = wrapping_add(s, wrapping_add(t.a.lo, t.b.hi));
+        t = b;
+        t.k = s;
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(s, total(t))
+}
+fn mixed(x: u8) -> u64 {
+    let mut m = make_mix(x);
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        m.tag = 200;
+        m.on = !m.on;
+        m.w = m.w + 1.5;
+        m.h = m.h * 2.0;
+        m.n = -7;
+        if m.on && m.w > 1.0 && m.h > 2.0 {
+            s = wrapping_add(s, widen_u64(m.tag));
+        }
+        i = wrapping_add(i, 1);
+    }
+    s
+}
+fn main() -> i64 {
+    let x = Box2 { a: Pair { lo: 1, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 };
+    let a = sum_fields(x);
+    let b = copy_split(x);
+    let c = whole_writes(x);
+    let d = mixed(5);
+    wrapping_i64(a ^ b ^ c ^ d)
+}
+";
+
+#[test]
+fn vesper_split_struct_locals_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SPLIT_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the split locals program does not build: {e}");
+        }
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("split_struct_locals", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "split struct locals: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // A cross build compiles each setting once (no run).
+        let min_emitted = if cross() {
+            MIN_SPLIT_BODIES / 2
+        } else {
+            MIN_SPLIT_BODIES
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} split local bodies came from Vesper (expected >= {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `SPLIT_SOURCE`'s bodies from Vesper, each compiled for its object and
+/// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`
+/// at both optimizer settings, `whole_writes` and `mixed` (which split
+/// their locals) optimized, and `main` unoptimized (its constructors build
+/// in their parents, which the hook leaves to the walk).
+const MIN_SPLIT_BODIES: u64 = 26;
 
 /// `inout` scalar parameters (#2563): each is loaded at entry, read through
 /// its address and stored through it at every definition, with a loop, a
