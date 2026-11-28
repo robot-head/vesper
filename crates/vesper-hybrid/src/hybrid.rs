@@ -45,6 +45,11 @@ pub(crate) mod ir_words;
 #[path = "../../../tests/common/handler_facts.rs"]
 pub(crate) mod handler_facts;
 
+// The foreign-call facts after the handler facts (#2751), shared with
+// crates/vesper-codegen-swap-test/tests/self_host_native_walk_body.rs.
+#[path = "../../../tests/common/foreign_facts.rs"]
+pub(crate) mod foreign_facts;
+
 // The `World` facts the native walk's body plans read on the optimize path
 // (#2581, #2654), shared with the codegen swap tests.
 #[path = "../../../tests/common/aggregate_facts.rs"]
@@ -262,9 +267,7 @@ pub(crate) use world::{driver_world, driver_world_begin};
 pub(crate) use ebpf_backend::{DRIVER_EBPF_FALLBACKS, DRIVER_EBPF_INPUTS, ebpf_build_input};
 pub(crate) use wasm_backend::{DRIVER_WASM_FALLBACKS, DRIVER_WASM_INPUTS, wasm_build_input};
 // And its verified builds (#1886).
-pub(crate) use verified_codegen::{
-    DRIVER_VERIFIED_FALLBACKS, DRIVER_VERIFIED_INPUTS, verified_build_input,
-};
+pub(crate) use verified_codegen::verified_build_input;
 
 /// Stops the process when a slot was already taken: nothing runs before
 /// the constructor, so the slots are empty.
