@@ -137,6 +137,8 @@ fn small_sources_match_rust() {
         "enum E { A, B(u8) } fn h(e: E) -> u8 { match e { E::A => 0, E::B(v) => v } }",
         "effect Log { fn log(x: u64) -> u64; } fn k() -> u64 eff [Log] { Log::log(1) + 2 }",
         "fn m() -> u64 { let mut s: u64 = 0; for i in 0..10 { s += i; } s }",
+        // An escape outside a string literal spells nothing.
+        "// a \\u0045q:: escape\nfn p() -> u64 { 1 }",
     ];
     for source in sources {
         let module = vesper::parser::parse(source).module;
@@ -145,6 +147,26 @@ fn small_sources_match_rust() {
         assert_eq!(stream_difference(&rust, &vesper), None, "{source}");
     }
 }
+
+/// Sources the checker elaborates before collecting (the builtin traits):
+/// the package declines them.
+#[test]
+fn elaborated_sources_decline() {
+    let sources = [
+        "fn f(a: u64, b: u64) -> bool { Eq::eq(a, b) }",
+        // An escape spells a path call's needle in a decoded literal.
+        "fn g() -> u64 { let s = \"\\u0045q::eq\"; 1 }",
+        "fn h() -> u64 { let s = \"\\u004frdering\"; 1 }",
+    ];
+    for source in sources {
+        assert_eq!(vesper_input(source), None, "{source}");
+    }
+}
+
+/// The corpus files the package declines (the checker elaborates them
+/// first): bounded generics, traits and conformances, `dyn`, the trace and
+/// tensor preludes.
+const MAX_DECLINED: usize = 25;
 
 #[test]
 fn typing_input_matches_rust() {
@@ -171,6 +193,7 @@ fn typing_input_matches_rust() {
     }
     assert!(differ.is_empty());
     assert!(matched > declined);
+    assert!(declined <= MAX_DECLINED, "{declined} declined");
 }
 
 #[test]
