@@ -26,6 +26,11 @@
 // |     fn hd_step(inout s: Session, step: u32, nocapture in arg: CSlice[u8]) -> ForeignVal[i64];
 // |     fn hd_text(in s: Session, nocapture inout buf: CSlice[u8]) -> ForeignVal[i64];
 // |     fn hd_parsed(inout s: Session, nocapture in words: CSlice[u64]) -> ForeignVal[i64];
+// |     fn hd_parsed_sugar(
+// |         inout s: Session,
+// |         nocapture in words: CSlice[u64],
+// |         nocapture in expansion: CSlice[u64]
+// |     ) -> ForeignVal[i64];
 // |     fn hd_assembled(inout s: Session, nocapture in words: CSlice[u64]) -> ForeignVal[i64];
 // |     fn hd_front_begin() -> ForeignVal[u32];
 // |     fn hd_write(inout s: Session, nocapture in text: CSlice[u8]) -> ForeignVal[i64];
@@ -76,7 +81,7 @@ use self::load::{read_graph};
 // The checked world's declarations from the Vesper collector (#2024).
 use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
-use self::front::{parse_clean, cst_text};
+use self::front::{FrontParse, parse_front, cst_text};
 use self::interface::{interface_json};
 // The checked world the driver holds (#2024).
 use self::world::{
@@ -402,7 +407,8 @@ fn load_input(
         if err.len() != 0 {
             return error(in err.as_slice());
         }
-        load_package(inout s, in input.as_slice())
+        let target = value(in o, slot_target());
+        load_package(inout s, in input.as_slice(), has(in o, slot_target()), in target.as_slice())
     } else {
         let failed = handle Fail[IoError] in {
             source = read_path(in input.as_slice());
@@ -433,8 +439,13 @@ fn load_input(
 // (load.ves, #1986 slice 2), or else the Rust loader reads it and, when it
 // hands the graph over (as the session's text), the driver assembles it
 // (assemble.ves, #1986).
-fn load_package(inout s: Session, in input: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    match read_graph(inout s, in input, os() == os_windows()) {
+fn load_package(
+    inout s: Session,
+    in input: Slice[u8],
+    has_target: bool,
+    in target: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    match read_graph(inout s, in input, has_target, in target, os() == os_windows()) {
         Option::Some(graph) => {
             let words = assembled_words(in graph.as_slice());
             return HybridDriver::hd_assembled(inout s, in words.as_slice());
@@ -521,26 +532,55 @@ fn drive(
     // (`VESPER_HYBRID_SWAPS`), the session parses.
     let front = !package && HybridDriver::hd_front_begin() == 1;
     if emit_cst_format && front {
-        match cst_text(in source.as_slice()) {
-            Option::Some(text) => return write_output(inout s, in o, in text.as_slice()),
+        let input = value(in o, slot_input());
+        match cst_text(in source.as_slice(), in input.as_slice(), o.json) {
+            Option::Some(cst) => {
+                emit_report(in cst.report.as_slice());
+                return write_output(inout s, in o, in cst.text.as_slice());
+            },
             Option::None => (),
         }
     }
     let mut r = declined();
+    let mut sugared = false;
     if front && !o.include_tests && !emit_cst_format {
-        match parse_clean(in source.as_slice()) {
-            Option::Some(words) => {
+        let input = value(in o, slot_input());
+        match parse_front(in source, in input.as_slice(), o.json) {
+            FrontParse::ParsedClean(words) => {
                 r = HybridDriver::hd_parsed(inout s, in words.as_slice());
                 if is_failure(r) {
                     return pass_failed(in s, r);
                 }
             },
-            Option::None => (),
+            // The module is the expansion's parse, not `source`'s.
+            FrontParse::ParsedSugar(words, expansion) => {
+                r = HybridDriver::hd_parsed_sugar(
+                    inout s,
+                    in words.as_slice(),
+                    in expansion.as_slice()
+                );
+                if is_failure(r) {
+                    return pass_failed(in s, r);
+                }
+                sugared = true;
+            },
+            // `ReportSyntax`'s report, without the session's `Parse`.
+            FrontParse::SyntaxErrors(n, report) => {
+                emit_report(in report.as_slice());
+                return count_error(wrapping_i64(n), in "syntax error(s)");
+            },
+            // The `Parse` pass's failure: the expansion's diagnostic, then
+            // its message as the error.
+            FrontParse::ExpansionError(report, message) => {
+                emit_report(in report.as_slice());
+                return error(in message.as_slice());
+            },
+            FrontParse::ParseDeclined => (),
         }
     }
     // The session's module is the parse of `source` itself, so the Vesper
     // collector can give its checked world's declarations.
-    let held = r != declined();
+    let held = r != declined() && !sugared;
     if r == declined() {
         r = step(inout s, step_parse());
     }
@@ -1623,7 +1663,11 @@ fn diag_read_u64(in s: Slice[u8], inout at: u64) -> u64 {
 // tag 2 = stderr text chunks).
 fn emit_diagnostics(in s: Session) eff [Ffi[HybridDriver]] {
     let raw = text(in s);
-    let slice = raw.as_slice();
+    emit_report(in raw.as_slice());
+}
+
+// Emit a report in the layout of `emit_diagnostics`.
+fn emit_report(in slice: Slice[u8]) eff [Ffi[HybridDriver]] {
     if slice.len() == 0 {
         return ();
     }
