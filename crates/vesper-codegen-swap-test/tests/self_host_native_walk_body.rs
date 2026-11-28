@@ -3052,6 +3052,15 @@ fn words(in w: Slice[u32], n: u64) -> u32 eff [Ffi[Probe]] {
 fn fill(inout b: Slice[u8]) eff [Ffi[Probe]] {
     Probe::probe_fill(inout b, 7);
 }
+fn opened() -> bool eff [Ffi[Probe]] {
+    match Probe::probe_new() {
+        Some(c) => {
+            Probe::probe_free(c);
+            true
+        },
+        None => false,
+    }
+}
 fn main() -> u64 eff [Ffi[Probe]] {
     let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
     v.push(1);
@@ -3065,6 +3074,7 @@ fn main() -> u64 eff [Ffi[Probe]] {
     let u = unit(4);
     let v = small(5);
     let w = signed(-6);
+    let _o = opened();
     match Probe::probe_new() {
         Some(c) => {
             let mut c = c;
@@ -3168,10 +3178,10 @@ fn vesper_bodies_with_foreign_calls_match() {
 
 /// `FFI_SOURCE`'s `sum`, `word`, `small`, `signed`, `unit` (foreign calls of
 /// scalars, narrow results and `bool`s), `use_ctx`, `peek` and `close`
-/// (handles lent `inout`, `in` and `sink`) and `twice` (calls of an `Ffi`
-/// function), at both optimizer settings. `main` (an `Option` result)
-/// stays on the walk.
-const MIN_FOREIGN_BODIES: u64 = 26;
+/// (handles lent `inout`, `in` and `sink`), `twice` (calls of an `Ffi`
+/// function), `blen`, `blen_text`, `words` and `fill` (slices) and
+/// `opened` (a nullable handle result), at both optimizer settings.
+const MIN_FOREIGN_BODIES: u64 = 28;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
@@ -3412,9 +3422,15 @@ fn vesper_chunk_seq_bodies_match() {
 const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
 
 /// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls, freed
-/// when bound again and at each return, left empty when moved out.
+/// when bound again and at each return, left empty when moved out; and
+/// temporary sequences, freed after the call that borrows them or where
+/// they are discarded.
 const SEQ_DROPS: &str = "
 fn fresh(n: u64) -> ChunkSeq[u64] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
     let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
     s.push(n);
     s.push(wrapping_add(n, 1));
@@ -3452,9 +3468,23 @@ fn unused(n: u64) -> u64 {
     let s: ChunkSeq[u8] = ChunkSeq::new[u8]();
     wrapping_mul(n, 3)
 }
+fn count_of(in s: ChunkSeq[u64]) -> u64 {
+    s.len()
+}
+fn temp_len(n: u64) -> u64 {
+    count_of(in fresh(n))
+}
+fn temp_pair(n: u64) -> u64 {
+    wrapping_add(count_of(in fresh(n)), count_of(in fresh(wrapping_add(n, 1))))
+}
+fn discarded(n: u64) -> u64 {
+    fresh(n);
+    wrapping_add(n, 1)
+}
 fn main() -> i64 {
     let h = handed(4);
-    let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len();
+    let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len()
+        ^ temp_len(2) ^ temp_pair(5) ^ discarded(6);
     handle Fail[RuntimeError] in {
         wrapping_i64(total ^ first_of(11))
     } with {
@@ -3494,9 +3524,8 @@ fn vesper_seq_drop_slots_match() {
 }
 
 /// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
-/// settings, both comparisons of a JIT-running host. Most drop fixtures
-/// pass or return sequences, which plain calls take only from #2786.
-const MIN_SEQ_DROPS_EMITTED: u64 = 4;
+/// settings, both comparisons of a JIT-running host.
+const MIN_SEQ_DROPS_EMITTED: u64 = 22;
 
 /// Generic function instances (#2715), lent with their types substituted:
 /// type parameters at scalar arguments (`i64`, `u8`, `bool`, `f64`) and at
