@@ -1297,6 +1297,134 @@ fn vesper_explicit_raises_match() {
     });
 }
 
+/// Constant tables (#2789): a module constant of literals read at run time
+/// (`TABLE[i]`) is a pointer to read-only data (`Codegen::constant_table`),
+/// and each element read one bounds check that traps, or raises
+/// `IndexOutOfBounds` where the checker recorded a possible failure, then
+/// one load. `whole` returns a fresh copy of a table, and `copied` reads an
+/// element of a local's copy in place. The walk's `index_below` elides the
+/// check of an index it can bound: a literal or a mask by one of the same
+/// block (`fixed`, `masked`) has none from Vesper too, while a local's
+/// constant (`local_const`) stays with the walk, as does a narrow element
+/// (`small`).
+const TABLES: &str = "
+const TABLE: [u64; 4] = [3, 5, 9, 17];
+const FLAGS: [bool; 3] = [true, false, true];
+const REALS: [f64; 2] = [1.5, 2.25];
+const SMALL: [u8; 3] = [1, 2, 3];
+const LO: [u64; 3] = [9, 32, 133];
+const HI: [u64; 3] = [13, 32, 133];
+fn look(i: u64) -> u64 {
+    if i < 4 { TABLE[i] } else { 0 }
+}
+fn look_raise(i: u64) -> u64 eff [Fail[RuntimeError]] {
+    TABLE[i]
+}
+fn flag(i: u64) -> bool {
+    if i < 3 { FLAGS[i] } else { false }
+}
+fn real(i: u64) -> f64 {
+    if i < 2 { REALS[i] } else { 0.0 }
+}
+fn whole() -> [u64; 4] {
+    TABLE
+}
+fn search(c: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = 4;
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let first = if mid < 4 { TABLE[mid] } else { 0 };
+        if first <= c {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+fn in_runs(c: u64) -> bool {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        let lo = if i < 3 { LO[i] } else { 0 };
+        let hi = if i < 3 { HI[i] } else { 0 };
+        if c < lo {
+            return false;
+        }
+        if c <= hi {
+            return true;
+        }
+        i = wrapping_add(i, 1);
+    }
+    false
+}
+fn fixed() -> u64 {
+    TABLE[2]
+}
+fn masked(i: u64) -> u64 {
+    TABLE[i & 3]
+}
+fn local_const() -> u64 {
+    let j: u64 = 1;
+    TABLE[j]
+}
+fn small(i: u64) -> u8 {
+    if i < 3 { SMALL[i] } else { 0 }
+}
+fn copied(i: u64) -> u64 {
+    let t = TABLE;
+    if i < 4 { t[i] } else { 0 }
+}
+fn main() -> i64 {
+    let b = handle Fail[RuntimeError] in {
+        look_raise(1) ^ look_raise(9)
+    } with {
+        return v => v,
+        raise(error, resume) => 64,
+    };
+    let f = if flag(0) { 1 } else { 0 };
+    let r = if real(1) > 2.0 { 2 } else { 0 };
+    let s = if in_runs(32) { 4 } else { 0 };
+    let t = if in_runs(20) { 8 } else { 0 };
+    let w = whole();
+    let x = look(2) ^ look(7) ^ b ^ f ^ r ^ s ^ t ^ w[3] ^ search(9) ^ fixed() ^ masked(6);
+    wrapping_i64(x ^ local_const() ^ widen_u64(small(2)) ^ copied(3))
+}
+";
+
+#[test]
+fn vesper_constant_tables_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(TABLES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("tables", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "tables: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // look, look_raise, flag, real, whole, search, in_runs, fixed, masked
+        // and copied, in both builds (and again for the JIT runs off-cross).
+        let min_emitted = if cross() { 20 } else { 40 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} table functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// Struct and tuple results through the result pointer (#2411): structs of
 /// word, narrow, `bool` and float fields (an `f32` field leaves its word
 /// to be zeroed), a tuple, a one-field struct smaller than a word, and a
@@ -3421,6 +3549,190 @@ fn vesper_generic_instances_match() {
 /// host compares each setting twice). The `Pair` instances wait on plain
 /// generic products in the planner (#2689).
 const MIN_GENERIC_INSTANCES: u64 = 14;
+
+/// Array locals and parameters (#2820, part of #1509): elements of an `in`
+/// array parameter, of a local array and of an array field read in place
+/// (`read_in_place`); element writes `a[i] = v` and `a.set(i, v)` into a
+/// local array or an array field, whose pair is not built (`written_pair`);
+/// struct elements, copied out and in; and indexes `index_below` proves in
+/// bounds (a literal, a mask or a remainder by one), which have no check;
+/// and compound element writes, checked where they may overflow (`add_all`,
+/// `signed_down`, `report_add`). A mask wider than the array (`wide_mask`)
+/// stays with the walk.
+const ARRAYS: &str = "
+fn total(in xs: [u64; 16]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..16 {
+        s = wrapping_add(s, xs[i]);
+    }
+    s
+}
+fn pick(in xs: [u64; 4], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    xs[i]
+}
+fn pick_safe(xs: [u64; 4], i: u64) -> u64 {
+    if i < 4 { xs[i] } else { 0 }
+}
+fn fill(n: u64) -> u64 {
+    let mut a: [u64; 8] = [0; 8];
+    for i in 0..8 {
+        a[i] = wrapping_mul(n, i);
+    }
+    if n < 8 { a[n] } else { 0 }
+}
+fn put(n: u64, at: u64) -> u64 eff [Fail[RuntimeError]] {
+    let mut a: [u64; 4] = [1, 2, 3, 4];
+    a.set(at, n);
+    a[0]
+}
+fn bump(n: u64) -> u64 {
+    let mut a: [u64; 4] = [1, 2, 3, 4];
+    for i in 0..4 {
+        a[i] = wrapping_add(a[i], n);
+    }
+    a[3]
+}
+fn add_all(n: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let mut a: [u64; 4] = [1, 2, 3, 4];
+    for i in 0..4 {
+        a[i] += n;
+    }
+    a[3]
+}
+copy struct Report {
+    id: u64,
+    words: [u64; 4],
+    pair: (u64, u64)
+}
+fn report_new(id: u64) -> Report {
+    Report { id: id, words: [0; 4], pair: (1, 2) }
+}
+fn report_word(in r: Report, i: u64) -> u64 {
+    if i < 4 { r.words[i] } else { r.id }
+}
+fn report_set(inout r: Report, at: u64, v: u64) eff [Fail[RuntimeError]] {
+    r.words.set(at, v);
+}
+fn report_put(inout r: Report, at: u64, v: u64) {
+    if at < 4 {
+        r.words[at] = v;
+    }
+}
+fn reversed(in xs: [u64; 4]) -> [u64; 4] {
+    let mut out: [u64; 4] = [0; 4];
+    for i in 0..4 {
+        out[i] = xs[3 - i];
+    }
+    out
+}
+copy struct Block {
+    lo: u64,
+    hi: u64
+}
+copy struct Board {
+    len: u64,
+    blocks: [Block; 4]
+}
+fn board_new() -> Board {
+    Board { len: 0, blocks: [Block { lo: 0, hi: 0 }; 4] }
+}
+fn board_covered(in b: Board) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..4 {
+        if i < b.len {
+            let x = b.blocks[i];
+            s = wrapping_add(s, wrapping_sub(x.hi, x.lo));
+        }
+    }
+    s
+}
+fn board_put(inout b: Board, at: u64, lo: u64, hi: u64) {
+    if at < 4 {
+        b.blocks[at] = Block { lo: lo, hi: hi };
+    }
+}
+fn board_shift(inout b: Board) {
+    for i in 0..3 {
+        b.blocks[i] = b.blocks[i + 1];
+    }
+}
+fn masked_put(inout b: Board, at: u64, lo: u64) {
+    b.blocks[at & 3] = Block { lo: lo, hi: lo };
+}
+fn rem_pick(in xs: [u64; 4], i: u64) -> u64 {
+    xs[i % 4]
+}
+fn wide_mask(in xs: [u64; 4], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    xs[i & 7]
+}
+fn report_add(inout r: Report, at: u64, v: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    r.words[at] += v;
+}
+fn signed_down(n: i64) -> i64 eff [Fail[ArithOverflow]] {
+    let mut a: [i64; 2] = [5, 6];
+    for i in 0..2 {
+        a[i] -= n;
+        a[i] *= 2;
+    }
+    a[1]
+}
+fn caught(i: u64) -> u64 {
+    let ys: [u64; 4] = [1, 2, 3, 4];
+    let a = handle Fail[RuntimeError] in { pick(ys, i) } with { return v => v, raise(e, k) => 4242, };
+    let b = handle Fail[RuntimeError] in { put(9, i) } with { return v => v, raise(e, k) => 4343, };
+    let c = handle Fail[ArithOverflow] in { add_all(i) } with { return v => v, raise(e, k) => 4444, };
+    let mut r = report_new(i);
+    report_put(inout r, i, 5);
+    let d = handle Fail[RuntimeError] in { report_set(inout r, i, 6); 0 } with { return v => v, raise(e, k) => 4545, };
+    let e = wrapping_add(report_word(r, i), reversed(ys)[0]);
+    let mut g = board_new();
+    board_put(inout g, 0, 1, i);
+    board_put(inout g, 1, 2, 9);
+    board_shift(inout g);
+    masked_put(inout g, i, 3);
+    let e = wrapping_add(e, board_covered(g));
+    let e = wrapping_add(e, rem_pick(ys, i));
+    let e = wrapping_add(e, handle Fail[ArithOverflow] in { wrapping_u64(signed_down(wrapping_i64(i))) } with { return v => v, raise(x, k) => 4747, });
+    let e = wrapping_add(e, handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { report_add(inout r, i, 18446744073709551615); r.words[0] } with { return v => v, raise(x, k) => 4848, } } with { return v => v, raise(x, k) => 4949, });
+    let e = wrapping_add(e, handle Fail[RuntimeError] in { wide_mask(ys, i) } with { return v => v, raise(x, k) => 4646, });
+    wrapping_add(wrapping_add(a, wrapping_add(b, c)), wrapping_add(d, e))
+}
+fn main() -> u64 {
+    let xs: [u64; 16] = [7; 16];
+    let ys: [u64; 4] = [1, 2, 3, 4];
+    let sum = wrapping_add(total(xs), wrapping_add(pick_safe(ys, 2), wrapping_add(fill(3), bump(5))));
+    wrapping_add(sum, wrapping_add(caught(1), caught(7)))
+}
+";
+
+#[test]
+fn vesper_array_elements_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ARRAYS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("arrays", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "arrays: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // total, pick, pick_safe, fill, put, bump, report_new, report_word,
+        // report_set, report_put, reversed, board_new, board_covered,
+        // board_put, board_shift, masked_put, rem_pick, add_all, signed_down
+        // and report_add, at least once in each build.
+        let min_emitted = if cross() { 20 } else { 40 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} array functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
 
 /// The sample std driver (crates/vesper-std-driver, #1125) over
 /// @vesper-std/fs, process and env, built from `run` (#2751).
