@@ -384,7 +384,7 @@ enum Step {
     WorldBegin = 81,
 }
 
-const STEPS: [Step; 34] = [
+const STEPS: [Step; 33] = [
     Step::Load,
     Step::EbpfBuild,
     Step::Parse,
