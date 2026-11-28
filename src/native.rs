@@ -40,7 +40,7 @@ pub mod elf;
 pub mod export;
 /// Foreign calls of imported `.vsys` libraries (§13, `crate::ffi_lowering`).
 #[path = "ffi_lowering/native.rs"]
-mod ffi;
+pub(crate) mod ffi;
 /// `f32`, float intrinsics and conversions (`vesper.float.ieee754/1`).
 #[path = "float_math/native.rs"]
 mod float_math;
