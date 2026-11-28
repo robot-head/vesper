@@ -101,7 +101,7 @@ const MIN_SAME_FUNCTIONS: usize = 82;
 /// plus the trait frontend's instances, then stddriver once Stage 2
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
 /// the option and Beacon preludes parsed from their files as Rust parses them).
-const MIN_SAME_PORT_FUNCTIONS: usize = 20808;
+const MIN_SAME_PORT_FUNCTIONS: usize = 20812;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
