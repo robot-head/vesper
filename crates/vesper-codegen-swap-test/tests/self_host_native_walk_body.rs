@@ -4426,3 +4426,82 @@ fn vesper_sequence_field_views_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// 128-bit division and remainder (`Codegen::wide_divide`), the shape of
+/// the prelude's `checked_mul_u128` (highlight, hybrid_parse): one
+/// division per function by a nonzero divisor, each of the word
+/// algorithm's paths reached from `main`.
+const WIDE_DIVISIONS: &str = "
+fn tenth(x: u128) -> u128 {
+    x / 10
+}
+fn digit(x: u128) -> u128 {
+    x % 10
+}
+fn by_wide(x: u128) -> u128 {
+    x / 55340232221128654851
+}
+fn by_word(x: u128) -> u128 {
+    x % 18446744073709551557
+}
+fn signed_seventh(x: i128) -> i128 {
+    x / -7
+}
+fn signed_rem(x: i128) -> i128 {
+    x % 7
+}
+fn product(a: u128, b: u128) -> u64 {
+    match checked_mul_u128(a, b) {
+        Option::Some(p) => wrapping_u64(p),
+        Option::None => 1,
+    }
+}
+fn signed_product(a: i128, b: i128) -> u64 {
+    match checked_mul_i128(a, b) {
+        Option::Some(p) => wrapping_u64(p),
+        Option::None => 2,
+    }
+}
+fn main() -> u64 {
+    let big: u128 = rotate_right(widen_u128(7), 3);
+    let n: i128 = wrapping_i128(big);
+    let mut s: u64 = wrapping_u64(tenth(big)) ^ wrapping_u64(digit(big)) ^ wrapping_u64(tenth(widen_u128(99)));
+    s = s ^ wrapping_u64(by_wide(big)) ^ wrapping_u64(by_word(big)) ^ wrapping_u64(by_word(widen_u128(5)));
+    s = s ^ wrapping_u64(signed_seventh(n)) ^ wrapping_u64(signed_rem(n)) ^ wrapping_u64(signed_rem(widen_i128(-30)));
+    s = s ^ product(big, widen_u128(3)) ^ product(big, big) ^ product(widen_u128(0), big);
+    s ^ signed_product(n, widen_i128(-1)) ^ signed_product(widen_i128(-5), widen_i128(6))
+}
+";
+
+#[test]
+fn vesper_wide_divisions_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(WIDE_DIVISIONS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("wide divisions", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "wide divisions: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_WIDE_DIVISIONS_EMITTED / 2
+        } else {
+            MIN_WIDE_DIVISIONS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} wide division functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `WIDE_DIVISIONS`' functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_WIDE_DIVISIONS_EMITTED: u64 = 34;

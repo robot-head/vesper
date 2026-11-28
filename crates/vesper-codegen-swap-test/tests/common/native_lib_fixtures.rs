@@ -277,4 +277,21 @@ pub fn bag_sum(in b: Bag) -> u64 {
     s
 }",
     ),
+    // 128-bit division by the word algorithm (#2873), as the prelude's
+    // `checked_mul_u128` (highlight, hybrid_parse).
+    (
+        "wide_divisions",
+        "pub fn tenth(x: u128) -> u128 {
+    x / 10
+}
+pub fn signed_rem(x: i128) -> i128 {
+    x % 7
+}
+pub fn product(a: u128, b: u128) -> u64 {
+    match checked_mul_u128(a, b) {
+        Option::Some(p) => wrapping_u64(p),
+        Option::None => 1,
+    }
+}",
+    ),
 ];
