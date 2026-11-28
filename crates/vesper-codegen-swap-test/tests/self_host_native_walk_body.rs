@@ -4095,3 +4095,59 @@ fn vesper_chunk_try_get_matches() {
 /// `CHUNK_TRY_GET`'s functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
 const MIN_CHUNK_TRY_GET_EMITTED: u64 = 12;
+
+/// A sequence drop slot of copy structs (#2767, ignis's `assemble`):
+/// freeing it frees no elements, as for scalars, in the local and as a
+/// borrowed parameter.
+const STRUCT_SEQ_DROPS: &str = "
+copy struct Pos {
+    a: u32,
+    b: u32,
+}
+
+fn size_of(in ps: ChunkSeq[Pos]) -> u64 {
+    ps.len()
+}
+
+fn count_pos(n: u64) -> u64 {
+    let ps: ChunkSeq[Pos] = ChunkSeq::new[Pos]();
+    wrapping_add(size_of(in ps), n)
+}
+
+fn main() -> i64 {
+    wrapping_i64(count_pos(3))
+}
+";
+
+#[test]
+fn vesper_struct_seq_drops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STRUCT_SEQ_DROPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("struct_seq_drops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "struct_seq_drops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_STRUCT_SEQ_DROPS_EMITTED / 2
+        } else {
+            MIN_STRUCT_SEQ_DROPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} struct sequence functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `STRUCT_SEQ_DROPS`' functions emitted from Vesper on this test's
+/// thread, both settings, both comparisons of a JIT-running host.
+const MIN_STRUCT_SEQ_DROPS_EMITTED: u64 = 6;
