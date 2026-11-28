@@ -56,7 +56,7 @@ fn vesper_input(source: &str) -> Option<Vec<u8>> {
 /// expression types or inferred results yet).
 fn rust_input(module: &vesper::ast::Module) -> Vec<u8> {
     let (world, _) = World::collect(module);
-    exprs_input(&world, module)
+    collected_exprs_input(&world, module)
 }
 
 /// The names table of a stream.
@@ -141,6 +141,8 @@ fn small_sources_match_rust() {
         "enum K { Hash, Lru } fn n(k: K) -> u64 { match k { K::Hash => 1, K::Lru => 2 } }",
         // An escape outside a string literal spells nothing.
         "// a \\u0045q:: escape\nfn p() -> u64 { 1 }",
+        // A closure, with the names its body may capture.
+        "fn q(y: u64) -> u64 { let f = |x: u64| { let z = x; z + y }; f(2) }",
     ];
     for source in sources {
         let module = vesper::parser::parse(source).module;
@@ -197,6 +199,11 @@ fn typing_input_matches_rust() {
     assert!(matched > declined);
     assert!(declined <= MAX_DECLINED, "{declined} declined");
 }
+
+/// The functions core typing checks over the Vesper input. The Rust input
+/// of the checked world checks more: it carries the inferred results and
+/// handler effects.
+const MIN_CHECKED: usize = 950;
 
 #[test]
 fn typing_over_vesper_input_matches_rust() {
@@ -256,5 +263,5 @@ fn typing_over_vesper_input_matches_rust() {
          checked (over the Rust input {over_rust})"
     );
     assert_eq!(bad, 0);
-    assert!(over_vesper > 0);
+    assert!(over_vesper >= MIN_CHECKED, "{over_vesper} checked");
 }
