@@ -374,10 +374,10 @@ pub fn cyclic_blocks(f: &crate::ir::FunctionIr) -> BTreeSet<usize> {
 fn nested_calls<'a>(
     program: &'a crate::ir::Program,
     f: &'a crate::ir::FunctionIr,
-    out: &mut Vec<&'a crate::ir::Op>,
+    out: &mut Vec<&'a crate::ir::Instruction>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
-        handle_calls(program, &inst.op, out);
+        handle_calls(program, inst, out);
     }
 }
 /// The calls of the nested graphs of `op` when it is an `Op::Handle`: its
@@ -386,10 +386,10 @@ fn nested_calls<'a>(
 /// graph's calls as `graph_calls` lists them.
 fn handle_calls<'a>(
     program: &'a crate::ir::Program,
-    op: &'a crate::ir::Op,
-    out: &mut Vec<&'a crate::ir::Op>,
+    inst: &'a crate::ir::Instruction,
+    out: &mut Vec<&'a crate::ir::Instruction>,
 ) {
-    if let crate::ir::Op::Handle { expr, .. } = op
+    if let crate::ir::Op::Handle { expr, .. } = &inst.op
         && let ExprKind::Handle { body, ret, ops, .. } = &expr.kind
     {
         let nested = std::iter::once(crate::ir::nested_name("handler_body", &body.span))
@@ -414,12 +414,12 @@ fn handle_calls<'a>(
 fn graph_calls<'a>(
     program: &'a crate::ir::Program,
     f: &'a crate::ir::FunctionIr,
-    out: &mut Vec<&'a crate::ir::Op>,
+    out: &mut Vec<&'a crate::ir::Instruction>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
         match &inst.op {
-            op @ crate::ir::Op::Call { .. } => out.push(op),
-            op => handle_calls(program, op, out),
+            crate::ir::Op::Call { .. } => out.push(inst),
+            _ => handle_calls(program, inst, out),
         }
     }
 }
@@ -4174,9 +4174,11 @@ impl<M: Module> Codegen<'_, '_, M> {
     }
     /// The callee of an `Op::Call` that `call_function_into` lowers to one
     /// `call` of an imported function and nothing else (part 6b of the
-    /// body hook, #2094): a compiled-once, pure, non-generic function of
-    /// scalar `in` parameters (or `inout` scalars borrowed from whole
-    /// locals, #2563) and a scalar result, with no status word,
+    /// body hook, #2094): a compiled-once function (a generic one at its
+    /// instance, #2715) whose effects are capability or foreign-library
+    /// effects only (`capability_only`, #2751), of scalar `in` parameters
+    /// (or `inout` scalars borrowed from whole locals, #2563, or `in` string
+    /// and slice views, #2751) and a scalar result, with no status word,
     /// register result, caller slot or trace flag, not a reserved builtin,
     /// constant table or `dyn` stub. A `fail_only` callee (#2425) takes a
     /// failure record after its arguments: its word carries
@@ -4188,23 +4190,13 @@ impl<M: Module> Codegen<'_, '_, M> {
         callee: &str,
         args: &[crate::ir::Argument],
         capability: Option<&str>,
-        types: &[Type],
+        span: &crate::ast::Span,
         locals: &BTreeMap<String, Type>,
     ) -> Option<u64> {
         let source = self.world.functions.get(callee)?;
         let fails = fail_only(self.world, source);
-        // A callee whose row holds only foreign-library effects (`Ffi[Lib]`,
-        // #2751) is compiled once like a pure one (`capability_only`): its
-        // operations are direct native calls that need no evidence.
-        let foreign = source
-            .effects
-            .instances
-            .iter()
-            .all(|e| crate::ffi_lowering::is_foreign_effect(&e.name));
         if capability.is_some()
-            || !types.is_empty()
-            || !source.generics.is_empty()
-            || (!source.effects.instances.is_empty() && !fails && !foreign)
+            || (!capability_only(source) && !fails)
             || source.effects.tail.is_some()
             || callee == crate::ffi_lowering::types::PINNED_ADDRESS
             || callee == crate::integer_widths::MUL_WIDE
@@ -4237,6 +4229,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         // A `ChunkSeq` passes and returns as its handle word (#2653).
         let handle_type = |t: &Type| crate::seq::is_seq_type(&crate::numeric::default_type(t));
+        // A string or slice view passes `in` as the address of its
+        // header (#2751).
+        let view_type = |t: &Type| crate::strings::is_text(t) || crate::seq::is_slice_type(t);
         let scalar_type = |t: &Type| {
             !crate::seq::is_seq_type(t)
                 && !crate::seq::is_slice_type(t)
@@ -4245,11 +4240,24 @@ impl<M: Module> Codegen<'_, '_, M> {
                 && Layout::of(self.world, t).is_ok_and(|l| !l.aggregate())
                 && scalar(t, &[]).is_ok()
         };
-        let f = concrete(self.world, callee, &BTreeMap::new()).ok()?;
+        // A generic callee (#2715) is its instance at the call site's type
+        // arguments under the caller's own substitution, as
+        // `call_function_into` names it (`call_vars`).
+        // A `dyn` function's one erased instance is left to the walk.
+        let site = Expr {
+            kind: ExprKind::Tuple(vec![]),
+            span: span.clone(),
+        };
+        let vars = call_vars(self.world, &site, &self.generic_vars);
+        if vars.len() != source.generics.len() || self.world.dyn_objects.params.contains_key(callee)
+        {
+            return None;
+        }
+        let f = concrete(self.world, callee, &vars).ok()?;
         // A small enum result the callee returns as words in registers
         // (#2581): `aggregates::enum_shape`'s words, as many as its ABI
         // returns.
-        let key = instance_key(callee, &BTreeMap::new());
+        let key = instance_key(callee, &vars);
         let words_result =
             aggregates::enum_shape(self.world, &crate::numeric::default_type(&f.result))
                 .is_some_and(|shape| {
@@ -4264,15 +4272,28 @@ impl<M: Module> Codegen<'_, '_, M> {
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
             && aggregates::plain_data(self.world, &result_type);
+        // A struct or enum passed `in` by value (#2841, such as the
+        // `Option[T]` that `Option::unwrap_or` hands on to the free
+        // `unwrap_or` when the inliner keeps the call): the call passes the
+        // address of the argument's value (`call_function_into`).
+        let in_aggregate = |p: &Param| {
+            p.pass == Pass::In
+                && !crate::seq::is_seq_type(&p.ty)
+                && !crate::seq::is_slice_type(&p.ty)
+                && !contains_function(self.world, &p.ty)
+                && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
+                && aggregates::plain_data(self.world, &p.ty)
+        };
         if specialized_function(self.world, &f)
             || fail_only(self.world, &f) != fails
             || crate::fip::uses_caller_slot(self.world, &f)
             || function_value_instance(self.world, source)
             || !(scalar_type(&f.result) || handle_type(&f.result) || words_result || sret_result)
-            || !f
-                .params
-                .iter()
-                .all(|p| scalar_type(&p.ty) || (p.pass == Pass::In && handle_type(&p.ty)))
+            || !f.params.iter().all(|p| {
+                scalar_type(&p.ty)
+                    || in_aggregate(p)
+                    || (p.pass == Pass::In && (handle_type(&p.ty) || view_type(&p.ty)))
+            })
         {
             return None;
         }
@@ -4403,23 +4424,28 @@ impl<M: Module> Codegen<'_, '_, M> {
             .blocks
             .iter()
             .flat_map(|b| &b.instructions)
-            .map(|inst| &inst.op)
-            .filter(|op| matches!(op, crate::ir::Op::Call { .. }))
+            .filter(|inst| matches!(inst.op, crate::ir::Op::Call { .. }))
             .collect::<Vec<_>>();
         let own = graph_ops.len();
         nested_calls(self.program, body, &mut graph_ops);
         let nested = graph_ops.len() - own;
         let calls = graph_ops
             .into_iter()
-            .filter_map(|op| match op {
+            .filter_map(|inst| match &inst.op {
                 crate::ir::Op::Call {
                     callee,
                     args,
                     capability,
-                    types,
+                    ..
                 } => Some(
-                    self.plain_call(callee, args, capability.as_deref(), types, &body.locals)
-                        .unwrap_or(crate::codegen_swap::body::NO_CALLEE),
+                    self.plain_call(
+                        callee,
+                        args,
+                        capability.as_deref(),
+                        &inst.span,
+                        &body.locals,
+                    )
+                    .unwrap_or(crate::codegen_swap::body::NO_CALLEE),
                 ),
                 _ => None,
             })
