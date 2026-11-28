@@ -137,6 +137,8 @@ fn small_sources_match_rust() {
         "enum E { A, B(u8) } fn h(e: E) -> u8 { match e { E::A => 0, E::B(v) => v } }",
         "effect Log { fn log(x: u64) -> u64; } fn k() -> u64 eff [Log] { Log::log(1) + 2 }",
         "fn m() -> u64 { let mut s: u64 = 0; for i in 0..10 { s += i; } s }",
+        // A variant named like a builtin trait is no path call of it.
+        "enum K { Hash, Lru } fn n(k: K) -> u64 { match k { K::Hash => 1, K::Lru => 2 } }",
         // An escape outside a string literal spells nothing.
         "// a \\u0045q:: escape\nfn p() -> u64 { 1 }",
     ];
@@ -166,7 +168,7 @@ fn elaborated_sources_decline() {
 /// The corpus files the package declines (the checker elaborates them
 /// first): bounded generics, traits and conformances, `dyn`, the trace and
 /// tensor preludes.
-const MAX_DECLINED: usize = 25;
+const MAX_DECLINED: usize = 22;
 
 #[test]
 fn typing_input_matches_rust() {
