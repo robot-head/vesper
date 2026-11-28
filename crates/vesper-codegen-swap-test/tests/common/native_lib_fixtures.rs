@@ -135,6 +135,23 @@ pub fn early(n: u64, x: u64, y: u64) -> u64 {
     acc
 }",
     ),
+    // Results built in place (#2843): constructors and calls that
+    // `aggregates::plan` builds in the result, through a branch's join,
+    // for a register result (`Pair`) and an `sret` one (`Quad`). (A call
+    // to a callee with a register result has no call word yet.)
+    (
+        "homes",
+        "pub copy struct Pair { a: u64, b: u64 }
+pub copy struct Quad { a: u64, b: u64, c: u64, d: u64 }
+fn quad_of(x: u64, n: u64) -> Quad {
+    if n == 0 { Quad { a: x, b: 1, c: 2, d: wrapping_add(x, 9) } } else { quad_of(x ^ n, wrapping_sub(n, 1)) }
+}
+pub fn pair(x: u64, n: u64) -> Pair {
+    if n == 0 { Pair { a: x, b: wrapping_mul(x, 3) } } else { Pair { a: n, b: x ^ n } }
+}
+pub fn quad(x: u64, n: u64) -> Quad { quad_of(x, n) }
+pub fn checked(a: u64, b: u64) -> Pair eff [Fail[ArithOverflow]] { Pair { a: a + b, b: b } }",
+    ),
     // v2 libraries: the runtime entry points next to the functions, and
     // the drop glue of a handle type.
     (
@@ -200,6 +217,13 @@ pub fn top_u64(x: u64, some: bool, k: u64) -> u64 {
     let o: Option[u64] = if some { Option::Some(x) } else { Option::None };
     hand_on(o, 5, k)
 }",
+    ),
+    (
+        "generic_callees",
+        "fn inner[T: mod copy](x: T) -> T { x }
+fn outer[T: mod copy](x: T, k: i64) -> T { if k > 0 { inner(x) } else { x } }
+pub fn chain(x: u64, k: i64) -> u64 { outer(x, k) }
+pub fn chain_f64(x: f64, k: i64) -> f64 { outer(x, k) }",
     ),
     (
         "generic_callees",

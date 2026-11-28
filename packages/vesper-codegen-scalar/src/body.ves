@@ -40,20 +40,20 @@ use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
-use @vesper/codegen-aggregates::{short_name};
+use @vesper/codegen-aggregates::{AT_ENTRY, short_name, type_needs_drop};
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use super::{
     CONV_NARROW, FOP_ABS, FOP_CEIL, FOP_FLOOR, FOP_FMA, FOP_FROM_BITS_F32, FOP_FROM_BITS_F64,
     FOP_MAX, FOP_MIN, FOP_NEAREST_F32, FOP_NEAREST_F64, FOP_ROUND, FOP_SAT_BASE, FOP_SQRT,
-    FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get,
+    FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get, kind_bits,
     kind_unsigned
 };
 use super::blocks::{layout};
 use super::refusals::{
-    WHY_CAPTURES, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE,
-    WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TERMINATOR, WHY_TRAILER, WHY_VALUE_LANE,
-    why_of
+    WHY_CAPTURES, WHY_DROP_SLOTS, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT,
+    WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TERMINATOR,
+    WHY_TRAILER, WHY_VALUE_LANE, why_of
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -88,9 +88,19 @@ pub const INST_READ: u64 = 2;
 // A read of a drop slot moved out (`Op::Read` by value, #2653): as
 // `INST_READ`, then the slot is left empty (`seq_drop_moved`).
 pub const INST_READ_MOVED: u64 = 82;
+// A temporary sequence dropped after the instruction before it
+// (`drop_temporaries`, #2653): the words of an instruction with no
+// operands whose `dest` is the temporary's value.
+pub const INST_DROP_TEMP: u64 = 83;
+// The plan header's runtime word (after the returned words): the body
+// frees sequences, so an object's runtime must be defined before the
+// first free.
+pub const RUNTIME_FREES: u64 = 4;
 // A local's kind word bit: the local is a sequence drop slot
 // (`fip::seq_drop_plan`), freed when it is bound again and at each return.
 pub const DROP_SLOT: u64 = 262144;
+// The words of each entry of `Gen::temps`: block, instruction, value.
+const TEMP_WORDS: u64 = 3;
 pub const INST_BIND: u64 = 3;
 pub const INST_WRITE: u64 = 4;
 pub const INST_CALL: u64 = 5;
@@ -193,6 +203,24 @@ const SEQ_SET: u64 = 35;
 const SEQ_PUSH: u64 = 36;
 // `ChunkSeq::new`: the shared empty header (`seq_empty_header`).
 const SEQ_NEW: u64 = 37;
+// A `ChunkSeq`'s `resize` (`SEQ_RESIZE_CMP`, `SEQ_RESIZE_SHRINK`, then
+// `seq_reserve_then` with `SEQ_RESIZE_GROW_TAIL`): the element's stride
+// and `seq_elem_desc` flags and type code, then the receiver's local.
+const SEQ_RESIZE: u64 = 38;
+// A `ChunkSeq`'s `extend` from a slice or a sequence (`seq_reserve_then`
+// with `SEQ_EXTEND_TAIL`): the element's stride, the receiver's local,
+// then whether the source is a sequence.
+const SEQ_EXTEND: u64 = 39;
+// `seq_elem_desc`'s flag bits and the shift of its integer bit count.
+const ELEM_SIGNED: u64 = 2;
+const ELEM_F64: u64 = 16;
+const ELEM_BITS_SHIFT: u64 = 8;
+// `codegen_swap::ty_code` of the one-word scalar lanes.
+const TY_CODE_I8: u64 = 1;
+const TY_CODE_I16: u64 = 2;
+const TY_CODE_I32: u64 = 3;
+const TY_CODE_I64: u64 = 4;
+const TY_CODE_F64: u64 = 7;
 // The plan's runtime word: the body grows a sequence, or reads the
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
@@ -645,8 +673,9 @@ impl Gen {
     }
 
     // An enum kept in memory (#2654) whose variants' fields are register
-    // scalars or products of them: its register holds a pointer to its
-    // storage, as a product's does.
+    // scalars, enums kept in memory, or products whose own aggregate fields
+    // are such products or enums (tcp's `Option[RstSpec]`, #2873): its
+    // register holds a pointer to its storage, as a product's does.
     fn body_enum_layout_ok(inout self, l: u32) -> bool {
         let node = self.layouts.node(l);
         for k in 0..widen_u64(node.n) {
@@ -661,9 +690,7 @@ impl Gen {
                         // #2657), copied by words like a product.
                         self.body_enum_layout_ok(field.layout)
                     } else {
-                        kind == L_PRODUCT
-                            && self.body_product_layout_ok(field.layout)
-                            && self.body_plain_product(field.ty)
+                        kind == L_PRODUCT && self.body_product_layout_ok(field.layout)
                     }
                 } else {
                     self.body_register(field.ty)
@@ -2610,9 +2637,12 @@ impl Gen {
         let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut kind = INST_PLANNED;
         let mut extra: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        if i.op == Op::Const || i.op == Op::Unit || i.op == Op::Loop {
+        // An empty tuple `()` is the unit value, as `Codegen::data_into`
+        // makes of a layout with no words (bbr `ack_check`, #2873).
+        let unit = i.op == Op::Unit || (i.op == Op::Tuple && self.program.op(i.a) == 0);
+        if i.op == Op::Const || unit || i.op == Op::Loop {
             if planned == NONE64 {
-                if i.op == Op::Unit || i.op == Op::Loop {
+                if unit || i.op == Op::Loop {
                     kind = INST_ICONST;
                     extra.push(0);
                 } else if i.op != Op::Const {
@@ -3059,6 +3089,7 @@ impl Gen {
                 && kind != INST_READ
                 && kind != INST_READ_COPY
                 && kind != INST_CALL
+                && kind != INST_FOREIGN
                 && kind != INST_TABLE
                 && kind != INST_PAIR
                 && kind != INST_INDEX
@@ -3269,6 +3300,40 @@ impl Gen {
             extra.push(stride);
             extra.push(self.body_kind(elem));
             extra.push(l);
+            return true;
+        }
+        if chunk && n == 3 && label == ops_s.seq_resize {
+            let (stride, lane) = self.body_elem(receiver);
+            let l = self.body_receiver_local(in h, i);
+            if stride == 0 || l == NONE64 {
+                return false;
+            }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let (flags, ty) = self.body_elem_desc(elem, stride, lane);
+            extra.push(SEQ_RESIZE);
+            extra.push(stride);
+            extra.push(flags);
+            extra.push(ty);
+            extra.push(l);
+            return true;
+        }
+        if chunk && n == 2 && label == ops_s.seq_extend {
+            let (stride, lane) = self.body_elem(receiver);
+            let l = self.body_receiver_local(in h, i);
+            let source = default_type(
+                inout self.ctx.types,
+                n32(u64_at(in h.vty, u64_at(in ops, 1)))
+            );
+            let sn = self.ctx.types.node(source);
+            let from_seq = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.chunk_seq;
+            let from_slice = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.slice;
+            if stride == 0 || l == NONE64 || !(from_seq || from_slice) {
+                return false;
+            }
+            extra.push(SEQ_EXTEND);
+            extra.push(stride);
+            extra.push(l);
+            extra.push(if from_seq { 1 } else { 0 });
             return true;
         }
         let get = (slice && label == ops_s.seq_slice_get) || (chunk && label == ops_s.seq_get);
@@ -3818,6 +3883,61 @@ impl Gen {
         true
     }
 
+    // The temporaries function `fi` drops (`fip::temporary_drops` of its
+    // rewritten graph, #2653) as (block, instruction, value index) words
+    // in `self.temps`: sequences of scalars dropped after an instruction
+    // that does not diverge. False when one is any other value that frees
+    // memory, or is dropped at a block's entry. Without the facts the
+    // temporaries are not known; the walk's request then has none.
+    fn body_temporaries(inout self, fi: u64, in h: Header) -> bool {
+        self.temps = ChunkSeq::new[u64]();
+        if !self.enums.has_temporaries() {
+            return true;
+        }
+        let f = self.program.function(fi);
+        for k in 0..self.enums.temporaries(fi) {
+            let (bi, ii, v) = self.enums.temporary(fi, k);
+            let index = self.body_value(in h, v);
+            if index == NONE64 {
+                return false;
+            }
+            let t = n32(u64_at(in h.vty, index));
+            if !type_needs_drop(inout self.ctx, t) {
+                continue;
+            }
+            if ii == AT_ENTRY || !self.body_seq_type(t) {
+                return false;
+            }
+            let seq = default_type(inout self.ctx.types, t);
+            if !self.body_register(self.ctx.types.arg(seq, 0)) {
+                return false;
+            }
+            let row = self.program.block(add(f.b0, bi));
+            if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
+                continue;
+            }
+            self.temps.push(bi);
+            self.temps.push(ii);
+            self.temps.push(index);
+        }
+        true
+    }
+
+    // How many temporaries are dropped in block `bi` (after instruction
+    // `ii`, or anywhere in it for NONE64).
+    fn body_temps_in(in self, bi: u64, ii: u64) -> u64 {
+        let mut n: u64 = 0;
+        for k in 0..self.temps.len() / TEMP_WORDS {
+            let at = wrapping_mul(k, TEMP_WORDS);
+            if u64_at(in self.temps, at) == bi
+                && (ii == NONE64 || u64_at(in self.temps, inc(at)) == ii)
+            {
+                n = inc(n);
+            }
+        }
+        n
+    }
+
     // `DROP_SLOT` when local `name` is one of the function's drop slots.
     fn body_drop_bit(in self, name: u64) -> u64 {
         for k in 0..self.drops.len() {
@@ -3916,7 +4036,10 @@ impl Gen {
                 if pool.kind != POOL_SEQ {
                     continue;
                 }
-                if pool.label == self.ops.seq_push {
+                if pool.label == self.ops.seq_push
+                    || pool.label == self.ops.seq_resize
+                    || pool.label == self.ops.seq_extend
+                {
                     uses = uses | RUNTIME_GROWS;
                 } else if pool.label == self.ops.seq_new {
                     uses = uses | RUNTIME_EMPTY_HEADER;
@@ -3924,6 +4047,33 @@ impl Gen {
             }
         }
         uses
+    }
+
+    // `seq_elem_desc` of one-word element `elem` of `stride` bytes on
+    // `lane`: its flags (signedness and integer bits, or an `f64`) and
+    // `ty_code` of its scalar.
+    fn body_elem_desc(in self, elem: u32, stride: u64, lane: u64) -> (u64, u64) {
+        if lane == LANE_F64 {
+            return (ELEM_F64, TY_CODE_F64);
+        }
+        let kind = self.kind_of(elem);
+        let mut flags: u64 = 0;
+        if kind != 0 {
+            if !kind_unsigned(kind) {
+                flags = flags | ELEM_SIGNED;
+            }
+            flags = flags | (kind_bits(kind) << ELEM_BITS_SHIFT);
+        }
+        let ty = if stride == STRIDE_BYTE {
+            TY_CODE_I8
+        } else if stride == STRIDE_HALF {
+            TY_CODE_I16
+        } else if stride == STRIDE_QUARTER {
+            TY_CODE_I32
+        } else {
+            TY_CODE_I64
+        };
+        (flags, ty)
     }
 
     // Whether `t` is a `ChunkSeq[T]` (#2750).
@@ -4326,7 +4476,7 @@ impl Gen {
         for k in 0..l.order.len() {
             let bi = u64_at(in l.order, k);
             let row = self.program.block(add(f.b0, bi));
-            block_words.push(row.ic);
+            block_words.push(add(row.ic, self.body_temps_in(bi, NONE64)));
             for ii in 0..row.ic {
                 let x = add(row.i0, ii);
                 let off = wrapping_sub(x, first);
@@ -4353,6 +4503,17 @@ impl Gen {
                         self.why = why_of(WHY_INST_ARM, widen_u64(inst.op));
                     }
                     return false;
+                }
+                // The temporaries the walk drops after it.
+                for k in 0..self.temps.len() / TEMP_WORDS {
+                    let at = wrapping_mul(k, TEMP_WORDS);
+                    if u64_at(in self.temps, at) == bi && u64_at(in self.temps, inc(at)) == ii {
+                        block_words.push(INST_DROP_TEMP);
+                        block_words.push(u64_at(in self.temps, add(at, 2)));
+                        block_words.push(0);
+                        block_words.push(NONE64);
+                        block_words.push(0);
+                    }
                 }
             }
             if !self.body_terminator(in h, f, bi, inout block_words) {
@@ -4392,9 +4553,13 @@ impl Gen {
         let mut graph_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if !self.body_drop_slots(f, in h, inout slots) {
+            self.why = why_of(WHY_DROP_SLOTS, 0);
             return;
         }
         self.drops = slots;
+        if !self.body_temporaries(fi, in h) {
+            return;
+        }
         // `ir_graph_at`'s locals, in name order: a parameter has its
         // variable; every other local gets a zeroed one. Each has its kind.
         let homed = self.body_homed(f);
@@ -4493,10 +4658,15 @@ impl Gen {
         // The words a small enum result is returned as (#2581), 0 for any
         // other result: the request's frame must agree.
         o.push(self.enums.returns(fi));
-        // What of the sequence runtime the body uses (#2750): an AOT
-        // build without the runtime yet leaves the body to the walk, which
-        // defines it.
-        o.push(self.body_runtime(f));
+        // What of the sequence runtime the body uses: what it grows (#2750),
+        // and whether it frees sequences (#2653).
+        o.push(
+            self.body_runtime(f) | if self.drops.len() != 0 || self.temps.len() != 0 {
+                RUNTIME_FREES
+            } else {
+                0
+            }
+        );
         o.extend(in graph_words.as_slice());
         o.extend(in block_words.as_slice());
         out.push(fi);

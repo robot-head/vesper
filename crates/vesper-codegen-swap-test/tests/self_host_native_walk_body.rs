@@ -3006,6 +3006,8 @@ const FFI_VSYS: &str = r#"sys library Probe (
     fn probe_len(nocapture in b: CSlice[u8]) -> ForeignVal[u64];
     fn probe_fill(nocapture inout b: CSlice[u8], x: u8) -> ForeignVal[Unit];
     fn probe_words(nocapture in w: CSlice[u32], n: u64) -> ForeignVal[u32];
+    callback Step(a: u64, b: u32) -> ForeignVal[u64];
+    fn probe_step() -> ForeignVal[Option[Step]];
 }
 "#;
 
@@ -3052,7 +3054,26 @@ fn words(in w: Slice[u32], n: u64) -> u32 eff [Ffi[Probe]] {
 fn fill(inout b: Slice[u8]) eff [Ffi[Probe]] {
     Probe::probe_fill(inout b, 7);
 }
+fn opened() -> bool eff [Ffi[Probe]] {
+    match Probe::probe_new() {
+        Some(c) => {
+            Probe::probe_free(c);
+            true
+        },
+        None => false,
+    }
+}
+fn stepped(f: Step, a: u64) -> u64 eff [Ffi[Probe]] {
+    Probe::Step(f, a, 3)
+}
+fn step_once(a: u64) -> u64 eff [Ffi[Probe]] {
+    match Probe::probe_step() {
+        Some(f) => stepped(f, a),
+        None => a,
+    }
+}
 fn main() -> u64 eff [Ffi[Probe]] {
+    let _st = step_once(9);
     let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
     v.push(1);
     fill(inout v.as_slice_mut());
@@ -3065,6 +3086,7 @@ fn main() -> u64 eff [Ffi[Probe]] {
     let u = unit(4);
     let v = small(5);
     let w = signed(-6);
+    let _o = opened();
     match Probe::probe_new() {
         Some(c) => {
             let mut c = c;
@@ -3168,10 +3190,11 @@ fn vesper_bodies_with_foreign_calls_match() {
 
 /// `FFI_SOURCE`'s `sum`, `word`, `small`, `signed`, `unit` (foreign calls of
 /// scalars, narrow results and `bool`s), `use_ctx`, `peek` and `close`
-/// (handles lent `inout`, `in` and `sink`) and `twice` (calls of an `Ffi`
-/// function), at both optimizer settings. `main` (an `Option` result)
-/// stays on the walk.
-const MIN_FOREIGN_BODIES: u64 = 26;
+/// (handles lent `inout`, `in` and `sink`), `twice` (calls of an `Ffi`
+/// function), `blen`, `blen_text`, `words` and `fill` (slices) and
+/// `opened` (a nullable handle result) and `stepped` (a call through a
+/// C function pointer), at both optimizer settings.
+const MIN_FOREIGN_BODIES: u64 = 30;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
@@ -3299,6 +3322,17 @@ fn resize_to(inout s: ChunkSeq[u64], n: u64) {
         s.resize(n, 0);
     }
 }
+fn shrink_to(inout s: ChunkSeq[u8], n: u64) -> u64 {
+    s.resize(n, 7);
+    s.len()
+}
+fn append(inout s: ChunkSeq[u64], in xs: Slice[u64]) {
+    s.extend(in xs);
+}
+fn append_seq(inout s: ChunkSeq[u16], in t: ChunkSeq[u16]) -> u64 {
+    s.extend(in t.as_slice());
+    s.len()
+}
 fn set_at(inout s: ChunkSeq[u64], i: u64, x: u64) -> bool {
     s.try_set(i, x)
 }
@@ -3338,9 +3372,16 @@ fn main() -> i64 {
     grow(inout w, 13);
     let g = grow_twice(inout q, 6);
     resize_to(inout w, 6);
+    let mut sb: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let sl = shrink_to(inout sb, 5) ^ shrink_to(inout sb, 2) ^ shrink_to(inout sb, 9);
+    let mut ws: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    append(inout ws, in w.as_slice());
+    append(inout ws, in w.as_slice());
+    let mut hs: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    let hl = append_seq(inout hs, in h) ^ append_seq(inout hs, in h) ^ ws.len() ^ sl;
     let ok = set_at(inout w, 4, 99);
     let lens = count(in w) ^ count_plus(in b, 5) ^ via_slice(in w) ^ inout_len(inout w)
-        ^ relay_len(in w) ^ g ^ (if ok { 1 } else { 0 });
+        ^ relay_len(in w) ^ g ^ hl ^ (if ok { 1 } else { 0 });
     let m = pass_on(41);
     let mut e = fresh();
     grow(inout e, 3);
@@ -3391,12 +3432,18 @@ fn vesper_chunk_seq_bodies_match() {
 
 /// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
-const MIN_CHUNK_SEQ_EMITTED: u64 = 54;
+const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
 
 /// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls, freed
-/// when bound again and at each return, left empty when moved out.
+/// when bound again and at each return, left empty when moved out; and
+/// temporary sequences, freed after the call that borrows them or where
+/// they are discarded.
 const SEQ_DROPS: &str = "
 fn fresh(n: u64) -> ChunkSeq[u64] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
     let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
     s.push(n);
     s.push(wrapping_add(n, 1));
@@ -3434,9 +3481,23 @@ fn unused(n: u64) -> u64 {
     let s: ChunkSeq[u8] = ChunkSeq::new[u8]();
     wrapping_mul(n, 3)
 }
+fn count_of(in s: ChunkSeq[u64]) -> u64 {
+    s.len()
+}
+fn temp_len(n: u64) -> u64 {
+    count_of(in fresh(n))
+}
+fn temp_pair(n: u64) -> u64 {
+    wrapping_add(count_of(in fresh(n)), count_of(in fresh(wrapping_add(n, 1))))
+}
+fn discarded(n: u64) -> u64 {
+    fresh(n);
+    wrapping_add(n, 1)
+}
 fn main() -> i64 {
     let h = handed(4);
-    let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len();
+    let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len()
+        ^ temp_len(2) ^ temp_pair(5) ^ discarded(6);
     handle Fail[RuntimeError] in {
         wrapping_i64(total ^ first_of(11))
     } with {
@@ -3476,9 +3537,8 @@ fn vesper_seq_drop_slots_match() {
 }
 
 /// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
-/// settings, both comparisons of a JIT-running host. Most drop fixtures
-/// pass or return sequences, which plain calls take only from #2786.
-const MIN_SEQ_DROPS_EMITTED: u64 = 4;
+/// settings, both comparisons of a JIT-running host.
+const MIN_SEQ_DROPS_EMITTED: u64 = 22;
 
 /// Generic function instances (#2715), lent with their types substituted:
 /// type parameters at scalar arguments (`i64`, `u8`, `bool`, `f64`) and at
@@ -3889,6 +3949,78 @@ fn vesper_array_elements_match() {
         assert!(
             emitted >= min_emitted,
             "only {emitted} array functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Unit arms and enums whose payload struct has an enum field (#2873): an
+/// arm `Option::None => ()` builds the empty tuple, which is the unit value
+/// (bbr `ack_check`); an `Option[Spec]` whose `Spec` holds an `Option[u32]`
+/// is kept in memory and copied by words like any other payload (tcp's
+/// `Tcb.pending_rst: Option[RstSpec]`).
+const UNIT_AND_NESTED_ENUMS: &str = "
+copy struct Spec {
+    port: u16,
+    seq: u32,
+    ack: Option[u32]
+}
+fn spec_new(seq: u32, has: bool) -> Option[Spec] {
+    if has {
+        Option::Some(Spec { port: 7, seq: seq, ack: Option::Some(seq) })
+    } else {
+        Option::None
+    }
+}
+fn spec_seq(s: Option[Spec]) -> u64 {
+    match s {
+        Option::Some(x) => widen_u64(x.seq),
+        Option::None => 0,
+    }
+}
+fn spec_or(s: Option[Spec], d: Option[Spec]) -> Option[Spec] {
+    match s {
+        Option::Some(x) => Option::Some(x),
+        Option::None => d,
+    }
+}
+fn unit_arm(x: Option[u64]) -> u64 {
+    let mut n: u64 = 1;
+    match x {
+        Option::Some(v) => {
+            n = v;
+        },
+        Option::None => (),
+    }
+    n
+}
+fn main() -> u64 {
+    let a = wrapping_add(spec_seq(spec_new(5, true)), spec_seq(spec_new(1, false)));
+    let b = spec_seq(spec_or(spec_new(0, false), spec_new(9, true)));
+    wrapping_add(wrapping_add(a, b), wrapping_add(unit_arm(Option::Some(3)), unit_arm(Option::None)))
+}
+";
+
+#[test]
+fn vesper_unit_arms_and_nested_enums_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(UNIT_AND_NESTED_ENUMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("unit and nested enums", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "unit and nested enums: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() { 5 } else { 10 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} functions came from Vesper (expected {min_emitted})"
         );
         assert!(total.is_clean(), "{}", total.summary());
     });

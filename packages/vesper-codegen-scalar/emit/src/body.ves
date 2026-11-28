@@ -45,8 +45,8 @@ use @vesper/cranelift::{
     ins_brif, ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz, ins_f32const,
     ins_f64const, ins_fadd, ins_fcmp, ins_fdiv, ins_fmul, ins_fneg, ins_fsub, ins_iadd, ins_icmp,
     ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul, ins_ineg, ins_ireduce, ins_ishl, ins_isub,
-    ins_jump, ins_popcnt, ins_return, ins_sdiv, ins_select, ins_sextend, ins_srem, ins_sshr,
-    ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result, invalid,
+    ins_jump, ins_jump0, ins_popcnt, ins_return, ins_sdiv, ins_select, ins_sextend, ins_srem,
+    ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result, invalid,
     is_invalid, seal_block, set_srcloc, switch_to_block, trap_user, ty_f32, ty_f64, ty_i128, ty_i32,
     ty_i64, ty_i8, use_var, vals1, value_type, create_stack_slot, ins_iadd_imm, ins_load,
     ins_stack_addr, ins_store, module_pointer_type, ins_imul_imm, ins_uload8, ins_uload16,
@@ -55,10 +55,13 @@ use @vesper/cranelift::{
     ins_istore16, ins_istore32, module_get_function, module_jit, module_kind, set_cold_block,
     module_get_data, call_conv_default, declare_function, ext_none, ext_sext, ext_uext,
     linkage_import, linkage_local, module_freestanding, sig_new, sig_param, sig_return,
-    sig_param_ext, sig_return_ext, ty_i16
+    sig_param_ext, sig_return_ext, ty_i16, SigId, import_signature, ins_call_indirect
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
-use @vesper/codegen-seq-emit::common::{runtime_call};
+use @vesper/codegen-seq-emit::bytes::{seq_fill_elems};
+use @vesper/codegen-seq-emit::common::{
+    ElemDesc, NO_VALUE_WORD, runtime_call, seq_move, seq_set_len_if
+};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
     kind_unsigned, narrow_type, operand, planned, temp
@@ -185,7 +188,17 @@ const SEQ_GROW: Str = "vesper_seq_grow";
 // `ChunkSeq::new` (#2750), and the runtime's shared empty header.
 const SEQ_NEW: u64 = 37;
 const SEQ_EMPTY: Str = "vesper_seq_empty";
-// The plan's runtime word (@vesper/codegen-scalar's `body_runtime`).
+// A `ChunkSeq`'s `resize` and `extend` (#2750).
+const SEQ_RESIZE: u64 = 38;
+const SEQ_EXTEND: u64 = 39;
+// What `seq_reserve_then` stores once the room is there (`Tail::form`).
+const TAIL_PUSH: u64 = 0;
+const TAIL_RESIZE: u64 = 1;
+const TAIL_EXTEND: u64 = 2;
+// The plan's runtime word (@vesper/codegen-scalar's `body_runtime`): the
+// body grows a sequence, reads the shared empty header, or frees one
+// (`RUNTIME_FREES`).
+const RUNTIME_GROWS: u64 = 1;
 const RUNTIME_EMPTY_HEADER: u64 = 2;
 // The bits of a literal byte, and the bytes of a literal word.
 const BYTE_BITS: u64 = 8;
@@ -236,6 +249,8 @@ const HANDLER_HOME: u64 = 131072;
 const DROP_SLOT: u64 = 262144;
 // A read of a drop slot moved out (`seq_drop_moved`).
 const INST_READ_MOVED: u64 = 82;
+const INST_DROP_TEMP: u64 = 83;
+const RUNTIME_FREES: u64 = 4;
 // `emit_drop_glue`'s sequence free (src/seq/native.rs).
 const SEQ_FREE: Str = "vesper_seq_free";
 // `dispatch_trap`'s code at the end of a handler's return dispatch.
@@ -468,6 +483,8 @@ const FOREIGN_PARAM_SLICE: u64 = 3;
 const FOREIGN_SOURCE_SLICE_LOCAL: u64 = 5;
 const FOREIGN_SOURCE_SLICE_TEMP: u64 = 6;
 const FOREIGN_RESULT_SCALAR: u64 = 1;
+const FOREIGN_CALL_INDIRECT: u64 = 2;
+const FOREIGN_RESULT_OPTION_HANDLE: u64 = 2;
 const FOREIGN_BITS_MASK: u64 = 255;
 const FOREIGN_SIGNED: u64 = 256;
 const WORD_BYTES_64: u64 = 8;
@@ -504,6 +521,20 @@ fn foreign_ext(scalar: u64) -> u32 {
 }
 
 // A reader over the request's words (0 past the end, as `call_arg`).
+// What `seq_reserve_then` stores once there is room (`Body::tail`): a
+// pushed element, a `resize` fill or an `extend` move. `len` is the old
+// length and `to` the new one; `source` is the moved view.
+copy struct Tail {
+    form: u64,
+    len: Value,
+    to: Value,
+    value: Value,
+    stride: u64,
+    kind: u64,
+    desc: ElemDesc,
+    source: (Value, Value, Value),
+}
+
 struct Words {
     args: ChunkSeq[u64],
     at: u64,
@@ -1140,28 +1171,25 @@ impl Body {
     // `emit_drop_glue` of its handle, which tests it again and calls
     // `vesper_seq_free`.
     fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) eff [Ffi[Cranelift]] {
-        // `seq_ensure_runtime_if_hosted`: the object's runtime, defined
-        // where the walk defines it, before its first free.
-        if module_kind(in m) != module_jit() && !has_runtime(inout m) {
-            let _ = define_seq_runtime(inout m, in self.runtime.as_slice());
-        }
+        self.ensure_runtime(inout b, inout m);
         let value = self.use_local(inout b, local);
         let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
         let free = create_block(inout b);
         let done = create_block(inout b);
         ins_brif0(inout b, present, free, done);
         switch_to_block(inout b, free);
-        let held = ins_icmp_imm(inout b, cc_ne(), value, 0);
-        let drop = create_block(inout b);
-        let dropped = create_block(inout b);
-        ins_brif0(inout b, held, drop, dropped);
-        switch_to_block(inout b, drop);
-        seq_runtime_call(inout b, inout m, in SEQ_FREE, value);
+        seq_free(inout b, inout m, value);
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        ins_jump(inout b, dropped, in no_args.as_slice());
-        switch_to_block(inout b, dropped);
         ins_jump(inout b, done, in no_args.as_slice());
         switch_to_block(inout b, done);
+    }
+
+    // `seq_ensure_runtime_if_hosted`: the object's runtime, defined where
+    // the walk defines it, before its first free.
+    fn ensure_runtime(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
+        if module_kind(in m) != module_jit() && !has_runtime(inout m) {
+            let _ = define_seq_runtime(inout m, in self.runtime.as_slice());
+        }
     }
 
     // `seq_drop_exit` of the function's own graph: every drop slot freed,
@@ -1484,6 +1512,10 @@ impl Body {
             temps.push(temp(inout b, self.value(at64(in ops, k))).id);
         }
         let sig = sig_new(inout m, call_conv_default());
+        // A callback type's call: its first argument's handle word is the
+        // pointer called, not a C argument.
+        let indirect = w.next() == FOREIGN_CALL_INDIRECT;
+        let mut pointer = Value { id: invalid() };
         let nargs = w.next();
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut ti: u64 = 0;
@@ -1583,6 +1615,8 @@ impl Body {
                 sig_param_ext(inout m, sig, ty_i64(), ext_none());
                 args.push(view.id);
                 args.push(len.id);
+            } else if form == FOREIGN_PARAM_HANDLE && indirect && k == 0 {
+                pointer = value;
             } else if form == FOREIGN_PARAM_HANDLE {
                 // `ParameterType::Handle`: the word, as a C pointer.
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
@@ -1603,13 +1637,31 @@ impl Body {
             }
         }
         let result = w.next();
+        if result == FOREIGN_RESULT_OPTION_HANDLE {
+            // `ValueType::Handle { nullable: true }`: the word, as a C
+            // pointer, then `Some(handle)` when it is not `NULL`, else
+            // `None`, in fresh zeroed storage.
+            let size = w.next();
+            let some = w.next();
+            let offset = w.next();
+            let none = w.next();
+            sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
+            self.foreign_call(inout b, inout m, in name, sig, indirect, pointer, in args);
+            let word = inst_result(inout b, 0);
+            let present = ins_icmp_imm(inout b, cc_ne(), word, 0);
+            let ptr = self.zeroed(inout b, in m, size);
+            let some_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(some));
+            let none_tag = ins_iconst(inout b, ty_i64(), wrapping_i64(none));
+            let tag = ins_select(inout b, present, some_tag, none_tag);
+            ins_store(inout b, PLAIN, tag, ptr, 0);
+            ins_store(inout b, PLAIN, word, ptr, wrapping_i32(offset));
+            return ptr;
+        }
         let scalar = w.next();
         if result == FOREIGN_RESULT_SCALAR {
             sig_return_ext(inout m, sig, foreign_carrier(scalar), foreign_ext(scalar));
         }
-        let callee = declare_function(inout m, in name.as_slice(), linkage_import(), sig);
-        let fun = import_function(inout b, inout m, callee);
-        let _ = ins_call(inout b, fun, in args.as_slice());
+        self.foreign_call(inout b, inout m, in name, sig, indirect, pointer, in args);
         if result == FOREIGN_RESULT_SCALAR {
             let raw = inst_result(inout b, 0);
             if foreign_bits(scalar) == WORD_BITS {
@@ -1624,13 +1676,32 @@ impl Body {
         }
     }
 
+    // The call of a foreign operation under C signature `sig`: through
+    // `pointer` (`Callee::Indirect`), or of the imported symbol `name`
+    // (`foreign_import`).
+    fn foreign_call(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        in name: ChunkSeq[u8],
+        sig: SigId,
+        indirect: bool,
+        pointer: Value,
+        in args: ChunkSeq[u32]
+    ) eff [Ffi[Cranelift]] {
+        if indirect {
+            let sig_ref = import_signature(inout b, in m, sig);
+            let _ = ins_call_indirect(inout b, sig_ref, pointer, in args.as_slice());
+        } else {
+            let callee = declare_function(inout m, in name.as_slice(), linkage_import(), sig);
+            let fun = import_function(inout b, inout m, callee);
+            let _ = ins_call(inout b, fun, in args.as_slice());
+        }
+    }
+
     // A zeroed word's address (`Codegen::alloc` of a word, on either path).
     fn zeroed_word(inout self, inout b: Builder, in m: Module) -> Value eff [Ffi[Cranelift]] {
-        let slot = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
-        let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-        let zero = ins_iconst(inout b, ty_i64(), 0);
-        ins_store(inout b, PLAIN, zero, ptr, 0);
-        ptr
+        self.zeroed(inout b, in m, widen_u64(WORD_BYTES))
     }
 
     // A struct's own storage, of at least a word: `Codegen::alloc_uninit`
@@ -1642,6 +1713,21 @@ impl Body {
         in m: Module,
         size: u64
     ) -> Value eff [Ffi[Cranelift]] {
+        if !self.optimize {
+            return self.zeroed(inout b, in m, size);
+        }
+        let bytes = if size < widen_u64(WORD_BYTES) {
+            WORD_BYTES
+        } else {
+            wrapping_u32(size)
+        };
+        let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
+        ins_stack_addr(inout b, module_pointer_type(in m), slot, 0)
+    }
+
+    // Storage of at least a word, zeroed a word at a time on either path
+    // (`Codegen::alloc`).
+    fn zeroed(inout self, inout b: Builder, in m: Module, size: u64) -> Value eff [Ffi[Cranelift]] {
         let bytes = if size < widen_u64(WORD_BYTES) {
             WORD_BYTES
         } else {
@@ -1649,16 +1735,14 @@ impl Body {
         };
         let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
         let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-        if !self.optimize {
-            let mut offset: u32 = 0;
-            loop {
-                if offset >= bytes {
-                    break;
-                }
-                let zero = ins_iconst(inout b, ty_i64(), 0);
-                ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
-                offset = wrapping_add(offset, WORD_BYTES);
+        let mut offset: u32 = 0;
+        loop {
+            if offset >= bytes {
+                break;
             }
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
+            offset = wrapping_add(offset, WORD_BYTES);
         }
         ptr
     }
@@ -2182,6 +2266,12 @@ impl Body {
         if form == SEQ_PUSH {
             return self.seq_push(inout b, inout m, inout w, x, y);
         }
+        if form == SEQ_RESIZE {
+            return self.seq_resize(inout b, inout m, inout w, x, y, z);
+        }
+        if form == SEQ_EXTEND {
+            return self.seq_extend(inout b, inout m, inout w, x, y);
+        }
         if form == SEQ_TRY_SET {
             return self.seq_try_set(inout b, inout m, inout w, x, y, z);
         }
@@ -2561,29 +2651,163 @@ impl Body {
         let local = w.next();
         let len = self.seq_word(inout b, x, HEADER_LEN);
         let next = ins_iadd_imm(inout b, len, 1);
+        let t = Tail {
+            form: TAIL_PUSH,
+            len: len,
+            to: next,
+            value: y,
+            stride: stride,
+            kind: kind,
+            desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+            source: (x, x, x),
+        };
+        self.reserve_then(inout b, inout m, x, next, local, t);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `resize` (the walk's hosted path): a shorter length stored at once,
+    // a longer one filled with `v` once `seq_reserve_then` has the room.
+    fn seq_resize(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        n: Value,
+        v: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let stride = w.next();
+        let flags = w.next();
+        let ty = w.next();
+        let local = w.next();
+        let len = self.seq_word(inout b, x, HEADER_LEN);
+        let longer = ins_icmp(inout b, cc_ugt(), n, len);
+        let grow = create_block(inout b);
+        let shrink = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, longer, grow, shrink);
+        switch_to_block(inout b, shrink);
+        let shorter = ins_icmp(inout b, cc_ult(), n, len);
+        seq_set_len_if(inout b, x, shorter, n);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, grow);
+        let t = Tail {
+            form: TAIL_RESIZE,
+            len: len,
+            to: n,
+            value: v,
+            stride: stride,
+            kind: 0,
+            desc: ElemDesc { flags: flags, size_or_ty: ty, stride: wrapping_i64(stride) },
+            source: (x, x, x),
+        };
+        self.reserve_then(inout b, inout m, x, n, local, t);
+        ins_jump0(inout b, done);
+        switch_to_block(inout b, done);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `extend` from a slice or a sequence `y`: its elements moved after
+    // the receiver's once `seq_reserve_then` has the room.
+    fn seq_extend(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let stride = w.next();
+        let local = w.next();
+        let from_seq = w.next() != 0;
+        let source = if from_seq {
+            self.chunk_view(inout b, y)
+        } else {
+            self.seq_view(inout b, y)
+        };
+        let (_, _, slen) = source;
+        let len = self.seq_word(inout b, x, HEADER_LEN);
+        let needed = ins_iadd(inout b, len, slen);
+        let t = Tail {
+            form: TAIL_EXTEND,
+            len: len,
+            to: needed,
+            value: y,
+            stride: stride,
+            kind: 0,
+            desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+            source: source,
+        };
+        self.reserve_then(inout b, inout m, x, needed, local, t);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `seq_reserve_then`: the tail through handle `x` when `needed` fits
+    // its capacity, else (cold) through the handle `vesper_seq_grow`
+    // returns, written back to the receiver's `local` first.
+    fn reserve_then(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        x: Value,
+        needed: Value,
+        local: u64,
+        t: Tail
+    ) eff [Ffi[Cranelift]] {
         let cap = self.seq_word(inout b, x, HEADER_CAP);
-        let fits = ins_icmp(inout b, cc_ule(), next, cap);
+        let fits = ins_icmp(inout b, cc_ule(), needed, cap);
         let fast = create_block(inout b);
         let grow = create_block(inout b);
         let done = create_block(inout b);
-        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_brif0(inout b, fits, fast, grow);
         switch_to_block(inout b, fast);
-        self.push_tail(inout b, x, len, next, y, stride, kind);
-        ins_jump(inout b, done, in none.as_slice());
+        self.tail(inout b, in m, x, t);
+        ins_jump0(inout b, done);
         switch_to_block(inout b, grow);
         set_cold_block(inout b, grow);
-        let sv = ins_iconst(inout b, ty_i64(), wrapping_i64(stride));
+        let sv = ins_iconst(inout b, ty_i64(), wrapping_i64(t.stride));
         let mut rargs: ChunkSeq[u32] = ChunkSeq::new[u32]();
         rargs.push(x.id);
         rargs.push(sv.id);
-        rargs.push(next.id);
+        rargs.push(needed.id);
         let grown = runtime_call(inout b, inout m, in SEQ_GROW, in rargs.as_slice());
         self.write_back(inout b, local, grown);
-        self.push_tail(inout b, grown, len, next, y, stride, kind);
-        ins_jump(inout b, done, in none.as_slice());
+        self.tail(inout b, in m, grown, t);
+        ins_jump0(inout b, done);
         switch_to_block(inout b, done);
-        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // The store `seq_reserve_then` makes through handle `h`.
+    fn tail(inout self, inout b: Builder, in m: Module, h: Value, t: Tail) eff [Ffi[Cranelift]] {
+        if t.form == TAIL_PUSH {
+            self.push_tail(inout b, h, t.len, t.to, t.value, t.stride, t.kind);
+        } else if t.form == TAIL_RESIZE {
+            // `SEQ_RESIZE_GROW_TAIL`
+            let added = ins_isub(inout b, t.to, t.len);
+            seq_fill_elems(
+                inout b,
+                in m,
+                h,
+                t.len,
+                added,
+                t.value,
+                t.desc,
+                self.optimize,
+                NO_VALUE_WORD,
+                false
+            );
+            ins_store(inout b, PLAIN, t.to, h, HEADER_LEN);
+        } else {
+            // `SEQ_EXTEND_TAIL`
+            let (sh, sstart, slen) = t.source;
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let dst = self.seq_elem_addr(inout b, h, zero, t.len, t.stride);
+            let src = self.seq_elem_addr(inout b, sh, sstart, zero, t.stride);
+            let bytes = ins_imul_imm(inout b, slen, wrapping_i64(t.stride));
+            seq_move(inout b, in m, dst, src, bytes);
+            let some = ins_icmp_imm(inout b, cc_ne(), slen, 0);
+            seq_set_len_if(inout b, h, some, t.to);
+        }
     }
 
     // `push`'s store through handle `h`: the element at `len`, then the
@@ -2726,6 +2950,13 @@ impl Body {
         let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for k in 0..n {
             ops.push(w.next());
+        }
+        // `drop_temporaries`: the temporary as the walk holds it, no read.
+        if kind == INST_DROP_TEMP {
+            self.ensure_runtime(inout b, inout m);
+            let value = self.value(dest);
+            seq_free(inout b, inout m, value);
+            return true;
         }
         self.read_operands(inout b, in ops);
         // A read of a slice parameter read at entry is its receiver.
@@ -4498,7 +4729,7 @@ pub fn emit_body_words(
     if (runtime & RUNTIME_EMPTY_HEADER) != 0 && jit {
         return DECLINED;
     }
-    if runtime != 0 && !jit && !has_runtime(inout m) {
+    if (runtime & (RUNTIME_GROWS | RUNTIME_EMPTY_HEADER)) != 0 && !jit && !has_runtime(inout m) {
         return DECLINED;
     }
     for k in 0..nc {
@@ -4560,7 +4791,7 @@ pub fn emit_body_words(
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
     // its words. Without them, or in a freestanding image, the walk frees.
-    if has_drop_slot(in w) && module_kind(in m) != module_jit() {
+    if (runtime & RUNTIME_FREES) != 0 && module_kind(in m) != module_jit() {
         if module_kind(in m) == module_freestanding() {
             return DECLINED;
         }
@@ -4625,17 +4856,18 @@ pub fn emit_body_words(
     HANDLED
 }
 
-// Whether the locals ahead in `w` (`[n, n (entry, kind word)]`) name a
-// drop slot, read without consuming them.
-fn has_drop_slot(in w: Words) -> bool {
-    let nl = w.arg(w.at);
-    for k in 0..nl {
-        let kind_word = w.arg(wrapping_add(w.at, wrapping_add(wrapping_mul(k, 2), 2)));
-        if (kind_word & DROP_SLOT) != 0 {
-            return true;
-        }
-    }
-    false
+// `emit_drop_glue` of a sequence of scalars: an empty one (handle 0) is not
+// freed, any other is returned to the runtime.
+fn seq_free(inout b: Builder, inout m: Module, value: Value) eff [Ffi[Cranelift]] {
+    let held = ins_icmp_imm(inout b, cc_ne(), value, 0);
+    let drop = create_block(inout b);
+    let dropped = create_block(inout b);
+    ins_brif0(inout b, held, drop, dropped);
+    switch_to_block(inout b, drop);
+    seq_runtime_call(inout b, inout m, in SEQ_FREE, value);
+    let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ins_jump(inout b, dropped, in no_args.as_slice());
+    switch_to_block(inout b, dropped);
 }
 
 // `glue_runtime_call` of the sequence runtime's `name` on one word: an
