@@ -29,8 +29,13 @@ use std::process::Command;
 /// writes the Stage 2 calls input and exits 0, or exits with the reason it
 /// declined (`CALLS_*` in packages/vesper-export-build/src/calls_input.ves)
 /// after writing the front end's error.
-const DRIVER: &str = r#"use @vesper/export-build::calls_input::{stage2_calls_input};
-use @vesper-std/env::{arg_bytes};
+///
+/// With a sixth argument, it writes only the calls section's world-flags
+/// word (8 bytes, little-endian) of the input it made.
+const DRIVER: &str = r#"use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/export-build::calls_input::{stage2_calls_input};
+use @vesper/place-ir::{read_program};
+use @vesper-std/env::{arg_bytes, arg_count};
 use @vesper-std/fs::{IoError, read_path, write_path};
 
 fn arg(i: u64) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
@@ -59,7 +64,16 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
         in roots.as_slice(),
         optimize.try_get(0).unwrap_or(0) == 49
     );
-    let body = if made.declined == 0 { made.bytes } else { made.err };
+    let mut body = if made.declined == 0 { made.bytes } else { made.err };
+    if made.declined == 0 && arg_count() > 6 {
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in body.as_slice());
+        let _program = read_program(inout reader, in body.as_slice(), in ctx);
+        let flags = reader.word(in body.as_slice());
+        body = ChunkSeq::new[u8]();
+        body.resize(8, 0);
+        let _ok = body.try_write_u64_le(0, flags);
+    }
     handle Fail[IoError] in {
         write_path(in out.as_slice(), in body.as_slice());
     } with {
@@ -81,7 +95,7 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 40;
+const MIN_SAME_FUNCTIONS: usize = 71;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -221,6 +235,7 @@ fn same_body(a: &[String], b: &[String]) -> bool {
         (Ok(m), Ok(n)) => m == n || m.max(n) >= MODULE_SPAN,
         _ => x == y,
     };
+    let (a, b) = (&caps_by_order(a), &caps_by_order(b));
     let (ra, rb) = (span_range(a), span_range(b));
     // Bodies in the same range compare their spans as they are.
     let (ra, rb) = if ra.map(|r| r.0) == rb.map(|r| r.0) {
@@ -233,6 +248,43 @@ fn same_body(a: &[String], b: &[String]) -> bool {
             let (x, y) = (strip(x, ra), strip(y, rb));
             x.len() == y.len() && x.iter().zip(&y).all(|(m, n)| same_word(m, n))
         })
+}
+
+/// A handler's capability label (`$cap<start>`, src/check.rs `handle`).
+const HANDLER_CAP: &str = "$cap";
+
+/// `body` with each handler capability label `$cap<start>` replaced by its
+/// place in order of first use: the start is a span, which Stage 2 counts
+/// from its module and Rust from the package's first module.
+fn caps_by_order(body: &[String]) -> Vec<String> {
+    let mut seen: Vec<String> = vec![];
+    body.iter()
+        .map(|line| {
+            let mut out = String::with_capacity(line.len());
+            let mut rest = line.as_str();
+            while let Some(i) = rest.find(HANDLER_CAP) {
+                let digits = rest[i + HANDLER_CAP.len()..]
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .count();
+                let end = i + HANDLER_CAP.len() + digits;
+                out.push_str(&rest[..i]);
+                if digits == 0 {
+                    out.push_str(HANDLER_CAP);
+                } else {
+                    let label = &rest[i..end];
+                    let place = seen.iter().position(|s| s == label).unwrap_or_else(|| {
+                        seen.push(label.to_string());
+                        seen.len() - 1
+                    });
+                    out.push_str(&format!("{HANDLER_CAP}#{place}"));
+                }
+                rest = &rest[end..];
+            }
+            out.push_str(rest);
+            out
+        })
+        .collect()
 }
 
 /// The calls task flags (packages/vesper-codegen-calls/src/data.ves).
@@ -331,8 +383,33 @@ pub fn tagged(x: u64) -> Result[u8, u64] { fail_with(x) }",
     (
         "views",
         "fn same(in a: Slice[u8], in b: Slice[u8]) -> bool { a.len() == b.len() }
-pub fn prefix_same(in x: ChunkSeq[u8], in y: ChunkSeq[u8], n: u64) -> bool { if n <= x.len() && n <= y.len() { same(in x[0..n], in y[0..n]) } else { false } }",
-        &["prefix_same"],
+pub fn prefix_same(in x: ChunkSeq[u8], in y: ChunkSeq[u8], n: u64) -> bool { if n <= x.len() && n <= y.len() { same(in x[0..n], in y[0..n]) } else { false } }
+pub fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool { a.eq(in b) }",
+        &["bytes_eq", "prefix_same"],
+    ),
+    // A tuple branch's literals take the other branch's integer kinds.
+    (
+        "joins",
+        "pub fn bounds(n: u64, role: u64, next: u64) -> bool { let (lo, hi) = if role == 0 { (0, n) } else { (role, next) }; lo <= hi }
+fn stop() -> Never { loop {} }
+fn take(x: u64) -> u64 { x }
+pub fn pick(t: u64) -> u64 { let c = if t == 1 { 0 } else if t == 2 { 1 } else { stop() }; take(c) }
+pub fn pick2(t: u64) -> u64 { let c = if t == 1 { 0 } else { stop() }; take(c) }
+pub fn pick3(t: u64) -> u64 { let c = if t == 1 { 0 } else { 1 }; take(c) }
+pub fn done(t: u64) -> Result[Unit, u64] { if t == 0 { return Result::Ok(()); } Result::Err(t) }
+const REGS: u64 = 4;
+pub fn count(k: u64) -> u64 { let mut r = 0; loop { if r == REGS { break; } r = wrapping_add(r, 1); } k }
+pub fn count2(k: u64) -> u64 { let mut r = 0; loop { if r == k { break; } r = wrapping_add(r, 1); } k }
+pub fn triple(i: u64, b: u64, v: u64) -> (bool, u64, u64) { if i > b { (true, v, i) } else if i < v { (false, 0, i) } else { (true, 0, i) } }
+pub fn first(k: u64) -> u64 { let mut j: u64 = 0; loop { if j >= k { break 0; } j = wrapping_add(j, 1); } }",
+        &["bounds", "count", "count2", "done", "first", "pick", "pick2", "pick3", "triple"],
+    ),
+    // A handler's outgoing row: what its body and clauses use, less its
+    // own capability.
+    (
+        "handlers",
+        "pub fn quot(v: u64, d: u64) -> u64 eff [Fail[ArithOverflow]] { handle Fail[RuntimeError] in { v / d + 1 } with { return q => q, raise(e, k) => 0, } }",
+        &["quot"],
     ),
     (
         "floats",
@@ -366,10 +443,14 @@ fn build_driver(dir: &Path) -> PathBuf {
         format!(
             "[package]\nname = \"@test/stage2-calls-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n\
              [dependencies]\n\
+             \"@vesper/check-data\" = {{ version = \"^0.1\", path = {} }}\n\
              \"@vesper/export-build\" = {{ version = \"^0.1\", path = {} }}\n\
+             \"@vesper/place-ir\" = {{ version = \"^0.1\", path = {} }}\n\
              \"@vesper-std/env\" = {{ version = \"^0.1\", path = {} }}\n\
              \"@vesper-std/fs\" = {{ version = \"^0.1\", path = {} }}\n",
+            path("packages/vesper-check-data"),
             path("packages/vesper-export-build"),
+            path("packages/vesper-place-ir"),
             path("packages/vesper-std/env"),
             path("packages/vesper-std/fs"),
         ),
@@ -528,9 +609,23 @@ fn compare(
     let rust_fns = functions(&readers.dump.text(&rust));
     let stage2_fns = functions(&readers.dump.text(&written));
     let mut missing = vec![];
+    // Nothing names a nested function but its span order, which Stage 2's
+    // module order changes: one whose body some unmatched nested function
+    // of Stage 2's has is the same function.
+    let nested = |n: &str| NESTED.iter().any(|p| n.contains(p));
+    let mut spare: Vec<&Vec<String>> = stage2_fns
+        .iter()
+        .filter(|(n, b)| nested(n) && !rust_fns.get(*n).is_some_and(|r| same_body(r, b)))
+        .map(|(_, b)| b)
+        .collect();
     for (name, body) in &rust_fns {
         match stage2_fns.get(name) {
             Some(b) if same_body(body, b) => t.same_fns += 1,
+            Some(_) if nested(name) && spare.iter().any(|b| same_body(body, b)) => {
+                let at = spare.iter().position(|b| same_body(body, b)).unwrap();
+                spare.swap_remove(at);
+                t.same_fns += 1;
+            }
             Some(b) => {
                 if std::env::var_os(SHOW_DIFFS).is_some() {
                     eprintln!(
@@ -713,4 +808,87 @@ fn stage2_port_calls_inputs_read_as_rust_ones() {
         "only {} port functions lowered as Rust lowers them",
         t.same_fns
     );
+}
+
+/// The calls section's world-flags bit for element views
+/// (packages/vesper-export-build/src/calls_input.ves `WORLD_ELEMENT_VIEWS`).
+const WORLD_ELEMENT_VIEWS: u64 = 4;
+
+/// Libraries with and without element-view matches (src/seq/check.rs
+/// `element_view_scrutinee`): a `try_get` match on copy elements is not a
+/// view; one on non-copy elements and any `try_get_mut` match are.
+/// Each library with whether it has a view.
+const ELEMENT_VIEW_LIBRARIES: &[(&str, &str, bool)] = &[
+    (
+        "copy_reads",
+        "pub fn at(i: u64) -> u64 { let mut v = ChunkSeq::new[u64](); v.push(i); match v.try_get(0) { Option::Some(x) => x, Option::None => 0 } }",
+        false,
+    ),
+    (
+        "nested_view",
+        "pub fn width(i: u64) -> u64 { let mut v = ChunkSeq::new[ChunkSeq[u8]](); v.push(ChunkSeq::new[u8]()); match v.try_get(i) { Option::Some(s) => s.len(), Option::None => 0 } }",
+        true,
+    ),
+    (
+        "mut_view",
+        "pub fn bump(i: u64) -> u64 { let mut v = ChunkSeq::new[u64](); v.push(i); match v.try_get_mut(0) { Option::Some(x) => { x = wrapping_add(x, 1); }, Option::None => {} } v.len() }",
+        true,
+    ),
+];
+
+/// Stage 2 sets the element-views world flag exactly when Rust's checker
+/// records an element view.
+#[cfg(unix)]
+#[test]
+fn stage2_element_view_flag_matches_rust() {
+    let scratch = std::env::temp_dir().join(format!("vesper-stage2-views-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let driver = build_driver(&scratch);
+    let mut wrong = vec![];
+    for (library, source, views) in ELEMENT_VIEW_LIBRARIES {
+        let package = one_file_package(&scratch, library, source);
+        let p = vesper::packages::load(&package).unwrap();
+        let checked = vesper::check::check(&p.module);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "{library}: {:?}",
+            checked.diagnostics
+        );
+        let rust = !checked.world.element_views.is_empty();
+        assert_eq!(rust, *views, "{library}: Rust's element views");
+        let roots = scratch.join(format!("{library}.roots"));
+        std::fs::write(
+            &roots,
+            source
+                .split("pub fn ")
+                .nth(1)
+                .unwrap()
+                .split('(')
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let out = scratch.join(format!("{library}.flags"));
+        let status = Command::new(&driver)
+            .arg(&package)
+            .arg(&roots)
+            .arg("1")
+            .arg(&out)
+            .arg(std::env::consts::OS)
+            .arg("flags")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "{library}: the driver declined ({status})"
+        );
+        let bytes = std::fs::read(&out).unwrap();
+        let flags = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let stage2 = flags & WORLD_ELEMENT_VIEWS != 0;
+        if stage2 != rust {
+            wrong.push(format!("{library}: Rust {rust}, Stage 2 {stage2}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
