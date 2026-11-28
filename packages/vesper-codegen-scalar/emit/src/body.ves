@@ -128,8 +128,13 @@ const INST_BIND_FUSED: u64 = 81;
 // does not raise traps with `index_check`'s code.
 const INST_TABLE: u64 = 112;
 const INST_INDEX: u64 = 113;
+// An element write of a whole array local (arrays.ves): stored in place.
+const INST_ARRAY_WRITE: u64 = 114;
+// An element write's pair, which is not built: zero.
+const INST_PAIR: u64 = 115;
 const TABLE_READ_ONLY: u64 = 1;
 const INDEX_RAISES: u64 = 1;
+const INDEX_UNCHECKED: u64 = 2;
 const INDEX_TRAP: u32 = 2;
 const SEQ_WORD: u64 = 1;
 const SEQ_SAME: u64 = 2;
@@ -1645,13 +1650,60 @@ impl Body {
     ) -> Value eff [Ffi[Cranelift]] {
         let len = w.next();
         let lane = w.next();
-        let raises = w.next() == INDEX_RAISES;
+        let mode = w.next();
         let base_var = temp(inout b, x);
         let base = use_var(inout b, base_var);
         let index_var = temp(inout b, y);
         let index = use_var(inout b, index_var);
-        let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
-        if raises {
+        let address = self.element(inout b, inout m, inout w, base, index, len, mode);
+        if is_invalid(address) {
+            return address;
+        }
+        ins_load(inout b, lane_type(lane), PLAIN, address, 0)
+    }
+
+    // `Codegen::array_store` of a value at an index of a whole array local
+    // (arrays.ves): the bounds-checked element address, then the store.
+    // The index and the value are as the pair read them. Invalid when the
+    // module refuses the raise.
+    fn array_write(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words
+    ) -> Value eff [Ffi[Cranelift]] {
+        let index = self.value(w.next());
+        let value = self.value(w.next());
+        let local = w.next();
+        let len = w.next();
+        let lane = w.next();
+        let mode = w.next();
+        let base = self.use_local(inout b, local);
+        let address = self.element(inout b, inout m, inout w, base, index, len, mode);
+        if is_invalid(address) {
+            return address;
+        }
+        ins_store(inout b, PLAIN, value, address, 0);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `index_check` of `index` into a `len`-element array at `base`, then
+    // the element's address: the check raises (its words follow) or traps.
+    // Invalid when the module refuses the raise.
+    fn element(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        base: Value,
+        index: Value,
+        len: u64,
+        mode: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        if mode == INDEX_UNCHECKED {
+            // No check: `index_below` reads the index as in bounds.
+        } else if mode == INDEX_RAISES {
+            let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
             let raise = w.next();
             let size = w.next();
             let tag = w.next();
@@ -1659,6 +1711,7 @@ impl Body {
                 return Value { id: invalid() };
             }
         } else {
+            let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
             let good = create_block(inout b);
             let bad = create_block(inout b);
             ins_brif0(inout b, valid, good, bad);
@@ -1667,8 +1720,7 @@ impl Body {
             switch_to_block(inout b, good);
         }
         let offset = ins_imul_imm(inout b, index, widen_i64(WORD_BYTES));
-        let address = ins_iadd(inout b, base, offset);
-        ins_load(inout b, lane_type(lane), PLAIN, address, 0)
+        ins_iadd(inout b, base, offset)
     }
 
     // `Codegen::string_literal`: `{n, 0, &static_bytes}` in fresh zeroed
@@ -2954,6 +3006,14 @@ impl Body {
             v
         } else if kind == INST_INDEX {
             let v = self.index(inout b, inout m, inout w, x, y);
+            if is_invalid(v) {
+                return false;
+            }
+            v
+        } else if kind == INST_PAIR {
+            ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_ARRAY_WRITE {
+            let v = self.array_write(inout b, inout m, inout w);
             if is_invalid(v) {
                 return false;
             }

@@ -1295,10 +1295,11 @@ fn vesper_explicit_raises_match() {
 /// (`TABLE[i]`) is a pointer to read-only data (`Codegen::constant_table`),
 /// and each element read one bounds check that traps, or raises
 /// `IndexOutOfBounds` where the checker recorded a possible failure, then
-/// one load. `whole` returns a fresh copy of a table. The walk's
-/// `index_below` elides the check of an index it can bound (`fixed`,
-/// `masked`, `local_const`), so those stay with it, as do a narrow element
-/// (`small`) and an element read from a local's copy (`copied`).
+/// one load. `whole` returns a fresh copy of a table, and `copied` reads an
+/// element of a local's copy in place. The walk's `index_below` elides the
+/// check of an index it can bound: a literal of the same block (`fixed`)
+/// has none from Vesper too, while a mask or a local's constant (`masked`,
+/// `local_const`) stays with the walk, as does a narrow element (`small`).
 const TABLES: &str = "
 const TABLE: [u64; 4] = [3, 5, 9, 17];
 const FLAGS: [bool; 3] = [true, false, true];
@@ -1406,9 +1407,9 @@ fn vesper_constant_tables_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        // look, look_raise, flag, real, whole, search and in_runs, in both
-        // builds (and again for the JIT runs off-cross).
-        let min_emitted = if cross() { 14 } else { 28 };
+        // look, look_raise, flag, real, whole, search, in_runs, fixed and
+        // copied, in both builds (and again for the JIT runs off-cross).
+        let min_emitted = if cross() { 18 } else { 36 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} table functions came from Vesper (expected {min_emitted})"
@@ -3232,3 +3233,89 @@ fn vesper_generic_instances_match() {
 /// host compares each setting twice). The `Pair` instances wait on plain
 /// generic products in the planner (#2689).
 const MIN_GENERIC_INSTANCES: u64 = 14;
+
+/// Array locals and parameters (#1509): elements of an `in` array
+/// parameter and of a local array read in place, and element writes into a
+/// local array.
+const ARRAYS: &str = "
+fn total(in xs: [u64; 16]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..16 {
+        s = wrapping_add(s, xs[i]);
+    }
+    s
+}
+fn pick(in xs: [u64; 4], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    xs[i]
+}
+fn pick_safe(xs: [u64; 4], i: u64) -> u64 {
+    if i < 4 { xs[i] } else { 0 }
+}
+fn fill(n: u64) -> u64 {
+    let mut a: [u64; 8] = [0; 8];
+    for i in 0..8 {
+        a[i] = wrapping_mul(n, i);
+    }
+    if n < 8 { a[n] } else { 0 }
+}
+fn put(n: u64, at: u64) -> u64 eff [Fail[RuntimeError]] {
+    let mut a: [u64; 4] = [1, 2, 3, 4];
+    a.set(at, n);
+    a[0]
+}
+fn bump(n: u64) -> u64 {
+    let mut a: [u64; 4] = [1, 2, 3, 4];
+    for i in 0..4 {
+        a[i] = wrapping_add(a[i], n);
+    }
+    a[3]
+}
+fn add_all(n: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let mut a: [u64; 4] = [1, 2, 3, 4];
+    for i in 0..4 {
+        a[i] += n;
+    }
+    a[3]
+}
+fn caught(i: u64) -> u64 {
+    let ys: [u64; 4] = [1, 2, 3, 4];
+    let a = handle Fail[RuntimeError] in { pick(ys, i) } with { return v => v, raise(e, k) => 4242, };
+    let b = handle Fail[RuntimeError] in { put(9, i) } with { return v => v, raise(e, k) => 4343, };
+    let c = handle Fail[ArithOverflow] in { add_all(i) } with { return v => v, raise(e, k) => 4444, };
+    wrapping_add(a, wrapping_add(b, c))
+}
+fn main() -> u64 {
+    let xs: [u64; 16] = [7; 16];
+    let ys: [u64; 4] = [1, 2, 3, 4];
+    let sum = wrapping_add(total(xs), wrapping_add(pick_safe(ys, 2), wrapping_add(fill(3), bump(5))));
+    wrapping_add(sum, wrapping_add(caught(1), caught(7)))
+}
+";
+
+#[test]
+fn vesper_array_elements_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ARRAYS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("arrays", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "arrays: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // total, pick, pick_safe, fill, put and bump, in both builds (and
+        // again for the JIT runs off-cross); add_all's compound write stays
+        // with the walk.
+        let min_emitted = if cross() { 12 } else { 24 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} array functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

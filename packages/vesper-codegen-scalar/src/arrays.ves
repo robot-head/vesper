@@ -1,0 +1,303 @@
+// Array locals and parameters in the native walk's body plans (#1509).
+//
+// An array `[T; N]` is the homogeneous tuple of `N` elements, so its
+// storage is the tuple's: a parameter's pointer or a local's slot. The walk
+// reads an element of such a place where it lies (`native_arrays::
+// read_in_place`): a `Read` of the whole array whose one use is the base of
+// an `Index` later in its block, with only pure instructions between, yields
+// the place's address instead of a copy. The `Index` then checks and loads
+// as a constant table's does (tables.ves).
+
+use @vesper/check-data::util::{add, inc, n32, u64_at};
+use @vesper/check-data::types::{default_type};
+use @vesper/place-ir::{FnRow, InstRow};
+use @vesper/place-ir::codes::{Lit, Op, Tag};
+use super::{Gen};
+use super::body::{Header, LANE_I64, LANE_PRODUCT, PASS_IN, PASS_SINK};
+use super::tables::{INDEX_CHECKED, INDEX_RAISES, INDEX_TRAPS, INDEX_UNCHECKED, RESOLVE_BUDGET};
+
+const NONE64: u64 = 18446744073709551615;
+// Where a `Read`'s operands start: root, path, pass, projection count.
+const READ_PATH: u64 = 1;
+const READ_PASS: u64 = 2;
+const READ_PROJECTIONS: u64 = 3;
+// A `Write`'s operator and value, and the length of the `(index, value)` pair it writes
+// (a `Tuple`'s count word, then its values).
+const WRITE_ASSIGN: u64 = 1;
+const WRITE_VALUE: u64 = 2;
+const PAIR_LEN: u64 = 2;
+const PAIR_INDEX: u64 = 1;
+const PAIR_ELEMENT: u64 = 2;
+
+impl Gen {
+    // Whether the instruction at program index `at` of graph `f` reads a
+    // whole local as its place (an `in` read, or one `array_in_place`
+    // indexes), which an `Index` reads in place.
+    fn array_place(in self, f: FnRow, at: u64) -> bool {
+        let x = self.program.inst(at);
+        if x.op != Op::Read
+            || self.program.path(self.program.op(add(x.a, READ_PATH))).n != 0
+            || self.program.op(add(x.a, READ_PROJECTIONS)) != 0
+        {
+            return false;
+        }
+        let pass = self.program.op(add(x.a, READ_PASS));
+        pass == PASS_IN || (pass == PASS_SINK && self.array_in_place(f, at))
+    }
+
+    // `native_arrays::read_in_place` of the instruction at program index
+    // `at` of graph `f` (a `Read`): its value's one use is the base, not
+    // also the index, of an `Index` later in the same block, with only pure
+    // instructions between, and nothing else in the graph uses it.
+    fn array_in_place(in self, f: FnRow, at: u64) -> bool {
+        let (bi, ii) = self.table_position(f, at);
+        let row = self.program.block(add(f.b0, bi));
+        let id = widen_u64(self.program.inst(at).dest);
+        let mut k = NONE64;
+        for j in inc(ii)..row.ic {
+            if self.array_uses(add(row.i0, j), id) {
+                k = j;
+                break;
+            }
+        }
+        if k == NONE64 {
+            return false;
+        }
+        let x = self.program.inst(add(row.i0, k));
+        if x.op != Op::Index || self.program.op(x.a) != id || self.program.op(inc(x.a)) == id {
+            return false;
+        }
+        for j in inc(ii)..k {
+            let op = self.program.inst(add(row.i0, j)).op;
+            if !(op == Op::Const
+                || op == Op::Unit
+                || op == Op::Read
+                || op == Op::Unary
+                || op == Op::Binary
+                || op == Op::Index
+                || op == Op::Project
+                || op == Op::Tuple
+                || op == Op::Data)
+            {
+                return false;
+            }
+        }
+        for j in inc(k)..row.ic {
+            if self.array_uses(add(row.i0, j), id) {
+                return false;
+            }
+        }
+        for b in 0..f.bc {
+            let other = self.program.block(add(f.b0, b));
+            if self.array_term_uses(add(f.b0, b), id) {
+                return false;
+            }
+            if b == bi {
+                continue;
+            }
+            for j in 0..other.ic {
+                if self.array_uses(add(other.i0, j), id) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Whether instruction `at` names value `id` among its operands.
+    fn array_uses(in self, at: u64, id: u64) -> bool {
+        let x = self.program.inst(at);
+        for k in x.a..add(x.a, x.n) {
+            if self.program.tag(k) == Tag::Value && self.program.op(k) == id {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether the terminator of block row `b` passes value `id`.
+    fn array_term_uses(in self, b: u64, id: u64) -> bool {
+        let row = self.program.block(b);
+        for k in row.ta..add(row.ta, row.tn) {
+            if self.program.tag(k) == Tag::Value && self.program.op(k) == id {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Gen {
+    // `Codegen::array_store` of write `i` into whole array local `k`: the pair
+    // as its operand, then the index and the value, the local, the array's length,
+    // the element's lane, and how the bounds check fails. False for a pair
+    // not built only for the write (`written_pair`), an element the plan
+    // does not cover (a narrow one, a product), or an index the walk's
+    // `index_below` may prove in bounds.
+    fn body_array_write(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        k: u64,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let f = self.program.function(self.fi);
+        let pair = self.program.op(add(i.a, WRITE_VALUE));
+        let at = self.table_def(f, pair);
+        if at == NONE64 || !self.array_written_pair(f, at) {
+            return false;
+        }
+        // The walk reads the pair, its one operand, then takes the index
+        // and the value as they were when the pair was built.
+        let t = self.program.inst(at);
+        let index = self.body_value(in h, self.program.op(add(t.a, PAIR_INDEX)));
+        let element = self.body_value(in h, self.program.op(add(t.a, PAIR_ELEMENT)));
+        if index == NONE64
+            || element == NONE64
+            || !self.body_operand(in h, add(i.a, WRITE_VALUE), inout ops)
+        {
+            return false;
+        }
+        let index_ty = n32(u64_at(in h.vty, index));
+        let value_ty = default_type(inout self.ctx.types, n32(u64_at(in h.vty, element)));
+        let local_ty = self.body_local_type(in h, k);
+        if self.body_lane(local_ty) != LANE_PRODUCT || self.body_kind(index_ty) != 0 {
+            return false;
+        }
+        let mut lanes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if !self.table_elements(local_ty, inout lanes) {
+            return false;
+        }
+        let lane = u64_at(in lanes, 0);
+        if self.body_lane(index_ty) != LANE_I64
+            || self.body_lane(value_ty) != lane
+            || self.body_kind(value_ty) != 0
+        {
+            return false;
+        }
+        let here = self.table_def(f, widen_u64(i.dest));
+        let check = self.array_index_check(
+            f,
+            here,
+            self.program.op(add(t.a, PAIR_INDEX)),
+            lanes.len()
+        );
+        if check == NONE64 {
+            return false;
+        }
+        extra.push(index);
+        extra.push(element);
+        extra.push(k);
+        extra.push(lanes.len());
+        extra.push(lane);
+        if check == INDEX_UNCHECKED {
+            extra.push(INDEX_UNCHECKED);
+            return true;
+        }
+        if !self.ctx.world.is_partial(i.s0, i.s1) {
+            extra.push(INDEX_TRAPS);
+            return true;
+        }
+        extra.push(INDEX_RAISES);
+        let ops_s = self.ops;
+        self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
+    }
+
+    // `native_arrays::written_pair` of the instruction at program index
+    // `at` of graph `f`: a two-value `Tuple` whose one use is an array
+    // element write (the caller's), passed by no terminator.
+    fn array_written_pair(in self, f: FnRow, at: u64) -> bool {
+        let t = self.program.inst(at);
+        if t.op != Op::Tuple || self.program.op(t.a) != PAIR_LEN {
+            return false;
+        }
+        let id = widen_u64(t.dest);
+        let mut uses: u64 = 0;
+        for b in 0..f.bc {
+            if self.array_term_uses(add(f.b0, b), id) {
+                return false;
+            }
+            let row = self.program.block(add(f.b0, b));
+            for j in 0..row.ic {
+                let x = self.program.inst(add(row.i0, j));
+                for w in x.a..add(x.a, x.n) {
+                    if self.program.tag(w) == Tag::Value && self.program.op(w) == id {
+                        if x.op != Op::Write
+                            || !self.array_prefixed(n32(self.program.op(add(x.a, WRITE_ASSIGN))))
+                        {
+                            return false;
+                        }
+                        uses = inc(uses);
+                    }
+                }
+            }
+        }
+        uses == 1
+    }
+}
+
+impl Gen {
+    // How the walk's `index_check` treats index value `id` of the `Index`
+    // or element write at program index `at` of graph `f` into a
+    // `len`-element array: `INDEX_UNCHECKED` for an integer literal of the
+    // same block below `len` (`index_below` reads its `iconst`), NONE64
+    // for an index it may prove in bounds some other way, else
+    // `INDEX_CHECKED`.
+    fn array_index_check(inout self, f: FnRow, at: u64, id: u64, len: u64) -> u64 {
+        let d = self.table_def(f, id);
+        if d != NONE64 && self.program.inst(d).op == Op::Const {
+            let x = self.program.inst(d);
+            let (block, _) = self.table_position(f, d);
+            let (here, _) = self.table_position(f, at);
+            if block != here || self.program.op(x.a) != Lit::Int {
+                return NONE64;
+            }
+            return if self.program.op(inc(x.a)) < len {
+                INDEX_UNCHECKED
+            } else {
+                INDEX_CHECKED
+            };
+        }
+        let mut budget = RESOLVE_BUDGET;
+        if self.table_index_bounded(f, id, inout budget) {
+            return NONE64;
+        }
+        INDEX_CHECKED
+    }
+}
+
+impl Gen {
+    // Whether `Tuple` instruction `i` is the `(index, value)` pair of an
+    // element write, which the walk does not build (`written_pair`).
+    fn array_pair(in self, i: InstRow) -> bool {
+        let f = self.program.function(self.fi);
+        let at = self.table_def(f, widen_u64(i.dest));
+        at != NONE64 && self.array_written_pair(f, at)
+    }
+
+    // The operands of pair `i` (`array_pair`), which the walk reads.
+    fn body_pair_operands(in self, in h: Header, i: InstRow, inout ops: ChunkSeq[u64]) -> bool {
+        self.body_operand(in h, add(i.a, PAIR_INDEX), inout ops)
+            && self.body_operand(in h, add(i.a, PAIR_ELEMENT), inout ops)
+    }
+
+    // Whether operator `op` is an element write's (`arrays::WRITE_PREFIX`).
+    fn array_prefixed(in self, op: u32) -> bool {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.ctx.names.write(op, inout text);
+        let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.ctx.names.write(self.ops.array_prefix, inout prefix);
+        if text.len() < prefix.len() {
+            return false;
+        }
+        let mut head: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for k in 0..prefix.len() {
+            match text.try_get(k) {
+                Option::Some(x) => head.push(x),
+                Option::None => return false,
+            }
+        }
+        self.ctx.names.lookup(in head.as_slice()) == self.ops.array_prefix
+    }
+}
