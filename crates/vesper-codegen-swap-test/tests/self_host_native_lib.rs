@@ -33,6 +33,8 @@ mod check_harness;
 mod check_words;
 #[path = "../../../tests/common/codegen_calls_words.rs"]
 mod codegen_calls_words;
+#[path = "common/cranelift_native.rs"]
+mod cranelift_native;
 #[path = "../../../tests/self_host_codegen_export/words.rs"]
 mod export_words;
 #[path = "../../../tests/common/ir_words.rs"]
@@ -258,12 +260,16 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.program = Some(walk_program(world, program));
         }
         // The driver plans each body itself (slice 3a of #2349); a function
-        // without a plan stays with the walk.
-        if !r
-            .program
-            .as_ref()
-            .is_some_and(|(_, p)| p.contains(&function))
-        {
+        // without a plan stays with the walk. A generic instance (#2715) is
+        // planned from its own substituted program (#2737).
+        let planned = match codegen_swap::body_instance() {
+            Some((instance, name)) => walk_program(world, &instance).1.contains(&name),
+            None => r
+                .program
+                .as_ref()
+                .is_some_and(|(_, p)| p.contains(&function)),
+        };
+        if !planned {
             r.refused = Some(format!("{function}: no body plan"));
             return;
         }
@@ -286,12 +292,6 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: an inout scalar parameter"));
             return;
         }
-        // @vesper/native-lib reads no slice parameter at entry (#2653).
-        let views = codegen_swap::body::entry_views(args).unwrap_or_default();
-        if !views.is_empty() {
-            r.refused = Some(format!("{function}: a slice parameter read at entry"));
-            return;
-        }
         // @vesper/native-lib emits no handler (#2657), so it lists only
         // the body's own callees.
         if codegen_swap::body::nested_callees(args).is_some_and(|n| !n.is_empty()) {
@@ -307,7 +307,10 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: another source-locations word"));
             return;
         }
-        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes);
+        // The slice parameters read once at entry, which @vesper/native-lib
+        // finds itself (#2653): their words after the view count.
+        let views = codegen_swap::body::entry_views(args).map_or(0, <[u64]>::len);
+        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes + views);
         r.defined.push(Defined {
             func,
             key: function,
@@ -653,4 +656,288 @@ fn malformed_requests_are_refused() {
         let short = &whole[..whole.len() - cut * WORD_BYTES];
         assert!(refused(short), "a request without {what}");
     }
+}
+
+/// An optimized library whose graphs hold enums (#2737). The Rust walk
+/// keeps its small enums as words (`aggregates::scalar_enums`), from facts
+/// the calls input does not carry, so @vesper/native-lib gives such a
+/// graph no body plan rather than planning its enums in memory. Here that
+/// covers the generic `Option::unwrap_or` instance and its non-generic
+/// caller.
+const ENUM_LIBRARY: (&str, &str) = (
+    "enums",
+    "pub fn or_zero(x: u64, some: bool) -> u64 {
+    let o: Option[u64] = if some { Option::Some(x) } else { Option::None };
+    o.unwrap_or(0)
+}",
+);
+
+/// The driver's refusal of an optimized graph with an enum.
+const NO_BODY_PLAN: &str = "no body plan for a definition";
+
+#[test]
+fn optimized_enum_graphs_wait_on_the_enum_facts() {
+    let (_, record) = rust_build_passes_on(ENUM_LIBRARY.0, ENUM_LIBRARY.1)
+        .expect("the Rust walk lends the enum library's bodies");
+    let answer = call(&request(&record));
+    let mut at = 0;
+    assert_ne!(
+        read_word(&answer, &mut at),
+        BUILT,
+        "an enum graph was planned"
+    );
+    let why = String::from_utf8_lossy(read_bytes(&answer, &mut at)).into_owned();
+    assert!(
+        why.starts_with(NO_BODY_PLAN),
+        "the driver refused it otherwise: {why}"
+    );
+}
+
+/// The package that rebuilds the shim's functions in Vesper (SH7 slice 6,
+/// #2216).
+const CRANELIFT_NATIVE: &str = "packages/vesper-cranelift-native";
+
+/// Every function the driver built through the shim, replayed through
+/// @vesper/cranelift-native's builder from the shim's record of the calls:
+/// each call gives the same answer, and the function it builds, rebuilt
+/// with Cranelift's data-flow graph, prints as the shim's function.
+#[test]
+fn cranelift_native_builds_the_same_functions() {
+    let replay = check_harness::Package::load(CRANELIFT_NATIVE).entry("replay_trace", true);
+    let mut functions = 0;
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            functions += 1;
+            let bytes: Vec<u8> = t.calls.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let words = replay.words(&bytes);
+            let fail = |why: String| format!("{library} function {n}: {why}");
+            match words.first().copied() {
+                Some(cranelift_native::REPLAYED) => {}
+                Some(cranelift_native::DIVERGED) => {
+                    failures.push(fail(format!(
+                        "call {} (code {}) answered {} for the shim's {}",
+                        words.get(1).copied().unwrap_or(0),
+                        words.get(2).copied().unwrap_or(0),
+                        words.get(4).copied().unwrap_or(0),
+                        words.get(3).copied().unwrap_or(0),
+                    )));
+                    continue;
+                }
+                Some(cranelift_native::REFUSED) => {
+                    let text: Vec<u8> = words.iter().skip(2).map(|&b| b as u8).collect();
+                    let text = String::from_utf8_lossy(&text);
+                    failures.push(fail(format!(
+                        "call {} refused: {text}",
+                        words.get(1).copied().unwrap_or(0)
+                    )));
+                    continue;
+                }
+                other => {
+                    failures.push(fail(format!("malformed answer {other:?}")));
+                    continue;
+                }
+            }
+            match cranelift_native::rebuild(&words[1..]) {
+                Ok(func) => {
+                    let vesper = func.display().to_string();
+                    if let Some(d) = check_harness::first_difference(&t.clif, &vesper) {
+                        failures.push(fail(d));
+                    }
+                }
+                Err(why) => failures.push(fail(format!("cannot rebuild: {why}"))),
+            }
+        }
+    }
+    eprintln!(
+        "cranelift-native: {} of {functions} functions the same",
+        functions - failures.len()
+    );
+    assert!(
+        functions > 0,
+        "the driver built no functions through the shim"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The target bits of @vesper/cranelift-native's machine differential
+/// (packages/vesper-cranelift-native/src/machine_cfg.ves).
+mod machine_target {
+    pub const AARCH64: u64 = 1;
+    pub const HARDWARE_FAULTS: u64 = 2;
+    pub const CANONICALIZE_NANS: u64 = 4;
+    pub const X86: u64 = 8;
+    pub const PSHUFB: u64 = 16;
+    pub const SSE41: u64 = 32;
+    pub const FMA: u64 = 64;
+    pub const POPCNT: u64 = 128;
+    pub const ROUND: u64 = 256;
+}
+
+/// The x86-64 target the machine differential lowers for: Cranelift's
+/// baseline, or with `features` enabled.
+fn x86_isa(
+    features: &[&str],
+) -> std::sync::Arc<dyn vesper_cranelift_sys::cranelift_codegen::isa::TargetIsa> {
+    use vesper_cranelift_sys::cranelift_codegen::isa;
+    use vesper_cranelift_sys::cranelift_codegen::settings::{self, Configurable};
+    let mut builder = isa::lookup_by_name(X86_64_LINUX).expect("an x86-64 backend");
+    for feature in features {
+        builder.enable(feature).expect("a known x86-64 feature");
+    }
+    builder
+        .finish(settings::Flags::new(settings::builder()))
+        .expect("an x86-64 target")
+}
+
+const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
+
+/// The target bits of an x86-64 ISA, as the Rust lowering reads them.
+fn x86_bits(isa: &dyn vesper_cranelift_sys::cranelift_codegen::isa::TargetIsa) -> u64 {
+    let flag = |name: &str| {
+        isa.isa_flags()
+            .iter()
+            .any(|f| f.name == name && f.as_bool() == Some(true))
+    };
+    let mut bits = machine_target::X86;
+    if isa.has_x86_pshufb_lowering() {
+        bits |= machine_target::PSHUFB;
+    }
+    if flag("has_sse41") {
+        bits |= machine_target::SSE41;
+    }
+    if isa.has_native_fma() && flag("has_avx") {
+        bits |= machine_target::FMA;
+    }
+    if flag("has_popcnt") {
+        bits |= machine_target::POPCNT;
+    }
+    if isa.has_round() {
+        bits |= machine_target::ROUND;
+    }
+    bits
+}
+
+use vesper::native::machine::ProgramWords;
+
+/// A machine differential target: (name, x86-64 target, AArch64, hardware
+/// faults, canonical NaNs).
+type MachineTarget<'a> = (
+    &'a str,
+    Option<&'a dyn vesper_cranelift_sys::cranelift_codegen::isa::TargetIsa>,
+    bool,
+    bool,
+    bool,
+);
+
+/// A machine answer's program: words and the fallback's words, or `None`
+/// when the Vesper lowering declined.
+fn machine_program(words: &[u64]) -> Result<Option<ProgramWords>, String> {
+    let mut at = words.iter().copied();
+    let mut next = || at.next().ok_or("a short machine answer");
+    if next()? != cranelift_native::REPLAYED {
+        return Err(format!("the replay answered {words:?}"));
+    }
+    if next()? == 0 {
+        return Ok(None);
+    }
+    let list = |next: &mut dyn FnMut() -> Result<u64, &'static str>| -> Result<Vec<u64>, String> {
+        let _relocations = next()?;
+        let n = next()?;
+        (0..n).map(|_| next().map_err(String::from)).collect()
+    };
+    let primary = list(&mut next)?;
+    let has_fallback = next()? != 0;
+    let fallback = list(&mut next)?;
+    Ok(Some((primary, has_fallback.then_some(fallback))))
+}
+
+/// Every function the driver built through the shim, lowered to the
+/// Vesper backend's machine words by @vesper/cranelift-native
+/// (src/native_machine.rs in Vesper, SH7 slice 6 step 2, #2216) for
+/// several targets: the same words, fallback and declines as the Rust
+/// lowering.
+#[test]
+fn cranelift_native_lowers_the_same_machine_words() {
+    let package = check_harness::Package::load(CRANELIFT_NATIVE);
+    let replay = package.entry("replay_trace", true);
+    let machine = package.entry("machine_trace", true);
+    let baseline = x86_isa(&[]);
+    let featured = x86_isa(&["has_sse41", "has_avx", "has_fma", "has_popcnt", "has_ssse3"]);
+    let targets: [MachineTarget; 5] = [
+        ("x86-64 hosted", Some(&*baseline), false, true, false),
+        ("x86-64 featured", Some(&*featured), false, false, true),
+        ("no target", None, false, false, false),
+        ("aarch64 hosted", None, true, true, false),
+        ("aarch64 canonical", None, true, false, true),
+    ];
+    let mut compared = 0;
+    let mut lowered = 0;
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            let bytes: Vec<u8> = t.calls.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let Ok(func) = replay
+                .words(&bytes)
+                .get(1..)
+                .ok_or_else(String::new)
+                .and_then(cranelift_native::rebuild)
+            else {
+                failures.push(format!("{library} function {n}: cannot rebuild"));
+                continue;
+            };
+            for &(name, isa, aarch64, faults, nans) in &targets {
+                compared += 1;
+                let mut bits = isa.map_or(0, x86_bits);
+                if aarch64 {
+                    bits |= machine_target::AARCH64;
+                }
+                if faults {
+                    bits |= machine_target::HARDWARE_FAULTS;
+                }
+                if nans {
+                    bits |= machine_target::CANONICALIZE_NANS;
+                }
+                let rust = vesper::native::machine::hosted_program_words(
+                    &func, isa, aarch64, faults, nans,
+                );
+                let mut input = bytes.clone();
+                input.extend_from_slice(&bits.to_le_bytes());
+                let fail = |why: String| format!("{library} function {n} ({name}): {why}");
+                let answer = machine.words(&input);
+                match machine_program(&answer) {
+                    Ok(vesper) if vesper == rust => {
+                        if rust.is_some() {
+                            lowered += 1;
+                        }
+                    }
+                    Ok(vesper) => failures.push(fail(format!(
+                        "Rust {rust:?}\nVesper {vesper:?}\nanswer {answer:?}\n{}",
+                        t.clif
+                    ))),
+                    Err(why) => failures.push(fail(why)),
+                }
+            }
+        }
+    }
+    eprintln!(
+        "cranelift-native machine: {} of {compared} lowerings the same ({lowered} lowered)",
+        compared - failures.len()
+    );
+    assert!(lowered > 0, "no function lowered to machine words");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
