@@ -56,21 +56,25 @@ use @vesper/cranelift::{
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
 use @vesper/codegen-seq-emit::{runtime_args};
-use @vesper/codegen-scalar-emit::body::{emit_body_words};
+use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words};
 use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, pass_steps, run_steps};
 use @vesper/native-vectorize::{vectorize_script};
 use @vesper/native-cold-outline::{outline_script};
-use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix};
+use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY};
+use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
+use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
 use @vesper/codegen-calls::data::{calls_input_round_trip};
-use @vesper/check-data::input::{Reader as IrReader, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/place-ir::{Op, Program, Term, read_program};
-use @vesper/native-walk::{native_walk_call_words_bytes};
+use @vesper/bounds-hoist::pass::{entry_views};
+use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
-use @vesper/library-ir::{Status as IrStatus, library_walk_calls_input};
+use @vesper/library-ir::{Status as IrStatus, library_walk_calls_input_rest};
 use self::declare::{
-    Declared, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, declare_executable, declare_library,
-    declared_new, exports_new
+    Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, declare_executable,
+    declare_library, declared_new, exports_new
 };
+use self::generic::{NO_INSTANCE_PLAN, instance_plans};
 
 // The answer's status words.
 const OK: u64 = 0;
@@ -118,6 +122,9 @@ const CALL_HEADER_WORDS: u64 = 2;
 const NO_POINTER_TYPE: u32 = 0;
 // A program function with no body plan.
 const NO_PLAN: u64 = 18446744073709551615;
+// A header parameter's words before its paths: name, pass, path count,
+// type, span start and end.
+const HEADER_PARAM_WORDS: u64 = 6;
 // A block header's words besides its incoming token pairs before the
 // parameters (@vesper/place-ir `read_block`): the entry token, the
 // incoming count and the outgoing token.
@@ -127,6 +134,11 @@ const TOKEN_PAIR_WORDS: u64 = 2;
 // A body plan entry's function and word count, before its words.
 const PLAN_HEADER_WORDS: u64 = 2;
 const NO_BODY_PLAN: Str = "no body plan for a definition: ";
+// An executable's error ends with `<refused> of <count> definitions refused`.
+const REFUSED_OF: Str = " of ";
+const REFUSED_TAIL: Str = " definitions refused";
+// Between the definition and why the planner gave it no plan.
+const WHY_SEPARATOR: Str = ": ";
 const RESULT_HOMES: Str = "a definition builds its result in place, which needs result homes: ";
 
 pub struct Reader {
@@ -242,9 +254,11 @@ fn define_one(
         push_instance_name(inout err, in d, index);
         return err;
     }
+    // The count word: the body's own calls, then its handlers' nested
+    // calls above `NESTED_CALLS_SHIFT` (#2831).
     let nc = at64(in calls.words, call_at);
     let mut callees: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for j in 0..nc {
+    for j in 0..call_count(nc) {
         let c = at64(in calls.words, wrapping_add(wrapping_add(call_at, 1), j));
         callees.push(
             if c == NO_CALLEE {
@@ -272,6 +286,8 @@ fn define_one(
         err.extend(in NO_BODY_PLAN.as_bytes());
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
+        err.extend(in WHY_SEPARATOR.as_bytes());
+        push_why(at64(in plans.why, index), inout err);
         return err;
     }
     let plan_end = wrapping_add(at, at64(in plans.words, wrapping_sub(at, 1)));
@@ -333,8 +349,27 @@ fn define_one(
     for k in first..np {
         args.push(NO_VALUE);
     }
-    // No slice parameter is read once at entry (#2653).
-    args.push(0);
+    // The slice parameters read once at entry (#2653), on the optimize
+    // path.
+    let view = at64(in plans.view_at, index);
+    if view == NO_PLAN {
+        args.push(0);
+    } else {
+        let mut k = view;
+        let nviews = at64(in plans.views, k);
+        args.push(nviews);
+        k = wrapping_add(k, 1);
+        for _ in 0..nviews {
+            args.push(at64(in plans.views, k));
+            let nr = at64(in plans.views, wrapping_add(k, 1));
+            args.push(nr);
+            k = wrapping_add(k, 2);
+            for _ in 0..nr {
+                args.push(at64(in plans.views, k));
+                k = wrapping_add(k, 1);
+            }
+        }
+    }
     // The sequence runtime's words (#2653): a body that grows a sequence
     // or frees a drop slot defines the runtime at its first use, as the
     // walk does.
@@ -541,14 +576,24 @@ fn optimize_function(inout b: Builder, in m: Module) -> ChunkSeq[u8] eff [Ffi[Cr
 // entries, and for each instance the start of its function's plan words
 // (`NO_PLAN` when it has none).
 pub struct Plans {
+    // the functions' nested calls (the `NESTED_CALLS_ENTRY` entries), each
+    // `[function, n, n instructions]`
+    nested: ChunkSeq[u64],
     words: ChunkSeq[u64],
     at: ChunkSeq[u64],
     // per instance: the graph half of the plain gate (`graph_plain` of its
     // function's graph; 0 when the program has no graph for it)
     graph: ChunkSeq[u64],
+    // per instance: where its entry views start in `views` (NO_PLAN for
+    // none), each as `[count, then per view its parameter index, read
+    // count and reads' value indexes]`
+    view_at: ChunkSeq[u64],
+    views: ChunkSeq[u64],
     // per instance: SET when its graph may return a value that
     // `aggregates::plan` builds in the result (`result_built`)
     built: ChunkSeq[u64],
+    // per instance: why it has no plan (codegen-scalar refusals.ves)
+    why: ChunkSeq[u64],
 }
 
 impl Plans {
@@ -625,8 +670,16 @@ pub struct CallWords {
     at: ChunkSeq[u64],
 }
 
-fn call_words_of(in walk: Slice[u8], count: u64) -> CallWords {
-    let words = native_walk_call_words_bytes(in walk);
+// The calls a count word of the call words holds: its own and its
+// handlers' nested calls.
+fn call_count(word: u64) -> u64 {
+    wrapping_add(word & CALLEE_INDEX_MASK, word >> NESTED_CALLS_SHIFT)
+}
+
+// @vesper/native-walk's call words of the walk's program, each instance's
+// handlers' nested calls after its own (`nested`, `Plans::nested`).
+fn call_words_of(in walk: Slice[u8], in nested: Slice[u64], count: u64) -> CallWords {
+    let words = native_walk_call_words_nested_bytes(in walk, in nested);
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     at.resize(count, NO_PLAN);
     let n = at64(in words, 0);
@@ -639,17 +692,38 @@ fn call_words_of(in walk: Slice[u8], count: u64) -> CallWords {
             break;
         }
         let index = at64(in words, k);
-        let calls = at64(in words, wrapping_add(k, 1));
+        let calls = call_count(at64(in words, wrapping_add(k, 1)));
         let ok = at.try_set(index, wrapping_add(k, 1));
         k = wrapping_add(wrapping_add(k, CALL_HEADER_WORDS), calls);
     }
     CallWords { words: words, at: at }
 }
 
-fn plans_of(in program: Slice[u8], in d: Declared) -> Plans {
-    let words = codegen_scalar_body_plan_prefix(in program);
+// The body plans of the walk's `program`, with the foreign-call facts
+// `foreign` (#2751; empty for none).
+fn plans_of(
+    in program: Slice[u8],
+    in foreign: Slice[u8],
+    in d: Declared,
+    executable: bool
+) -> Plans {
+    // A generic instance takes the plan of its own substituted graph
+    // (generic.ves), never its generic graph's. On the optimize path every
+    // graph is planned with the small-enum facts (facts.ves).
+    let generic = instance_plans(in program, in foreign, d.name_at.len(), d.optimize, executable);
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut row_whys: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if d.optimize {
+        words.extend(in generic.main.as_slice());
+        row_whys.extend(in generic.main_why.as_slice());
+    } else {
+        let (plan_words, whys) = codegen_scalar_body_plan_prefix_why(in program, in foreign);
+        words = plan_words;
+        row_whys = whys;
+    }
     // per program function: the start of its plan words
     let mut by_row: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut k: u64 = 0;
     loop {
         if wrapping_add(k, PLAN_HEADER_WORDS) > words.len() {
@@ -657,6 +731,16 @@ fn plans_of(in program: Slice[u8], in d: Declared) -> Plans {
         }
         let row = at64(in words, k);
         let n = at64(in words, wrapping_add(k, 1));
+        // A function's nested calls, for `call_words_of`.
+        if row >= NESTED_CALLS_ENTRY {
+            let start = wrapping_add(k, PLAN_HEADER_WORDS);
+            let end = wrapping_add(start, n);
+            nested.push(wrapping_sub(row, NESTED_CALLS_ENTRY));
+            nested.push(n);
+            nested.extend(in words[start..end]);
+            k = end;
+            continue;
+        }
         loop {
             if by_row.len() > row {
                 break;
@@ -668,11 +752,14 @@ fn plans_of(in program: Slice[u8], in d: Declared) -> Plans {
         k = wrapping_add(start, n);
     }
     let mut r = IrReader { pos: 0 };
-    let c = read_ctx(inout r, in program);
+    let mut c = read_ctx(inout r, in program);
     let p = read_program(inout r, in program, in c);
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut graph: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut view_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut views: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut built: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut why: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let count = d.name_at.len();
     for i in 0..count {
         let start = at64(in d.name_at, i);
@@ -684,23 +771,131 @@ fn plans_of(in program: Slice[u8], in d: Declared) -> Plans {
         let sym = c.names.lookup(in d.names[start..end]);
         let mut plan = NO_PLAN;
         let mut plain: u64 = 0;
+        let mut view = NO_PLAN;
         let mut builds: u64 = 0;
+        let mut reason = why_of(WHY_NO_GRAPH, 0);
         for j in 0..p.fn_count() {
             if p.function(j).name == sym {
+                reason = at64(in row_whys, j);
                 plan = match by_row.try_get(j) {
                     Option::Some(v) => v,
                     Option::None => NO_PLAN,
                 };
                 plain = if graph_plain(in p, j) { SET } else { 0 };
+                // The slice parameters the optimize path reads once at
+                // entry (`entry_views`); any other header hoist leaves the
+                // graph to the walk.
+                if d.optimize && plan != NO_PLAN {
+                    view = views.len();
+                    if !graph_views(inout c, in p, j, inout views) {
+                        plan = NO_PLAN;
+                        view = NO_PLAN;
+                        reason = why_of(WHY_HEADER_HOIST, 0);
+                    }
+                }
                 builds = if result_built(in p, j) { SET } else { 0 };
                 break;
             }
         }
+        if at64(in generic.generic, i) == SET {
+            let own = at64(in generic.at, i);
+            plan = if own == NO_INSTANCE_PLAN {
+                NO_PLAN
+            } else {
+                wrapping_add(words.len(), own)
+            };
+            reason = at64(in generic.why, i);
+        }
         at.push(plan);
         graph.push(plain);
+        view_at.push(view);
         built.push(builds);
+        why.push(reason);
     }
-    Plans { words: words, at: at, graph: graph, built: built }
+    words.extend(in generic.words.as_slice());
+    Plans {
+        words: words,
+        at: at,
+        graph: graph,
+        view_at: view_at,
+        views: views,
+        built: built,
+        nested: nested,
+        why: why
+    }
+}
+
+// `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
+// as the request words that `NativeCodegen::entry_views` makes: the view
+// count, then per view its parameter index, read count and the reads'
+// value indexes. False when a header hoist is not such a view.
+fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64]) -> bool {
+    let rows = entry_views(in p, inout c.types, in c.names, fi);
+    if at64(in rows, 0) != SET {
+        return false;
+    }
+    let ids = value_ids(in p, fi);
+    let count_at = out.len();
+    out.push(0);
+    let mut nviews: u64 = 0;
+    let mut k: u64 = 1;
+    loop {
+        if k >= rows.len() {
+            break;
+        }
+        out.push(at64(in rows, k));
+        let nr = at64(in rows, wrapping_add(k, 1));
+        out.push(nr);
+        k = wrapping_add(k, 2);
+        for _ in 0..nr {
+            let index = position(in ids, at64(in rows, k));
+            if index == NO_PLAN {
+                return false;
+            }
+            out.push(index);
+            k = wrapping_add(k, 1);
+        }
+        nviews = wrapping_add(nviews, 1);
+    }
+    out.try_set(count_at, nviews)
+}
+
+// The value ids of graph `fi`'s header, in its order (the walk's value
+// indexes).
+fn value_ids(in p: Program, fi: u64) -> ChunkSeq[u64] {
+    let f = p.function(fi);
+    let mut i = f.ha;
+    let np = p.op(i);
+    i = wrapping_add(i, 1);
+    for _ in 0..np {
+        // name, pass, path count and paths, type, span start and end
+        let nproj = p.op(wrapping_add(i, 2));
+        i = wrapping_add(wrapping_add(i, HEADER_PARAM_WORDS), nproj);
+    }
+    // result and effects, then the bounds' pairs and the names
+    i = wrapping_add(i, 2);
+    let nb = p.op(i);
+    i = wrapping_add(wrapping_add(i, 1), wrapping_mul(nb, 2));
+    let nn = p.op(i);
+    i = wrapping_add(wrapping_add(i, 1), nn);
+    let nv = p.op(i);
+    i = wrapping_add(i, 1);
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..nv {
+        ids.push(p.op(i));
+        i = wrapping_add(i, 2);
+    }
+    ids
+}
+
+// The index of `x` in `ids`, or NO_PLAN.
+fn position(in ids: ChunkSeq[u64], x: u64) -> u64 {
+    for k in 0..ids.len() {
+        if at64(in ids, k) == x {
+            return k;
+        }
+    }
+    NO_PLAN
 }
 
 fn push_dec(inout out: ChunkSeq[u8], value: u64) {
@@ -713,6 +908,23 @@ fn push_dec(inout out: ChunkSeq[u8], value: u64) {
 // The library object of one request (see the top of this file).
 pub fn library_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     object_of(in req, false)
+}
+
+// `library_object`'s answer to `req` read back: whether it built the
+// object, and the object or the error text (empty for an answer too
+// short to hold one).
+pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let answer = library_object(in req);
+    let status = answer.as_slice().try_read_u64_le(0).unwrap_or(FAILED);
+    let len = answer.as_slice().try_read_u64_le(WORD_BYTES).unwrap_or(0);
+    let start = wrapping_add(WORD_BYTES, WORD_BYTES);
+    let end = wrapping_add(start, len);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if end < start || end > answer.len() {
+        return (false, text);
+    }
+    text.extend(in answer[start..end]);
+    (status == OK, text)
 }
 
 // An executable's object (slice 4e, #2752), as `vesper build` compiles
@@ -798,7 +1010,7 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         module_free(m);
         return failure(in declare_err.as_slice());
     }
-    let (status, walk) = library_walk_calls_input(in calls.as_slice(), d.optimize);
+    let (status, walk, rest) = library_walk_calls_input_rest(in calls.as_slice(), d.optimize);
     if status != IrStatus::Ok {
         module_free(m);
         let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -806,12 +1018,22 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         push_dec(inout message, status);
         return failure(in message.as_slice());
     }
-    let plans = plans_of(in walk.as_slice(), in d);
+    let from = if rest > calls.len() {
+        calls.len()
+    } else {
+        rest
+    };
+    let plans = plans_of(in walk.as_slice(), in calls[from..calls.len()], in d, executable);
     let count = d.ids.len();
-    let callees = call_words_of(in walk.as_slice(), count);
+    let callees = call_words_of(in walk.as_slice(), in plans.nested.as_slice(), count);
     let runtime = runtime_words(in triple.as_slice());
     let mut pending: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
     let mut pending_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // A library stops at its first refused definition. An executable
+    // goes on through the rest, so its error also says how many the body
+    // hook still refuses (the Rust-free vesper's meter, #2831).
+    let mut first_err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut refused: u64 = 0;
     for index in 0..count {
         let err = define_one(
             inout m,
@@ -825,10 +1047,26 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
             inout pending_at
         );
         if err.len() != 0 {
-            free_pending(pending);
-            module_free(m);
-            return failure(in err.as_slice());
+            if !executable {
+                free_pending(pending);
+                module_free(m);
+                return failure(in err.as_slice());
+            }
+            if refused == 0 {
+                first_err = err;
+            }
+            refused = wrapping_add(refused, 1);
         }
+    }
+    if refused != 0 {
+        free_pending(pending);
+        module_free(m);
+        first_err.push(NEWLINE);
+        push_dec(inout first_err, refused);
+        first_err.extend(in REFUSED_OF.as_bytes());
+        push_dec(inout first_err, count);
+        first_err.extend(in REFUSED_TAIL.as_bytes());
+        return failure(in first_err.as_slice());
     }
     let err = define_pending(inout m, pending, in pending_at, in d);
     if err.len() != 0 {
