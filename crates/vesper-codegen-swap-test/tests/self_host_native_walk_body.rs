@@ -3565,8 +3565,8 @@ fn vesper_seq_drop_slots_match() {
     });
 }
 
-/// `SEQ_DROPS`'s functions emitted from Vesper, both settings, both
-/// comparisons of a JIT-running host.
+/// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
 const MIN_SEQ_DROPS_EMITTED: u64 = 22;
 
 /// Generic function instances (#2715), lent with their types substituted:
