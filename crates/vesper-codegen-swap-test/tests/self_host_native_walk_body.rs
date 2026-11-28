@@ -27,6 +27,8 @@ mod aggregate_facts;
 mod check_harness;
 #[path = "../../../tests/common/check_words.rs"]
 mod check_words;
+#[path = "../../../tests/common/foreign_facts.rs"]
+mod foreign_facts;
 #[path = "../../../tests/common/handler_facts.rs"]
 mod handler_facts;
 #[path = "../../../tests/common/ir_words.rs"]
@@ -124,6 +126,10 @@ fn plan_of(world: &vesper::check::World, program: &Program, optimize: bool) -> P
         // What each handler's expression holds (#2657), before the
         // optimize path's enum facts.
         input.extend(handler_facts::facts(world, program));
+        // The foreign operations it calls (#2751), from the library plan
+        // the compile installed.
+        let foreign_target = target().or_else(host_target).unwrap_or_default();
+        input.extend(foreign_facts::facts(world, program, foreign_target));
         if optimize {
             input.extend(aggregate_facts::facts(world, program));
         }
@@ -1299,8 +1305,9 @@ fn vesper_explicit_raises_match() {
 /// element of a local's copy in place. The walk's `index_below` elides the
 /// check of an index it can bound: a literal or a mask by one of the same
 /// block (`fixed`, `masked`) has none from Vesper too, while a local's
-/// constant (`local_const`) stays with the walk, as does a narrow element
-/// (`small`).
+/// constant (`local_const`) stays with the walk. A narrow element (`small`)
+/// is narrowed once for the index and again where it leaves the function,
+/// as the walk does.
 const TABLES: &str = "
 const TABLE: [u64; 4] = [3, 5, 9, 17];
 const FLAGS: [bool; 3] = [true, false, true];
@@ -1408,9 +1415,10 @@ fn vesper_constant_tables_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        // look, look_raise, flag, real, whole, search, in_runs, fixed, masked
-        // and copied, in both builds (and again for the JIT runs off-cross).
-        let min_emitted = if cross() { 20 } else { 40 };
+        // look, look_raise, flag, real, whole, search, in_runs, fixed, masked,
+        // copied and small, in both builds (and again for the JIT runs
+        // off-cross).
+        let min_emitted = if cross() { 22 } else { 44 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} table functions came from Vesper (expected {min_emitted})"
@@ -2974,6 +2982,165 @@ fn vesper_inout_arguments_to_fail_only_callees_match() {
 /// comparisons of a JIT-running host.
 const MIN_FAIL_SRET: u64 = 16;
 
+/// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
+/// passive for the frame, and a foreign operation is a direct call of its
+/// import symbol.
+const FFI_VSYS: &str = r#"sys library Probe (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "probe", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    linear extern type Ctx;
+    fn probe_sum(a: u32, b: u64) -> ForeignVal[u32];
+    fn probe_word(x: u64) -> ForeignVal[u64];
+    fn probe_byte(x: u8) -> ForeignVal[u16];
+    fn probe_signed(x: i64) -> ForeignVal[i32];
+    fn probe_unit(x: u64, f: bool) -> ForeignVal[Unit];
+    fn probe_new() -> ForeignVal[Option[Ctx]];
+    fn probe_use(inout c: Ctx, x: u32) -> ForeignVal[u32];
+    fn probe_peek(in c: Ctx) -> ForeignVal[u64];
+    fn probe_free(sink c: Ctx) -> ForeignVal[Unit];
+}
+"#;
+
+const FFI_SOURCE: &str = "
+fn sum(a: u32, b: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_sum(a, b)
+}
+fn word(x: u64) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_word(x)
+}
+fn small(x: u8) -> u16 eff [Ffi[Probe]] {
+    Probe::probe_byte(x)
+}
+fn signed(y: i64) -> i32 eff [Ffi[Probe]] {
+    Probe::probe_signed(y)
+}
+fn twice(x: u64) -> u64 eff [Ffi[Probe]] {
+    let y = word(x);
+    word(wrapping_add(y, 1))
+}
+fn unit(x: u64) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_unit(x, true);
+    x
+}
+fn use_ctx(inout c: Ctx, x: u32) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_use(inout c, x)
+}
+fn peek(in c: Ctx) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_peek(in c)
+}
+fn main() -> u64 eff [Ffi[Probe]] {
+    let s = sum(1, 2);
+    let t = twice(3);
+    let u = unit(4);
+    let v = small(5);
+    let w = signed(-6);
+    match Probe::probe_new() {
+        Some(c) => {
+            let mut c = c;
+            let k = use_ctx(inout c, s);
+            let p = peek(in c);
+            Probe::probe_free(c);
+            wrapping_add(wrapping_add(t, u), wrapping_add(p, widen_u64(k)))
+        },
+        None => 0,
+    }
+}
+";
+
+fn ffi_abi(target: &str) -> &'static str {
+    match target {
+        "x86_64-unknown-linux-gnu" => "sysv64",
+        "x86_64-pc-windows-msvc" => "win64",
+        "aarch64-apple-darwin" => "darwin64",
+        _ => "aapcs64",
+    }
+}
+
+/// Builds `entry` of a foreign program with its call plan in place.
+fn build_ffi(
+    checked: &vesper::ffi_lowering::ForeignChecked,
+    target: &'static str,
+    optimize: bool,
+) -> Result<Build, String> {
+    checked
+        .with_lowering(Some(target), |w| {
+            vesper::native::object_with_options(w, "main", Some(target), optimize)
+        })
+        .map(|(object, clif)| Build {
+            clif: split_clif(&clif),
+            object,
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn vesper_bodies_with_foreign_calls_match() {
+    big_stack(|| {
+        // Compile the planner and hook first: their own compile would
+        // replace the foreign-call plan the builds below install.
+        vesper();
+        let target = target().unwrap_or("x86_64-unknown-linux-gnu");
+        let vsys = FFI_VSYS
+            .replace("@TARGET@", target)
+            .replace("@ABI@", ffi_abi(target));
+        let mut imports = vesper::ffi_lowering::Imports::new();
+        imports
+            .add(&vsys, vesper::ffi_lowering::Handler::Direct)
+            .expect("the probe library imports");
+        let checked =
+            vesper::ffi_lowering::check_source(FFI_SOURCE, &imports).unwrap_or_else(|e| {
+                panic!(
+                    "the foreign program does not check: {e} {:?}",
+                    e.diagnostics
+                )
+            });
+        let mut total = Diff::default();
+        let before = EMITTED.load(Ordering::Relaxed);
+        for optimize in [true, false] {
+            PLAN.with(|p| *p.borrow_mut() = None);
+            let rust = build_ffi(&checked, target, optimize);
+            let hooked =
+                codegen_swap::with_hooks(hooks(), || build_ffi(&checked, target, optimize));
+            let (r, h) = (rust.expect("rust build"), hooked.expect("hooked build"));
+            let mut d = Diff {
+                worlds: 1,
+                functions: r.clif.len(),
+                ..Diff::default()
+            };
+            for (key, text) in &r.clif {
+                match h.clif.get(key) {
+                    Some(t) if t == text => {}
+                    Some(t) => d
+                        .clif
+                        .push(("ffi".into(), key.clone(), first_difference(text, t))),
+                    None => d.clif.push(("ffi".into(), key.clone(), "missing".into())),
+                }
+            }
+            if r.object != h.object {
+                d.objects.push(format!("ffi (optimize {optimize})"));
+            }
+            total.add(d);
+        }
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "foreign bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_FOREIGN_BODIES,
+            "only {emitted} foreign bodies came from Vesper (expected >= {MIN_FOREIGN_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FFI_SOURCE`'s `sum`, `word`, `small`, `signed`, `unit` (foreign calls of
+/// scalars, narrow results and `bool`s) and `twice` (calls of an `Ffi` function), at both optimizer
+/// settings. The handle calls and `main`'s match stay on the walk.
+const MIN_FOREIGN_BODIES: u64 = 12;
+
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
 const SCALARS_6Y: &str = "
@@ -3242,7 +3409,10 @@ const MIN_GENERIC_INSTANCES: u64 = 14;
 /// struct elements, copied out and in; and indexes `index_below` proves in
 /// bounds (a literal, a mask or a remainder by one), which have no check;
 /// and compound element writes, checked where they may overflow (`add_all`,
-/// `signed_down`, `report_add`). A mask wider than the array (`wide_mask`)
+/// `signed_down`, `report_add`). Narrow elements (`[u8; 32]`, `[i8; 4]`,
+/// `[u16; 4]`) are narrowed after each load and before each store, the way
+/// the walk coerces them (`digest_byte`, `digest_mark`, `digest_bump`,
+/// `signed_bytes`, `narrow_sum`). A mask wider than the array (`wide_mask`)
 /// stays with the walk.
 const ARRAYS: &str = "
 fn total(in xs: [u64; 16]) -> u64 {
@@ -3361,6 +3531,45 @@ fn signed_down(n: i64) -> i64 eff [Fail[ArithOverflow]] {
     }
     a[1]
 }
+copy struct Digest {
+    len: u64,
+    hash: [u8; 32]
+}
+fn digest_new(len: u64) -> Digest {
+    Digest { len: len, hash: [0; 32] }
+}
+fn digest_byte(in d: Digest, i: u64) -> u64 {
+    if i < 32 { widen_u64(d.hash[i]) } else { d.len }
+}
+fn digest_mark(inout d: Digest, at: u64, b: u8) {
+    d.hash[at & 31] = b;
+    d.hash[0] = 255;
+}
+fn digest_bump(inout d: Digest, at: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    d.hash[at] += 200;
+}
+fn signed_bytes(i: u64) -> i64 eff [Fail[ArithOverflow]] {
+    let mut a: [i8; 4] = [-3, 4, -5, 6];
+    for j in 0..4 {
+        a[j] -= 100;
+    }
+    if i < 4 { widen_i64(a[i]) } else { 0 }
+}
+fn narrow_sum(in xs: [u16; 4]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..4 {
+        s = wrapping_add(s, widen_u64(xs[i]));
+    }
+    s
+}
+fn digest_run(i: u64) -> u64 {
+    let mut d = digest_new(i);
+    digest_mark(inout d, i, 7);
+    let a = handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { digest_bump(inout d, i); 1 } with { return v => v, raise(x, k) => 5050, } } with { return v => v, raise(x, k) => 5151, };
+    let b = handle Fail[ArithOverflow] in { wrapping_u64(signed_bytes(i)) } with { return v => v, raise(x, k) => 5252, };
+    let hs: [u16; 4] = [1, 65535, 3, 4];
+    wrapping_add(wrapping_add(a, b), wrapping_add(digest_byte(d, i), wrapping_add(digest_byte(d, 0), narrow_sum(hs))))
+}
 fn caught(i: u64) -> u64 {
     let ys: [u64; 4] = [1, 2, 3, 4];
     let a = handle Fail[RuntimeError] in { pick(ys, i) } with { return v => v, raise(e, k) => 4242, };
@@ -3386,6 +3595,7 @@ fn main() -> u64 {
     let xs: [u64; 16] = [7; 16];
     let ys: [u64; 4] = [1, 2, 3, 4];
     let sum = wrapping_add(total(xs), wrapping_add(pick_safe(ys, 2), wrapping_add(fill(3), bump(5))));
+    let sum = wrapping_add(sum, wrapping_add(digest_run(0), wrapping_add(digest_run(3), digest_run(40))));
     wrapping_add(sum, wrapping_add(caught(1), caught(7)))
 }
 ";
@@ -3408,9 +3618,10 @@ fn vesper_array_elements_match() {
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
         // total, pick, pick_safe, fill, put, bump, report_new, report_word,
         // report_set, report_put, reversed, board_new, board_covered,
-        // board_put, board_shift, masked_put, rem_pick, add_all, signed_down
-        // and report_add, at least once in each build.
-        let min_emitted = if cross() { 20 } else { 40 };
+        // board_put, board_shift, masked_put, rem_pick, add_all, signed_down,
+        // report_add, digest_byte, digest_mark, digest_bump, signed_bytes and
+        // narrow_sum, at least once in each build.
+        let min_emitted = if cross() { 25 } else { 50 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} array functions came from Vesper (expected {min_emitted})"
