@@ -4505,3 +4505,64 @@ fn vesper_wide_divisions_match() {
 /// `WIDE_DIVISIONS`' functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
 const MIN_WIDE_DIVISIONS_EMITTED: u64 = 34;
+
+/// Range-checked shifts (`Codegen::shift`, #2873): an amount the checker
+/// cannot prove below the kind's width raises `Fail[ArithOverflow]`, the
+/// shape of beacon's `bin_range`.
+const CHECKED_SHIFTS: &str = "
+fn width(octave: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let one: u64 = 1;
+    one << (octave - 4)
+}
+fn down(x: u32, n: u32) -> u32 eff [Fail[ArithOverflow]] {
+    x >> n
+}
+fn arith(x: i64, n: i64) -> i64 eff [Fail[ArithOverflow]] {
+    x >> n
+}
+fn small(x: u8, n: u8) -> u8 eff [Fail[ArithOverflow]] {
+    x << n
+}
+fn main() -> i64 {
+    handle Fail[ArithOverflow] in {
+        wrapping_i64(width(9)) ^ widen_i64(down(4096, 3)) ^ arith(-64, 2)
+            ^ widen_i64(small(3, 2)) ^ wrapping_i64(width(80))
+    } with {
+        return value => value,
+        raise(overflow, resume) => -1,
+    }
+}
+";
+
+#[test]
+fn vesper_checked_shifts_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CHECKED_SHIFTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("checked shifts", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "checked shifts: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_CHECKED_SHIFTS_EMITTED / 2
+        } else {
+            MIN_CHECKED_SHIFTS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} checked shift functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `CHECKED_SHIFTS`' functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_CHECKED_SHIFTS_EMITTED: u64 = 16;
