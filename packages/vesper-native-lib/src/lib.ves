@@ -66,9 +66,7 @@ use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why,
 use @vesper/codegen-calls::data::{calls_input_round_trip};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/place-ir::{Program, read_program};
-use @vesper/codegen-aggregates::homes::{
-    HOMES_ELSEWHERE, HOMES_LISTED, HOMES_SPLIT, HOMES_UNPLANNED
-};
+use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNPLANNED};
 use @vesper/bounds-hoist::pass::{entry_views};
 use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
@@ -77,7 +75,7 @@ use self::declare::{
     Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, declare_executable,
     declare_library, declared_new, exports_new
 };
-use self::generic::{HOME_HEADER_WORDS, NO_INSTANCE_PLAN, home_entry, instance_plans};
+use self::generic::{HOMES_ENTRY, HOME_HEADER_WORDS, NO_INSTANCE_PLAN, home_entry, instance_plans};
 
 // The answer's status words.
 const OK: u64 = 0;
@@ -137,8 +135,6 @@ const REFUSED_TAIL: Str = " definitions refused";
 // Between the definition and why the planner gave it no plan.
 const WHY_SEPARATOR: Str = ": ";
 const RESULT_HOMES: Str = "a definition builds its result in place, but has no result pointer: ";
-const NO_HOMES: Str = "a definition has no result homes: ";
-const SPLIT_LOCALS: Str = "a definition splits locals, which the walk lowers itself: ";
 const ELSEWHERE_HOMES: Str = "a definition builds a value in place outside its result: ";
 const NO_REFUSAL: Str = "";
 
@@ -318,13 +314,14 @@ fn define_one(
     } else {
         at64(in homes, 0)
     };
-    let refusal = if home_status == HOMES_SPLIT {
-        SPLIT_LOCALS
-    } else if home_status == HOMES_ELSEWHERE {
+    // A graph the walk lowers itself (split locals, another home, no
+    // plan) lists no homes, as before result homes; one that also builds
+    // in its result stays refused.
+    let listed = home_status == HOMES_LISTED;
+    let in_result = homes.len() >= HOME_HEADER_WORDS && at64(in homes, 1) != 0;
+    let refusal = if home_status == HOMES_ELSEWHERE && in_result {
         ELSEWHERE_HOMES
-    } else if home_status != HOMES_LISTED {
-        NO_HOMES
-    } else if at64(in homes, 1) != 0 && !has_pointer {
+    } else if listed && in_result && !has_pointer {
         RESULT_HOMES
     } else {
         NO_REFUSAL
@@ -364,7 +361,11 @@ fn define_one(
     args.push(nc);
     args.extend(in callees.as_slice());
     args.push(result);
-    args.extend(in homes[1..homes.len()]);
+    if listed {
+        args.extend(in homes[1..homes.len()]);
+    } else {
+        args.push(0);
+    }
     // No parameter has an address: every one is its block parameter
     // (`codegen_swap::body::NO_VALUE` per parameter, #2563).
     args.push(widen_u64(wrapping_sub(np, first)));
@@ -709,6 +710,8 @@ fn plans_of(
     // per program function: the start of its plan words
     let mut by_row: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // The optimize path's result homes of the program's graphs.
+    let mut main_homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut k: u64 = 0;
     loop {
         if wrapping_add(k, PLAN_HEADER_WORDS) > words.len() {
@@ -716,6 +719,13 @@ fn plans_of(
         }
         let row = at64(in words, k);
         let n = at64(in words, wrapping_add(k, 1));
+        if row == HOMES_ENTRY {
+            let start = wrapping_add(k, PLAN_HEADER_WORDS);
+            let end = wrapping_add(start, n);
+            main_homes.extend(in words[start..end]);
+            k = end;
+            continue;
+        }
         // A function's nested calls, for `call_words_of`.
         if row >= NESTED_CALLS_ENTRY {
             let start = wrapping_add(k, PLAN_HEADER_WORDS);
@@ -758,7 +768,8 @@ fn plans_of(
         let mut plan = NO_PLAN;
         let mut plain: u64 = 0;
         // the start of the instance's result homes entry, in
-        // `generic.homes` for a generic instance, else `generic.main_homes`
+        // `generic.words` (after its plan words) for a generic instance,
+        // else in `main_homes`
         let mut home = NO_PLAN;
         let mut from_instance = false;
         let mut view = NO_PLAN;
@@ -771,7 +782,7 @@ fn plans_of(
                     Option::None => NO_PLAN,
                 };
                 plain = if graph_plain(in p, j) { SET } else { 0 };
-                home = home_entry(in generic.main_homes, j);
+                home = home_entry(in main_homes, j);
                 // The slice parameters the optimize path reads once at
                 // entry (`entry_views`); any other header hoist leaves the
                 // graph to the walk.
@@ -793,11 +804,10 @@ fn plans_of(
             } else {
                 wrapping_add(words.len(), own)
             };
-            let own_home = at64(in generic.home_at, i);
-            home = if own_home == NO_INSTANCE_PLAN {
+            home = if own == NO_INSTANCE_PLAN || !d.optimize {
                 NO_PLAN
             } else {
-                own_home
+                wrapping_add(own, at64(in generic.words, wrapping_sub(own, 1)))
             };
             from_instance = true;
             reason = at64(in generic.why, i);
@@ -806,9 +816,9 @@ fn plans_of(
         graph.push(plain);
         home_at.push(
             if from_instance {
-                copy_homes(in generic.homes, home, inout homes)
+                copy_homes(in generic.words, home, inout homes)
             } else {
-                copy_homes(in generic.main_homes, home, inout homes)
+                copy_homes(in main_homes, home, inout homes)
             }
         );
         view_at.push(view);
