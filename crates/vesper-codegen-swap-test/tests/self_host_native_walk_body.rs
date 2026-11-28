@@ -2999,6 +2999,9 @@ const FFI_VSYS: &str = r#"sys library Probe (
     fn probe_use(inout c: Ctx, x: u32) -> ForeignVal[u32];
     fn probe_peek(in c: Ctx) -> ForeignVal[u64];
     fn probe_free(sink c: Ctx) -> ForeignVal[Unit];
+    fn probe_len(nocapture in b: CSlice[u8]) -> ForeignVal[u64];
+    fn probe_fill(nocapture inout b: CSlice[u8], x: u8) -> ForeignVal[Unit];
+    fn probe_words(nocapture in w: CSlice[u32], n: u64) -> ForeignVal[u32];
 }
 "#;
 
@@ -3033,7 +3036,26 @@ fn close(sink c: Ctx) -> u64 eff [Ffi[Probe]] {
     Probe::probe_free(c);
     0
 }
+fn blen(in b: Slice[u8]) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_len(in b)
+}
+fn blen_text() -> u64 eff [Ffi[Probe]] {
+    Probe::probe_len(in \"text\".as_bytes())
+}
+fn words(in w: Slice[u32], n: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_words(in w, n)
+}
+fn fill(inout b: Slice[u8]) eff [Ffi[Probe]] {
+    Probe::probe_fill(inout b, 7);
+}
 fn main() -> u64 eff [Ffi[Probe]] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    v.push(1);
+    fill(inout v.as_slice_mut());
+    let mut ws: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ws.push(2);
+    let n = words(in ws.as_slice(), 1);
+    let l = wrapping_add(blen(in \"abc\".as_bytes()), wrapping_add(blen_text(), blen(in v.as_slice())));
     let s = sum(1, 2);
     let t = twice(3);
     let u = unit(4);
@@ -3045,7 +3067,7 @@ fn main() -> u64 eff [Ffi[Probe]] {
             let k = use_ctx(inout c, s);
             let p = peek(in c);
             let _z = close(c);
-            wrapping_add(wrapping_add(t, u), wrapping_add(p, widen_u64(k)))
+            wrapping_add(wrapping_add(t, u), wrapping_add(wrapping_add(p, l), widen_u64(wrapping_add(k, n))))
         },
         None => 0,
     }
@@ -3145,7 +3167,7 @@ fn vesper_bodies_with_foreign_calls_match() {
 /// (handles lent `inout`, `in` and `sink`) and `twice` (calls of an `Ffi`
 /// function), at both optimizer settings. `main` (an `Option` result)
 /// stays on the walk.
-const MIN_FOREIGN_BODIES: u64 = 18;
+const MIN_FOREIGN_BODIES: u64 = 26;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
@@ -3217,98 +3239,6 @@ fn vesper_scalar_bodies_try_byte_at_and_try_get_options() {
         assert!(
             emitted >= min_emitted,
             "#2654 slice 3 functions should come from Vesper (expected >= {min_emitted}, got {emitted})"
-        );
-        assert!(total.is_clean(), "{}", total.summary());
-    });
-}
-
-// #2653: a slice's `try_get` fused with its block's `match`
-// (`seq_native::fused_reads`): the bounds check and element address in
-// variables, the arms' tests on the check and `Some(x)` loading the
-// element.
-const FUSED_TRY_GET: &str = "
-fn byte(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
-}
-fn word(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::None => 5,
-        Option::Some(v) => v,
-    }
-}
-fn has(in s: Slice[u32], i: u64) -> bool {
-    match s.try_get(i) {
-        Option::Some(_) => true,
-        _ => false,
-    }
-}
-fn half_or(in s: Slice[u16], i: u64, d: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(h) => wrapping_add(widen_u64(h), d),
-        _ => d,
-    }
-}
-fn real(in s: Slice[f64], i: u64) -> f64 {
-    match s.try_get(i) {
-        Option::Some(x) => x * 2.0,
-        Option::None => 0.5,
-    }
-}
-fn main() -> i64 {
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    bytes.push(7);
-    bytes.push(9);
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    words.push(11);
-    let mut quads: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    quads.push(3);
-    let mut halves: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    halves.push(300);
-    let mut reals: ChunkSeq[f64] = ChunkSeq::new[f64]();
-    reals.push(1.25);
-    let a = widen_u64(byte(in bytes.as_slice(), 1)) ^ widen_u64(byte(in bytes.as_slice(), 4));
-    let b = word(in words.as_slice(), 0) ^ word(in words.as_slice(), 2);
-    let c = if has(in quads.as_slice(), 0) && !has(in quads.as_slice(), 1) { 13 } else { 17 };
-    let d = half_or(in halves.as_slice(), 0, 1) ^ half_or(in halves.as_slice(), 3, 2);
-    let e = if real(in reals.as_slice(), 0) > real(in reals.as_slice(), 1) { 19 } else { 23 };
-    wrapping_i64(a ^ b ^ c ^ d ^ e)
-}
-";
-
-/// `FUSED_TRY_GET`'s five functions, both settings, both comparisons of
-/// a JIT-running host.
-const MIN_FUSED_TRY_GET: u64 = 20;
-
-#[test]
-fn vesper_fused_try_get_matches_match() {
-    big_stack(|| {
-        let parsed = vesper::parser::parse(FUSED_TRY_GET);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let checked = vesper::check::check(&parsed.module);
-        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-        if let Err(e) = build(&checked.world, "main", true) {
-            panic!("the fused try_get program does not build: {e}");
-        }
-        let before = EMITTED.load(Ordering::Relaxed);
-        let total = both("fused_try_get", &checked.world, true);
-        let emitted = EMITTED.load(Ordering::Relaxed) - before;
-        eprintln!(
-            "fused_try_get: {}; {emitted} functions emitted from Vesper",
-            total.summary()
-        );
-        let ran = if cross() { 0 } else { 2 };
-        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        let min_emitted = if cross() {
-            MIN_FUSED_TRY_GET / 2
-        } else {
-            MIN_FUSED_TRY_GET
-        };
-        assert!(
-            emitted >= min_emitted,
-            "fused try_get functions should come from Vesper (expected >= {min_emitted}, got {emitted})"
         );
         assert!(total.is_clean(), "{}", total.summary());
     });
@@ -3570,6 +3500,98 @@ fn vesper_generic_instances_match() {
 /// host compares each setting twice). The `Pair` instances wait on plain
 /// generic products in the planner (#2689).
 const MIN_GENERIC_INSTANCES: u64 = 14;
+
+// #2653: a slice's `try_get` fused with its block's `match`
+// (`seq_native::fused_reads`): the bounds check and element address in
+// variables, the arms' tests on the check and `Some(x)` loading the
+// element.
+const FUSED_TRY_GET: &str = "
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::None => 5,
+        Option::Some(v) => v,
+    }
+}
+fn has(in s: Slice[u32], i: u64) -> bool {
+    match s.try_get(i) {
+        Option::Some(_) => true,
+        _ => false,
+    }
+}
+fn half_or(in s: Slice[u16], i: u64, d: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(h) => wrapping_add(widen_u64(h), d),
+        _ => d,
+    }
+}
+fn real(in s: Slice[f64], i: u64) -> f64 {
+    match s.try_get(i) {
+        Option::Some(x) => x * 2.0,
+        Option::None => 0.5,
+    }
+}
+fn main() -> i64 {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.push(7);
+    bytes.push(9);
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(11);
+    let mut quads: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    quads.push(3);
+    let mut halves: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    halves.push(300);
+    let mut reals: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    reals.push(1.25);
+    let a = widen_u64(byte(in bytes.as_slice(), 1)) ^ widen_u64(byte(in bytes.as_slice(), 4));
+    let b = word(in words.as_slice(), 0) ^ word(in words.as_slice(), 2);
+    let c = if has(in quads.as_slice(), 0) && !has(in quads.as_slice(), 1) { 13 } else { 17 };
+    let d = half_or(in halves.as_slice(), 0, 1) ^ half_or(in halves.as_slice(), 3, 2);
+    let e = if real(in reals.as_slice(), 0) > real(in reals.as_slice(), 1) { 19 } else { 23 };
+    wrapping_i64(a ^ b ^ c ^ d ^ e)
+}
+";
+
+/// `FUSED_TRY_GET`'s five functions, both settings, both comparisons of
+/// a JIT-running host.
+const MIN_FUSED_TRY_GET: u64 = 20;
+
+#[test]
+fn vesper_fused_try_get_matches_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FUSED_TRY_GET);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the fused try_get program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("fused_try_get", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "fused_try_get: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FUSED_TRY_GET / 2
+        } else {
+            MIN_FUSED_TRY_GET
+        };
+        assert!(
+            emitted >= min_emitted,
+            "fused try_get functions should come from Vesper (expected >= {min_emitted}, got {emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
 
 /// Array locals and parameters (#2820, part of #1509): elements of an `in`
 /// array parameter, of a local array and of an array field read in place
