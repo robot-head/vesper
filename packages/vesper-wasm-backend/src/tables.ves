@@ -426,9 +426,45 @@ impl L {
         self.cur_fn.code.global_set(self.heap);
     }
 
-    // Mark the current function when its body calls a heap intrinsic that
-    // moves the heap pointer (see `emit_scalar_return_rewind`).
+    // Mark the current function when its body calls a function that moves
+    // the heap pointer, itself or through its callees (see
+    // `emit_scalar_return_rewind`).
     pub fn scan_heap_moves(inout self, fn_index: u64) {
+        let name = self.ctx.ir.program.function(fn_index).name;
+        self.cur_fn.heap_moves = self.heap_movers.try_get(w(name)).unwrap_or(1) != 0;
+    }
+
+    // `heap_movers[name]` is 1 when the function calls a heap intrinsic that
+    // moves the heap pointer, directly or through a chain of direct calls.
+    // Computed once before the define loop, to a fixed point over the
+    // program's functions, so the table sits below the loop's rewinds.
+    pub fn find_heap_movers(inout self) {
+        let name_count = self.ctx.names.len();
+        self.heap_movers.reserve(name_count);
+        for _ in 0..name_count {
+            self.heap_movers.push(0);
+        }
+        let mut changed = true;
+        loop {
+            if !changed {
+                break;
+            }
+            changed = false;
+            for fn_index in 0..self.ctx.ir.program.fn_count() {
+                let name = self.ctx.ir.program.function(fn_index).name;
+                if self.heap_movers.try_get(w(name)).unwrap_or(1) != 0 {
+                    continue;
+                }
+                if self.calls_heap_mover(fn_index) {
+                    let ok = self.heap_movers.try_set(w(name), 1);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Whether function `fn_index` directly calls a function in `heap_movers`.
+    fn calls_heap_mover(in self, fn_index: u64) -> bool {
         let row = self.ctx.ir.program.function(fn_index);
         for block_index in 0..row.bc {
             let blk = self.ctx.ir.program.block(add(row.b0, block_index));
@@ -436,12 +472,15 @@ impl L {
                 let instr = self.ctx.ir.program.inst(add(blk.i0, ii));
                 if instr.op == Op::Call {
                     let callee = n32(self.ctx.ir.word(instr.a));
-                    if self.moves_heap(callee) {
-                        self.cur_fn.heap_moves = true;
+                    if self.moves_heap(callee)
+                        || self.heap_movers.try_get(w(callee)).unwrap_or(0) != 0
+                    {
+                        return true;
                     }
                 }
             }
         }
+        false
     }
 
     // Whether `callee` is a heap intrinsic that moves the heap pointer.
@@ -884,6 +923,7 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         arity,
         instructions,
         max_instructions,
+        heap_movers,
         cur_fn,
     } = old_lowerer;
     let Builder {
@@ -970,6 +1010,7 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         arity: arity,
         instructions: instructions,
         max_instructions: max_instructions,
+        heap_movers: heap_movers,
         cur_fn: cur_fn,
     };
     let next_perm = stage2_heap_swap(scratch_at_rebuild);
