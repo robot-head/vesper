@@ -253,4 +253,28 @@ pub fn word(in s: Slice[u64], i: u64) -> u64 {
     }
 }",
     ),
+    // A sequence field of an `in` struct parameter read once at entry
+    // (#2873): its handle loaded from the field's offset.
+    (
+        "field_views",
+        "pub struct Bag { width: u64, xs: ChunkSeq[u64] }
+fn at(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+pub fn bag_sum(in b: Bag) -> u64 {
+    let mut s: u64 = 0;
+    let mut j: u64 = 0;
+    loop {
+        if j >= b.width {
+            break;
+        }
+        s = wrapping_add(s, at(in b.xs.as_slice(), j));
+        j = wrapping_add(j, 1);
+    }
+    s
+}",
+    ),
 ];
