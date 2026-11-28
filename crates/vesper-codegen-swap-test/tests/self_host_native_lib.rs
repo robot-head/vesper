@@ -292,12 +292,6 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: an inout scalar parameter"));
             return;
         }
-        // @vesper/native-lib reads no slice parameter at entry (#2653).
-        let views = codegen_swap::body::entry_views(args).unwrap_or_default();
-        if !views.is_empty() {
-            r.refused = Some(format!("{function}: a slice parameter read at entry"));
-            return;
-        }
         // @vesper/native-lib plans a handler from Stage 2's handler facts
         // (#2831), which a calls input from the Rust compiler does not
         // carry, so a body with nested calls stays with the walk.
@@ -314,7 +308,10 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: another source-locations word"));
             return;
         }
-        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes);
+        // The slice parameters read once at entry, which @vesper/native-lib
+        // finds itself (#2653): their words after the view count.
+        let views = codegen_swap::body::entry_views(args).map_or(0, <[u64]>::len);
+        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes + views);
         r.defined.push(Defined {
             func,
             key: function,
