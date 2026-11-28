@@ -769,8 +769,9 @@ fn edge_cases_and_limits_match_the_rust_parser() {
         cases.push(format!("{}fn f() {{}}", "` ".repeat(n)));
         cases.push(format!("{} `", ")".repeat(n)));
     }
-    // Tokens: around the 65,536-token limit.
-    for n in [32767, 32768, 32769, 40000] {
+    // Tokens: past the old 65,536-token default and around the 262,144-token
+    // limit (`lexer::HARD_TOKENS`, the default since #2880).
+    for n in [32767, 32768, 32769, 40000, 131071, 131072, 131073] {
         cases.push("a ".repeat(n));
         cases.push(format!("fn f() {{ {} }}", "x;".repeat(n)));
     }
@@ -1806,6 +1807,7 @@ fn surface_profile_matches_on_the_sugar_corpus() {
         "src/forge_frontend/sugar.rs",
         "src/packages/sugar.rs",
         "tests/forge_cli.rs",
+        "crates/vesper-cli-tests/tests/forge_cli.rs",
         "tests/fmt_cli.rs",
         "tests/package_paths.rs",
     ] {

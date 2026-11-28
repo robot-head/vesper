@@ -484,18 +484,19 @@ pub const STAGE2_CRANELIFT_PACKAGES: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Compiler packages over the WASI host libraries (StdFs, StdEnv,
-/// StdProcess, Blake3 and HybridCommands, whose wasm32-wasip2 sources import
-/// nothing or WASI calls): (stem, package, path, probe `src/lib.ves`, the
-/// probe's exit code). Both Stage 2 compilers must build each one to the same
-/// bytes, and the probe must run to that code. @vesper/driver-commands left
-/// the gaps when its engine calls moved to @vesper/driver-engines (#1996):
+/// StdProcess, Blake3, HybridCommands and EbpfSys, whose wasm32-wasip2
+/// sources import nothing or WASI calls): (stem, package, path, probe
+/// `src/lib.ves`, the probe's exit code). Both Stage 2 compilers must
+/// build each one to the same bytes, and the probe must run to that code.
+/// @vesper/driver-commands left the gaps when its engine calls moved to
+/// @vesper/driver-engines (#1996):
 /// `vesper lsp` there is refused, prints its refusal to WASI stderr (#2507),
 /// and exits with [`DRIVER_REFUSAL_EXIT`].
 pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[(
     "driver-commands",
     "@vesper/driver-commands",
     "packages/vesper-driver-commands",
-    "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
+    "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
     DRIVER_REFUSAL_EXIT,
 )];
 
@@ -515,19 +516,27 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-compiler",
-        "Stage 1 front end, checked as one unit; bootstrap/stage1.lock (tests/stage2_seed_runner.rs)",
+        "Stage 1 front end, checked as one unit; bootstrap/stage1.lock under the seed C runner (tests/seed_runner.rs)",
     ),
     (
         "vesper-lsp-server",
-        "the `vesper lsp` loop over the `hc_lsp_engine_*` seam of @vesper/driver-engines, the Rust session until the checker runs in Vesper (#1828 part 15); its JIT differentials are tests/self_host_lsp_core.rs `server_loop_matches_rust` and `live_loop_matches_rust`, and on wasm32-wasip2 driver-engines refuses the seam",
+        "the `vesper lsp` loop over the `hc_lsp_engine_*` seam of @vesper/driver-engines, the Rust session until the checker runs in Vesper (#1828 part 15), reading and writing the client through @vesper-std/process (part 16a); its JIT differentials are tests/self_host_lsp_core.rs `server_loop_matches_rust` and `live_loop_matches_rust`, and on wasm32-wasip2 driver-engines refuses the seam",
     ),
     (
         "vesper-driver-engines",
         "the command engines still in Rust (#1996), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 refuses each engine)",
     ),
     (
+        "vesper-ebpf-load",
+        "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 declines every load)",
+    ),
+    (
         "vesper-export-build",
         "`vesper build --lib`'s interface and binding from Stage 2's front end (#2270) as a native executable beside the Rust CLI (tests/self_host_codegen_export.rs); Stage 2 builds it inside @vesper/port-builder (//:vesper-port-builder.wasm, #2666)",
+    ),
+    (
+        "vesper-cli",
+        "the Rust-free `vesper` (#2831): crates/vesper-port-harness/tests/stage2_executable.rs `stage2_builds_the_rust_free_vesper` builds it natively with //:vesper-exe-builder.wasm and meters its refused definitions until it links",
     ),
     (
         "vesper-cranelift-native",

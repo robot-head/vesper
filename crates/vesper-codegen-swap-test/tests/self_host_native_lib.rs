@@ -27,6 +27,8 @@
 //! are also built with the passes off (`VESPER_CLIF_OPT=off`,
 //! `VESPER_VECTORIZE=off`), and the passes must change some of them, so
 //! the comparison covers them.
+#[path = "../../../tests/common/aggregate_facts.rs"]
+mod aggregate_facts;
 #[path = "../../../tests/common/check_harness.rs"]
 mod check_harness;
 #[path = "../../../tests/common/check_words.rs"]
@@ -75,6 +77,10 @@ const LIBRARY_TASK: u64 = 4;
 const MORE_ROOTS_TASK: u64 = 8;
 /// The library objects the passes must change.
 const MIN_CHANGED_BY_PASSES: usize = 2;
+/// The values built in a definition's result (`aggregates::plan`'s
+/// result homes) the identical objects must cover: the `homes` fixture's
+/// constructors, joins and calls.
+const MIN_RESULT_HOMES: usize = 4;
 /// The CLIF passes that the objects with the passes off are built without.
 const PASSES_OFF: [(&str, &str); 2] = [("VESPER_CLIF_OPT", "off"), ("VESPER_VECTORIZE", "off")];
 
@@ -175,6 +181,9 @@ struct Record {
     locations: Option<u64>,
     /// The library's interface: its 128-bit entries and v2 glue.
     interface: Option<LibraryInterface>,
+    /// The values the definitions build in their result (#2843), over
+    /// every definition.
+    result_homes: usize,
 }
 
 thread_local! {
@@ -187,11 +196,17 @@ thread_local! {
 fn walk_program(
     world: &vesper::check::World,
     program: &vesper::ir::Program,
+    optimize: bool,
 ) -> (Vec<u8>, HashSet<String>) {
     let mut planned = HashSet::new();
-    let Some((input, _)) = ir_words::program_input(world, program) else {
+    let Some((mut input, _)) = ir_words::program_input(world, program) else {
         return (vec![], planned);
     };
+    // The optimize path plans with the small-enum facts, as the hybrid's
+    // body hook does (crates/vesper-hybrid/src/swap/codegen_scalar.rs).
+    if optimize {
+        input.extend(aggregate_facts::facts(world, program));
+    }
     let names: Vec<&String> = program.functions.keys().collect();
     let words = vesper().plan.words(&input);
     let mut rest = &words[..];
@@ -243,6 +258,7 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
     let function = lent.site.function.to_owned();
     let world = lent.world;
     let program = lent.program;
+    let optimize = lent.optimize;
     let declared = declarations(&*lent.module);
     RECORD.with(|cell| {
         let mut r = cell.borrow_mut();
@@ -257,41 +273,34 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             }
         }
         if r.program.is_none() {
-            r.program = Some(walk_program(world, program));
+            r.program = Some(walk_program(world, program, optimize));
         }
         // The driver plans each body itself (slice 3a of #2349); a function
-        // without a plan stays with the walk.
-        if !r
-            .program
-            .as_ref()
-            .is_some_and(|(_, p)| p.contains(&function))
-        {
+        // without a plan stays with the walk. A generic instance (#2715) is
+        // planned from its own substituted program (#2737).
+        let planned = match codegen_swap::body_instance() {
+            Some((instance, name)) => walk_program(world, &instance, optimize).1.contains(&name),
+            None => r
+                .program
+                .as_ref()
+                .is_some_and(|(_, p)| p.contains(&function)),
+        };
+        if !planned {
             r.refused = Some(format!("{function}: no body plan"));
             return;
         }
         let args = lent.args;
         let np = args[2] as usize;
-        let Some((callees, sret, homes)) = codegen_swap::body::layout(args) else {
+        let Some((callees, _, homes)) = codegen_swap::body::layout(args) else {
             r.refused = Some(format!("{function}: a body request without its callees"));
             return;
         };
-        // @vesper/native-lib passes the frame's result (#2653) but builds
-        // no value in it, so a struct result with homes stays with the walk.
-        if sret != codegen_swap::body::NO_VALUE && !homes.is_empty() {
-            r.refused = Some(format!("{function}: builds values in its result"));
-            return;
-        }
+        r.result_homes += homes.len();
         // @vesper/native-lib binds each parameter to its block parameter,
         // so an `inout` scalar read through its address stays with the walk.
         let pointers = codegen_swap::body::pointers(args).unwrap_or_default();
         if pointers.iter().any(|p| *p != codegen_swap::body::NO_VALUE) {
             r.refused = Some(format!("{function}: an inout scalar parameter"));
-            return;
-        }
-        // @vesper/native-lib reads no slice parameter at entry (#2653).
-        let views = codegen_swap::body::entry_views(args).unwrap_or_default();
-        if !views.is_empty() {
-            r.refused = Some(format!("{function}: a slice parameter read at entry"));
             return;
         }
         // @vesper/native-lib gives no sequence runtime words, so a body
@@ -300,8 +309,9 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: frees drop slots"));
             return;
         }
-        // @vesper/native-lib emits no handler (#2657), so it lists only
-        // the body's own callees.
+        // @vesper/native-lib plans a handler from Stage 2's handler facts
+        // (#2831), which a calls input from the Rust compiler does not
+        // carry, so a body with nested calls stays with the walk.
         if codegen_swap::body::nested_callees(args).is_some_and(|n| !n.is_empty()) {
             r.refused = Some(format!("{function}: a handler's nested calls"));
             return;
@@ -317,7 +327,10 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: another source-locations word"));
             return;
         }
-        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes);
+        // The slice parameters read once at entry, which @vesper/native-lib
+        // finds itself (#2653): their words after the view count.
+        let views = codegen_swap::body::entry_views(args).map_or(0, <[u64]>::len);
+        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes + views);
         r.defined.push(Defined {
             func,
             key: function,
@@ -540,6 +553,7 @@ fn vesper_library_objects_match_vesper_build_lib() {
     let mut wide_entries = 0;
     let mut v2_libraries = 0;
     let mut drop_glue = 0;
+    let mut result_homes = 0;
     let mut changed_by_passes = 0;
     let mut failures = vec![];
     for (library, source) in LIBRARIES {
@@ -566,6 +580,7 @@ fn vesper_library_objects_match_vesper_build_lib() {
         let clif = String::from_utf8_lossy(read_bytes(&answer, &mut at)).into_owned();
         if object == rust {
             same += 1;
+            result_homes += record.result_homes;
             if let Some(i) = &record.interface {
                 wide_entries += i.functions.iter().filter(|f| needs_wide_entry(f)).count();
                 if i.is_v2() {
@@ -588,13 +603,18 @@ fn vesper_library_objects_match_vesper_build_lib() {
     eprintln!(
         "native-lib: {same} of {} library objects identical \
          ({wide_entries} 128-bit entries, {v2_libraries} v2 libraries, \
-         {drop_glue} drop functions); the CLIF passes change {changed_by_passes}",
+         {drop_glue} drop functions, {result_homes} values built in a result); \
+         the CLIF passes change {changed_by_passes}",
         LIBRARIES.len()
     );
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     assert!(
         wide_entries > 0 && v2_libraries > 0 && drop_glue > 0,
         "the libraries no longer cover 128-bit entries, v2 glue and drop glue"
+    );
+    assert!(
+        result_homes >= MIN_RESULT_HOMES,
+        "only {result_homes} values are built in a result"
     );
     assert!(
         changed_by_passes >= MIN_CHANGED_BY_PASSES,
@@ -736,5 +756,180 @@ fn cranelift_native_builds_the_same_functions() {
         functions > 0,
         "the driver built no functions through the shim"
     );
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The target bits of @vesper/cranelift-native's machine differential
+/// (packages/vesper-cranelift-native/src/machine_cfg.ves).
+mod machine_target {
+    pub const AARCH64: u64 = 1;
+    pub const HARDWARE_FAULTS: u64 = 2;
+    pub const CANONICALIZE_NANS: u64 = 4;
+    pub const X86: u64 = 8;
+    pub const PSHUFB: u64 = 16;
+    pub const SSE41: u64 = 32;
+    pub const FMA: u64 = 64;
+    pub const POPCNT: u64 = 128;
+    pub const ROUND: u64 = 256;
+}
+
+/// The x86-64 target the machine differential lowers for: Cranelift's
+/// baseline, or with `features` enabled.
+fn x86_isa(
+    features: &[&str],
+) -> std::sync::Arc<dyn vesper_cranelift_sys::cranelift_codegen::isa::TargetIsa> {
+    use vesper_cranelift_sys::cranelift_codegen::isa;
+    use vesper_cranelift_sys::cranelift_codegen::settings::{self, Configurable};
+    let mut builder = isa::lookup_by_name(X86_64_LINUX).expect("an x86-64 backend");
+    for feature in features {
+        builder.enable(feature).expect("a known x86-64 feature");
+    }
+    builder
+        .finish(settings::Flags::new(settings::builder()))
+        .expect("an x86-64 target")
+}
+
+const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
+
+/// The target bits of an x86-64 ISA, as the Rust lowering reads them.
+fn x86_bits(isa: &dyn vesper_cranelift_sys::cranelift_codegen::isa::TargetIsa) -> u64 {
+    let flag = |name: &str| {
+        isa.isa_flags()
+            .iter()
+            .any(|f| f.name == name && f.as_bool() == Some(true))
+    };
+    let mut bits = machine_target::X86;
+    if isa.has_x86_pshufb_lowering() {
+        bits |= machine_target::PSHUFB;
+    }
+    if flag("has_sse41") {
+        bits |= machine_target::SSE41;
+    }
+    if isa.has_native_fma() && flag("has_avx") {
+        bits |= machine_target::FMA;
+    }
+    if flag("has_popcnt") {
+        bits |= machine_target::POPCNT;
+    }
+    if isa.has_round() {
+        bits |= machine_target::ROUND;
+    }
+    bits
+}
+
+use vesper::native::machine::ProgramWords;
+
+/// A machine differential target: (name, x86-64 target, AArch64, hardware
+/// faults, canonical NaNs).
+type MachineTarget<'a> = (
+    &'a str,
+    Option<&'a dyn vesper_cranelift_sys::cranelift_codegen::isa::TargetIsa>,
+    bool,
+    bool,
+    bool,
+);
+
+/// A machine answer's program: words and the fallback's words, or `None`
+/// when the Vesper lowering declined.
+fn machine_program(words: &[u64]) -> Result<Option<ProgramWords>, String> {
+    let mut at = words.iter().copied();
+    let mut next = || at.next().ok_or("a short machine answer");
+    if next()? != cranelift_native::REPLAYED {
+        return Err(format!("the replay answered {words:?}"));
+    }
+    if next()? == 0 {
+        return Ok(None);
+    }
+    let list = |next: &mut dyn FnMut() -> Result<u64, &'static str>| -> Result<Vec<u64>, String> {
+        let _relocations = next()?;
+        let n = next()?;
+        (0..n).map(|_| next().map_err(String::from)).collect()
+    };
+    let primary = list(&mut next)?;
+    let has_fallback = next()? != 0;
+    let fallback = list(&mut next)?;
+    Ok(Some((primary, has_fallback.then_some(fallback))))
+}
+
+/// Every function the driver built through the shim, lowered to the
+/// Vesper backend's machine words by @vesper/cranelift-native
+/// (src/native_machine.rs in Vesper, SH7 slice 6 step 2, #2216) for
+/// several targets: the same words, fallback and declines as the Rust
+/// lowering.
+#[test]
+fn cranelift_native_lowers_the_same_machine_words() {
+    let package = check_harness::Package::load(CRANELIFT_NATIVE);
+    let replay = package.entry("replay_trace", true);
+    let machine = package.entry("machine_trace", true);
+    let baseline = x86_isa(&[]);
+    let featured = x86_isa(&["has_sse41", "has_avx", "has_fma", "has_popcnt", "has_ssse3"]);
+    let targets: [MachineTarget; 5] = [
+        ("x86-64 hosted", Some(&*baseline), false, true, false),
+        ("x86-64 featured", Some(&*featured), false, false, true),
+        ("no target", None, false, false, false),
+        ("aarch64 hosted", None, true, true, false),
+        ("aarch64 canonical", None, true, false, true),
+    ];
+    let mut compared = 0;
+    let mut lowered = 0;
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            let bytes: Vec<u8> = t.calls.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let Ok(func) = replay
+                .words(&bytes)
+                .get(1..)
+                .ok_or_else(String::new)
+                .and_then(cranelift_native::rebuild)
+            else {
+                failures.push(format!("{library} function {n}: cannot rebuild"));
+                continue;
+            };
+            for &(name, isa, aarch64, faults, nans) in &targets {
+                compared += 1;
+                let mut bits = isa.map_or(0, x86_bits);
+                if aarch64 {
+                    bits |= machine_target::AARCH64;
+                }
+                if faults {
+                    bits |= machine_target::HARDWARE_FAULTS;
+                }
+                if nans {
+                    bits |= machine_target::CANONICALIZE_NANS;
+                }
+                let rust = vesper::native::machine::hosted_program_words(
+                    &func, isa, aarch64, faults, nans,
+                );
+                let mut input = bytes.clone();
+                input.extend_from_slice(&bits.to_le_bytes());
+                let fail = |why: String| format!("{library} function {n} ({name}): {why}");
+                let answer = machine.words(&input);
+                match machine_program(&answer) {
+                    Ok(vesper) if vesper == rust => {
+                        if rust.is_some() {
+                            lowered += 1;
+                        }
+                    }
+                    Ok(vesper) => failures.push(fail(format!(
+                        "Rust {rust:?}\nVesper {vesper:?}\nanswer {answer:?}\n{}",
+                        t.clif
+                    ))),
+                    Err(why) => failures.push(fail(why)),
+                }
+            }
+        }
+    }
+    eprintln!(
+        "cranelift-native machine: {} of {compared} lowerings the same ({lowered} lowered)",
+        compared - failures.len()
+    );
+    assert!(lowered > 0, "no function lowered to machine words");
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

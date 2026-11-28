@@ -1981,19 +1981,26 @@ pub mod plan_probe {
     /// The native walk body hook's view of foreign operation `op` of
     /// `effect` (#2751), read from the plan the compile in progress
     /// installed (`ForeignChecked::with_lowering`): the C symbol a direct
-    /// call imports, then [`BODY_CALL_DIRECT`] and the call's words when it
-    /// is a plain direct call, else [`BODY_CALL_OTHER`] alone. `None` when
+    /// call imports (a callback type's name for a call through a
+    /// pointer), then [`BODY_CALL_DIRECT`] (or [`BODY_CALL_INDIRECT`]) and
+    /// the call's words when it is a plain call, else [`BODY_CALL_OTHER`]
+    /// alone. `None` when
     /// no plan is installed or `effect` is no imported library's.
     ///
-    /// A plain direct call has the `direct` handler and no callback
-    /// pointer, `errno`, variadic tail, mapping, `@vesper-std/cpu` code or
-    /// runtime-shared symbol, its parameters are scalars, `bool`s or
-    /// handles and its result is `Unit` or a scalar. Its words are the
-    /// parameter count, then two words per parameter, its form
-    /// ([`BODY_PARAM_SCALAR`], [`BODY_PARAM_BOOL`] or [`BODY_PARAM_HANDLE`])
-    /// and its scalar word (`bits | signed << 8`, 0 for the others), then
-    /// the result's two: [`BODY_RESULT_UNIT`] and 0, or
-    /// [`BODY_RESULT_SCALAR`] and its scalar word.
+    /// A plain call has the `direct` handler and no `errno`, variadic tail
+    /// or mapping, a direct one no `@vesper-std/cpu` code or runtime-shared
+    /// symbol (an indirect one's first parameter is the pointer's handle),
+    /// its parameters are scalars, `bool`s, handles, slices or C strings
+    /// (a call taking one is refused, `Err`, when a string holds a NUL
+    /// byte) and its result is `Unit`, a scalar or a nullable handle (an
+    /// `Option` of its struct). Its words are the parameter count, then two
+    /// words per parameter, its form ([`BODY_PARAM_SCALAR`],
+    /// [`BODY_PARAM_BOOL`], [`BODY_PARAM_HANDLE`], [`BODY_PARAM_SLICE`] or
+    /// [`BODY_PARAM_CSTR`]) and its word (`bits | signed << 8` for a
+    /// scalar, the element's bytes for a slice, 0 for the others), then
+    /// the result's two: [`BODY_RESULT_UNIT`] and 0,
+    /// [`BODY_RESULT_SCALAR`] and its scalar word, or
+    /// [`BODY_RESULT_OPTION_HANDLE`] and 0.
     pub fn body_call(effect: &str, op: &str, target: &str) -> Option<(String, Vec<u64>)> {
         let installed = PLAN.with(|p| p.borrow().is_some());
         if !installed {
@@ -2004,7 +2011,14 @@ pub mod plan_probe {
         let symbol = function.link_symbol().to_owned();
         let architecture = target.parse::<target_lexicon::Triple>().ok()?.architecture;
         let scalar = |s: sys::Scalar| u64::from(s.bits()) | u64::from(s.signed()) << SIGNED_SHIFT;
-        let mut words = vec![BODY_CALL_DIRECT, function.parameters().len() as u64];
+        // A callback type's call goes through the pointer its first
+        // (handle) argument holds.
+        let call = if function.is_indirect() {
+            BODY_CALL_INDIRECT
+        } else {
+            BODY_CALL_DIRECT
+        };
+        let mut words = vec![call, function.parameters().len() as u64];
         for p in function.parameters() {
             match p.ty() {
                 ParameterType::Value(sys::ValueType::Scalar(s)) => {
@@ -2014,31 +2028,42 @@ pub mod plan_probe {
                 ParameterType::Handle { handle, .. } if handle.mapping().is_none() => {
                     words.extend([BODY_PARAM_HANDLE, 0])
                 }
+                ParameterType::Slice { element, .. } => {
+                    words.extend([BODY_PARAM_SLICE, element.size() as u64])
+                }
+                ParameterType::CStr => words.extend([BODY_PARAM_CSTR, 0]),
                 _ => return Some((symbol, vec![BODY_CALL_OTHER])),
             }
         }
         match function.result() {
             sys::ValueType::Unit => words.extend([BODY_RESULT_UNIT, 0]),
             sys::ValueType::Scalar(s) => words.extend([BODY_RESULT_SCALAR, scalar(*s)]),
+            sys::ValueType::Handle { nullable: true, .. } => {
+                words.extend([BODY_RESULT_OPTION_HANDLE, 0])
+            }
             _ => return Some((symbol, vec![BODY_CALL_OTHER])),
         }
         let plain = plan.handler == Handler::Direct
-            && !function.is_indirect()
             && !function.reads_errno()
             && function.variadic_from().is_none()
             && function.mapping_length().is_none()
-            && crate::native::ffi::runtime_import(&symbol).is_none()
-            && cpu::code_for(&symbol, architecture).is_ok_and(|c| c.is_none());
+            && (function.is_indirect()
+                || crate::native::ffi::runtime_import(&symbol).is_none()
+                    && cpu::code_for(&symbol, architecture).is_ok_and(|c| c.is_none()));
         Some((symbol, if plain { words } else { vec![BODY_CALL_OTHER] }))
     }
     /// [`body_call`]'s forms.
     pub const BODY_CALL_OTHER: u64 = 0;
     pub const BODY_CALL_DIRECT: u64 = 1;
+    pub const BODY_CALL_INDIRECT: u64 = 2;
     pub const BODY_PARAM_SCALAR: u64 = 0;
     pub const BODY_PARAM_BOOL: u64 = 1;
     pub const BODY_PARAM_HANDLE: u64 = 2;
+    pub const BODY_PARAM_SLICE: u64 = 3;
+    pub const BODY_PARAM_CSTR: u64 = 4;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
+    pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
     /// The bit of a scalar word above its width: whether it is signed.
     const SIGNED_SHIFT: u32 = 8;
 
@@ -2051,17 +2076,7 @@ pub mod plan_probe {
         effect: &str,
         op: &str,
     ) -> Result<(String, Handler, String), String> {
-        let mut plan = Plan::default();
-        for (name, import) in &imports.libraries {
-            plan.libraries.insert(
-                effect_name(name),
-                LibraryPlan {
-                    name: name.clone(),
-                    handler: import.handler,
-                    descriptor: import.descriptor.clone(),
-                },
-            );
-        }
+        let mut plan = probe_plan(imports);
         if let Some(target) = target {
             let triple: target_lexicon::Triple =
                 target.parse().map_err(|e| format!("invalid target: {e}"))?;
@@ -2075,6 +2090,34 @@ pub mod plan_probe {
         let _guard = PlanGuard;
         super::op_plan(effect, op).map(|p| (p.library, p.handler, p.function.symbol().to_owned()))
     }
+
+    /// The library plan of `imports`, as `ForeignChecked::with_lowering`
+    /// installs it, with no library blocked.
+    fn probe_plan(imports: &Imports) -> Plan {
+        let mut plan = Plan::default();
+        for (name, import) in &imports.libraries {
+            plan.libraries.insert(
+                effect_name(name),
+                LibraryPlan {
+                    name: name.clone(),
+                    handler: import.handler,
+                    descriptor: import.descriptor.clone(),
+                },
+            );
+        }
+        plan
+    }
+
+    /// [`body_call`] of operation `op` of `effect` over the plan of
+    /// `imports` (tests/self_host_ffi_lowering.rs). No form depends on the
+    /// target, so this asks for [`PROBE_TARGET`].
+    pub fn body_probe(imports: &Imports, effect: &str, op: &str) -> Option<(String, Vec<u64>)> {
+        PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(probe_plan(imports))));
+        let _guard = PlanGuard;
+        body_call(effect, op, PROBE_TARGET)
+    }
+    /// The target [`body_probe`] names.
+    const PROBE_TARGET: &str = "x86_64-unknown-linux-gnu";
 
     /// Slice lengths by call span, as pass 2 reads them.
     pub type Arities = BTreeMap<(usize, usize), Vec<usize>>;

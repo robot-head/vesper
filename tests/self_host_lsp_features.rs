@@ -9,7 +9,7 @@
 //!   generated sources that reach the navigation limits. Each answer is the
 //!   JSON-RPC result or error object the session sends, as text.
 //! - `sessions_match_server`: recorded `vesper lsp` sessions (the
-//!   navigation scenario of tests/lsp_cli.rs, both symbol shapes, editing
+//!   navigation scenario of crates/vesper-cli-tests/tests/lsp_cli.rs, both symbol shapes, editing
 //!   sessions over examples, and workspace queries over several open
 //!   documents). Every navigation response the server wrote is compared,
 //!   byte for byte after `serde_json` normalization, with the Vesper
@@ -1544,7 +1544,7 @@ fn serve(input: &[u8]) -> Vec<u8> {
 /// The session scripts: client messages, in order.
 fn scripts() -> Vec<(String, Vec<Value>)> {
     let mut out = vec![];
-    // tests/lsp_cli.rs's unicode navigation scenario, in both shapes.
+    // crates/vesper-cli-tests/tests/lsp_cli.rs's unicode navigation scenario, in both shapes.
     for hierarchical in [true, false] {
         let uri = "untitled:stdio/🦀";
         let source = "// 😀\r\nfn first()->u64{1}\r\nfn main()->u64{first()}\r\n";
@@ -4625,8 +4625,11 @@ fn macro_sources() -> Vec<String> {
     ] {
         out.extend(std::fs::read_to_string(path).ok());
     }
-    let mut tests: Vec<_> = std::fs::read_dir("tests")
+    // The Forge CLI suites moved to crates/vesper-cli-tests (#2743); sorting
+    // by file name keeps the order the single directory gave.
+    let mut tests: Vec<_> = ["tests", "crates/vesper-cli-tests/tests"]
         .into_iter()
+        .flat_map(std::fs::read_dir)
         .flatten()
         .flatten()
         .map(|e| e.path())
@@ -4636,7 +4639,7 @@ fn macro_sources() -> Vec<String> {
                 .is_some_and(|n| n.starts_with("forge_") && n.ends_with(".rs"))
         })
         .collect();
-    tests.sort();
+    tests.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     for path in tests {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;

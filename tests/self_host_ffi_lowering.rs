@@ -768,6 +768,15 @@ fn rust_text(case: &Case, p: &Probes) -> String {
         };
         let t = t.as_deref().map_or_else(|| "-".to_owned(), q);
         line(&mut o, 0, &format!("plan {t} {} {} {answer}", q(e), q(op)));
+        // The form the native walk's body plans read (`body_call`).
+        let body = match plan_probe::body_probe(&imports, e, op) {
+            Some((symbol, words)) => {
+                let words: Vec<String> = words.iter().map(u64::to_string).collect();
+                format!("ok {} {}", q(&symbol), words.join(" "))
+            }
+            None => "-".to_owned(),
+        };
+        line(&mut o, 0, &format!("body {body}"));
     }
     for t in &p.targets {
         line(&mut o, 0, &format!("target {}", q(t)));
@@ -923,15 +932,17 @@ fn directive_sources(text: &str) -> Vec<String> {
 }
 
 /// The Rust test files whose string literals hold `.vsys` sources.
-const VSYS_TESTS: [&str; 15] = [
+const VSYS_TESTS: [&str; 17] = [
     "tests/borrowed_box_match.rs",
     "tests/ffi_affine_drops.rs",
     "tests/ffi_handles.rs",
     "tests/ffi_lowering.rs",
     "tests/package_submodule_exports.rs",
-    "tests/test_runner_cli.rs",
+    "crates/vesper-cli-tests/tests/package_submodule_exports.rs",
+    "crates/vesper-cli-tests/tests/test_runner_cli.rs",
     "tests/tree_abi.rs",
     "tests/vsys_packages.rs",
+    "crates/vesper-cli-tests/tests/vsys_packages.rs",
     "tests/dyn_effects.rs",
     "crates/vesper-ffi/tests/sys.rs",
     "crates/vesper-ffi/tests/sys_c_abi.rs",

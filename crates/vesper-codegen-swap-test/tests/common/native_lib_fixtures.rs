@@ -7,6 +7,36 @@
 /// `fail_only` functions with their failure records (#2425).
 pub const LIBRARIES: &[(&str, &str)] = &[
     (
+        "generics",
+        "fn grow(k: i64) -> i64 { if k > 100 { k } else { grow(wrapping_mul(k, 3)) } }
+fn tagged[T: mod copy](x: T, k: i64) -> i64 { let y: T = x; grow(k) }
+fn pick[T: mod copy](a: T, b: T, right: bool) -> T { if right { b } else { a } }
+pub fn tag_u8(x: u8, k: i64) -> i64 { tagged(x, k) }
+pub fn tag_f64(x: f64, k: i64) -> i64 { tagged(x, k) }
+pub fn pick_u16(a: u16, b: u16, r: bool) -> u16 { pick(a, b, r) }",
+    ),
+    (
+        "enums",
+        "pub fn some_or(x: u64, some: bool, d: u64) -> u64 {
+    let o: Option[u64] = if some { Option::Some(x) } else { Option::None };
+    match o {
+        Option::Some(v) => wrapping_mul(v, 3),
+        Option::None => d,
+    }
+}
+pub fn or_zero(x: u64, some: bool) -> u64 {
+    let o: Option[u64] = if some { Option::Some(x) } else { Option::None };
+    o.unwrap_or(0)
+}",
+    ),
+    (
+        "ord",
+        "copy struct Key { a: u64, b: u64 }
+impl Ord for Key {}
+fn lt[T: mod copy + Ord](a: T, b: T) -> bool { match a.cmp(b) { Less => true, _ => false } }
+pub fn key_lt(x: u64, y: u64) -> bool { lt(Key { a: x, b: 1 }, Key { a: y, b: 2 }) }",
+    ),
+    (
         "arith",
         "pub fn add3(a: i64, b: i64, c: i64) -> i64 { wrapping_add(wrapping_add(a, b), c) }
 pub fn mix(a: u32, b: u32) -> u32 { (a ^ b) | (a & 7) }",
@@ -120,6 +150,23 @@ pub fn early(n: u64, x: u64, y: u64) -> u64 {
 }
 pub fn label_len(k: u32) -> u64 { label(k).len() }",
     ),
+    // Results built in place (#2843): constructors and calls that
+    // `aggregates::plan` builds in the result, through a branch's join,
+    // for a register result (`Pair`) and an `sret` one (`Quad`). (A call
+    // to a callee with a register result has no call word yet.)
+    (
+        "homes",
+        "pub copy struct Pair { a: u64, b: u64 }
+pub copy struct Quad { a: u64, b: u64, c: u64, d: u64 }
+fn quad_of(x: u64, n: u64) -> Quad {
+    if n == 0 { Quad { a: x, b: 1, c: 2, d: wrapping_add(x, 9) } } else { quad_of(x ^ n, wrapping_sub(n, 1)) }
+}
+pub fn pair(x: u64, n: u64) -> Pair {
+    if n == 0 { Pair { a: x, b: wrapping_mul(x, 3) } } else { Pair { a: n, b: x ^ n } }
+}
+pub fn quad(x: u64, n: u64) -> Quad { quad_of(x, n) }
+pub fn checked(a: u64, b: u64) -> Pair eff [Fail[ArithOverflow]] { Pair { a: a + b, b: b } }",
+    ),
     // v2 libraries: the runtime entry points next to the functions, and
     // the drop glue of a handle type.
     (
@@ -138,5 +185,27 @@ pub fn keep(x: u32) -> u32 { x }",
         "// @export abi 3
 pub struct Buf { data: ChunkSeq[u8], n: u64 }
 pub fn count(inout b: Buf) -> u64 { 7 }",
+    ),
+    (
+        "generic_callees",
+        "fn inner[T: mod copy](x: T) -> T { x }
+fn outer[T: mod copy](x: T, k: i64) -> T { if k > 0 { inner(x) } else { x } }
+pub fn chain(x: u64, k: i64) -> u64 { outer(x, k) }
+pub fn chain_f64(x: f64, k: i64) -> f64 { outer(x, k) }",
+    ),
+    (
+        "fused",
+        "pub fn byte(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+pub fn word(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::None => 5,
+        Option::Some(v) => v,
+    }
+}",
     ),
 ];

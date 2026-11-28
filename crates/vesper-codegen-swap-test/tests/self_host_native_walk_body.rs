@@ -3109,6 +3109,13 @@ const FFI_VSYS: &str = r#"sys library Probe (
     fn probe_use(inout c: Ctx, x: u32) -> ForeignVal[u32];
     fn probe_peek(in c: Ctx) -> ForeignVal[u64];
     fn probe_free(sink c: Ctx) -> ForeignVal[Unit];
+    fn probe_len(nocapture in b: CSlice[u8]) -> ForeignVal[u64];
+    fn probe_fill(nocapture inout b: CSlice[u8], x: u8) -> ForeignVal[Unit];
+    fn probe_words(nocapture in w: CSlice[u32], n: u64) -> ForeignVal[u32];
+    callback Step(a: u64, b: u32) -> ForeignVal[u64];
+    fn probe_step() -> ForeignVal[Option[Step]];
+    fn probe_name(nocapture in name: CStr) -> ForeignVal[u64];
+    fn probe_find(nocapture in name: CStr) -> ForeignVal[Option[Step]];
 }
 "#;
 
@@ -3139,19 +3146,76 @@ fn use_ctx(inout c: Ctx, x: u32) -> u32 eff [Ffi[Probe]] {
 fn peek(in c: Ctx) -> u64 eff [Ffi[Probe]] {
     Probe::probe_peek(in c)
 }
+fn close(sink c: Ctx) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_free(c);
+    0
+}
+fn blen(in b: Slice[u8]) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_len(in b)
+}
+fn blen_text() -> u64 eff [Ffi[Probe]] {
+    Probe::probe_len(in \"text\".as_bytes())
+}
+fn words(in w: Slice[u32], n: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_words(in w, n)
+}
+fn fill(inout b: Slice[u8]) eff [Ffi[Probe]] {
+    Probe::probe_fill(inout b, 7);
+}
+fn opened() -> bool eff [Ffi[Probe]] {
+    match Probe::probe_new() {
+        Some(c) => {
+            Probe::probe_free(c);
+            true
+        },
+        None => false,
+    }
+}
+fn stepped(f: Step, a: u64) -> u64 eff [Ffi[Probe]] {
+    Probe::Step(f, a, 3)
+}
+fn step_once(a: u64) -> u64 eff [Ffi[Probe]] {
+    match Probe::probe_step() {
+        Some(f) => stepped(f, a),
+        None => a,
+    }
+}
+fn named(in s: Str) -> u64 eff [Ffi[Probe]] {
+    match Probe::probe_name(in s.as_bytes()) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 0,
+    }
+}
+fn find_step(in s: Str) -> Option[Step] eff [Ffi[Probe]] {
+    match Probe::probe_find(in s.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => Option::None,
+    }
+}
 fn main() -> u64 eff [Ffi[Probe]] {
+    let _st = step_once(9);
+    let _nm = named(in \"name\");
+    let _fs = find_step(in \"step\");
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    v.push(1);
+    fill(inout v.as_slice_mut());
+    let mut ws: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ws.push(2);
+    let n = words(in ws.as_slice(), 1);
+    let l = wrapping_add(blen(in \"abc\".as_bytes()), wrapping_add(blen_text(), blen(in v.as_slice())));
     let s = sum(1, 2);
     let t = twice(3);
     let u = unit(4);
     let v = small(5);
     let w = signed(-6);
+    let _o = opened();
     match Probe::probe_new() {
         Some(c) => {
             let mut c = c;
             let k = use_ctx(inout c, s);
             let p = peek(in c);
-            Probe::probe_free(c);
-            wrapping_add(wrapping_add(t, u), wrapping_add(p, widen_u64(k)))
+            let _z = close(c);
+            wrapping_add(wrapping_add(t, u), wrapping_add(wrapping_add(p, l), widen_u64(wrapping_add(k, n))))
         },
         None => 0,
     }
@@ -3170,12 +3234,13 @@ fn ffi_abi(target: &str) -> &'static str {
 /// Builds `entry` of a foreign program with its call plan in place.
 fn build_ffi(
     checked: &vesper::ffi_lowering::ForeignChecked,
+    entry: &str,
     target: &'static str,
     optimize: bool,
 ) -> Result<Build, String> {
     checked
         .with_lowering(Some(target), |w| {
-            vesper::native::object_with_options(w, "main", Some(target), optimize)
+            vesper::native::object_with_options(w, entry, Some(target), optimize)
         })
         .map(|(object, clif)| Build {
             clif: split_clif(&clif),
@@ -3184,55 +3249,74 @@ fn build_ffi(
         .map_err(|e| e.to_string())
 }
 
+/// Builds `source` over the library `vsys` (its `@TARGET@` and `@ABI@`
+/// filled in) with and without the body hook at both optimizer settings:
+/// the differences and the bodies that came from Vesper.
+fn foreign_bodies(vsys: &str, source: &str, label: &str) -> (Diff, u64) {
+    // Compile the planner and hook first: their own compile would
+    // replace the foreign-call plan the builds below install.
+    vesper();
+    let target = target().unwrap_or("x86_64-unknown-linux-gnu");
+    let vsys = vsys
+        .replace("@TARGET@", target)
+        .replace("@ABI@", ffi_abi(target));
+    let mut imports = vesper::ffi_lowering::Imports::new();
+    imports
+        .add(&vsys, vesper::ffi_lowering::Handler::Direct)
+        .expect("the library imports");
+    let checked = vesper::ffi_lowering::check_source(source, &imports).unwrap_or_else(|e| {
+        panic!(
+            "the {label} program does not check: {e} {:?}",
+            e.diagnostics
+        )
+    });
+    checked_bodies(&checked, "main", label)
+}
+
+/// Builds `checked` from `entry` with and without the body hook at both
+/// optimizer settings: the differences and the bodies that came from
+/// Vesper.
+fn checked_bodies(
+    checked: &vesper::ffi_lowering::ForeignChecked,
+    entry: &str,
+    label: &str,
+) -> (Diff, u64) {
+    vesper();
+    let target = target().unwrap_or("x86_64-unknown-linux-gnu");
+    let mut total = Diff::default();
+    let before = EMITTED.load(Ordering::Relaxed);
+    for optimize in [true, false] {
+        PLAN.with(|p| *p.borrow_mut() = None);
+        let rust = build_ffi(checked, entry, target, optimize);
+        let hooked =
+            codegen_swap::with_hooks(hooks(), || build_ffi(checked, entry, target, optimize));
+        let (r, h) = (rust.expect("rust build"), hooked.expect("hooked build"));
+        let mut d = Diff {
+            worlds: 1,
+            functions: r.clif.len(),
+            ..Diff::default()
+        };
+        for (key, text) in &r.clif {
+            match h.clif.get(key) {
+                Some(t) if t == text => {}
+                Some(t) => d
+                    .clif
+                    .push((label.into(), key.clone(), first_difference(text, t))),
+                None => d.clif.push((label.into(), key.clone(), "missing".into())),
+            }
+        }
+        if r.object != h.object {
+            d.objects.push(format!("{label} (optimize {optimize})"));
+        }
+        total.add(d);
+    }
+    (total, EMITTED.load(Ordering::Relaxed) - before)
+}
+
 #[test]
 fn vesper_bodies_with_foreign_calls_match() {
     big_stack(|| {
-        // Compile the planner and hook first: their own compile would
-        // replace the foreign-call plan the builds below install.
-        vesper();
-        let target = target().unwrap_or("x86_64-unknown-linux-gnu");
-        let vsys = FFI_VSYS
-            .replace("@TARGET@", target)
-            .replace("@ABI@", ffi_abi(target));
-        let mut imports = vesper::ffi_lowering::Imports::new();
-        imports
-            .add(&vsys, vesper::ffi_lowering::Handler::Direct)
-            .expect("the probe library imports");
-        let checked =
-            vesper::ffi_lowering::check_source(FFI_SOURCE, &imports).unwrap_or_else(|e| {
-                panic!(
-                    "the foreign program does not check: {e} {:?}",
-                    e.diagnostics
-                )
-            });
-        let mut total = Diff::default();
-        let before = EMITTED.load(Ordering::Relaxed);
-        for optimize in [true, false] {
-            PLAN.with(|p| *p.borrow_mut() = None);
-            let rust = build_ffi(&checked, target, optimize);
-            let hooked =
-                codegen_swap::with_hooks(hooks(), || build_ffi(&checked, target, optimize));
-            let (r, h) = (rust.expect("rust build"), hooked.expect("hooked build"));
-            let mut d = Diff {
-                worlds: 1,
-                functions: r.clif.len(),
-                ..Diff::default()
-            };
-            for (key, text) in &r.clif {
-                match h.clif.get(key) {
-                    Some(t) if t == text => {}
-                    Some(t) => d
-                        .clif
-                        .push(("ffi".into(), key.clone(), first_difference(text, t))),
-                    None => d.clif.push(("ffi".into(), key.clone(), "missing".into())),
-                }
-            }
-            if r.object != h.object {
-                d.objects.push(format!("ffi (optimize {optimize})"));
-            }
-            total.add(d);
-        }
-        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        let (total, emitted) = foreign_bodies(FFI_VSYS, FFI_SOURCE, "ffi");
         eprintln!(
             "foreign bodies: {}; {emitted} functions emitted from Vesper",
             total.summary()
@@ -3246,10 +3330,76 @@ fn vesper_bodies_with_foreign_calls_match() {
     });
 }
 
+/// The port pilot's callback-handle library (`fnptrs.ves`, #1502): its
+/// `.vsys` block and its functions, with an entry that calls each.
+#[test]
+fn vesper_bodies_of_the_fnptrs_port_match() {
+    big_stack(|| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../vesper-port-pilot/vesper/fnptrs.ves");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let vsys: String = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("// | "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let source = format!("{text}{FNPTRS_MAIN}");
+        let (total, emitted) = foreign_bodies(&vsys, &source, "fnptrs");
+        eprintln!(
+            "fnptrs bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_FNPTRS_BODIES,
+            "only {emitted} fnptrs bodies came from Vesper (expected >= {MIN_FNPTRS_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// An entry for `fnptrs.ves` that reaches each of its functions.
+const FNPTRS_MAIN: &str = "
+fn main() -> u64 eff [Ffi[Ops]] {
+    let mut n: u64 = 0;
+    match open(3) {
+        Option::Some(t) => {
+            let mut u = t;
+            swap(inout u);
+            n = combine(in u, 1, 2);
+            n = wrapping_add(n, call(pick(u, true), 4, 5));
+        },
+        Option::None => {},
+    }
+    match missing() {
+        Option::Some(f) => n = wrapping_add(n, call(f, 6, 7)),
+        Option::None => {},
+    }
+    match double() {
+        Option::Some(f) => n = wrapping_add(n, call_unary(f, 8)),
+        Option::None => {},
+    }
+    n
+}
+";
+
+/// `fnptrs.ves`'s `find` (a C string argument and an `Option` of a
+/// callback result), `double`, `call`, `call_unary` (calls through C
+/// function pointers) and `combine` (handle and word fields of an `in`
+/// struct as arguments), at both optimizer settings. `open` and `missing`
+/// call `find` with a `Str` (not a plain call of the walk) and `pick` and
+/// `swap` choose and assign struct fields: those stay on the walk.
+const MIN_FNPTRS_BODIES: u64 = 10;
+
 /// `FFI_SOURCE`'s `sum`, `word`, `small`, `signed`, `unit` (foreign calls of
-/// scalars, narrow results and `bool`s) and `twice` (calls of an `Ffi` function), at both optimizer
-/// settings. The handle calls and `main`'s match stay on the walk.
-const MIN_FOREIGN_BODIES: u64 = 12;
+/// scalars, narrow results and `bool`s), `use_ctx`, `peek` and `close`
+/// (handles lent `inout`, `in` and `sink`), `twice` (calls of an `Ffi`
+/// function), `blen`, `blen_text`, `words` and `fill` (slices) and
+/// `opened` (a nullable handle result), `stepped` (a call through a C
+/// function pointer) and `named` and `find_step` (C string arguments, a
+/// refusable call's `Result`), at both optimizer settings.
+const MIN_FOREIGN_BODIES: u64 = 34;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
@@ -3326,98 +3476,6 @@ fn vesper_scalar_bodies_try_byte_at_and_try_get_options() {
     });
 }
 
-// #2653: a slice's `try_get` fused with its block's `match`
-// (`seq_native::fused_reads`): the bounds check and element address in
-// variables, the arms' tests on the check and `Some(x)` loading the
-// element.
-const FUSED_TRY_GET: &str = "
-fn byte(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(b) => b,
-        Option::None => 0,
-    }
-}
-fn word(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::None => 5,
-        Option::Some(v) => v,
-    }
-}
-fn has(in s: Slice[u32], i: u64) -> bool {
-    match s.try_get(i) {
-        Option::Some(_) => true,
-        _ => false,
-    }
-}
-fn half_or(in s: Slice[u16], i: u64, d: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(h) => wrapping_add(widen_u64(h), d),
-        _ => d,
-    }
-}
-fn real(in s: Slice[f64], i: u64) -> f64 {
-    match s.try_get(i) {
-        Option::Some(x) => x * 2.0,
-        Option::None => 0.5,
-    }
-}
-fn main() -> i64 {
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    bytes.push(7);
-    bytes.push(9);
-    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    words.push(11);
-    let mut quads: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    quads.push(3);
-    let mut halves: ChunkSeq[u16] = ChunkSeq::new[u16]();
-    halves.push(300);
-    let mut reals: ChunkSeq[f64] = ChunkSeq::new[f64]();
-    reals.push(1.25);
-    let a = widen_u64(byte(in bytes.as_slice(), 1)) ^ widen_u64(byte(in bytes.as_slice(), 4));
-    let b = word(in words.as_slice(), 0) ^ word(in words.as_slice(), 2);
-    let c = if has(in quads.as_slice(), 0) && !has(in quads.as_slice(), 1) { 13 } else { 17 };
-    let d = half_or(in halves.as_slice(), 0, 1) ^ half_or(in halves.as_slice(), 3, 2);
-    let e = if real(in reals.as_slice(), 0) > real(in reals.as_slice(), 1) { 19 } else { 23 };
-    wrapping_i64(a ^ b ^ c ^ d ^ e)
-}
-";
-
-/// `FUSED_TRY_GET`'s five functions, both settings, both comparisons of
-/// a JIT-running host.
-const MIN_FUSED_TRY_GET: u64 = 20;
-
-#[test]
-fn vesper_fused_try_get_matches_match() {
-    big_stack(|| {
-        let parsed = vesper::parser::parse(FUSED_TRY_GET);
-        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
-        let checked = vesper::check::check(&parsed.module);
-        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-        if let Err(e) = build(&checked.world, "main", true) {
-            panic!("the fused try_get program does not build: {e}");
-        }
-        let before = EMITTED.load(Ordering::Relaxed);
-        let total = both("fused_try_get", &checked.world, true);
-        let emitted = EMITTED.load(Ordering::Relaxed) - before;
-        eprintln!(
-            "fused_try_get: {}; {emitted} functions emitted from Vesper",
-            total.summary()
-        );
-        let ran = if cross() { 0 } else { 2 };
-        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        let min_emitted = if cross() {
-            MIN_FUSED_TRY_GET / 2
-        } else {
-            MIN_FUSED_TRY_GET
-        };
-        assert!(
-            emitted >= min_emitted,
-            "fused try_get functions should come from Vesper (expected >= {min_emitted}, got {emitted})"
-        );
-        assert!(total.is_clean(), "{}", total.summary());
-    });
-}
-
 /// ChunkSeq values (#2750): a sequence is its header's handle word, read
 /// through `len`, a checked element and `as_slice`, kept in a register or
 /// a home slot as the walk keeps it, passed `in` and `inout`.
@@ -3469,11 +3527,28 @@ fn resize_to(inout s: ChunkSeq[u64], n: u64) {
         s.resize(n, 0);
     }
 }
+fn shrink_to(inout s: ChunkSeq[u8], n: u64) -> u64 {
+    s.resize(n, 7);
+    s.len()
+}
+fn append(inout s: ChunkSeq[u64], in xs: Slice[u64]) {
+    s.extend(in xs);
+}
+fn append_seq(inout s: ChunkSeq[u16], in t: ChunkSeq[u16]) -> u64 {
+    s.extend(in t.as_slice());
+    s.len()
+}
 fn set_at(inout s: ChunkSeq[u64], i: u64, x: u64) -> bool {
     s.try_set(i, x)
 }
 fn put_at(inout s: ChunkSeq[u64], i: u64, x: u64) eff [Fail[RuntimeError]] {
     s.set(i, x);
+}
+fn fresh() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+fn fresh_bytes() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
 }
 fn made(n: u64) -> ChunkSeq[u64] {
     let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -3502,13 +3577,24 @@ fn main() -> i64 {
     grow(inout w, 13);
     let g = grow_twice(inout q, 6);
     resize_to(inout w, 6);
+    let mut sb: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let sl = shrink_to(inout sb, 5) ^ shrink_to(inout sb, 2) ^ shrink_to(inout sb, 9);
+    let mut ws: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    append(inout ws, in w.as_slice());
+    append(inout ws, in w.as_slice());
+    let mut hs: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    let hl = append_seq(inout hs, in h) ^ append_seq(inout hs, in h) ^ ws.len() ^ sl;
     let ok = set_at(inout w, 4, 99);
     let lens = count(in w) ^ count_plus(in b, 5) ^ via_slice(in w) ^ inout_len(inout w)
-        ^ relay_len(in w) ^ g ^ (if ok { 1 } else { 0 });
+        ^ relay_len(in w) ^ g ^ hl ^ (if ok { 1 } else { 0 });
     let m = pass_on(41);
+    let mut e = fresh();
+    grow(inout e, 3);
+    let mut eb = fresh_bytes();
+    eb.push(9);
     handle Fail[RuntimeError] in {
         put_at(inout w, 5, 17);
-        let a = word_at(in w, 1) ^ small_at(in b, in q, 0) ^ word_at(in m, 0);
+        let a = word_at(in w, 1) ^ small_at(in b, in q, 0) ^ word_at(in m, 0) ^ word_at(in e, 0) ^ count_plus(in eb, 1);
         let c = half_at(in h, in z, 1);
         let d = saturating_i64(float_at(in f, 1));
         let e = word_at(in w, 9);
@@ -3551,7 +3637,7 @@ fn vesper_chunk_seq_bodies_match() {
 
 /// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
-const MIN_CHUNK_SEQ_EMITTED: u64 = 44;
+const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
 
 /// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls, freed
 /// when bound again and at each return, left empty when moved out; and
@@ -3655,8 +3741,8 @@ fn vesper_seq_drop_slots_match() {
     });
 }
 
-/// `SEQ_DROPS`'s functions emitted from Vesper, both settings, both
-/// comparisons of a JIT-running host.
+/// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
 const MIN_SEQ_DROPS_EMITTED: u64 = 22;
 
 /// `in` string and slice views passed to plain calls (#2751): string
@@ -3847,6 +3933,98 @@ fn vesper_generic_instances_match() {
 /// host compares each setting twice). The `Pair` instances wait on plain
 /// generic products in the planner (#2689).
 const MIN_GENERIC_INSTANCES: u64 = 14;
+
+// #2653: a slice's `try_get` fused with its block's `match`
+// (`seq_native::fused_reads`): the bounds check and element address in
+// variables, the arms' tests on the check and `Some(x)` loading the
+// element.
+const FUSED_TRY_GET: &str = "
+fn byte(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::None => 5,
+        Option::Some(v) => v,
+    }
+}
+fn has(in s: Slice[u32], i: u64) -> bool {
+    match s.try_get(i) {
+        Option::Some(_) => true,
+        _ => false,
+    }
+}
+fn half_or(in s: Slice[u16], i: u64, d: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(h) => wrapping_add(widen_u64(h), d),
+        _ => d,
+    }
+}
+fn real(in s: Slice[f64], i: u64) -> f64 {
+    match s.try_get(i) {
+        Option::Some(x) => x * 2.0,
+        Option::None => 0.5,
+    }
+}
+fn main() -> i64 {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.push(7);
+    bytes.push(9);
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(11);
+    let mut quads: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    quads.push(3);
+    let mut halves: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    halves.push(300);
+    let mut reals: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    reals.push(1.25);
+    let a = widen_u64(byte(in bytes.as_slice(), 1)) ^ widen_u64(byte(in bytes.as_slice(), 4));
+    let b = word(in words.as_slice(), 0) ^ word(in words.as_slice(), 2);
+    let c = if has(in quads.as_slice(), 0) && !has(in quads.as_slice(), 1) { 13 } else { 17 };
+    let d = half_or(in halves.as_slice(), 0, 1) ^ half_or(in halves.as_slice(), 3, 2);
+    let e = if real(in reals.as_slice(), 0) > real(in reals.as_slice(), 1) { 19 } else { 23 };
+    wrapping_i64(a ^ b ^ c ^ d ^ e)
+}
+";
+
+/// `FUSED_TRY_GET`'s five functions, both settings, both comparisons of
+/// a JIT-running host.
+const MIN_FUSED_TRY_GET: u64 = 20;
+
+#[test]
+fn vesper_fused_try_get_matches_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FUSED_TRY_GET);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the fused try_get program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("fused_try_get", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "fused_try_get: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FUSED_TRY_GET / 2
+        } else {
+            MIN_FUSED_TRY_GET
+        };
+        assert!(
+            emitted >= min_emitted,
+            "fused try_get functions should come from Vesper (expected >= {min_emitted}, got {emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
 
 /// Array locals and parameters (#2820, part of #1509): elements of an `in`
 /// array parameter, of a local array and of an array field read in place
@@ -4071,6 +4249,205 @@ fn vesper_array_elements_match() {
         assert!(
             emitted >= min_emitted,
             "only {emitted} array functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Unit arms and enums whose payload struct has an enum field (#2873): an
+/// arm `Option::None => ()` builds the empty tuple, which is the unit value
+/// (bbr `ack_check`); an `Option[Spec]` whose `Spec` holds an `Option[u32]`
+/// is kept in memory and copied by words like any other payload (tcp's
+/// `Tcb.pending_rst: Option[RstSpec]`).
+const UNIT_AND_NESTED_ENUMS: &str = "
+copy struct Spec {
+    port: u16,
+    seq: u32,
+    ack: Option[u32]
+}
+fn spec_new(seq: u32, has: bool) -> Option[Spec] {
+    if has {
+        Option::Some(Spec { port: 7, seq: seq, ack: Option::Some(seq) })
+    } else {
+        Option::None
+    }
+}
+fn spec_seq(s: Option[Spec]) -> u64 {
+    match s {
+        Option::Some(x) => widen_u64(x.seq),
+        Option::None => 0,
+    }
+}
+fn spec_or(s: Option[Spec], d: Option[Spec]) -> Option[Spec] {
+    match s {
+        Option::Some(x) => Option::Some(x),
+        Option::None => d,
+    }
+}
+fn unit_arm(x: Option[u64]) -> u64 {
+    let mut n: u64 = 1;
+    match x {
+        Option::Some(v) => {
+            n = v;
+        },
+        Option::None => (),
+    }
+    n
+}
+fn main() -> u64 {
+    let a = wrapping_add(spec_seq(spec_new(5, true)), spec_seq(spec_new(1, false)));
+    let b = spec_seq(spec_or(spec_new(0, false), spec_new(9, true)));
+    wrapping_add(wrapping_add(a, b), wrapping_add(unit_arm(Option::Some(3)), unit_arm(Option::None)))
+}
+";
+
+#[test]
+fn vesper_unit_arms_and_nested_enums_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(UNIT_AND_NESTED_ENUMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("unit and nested enums", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "unit and nested enums: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() { 5 } else { 10 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The sample std driver (crates/vesper-std-driver, #1125) over
+/// @vesper-std/fs, process and env, built from `run` (#2751).
+#[test]
+fn vesper_bodies_of_the_std_driver_match() {
+    big_stack(|| {
+        vesper();
+        let checked = vesper_codegen_swap_test::foreign_package(
+            &check_harness::repo(),
+            "crates/vesper-std-driver/vesper",
+        );
+        let (total, emitted) = checked_bodies(&checked, "run", "stddriver");
+        eprintln!(
+            "std driver bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_STD_DRIVER_BODIES,
+            "only {emitted} std driver bodies came from Vesper (expected >= {MIN_STD_DRIVER_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The std driver's bodies emitted from Vesper, both settings (of 368).
+const MIN_STD_DRIVER_BODIES: u64 = 198;
+
+/// Match arms of integer, `Bool` and wide literals whose arm `Bind`s bind
+/// nothing (#2830), the shapes of the std driver's `errno_kind`,
+/// `open_flags` and `stat_word`.
+const LITERAL_ARMS: &str = "
+const OS: u64 = 1;
+const O_WRONLY: i32 = 1;
+const O_CREAT: i32 = 64;
+const O_EXCL: i32 = 128;
+const O_APPEND: i32 = 1024;
+const O_CLOEXEC: i32 = 524288;
+struct Pair {
+    a: u64,
+    b: u64,
+}
+fn errno_kind(e: u32) -> u32 {
+    if OS == 3 {
+        return match e {
+            2 => 1,
+            5 => 2,
+            _ => 13,
+        };
+    }
+    match e {
+        2 => 3,
+        13 => 4,
+        _ => 9,
+    }
+}
+fn open_flags(mode: u32) -> i32 {
+    let f = match mode {
+        0 => 0,
+        1 => O_WRONLY | O_CREAT,
+        2 => O_WRONLY | O_CREAT | O_EXCL,
+        _ => O_WRONLY | O_APPEND | O_CREAT,
+    };
+    f | O_CLOEXEC
+}
+fn pair_word(in p: Pair, i: u64) -> u64 {
+    match i {
+        0 => p.a,
+        1 => p.b,
+        _ => 0,
+    }
+}
+fn byte_class(b: u8) -> i64 {
+    match b {
+        95 => 1,
+        48 => 2,
+        _ => 0,
+    }
+}
+fn flag_word(c: bool) -> i64 {
+    match c {
+        true => 5,
+        false => 7,
+    }
+}
+fn wide_class(x: i128) -> i64 {
+    match x {
+        0 => 1,
+        7 => 2,
+        _ => 3,
+    }
+}
+fn main() -> i64 {
+    let p = Pair { a: 3, b: 4 };
+    let k: u32 = errno_kind(2) ^ errno_kind(13) ^ errno_kind(40);
+    let f: i32 = open_flags(0) ^ open_flags(2) ^ open_flags(9);
+    let w: u64 = pair_word(in p, 1) ^ pair_word(in p, 5);
+    let c: i64 = byte_class(95) ^ byte_class(1) ^ flag_word(true) ^ wide_class(widen_i128(7));
+    widen_i64(k) ^ widen_i64(f) ^ wrapping_i64(w) ^ c
+}
+";
+
+#[test]
+fn vesper_literal_match_arms_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LITERAL_ARMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("literal_arms", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "literal_arms: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // 50 with the literal arm binds, 24 without them (#2830).
+        let min_emitted = if cross() { 24 } else { 48 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} literal-arm functions came from Vesper (expected {min_emitted})"
         );
         assert!(total.is_clean(), "{}", total.summary());
     });
