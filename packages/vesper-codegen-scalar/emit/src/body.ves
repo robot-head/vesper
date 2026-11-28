@@ -103,6 +103,8 @@ const RECORD_PAYLOAD: i64 = 8;
 // A re-raised error copied by words (`/codegen-scalar`).
 const AGGREGATE_ERROR: u64 = 18446744073709551615;
 const INST_FAIL_CALL: u64 = 41;
+// An explicit `Fail::raise` of a value (#2657).
+const INST_RAISE: u64 = 44;
 // A direct call that borrows scalar locals `inout` (#2563), and its
 // argument tags.
 const INST_INOUT_CALL: u64 = 48;
@@ -122,6 +124,14 @@ const INST_WORDS_CALL: u64 = 56;
 const INST_SEQ: u64 = 80;
 // An arm's `Bind` of a fused `try_get` (`seq_fused_bind`).
 const INST_BIND_FUSED: u64 = 81;
+// A constant table read and an array element (#2789, tables.ves): a table
+// every use only reads is its read-only data itself; a bounds check that
+// does not raise traps with `index_check`'s code.
+const INST_TABLE: u64 = 112;
+const INST_INDEX: u64 = 113;
+const TABLE_READ_ONLY: u64 = 1;
+const INDEX_RAISES: u64 = 1;
+const INDEX_TRAP: u32 = 2;
 const SEQ_WORD: u64 = 1;
 const SEQ_SAME: u64 = 2;
 const SEQ_AS_BYTES: u64 = 3;
@@ -1340,9 +1350,13 @@ impl Body {
     // payload a word at a time (`copy_bytes`), then a zero result returned
     // beside the tag. Emission goes on in a fresh block no edge reaches,
     // after the zero the walk answers for the raise.
-    fn fail_exit(inout self, inout b: Builder, index: u64, error: Value, size: u64) eff [
-        Ffi[Cranelift]
-    ] {
+    fn fail_exit(
+        inout self,
+        inout b: Builder,
+        index: u64,
+        error: Value,
+        size: u64
+    ) -> Value eff [Ffi[Cranelift]] {
         let tag = self.fail_tag(inout b, index);
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
         let mut offset: u64 = 0;
@@ -1354,19 +1368,23 @@ impl Body {
             ins_store(inout b, PLAIN, word, payload, wrapping_i32(offset));
             offset = wrapping_add(offset, widen_u64(WORD_BYTES));
         }
-        self.fail_return(inout b, tag);
+        self.fail_return(inout b, tag)
     }
 
     // `fail_exit` of a one-word scalar error: stored after `coerce` to its
     // kind.
-    fn fail_exit_scalar(inout self, inout b: Builder, index: u64, error: Value, kind: u64) eff [
-        Ffi[Cranelift]
-    ] {
+    fn fail_exit_scalar(
+        inout self,
+        inout b: Builder,
+        index: u64,
+        error: Value,
+        kind: u64
+    ) -> Value eff [Ffi[Cranelift]] {
         let tag = self.fail_tag(inout b, index);
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
         let value = coerce(inout b, error, kind, self.optimize);
         ins_store(inout b, PLAIN, value, payload, 0);
-        self.fail_return(inout b, tag);
+        self.fail_return(inout b, tag)
     }
 
     // The tag of instance `index`, stored in the record unless the status
@@ -1380,8 +1398,9 @@ impl Body {
     }
 
     // A failure exit's return of a zero result (beside the tag), then the
-    // unreachable block emission goes on in and the walk's zero.
-    fn fail_return(inout self, inout b: Builder, tag: Value) eff [Ffi[Cranelift]] {
+    // unreachable block emission goes on in and the walk's zero, which
+    // stands for the raise's `Never` result.
+    fn fail_return(inout self, inout b: Builder, tag: Value) -> Value eff [Ffi[Cranelift]] {
         let placeholder = zero_of(inout b, self.fail_lane);
         let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
         out.push(placeholder.id);
@@ -1391,7 +1410,7 @@ impl Body {
         ins_return(inout b, in out.as_slice());
         let dead = create_block(inout b);
         switch_to_block(inout b, dead);
-        let _ = ins_iconst(inout b, ty_i64(), 0);
+        ins_iconst(inout b, ty_i64(), 0)
     }
 
     // `Codegen::data` of a payload-free constructor of `size` bytes (enum
@@ -1431,9 +1450,10 @@ impl Body {
             ins_store(inout b, PLAIN, t, ptr, 0);
         }
         if index >= HANDLER_BASE {
-            return self.perform(inout b, inout m, inout w, wrapping_sub(index, HANDLER_BASE), ptr);
+            let depth = wrapping_sub(index, HANDLER_BASE);
+            return !is_invalid(self.perform(inout b, inout m, inout w, depth, ptr));
         }
-        self.fail_exit(inout b, index, ptr, size);
+        let _ = self.fail_exit(inout b, index, ptr, size);
         true
     }
 
@@ -1511,14 +1531,14 @@ impl Body {
                     ins_load(inout b, ty_i64(), PLAIN, payload, 0)
                 };
                 let depth = wrapping_sub(index, HANDLER_BASE);
-                if !self.perform(inout b, inout m, inout w, depth, error) {
+                if is_invalid(self.perform(inout b, inout m, inout w, depth, error)) {
                     return false;
                 }
             } else if scalar_kind == AGGREGATE_ERROR {
-                self.fail_exit(inout b, index, payload, size);
+                let _ = self.fail_exit(inout b, index, payload, size);
             } else {
                 let error = ins_load(inout b, ty_i64(), PLAIN, payload, 0);
-                self.fail_exit_scalar(inout b, index, error, scalar_kind);
+                let _ = self.fail_exit_scalar(inout b, index, error, scalar_kind);
             }
             ins_jump(inout b, good, in no_args.as_slice());
             switch_to_block(inout b, good);
@@ -1560,6 +1580,109 @@ impl Body {
         ins_jump(inout b, good, in no_args.as_slice());
         switch_to_block(inout b, good);
         true
+    }
+
+    // `Codegen::constant_table` (#2789): the table's words as anonymous
+    // read-only data, a pointer to it, and that pointer itself when every
+    // use only reads it, else a fresh copy (`alloc_uninit`, `copy_bytes`).
+    // Invalid for a table that is the result's home, or data the module
+    // refuses.
+    fn table(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        dest: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let read_only = w.next() == TABLE_READ_ONLY;
+        let size = w.next();
+        let mut bytes = ChunkSeq::with_capacity[u8](size);
+        let mut off: u64 = 0;
+        loop {
+            if off >= size {
+                break;
+            }
+            let mut word = w.next();
+            for _ in 0..WORD_BYTES {
+                bytes.push(wrapping_u8(word & BYTE_MASK));
+                word = word >> BYTE_BITS;
+            }
+            off = wrapping_add(off, widen_u64(WORD_BYTES));
+        }
+        if self.sret != invalid() && has_call(in self.homes, dest) {
+            return Value { id: invalid() };
+        }
+        let id = declare_anonymous_data(inout m, false, false);
+        let mut d = match data_new() {
+            Some(d) => d,
+            None => return Value { id: invalid() },
+        };
+        data_define(inout d, in bytes.as_slice());
+        data_align(inout d, LITERAL_ALIGN);
+        if !define_data(inout m, id, d) {
+            return Value { id: invalid() };
+        }
+        let gv = import_data(inout b, in m, id);
+        let table = ins_symbol_value(inout b, module_pointer_type(in m), gv);
+        if read_only {
+            return table;
+        }
+        let bytes_size = if size < widen_u64(WORD_BYTES) {
+            WORD_BYTES
+        } else {
+            wrapping_u32(size)
+        };
+        let slot = create_stack_slot(inout b, bytes_size, SLOT_ALIGN_SHIFT);
+        let copy = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+        let mut at: u64 = 0;
+        loop {
+            if at >= size {
+                break;
+            }
+            let word = ins_load(inout b, ty_i64(), PLAIN, table, wrapping_i32(at));
+            ins_store(inout b, PLAIN, word, copy, wrapping_i32(at));
+            at = wrapping_add(at, widen_u64(WORD_BYTES));
+        }
+        copy
+    }
+
+    // `ExprKind::Index` of array `x` at index `y` (#2789): the operands as
+    // temporaries (`ir_temp`), `index_check`'s unsigned compare and its
+    // raise or trap, then the element loaded at `x + y * WORD_BYTES`.
+    fn index(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let len = w.next();
+        let lane = w.next();
+        let raises = w.next() == INDEX_RAISES;
+        let base_var = temp(inout b, x);
+        let base = use_var(inout b, base_var);
+        let index_var = temp(inout b, y);
+        let index = use_var(inout b, index_var);
+        let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
+        if raises {
+            let raise = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, raise, size, tag) {
+                return Value { id: invalid() };
+            }
+        } else {
+            let good = create_block(inout b);
+            let bad = create_block(inout b);
+            ins_brif0(inout b, valid, good, bad);
+            switch_to_block(inout b, bad);
+            ins_trap(inout b, trap_user(INDEX_TRAP));
+            switch_to_block(inout b, good);
+        }
+        let offset = ins_imul_imm(inout b, index, widen_i64(WORD_BYTES));
+        let address = ins_iadd(inout b, base, offset);
+        ins_load(inout b, lane_type(lane), PLAIN, address, 0)
     }
 
     // `Codegen::string_literal`: `{n, 0, &static_bytes}` in fresh zeroed
@@ -2317,6 +2440,46 @@ impl Body {
                 }
                 result
             }
+        } else if kind == INST_RAISE {
+            // `Codegen::perform` of `Fail::raise` (#2657): the error's
+            // `ir_temp` read back, then the handler clause in scope (the
+            // value is its entry's parameter) or `fail_exit` (the value is
+            // the unreachable block's zero).
+            let index = w.next();
+            let size = w.next();
+            let scalar_kind = w.next();
+            let read = w.next();
+            let tv = temp(inout b, x);
+            let read_back = body_operand(inout b, tv, read, self.optimize);
+            // An aggregate error is read as a copy in fresh storage
+            // (`Codegen::expr` of a name), a word at a time.
+            let error = if scalar_kind == AGGREGATE_ERROR {
+                let copy = self.storage(inout b, in m, size);
+                let mut offset: u64 = 0;
+                loop {
+                    if offset >= size {
+                        break;
+                    }
+                    let word = ins_load(inout b, ty_i64(), PLAIN, read_back, wrapping_i32(offset));
+                    ins_store(inout b, PLAIN, word, copy, wrapping_i32(offset));
+                    offset = wrapping_add(offset, widen_u64(WORD_BYTES));
+                }
+                copy
+            } else {
+                read_back
+            };
+            if index >= HANDLER_BASE {
+                let depth = wrapping_sub(index, HANDLER_BASE);
+                let resumed = self.perform(inout b, inout m, inout w, depth, error);
+                if is_invalid(resumed) {
+                    return false;
+                }
+                resumed
+            } else if scalar_kind == AGGREGATE_ERROR {
+                self.fail_exit(inout b, index, error, size)
+            } else {
+                self.fail_exit_scalar(inout b, index, error, scalar_kind)
+            }
         } else if kind == INST_INOUT_CALL {
             // A pure callee that borrows scalar locals `inout` (#2563):
             // `ir_temp` of each `in` argument, then in argument order each
@@ -2916,6 +3079,18 @@ impl Body {
                 }
                 to
             }
+        } else if kind == INST_TABLE {
+            let v = self.table(inout b, inout m, inout w, dest);
+            if is_invalid(v) {
+                return false;
+            }
+            v
+        } else if kind == INST_INDEX {
+            let v = self.index(inout b, inout m, inout w, x, y);
+            if is_invalid(v) {
+                return false;
+            }
+            v
         } else if kind == INST_HANDLE {
             let out = self.handle(inout b, inout m, inout w);
             if is_invalid(out) {
@@ -3358,7 +3533,7 @@ impl Body {
         inout w: Words,
         depth: u64,
         error: Value
-    ) -> bool eff [Ffi[Cranelift]] {
+    ) -> Value eff [Ffi[Cranelift]] {
         let a = at64(in self.hcap_a, depth);
         let n = at64(in self.hcap_n, depth);
         let mut cap_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -3382,14 +3557,14 @@ impl Body {
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
         if is_invalid(out) {
-            return false;
+            return out;
         }
         let output = body_coerce(inout b, out, at64(in self.hkind, depth), self.optimize);
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         args.push(output.id);
         ins_jump(inout b, Block { id: at32(in self.hdispatch, depth) }, in args.as_slice());
         switch_to_block(inout b, entry);
-        true
+        resumed
     }
 
     fn terminator(inout self, inout b: Builder, inout w: Words) -> bool eff [Ffi[Cranelift]] {
