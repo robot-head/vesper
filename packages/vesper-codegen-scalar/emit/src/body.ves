@@ -53,7 +53,8 @@ use @vesper/cranelift::{
     ins_uload32, mem_can_move, mem_readonly, mem_trusted, data_align, data_define, data_new,
     declare_anonymous_data, define_data, import_data, ins_symbol_value, Slot, ins_istore8,
     ins_istore16, ins_istore32, module_get_function, module_jit, module_kind, set_cold_block,
-    module_get_data
+    module_get_data, call_conv_default, declare_function, ext_none, ext_sext, ext_uext,
+    linkage_import, sig_new, sig_param_ext, sig_return_ext, ty_i16
 };
 use @vesper/codegen-seq-emit::common::{runtime_call};
 use super::{
@@ -131,8 +132,18 @@ const INST_BIND_FUSED: u64 = 81;
 // does not raise traps with `index_check`'s code.
 const INST_TABLE: u64 = 112;
 const INST_INDEX: u64 = 113;
+// An element write of an array local or field (arrays.ves): stored in place.
+const INST_ARRAY_WRITE: u64 = 114;
+// An element write's pair, which is not built: zero.
+const INST_PAIR: u64 = 115;
+// An array field's address (`Codegen::address` of a field path).
+const INST_PLACE: u64 = 116;
+// An element write that only stores (@vesper/codegen-scalar's `AW_STORE`);
+// a compound one names `CK_ADD`, `CK_SUB` or `CK_MUL`.
+const AW_STORE: u64 = 0;
 const TABLE_READ_ONLY: u64 = 1;
 const INDEX_RAISES: u64 = 1;
+const INDEX_UNCHECKED: u64 = 2;
 const INDEX_TRAP: u32 = 2;
 const SEQ_WORD: u64 = 1;
 const SEQ_SAME: u64 = 2;
@@ -433,6 +444,48 @@ const WORD_BYTES: u32 = 8;
 const WIDE_BYTES: u32 = 16;
 const SLOT_ALIGN_SHIFT: u32 = 3;
 const PLAIN: u32 = 0;
+
+// Foreign calls (#2751, codegen-scalar foreign.ves): an argument's source,
+// the parameter and result forms, and a scalar word's fields (`bits |
+// signed << 8`).
+const INST_FOREIGN: u64 = 96;
+const FOREIGN_SOURCE_TEMP: u64 = 0;
+const FOREIGN_PARAM_BOOL: u64 = 1;
+const FOREIGN_RESULT_SCALAR: u64 = 1;
+const FOREIGN_BITS_MASK: u64 = 255;
+const FOREIGN_SIGNED: u64 = 256;
+const WORD_BYTES_64: u64 = 8;
+const HALF_BITS: u64 = 16;
+const QUARTER_BITS: u64 = 32;
+
+fn foreign_bits(scalar: u64) -> u64 {
+    scalar & FOREIGN_BITS_MASK
+}
+
+// `c_type`: the C carrier of a scalar of these bits.
+fn foreign_carrier(scalar: u64) -> Ty {
+    let bits = foreign_bits(scalar);
+    if bits == BYTE_BITS {
+        ty_i8()
+    } else if bits == HALF_BITS {
+        ty_i16()
+    } else if bits == QUARTER_BITS {
+        ty_i32()
+    } else {
+        ty_i64()
+    }
+}
+
+// `abi_param`'s extension: none for a word, else by signedness.
+fn foreign_ext(scalar: u64) -> u32 {
+    if foreign_bits(scalar) == WORD_BITS {
+        ext_none()
+    } else if (scalar & FOREIGN_SIGNED) != 0 {
+        ext_sext()
+    } else {
+        ext_uext()
+    }
+}
 
 // A reader over the request's words (0 past the end, as `call_arg`).
 struct Words {
@@ -1318,6 +1371,94 @@ impl Body {
         let ok = self.addresses.try_set(l, address.id);
     }
 
+    // `Codegen::foreign_perform` of a planned foreign call (#2751): each
+    // argument evaluated in order (a temporary read back, or a whole local
+    // read at the call) and narrowed to its C carrier, the import of the C
+    // symbol under its C signature (`foreign_import`), the call, then the
+    // result widened back to a word (`foreign_result`).
+    fn foreign(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        in ops: ChunkSeq[u64]
+    ) -> Value eff [Ffi[Cranelift]] {
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let len = w.next();
+        let mut word: u64 = 0;
+        for k in 0..len {
+            if k % WORD_BYTES_64 == 0 {
+                word = w.next();
+            }
+            name.push(wrapping_u8(word & BYTE_MASK));
+            word = word >> BYTE_BITS;
+        }
+        let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..ops.len() {
+            temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+        }
+        let sig = sig_new(inout m, call_conv_default());
+        let nargs = w.next();
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut ti: u64 = 0;
+        for k in 0..nargs {
+            let source = w.next();
+            let value = if source == FOREIGN_SOURCE_TEMP {
+                let read = w.next();
+                if ti >= temps.len() {
+                    return Value { id: invalid() };
+                }
+                let tv = Var { id: at32(in temps, ti) };
+                ti = wrapping_add(ti, 1);
+                body_operand(inout b, tv, read, self.optimize)
+            } else {
+                let l = w.next();
+                let read = w.next();
+                if l >= self.locals.len() {
+                    return Value { id: invalid() };
+                }
+                let raw = self.use_local(inout b, l);
+                body_coerce(inout b, raw, read, self.optimize)
+            };
+            let form = w.next();
+            let scalar = w.next();
+            if form == FOREIGN_PARAM_BOOL {
+                // `ValueType::Bool`: a `uint8_t` carrier.
+                sig_param_ext(inout m, sig, ty_i8(), ext_uext());
+                args.push(ins_ireduce(inout b, ty_i8(), value).id);
+            } else {
+                let ty = foreign_carrier(scalar);
+                sig_param_ext(inout m, sig, ty, foreign_ext(scalar));
+                let narrowed = if foreign_bits(scalar) == WORD_BITS {
+                    value
+                } else {
+                    ins_ireduce(inout b, ty, value)
+                };
+                args.push(narrowed.id);
+            }
+        }
+        let result = w.next();
+        let scalar = w.next();
+        if result == FOREIGN_RESULT_SCALAR {
+            sig_return_ext(inout m, sig, foreign_carrier(scalar), foreign_ext(scalar));
+        }
+        let callee = declare_function(inout m, in name.as_slice(), linkage_import(), sig);
+        let fun = import_function(inout b, inout m, callee);
+        let _ = ins_call(inout b, fun, in args.as_slice());
+        if result == FOREIGN_RESULT_SCALAR {
+            let raw = inst_result(inout b, 0);
+            if foreign_bits(scalar) == WORD_BITS {
+                raw
+            } else if (scalar & FOREIGN_SIGNED) != 0 {
+                ins_sextend(inout b, ty_i64(), raw)
+            } else {
+                ins_uextend(inout b, ty_i64(), raw)
+            }
+        } else {
+            ins_iconst(inout b, ty_i64(), 0)
+        }
+    }
+
     // A struct's own storage, of at least a word: `Codegen::alloc_uninit`
     // on the optimize path, `Codegen::alloc` (zeroed a word at a time)
     // otherwise.
@@ -1641,23 +1782,7 @@ impl Body {
         if read_only {
             return table;
         }
-        let bytes_size = if size < widen_u64(WORD_BYTES) {
-            WORD_BYTES
-        } else {
-            wrapping_u32(size)
-        };
-        let slot = create_stack_slot(inout b, bytes_size, SLOT_ALIGN_SHIFT);
-        let copy = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
-        let mut at: u64 = 0;
-        loop {
-            if at >= size {
-                break;
-            }
-            let word = ins_load(inout b, ty_i64(), PLAIN, table, wrapping_i32(at));
-            ins_store(inout b, PLAIN, word, copy, wrapping_i32(at));
-            at = wrapping_add(at, widen_u64(WORD_BYTES));
-        }
-        copy
+        fresh_copy(inout b, in m, table, size)
     }
 
     // `ExprKind::Index` of array `x` at index `y` (#2789): the operands as
@@ -1673,13 +1798,113 @@ impl Body {
     ) -> Value eff [Ffi[Cranelift]] {
         let len = w.next();
         let lane = w.next();
-        let raises = w.next() == INDEX_RAISES;
+        let stride = w.next();
+        let kind = w.next();
+        let mode = w.next();
         let base_var = temp(inout b, x);
         let base = use_var(inout b, base_var);
         let index_var = temp(inout b, y);
         let index = use_var(inout b, index_var);
-        let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
-        if raises {
+        let address = self.element(inout b, inout m, inout w, base, index, len, stride, mode);
+        if is_invalid(address) {
+            return address;
+        }
+        // A struct element is copied to fresh storage.
+        if lane == LANE_PRODUCT {
+            return fresh_copy(inout b, in m, address, stride);
+        }
+        let element = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
+        body_coerce(inout b, element, kind, self.optimize)
+    }
+
+    // `Codegen::array_store` of a value at an index of an array local or an
+    // array field of one (arrays.ves): the bounds-checked element address, then the store.
+    // The index and the value are as the pair read them. Invalid when the
+    // module refuses the raise.
+    fn array_write(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words
+    ) -> Value eff [Ffi[Cranelift]] {
+        let index = self.value(w.next());
+        let value = self.value(w.next());
+        let local = w.next();
+        let base = self.place(inout b, inout w, local);
+        let len = w.next();
+        let lane = w.next();
+        let stride = w.next();
+        let kind = w.next();
+        let mode = w.next();
+        let address = self.element(inout b, inout m, inout w, base, index, len, stride, mode);
+        if is_invalid(address) {
+            return address;
+        }
+        let write_op = w.next();
+        if lane == LANE_PRODUCT {
+            copy_words(inout b, value, address, stride);
+        } else if write_op == AW_STORE {
+            // `store` coerces to the element's kind.
+            let stored = body_coerce(inout b, value, kind, self.optimize);
+            ins_store(inout b, PLAIN, stored, address, 0);
+        } else {
+            // A compound write: the element, `checked_arithmetic`'s overflow
+            // test when the words name a raise, then `binary`.
+            let ik = w.next();
+            let overflow = w.next();
+            let old = ins_load(inout b, ty_i64(), PLAIN, address, 0);
+            if overflow != NO_RAISE {
+                let size = w.next();
+                let tag = w.next();
+                let flag = emit_overflow_test(inout b, write_op, ik, old, value);
+                if !self.raising(inout b, inout m, inout w, flag, true, overflow, size, tag) {
+                    return Value { id: invalid() };
+                }
+            }
+            let next = if write_op == CK_ADD {
+                ins_iadd(inout b, old, value)
+            } else if write_op == CK_SUB {
+                ins_isub(inout b, old, value)
+            } else {
+                ins_imul(inout b, old, value)
+            };
+            // `array_store` coerces the result, then `store` again.
+            let result = body_coerce(inout b, next, kind, self.optimize);
+            let stored = body_coerce(inout b, result, kind, self.optimize);
+            ins_store(inout b, PLAIN, stored, address, 0);
+        }
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
+    // `Codegen::address` of a field path of local `k`: its pointer, then
+    // one `offset` for each of the path's fields (their offsets follow).
+    fn place(inout self, inout b: Builder, inout w: Words, k: u64) -> Value eff [Ffi[Cranelift]] {
+        let mut ptr = self.use_local(inout b, k);
+        let steps = w.next();
+        for _ in 0..steps {
+            ptr = ins_iadd_imm(inout b, ptr, wrapping_i64(w.next()));
+        }
+        ptr
+    }
+
+    // `index_check` of `index` into a `len`-element array at `base`, then
+    // the element's address: the check raises (its words follow) or traps.
+    // Invalid when the module refuses the raise.
+    fn element(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        base: Value,
+        index: Value,
+        len: u64,
+        stride: u64,
+        mode: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        if mode == INDEX_UNCHECKED {
+            // No check: `index_below` reads the index as in bounds.
+        } else if mode == INDEX_RAISES {
+            let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
             let raise = w.next();
             let size = w.next();
             let tag = w.next();
@@ -1687,6 +1912,7 @@ impl Body {
                 return Value { id: invalid() };
             }
         } else {
+            let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
             let good = create_block(inout b);
             let bad = create_block(inout b);
             ins_brif0(inout b, valid, good, bad);
@@ -1694,9 +1920,8 @@ impl Body {
             ins_trap(inout b, trap_user(INDEX_TRAP));
             switch_to_block(inout b, good);
         }
-        let offset = ins_imul_imm(inout b, index, widen_i64(WORD_BYTES));
-        let address = ins_iadd(inout b, base, offset);
-        ins_load(inout b, lane_type(lane), PLAIN, address, 0)
+        let offset = ins_imul_imm(inout b, index, wrapping_i64(stride));
+        ins_iadd(inout b, base, offset)
     }
 
     // `Codegen::string_literal`: `{n, 0, &static_bytes}` in fresh zeroed
@@ -3137,6 +3362,9 @@ impl Body {
             let base = use_var(inout b, base_var);
             let ptr = ins_iadd_imm(inout b, base, wrapping_i64(off));
             ins_load(inout b, lane_type(flane), PLAIN, ptr, 0)
+        } else if kind == INST_PLACE {
+            let k = w.next();
+            self.place(inout b, inout w, k)
         } else if kind == INST_READ_FIELD {
             let k = w.next();
             let flane = w.next();
@@ -3174,6 +3402,12 @@ impl Body {
                 }
                 to
             }
+        } else if kind == INST_FOREIGN {
+            let out = self.foreign(inout b, inout m, inout w, in ops);
+            if is_invalid(out) {
+                return false;
+            }
+            out
         } else if kind == INST_TABLE {
             let v = self.table(inout b, inout m, inout w, dest);
             if is_invalid(v) {
@@ -3182,6 +3416,14 @@ impl Body {
             v
         } else if kind == INST_INDEX {
             let v = self.index(inout b, inout m, inout w, x, y);
+            if is_invalid(v) {
+                return false;
+            }
+            v
+        } else if kind == INST_PAIR {
+            ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_ARRAY_WRITE {
+            let v = self.array_write(inout b, inout m, inout w);
             if is_invalid(v) {
                 return false;
             }
@@ -4088,4 +4330,37 @@ pub fn emit_body_words(
         return BODY_ERROR;
     }
     HANDLED
+}
+
+// `Codegen::alloc_uninit` of `size` bytes (at least a word), then
+// `copy_bytes` of the `size` bytes at `from` into it: the copy's address.
+fn fresh_copy(
+    inout b: Builder,
+    in m: Module,
+    from: Value,
+    size: u64
+) -> Value eff [Ffi[Cranelift]] {
+    let bytes_size = if size < widen_u64(WORD_BYTES) {
+        WORD_BYTES
+    } else {
+        wrapping_u32(size)
+    };
+    let slot = create_stack_slot(inout b, bytes_size, SLOT_ALIGN_SHIFT);
+    let copy = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+    copy_words(inout b, from, copy, size);
+    copy
+}
+
+// `Codegen::copy_bytes` of `size` bytes from `from` to `to`, a word at a
+// time.
+fn copy_words(inout b: Builder, from: Value, to: Value, size: u64) eff [Ffi[Cranelift]] {
+    let mut at: u64 = 0;
+    loop {
+        if at >= size {
+            break;
+        }
+        let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(at));
+        ins_store(inout b, PLAIN, word, to, wrapping_i32(at));
+        at = wrapping_add(at, widen_u64(WORD_BYTES));
+    }
 }
