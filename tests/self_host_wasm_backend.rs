@@ -326,6 +326,7 @@ pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
     check_default_handlers(&f);
     check_clock(&f);
+    check_stdout(&f);
     let mut t = Tally::default();
     for c in cases().iter().step_by(step) {
         for (k, o) in configs().iter().enumerate() {
@@ -502,6 +503,29 @@ fn check_clock(port: &Entry) {
     assert_eq!(ours.wit, rust.wit);
     assert_eq!(ours.component, rust.component);
     assert_eq!(run_main(&ours.component, false), "[U64(31)]");
+}
+
+fn check_stdout(port: &Entry) {
+    let source = r#"
+        linear effect Stdout { fn write(s: String); }
+        linear effect Clock { fn now_ns() -> u64; }
+        fn main() -> u64 eff [Clock, Stdout] {
+            Stdout::write("hello");
+            Clock::now_ns()
+        }
+    "#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let options = WasmOptions::default();
+    let rust = wasm_backend::compile(&checked.world, "main", &options).unwrap();
+    let ours = compile_with(&checked.world, "main", &options, |input| port.words(input))
+        .expect("Vesper compiles the Stdout and Clock capabilities");
+    assert_eq!(ours.imports, rust.imports);
+    assert_eq!(ours.core, rust.core);
+    assert_eq!(ours.wit, rust.wit);
+    assert_eq!(ours.component, rust.component);
 }
 
 /// ABBA timing over the cases the port compiles to a module, under the

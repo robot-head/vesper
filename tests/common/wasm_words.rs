@@ -464,6 +464,11 @@ const CLI_WIT: &str = "package wasi:cli@0.2.0;\n\ninterface run {\n  run: func()
 /// it, and only the functions the shims import.
 const CLOCKS_WIT: &str = r#"package wasi:clocks@0.2.0;
 
+interface monotonic-clock {
+  type instant = u64;
+  now: func() -> instant;
+}
+
 interface wall-clock {
   record datetime {
     seconds: u64,
@@ -645,18 +650,28 @@ pub fn handler_lowerings(w: &World, handlers: &[PortHandler]) -> Vec<HandlerLowe
         .collect()
 }
 
-pub fn port_host_imports(wit: &str) -> Vec<vesper::wasm_backend::HostCapability> {
-    use vesper::wasm_backend::{HostCapability, WASI_MONOTONIC_CLOCK};
-    if wit.lines().any(|line| {
-        line.trim()
-            .strip_prefix("import ")
-            .and_then(|name| name.strip_suffix(';'))
-            == Some(WASI_MONOTONIC_CLOCK)
-    }) {
-        vec![HostCapability::Clock]
-    } else {
-        Vec::new()
-    }
+pub fn port_host_imports(
+    w: &World,
+    entry: &str,
+    wit: &str,
+) -> Vec<vesper::wasm_backend::HostCapability> {
+    use vesper::wasm_backend::HostCapability;
+    let effects = &w.functions[entry].effects;
+    [HostCapability::Stdout, HostCapability::Clock]
+        .into_iter()
+        .filter(|cap| {
+            effects
+                .instances
+                .iter()
+                .any(|effect| effect.name == cap.effect())
+                && wit.lines().any(|line| {
+                    line.trim()
+                        .strip_prefix("import ")
+                        .and_then(|name| name.strip_suffix(';'))
+                        == Some(cap.interface())
+                })
+        })
+        .collect()
 }
 
 /// `wasm_backend::compile`'s artifact for a module the port returned, as the
@@ -672,7 +687,7 @@ pub fn artifact(
 ) -> WasmArtifact {
     let f = &w.functions[entry];
     let component = wrap(core.clone(), &wit, o.world);
-    let imports = port_host_imports(&wit);
+    let imports = port_host_imports(w, entry, &wit);
     WasmArtifact {
         core,
         component,
