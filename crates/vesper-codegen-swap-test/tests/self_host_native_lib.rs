@@ -303,10 +303,10 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: an inout scalar parameter"));
             return;
         }
-        // @vesper/native-lib reads no slice parameter at entry (#2653).
-        let views = codegen_swap::body::entry_views(args).unwrap_or_default();
-        if !views.is_empty() {
-            r.refused = Some(format!("{function}: a slice parameter read at entry"));
+        // @vesper/native-lib gives no sequence runtime words, so a body
+        // that frees drop slots stays with the walk (#2653).
+        if codegen_swap::body::defines_runtime(args) {
+            r.refused = Some(format!("{function}: frees drop slots"));
             return;
         }
         // @vesper/native-lib emits no handler (#2657), so it lists only
@@ -315,7 +315,9 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: a handler's nested calls"));
             return;
         }
-        let homes = homes.len() + 1 + pointers.len() + 1;
+        // The result homes, parameter addresses, entry views and runtime
+        // words, each after its count.
+        let homes = homes.len() + 1 + pointers.len() + 1 + 1;
         let callees = callees.to_vec();
         // The walk declares and defines the instances in the same order,
         // so the n-th definition is function n.
@@ -324,7 +326,10 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: another source-locations word"));
             return;
         }
-        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes);
+        // The slice parameters read once at entry, which @vesper/native-lib
+        // finds itself (#2653): their words after the view count.
+        let views = codegen_swap::body::entry_views(args).map_or(0, <[u64]>::len);
+        debug_assert_eq!(args.len(), 6 + np + callees.len() + homes + views);
         r.defined.push(Defined {
             func,
             key: function,
