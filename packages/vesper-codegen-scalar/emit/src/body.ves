@@ -278,6 +278,8 @@ const INST_DATA: u64 = 32;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
 const INST_READ_COPY: u64 = 35;
+const INST_READ_FIELD_COPY: u64 = 36;
+const INST_WRITE_FIELD: u64 = 37;
 
 // Sub-operations of `INST_FLOAT_UNARY` and `CB_FLOAT_UNARY`.
 const FUN_FNEG: u64 = 1;
@@ -502,6 +504,9 @@ const FOREIGN_SOURCE_HANDLE_FIELD: u64 = 8;
 const FOREIGN_RESULT_SCALAR: u64 = 1;
 const FOREIGN_CALL_INDIRECT: u64 = 2;
 const FOREIGN_PARAM_CSTR: u64 = 4;
+const FOREIGN_PARAM_POINTER: u64 = 5;
+const FOREIGN_SOURCE_STRUCT_IN: u64 = 9;
+const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
 const FOREIGN_REFUSAL: u64 = 1;
@@ -1635,6 +1640,31 @@ impl Body {
                     self.use_local(inout b, l)
                 };
                 ins_load(inout b, ty_i64(), PLAIN, ptr, 0)
+            } else if source == FOREIGN_SOURCE_STRUCT_IN || source == FOREIGN_SOURCE_STRUCT_INOUT {
+                // `expr` copies the struct (`copy_bytes`, a word at a
+                // time); the call passes the copy (`in`) or the local's
+                // own storage (`inout`, `address`).
+                let l = w.next();
+                let size = w.next();
+                if l >= self.locals.len() {
+                    return Value { id: invalid() };
+                }
+                let from = self.use_local(inout b, l);
+                let copy = self.storage(inout b, in m, size);
+                let mut offset: u64 = 0;
+                loop {
+                    if offset >= size {
+                        break;
+                    }
+                    let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset));
+                    ins_store(inout b, PLAIN, word, copy, wrapping_i32(offset));
+                    offset = wrapping_add(offset, WORD_BYTES_64);
+                }
+                if source == FOREIGN_SOURCE_STRUCT_IN {
+                    copy
+                } else {
+                    self.use_local(inout b, l)
+                }
             } else if source == FOREIGN_SOURCE_FIELD || source == FOREIGN_SOURCE_HANDLE_FIELD {
                 // `ir_place_expr` of a field: the local's storage plus the
                 // field's offset, read at the call; a handle field's word
@@ -1704,6 +1734,11 @@ impl Body {
                 }
             } else if form == FOREIGN_PARAM_HANDLE && indirect && k == 0 {
                 pointer = value;
+            } else if form == FOREIGN_PARAM_POINTER {
+                // `ParameterType::Pointer` of a struct in its C layout:
+                // its address.
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                args.push(value.id);
             } else if form == FOREIGN_PARAM_HANDLE {
                 // `ParameterType::Handle`: the word, as a C pointer.
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
@@ -2003,6 +2038,22 @@ impl Body {
         };
         let slot = create_stack_slot(inout b, bytes, SLOT_ALIGN_SHIFT);
         ins_stack_addr(inout b, module_pointer_type(in m), slot, 0)
+    }
+
+    // `Codegen::copy_bytes` of `size` bytes (whole words) from `from` to
+    // `to`: a load and a store per word.
+    fn copy_words(inout self, inout b: Builder, from: Value, to: Value, size: u64) eff [
+        Ffi[Cranelift]
+    ] {
+        let mut off: u64 = 0;
+        loop {
+            if off >= size {
+                break;
+            }
+            let word = ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(off));
+            ins_store(inout b, PLAIN, word, to, wrapping_i32(off));
+            off = wrapping_add(off, widen_u64(WORD_BYTES));
+        }
     }
 
     // Storage of at least a word, zeroed a word at a time on either path
@@ -3385,6 +3436,44 @@ impl Body {
             self.store_local(inout b, local, value);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, stated, self.optimize)
+        } else if kind == INST_WRITE_FIELD {
+            // A parameter's struct field assigned (#2811). The optimize
+            // path stores the value's own words at the field's address
+            // (`operands_only`); otherwise `Codegen::expr`'s `Assign` of
+            // the field place: `ir_temp` of the value read back (a struct
+            // copied into zeroed storage first), the address, the store.
+            let local = w.next();
+            let store = w.next();
+            let temp_kind = w.next();
+            let stated = w.next();
+            let nsteps = w.next();
+            let value = if store >= STORE_AGGREGATE && self.optimize {
+                x
+            } else {
+                let t = temp(inout b, x);
+                let read = body_operand(inout b, t, temp_kind, self.optimize);
+                if store >= STORE_AGGREGATE {
+                    let size = wrapping_sub(store, STORE_AGGREGATE);
+                    let copy = self.zeroed(inout b, in m, size);
+                    self.copy_words(inout b, read, copy, size);
+                    copy
+                } else {
+                    read
+                }
+            };
+            let mut field = self.use_local(inout b, local);
+            for _ in 0..nsteps {
+                let off = w.next();
+                field = ins_iadd_imm(inout b, field, wrapping_i64(off));
+            }
+            if store >= STORE_AGGREGATE {
+                self.copy_words(inout b, value, field, wrapping_sub(store, STORE_AGGREGATE));
+            } else {
+                let stored = body_coerce(inout b, value, store, self.optimize);
+                ins_store(inout b, PLAIN, stored, field, 0);
+            }
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            body_coerce(inout b, zero, stated, self.optimize)
         } else if kind == INST_WORDS_CALL {
             // `call_function_into` of a callee that returns its small enum
             // result as words (#2581): the call as part 6b makes it, its
@@ -4149,6 +4238,21 @@ impl Body {
             } else {
                 ins_load(inout b, lane_type(flane), PLAIN, ptr, 0)
             }
+        } else if kind == INST_READ_FIELD_COPY {
+            // `Codegen::expr`'s `Field` arm: the field's address, then its
+            // words copied into zeroed storage (`Codegen::alloc` on either
+            // path).
+            let k = w.next();
+            let size = w.next();
+            let nsteps = w.next();
+            let mut from = self.use_local(inout b, k);
+            for _ in 0..nsteps {
+                let off = w.next();
+                from = ins_iadd_imm(inout b, from, wrapping_i64(off));
+            }
+            let to = self.zeroed(inout b, in m, size);
+            self.copy_words(inout b, from, to, size);
+            to
         } else if kind == INST_SEQ {
             let v = self.seq(inout b, inout m, inout w, x, y, z, dest);
             if is_invalid(v) {
