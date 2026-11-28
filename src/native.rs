@@ -4167,9 +4167,11 @@ impl<M: Module> Codegen<'_, '_, M> {
     }
     /// The callee of an `Op::Call` that `call_function_into` lowers to one
     /// `call` of an imported function and nothing else (part 6b of the
-    /// body hook, #2094): a compiled-once, pure, non-generic function of
-    /// scalar `in` parameters (or `inout` scalars borrowed from whole
-    /// locals, #2563) and a scalar result, with no status word,
+    /// body hook, #2094): a compiled-once, non-generic function whose
+    /// effects are capability or foreign-library effects only
+    /// (`capability_only`, #2751), of scalar `in` parameters (or `inout`
+    /// scalars borrowed from whole locals, #2563, or `in` string and slice
+    /// views, #2751) and a scalar result, with no status word,
     /// register result, caller slot or trace flag, not a reserved builtin,
     /// constant table or `dyn` stub. A `fail_only` callee (#2425) takes a
     /// failure record after its arguments: its word carries
@@ -4189,7 +4191,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         if capability.is_some()
             || !types.is_empty()
             || !source.generics.is_empty()
-            || (!source.effects.instances.is_empty() && !fails)
+            || (!capability_only(source) && !fails)
             || source.effects.tail.is_some()
             || callee == crate::ffi_lowering::types::PINNED_ADDRESS
             || callee == crate::integer_widths::MUL_WIDE
@@ -4222,6 +4224,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         // A `ChunkSeq` passes and returns as its handle word (#2653).
         let handle_type = |t: &Type| crate::seq::is_seq_type(&crate::numeric::default_type(t));
+        // A string or slice view passes `in` as the address of its
+        // header (#2751).
+        let view_type = |t: &Type| crate::strings::is_text(t) || crate::seq::is_slice_type(t);
         let scalar_type = |t: &Type| {
             !crate::seq::is_seq_type(t)
                 && !crate::seq::is_slice_type(t)
@@ -4254,10 +4259,10 @@ impl<M: Module> Codegen<'_, '_, M> {
             || crate::fip::uses_caller_slot(self.world, &f)
             || function_value_instance(self.world, source)
             || !(scalar_type(&f.result) || handle_type(&f.result) || words_result || sret_result)
-            || !f
-                .params
-                .iter()
-                .all(|p| scalar_type(&p.ty) || (p.pass == Pass::In && handle_type(&p.ty)))
+            || !f.params.iter().all(|p| {
+                scalar_type(&p.ty)
+                    || (p.pass == Pass::In && (handle_type(&p.ty) || view_type(&p.ty)))
+            })
         {
             return None;
         }
