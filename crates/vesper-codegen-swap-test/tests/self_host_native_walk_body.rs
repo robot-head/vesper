@@ -4362,3 +4362,67 @@ fn vesper_literal_match_arms_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// Sequence fields of `in` struct parameters read once at entry (#2873,
+/// crucible's `Fuzzer::cmp_row`, h3's `capsule_reader_core_at_boundary`):
+/// `seq_entry_view` loads the field's handle at entry, and every access
+/// in the loop takes it as its receiver.
+const FIELD_VIEWS: &str = "
+struct Bag {
+    width: u64,
+    xs: ChunkSeq[u64]
+}
+fn at(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+fn bag_sum(in b: Bag) -> u64 {
+    let mut s: u64 = 0;
+    let mut j: u64 = 0;
+    loop {
+        if j >= b.width {
+            break;
+        }
+        s = wrapping_add(s, at(in b.xs.as_slice(), j));
+        j = wrapping_add(j, 1);
+    }
+    s
+}
+fn bag_first(in b: Bag) -> u64 {
+    wrapping_add(at(in b.xs.as_slice(), 0), b.width)
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    xs.push(3);
+    xs.push(4);
+    let b = Bag { width: 2, xs: xs };
+    wrapping_add(bag_sum(in b), bag_first(in b))
+}
+";
+
+#[test]
+fn vesper_sequence_field_views_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FIELD_VIEWS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("field views", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "field views: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() { 4 } else { 8 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

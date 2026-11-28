@@ -69,6 +69,11 @@ use super::{
 };
 
 // The plan's lane codes (@vesper/codegen-scalar's `body.ves`).
+// An entry view's parameter word (`codegen_swap::body::VIEW_STEPS_SHIFT`,
+// #2873): the parameter index below, the count of field offsets after the
+// view's reads above.
+const VIEW_STEPS_SHIFT: u64 = 32;
+const VIEW_PARAM_MASK: u64 = 4294967295;
 const LANE_I64: u64 = 1;
 const LANE_F32: u64 = 2;
 const LANE_F64: u64 = 3;
@@ -4131,16 +4136,25 @@ impl Body {
             let k = w.next();
             let flane = w.next();
             let nsteps = w.next();
-            let mut ptr = self.use_local(inout b, k);
-            for _ in 0..nsteps {
-                let off = w.next();
-                ptr = ins_iadd_imm(inout b, ptr, wrapping_i64(off));
-            }
-            // A struct field lent `in` is its address.
-            if flane == LANE_PRODUCT {
-                ptr
+            // A sequence field read at entry is its receiver (#2873).
+            let receiver = self.entry_read(dest);
+            if !is_invalid(receiver) {
+                for _ in 0..nsteps {
+                    let off = w.next();
+                }
+                receiver
             } else {
-                ins_load(inout b, lane_type(flane), PLAIN, ptr, 0)
+                let mut ptr = self.use_local(inout b, k);
+                for _ in 0..nsteps {
+                    let off = w.next();
+                    ptr = ins_iadd_imm(inout b, ptr, wrapping_i64(off));
+                }
+                // A struct field lent `in` is its address.
+                if flane == LANE_PRODUCT {
+                    ptr
+                } else {
+                    ins_load(inout b, lane_type(flane), PLAIN, ptr, 0)
+                }
             }
         } else if kind == INST_SEQ {
             let v = self.seq(inout b, inout m, inout w, x, y, z, dest);
@@ -4289,10 +4303,24 @@ impl Body {
                     if receiver.id == invalid() {
                         receiver = use_var(inout b, Var { id: var });
                     }
+                    let reads_at = v;
+                    v = wrapping_add(v, nr);
+                    // A sequence field of a struct parameter (#2873):
+                    // `Codegen::expr` of the field place, its handle loaded
+                    // from the field's address.
+                    let steps = at64(in self.views, v);
+                    v = wrapping_add(v, 1);
+                    if steps != 0 {
+                        let mut ptr = receiver;
+                        for _ in 0..steps {
+                            ptr = ins_iadd_imm(inout b, ptr, wrapping_i64(at64(in self.views, v)));
+                            v = wrapping_add(v, 1);
+                        }
+                        receiver = ins_load(inout b, ty_i64(), PLAIN, ptr, 0);
+                    }
                     self.invariant.push(receiver.id);
-                    for _ in 0..nr {
-                        let i = at64(in self.views, v);
-                        v = wrapping_add(v, 1);
+                    for k in 0..nr {
+                        let i = at64(in self.views, wrapping_add(reads_at, k));
                         loop {
                             if self.entry_reads.len() > i {
                                 break;
@@ -4983,14 +5011,22 @@ pub fn emit_body_words(
         if count < wrapping_add(w.at, 2) {
             return BODY_ERROR;
         }
-        let p = w.next();
+        let word = w.next();
+        let p = word & VIEW_PARAM_MASK;
+        let steps = word >> VIEW_STEPS_SHIFT;
         let nr = w.next();
-        if p >= np || count < wrapping_add(w.at, nr) {
+        if p >= np || count < wrapping_add(wrapping_add(w.at, nr), steps) {
             return BODY_ERROR;
         }
         views.push(p);
         views.push(nr);
         for j in 0..nr {
+            views.push(w.next());
+        }
+        // A sequence field of a struct parameter (#2873): its fields'
+        // offsets.
+        views.push(steps);
+        for j in 0..steps {
             views.push(w.next());
         }
     }
