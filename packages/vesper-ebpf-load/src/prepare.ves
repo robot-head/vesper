@@ -41,6 +41,7 @@ const TAG_STRUCT: u64 = 4;
 const TAG_ENUM: u64 = 5;
 // Node words: tag, name, (name length in the encoding), size, flag, count.
 const NODE_NAME: u64 = 1;
+const NODE_NAME_LEN: u64 = 2;
 const NODE_SIZE: u64 = 3;
 const NODE_FLAG: u64 = 4;
 const NODE_COUNT: u64 = 5;
@@ -70,7 +71,18 @@ const CORE_NOT_ENUM: u64 = 5;
 const CORE_ENUMERATOR: u64 = 6;
 const CORE_NEEDS_LOCAL_ID: u64 = 7;
 const CORE_NO_MATCH: u64 = 8;
-// `values_over` and `patch_insn` result words.
+// `values_over` and `patch_insn` result words: the status first, then
+// (failed values) the core.ves code and its detail, or (patch) the new
+// immediate or offset and the next slot's immediate, the detail or the
+// value found.
+const RESULT_STATUS: u64 = 0;
+const VALUES_CODE: u64 = 1;
+const VALUES_DETAIL: u64 = 2;
+const PATCH_VALUE: u64 = 1;
+const PATCH_NEXT_IMM: u64 = 2;
+// `parse_btf`'s first word: 1 when it refused the blob.
+const PARSE_STATUS: u64 = 0;
+const PARSE_FAILED: u64 = 1;
 const VALUES_FAILED: u64 = 1;
 const PATCH_OK: u64 = 0;
 const PATCH_BAD_INSN: u64 = 1;
@@ -392,12 +404,12 @@ fn patch(inout p: Prepared, slot: u64, expected: u64, value: u64) {
         expected,
         value
     );
-    let status = w.try_get(0).unwrap_or(PATCH_BAD_INSN);
-    let w1 = w.try_get(1).unwrap_or(0);
+    let status = w.try_get(RESULT_STATUS).unwrap_or(PATCH_BAD_INSN);
+    let w1 = w.try_get(PATCH_VALUE).unwrap_or(0);
     if status == PATCH_OK {
         let class = i.code & CLASS_MASK;
         if class == BpfClass::Ld {
-            let w2 = w.try_get(2).unwrap_or(0);
+            let w2 = w.try_get(PATCH_NEXT_IMM).unwrap_or(0);
             let _a = p.insns.try_set(slot, with_imm(i, w1));
             let second = match p.insns.try_get(after) {
                 Option::Some(x) => x,
@@ -469,7 +481,7 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
         let root_tag = word_of(in lt.as_slice(), 0);
         if has_name(root_tag) {
             let s = word_of(in lt.as_slice(), NODE_NAME);
-            let n = word_of(in lt.as_slice(), wrapping_add(NODE_NAME, 1));
+            let n = word_of(in lt.as_slice(), NODE_NAME_LEN);
             r.root.extend(in strs[s..wrapping_add(s, n)]);
         }
         let id = match prog.core_ids.try_get(i) {
@@ -522,10 +534,14 @@ fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]]
                 in t.strs.as_slice(),
                 in cands.as_slice()
             );
-            if w.try_get(0).unwrap_or(VALUES_FAILED) == VALUES_FAILED {
+            if w.try_get(RESULT_STATUS).unwrap_or(VALUES_FAILED) == VALUES_FAILED {
                 fail(
                     inout p,
-                    core_error(in r, w.try_get(1).unwrap_or(0), w.try_get(2).unwrap_or(0))
+                    core_error(
+                        in r,
+                        w.try_get(VALUES_CODE).unwrap_or(0),
+                        w.try_get(VALUES_DETAIL).unwrap_or(0)
+                    )
                 );
                 return;
             }
@@ -626,7 +642,7 @@ pub fn prepare(in prog: Prog) -> Prepared eff [Ffi[StdFs]] {
     }
     let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let words = parse_btf(in read.bytes.as_slice(), false, 1, in none.as_slice());
-    if words.try_get(0).unwrap_or(1) == 1 {
+    if words.try_get(PARSE_STATUS).unwrap_or(PARSE_FAILED) == PARSE_FAILED {
         fail(inout p, btf_error(in words));
         return p;
     }
