@@ -374,10 +374,10 @@ pub fn cyclic_blocks(f: &crate::ir::FunctionIr) -> BTreeSet<usize> {
 fn nested_calls<'a>(
     program: &'a crate::ir::Program,
     f: &'a crate::ir::FunctionIr,
-    out: &mut Vec<&'a crate::ir::Op>,
+    out: &mut Vec<&'a crate::ir::Instruction>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
-        handle_calls(program, &inst.op, out);
+        handle_calls(program, inst, out);
     }
 }
 /// The calls of the nested graphs of `op` when it is an `Op::Handle`: its
@@ -386,10 +386,10 @@ fn nested_calls<'a>(
 /// graph's calls as `graph_calls` lists them.
 fn handle_calls<'a>(
     program: &'a crate::ir::Program,
-    op: &'a crate::ir::Op,
-    out: &mut Vec<&'a crate::ir::Op>,
+    inst: &'a crate::ir::Instruction,
+    out: &mut Vec<&'a crate::ir::Instruction>,
 ) {
-    if let crate::ir::Op::Handle { expr, .. } = op
+    if let crate::ir::Op::Handle { expr, .. } = &inst.op
         && let ExprKind::Handle { body, ret, ops, .. } = &expr.kind
     {
         let nested = std::iter::once(crate::ir::nested_name("handler_body", &body.span))
@@ -414,12 +414,12 @@ fn handle_calls<'a>(
 fn graph_calls<'a>(
     program: &'a crate::ir::Program,
     f: &'a crate::ir::FunctionIr,
-    out: &mut Vec<&'a crate::ir::Op>,
+    out: &mut Vec<&'a crate::ir::Instruction>,
 ) {
     for inst in f.blocks.iter().flat_map(|b| &b.instructions) {
         match &inst.op {
-            op @ crate::ir::Op::Call { .. } => out.push(op),
-            op => handle_calls(program, op, out),
+            crate::ir::Op::Call { .. } => out.push(inst),
+            _ => handle_calls(program, inst, out),
         }
     }
 }
@@ -4174,7 +4174,8 @@ impl<M: Module> Codegen<'_, '_, M> {
     }
     /// The callee of an `Op::Call` that `call_function_into` lowers to one
     /// `call` of an imported function and nothing else (part 6b of the
-    /// body hook, #2094): a compiled-once, pure, non-generic function of
+    /// body hook, #2094): a compiled-once, pure function (a generic one at
+    /// its instance, #2715) of
     /// scalar `in` parameters (or `inout` scalars borrowed from whole
     /// locals, #2563) and a scalar result, with no status word,
     /// register result, caller slot or trace flag, not a reserved builtin,
@@ -4188,7 +4189,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         callee: &str,
         args: &[crate::ir::Argument],
         capability: Option<&str>,
-        types: &[Type],
+        span: &crate::ast::Span,
         locals: &BTreeMap<String, Type>,
     ) -> Option<u64> {
         let source = self.world.functions.get(callee)?;
@@ -4202,8 +4203,6 @@ impl<M: Module> Codegen<'_, '_, M> {
             .iter()
             .all(|e| crate::ffi_lowering::is_foreign_effect(&e.name));
         if capability.is_some()
-            || !types.is_empty()
-            || !source.generics.is_empty()
             || (!source.effects.instances.is_empty() && !fails && !foreign)
             || source.effects.tail.is_some()
             || callee == crate::ffi_lowering::types::PINNED_ADDRESS
@@ -4235,6 +4234,8 @@ impl<M: Module> Codegen<'_, '_, M> {
                 _ => return None,
             }
         }
+        // A `ChunkSeq` passes and returns as its handle word (#2653).
+        let handle_type = |t: &Type| crate::seq::is_seq_type(&crate::numeric::default_type(t));
         let scalar_type = |t: &Type| {
             !crate::seq::is_seq_type(t)
                 && !crate::seq::is_slice_type(t)
@@ -4243,11 +4244,24 @@ impl<M: Module> Codegen<'_, '_, M> {
                 && Layout::of(self.world, t).is_ok_and(|l| !l.aggregate())
                 && scalar(t, &[]).is_ok()
         };
-        let f = concrete(self.world, callee, &BTreeMap::new()).ok()?;
+        // A generic callee (#2715) is its instance at the call site's type
+        // arguments under the caller's own substitution, as
+        // `call_function_into` names it (`call_vars`).
+        // A `dyn` function's one erased instance is left to the walk.
+        let site = Expr {
+            kind: ExprKind::Tuple(vec![]),
+            span: span.clone(),
+        };
+        let vars = call_vars(self.world, &site, &self.generic_vars);
+        if vars.len() != source.generics.len() || self.world.dyn_objects.params.contains_key(callee)
+        {
+            return None;
+        }
+        let f = concrete(self.world, callee, &vars).ok()?;
         // A small enum result the callee returns as words in registers
         // (#2581): `aggregates::enum_shape`'s words, as many as its ABI
         // returns.
-        let key = instance_key(callee, &BTreeMap::new());
+        let key = instance_key(callee, &vars);
         let words_result =
             aggregates::enum_shape(self.world, &crate::numeric::default_type(&f.result))
                 .is_some_and(|shape| {
@@ -4262,12 +4276,26 @@ impl<M: Module> Codegen<'_, '_, M> {
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
             && aggregates::plain_data(self.world, &result_type);
+        // A struct or enum passed `in` by value (#2841, such as the
+        // `Option[T]` that `Option::unwrap_or` hands on to the free
+        // `unwrap_or` when the inliner keeps the call): the call passes the
+        // address of the argument's value (`call_function_into`).
+        let in_aggregate = |p: &Param| {
+            p.pass == Pass::In
+                && !crate::seq::is_seq_type(&p.ty)
+                && !crate::seq::is_slice_type(&p.ty)
+                && !contains_function(self.world, &p.ty)
+                && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
+                && aggregates::plain_data(self.world, &p.ty)
+        };
         if specialized_function(self.world, &f)
             || fail_only(self.world, &f) != fails
             || crate::fip::uses_caller_slot(self.world, &f)
             || function_value_instance(self.world, source)
-            || !(scalar_type(&f.result) || words_result || sret_result)
-            || !f.params.iter().all(|p| scalar_type(&p.ty))
+            || !(scalar_type(&f.result) || handle_type(&f.result) || words_result || sret_result)
+            || !f.params.iter().all(|p| {
+                scalar_type(&p.ty) || in_aggregate(p) || (p.pass == Pass::In && handle_type(&p.ty))
+            })
         {
             return None;
         }
@@ -4398,23 +4426,28 @@ impl<M: Module> Codegen<'_, '_, M> {
             .blocks
             .iter()
             .flat_map(|b| &b.instructions)
-            .map(|inst| &inst.op)
-            .filter(|op| matches!(op, crate::ir::Op::Call { .. }))
+            .filter(|inst| matches!(inst.op, crate::ir::Op::Call { .. }))
             .collect::<Vec<_>>();
         let own = graph_ops.len();
         nested_calls(self.program, body, &mut graph_ops);
         let nested = graph_ops.len() - own;
         let calls = graph_ops
             .into_iter()
-            .filter_map(|op| match op {
+            .filter_map(|inst| match &inst.op {
                 crate::ir::Op::Call {
                     callee,
                     args,
                     capability,
-                    types,
+                    ..
                 } => Some(
-                    self.plain_call(callee, args, capability.as_deref(), types, &body.locals)
-                        .unwrap_or(crate::codegen_swap::body::NO_CALLEE),
+                    self.plain_call(
+                        callee,
+                        args,
+                        capability.as_deref(),
+                        &inst.span,
+                        &body.locals,
+                    )
+                    .unwrap_or(crate::codegen_swap::body::NO_CALLEE),
                 ),
                 _ => None,
             })
@@ -4502,7 +4535,8 @@ impl<M: Module> Codegen<'_, '_, M> {
         let join = self.own_scalar_join(body);
         let scalar_graph = self.scalar_graph(body, join.as_ref());
         let graph = scalar_graph.as_ref().map_or(body, |s| &s.f);
-        if !crate::fip::seq_drop_plan(self.world, graph).is_empty()
+        if (!crate::fip::seq_drop_plan(self.world, graph).is_empty()
+            || (self.drops_enabled() && self.seq_drops_temporary(graph)))
             && !self.seq_has_jit()
             && self.m.target_config().pointer_type() == types::I64
         {
@@ -4546,6 +4580,8 @@ impl<M: Module> Codegen<'_, '_, M> {
             .chain(body.locals.values())
             .chain(body.values.values())
             .any(crate::seq::is_seq_type);
+        // A sequence a call returns, even with no sequence op, is such a
+        // value and may be a temporary.
         if !has_seq && !seq_values {
             return true;
         }
@@ -4555,12 +4591,43 @@ impl<M: Module> Codegen<'_, '_, M> {
         let graph = scalar_graph.as_ref().map_or(body, |s| &s.f);
         let drops = self.drops_enabled()
             && (!crate::fip::replace_drops(self.world, graph, None).is_empty()
-                || !crate::fip::temporary_drops(self.world, graph).is_empty()
+                || !self.seq_temporaries_plain(graph)
                 || !crate::fip::fail_exit_drops(self.world, graph).is_empty());
         !drops
             && self.seq_slots_plain(graph)
             && (self.world.element_views.is_empty() || seq_native::fused_reads(graph).is_empty())
             && self.entry_views(body).is_some()
+    }
+    /// Whether the body hook drops the temporaries of graph `f`
+    /// (`fip::temporary_drops`, #2653): on the optimize path, whose plan
+    /// input carries them, each one that frees memory is a sequence of
+    /// scalars dropped after an instruction (not at a block's entry). The
+    /// unoptimized path's plans have none, so a graph with one stays with
+    /// the walk.
+    fn seq_temporaries_plain(&self, f: &crate::ir::FunctionIr) -> bool {
+        crate::fip::temporary_drops(self.world, f)
+            .iter()
+            .all(|(&(_, inst), values)| {
+                values.iter().all(|v| {
+                    let ty = f.values.get(v).cloned().unwrap_or(Type::Infer);
+                    !self.needs_drop(&ty)
+                        || (self.operands_only
+                            && inst != crate::fip::AT_BLOCK_ENTRY
+                            && self.seq_of_scalars(&ty))
+                })
+            })
+    }
+    /// Whether graph `f` drops a temporary that frees memory.
+    fn seq_drops_temporary(&self, f: &crate::ir::FunctionIr) -> bool {
+        crate::fip::temporary_drops(self.world, f)
+            .values()
+            .flatten()
+            .any(|v| self.needs_drop(&f.values.get(v).cloned().unwrap_or(Type::Infer)))
+    }
+    /// A `ChunkSeq` whose elements free nothing.
+    fn seq_of_scalars(&self, ty: &Type) -> bool {
+        let ty = crate::numeric::default_type(&substitute(ty, &self.generic_vars));
+        crate::seq::is_seq_type(&ty) && crate::seq::elem(&ty).is_some_and(|e| !self.needs_drop(e))
     }
     /// Whether the body hook emits the drop slots of graph `f`
     /// (`fip::seq_drop_plan`, #2653): none, or one for each `ChunkSeq`
