@@ -3029,6 +3029,10 @@ fn use_ctx(inout c: Ctx, x: u32) -> u32 eff [Ffi[Probe]] {
 fn peek(in c: Ctx) -> u64 eff [Ffi[Probe]] {
     Probe::probe_peek(in c)
 }
+fn close(sink c: Ctx) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_free(c);
+    0
+}
 fn main() -> u64 eff [Ffi[Probe]] {
     let s = sum(1, 2);
     let t = twice(3);
@@ -3040,7 +3044,7 @@ fn main() -> u64 eff [Ffi[Probe]] {
             let mut c = c;
             let k = use_ctx(inout c, s);
             let p = peek(in c);
-            Probe::probe_free(c);
+            let _z = close(c);
             wrapping_add(wrapping_add(t, u), wrapping_add(p, widen_u64(k)))
         },
         None => 0,
@@ -3137,9 +3141,11 @@ fn vesper_bodies_with_foreign_calls_match() {
 }
 
 /// `FFI_SOURCE`'s `sum`, `word`, `small`, `signed`, `unit` (foreign calls of
-/// scalars, narrow results and `bool`s) and `twice` (calls of an `Ffi` function), at both optimizer
-/// settings. The handle calls and `main`'s match stay on the walk.
-const MIN_FOREIGN_BODIES: u64 = 12;
+/// scalars, narrow results and `bool`s), `use_ctx`, `peek` and `close`
+/// (handles lent `inout`, `in` and `sink`) and `twice` (calls of an `Ffi`
+/// function), at both optimizer settings. `main` (an `Option` result)
+/// stays on the walk.
+const MIN_FOREIGN_BODIES: u64 = 18;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
@@ -3273,6 +3279,12 @@ fn set_at(inout s: ChunkSeq[u64], i: u64, x: u64) -> bool {
 fn put_at(inout s: ChunkSeq[u64], i: u64, x: u64) eff [Fail[RuntimeError]] {
     s.set(i, x);
 }
+fn fresh() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+fn fresh_bytes() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
 fn made(n: u64) -> ChunkSeq[u64] {
     let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
     s.push(n);
@@ -3304,9 +3316,13 @@ fn main() -> i64 {
     let lens = count(in w) ^ count_plus(in b, 5) ^ via_slice(in w) ^ inout_len(inout w)
         ^ relay_len(in w) ^ g ^ (if ok { 1 } else { 0 });
     let m = pass_on(41);
+    let mut e = fresh();
+    grow(inout e, 3);
+    let mut eb = fresh_bytes();
+    eb.push(9);
     handle Fail[RuntimeError] in {
         put_at(inout w, 5, 17);
-        let a = word_at(in w, 1) ^ small_at(in b, in q, 0) ^ word_at(in m, 0);
+        let a = word_at(in w, 1) ^ small_at(in b, in q, 0) ^ word_at(in m, 0) ^ word_at(in e, 0) ^ count_plus(in eb, 1);
         let c = half_at(in h, in z, 1);
         let d = saturating_i64(float_at(in f, 1));
         let e = word_at(in w, 9);
@@ -3349,7 +3365,7 @@ fn vesper_chunk_seq_bodies_match() {
 
 /// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
-const MIN_CHUNK_SEQ_EMITTED: u64 = 44;
+const MIN_CHUNK_SEQ_EMITTED: u64 = 54;
 
 /// Generic function instances (#2715), lent with their types substituted:
 /// type parameters at scalar arguments (`i64`, `u8`, `bool`, `f64`) and at
