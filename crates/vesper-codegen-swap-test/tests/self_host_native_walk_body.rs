@@ -27,6 +27,8 @@ mod aggregate_facts;
 mod check_harness;
 #[path = "../../../tests/common/check_words.rs"]
 mod check_words;
+#[path = "../../../tests/common/foreign_facts.rs"]
+mod foreign_facts;
 #[path = "../../../tests/common/handler_facts.rs"]
 mod handler_facts;
 #[path = "../../../tests/common/ir_words.rs"]
@@ -127,6 +129,10 @@ fn plan_of(world: &vesper::check::World, program: &Program, optimize: bool) -> P
         // What each handler's expression holds (#2657), before the
         // optimize path's enum facts.
         input.extend(handler_facts::facts(world, program));
+        // The foreign operations it calls (#2751), from the library plan
+        // the compile installed.
+        let foreign_target = target().or_else(host_target).unwrap_or_default();
+        input.extend(foreign_facts::facts(world, program, foreign_target));
         if optimize {
             input.extend(aggregate_facts::facts(world, program));
         }
@@ -154,15 +160,23 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
     if lent.op != codegen_swap::body::FUNCTION {
         return Ok(false);
     }
-    let words = PLAN.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        let key = (program_key(lent.program), lent.optimize);
-        if cell.as_ref().is_none_or(|p| p.key != key) {
-            *cell = Some(plan_of(lent.world, lent.program, lent.optimize));
-        }
-        let plan = cell.as_ref().expect("just planned");
-        plan.bodies.get(lent.site.function).cloned()
-    });
+    // A generic instance (#2715) is planned from its own program, made
+    // for this request only (so its plan is not cached).
+    let instance = codegen_swap::body_instance();
+    let words = match &instance {
+        Some((program, name)) => plan_of(lent.world, program, lent.optimize)
+            .bodies
+            .remove(name),
+        None => PLAN.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let key = (program_key(lent.program), lent.optimize);
+            if cell.as_ref().is_none_or(|p| p.key != key) {
+                *cell = Some(plan_of(lent.world, lent.program, lent.optimize));
+            }
+            let plan = cell.as_ref().expect("just planned");
+            plan.bodies.get(lent.site.function).cloned()
+        }),
+    };
     let Some(words) = words else {
         UNPLANNED.fetch_add(1, Ordering::Relaxed);
         return Ok(false);
@@ -199,6 +213,9 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
         HANDLED => {
             EMITTED.fetch_add(1, Ordering::Relaxed);
             EMITTED_HERE.with(|n| n.set(n.get() + 1));
+            if instance.is_some() {
+                INSTANCES.fetch_add(1, Ordering::Relaxed);
+            }
             if sret != codegen_swap::body::NO_VALUE {
                 if sret >> codegen_swap::body::RESULT_WORDS_SHIFT == 0 {
                     SRET.fetch_add(1, Ordering::Relaxed);
@@ -930,8 +947,8 @@ fn vesper_scalar_bodies_part_6j() {
 /// arithmetic on narrow and word kinds raising `ArithOverflow`, partial `/`
 /// and `%` raising `RuntimeError`, and calls of other `fail_only` functions
 /// (one or two instances, an enum or an `i64` error), whose failures are
-/// raised again. Functions that `Fail::raise` themselves (`guard`, `code`)
-/// and the handlers stay on the Rust walk.
+/// raised again. Explicit `Fail::raise` (`guard`, `code`) is covered by
+/// `vesper_explicit_raises_match`.
 const FAILS: &str = "
 enum Oops {
     Small,
@@ -1156,6 +1173,259 @@ fn vesper_fail_handlers_match() {
         assert!(
             emitted >= min_emitted,
             "only {emitted} handler functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Explicit `Fail::raise` (#2657): payload-free enum, one-word integer and
+/// enum-with-payload errors raised through the failure record (the
+/// diagnostics port's `add`), a struct error, and raises to a handler in
+/// the same function.
+const RAISES: &str = "
+copy enum Oops {
+    Small,
+    Big,
+}
+copy enum Res {
+    Source,
+    Lines,
+}
+copy enum Failure {
+    Limits,
+    Budget(Res),
+    Wide { at: u64, len: u64 },
+}
+copy struct Range {
+    lo: i64,
+    hi: i64,
+}
+fn guard(x: i64) -> i64 eff [Fail[Oops]] {
+    if x < 0 {
+        Fail::raise(Oops::Small);
+    }
+    if x > 100 {
+        Fail::raise(Oops::Big);
+    }
+    wrapping_mul(x, 2)
+}
+fn code(x: i64) -> i64 eff [Fail[i64]] {
+    if x > 9 {
+        Fail::raise(x);
+    }
+    wrapping_add(x, 1)
+}
+fn add(a: u64, b: u64, r: Res) -> u64 eff [Fail[Failure]] {
+    if a > wrapping_sub(18446744073709551615, b) {
+        Fail::raise(Failure::Budget(r));
+    }
+    wrapping_add(a, b)
+}
+fn span(at: u64, len: u64) -> u64 eff [Fail[Failure]] {
+    if len == 0 {
+        Fail::raise(Failure::Limits);
+    }
+    if at > 1000 {
+        Fail::raise(Failure::Wide { at: at, len: len });
+    }
+    wrapping_add(at, len)
+}
+fn ordered(lo: i64, hi: i64) -> i64 eff [Fail[Range]] {
+    if lo > hi {
+        Fail::raise(Range { lo: lo, hi: hi });
+    }
+    wrapping_sub(hi, lo)
+}
+fn caught(x: i64) -> i64 {
+    handle Fail[Oops] in {
+        if x < 0 {
+            Fail::raise(Oops::Small);
+        }
+        wrapping_add(x, 3)
+    } with {
+        return v => v,
+        raise(_, _) => -7,
+    }
+}
+fn caught_code(x: i64) -> i64 {
+    handle Fail[i64] in {
+        if x > 5 {
+            Fail::raise(wrapping_mul(x, 10));
+        }
+        x
+    } with {
+        return v => v,
+        raise(e, _) => wrapping_add(e, 1),
+    }
+}
+fn main() -> i64 {
+    let g = handle Fail[Oops] in { guard(-1) ^ guard(5) } with { return v => v, raise(_, _) => 11 };
+    let c = handle Fail[i64] in { code(3) ^ code(12) } with { return v => v, raise(e, _) => e };
+    let a = handle Fail[Failure] in { wrapping_i64(add(1, 2, Res::Lines) ^ add(18446744073709551615, 2, Res::Source)) } with {
+        return v => v,
+        raise(_, _) => 13,
+    };
+    let s = handle Fail[Failure] in { wrapping_i64(span(1, 2) ^ span(2000, 1)) } with {
+        return v => v,
+        raise(_, _) => 17,
+    };
+    let o = handle Fail[Range] in { ordered(1, 5) ^ ordered(5, 1) } with { return v => v, raise(_, _) => 19 };
+    g ^ c ^ a ^ s ^ o ^ caught(-1) ^ caught(4) ^ caught_code(2) ^ caught_code(9)
+}
+";
+
+#[test]
+fn vesper_explicit_raises_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(RAISES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("raises", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "raises: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // guard, code, add, span, ordered, caught and caught_code, in both
+        // builds (and again for the JIT runs off-cross).
+        let min_emitted = if cross() { 14 } else { 28 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} raising functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Constant tables (#2789): a module constant of literals read at run time
+/// (`TABLE[i]`) is a pointer to read-only data (`Codegen::constant_table`),
+/// and each element read one bounds check that traps, or raises
+/// `IndexOutOfBounds` where the checker recorded a possible failure, then
+/// one load. `whole` returns a fresh copy of a table, and `copied` reads an
+/// element of a local's copy in place. The walk's `index_below` elides the
+/// check of an index it can bound: a literal or a mask by one of the same
+/// block (`fixed`, `masked`) has none from Vesper too, while a local's
+/// constant (`local_const`) stays with the walk. A narrow element (`small`)
+/// is narrowed once for the index and again where it leaves the function,
+/// as the walk does.
+const TABLES: &str = "
+const TABLE: [u64; 4] = [3, 5, 9, 17];
+const FLAGS: [bool; 3] = [true, false, true];
+const REALS: [f64; 2] = [1.5, 2.25];
+const SMALL: [u8; 3] = [1, 2, 3];
+const LO: [u64; 3] = [9, 32, 133];
+const HI: [u64; 3] = [13, 32, 133];
+fn look(i: u64) -> u64 {
+    if i < 4 { TABLE[i] } else { 0 }
+}
+fn look_raise(i: u64) -> u64 eff [Fail[RuntimeError]] {
+    TABLE[i]
+}
+fn flag(i: u64) -> bool {
+    if i < 3 { FLAGS[i] } else { false }
+}
+fn real(i: u64) -> f64 {
+    if i < 2 { REALS[i] } else { 0.0 }
+}
+fn whole() -> [u64; 4] {
+    TABLE
+}
+fn search(c: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = 4;
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        let first = if mid < 4 { TABLE[mid] } else { 0 };
+        if first <= c {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+fn in_runs(c: u64) -> bool {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        let lo = if i < 3 { LO[i] } else { 0 };
+        let hi = if i < 3 { HI[i] } else { 0 };
+        if c < lo {
+            return false;
+        }
+        if c <= hi {
+            return true;
+        }
+        i = wrapping_add(i, 1);
+    }
+    false
+}
+fn fixed() -> u64 {
+    TABLE[2]
+}
+fn masked(i: u64) -> u64 {
+    TABLE[i & 3]
+}
+fn local_const() -> u64 {
+    let j: u64 = 1;
+    TABLE[j]
+}
+fn small(i: u64) -> u8 {
+    if i < 3 { SMALL[i] } else { 0 }
+}
+fn copied(i: u64) -> u64 {
+    let t = TABLE;
+    if i < 4 { t[i] } else { 0 }
+}
+fn main() -> i64 {
+    let b = handle Fail[RuntimeError] in {
+        look_raise(1) ^ look_raise(9)
+    } with {
+        return v => v,
+        raise(error, resume) => 64,
+    };
+    let f = if flag(0) { 1 } else { 0 };
+    let r = if real(1) > 2.0 { 2 } else { 0 };
+    let s = if in_runs(32) { 4 } else { 0 };
+    let t = if in_runs(20) { 8 } else { 0 };
+    let w = whole();
+    let x = look(2) ^ look(7) ^ b ^ f ^ r ^ s ^ t ^ w[3] ^ search(9) ^ fixed() ^ masked(6);
+    wrapping_i64(x ^ local_const() ^ widen_u64(small(2)) ^ copied(3))
+}
+";
+
+#[test]
+fn vesper_constant_tables_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(TABLES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("tables", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "tables: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // look, look_raise, flag, real, whole, search, in_runs, fixed, masked,
+        // copied and small, in both builds (and again for the JIT runs
+        // off-cross).
+        let min_emitted = if cross() { 22 } else { 44 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} table functions came from Vesper (expected {min_emitted})"
         );
         assert!(total.is_clean(), "{}", total.summary());
     });
@@ -2716,6 +2986,165 @@ fn vesper_inout_arguments_to_fail_only_callees_match() {
 /// comparisons of a JIT-running host.
 const MIN_FAIL_SRET: u64 = 16;
 
+/// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
+/// passive for the frame, and a foreign operation is a direct call of its
+/// import symbol.
+const FFI_VSYS: &str = r#"sys library Probe (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "probe", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    linear extern type Ctx;
+    fn probe_sum(a: u32, b: u64) -> ForeignVal[u32];
+    fn probe_word(x: u64) -> ForeignVal[u64];
+    fn probe_byte(x: u8) -> ForeignVal[u16];
+    fn probe_signed(x: i64) -> ForeignVal[i32];
+    fn probe_unit(x: u64, f: bool) -> ForeignVal[Unit];
+    fn probe_new() -> ForeignVal[Option[Ctx]];
+    fn probe_use(inout c: Ctx, x: u32) -> ForeignVal[u32];
+    fn probe_peek(in c: Ctx) -> ForeignVal[u64];
+    fn probe_free(sink c: Ctx) -> ForeignVal[Unit];
+}
+"#;
+
+const FFI_SOURCE: &str = "
+fn sum(a: u32, b: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_sum(a, b)
+}
+fn word(x: u64) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_word(x)
+}
+fn small(x: u8) -> u16 eff [Ffi[Probe]] {
+    Probe::probe_byte(x)
+}
+fn signed(y: i64) -> i32 eff [Ffi[Probe]] {
+    Probe::probe_signed(y)
+}
+fn twice(x: u64) -> u64 eff [Ffi[Probe]] {
+    let y = word(x);
+    word(wrapping_add(y, 1))
+}
+fn unit(x: u64) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_unit(x, true);
+    x
+}
+fn use_ctx(inout c: Ctx, x: u32) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_use(inout c, x)
+}
+fn peek(in c: Ctx) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_peek(in c)
+}
+fn main() -> u64 eff [Ffi[Probe]] {
+    let s = sum(1, 2);
+    let t = twice(3);
+    let u = unit(4);
+    let v = small(5);
+    let w = signed(-6);
+    match Probe::probe_new() {
+        Some(c) => {
+            let mut c = c;
+            let k = use_ctx(inout c, s);
+            let p = peek(in c);
+            Probe::probe_free(c);
+            wrapping_add(wrapping_add(t, u), wrapping_add(p, widen_u64(k)))
+        },
+        None => 0,
+    }
+}
+";
+
+fn ffi_abi(target: &str) -> &'static str {
+    match target {
+        "x86_64-unknown-linux-gnu" => "sysv64",
+        "x86_64-pc-windows-msvc" => "win64",
+        "aarch64-apple-darwin" => "darwin64",
+        _ => "aapcs64",
+    }
+}
+
+/// Builds `entry` of a foreign program with its call plan in place.
+fn build_ffi(
+    checked: &vesper::ffi_lowering::ForeignChecked,
+    target: &'static str,
+    optimize: bool,
+) -> Result<Build, String> {
+    checked
+        .with_lowering(Some(target), |w| {
+            vesper::native::object_with_options(w, "main", Some(target), optimize)
+        })
+        .map(|(object, clif)| Build {
+            clif: split_clif(&clif),
+            object,
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn vesper_bodies_with_foreign_calls_match() {
+    big_stack(|| {
+        // Compile the planner and hook first: their own compile would
+        // replace the foreign-call plan the builds below install.
+        vesper();
+        let target = target().unwrap_or("x86_64-unknown-linux-gnu");
+        let vsys = FFI_VSYS
+            .replace("@TARGET@", target)
+            .replace("@ABI@", ffi_abi(target));
+        let mut imports = vesper::ffi_lowering::Imports::new();
+        imports
+            .add(&vsys, vesper::ffi_lowering::Handler::Direct)
+            .expect("the probe library imports");
+        let checked =
+            vesper::ffi_lowering::check_source(FFI_SOURCE, &imports).unwrap_or_else(|e| {
+                panic!(
+                    "the foreign program does not check: {e} {:?}",
+                    e.diagnostics
+                )
+            });
+        let mut total = Diff::default();
+        let before = EMITTED.load(Ordering::Relaxed);
+        for optimize in [true, false] {
+            PLAN.with(|p| *p.borrow_mut() = None);
+            let rust = build_ffi(&checked, target, optimize);
+            let hooked =
+                codegen_swap::with_hooks(hooks(), || build_ffi(&checked, target, optimize));
+            let (r, h) = (rust.expect("rust build"), hooked.expect("hooked build"));
+            let mut d = Diff {
+                worlds: 1,
+                functions: r.clif.len(),
+                ..Diff::default()
+            };
+            for (key, text) in &r.clif {
+                match h.clif.get(key) {
+                    Some(t) if t == text => {}
+                    Some(t) => d
+                        .clif
+                        .push(("ffi".into(), key.clone(), first_difference(text, t))),
+                    None => d.clif.push(("ffi".into(), key.clone(), "missing".into())),
+                }
+            }
+            if r.object != h.object {
+                d.objects.push(format!("ffi (optimize {optimize})"));
+            }
+            total.add(d);
+        }
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "foreign bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_FOREIGN_BODIES,
+            "only {emitted} foreign bodies came from Vesper (expected >= {MIN_FOREIGN_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FFI_SOURCE`'s `sum`, `word`, `small`, `signed`, `unit` (foreign calls of
+/// scalars, narrow results and `bool`s) and `twice` (calls of an `Ffi` function), at both optimizer
+/// settings. The handle calls and `main`'s match stay on the walk.
+const MIN_FOREIGN_BODIES: u64 = 12;
+
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
 const SCALARS_6Y: &str = "
@@ -3123,3 +3552,325 @@ fn vesper_seq_drop_slots_match() {
 /// `SEQ_DROPS`'s functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
 const MIN_SEQ_DROPS_EMITTED: u64 = 22;
+
+/// Generic function instances (#2715), lent with their types substituted:
+/// type parameters at scalar arguments (`i64`, `u8`, `bool`, `f64`) and at
+/// a plain generic struct, a generic calling a non-generic function, and
+/// one calling itself at its own instance.
+const GENERIC_SOURCE: &str = "
+copy struct Pair[T: mod copy] {
+    a: T,
+    b: T,
+}
+fn id[T](sink x: T) -> T {
+    x
+}
+fn pick[T: mod copy](a: T, b: T, right: bool) -> T {
+    if right { b } else { a }
+}
+fn grow(k: i64) -> i64 {
+    if k > 100 { k } else { grow(wrapping_mul(k, 3)) }
+}
+fn tagged[T: mod copy](x: T, k: i64) -> i64 {
+    let y: T = x;
+    let z: T = id(y);
+    grow(k)
+}
+fn first[T: mod copy](p: Pair[T]) -> T {
+    p.a
+}
+fn swap[T: mod copy](p: Pair[T]) -> Pair[T] {
+    Pair { a: p.b, b: p.a }
+}
+fn nth[T: mod copy](p: Pair[T], n: i64) -> T {
+    if n == 0 {
+        first(p)
+    } else {
+        nth(swap(p), wrapping_sub(n, 1))
+    }
+}
+fn main() -> i64 {
+    let a: i64 = pick(3, 4, true);
+    let b: u8 = pick(7, 9, false);
+    let c: bool = pick(true, false, true);
+    let d: f64 = pick(1.5, 2.5, true);
+    let e: i64 = tagged(2.0, 5);
+    let f: i64 = tagged(c, 7);
+    let p: Pair[i64] = Pair { a: 11, b: 13 };
+    let g: i64 = nth(p, 3);
+    let q: Pair[u8] = swap(Pair { a: 1, b: 2 });
+    let h: i64 = id(a);
+    let dd: i64 = if d > 2.0 { 1 } else { 0 };
+    let cc: i64 = if c { 1 } else { 0 };
+    wrapping_add(
+        wrapping_add(wrapping_add(a, widen_i64(b)), wrapping_add(cc, dd)),
+        wrapping_add(wrapping_add(e, f), wrapping_add(wrapping_add(g, h), widen_i64(q.a))),
+    )
+}
+";
+
+/// Of the functions emitted from Vesper, the generic instances (#2715).
+static INSTANCES: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn vesper_generic_instances_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(GENERIC_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the generic program does not build: {e}");
+        }
+        let before = INSTANCES.load(Ordering::Relaxed);
+        let total = both("generic_instances", &checked.world, true);
+        let instances = INSTANCES.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "generic_instances: {}; {instances} generic instances emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let runs = if cross() { 1 } else { 2 };
+        let min_instances = MIN_GENERIC_INSTANCES * runs;
+        assert!(
+            instances >= min_instances,
+            "only {instances} generic instances came from Vesper (expected >= {min_instances})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `GENERIC_SOURCE`'s scalar instances (`id` at three types, `pick` at
+/// four) at both optimizer settings, once per comparison (a JIT-running
+/// host compares each setting twice). The `Pair` instances wait on plain
+/// generic products in the planner (#2689).
+const MIN_GENERIC_INSTANCES: u64 = 14;
+
+/// Array locals and parameters (#2820, part of #1509): elements of an `in`
+/// array parameter, of a local array and of an array field read in place
+/// (`read_in_place`); element writes `a[i] = v` and `a.set(i, v)` into a
+/// local array or an array field, whose pair is not built (`written_pair`);
+/// struct elements, copied out and in; and indexes `index_below` proves in
+/// bounds (a literal, a mask or a remainder by one), which have no check;
+/// and compound element writes, checked where they may overflow (`add_all`,
+/// `signed_down`, `report_add`). Narrow elements (`[u8; 32]`, `[i8; 4]`,
+/// `[u16; 4]`) are narrowed after each load and before each store, the way
+/// the walk coerces them (`digest_byte`, `digest_mark`, `digest_bump`,
+/// `signed_bytes`, `narrow_sum`). A mask wider than the array (`wide_mask`)
+/// stays with the walk.
+const ARRAYS: &str = "
+fn total(in xs: [u64; 16]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..16 {
+        s = wrapping_add(s, xs[i]);
+    }
+    s
+}
+fn pick(in xs: [u64; 4], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    xs[i]
+}
+fn pick_safe(xs: [u64; 4], i: u64) -> u64 {
+    if i < 4 { xs[i] } else { 0 }
+}
+fn fill(n: u64) -> u64 {
+    let mut a: [u64; 8] = [0; 8];
+    for i in 0..8 {
+        a[i] = wrapping_mul(n, i);
+    }
+    if n < 8 { a[n] } else { 0 }
+}
+fn put(n: u64, at: u64) -> u64 eff [Fail[RuntimeError]] {
+    let mut a: [u64; 4] = [1, 2, 3, 4];
+    a.set(at, n);
+    a[0]
+}
+fn bump(n: u64) -> u64 {
+    let mut a: [u64; 4] = [1, 2, 3, 4];
+    for i in 0..4 {
+        a[i] = wrapping_add(a[i], n);
+    }
+    a[3]
+}
+fn add_all(n: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let mut a: [u64; 4] = [1, 2, 3, 4];
+    for i in 0..4 {
+        a[i] += n;
+    }
+    a[3]
+}
+copy struct Report {
+    id: u64,
+    words: [u64; 4],
+    pair: (u64, u64)
+}
+fn report_new(id: u64) -> Report {
+    Report { id: id, words: [0; 4], pair: (1, 2) }
+}
+fn report_word(in r: Report, i: u64) -> u64 {
+    if i < 4 { r.words[i] } else { r.id }
+}
+fn report_set(inout r: Report, at: u64, v: u64) eff [Fail[RuntimeError]] {
+    r.words.set(at, v);
+}
+fn report_put(inout r: Report, at: u64, v: u64) {
+    if at < 4 {
+        r.words[at] = v;
+    }
+}
+fn reversed(in xs: [u64; 4]) -> [u64; 4] {
+    let mut out: [u64; 4] = [0; 4];
+    for i in 0..4 {
+        out[i] = xs[3 - i];
+    }
+    out
+}
+copy struct Block {
+    lo: u64,
+    hi: u64
+}
+copy struct Board {
+    len: u64,
+    blocks: [Block; 4]
+}
+fn board_new() -> Board {
+    Board { len: 0, blocks: [Block { lo: 0, hi: 0 }; 4] }
+}
+fn board_covered(in b: Board) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..4 {
+        if i < b.len {
+            let x = b.blocks[i];
+            s = wrapping_add(s, wrapping_sub(x.hi, x.lo));
+        }
+    }
+    s
+}
+fn board_put(inout b: Board, at: u64, lo: u64, hi: u64) {
+    if at < 4 {
+        b.blocks[at] = Block { lo: lo, hi: hi };
+    }
+}
+fn board_shift(inout b: Board) {
+    for i in 0..3 {
+        b.blocks[i] = b.blocks[i + 1];
+    }
+}
+fn masked_put(inout b: Board, at: u64, lo: u64) {
+    b.blocks[at & 3] = Block { lo: lo, hi: lo };
+}
+fn rem_pick(in xs: [u64; 4], i: u64) -> u64 {
+    xs[i % 4]
+}
+fn wide_mask(in xs: [u64; 4], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    xs[i & 7]
+}
+fn report_add(inout r: Report, at: u64, v: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    r.words[at] += v;
+}
+fn signed_down(n: i64) -> i64 eff [Fail[ArithOverflow]] {
+    let mut a: [i64; 2] = [5, 6];
+    for i in 0..2 {
+        a[i] -= n;
+        a[i] *= 2;
+    }
+    a[1]
+}
+copy struct Digest {
+    len: u64,
+    hash: [u8; 32]
+}
+fn digest_new(len: u64) -> Digest {
+    Digest { len: len, hash: [0; 32] }
+}
+fn digest_byte(in d: Digest, i: u64) -> u64 {
+    if i < 32 { widen_u64(d.hash[i]) } else { d.len }
+}
+fn digest_mark(inout d: Digest, at: u64, b: u8) {
+    d.hash[at & 31] = b;
+    d.hash[0] = 255;
+}
+fn digest_bump(inout d: Digest, at: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    d.hash[at] += 200;
+}
+fn signed_bytes(i: u64) -> i64 eff [Fail[ArithOverflow]] {
+    let mut a: [i8; 4] = [-3, 4, -5, 6];
+    for j in 0..4 {
+        a[j] -= 100;
+    }
+    if i < 4 { widen_i64(a[i]) } else { 0 }
+}
+fn narrow_sum(in xs: [u16; 4]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..4 {
+        s = wrapping_add(s, widen_u64(xs[i]));
+    }
+    s
+}
+fn digest_run(i: u64) -> u64 {
+    let mut d = digest_new(i);
+    digest_mark(inout d, i, 7);
+    let a = handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { digest_bump(inout d, i); 1 } with { return v => v, raise(x, k) => 5050, } } with { return v => v, raise(x, k) => 5151, };
+    let b = handle Fail[ArithOverflow] in { wrapping_u64(signed_bytes(i)) } with { return v => v, raise(x, k) => 5252, };
+    let hs: [u16; 4] = [1, 65535, 3, 4];
+    wrapping_add(wrapping_add(a, b), wrapping_add(digest_byte(d, i), wrapping_add(digest_byte(d, 0), narrow_sum(hs))))
+}
+fn caught(i: u64) -> u64 {
+    let ys: [u64; 4] = [1, 2, 3, 4];
+    let a = handle Fail[RuntimeError] in { pick(ys, i) } with { return v => v, raise(e, k) => 4242, };
+    let b = handle Fail[RuntimeError] in { put(9, i) } with { return v => v, raise(e, k) => 4343, };
+    let c = handle Fail[ArithOverflow] in { add_all(i) } with { return v => v, raise(e, k) => 4444, };
+    let mut r = report_new(i);
+    report_put(inout r, i, 5);
+    let d = handle Fail[RuntimeError] in { report_set(inout r, i, 6); 0 } with { return v => v, raise(e, k) => 4545, };
+    let e = wrapping_add(report_word(r, i), reversed(ys)[0]);
+    let mut g = board_new();
+    board_put(inout g, 0, 1, i);
+    board_put(inout g, 1, 2, 9);
+    board_shift(inout g);
+    masked_put(inout g, i, 3);
+    let e = wrapping_add(e, board_covered(g));
+    let e = wrapping_add(e, rem_pick(ys, i));
+    let e = wrapping_add(e, handle Fail[ArithOverflow] in { wrapping_u64(signed_down(wrapping_i64(i))) } with { return v => v, raise(x, k) => 4747, });
+    let e = wrapping_add(e, handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { report_add(inout r, i, 18446744073709551615); r.words[0] } with { return v => v, raise(x, k) => 4848, } } with { return v => v, raise(x, k) => 4949, });
+    let e = wrapping_add(e, handle Fail[RuntimeError] in { wide_mask(ys, i) } with { return v => v, raise(x, k) => 4646, });
+    wrapping_add(wrapping_add(a, wrapping_add(b, c)), wrapping_add(d, e))
+}
+fn main() -> u64 {
+    let xs: [u64; 16] = [7; 16];
+    let ys: [u64; 4] = [1, 2, 3, 4];
+    let sum = wrapping_add(total(xs), wrapping_add(pick_safe(ys, 2), wrapping_add(fill(3), bump(5))));
+    let sum = wrapping_add(sum, wrapping_add(digest_run(0), wrapping_add(digest_run(3), digest_run(40))));
+    wrapping_add(sum, wrapping_add(caught(1), caught(7)))
+}
+";
+
+#[test]
+fn vesper_array_elements_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ARRAYS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("arrays", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "arrays: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // total, pick, pick_safe, fill, put, bump, report_new, report_word,
+        // report_set, report_put, reversed, board_new, board_covered,
+        // board_put, board_shift, masked_put, rem_pick, add_all, signed_down,
+        // report_add, digest_byte, digest_mark, digest_bump, signed_bytes and
+        // narrow_sum, at least once in each build.
+        let min_emitted = if cross() { 25 } else { 50 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} array functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

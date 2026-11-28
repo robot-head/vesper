@@ -1,8 +1,8 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
 
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyPass, Types};
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
 use @vesper/check-data::util::{
     add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at,
     u64_at, w
@@ -25,20 +25,25 @@ use @vesper/wasm-backend::ir::{
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper-std/env::{arg, arg_count, var};
 use @vesper-std/fs::{IoError, write_path};
-use self::ast_lower::{build_ir_ast, build_ir_ast_for_entry};
-use self::collect::{collect_program};
+use self::ast_lower::{build_ir_ast, build_ir_ast_for_entry, build_ir_ast_traits};
+use self::collect::{collect_program, collect_program_traits};
+use self::traits::{
+    DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mono_plan, mono_plan_new
+};
 use self::facts::{record_failure_ops};
-use self::tables::{lower_table_reads};
+use self::handler_rows::{infer_handler_rows};
+use self::tables::{lower_table_reads, restore_seq_eq};
 pub use self::ffi::{ForeignSource, foreign_source};
 use self::ffi::{
-    add_foreign_decls, close_foreign_ops, foreign_none, foreign_read, rename_foreign_calls
+    Foreign, add_foreign_decls, close_foreign_ops, define_foreign_consts, foreign_none,
+    foreign_read, rename_foreign_calls
 };
-use self::loader::{load_package_graph_bytes_with};
+use self::loader::{load_package_graph_bytes_full};
 use self::sugar_policy::{
-    PolicyFailure, PolicyFailureKind, PolicyInputs, copy_inputs, explicit_access_valid, has_failure,
-    policy_inputs, resolve_rows
+    PolicyFailure, PolicyFailureKind, PolicyInputs, copy_inputs, empty_inputs,
+    explicit_access_valid, has_failure, policy_inputs, resolve_rows
 };
-use self::typecheck::{typecheck_ast};
+use self::typecheck::{typecheck_ast, typecheck_ast_traits};
 use self::linear::{LinearCode, check_linear, write_linear_fault};
 
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
@@ -80,10 +85,12 @@ pub fn sugar_policy_exports_valid(
     !has_failure(violation)
 }
 
+const OUTPUT_WRITE_FAILED: u64 = 4;
+
 /// Load, assemble, and collect declarations of a Loom package from `root_dir`
 /// via `@vesper-std/fs`, returning `(module_count, fn_count, adt_count, diagnostic_bytes)`.
 pub fn stage2_collect_dir(in root_dir: Str) -> (u64, u64, u64, u64) eff [Ffi[StdFs]] {
-    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes()) {
+    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), false) {
         Option::Some(b) => b,
         Option::None => {
             return (0, 0, 0, 0);
@@ -216,7 +223,7 @@ fn mark_mut_element_views(inout l: L) {
     }
 }
 
-fn write_stage(want_syms: bool, in out_wasm: Str, in stage: Str, inout log: ChunkSeq[u8]) eff [
+pub fn write_stage(want_syms: bool, in out_wasm: Str, in stage: Str, inout log: ChunkSeq[u8]) eff [
     Ffi[StdFs]
 ] {
     if !want_syms {
@@ -229,7 +236,7 @@ fn write_stage(want_syms: bool, in out_wasm: Str, in stage: Str, inout log: Chun
     write_sidecar(in out_wasm, in ".stage", in log.as_slice());
 }
 
-fn write_err_header(in out_wasm: Str, in stage: Str, in detail: Slice[u8]) eff [Ffi[StdFs]] {
+pub fn write_err_header(in out_wasm: Str, in stage: Str, in detail: Slice[u8]) eff [Ffi[StdFs]] {
     let mut msg = ChunkSeq::new[u8]();
     msg.extend(in "stage2 error (stage=".as_bytes());
     msg.extend(in stage.as_bytes());
@@ -279,16 +286,17 @@ fn write_policy_diagnostic(problem: PolicyFailure, inout msg: ChunkSeq[u8]) {
 const LOAD_KEEP_BYTES: u64 = 268435456;
 const LOAD_KEEP_SLACK: u64 = 65536;
 
-// `load_package_graph_bytes` with the loader's scratch freed: the encoded
+// `load_package_graph_bytes_traits` with the loader's scratch freed: the encoded
 // graph is copied into a hole reserved below the scratch and the heap is
 // reset to the copy's end, so only the graph outlives the load. Under a
 // host without Stage 2's heap, or when the graph does not fit the hole, the
 // graph is returned where the loader left it.
 fn load_graph_compact(
     in root_dir: Slice[u8],
-    in os: Slice[u8]
+    in os: Slice[u8],
+    traits: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    load_graph_compact_with(in root_dir, in os, in NO_ROOT_EXTRA.as_bytes())
+    load_graph_compact_with(in root_dir, in os, in NO_ROOT_EXTRA.as_bytes(), traits)
 }
 
 // No source appended to the root module.
@@ -298,16 +306,17 @@ const NO_ROOT_EXTRA: Str = "";
 fn load_graph_compact_with(
     in root_dir: Slice[u8],
     in os: Slice[u8],
-    in root_extra: Slice[u8]
+    in root_extra: Slice[u8],
+    traits: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if stage2_heap_mark() == 0 {
-        return load_package_graph_bytes_with(in root_dir, in os, in root_extra);
+        return load_package_graph_bytes_full(in root_dir, in os, in root_extra, traits);
     }
     let mut hole = ChunkSeq::new[u8]();
     hole.reserve(LOAD_KEEP_BYTES);
     let scratch = stage2_heap_mark();
     let keep = wrapping_sub(scratch, LOAD_KEEP_BYTES);
-    let encoded = match load_package_graph_bytes_with(in root_dir, in os, in root_extra) {
+    let encoded = match load_package_graph_bytes_full(in root_dir, in os, in root_extra, traits) {
         Option::Some(b) => b,
         Option::None => {
             return Option::None;
@@ -365,6 +374,8 @@ pub struct Lowered {
     low: L,
     call_rows: ChunkSeq[CallRow],
     call_pairs: ChunkSeq[Pair],
+    // The vtable stubs and vtables of boxed trait objects (traits.ves).
+    dyn_out: DynOut,
 }
 
 /// `stage2_compile_dir`'s front end for the package at `root_dir`, for
@@ -409,7 +420,7 @@ pub fn stage2_lower_dir_with(
             },
         }
     };
-    let encoded = match load_graph_compact_with(in root_dir, in os, in root_extra) {
+    let encoded = match load_graph_compact_with(in root_dir, in os, in root_extra, true) {
         Option::Some(b) => b,
         Option::None => {
             err.extend(in "load_package_graph".as_bytes());
@@ -437,16 +448,14 @@ pub fn stage2_lower_dir_with(
             return Option::None;
         },
     };
-    let mut collected = collect_program(in mods);
-    add_foreign_decls(inout collected, inout foreign);
-    let (ir_ast0, names_seed, types_seed, world0) = build_ir_ast_for_entry(
-        sink collected,
+    let (ir_ast0, names_seed, types_seed, world0, dyn_out) = front_with_traits(
         in mods,
-        in ""
+        inout foreign
     );
     let mut names0 = names_seed;
     let mut ir_ast = ir_ast0;
     rename_foreign_calls(inout ir_ast, inout names0, in foreign);
+    define_foreign_consts(inout ir_ast, inout names0, in foreign);
     let mut types0 = types_seed;
     if !resolve_rows(inout sugar, inout a, inout names0, inout types0) {
         err.extend(in INVALID_SUGAR_POLICY.as_bytes());
@@ -473,12 +482,23 @@ pub fn stage2_lower_dir_with(
     }
     // Native lowering reads the operations that may fail.
     let (names, types, world) = record_failure_ops(in ir_ast, sink names, sink types, sink world);
+    // Each handler's outgoing row, from the effects its body and clauses use.
+    let (names, types) = infer_handler_rows(
+        inout ir_ast,
+        sink names,
+        sink types,
+        in world,
+        in call_rows,
+        in call_pairs
+    );
     // Pass 2 of the foreign check: one operation per slice-length vector.
     let mut names = names;
     let mut types = types;
     close_foreign_ops(inout ir_ast, inout names, inout types, in world, in foreign);
     // Native code reads constant aggregates as tables.
     lower_table_reads(inout ir_ast, inout names, in types, in world);
+    // `recv.eq(arg)` on a sequence is the method, not `==`.
+    restore_seq_eq(inout ir_ast, in types, in world);
     let c = Ctx {
         names: names,
         types: types,
@@ -486,9 +506,112 @@ pub fn stage2_lower_dir_with(
         tmap: ChunkSeq::new[u32](),
         nmap: ChunkSeq::new[u32]()
     };
+    let top_fns = ir_ast.fns.len();
     let mut low = l_new(sink c, sink ir_ast);
     lower_all(inout low);
-    Option::Some(Lowered { low: low, call_rows: call_rows, call_pairs: call_pairs })
+    rows_of_nested(inout low, top_fns);
+    Option::Some(Lowered {
+        low: low,
+        call_rows: call_rows,
+        call_pairs: call_pairs,
+        dyn_out: dyn_out
+    })
+}
+
+// Stage 2's function rows hold a row id, which the calls input writes as
+// a Row type; the lowering gives the closures and handler functions it
+// adds (from index `top_fns` on) their row's type: take its row.
+fn rows_of_nested(inout low: L, top_fns: u64) {
+    for fi in top_fns..low.ast.fns.len() {
+        match low.ast.fns.try_get(fi) {
+            Option::Some(f) => {
+                if low.ctx.types.kind(f.effects) == TyKind::Row {
+                    let mut g = f;
+                    g.effects = low.ctx.types.node(f.effects).r2;
+                    let _set = low.ast.fns.try_set(fi, g);
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Collects and lowers `mods` through the trait frontend (traits.ves): a
+// package with traits or conformances is checked once to plan its
+// instances, then collected and lowered again with them, as Rust's
+// `check_lowered_package` checks pass 1 and then the elaborated module.
+fn front_with_traits(
+    in mods: ChunkSeq[AssembledModule],
+    inout foreign: Foreign
+) -> (IrAst, Names, Types, World, DynOut) {
+    // The heap mark before the first pass (0 without Stage 2's heap).
+    let scratch = stage2_heap_mark();
+    let mut names0 = names_new();
+    let types0 = types_new(inout names0);
+    let mut first = collect_program_traits(in mods, sink names0, sink types0, sink mono_plan_new());
+    if first.tr.traits.len() == 0 && first.tr.confs.len() == 0 {
+        add_foreign_decls(inout first, inout foreign);
+        let (ir, n, t, wd) = build_ir_ast_for_entry(sink first, in mods, in "");
+        return (ir, n, t, wd, dyn_out_new());
+    }
+    let (ir1, names1, types1, world1, tr1) = build_ir_ast_traits(sink first, in mods, in "");
+    let (names2, types2, _world2, _rows, _pairs, _bad, calls, tr2) = typecheck_ast_traits(
+        in ir1,
+        sink names1,
+        sink types1,
+        sink world1,
+        sink empty_inputs(),
+        sink tr1
+    );
+    let mut names = names2;
+    let mut types = types2;
+    let plan = mono_plan(in ir1, in tr2, in calls, inout names, inout types);
+    let dyn_objects = dyn_out(in plan, in tr2, inout names);
+    let (names_k, types_k, plan_k, dyn_k) = keep_first_pass(
+        scratch,
+        sink names,
+        sink types,
+        sink plan,
+        sink dyn_objects
+    );
+    let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
+    add_foreign_decls(inout second, inout foreign);
+    let (ir, n, t, wd) = build_ir_ast_for_entry(sink second, in mods, in "");
+    (ir, n, t, wd, dyn_k)
+}
+
+// What the first pass hands the second (its names, types, plan and `dyn`
+// metadata), moved down to `scratch`, the heap mark before the first pass,
+// so Stage 2's bump heap reuses the first pass's scratch. The values are
+// copied to the top of the heap first and then from there to `scratch`;
+// when that copy would reach the first one (the scratch is smaller than
+// what is kept), or under a host without Stage 2's heap, they stay put.
+fn keep_first_pass(
+    scratch: u64,
+    sink names: Names,
+    sink types: Types,
+    sink plan: MonoPlan,
+    sink dyn_objects: DynOut
+) -> (Names, Types, MonoPlan, DynOut) {
+    if scratch == 0 {
+        return (names, types, plan, dyn_objects);
+    }
+    let top = stage2_heap_mark();
+    let names_t = names.deep_clone_in_heap();
+    let types_t = types.deep_clone_in_heap();
+    let plan_t = copy_plan(in plan);
+    let dyn_t = copy_dyn_out(in dyn_objects);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < scratch || need > wrapping_sub(top, scratch) {
+        return (names_t, types_t, plan_t, dyn_t);
+    }
+    // Nothing allocated since `scratch` is live but the copies at `top`.
+    stage2_heap_reset(scratch);
+    let names_k = names_t.deep_clone_in_heap();
+    let types_k = types_t.deep_clone_in_heap();
+    let plan_k = copy_plan(in plan_t);
+    let dyn_k = copy_dyn_out(in dyn_t);
+    (names_k, types_k, plan_k, dyn_k)
 }
 
 /// Compile a Loom package from `root_dir` to a core Wasm module at `out_wasm`
@@ -501,28 +624,38 @@ pub fn stage2_compile_dir(
     stage2_compile_dir_impl(in root_dir, in out_wasm, in entry_name, false)
 }
 
-fn stage2_compile_dir_impl(
+/// Stage 2's front end for `entry_name` in the package at `root_dir`, up to
+/// the lowered program (`lower_all`): what `stage2_compile_dir` emits Wasm
+/// from, and what @vesper/stage2-native emits x86-64 ELF from (SH7, #2209).
+/// Diagnostics go to `out`'s sidecars. On a failure, `fault` holds the exit
+/// code and its value. `front_perm_buf` keeps the front's permanent region
+/// alive for the caller.
+pub fn stage2_lower_entry(
     in root_dir: Str,
     in out_wasm: Str,
     in entry_name: Str,
-    want_syms: bool
-) -> (u64, u64) eff [Ffi[StdFs]] {
-    let mut stage_log = ChunkSeq::new[u8]();
-    stage_log.reserve(4096);
+    want_syms: bool,
+    inout stage_log: ChunkSeq[u8],
+    inout front_perm_buf: ChunkSeq[u8],
+    inout entry: u32,
+    inout calls: ChunkSeq[CallRow],
+    inout pairs: ChunkSeq[Pair],
+    inout fault: (u64, u64)
+) -> Option[L] eff [Ffi[StdFs]] {
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
-    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes()) {
+    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), false) {
         Option::Some(b) => b,
         Option::None => {
             let mut d = ChunkSeq::new[u8]();
             d.extend(in "load_package_graph_bytes returned None for root_dir=".as_bytes());
             d.extend(in root_dir.as_bytes());
             write_err_header(in out_wasm, in "load_package_graph", in d.as_slice());
-            return (1, 1);
+            fault = (1, 1);
+            return Option::None;
         },
     };
     write_stage(want_syms, in out_wasm, in "assembly_begin", inout stage_log);
     let has_front_perm = stage2_heap_mark() != 0;
-    let mut front_perm_buf = ChunkSeq::new[u8]();
     let front_perm_end = if has_front_perm {
         front_perm_buf.reserve(268435456);
         stage2_heap_mark()
@@ -556,7 +689,8 @@ fn stage2_compile_dir_impl(
                 Option::None => detail.extend(in INVALID_SUGAR_POLICY.as_bytes()),
             }
             write_err_header(in out_wasm, in "assembly", in detail.as_slice());
-            return (2, detail.len());
+            fault = (2, detail.len());
+            return Option::None;
         },
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
@@ -571,12 +705,14 @@ fn stage2_compile_dir_impl(
     let mut types0_in = types_seed;
     if !resolve_rows(inout sugar0, inout a, inout names0_in, inout types0_in) {
         write_err_header(in out_wasm, in "assembly", in INVALID_SUGAR_POLICY.as_bytes());
-        return (2, INVALID_SUGAR_POLICY.len());
+        fault = (2, INVALID_SUGAR_POLICY.len());
+        return Option::None;
     }
     let meta = assembly_metadata(sink a);
     if meta.diagnostics.len() > 0 {
         write_err_header(in out_wasm, in "assembly", in meta.diagnostics.as_slice());
-        return (2, meta.diagnostics.len());
+        fault = (2, meta.diagnostics.len());
+        return Option::None;
     }
     write_stage(want_syms, in out_wasm, in "front_clone", inout stage_log);
     let (ir_ast, names0, types0, world0, sugar, front_used, front_ok) = move_front_to_perm(
@@ -618,7 +754,8 @@ fn stage2_compile_dir_impl(
             let mut detail = ChunkSeq::new[u8]();
             write_policy_diagnostic(problem, inout detail);
             write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
-            return (2, detail.len());
+            fault = (2, detail.len());
+            return Option::None;
         },
         Option::None => {},
     }
@@ -635,15 +772,51 @@ fn stage2_compile_dir_impl(
         let mut detail = ChunkSeq::new[u8]();
         write_linear_fault(in c.names, linear_fault, inout detail);
         write_err_header(in out_wasm, in "linearity", in detail.as_slice());
-        return (2, detail.len());
+        fault = (2, detail.len());
+        return Option::None;
     }
-    let entry_sym = c.names.intern(in entry_name.as_bytes());
+    entry = c.names.intern(in entry_name.as_bytes());
+    calls = call_rows;
+    pairs = call_pairs;
+    write_stage(want_syms, in out_wasm, in "lower_all", inout stage_log);
+    let top_fns = ir_ast.fns.len();
+    let mut low = l_new(sink c, sink ir_ast);
+    lower_all(inout low);
+    rows_of_nested(inout low, top_fns);
+    Option::Some(low)
+}
+
+fn stage2_compile_dir_impl(
+    in root_dir: Str,
+    in out_wasm: Str,
+    in entry_name: Str,
+    want_syms: bool
+) -> (u64, u64) eff [Ffi[StdFs]] {
+    let mut stage_log = ChunkSeq::new[u8]();
+    stage_log.reserve(4096);
+    let mut front_perm_buf = ChunkSeq::new[u8]();
+    let mut entry_sym: u32 = 0;
+    let mut call_rows = ChunkSeq::new[CallRow]();
+    let mut call_pairs = ChunkSeq::new[Pair]();
+    let mut fault: (u64, u64) = (0, 0);
+    let mut low = match stage2_lower_entry(
+        in root_dir,
+        in out_wasm,
+        in entry_name,
+        want_syms,
+        inout stage_log,
+        inout front_perm_buf,
+        inout entry_sym,
+        inout call_rows,
+        inout call_pairs,
+        inout fault
+    ) {
+        Option::Some(low) => low,
+        Option::None => return fault,
+    };
     let mut facts = empty_facts(entry_sym, 65535, 65536, 50000000);
     facts.calls = call_rows;
     facts.pairs = call_pairs;
-    write_stage(want_syms, in out_wasm, in "lower_all", inout stage_log);
-    let mut low = l_new(sink c, sink ir_ast);
-    lower_all(inout low);
     mark_mut_element_views(inout low);
     for fi in 0..low.ast.fns.len() {
         match low.ast.fns.try_get(fi) {
@@ -918,7 +1091,7 @@ fn stage2_compile_dir_impl(
         d.extend(in "IoError writing ".as_bytes());
         d.extend(in out_wasm.as_bytes());
         write_err_header(in out_wasm, in "write_wasm", in d.as_slice());
-        return (4, 0);
+        return (OUTPUT_WRITE_FAILED, 0);
     }
     (0, clen)
 }
