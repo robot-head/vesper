@@ -10,8 +10,8 @@ use @vesper/check-data::util::{add, inc, w};
 use self::enc::{Code, ValTy, code_new, function_bytes, vt};
 use self::err::{WErr, werr};
 use self::lower::{L, body_each, body_n, get32};
-use self::host::{active, wit_imports};
-use self::plan::{Shape};
+use self::host::{CLOCK_INTERFACE, active, wit_imports};
+use self::plan::{Shape, prefixed_key};
 
 const NONE32: u32 = 4294967295;
 const K_UNSUPPORTED: u8 = 0;
@@ -36,6 +36,8 @@ const SC_NEVER: u8 = 7;
 const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
 const VT_F64: u8 = 124;
+const SLOT_BYTES: i64 = 8;
+const ALIGN_I64: u64 = 3;
 
 const OP_UNREACHABLE: u8 = 0;
 const OP_NOP: u8 = 1;
@@ -903,7 +905,7 @@ fn lift(
         code.tee(block);
         code.op(OP_I32_WRAP_I64);
         code.get(len);
-        code.mem(OP_I64_STORE, 3, 0);
+        code.mem(OP_I64_STORE, ALIGN_I64, 0);
         code.get(block);
         code.op(OP_I32_WRAP_I64);
         code.i32_const(8);
@@ -1140,7 +1142,19 @@ pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
     let nparams = core_params.len();
     let mut locals = ChunkSeq::new[ValTy]();
     let mut code = code_new();
-    // (No host capability frames: a program with one is not ported yet.)
+    if lowerer.host.clock_slot != NONE32 {
+        let frame = temp(inout locals, nparams);
+        code.i64_const(SLOT_BYTES);
+        code.call(lowerer.alloc);
+        code.tee(frame);
+        code.op(OP_I32_WRAP_I64);
+        code.i64_const(wrapping_i64(lowerer.host.clock_slot));
+        code.mem(OP_I64_STORE, ALIGN_I64, 0);
+        code.get(frame);
+        let clock = lowerer.ctx.syms.clock;
+        let key = prefixed_key(inout lowerer.ctx, false, clock);
+        code.global_set(lowerer.env_global(key));
+    }
     let mut flat_params = ChunkSeq::new[u32]();
     for i in 0..core_params.len() {
         let flat_local = temp(inout locals, nparams);
@@ -1271,6 +1285,11 @@ pub fn exports(inout lowerer: L) -> ChunkSeq[u8] eff [Fail[WErr]] {
         text(inout src, in wit_result.as_slice());
     }
     text(inout src, in ";\n}\n\nworld program {\n".as_bytes());
+    if lowerer.host.clock_slot != NONE32 {
+        text(inout src, in "  import ".as_bytes());
+        text(inout src, in CLOCK_INTERFACE.as_bytes());
+        text(inout src, in ";\n".as_bytes());
+    }
     text(inout src, in wit_imports(in lowerer.host).as_bytes());
     text(inout src, in run.as_slice());
     text(inout src, in "  export entry;\n}\n".as_bytes());

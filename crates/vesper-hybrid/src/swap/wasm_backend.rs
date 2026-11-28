@@ -89,8 +89,7 @@ fn compile_wasm(
     }
 }
 
-/// `wasm_words::artifact` with the component given: the artifact of a
-/// module without host capabilities.
+/// `wasm_words::artifact` with the component given.
 #[allow(clippy::too_many_arguments)]
 fn artifact(
     w: &vesper::check::World,
@@ -104,6 +103,7 @@ fn artifact(
 ) -> vesper::wasm_backend::WasmArtifact {
     use vesper::wasm_backend::{ENTRY_INTERFACE, WasmWorld};
     let f = &w.functions[entry];
+    let imports = wasm_words::port_host_imports(&wit);
     vesper::wasm_backend::WasmArtifact {
         core,
         component,
@@ -116,7 +116,7 @@ fn artifact(
         params: f.params.iter().map(|p| p.ty.clone()).collect(),
         result: vesper::numeric::default_type(&f.result),
         stack_switching: false,
-        imports: vec![],
+        imports,
         handlers: wasm_words::handler_lowerings(w, handlers),
         functions,
     }

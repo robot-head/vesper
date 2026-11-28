@@ -645,9 +645,22 @@ pub fn handler_lowerings(w: &World, handlers: &[PortHandler]) -> Vec<HandlerLowe
         .collect()
 }
 
+pub fn port_host_imports(wit: &str) -> Vec<vesper::wasm_backend::HostCapability> {
+    use vesper::wasm_backend::{HostCapability, WASI_MONOTONIC_CLOCK};
+    if wit.lines().any(|line| {
+        line.trim()
+            .strip_prefix("import ")
+            .and_then(|name| name.strip_suffix(';'))
+            == Some(WASI_MONOTONIC_CLOCK)
+    }) {
+        vec![HostCapability::Clock]
+    } else {
+        Vec::new()
+    }
+}
+
 /// `wasm_backend::compile`'s artifact for a module the port returned, as the
-/// `wasm` hook hands it back. The port lowers no host capability and no
-/// WasmFX, so the module imports nothing.
+/// `wasm` hook hands it back.
 pub fn artifact(
     w: &World,
     entry: &str,
@@ -659,6 +672,7 @@ pub fn artifact(
 ) -> WasmArtifact {
     let f = &w.functions[entry];
     let component = wrap(core.clone(), &wit, o.world);
+    let imports = port_host_imports(&wit);
     WasmArtifact {
         core,
         component,
@@ -671,7 +685,7 @@ pub fn artifact(
         params: f.params.iter().map(|p| p.ty.clone()).collect(),
         result: vesper::numeric::default_type(&f.result),
         stack_switching: false,
-        imports: vec![],
+        imports,
         handlers: handler_lowerings(w, handlers),
         functions,
     }

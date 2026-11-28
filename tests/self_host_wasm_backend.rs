@@ -276,7 +276,13 @@ pub fn run_main(component: &[u8], stack_switching: bool) -> String {
         Ok(c) => c,
         Err(e) => return format!("load: {e}"),
     };
-    let linker = Linker::<()>::new(&engine);
+    let mut linker = Linker::<()>::new(&engine);
+    const TEST_CLOCK_TIME: u64 = 31;
+    linker
+        .instance(wasm_backend::WASI_MONOTONIC_CLOCK)
+        .unwrap()
+        .func_wrap("now", |_, (): ()| Ok((TEST_CLOCK_TIME,)))
+        .unwrap();
     let mut store = wasmtime::Store::new(&engine, ());
     store.set_fuel(100_000_000).unwrap();
     let instance = match linker.instantiate(&mut store, &component) {
@@ -319,6 +325,7 @@ pub struct Tally {
 pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
     check_default_handlers(&f);
+    check_clock(&f);
     let mut t = Tally::default();
     for c in cases().iter().step_by(step) {
         for (k, o) in configs().iter().enumerate() {
@@ -474,6 +481,27 @@ fn check_default_handlers(port: &Entry) {
         assert_eq!(ours.wit, rust.wit);
         assert_eq!(ours.component, rust.component);
     }
+}
+
+fn check_clock(port: &Entry) {
+    let source = "
+        linear effect Clock { fn now_ns() -> u64; }
+        fn sample() -> u64 eff [Clock] { Clock::now_ns() }
+        fn main() -> u64 eff [Clock] { sample() }
+    ";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let options = WasmOptions::default();
+    let rust = wasm_backend::compile(&checked.world, "main", &options).unwrap();
+    let ours = compile_with(&checked.world, "main", &options, |input| port.words(input))
+        .expect("Vesper compiles the Clock capability");
+    assert_eq!(ours.imports, rust.imports);
+    assert_eq!(ours.core, rust.core);
+    assert_eq!(ours.wit, rust.wit);
+    assert_eq!(ours.component, rust.component);
+    assert_eq!(run_main(&ours.component, false), "[U64(31)]");
 }
 
 /// ABBA timing over the cases the port compiles to a module, under the

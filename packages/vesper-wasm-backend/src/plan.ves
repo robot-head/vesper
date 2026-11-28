@@ -19,7 +19,9 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::world::{Adt, Known, Variant, World, set_by_symbol, world_new};
 use @vesper/check-data::input::{Ctx};
-use self::host::{HOST_ENV, HOST_FS, HOST_PROC, HOST_VCL, HOST_BLAKE3, HOST_HYBRID_COMMANDS};
+use self::host::{
+    HOST_CLOCK, HOST_ENV, HOST_FS, HOST_PROC, HOST_VCL, HOST_BLAKE3, HOST_HYBRID_COMMANDS
+};
 use self::err::{WErr, werr, werr_syms};
 use self::ir::{EffInst, ExprFactKind, Facts, FnInfo, Ir, Sig, empty_facts, ir_new, pattern_end};
 
@@ -950,31 +952,51 @@ fn capabilities(inout ctx: Cx, inout out: ChunkSeq[u8], entry: u32) eff [Fail[WE
             } else {
                 HOST_HYBRID_COMMANDS
             };
-            let mut seen = false;
-            for j in 0..out.len() {
-                match out.try_get(j) {
-                    Option::Some(host_code) => {
-                        if host_code == code {
-                            seen = true;
-                        }
-                    },
-                    Option::None => {},
-                }
-            }
-            if !seen {
+            if !has_host(in out, code) {
                 out.push(code);
             }
             continue;
         }
-        if effect.name == ctx.syms.stdout
-            || effect.name == ctx.syms.clock
-            || effect.name == ctx.syms.trace
-        {
+        if effect.name == ctx.syms.clock {
+            let reference = ctx.facts.decl_of(effect.name);
+            if reference == 0 || effect.arg_count != 0 || effect.label != NONE32 {
+                Fail::raise(werr(K_ENTRY, 0, 33));
+            }
+            let decl = ctx.facts.decl(wrapping_sub(reference, 1));
+            if !decl.linear || decl.gen_count != 0 || decl.op_count != 1 {
+                Fail::raise(werr(K_ENTRY, 0, 33));
+            }
+            let op = ctx.facts.op(decl.op_start);
+            let signature = ctx.facts.sig(op.sig);
+            let result = ctx.default_ty(signature.result);
+            if !ctx.names.spells(op.name, in "now_ns".as_bytes())
+                || signature.gen_count != 0
+                || signature.eff_count != 0
+                || signature.pn != 0
+                || ctx.types.name(result) != ctx.known.u64_
+            {
+                Fail::raise(werr(K_ENTRY, 0, 33));
+            }
+            if !has_host(in out, HOST_CLOCK) {
+                out.push(HOST_CLOCK);
+            }
+            continue;
+        }
+        if effect.name == ctx.syms.stdout || effect.name == ctx.syms.trace {
             // The WASI host frames are lowered in part 2 of the port.
             Fail::raise(werr(K_NOT_PORTED, 0, 32));
         }
         Fail::raise(werr(K_ENTRY, 0, 33));
     }
+}
+
+fn has_host(in capabilities: ChunkSeq[u8], host: u8) -> bool {
+    for i in 0..capabilities.len() {
+        if capabilities.try_get(i).unwrap_or(0) == host {
+            return true;
+        }
+    }
+    false
 }
 
 // The names of `ir` function `fn_index`'s first `n` parameters equal
@@ -1065,6 +1087,11 @@ pub fn plan(inout ctx: Cx) -> Plan eff [Fail[WErr]] {
     let mut p_clauses = ChunkSeq::new[HClause]();
     let mut p_hw = ChunkSeq::new[u32]();
     capabilities(inout ctx, inout p_host, entry);
+    if has_host(in p_host, HOST_CLOCK) {
+        let effect = ctx.syms.clock;
+        let key = prefixed_key(inout ctx, false, effect);
+        sorted_insert(in ctx.names, inout p_keys, key);
+    }
     let mut arity: u64 = 0;
     for decl_index in 0..ctx.facts.decls.len() {
         let decl = ctx.facts.decl(decl_index);
