@@ -3167,13 +3167,21 @@ fn of_seq(in q: ChunkSeq[u64]) -> u64 {
 fn of_timed() -> u64 eff [ConstTime] {
     timed(in \"abc\", 3)
 }
+fn accumulate(inout acc: u64, x: u64) -> Unit eff [ConstTime] {
+    acc = wrapping_add(acc, x);
+}
+fn digested(x: u64) -> u64 eff [ConstTime] {
+    let mut acc: u64 = 7;
+    accumulate(inout acc, x);
+    acc
+}
 fn main() -> i64 {
     let mut q: ChunkSeq[u64] = ChunkSeq::new[u64]();
     q.push(7);
     q.push(11);
     let t: String = \"some text\";
     let a = of_literal() ^ of_param(in \"view\") ^ of_text(in t) ^ of_local(4);
-    let b = of_slice(in q.as_slice(), 9) ^ of_seq(in q) ^ of_timed();
+    let b = of_slice(in q.as_slice(), 9) ^ of_seq(in q) ^ of_timed() ^ digested(5);
     wrapping_i64(a ^ wrapping_mul(b, 7))
 }
 ";
@@ -3209,4 +3217,4 @@ fn vesper_view_arguments_to_plain_calls_match() {
 
 /// `VIEW_ARGS`' functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
-const MIN_VIEW_ARGS_EMITTED: u64 = 44;
+const MIN_VIEW_ARGS_EMITTED: u64 = 52;
