@@ -210,10 +210,7 @@ const VESPER_PACT_SESSION: vesper::pact_frontend::PactSessionTable =
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
     pass("declaration_pass", "pact-declarations", "#2517"),
-    open(
-        "pact_session",
-        "no flip-gate workload: the session also answers every later solve and mono check, so it needs an end-to-end check_package timing (#2684)",
-    ),
+    pass("pact_session", "pact-session", "#2684"),
     open(
         "builtin_wanted",
         "flip gate FAIL ~4.2x: the swap encodes the whole module to answer one bit (scripts/ci/flip-gate/pact-builtin-wanted.json, #2684)",
