@@ -3,7 +3,8 @@
 // `@vesper/check-data` and `@vesper/check-core-typing`.
 
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
-use @vesper/check-core-typing::relations::{infer};
+use @vesper/check-collect::regions::{region_operation};
+use @vesper/check-core-typing::relations::{infer, refine_annotation};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{
@@ -35,6 +36,8 @@ const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 // Name prefix of the effects Stage 2 declares for foreign imports.
 const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
+// The built-in Region effect's declaration in vesper-preludes.
+const REGION_OPERATIONS: u64 = 8;
 
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
@@ -925,7 +928,9 @@ fn push_effect_args(in types: Types, effect: EffNode, inout args: ChunkSeq[u32])
 // restored on exit so there is no separately allocated lexical stack.
 fn policy_handler_row(inout tc: Tc, in a: Ast, handler: Hd) -> u32 {
     let previous = tc.sugar_handler_row;
-    if tc.sugar.policies.regions.len() == 0 {
+    if tc.sugar.policies.regions.len() == 0
+        && (handler.label == 0 || handler.eff_name != tc.world.k.region)
+    {
         return previous;
     }
     let row = tc.types.row(previous);
@@ -948,6 +953,99 @@ fn policy_handler_row(inout tc: Tc, in a: Ast, handler: Hd) -> u32 {
         n: n32(handler.arg_ty_count)
     });
     tc.types.mk_row(in effects, in args, 0)
+}
+
+// The region prelude's parameter and result types are placeholders. Stage 2
+// needs the concrete payload type for the Place IR even when the backend
+// will trap because no Wasm host implements the region operations.
+fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) -> Option[u32] {
+    if u32_at(in a.eff_by_name, w(tc.world.k.region)) == 0 {
+        return Option::None;
+    }
+    let receiver = a.ex(ce.a);
+    if receiver.kind != X_NAME || lookup_var(in tc, n32(receiver.a)) != NONE32 {
+        return Option::None;
+    }
+    let label = wrapping_add(n32(receiver.a), 1);
+    let effect = match effect_with_label(in tc.types, tc.sugar_handler_row, label) {
+        Option::Some(effect) => effect,
+        Option::None => match effect_with_label(in tc.types, tc.sugar_ambient_row, label) {
+            Option::Some(effect) => effect,
+            Option::None => return Option::None,
+        },
+    };
+    if effect.name != tc.world.k.region {
+        return Option::None;
+    }
+    let method = n32(ce.b);
+    let (decl, op) = match find_effect_method(in a, effect.name, method) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    if !decl.linear || decl.generic_count != 0
+        || decl.op_count != REGION_OPERATIONS
+        || e.n != op.param_count
+    {
+        return Option::None;
+    }
+    for i in 0..decl.op_count {
+        let name = match a.eops.try_get(wrapping_add(decl.op_start, i)) {
+            Option::Some(candidate) => candidate.name,
+            Option::None => return Option::None,
+        };
+        if !is_op(in tc, name, in region_operation(i)) {
+            return Option::None;
+        }
+    }
+    let box_name = tc.world.k.region_box;
+    let ty = if is_op(in tc, method, in "box") {
+        let hint = if tc.types.name(expected) == box_name && tc.types.arity(expected) == 2 {
+            tc.types.arg(expected, 1)
+        } else {
+            tc.infer_ty
+        };
+        let arg = call_arg_expr(in a, e, 0);
+        let actual = check_owned_expr(inout tc, in a, arg, hint);
+        let payload = if hint == tc.infer_ty {
+            default_type(inout tc.types, actual)
+        } else {
+            refine_annotation(inout tc.types, hint, actual)
+        };
+        constrain_literals(inout tc, in a, arg, payload);
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(tc.types.named0(n32(receiver.a)));
+        args.push(payload);
+        tc.types.named(box_name, in args)
+    } else if is_op(in tc, method, in "checkpoint") {
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(tc.types.named0(n32(receiver.a)));
+        tc.types.named(tc.world.k.watermark, in args)
+    } else if is_op(in tc, method, in "get")
+        || is_op(in tc, method, in "take")
+        || is_op(in tc, method, in "set")
+    {
+        let arg = call_arg_expr(in a, e, 0);
+        let boxed = check_expr(inout tc, in a, arg, tc.infer_ty);
+        let payload = if tc.types.name(boxed) == box_name && tc.types.arity(boxed) == 2 {
+            tc.types.arg(boxed, 1)
+        } else {
+            expected
+        };
+        if is_op(in tc, method, in "set") {
+            let _ = check_owned_expr(inout tc, in a, call_arg_expr(in a, e, 1), payload);
+            tc.unit_ty
+        } else {
+            payload
+        }
+    } else {
+        for i in 0..e.n {
+            let _ = check_owned_expr(inout tc, in a, call_arg_expr(in a, e, i), tc.infer_ty);
+        }
+        op.result
+    };
+    record_span(inout tc, ce.s0, ce.s1, ty);
+    record_span(inout tc, e.s0, e.s1, ty);
+    Option::Some(ty)
 }
 
 fn check_sugar_effect_operation(
@@ -2892,6 +2990,10 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             certify_sugar_call(inout tc, eid);
                             return result;
                         },
+                        Option::None => {},
+                    }
+                    match check_region_method(inout tc, in a, e, ce, expected) {
+                        Option::Some(result) => return result,
                         Option::None => {},
                     }
                     let bt = check_expr(inout tc, in a, ce.a, tc.infer_ty);

@@ -33,6 +33,18 @@ const CORPUS_DIRS: [&str; 2] = ["tests/fixtures", "examples"];
 const MAX_CORPUS_BYTES: u64 = 1 << 20;
 /// The fewest corpus programs that must be compared.
 const MIN_COMPARED: usize = 50;
+/// Region fixtures accepted by the Rust Wasm backend. Keep their compilation
+/// mandatory even though the runner differential skips other Stage 2 refusals.
+const REGION_FIXTURES: &[&str] = &[
+    "accounting.ves",
+    "aggregates.ves",
+    "commit_reclaim.ves",
+    "fault_bound.ves",
+    "fault_stale.ves",
+    "linear_take.ves",
+    "nested_functions.ves",
+    "recursion.ves",
+];
 
 /// A package named `@vesper-test/<stem>` with no dependencies.
 fn manifest(stem: &str) -> String {
@@ -85,6 +97,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
         let a = stage_a(&dir);
         let engine = vwasm::core_engine();
         let export = entry_export();
+        let region_dir = repo().join("tests/fixtures/regions");
         let (mut compared, mut traps, mut fuel_skips, mut refused, mut imports) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut diffs = vec![];
@@ -103,9 +116,20 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 .unwrap_or(&path)
                 .display()
                 .to_string();
-            let Ok(component) = build(&a, &dir, &format!("corpus-{tag}"), &src) else {
-                refused += 1;
-                continue;
+            let component = match build(&a, &dir, &format!("corpus-{tag}"), &src) {
+                Ok(component) => component,
+                Err(error) => {
+                    refused += 1;
+                    if path.parent() == Some(region_dir.as_path())
+                        && path
+                            .file_name()
+                            .and_then(|file| file.to_str())
+                            .is_some_and(|file| REGION_FIXTURES.contains(&file))
+                    {
+                        diffs.push(format!("{name}: Stage 2 refused a region fixture: {error}"));
+                    }
+                    continue;
+                }
             };
             let Some(core) = vwasm::first_core_module(&component) else {
                 diffs.push(format!("{name}: the component holds no core module"));
