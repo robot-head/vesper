@@ -23,12 +23,15 @@ use @vesper/codegen-calls::instances::{
     IVars, Syms, cmp_names, discover_roots, program_facts, syms_new
 };
 use @vesper/codegen-scalar::{
-    codegen_scalar_body_plan_bytes, codegen_scalar_body_plan_bytes_with,
-    codegen_scalar_body_plan_prefix
+    codegen_scalar_body_plan_bytes_why, codegen_scalar_body_plan_prefix_why
 };
+use @vesper/codegen-scalar::refusals::{WHY_ENUM_FACTS, WHY_INSTANCE, WHY_NO_GRAPH, why_of};
 use @vesper/check-layout::{layouts_new};
 use super::facts::{Abis, instance_abis, plannable, put_facts, subst};
 
+// The instance inputs carry no foreign-call facts (codegen-scalar's
+// `NO_FOREIGN`).
+const NO_FOREIGN_FACTS: Str = "";
 // The bytes of one input word.
 const WORD_BYTES: u64 = 8;
 // A body plan entry's function and word count, before its words.
@@ -53,15 +56,20 @@ const BOUND_WORDS: u64 = 2;
 // `[function, n, n words]` entry per planned instance, and `at[i]` is the
 // start of instance `i`'s plan words (`NO_INSTANCE_PLAN` when it has
 // none). `generic[i]` is 1 for an instance with type arguments, whose
-// generic graph's plan must not be taken.
+// generic graph's plan must not be taken. `why[i]` is why a generic
+// instance has no plan (codegen-scalar refusals.ves).
 pub struct InstancePlans {
     // On the optimize path, the plans of the walk's whole program planned
     // with the small-enum facts (facts.ves); empty when the instances
     // were not found.
     pub main: ChunkSeq[u64],
+    // Per program function, why `main` has no plan for it (refusals.ves
+    // `WHY_*`).
+    pub main_why: ChunkSeq[u64],
     pub words: ChunkSeq[u64],
     pub at: ChunkSeq[u64],
     pub generic: ChunkSeq[u64],
+    pub why: ChunkSeq[u64],
 }
 
 // The generic instances' plans over the walk's calls input `walk`, whose
@@ -77,12 +85,15 @@ pub fn instance_plans(
 ) -> InstancePlans {
     let mut out = InstancePlans {
         main: ChunkSeq::new[u64](),
+        main_why: ChunkSeq::new[u64](),
         words: ChunkSeq::new[u64](),
         at: ChunkSeq::new[u64](),
         generic: ChunkSeq::new[u64](),
+        why: ChunkSeq::new[u64](),
     };
     out.at.resize(count, NO_INSTANCE_PLAN);
     out.generic.resize(count, 0);
+    out.why.resize(count, why_of(WHY_INSTANCE, 0));
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in walk);
     let p = read_program(inout r, in walk, in c);
@@ -139,7 +150,7 @@ pub fn instance_plans(
     let mut ls = layouts_new();
     let abis = instance_abis(inout ls, inout c, in calls, k, in found, in roots, optimize);
     if optimize {
-        out.main = main_plans(
+        let (main, main_why) = main_plans(
             inout c,
             in p,
             in calls,
@@ -148,6 +159,8 @@ pub fn instance_plans(
             in walk[0..program_end],
             in foreign
         );
+        out.main = main;
+        out.main_why = main_why;
     }
     for i in 0..count {
         let inst = found.inst(i);
@@ -158,9 +171,13 @@ pub fn instance_plans(
         let ok = out.generic.try_set(i, 1);
         let fi = graph_index(in p, inst.name);
         if fi == p.fn_count() {
+            let ok = out.why.try_set(i, why_of(WHY_NO_GRAPH, 0));
             continue;
         }
+        // A graph the small-enum facts cannot describe (a closure, a
+        // handler, or element views) is left to the walk.
         if optimize && !plannable(in calls, in p, fi) {
+            let ok = out.why.try_set(i, why_of(WHY_ENUM_FACTS, 0));
             continue;
         }
         let (input, row) = instance_input(
@@ -174,11 +191,17 @@ pub fn instance_plans(
             k,
             in abis
         );
-        let plans = if optimize {
-            codegen_scalar_body_plan_bytes(in input.as_slice())
+        let (plans, whys) = if optimize {
+            codegen_scalar_body_plan_bytes_why(in input.as_slice(), in NO_FOREIGN_FACTS.as_bytes())
         } else {
-            codegen_scalar_body_plan_prefix(in input.as_slice())
+            codegen_scalar_body_plan_prefix_why(in input.as_slice(), in NO_FOREIGN_FACTS.as_bytes())
         };
+        match whys.try_get(row) {
+            Option::Some(why) => {
+                let ok = out.why.try_set(i, why);
+            },
+            Option::None => {},
+        }
         let mut j: u64 = 0;
         loop {
             if add(j, PLAN_HEADER_WORDS) > plans.len() {
@@ -475,7 +498,7 @@ fn main_plans(
     in abis: Abis,
     in prefix: Slice[u8],
     in foreign: Slice[u8]
-) -> ChunkSeq[u64] {
+) -> (ChunkSeq[u64], ChunkSeq[u64]) {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut keys: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for fi in 0..p.fn_count() {
@@ -504,8 +527,9 @@ fn main_plans(
     for i in 0..o.len() {
         let ok = input.try_write_u64_le(add(base, wrapping_mul(i, WORD_BYTES)), u64_of(in o, i));
     }
-    let plans = codegen_scalar_body_plan_bytes_with(in input.as_slice(), in foreign);
+    let (plans, whys) = codegen_scalar_body_plan_bytes_why(in input.as_slice(), in foreign);
     let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut why = whys;
     let mut j: u64 = 0;
     loop {
         if add(j, PLAN_HEADER_WORDS) > plans.len() {
@@ -518,10 +542,12 @@ fn main_plans(
             for x in j..add(start, n) {
                 out.push(u64_of(in plans, x));
             }
+        } else {
+            let ok = why.try_set(function, why_of(WHY_ENUM_FACTS, 0));
         }
         j = add(start, n);
     }
-    out
+    (out, why)
 }
 
 // `put_program_section`'s pool and path tables.
