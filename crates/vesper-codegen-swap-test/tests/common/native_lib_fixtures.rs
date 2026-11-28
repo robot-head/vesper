@@ -16,6 +16,27 @@ pub fn tag_f64(x: f64, k: i64) -> i64 { tagged(x, k) }
 pub fn pick_u16(a: u16, b: u16, r: bool) -> u16 { pick(a, b, r) }",
     ),
     (
+        "enums",
+        "pub fn some_or(x: u64, some: bool, d: u64) -> u64 {
+    let o: Option[u64] = if some { Option::Some(x) } else { Option::None };
+    match o {
+        Option::Some(v) => wrapping_mul(v, 3),
+        Option::None => d,
+    }
+}
+pub fn or_zero(x: u64, some: bool) -> u64 {
+    let o: Option[u64] = if some { Option::Some(x) } else { Option::None };
+    o.unwrap_or(0)
+}",
+    ),
+    (
+        "ord",
+        "copy struct Key { a: u64, b: u64 }
+impl Ord for Key {}
+fn lt[T: mod copy + Ord](a: T, b: T) -> bool { match a.cmp(b) { Less => true, _ => false } }
+pub fn key_lt(x: u64, y: u64) -> bool { lt(Key { a: x, b: 1 }, Key { a: y, b: 2 }) }",
+    ),
+    (
         "arith",
         "pub fn add3(a: i64, b: i64, c: i64) -> i64 { wrapping_add(wrapping_add(a, b), c) }
 pub fn mix(a: u32, b: u32) -> u32 { (a ^ b) | (a & 7) }",
@@ -45,13 +66,19 @@ pub fn pick(c: bool, x: u8) -> u8 { let mut y: u8 = x; if c { y = x & 15; } y }"
 pub fn half(x: f32) -> f32 { x * 0.5 }",
     ),
     // String literals (#2653): static data, and a `String` result built
-    // in the frame's result.
+    // in the frame's result; `reserve` on a local's storage, as the
+    // prelude's `String::with_capacity`.
     (
         "strings",
         "pub fn empty() -> String { \"\" }
 pub fn greeting() -> String { \"hello, world\" }
 pub fn greeting_len() -> u64 { \"hello, world\".len() }
-pub fn byte_of(i: u64) -> u64 eff [Fail[RuntimeError]] { widen_u64(\"abcdefghijk\".byte_at(i)) }",
+pub fn byte_of(i: u64) -> u64 eff [Fail[RuntimeError]] { widen_u64(\"abcdefghijk\".byte_at(i)) }
+pub fn with_room(n: u64) -> String {
+    let mut s = \"\";
+    s.reserve(n);
+    s
+}",
     ),
     (
         "calls",
@@ -114,6 +141,38 @@ pub fn early(n: u64, x: u64, y: u64) -> u64 {
     acc
 }",
     ),
+    // Early returns (`Op::Exit`, #2832) of a string result, which the
+    // frame returns from its buffer in registers.
+    (
+        "early_returns",
+        "fn label(k: u32) -> Str {
+    if k == 0 {
+        return \"zero\";
+    }
+    if k == 1 {
+        return \"one\";
+    }
+    \"many\"
+}
+pub fn label_len(k: u32) -> u64 { label(k).len() }",
+    ),
+    // Results built in place (#2843): constructors and calls that
+    // `aggregates::plan` builds in the result, through a branch's join,
+    // for a register result (`Pair`) and an `sret` one (`Quad`). (A call
+    // to a callee with a register result has no call word yet.)
+    (
+        "homes",
+        "pub copy struct Pair { a: u64, b: u64 }
+pub copy struct Quad { a: u64, b: u64, c: u64, d: u64 }
+fn quad_of(x: u64, n: u64) -> Quad {
+    if n == 0 { Quad { a: x, b: 1, c: 2, d: wrapping_add(x, 9) } } else { quad_of(x ^ n, wrapping_sub(n, 1)) }
+}
+pub fn pair(x: u64, n: u64) -> Pair {
+    if n == 0 { Pair { a: x, b: wrapping_mul(x, 3) } } else { Pair { a: n, b: x ^ n } }
+}
+pub fn quad(x: u64, n: u64) -> Quad { quad_of(x, n) }
+pub fn checked(a: u64, b: u64) -> Pair eff [Fail[ArithOverflow]] { Pair { a: a + b, b: b } }",
+    ),
     // v2 libraries: the runtime entry points next to the functions, and
     // the drop glue of a handle type.
     (
@@ -132,6 +191,67 @@ pub fn keep(x: u32) -> u32 { x }",
         "// @export abi 3
 pub struct Buf { data: ChunkSeq[u8], n: u64 }
 pub fn count(inout b: Buf) -> u64 { 7 }",
+    ),
+    // `Option::unwrap_or` and its siblings at several payload widths
+    // (#2841): the method calls the free generic, so ir_inline keeps the
+    // method's instances as definitions of their own.
+    (
+        "options",
+        "pub fn u16_or(x: u16, some: bool) -> u16 {
+    let o: Option[u16] = if some { Option::Some(x) } else { Option::None };
+    o.unwrap_or(7)
+}
+pub fn u8_or(x: u8, some: bool) -> u64 {
+    let o: Option[u8] = if some { Option::Some(x) } else { Option::None };
+    widen_u64(o.unwrap_or(0))
+}
+pub fn u32_some(x: u32, some: bool) -> bool {
+    let o: Option[u32] = if some { Option::Some(x) } else { Option::None };
+    o.is_some()
+}
+pub fn i64_or(x: i64, some: bool, d: i64) -> i64 {
+    let o: Option[i64] = if some { Option::Some(x) } else { Option::None };
+    o.unwrap_or(d)
+}
+pub fn u32_or(x: u32, some: bool, d: u32) -> u32 {
+    let o: Option[u32] = if some { Option::Some(x) } else { Option::None };
+    o.unwrap_or(d)
+}",
+    ),
+    // An `Option` passed `in` by value to a definition the inliner keeps
+    // (#2841): `Option::unwrap_or` hands its receiver on to the free
+    // `unwrap_or` this way when the program's inline budget runs out. A
+    // comparison keeps each generic out of the inliner.
+    (
+        "option_args",
+        "fn or_at[T: mod copy](o: Option[T], d: T, k: u64) -> T {
+    if k > 3 { d } else { match o { Option::Some(v) => v, Option::None => d } }
+}
+fn hand_on[T: mod copy](o: Option[T], d: T, k: u64) -> T {
+    if k == 0 { d } else { or_at(o, d, k) }
+}
+pub fn top_u32(x: u32, some: bool, k: u64) -> u32 {
+    let o: Option[u32] = if some { Option::Some(x) } else { Option::None };
+    hand_on(o, 9, k)
+}
+pub fn top_u64(x: u64, some: bool, k: u64) -> u64 {
+    let o: Option[u64] = if some { Option::Some(x) } else { Option::None };
+    hand_on(o, 5, k)
+}",
+    ),
+    (
+        "generic_callees",
+        "fn inner[T: mod copy](x: T) -> T { x }
+fn outer[T: mod copy](x: T, k: i64) -> T { if k > 0 { inner(x) } else { x } }
+pub fn chain(x: u64, k: i64) -> u64 { outer(x, k) }
+pub fn chain_f64(x: f64, k: i64) -> f64 { outer(x, k) }",
+    ),
+    (
+        "generic_callees",
+        "fn inner[T: mod copy](x: T) -> T { x }
+fn outer[T: mod copy](x: T, k: i64) -> T { if k > 0 { inner(x) } else { x } }
+pub fn chain(x: u64, k: i64) -> u64 { outer(x, k) }
+pub fn chain_f64(x: f64, k: i64) -> f64 { outer(x, k) }",
     ),
     (
         "fused",

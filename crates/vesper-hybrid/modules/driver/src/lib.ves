@@ -12,6 +12,7 @@
 // @export vsys StdProcess
 // @export vsys StdEnv
 // @export vsys HybridCommands rust=crate::commands::host
+// @export vsys EbpfSys
 // @export vsys direct rust=crate::driver::host
 // | sys library HybridDriver (
 // |     target = "@TARGET@", abi = "@ABI@",
@@ -79,7 +80,7 @@ use @vesper/loom-calculus::loader::{parse_manifest};
 // The package assembly of the package load (#1986).
 use self::assemble::{assembled_words};
 // The package graph read of the package load (#1986 slice 2).
-use self::load::{read_graph};
+use self::load::{GraphRead, read_graph};
 // The checked world's declarations from the Vesper collector (#2024).
 use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
@@ -89,6 +90,8 @@ use self::interface::{interface_json};
 use self::lib_build::{LIB_BUILT, LibOutputs, lib_build_package};
 // `vesper emit --format ir` in Vesper (#1894).
 use self::ir::{IrStatus, emit_ir_json};
+// The executable's native object in Vesper (#1894).
+use self::native::{native_exe_object};
 // The checked world the driver holds (#2024).
 use self::world::{
     world_of, function, is_none, param_count, has_effects, main_result, interface_stream
@@ -334,7 +337,8 @@ fn commands(
     Ffi[StdEnv],
     Ffi[Blake3],
     Ffi[HybridDriver],
-    Ffi[HybridCommands]
+    Ffi[HybridCommands],
+    Ffi[EbpfSys]
 ] {
     let code = run_command(in args);
     if code != delegate() {
@@ -353,7 +357,8 @@ pub fn main_code()
         Ffi[Blake3],
         Ffi[HybridDriver],
         Ffi[HybridCommands],
-        Ffi[Cranelift]
+        Ffi[Cranelift],
+        Ffi[EbpfSys]
     ] {
     let args = match read_args() {
         Option::Some(a) => a,
@@ -411,7 +416,13 @@ fn load_input(
             return error(in err.as_slice());
         }
         let target = value(in o, slot_target());
-        load_package(inout s, in input.as_slice(), has(in o, slot_target()), in target.as_slice())
+        load_package(
+            inout s,
+            in input.as_slice(),
+            has(in o, slot_target()),
+            in target.as_slice(),
+            o.json
+        )
     } else {
         let failed = handle Fail[IoError] in {
             source = read_path(in input.as_slice());
@@ -446,14 +457,26 @@ fn load_package(
     inout s: Session,
     in input: Slice[u8],
     has_target: bool,
-    in target: Slice[u8]
+    in target: Slice[u8],
+    json: bool
 ) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     match read_graph(inout s, in input, has_target, in target, os() == os_windows()) {
-        Option::Some(graph) => {
+        GraphRead::GraphReadDone(graph) => {
             let words = assembled_words(in graph.as_slice());
             return HybridDriver::hd_assembled(inout s, in words.as_slice());
         },
-        Option::None => {},
+        // `package_diagnostics` of the manifest errors.
+        GraphRead::GraphManifestErrors(n, stream, lines) => {
+            if json {
+                let mut out = package_diagnostics_json(in stream.as_slice());
+                out.push(CH_LF);
+                print(stdout_stream(), in out.as_slice());
+            } else {
+                print(stderr_stream(), in lines.as_slice());
+            }
+            return wrapping_i64(n);
+        },
+        GraphRead::GraphHandedBack => {},
     }
     let r = step(inout s, step_load_package());
     if r != 0 {
@@ -906,7 +929,14 @@ fn build(
     in o: Options,
     in source: Slice[u8],
     held: bool
-) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[HybridDriver], Ffi[HybridCommands]] {
+) -> i64 eff [
+    Ffi[Cranelift],
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Ffi[StdEnv],
+    Ffi[HybridDriver],
+    Ffi[HybridCommands]
+] {
     // Wave-eight lane 2: the direct verified code generator (§42).
     if has(in o, slot_codegen()) {
         if !is(in o, slot_codegen(), in "verified") {
@@ -1704,7 +1734,7 @@ fn write_object(
     inout s: Session,
     in o: Options,
     in path: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> i64 eff [Ffi[Cranelift], Ffi[StdFs], Ffi[HybridDriver]] {
     let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let r = native_code(inout s, in o, step_native_object(), inout object);
     if r != 0 {
@@ -1727,6 +1757,17 @@ fn native_needs_verify() -> u8 {
 
 fn native_verified() -> u8 {
     2
+}
+
+// The session's @vesper/native-lib executable request (`NATIVE_EXE_REQUEST`
+// in src/driver/native.rs), and its answer when the request is the
+// session's text.
+fn native_exe_request() -> u8 {
+    3
+}
+
+fn native_exe_made() -> i64 {
+    1
 }
 
 fn native_request(op: u8) -> ChunkSeq[u8] {
@@ -1764,7 +1805,7 @@ fn native_code(
     in o: Options,
     which: u32,
     inout out: ChunkSeq[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> i64 eff [Ffi[Cranelift], Ffi[StdFs], Ffi[HybridDriver]] {
     let mut ask = native_request(native_needs_verify());
     ask.push(0);
     let needs = step_with(inout s, which, in ask.as_slice());
@@ -1772,6 +1813,26 @@ fn native_code(
         return pass_failed(in s, needs);
     }
     if needs == 0 {
+        // The executable's object from @vesper/native-lib (native.ves,
+        // #1894) when the session makes a request it accepts.
+        if which == step_native_object() {
+            let mut ask_exe = native_request(native_exe_request());
+            ask_exe.push(0);
+            let made = step_with(inout s, which, in ask_exe.as_slice());
+            if is_failure(made) {
+                return pass_failed(in s, made);
+            }
+            if made == native_exe_made() {
+                let exe = text(in s);
+                match native_exe_object(in exe.as_slice()) {
+                    Option::Some(object) => {
+                        out = object;
+                        return 0;
+                    },
+                    Option::None => {},
+                }
+            }
+        }
         let mut req = native_request(native_plain());
         req.push(0);
         let r = step_with(inout s, which, in req.as_slice());
@@ -1848,7 +1909,10 @@ fn native_code(
     0
 }
 
-fn emit(inout s: Session, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+fn emit(
+    inout s: Session,
+    in o: Options
+) -> i64 eff [Ffi[Cranelift], Ffi[StdFs], Ffi[HybridDriver]] {
     if is(in o, slot_format(), in "hir") {
         return emit_text(inout s, in o, step_emit_hir(), in "".as_bytes());
     }
