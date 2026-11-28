@@ -175,6 +175,13 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
         CompilerExecCheck::Exact(11),
     ),
     (
+        "ebpf-check",
+        "@vesper/ebpf-check",
+        "packages/vesper-ebpf-check",
+        "{ let r = check(in \"p\".as_bytes(), in \"\".as_bytes(), false, 512, 168, false); r.error.len() }",
+        CompilerExecCheck::Exact(30),
+    ),
+    (
         "egraph",
         "@vesper/egraph",
         "packages/vesper-egraph",
@@ -533,6 +540,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-stage2",
         "Stage 2 itself: stage2.wasm == stage3.wasm",
+    ),
+    (
+        "vesper-stage2-native",
+        "standalone Stage 2 x86-64 ELF (SH7, #2209): the last Stage 2 of the chain builds it and it compiles the entries of tests/support/native_object.rs, which a C caller links and checks",
     ),
     (
         "vesper-std",
