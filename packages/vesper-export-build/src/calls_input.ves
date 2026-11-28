@@ -16,15 +16,22 @@
 // sections are empty; a package that needs them is declined
 // (`DECLINE_FEATURES`).
 use @vesper/check-data::input::{put_world};
-use @vesper/check-data::util::{u32_at, u64_at};
-use @vesper/check-data::world::{SpanRow, find_span, set_by_symbol};
+use @vesper/check-data::types::{TyMode};
+use @vesper/check-data::util::{n32, u32_at, u64_at};
+use @vesper/check-data::world::{Bounds, SpanRow, find_span, mode_of, set_by_symbol};
 use @vesper/place-ir::{put_names, put_program_section, put_types};
+use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
 use @vesper/stage2::{Lowered, stage2_lower_dir_with};
 use self::{foreign_sources};
 
 const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
+
+// The calls section's world-flags bit for a world with element views
+// (@vesper/codegen-calls data.ves `WORLD_ELEMENT_VIEWS`): Rust's
+// `World::element_views` is not empty.
+const WORLD_ELEMENT_VIEWS: u64 = 4;
 
 // The IR AST's expression kinds (@vesper/place-ir-lower ast.ves `X_*`).
 const X_FOREIGN: u8 = 0;
@@ -264,7 +271,7 @@ pub fn stage2_calls_input(
     in roots: Slice[u8],
     optimize: bool
 ) -> CallsInput eff [Ffi[StdFs]] {
-    stage2_calls_input_with(in root_dir, in os, in roots, optimize, in NO_WRAPPERS.as_bytes())
+    calls_input_of(in root_dir, in os, in roots, optimize, in NO_WRAPPERS.as_bytes(), true)
 }
 
 // No instance wrappers.
@@ -278,6 +285,31 @@ pub fn stage2_calls_input_with(
     in roots: Slice[u8],
     optimize: bool,
     in wrappers: Slice[u8]
+) -> CallsInput eff [Ffi[StdFs]] {
+    calls_input_of(in root_dir, in os, in roots, optimize, in wrappers, true)
+}
+
+// The calls input of the package at `root_dir` for native target OS `os`
+// whose one task is the executable entry `entry`, optimized when
+// `optimize`, as `vesper build` hands `compile_entry` (slice 4e, #2752):
+// no library flag, so the entry passes `compile_entry`'s checks instead
+// of being compiled as an export.
+pub fn stage2_entry_calls_input(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in entry: Slice[u8],
+    optimize: bool
+) -> CallsInput eff [Ffi[StdFs]] {
+    calls_input_of(in root_dir, in os, in entry, optimize, in NO_WRAPPERS.as_bytes(), false)
+}
+
+fn calls_input_of(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in roots: Slice[u8],
+    optimize: bool,
+    in wrappers: Slice[u8],
+    library: bool
 ) -> CallsInput eff [Ffi[StdFs]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let sources = match foreign_sources(in root_dir, in os) {
@@ -330,6 +362,7 @@ pub fn stage2_calls_input_with(
             det_float: false
         };
     }
+    let views = has_element_views(inout lw);
     let det_float = names_det_float(in lw);
     let effect_types = effect_types(inout lw);
     drop_callee_types(inout lw);
@@ -337,7 +370,7 @@ pub fn stage2_calls_input_with(
     put_types(inout o, in lw.low.ctx.types);
     put_world(in lw.low.ctx.world, inout o);
     put_program_section(in lw.low.program, inout o);
-    if !put_section(in lw, in effect_types, in root_syms, optimize, inout o) {
+    if !put_section(in lw, in effect_types, in root_syms, optimize, views, library, inout o) {
         return CallsInput {
             declined: CALLS_FEATURES,
             err: err,
@@ -358,16 +391,21 @@ const NEWLINE: u8 = 10;
 const TASK_OPTIMIZE: u64 = 1;
 const TASK_LIBRARY: u64 = 4;
 const TASK_MORE_ROOTS: u64 = 8;
+// An executable entry task: no flag bit.
+const TASK_ENTRY: u64 = 0;
 
 fn put_section(
     in lw: Lowered,
     in effect_types: ChunkSeq[u32],
     in roots: ChunkSeq[u32],
     optimize: bool,
+    views: bool,
+    library: bool,
     inout o: ChunkSeq[u64]
 ) -> bool {
-    // trace effects: none
-    o.push(0);
+    // world flags: no trace effects or denormal constants; element views
+    // as `has_element_views` finds them
+    o.push(if views { WORLD_ELEMENT_VIEWS } else { 0 });
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     o.push(lw.low.ast.fns.len());
     for fi in 0..lw.low.ast.fns.len() {
@@ -473,13 +511,13 @@ fn put_section(
     let base = if optimize { TASK_OPTIMIZE } else { 0 };
     for i in 0..roots.len() {
         o.push(widen_u64(u32_at(in roots, i)));
-        o.push(
-            base | if i == 0 {
-                TASK_LIBRARY
-            } else {
-                TASK_MORE_ROOTS
-            }
-        );
+        let mut kind = TASK_ENTRY;
+        if i != 0 {
+            kind = TASK_MORE_ROOTS;
+        } else if library {
+            kind = TASK_LIBRARY;
+        }
+        o.push(base | kind);
     }
     true
 }
@@ -555,6 +593,85 @@ const PARAM_TYPE_SPAN: u64 = 3;
 // (`world.types` holds value expressions), and @vesper/codegen-calls
 // reads a typed callee as a function value: the spans of direct callee
 // names are dropped from the expression types.
+// Whether the package has an element-view match, so that Rust's
+// `World::element_views` would not be empty (src/seq/check.rs
+// `element_view_scrutinee`): a `match` on `s.try_get_mut(i)`, or on
+// `s.try_get(i)` whose element type is not copy, where `s` is a sequence
+// (the call lowered to a `TryGet` sequence operation at the scrutinee's
+// span). An element type whose mode is unknown here counts as a view, so
+// native-lib refuses rather than builds without one.
+fn has_element_views(inout lw: Lowered) -> bool {
+    // the scrutinee spans, and whether each is `try_get_mut`
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut muts: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    let ex_len = lw.low.ast.exs.len();
+    for ii in 0..ex_len {
+        let e = lw.low.ast.ex(ii);
+        if e.kind != X_MATCH || e.a >= ex_len {
+            continue;
+        }
+        let sc = lw.low.ast.ex(e.a);
+        if sc.kind != X_CALL || sc.n != 1 || sc.a >= ex_len {
+            continue;
+        }
+        let ce = lw.low.ast.ex(sc.a);
+        if ce.kind != X_FIELD {
+            continue;
+        }
+        let is_mut = lw.low.ctx.names.spells(n32(ce.b), in "try_get_mut".as_bytes());
+        if is_mut || lw.low.ctx.names.spells(n32(ce.b), in "try_get".as_bytes()) {
+            starts.push(sc.s0);
+            ends.push(sc.s1);
+            muts.push(is_mut);
+        }
+    }
+    if starts.len() == 0 {
+        return false;
+    }
+    let bounds = Bounds { keys: ChunkSeq::new[u32](), modes: ChunkSeq::new[u8]() };
+    for ii in 0..lw.low.program.insts.len() {
+        let inst = match lw.low.program.insts.try_get(ii) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if inst.op != Op::Seq || inst.n == 0 {
+            continue;
+        }
+        let pr = lw.low.program.pool_row(u64_at(in lw.low.program.ops, inst.a));
+        if pr.kind != PoolKind::MakeSeq
+            || !lw.low.ctx.names.spells(pr.label, in "TryGet".as_bytes())
+        {
+            continue;
+        }
+        for vi in 0..starts.len() {
+            if u64_at(in starts, vi) != inst.s0 || u64_at(in ends, vi) != inst.s1 {
+                continue;
+            }
+            if muts.try_get(vi).unwrap_or(true) {
+                return true;
+            }
+            let result = lw.low.ctx.types.node(inst.ty);
+            let option = lw.low.ctx.names.spells(result.name, in "Option".as_bytes());
+            if !option || lw.low.ctx.types.arity(inst.ty) != 1 {
+                return true;
+            }
+            let elem = lw.low.ctx.types.arg(inst.ty, 0);
+            let mode = mode_of(
+                inout lw.low.ctx.types,
+                in lw.low.ctx.names,
+                in lw.low.ctx.world,
+                elem,
+                in bounds
+            );
+            if mode != TyMode::Copy {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn drop_callee_types(inout lw: Lowered) {
     // The checker's expression types are sorted by span (`find_span`), so
     // each callee's row is found by a binary search, not a scan of them

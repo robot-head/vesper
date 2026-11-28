@@ -26,6 +26,11 @@
 // |     fn hd_step(inout s: Session, step: u32, nocapture in arg: CSlice[u8]) -> ForeignVal[i64];
 // |     fn hd_text(in s: Session, nocapture inout buf: CSlice[u8]) -> ForeignVal[i64];
 // |     fn hd_parsed(inout s: Session, nocapture in words: CSlice[u64]) -> ForeignVal[i64];
+// |     fn hd_parsed_sugar(
+// |         inout s: Session,
+// |         nocapture in words: CSlice[u64],
+// |         nocapture in expansion: CSlice[u64]
+// |     ) -> ForeignVal[i64];
 // |     fn hd_assembled(inout s: Session, nocapture in words: CSlice[u64]) -> ForeignVal[i64];
 // |     fn hd_front_begin() -> ForeignVal[u32];
 // |     fn hd_write(inout s: Session, nocapture in text: CSlice[u8]) -> ForeignVal[i64];
@@ -78,6 +83,8 @@ use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
 use self::front::{FrontParse, parse_front, cst_text};
 use self::interface::{interface_json};
+// `vesper emit --format ir` in Vesper (#1894).
+use self::ir::{IrStatus, emit_ir_json};
 // The checked world the driver holds (#2024).
 use self::world::{
     world_of, function, is_none, param_count, has_effects, main_result, interface_stream
@@ -402,7 +409,8 @@ fn load_input(
         if err.len() != 0 {
             return error(in err.as_slice());
         }
-        load_package(inout s, in input.as_slice())
+        let target = value(in o, slot_target());
+        load_package(inout s, in input.as_slice(), has(in o, slot_target()), in target.as_slice())
     } else {
         let failed = handle Fail[IoError] in {
             source = read_path(in input.as_slice());
@@ -433,8 +441,13 @@ fn load_input(
 // (load.ves, #1986 slice 2), or else the Rust loader reads it and, when it
 // hands the graph over (as the session's text), the driver assembles it
 // (assemble.ves, #1986).
-fn load_package(inout s: Session, in input: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    match read_graph(inout s, in input, os() == os_windows()) {
+fn load_package(
+    inout s: Session,
+    in input: Slice[u8],
+    has_target: bool,
+    in target: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    match read_graph(inout s, in input, has_target, in target, os() == os_windows()) {
         Option::Some(graph) => {
             let words = assembled_words(in graph.as_slice());
             return HybridDriver::hd_assembled(inout s, in words.as_slice());
@@ -531,6 +544,7 @@ fn drive(
         }
     }
     let mut r = declined();
+    let mut sugared = false;
     if front && !o.include_tests && !emit_cst_format {
         let input = value(in o, slot_input());
         match parse_front(in source, in input.as_slice(), o.json) {
@@ -539,6 +553,18 @@ fn drive(
                 if is_failure(r) {
                     return pass_failed(in s, r);
                 }
+            },
+            // The module is the expansion's parse, not `source`'s.
+            FrontParse::ParsedSugar(words, expansion) => {
+                r = HybridDriver::hd_parsed_sugar(
+                    inout s,
+                    in words.as_slice(),
+                    in expansion.as_slice()
+                );
+                if is_failure(r) {
+                    return pass_failed(in s, r);
+                }
+                sugared = true;
             },
             // `ReportSyntax`'s report, without the session's `Parse`.
             FrontParse::SyntaxErrors(n, report) => {
@@ -556,9 +582,14 @@ fn drive(
     }
     // The session's module is the parse of `source` itself, so the Vesper
     // collector can give its checked world's declarations.
-    let held = r != declined();
+    let held = r != declined() && !sugared;
     if r == declined() {
-        r = step(inout s, step_parse());
+        // A package's load parsed it (the assembled module).
+        r = if package {
+            0
+        } else {
+            step(inout s, step_parse())
+        };
     }
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -1407,22 +1438,7 @@ fn emit(inout s: Session, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDrive
         return emit_text(inout s, in o, step_emit_hir(), in "".as_bytes());
     }
     if is(in o, slot_format(), in "ir") {
-        let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if o.optimize {
-            flags.push(emit_optimize());
-        } else {
-            flags.push(0);
-        }
-        let r = step_with(inout s, step_emit_ir(), in flags.as_slice());
-        if is_failure(r) {
-            return pass_failed(in s, r);
-        }
-        let payload = text(in s);
-        if r == emit_ir_encoded() {
-            let rendered = place_ir_json_bytes(in payload.as_slice());
-            return write_output(inout s, in o, in rendered.as_slice());
-        }
-        return write_output(inout s, in o, in payload.as_slice());
+        return emit_ir(inout s, in o);
     }
     if is(in o, slot_format(), in "lean") {
         return emit_text(inout s, in o, step_emit_lean(), in "".as_bytes());
@@ -1450,15 +1466,78 @@ fn emit(inout s: Session, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDrive
     error(in m.as_slice())
 }
 
-// `EmitIr`'s flag bit (`EMIT_OPTIMIZE` in src/driver/native.rs): run the IR optimizer.
+// `EmitIr`'s flag bits (`EMIT_*` in src/driver/native.rs): run the IR
+// optimizer; hand over the lowering input when the session can encode it.
 fn emit_optimize() -> u8 {
     1
 }
 
-// `EmitIr`'s return code when `text(in s)` holds `ir_words::program_json_input`
-// for `@vesper/place-ir::place_ir_json_bytes` (0 = Rust fallback JSON).
+fn emit_vesper_lower() -> u8 {
+    2
+}
+
+// `EmitIr`'s return codes (`EMIT_IR_*` in src/driver/native.rs) beside the
+// Rust fallback JSON (0): `text(in s)` holds `ir_words::program_json_input`
+// for `@vesper/place-ir::place_ir_json_bytes`, or the lowering input of
+// `emit_ir_json` (ir.ves).
 fn emit_ir_encoded() -> i64 {
     1
+}
+
+fn emit_ir_lower_input() -> i64 {
+    2
+}
+
+// `vesper emit --format ir` (#1894): the lowering, the optimizer and the
+// JSON in Vesper over the session's encoded world (ir.ves); a program
+// `emit_ir_json` does not finish, or a world the session cannot encode,
+// is the session's own pass.
+fn emit_ir(inout s: Session, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let optimize: u8 = if o.optimize { emit_optimize() } else { 0 };
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flags.push(optimize | emit_vesper_lower());
+    let r = step_with(inout s, step_emit_ir(), in flags.as_slice());
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    if r == emit_ir_lower_input() {
+        let input = text(in s);
+        let (status, json) = emit_ir_json(in input.as_slice(), o.optimize);
+        if status == IrStatus::Ok {
+            return write_output(inout s, in o, in json.as_slice());
+        }
+        return emit_ir_rust(inout s, in o, optimize);
+    }
+    emit_ir_written(inout s, in o, r)
+}
+
+// The session's own `EmitIr` pass, with flag bits `flag`.
+fn emit_ir_rust(
+    inout s: Session,
+    in o: Options,
+    flag: u8
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flags.push(flag);
+    let r = step_with(inout s, step_emit_ir(), in flags.as_slice());
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    emit_ir_written(inout s, in o, r)
+}
+
+// The session's `EmitIr` text for return code `r`, rendered and written.
+fn emit_ir_written(
+    inout s: Session,
+    in o: Options,
+    r: i64
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let payload = text(in s);
+    if r == emit_ir_encoded() {
+        let rendered = place_ir_json_bytes(in payload.as_slice());
+        return write_output(inout s, in o, in rendered.as_slice());
+    }
+    write_output(inout s, in o, in payload.as_slice())
 }
 
 // An `emit` pass's text, to `-o <path>` or stdout (`write_output`).
