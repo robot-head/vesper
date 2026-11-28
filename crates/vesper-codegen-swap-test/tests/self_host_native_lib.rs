@@ -292,6 +292,12 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: an inout scalar parameter"));
             return;
         }
+        // @vesper/native-lib gives no sequence runtime words, so a body
+        // that frees drop slots stays with the walk (#2653).
+        if codegen_swap::body::defines_runtime(args) {
+            r.refused = Some(format!("{function}: frees drop slots"));
+            return;
+        }
         // @vesper/native-lib plans a handler from Stage 2's handler facts
         // (#2831), which a calls input from the Rust compiler does not
         // carry, so a body with nested calls stays with the walk.
@@ -299,7 +305,9 @@ fn record(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             r.refused = Some(format!("{function}: a handler's nested calls"));
             return;
         }
-        let homes = homes.len() + 1 + pointers.len() + 1;
+        // The result homes, parameter addresses, entry views and runtime
+        // words, each after its count.
+        let homes = homes.len() + 1 + pointers.len() + 1 + 1;
         let callees = callees.to_vec();
         // The walk declares and defines the instances in the same order,
         // so the n-th definition is function n.
