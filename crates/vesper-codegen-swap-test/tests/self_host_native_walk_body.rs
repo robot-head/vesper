@@ -2383,6 +2383,151 @@ fn vesper_scalar_bodies_part_6v() {
     });
 }
 
+/// Struct fields of parameters (#2811): struct fields read by value
+/// (copied out of their place) and chosen by an `if`, and scalar, nested
+/// and struct fields of `inout` parameters assigned. A loop keeps each
+/// callee a call (`ir_inline` does not inline a graph with one).
+const FIELDS_SOURCE: &str = "
+copy struct Pair {
+    lo: u64,
+    hi: u64,
+}
+copy struct Cell {
+    tag: u8,
+    on: bool,
+    w: f64,
+    p: Pair,
+}
+copy struct Two {
+    a: Pair,
+    b: Pair,
+    k: u64,
+}
+fn choose(t: Two, first: bool) -> Pair {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if first { t.a } else { t.b }
+}
+fn inner(c: Cell) -> Pair {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    c.p
+}
+fn flip(t: Two) -> Two {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    Two { a: t.b, b: t.a, k: t.k }
+}
+fn swap_pairs(inout t: Two) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        let a = t.a;
+        t.a = t.b;
+        t.b = a;
+        t.k = wrapping_add(t.k, 1);
+        i = wrapping_add(i, 1);
+    }
+    t.k
+}
+fn set_cell(inout c: Cell, x: u64) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        c.tag = 200;
+        c.on = !c.on;
+        c.w = 2.5;
+        c.p.lo = wrapping_add(x, i);
+        c.p.hi = wrapping_add(c.p.hi, x);
+        i = wrapping_add(i, 1);
+    }
+    c.p.lo
+}
+fn rebuild(inout c: Cell, q: Pair) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        c.p = q;
+        c.p = Pair { lo: c.p.hi, hi: 9 };
+        i = wrapping_add(i, 1);
+    }
+    c.p.hi
+}
+fn main() -> i64 {
+    let mut b = Two { a: Pair { lo: 1, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 };
+    let k = swap_pairs(inout b);
+    let p = choose(b, true);
+    let q = choose(b, false);
+    let mut c = Cell { tag: 1, on: false, w: 0.5, p: Pair { lo: 7, hi: 8 } };
+    let lo = set_cell(inout c, 11);
+    let hi = rebuild(inout c, q);
+    let r = inner(c);
+    let f = flip(b);
+    let w: u64 = if c.on && c.w > 1.0 { 64 } else { 0 };
+    wrapping_i64(k ^ p.lo ^ q.hi ^ lo ^ hi ^ r.lo ^ f.a.hi ^ c.p.hi ^ widen_u64(c.tag) ^ w)
+}
+";
+
+#[test]
+fn vesper_struct_field_reads_and_writes_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FIELDS_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the struct fields program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("struct_fields", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "struct fields: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // A cross build compiles each setting once (no run).
+        let min_emitted = if cross() {
+            MIN_FIELD_BODIES / 2
+        } else {
+            MIN_FIELD_BODIES
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} struct field bodies came from Vesper (expected >= {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FIELDS_SOURCE`'s `choose`, `inner`, `flip`, `swap_pairs` and
+/// `set_cell` at both optimizer settings, each compiled for its object
+/// and its run. `rebuild` assigns a constructed struct to a field, which
+/// stays on the walk, and `main` lends `inout` structs to calls.
+const MIN_FIELD_BODIES: u64 = 20;
+
 /// `inout` scalar parameters (#2563): each is loaded at entry, read through
 /// its address and stored through it at every definition, with a loop, a
 /// narrow integer, a `bool`, a float and a compound write. `bump` and
@@ -3010,6 +3155,16 @@ const FFI_VSYS: &str = r#"sys library Probe (
     fn probe_step() -> ForeignVal[Option[Step]];
     fn probe_name(nocapture in name: CStr) -> ForeignVal[u64];
     fn probe_find(nocapture in name: CStr) -> ForeignVal[Option[Step]];
+    fn probe_errno(x: i32) -> ForeignVal[i32] errno;
+    fn probe_errno_word(x: u64) -> ForeignVal[i64] errno;
+    fn probe_open(nocapture in name: CStr, x: i32) -> ForeignVal[i32] errno;
+    fn probe_vary(a: u32, ..., b: u64) -> ForeignVal[u32];
+    fn probe_control(fd: i32, cmd: i32, ..., arg: i64) -> ForeignVal[i32] errno;
+    wire struct Words {
+        w0: u64, w1: u64, w2: u64
+    }
+    fn probe_stat(fd: i32, nocapture inout st: Words) -> ForeignVal[i32] errno;
+    fn probe_look(nocapture in st: Words) -> ForeignVal[u64];
 }
 "#;
 
@@ -3086,7 +3241,50 @@ fn find_step(in s: Str) -> Option[Step] eff [Ffi[Probe]] {
         Result::Err(_) => Option::None,
     }
 }
+fn status(x: i32) -> u32 eff [Ffi[Probe]] {
+    let (r, e) = Probe::probe_errno(x);
+    if r < 0 { e } else { 0 }
+}
+fn moved(x: u64) -> i64 eff [Ffi[Probe]] {
+    let (n, e) = Probe::probe_errno_word(x);
+    if e == 4 { -1 } else { n }
+}
+fn opens(in s: Str, x: i32) -> u32 eff [Ffi[Probe]] {
+    match Probe::probe_open(in s.as_bytes(), x) {
+        Result::Ok((fd, e)) => if fd < 0 { e } else { 0 },
+        Result::Err(_) => 7,
+    }
+}
+fn varied(a: u32, b: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_vary(a, b)
+}
+fn controlled(fd: i32, arg: i64) -> i32 eff [Ffi[Probe]] {
+    let (r, e) = Probe::probe_control(fd, 4, arg);
+    if e == 4 { -1 } else { r }
+}
+fn new_words() -> Words {
+    Words { w0: 0, w1: 0, w2: 0 }
+}
+fn stat_of(fd: i32) -> u64 eff [Ffi[Probe]] {
+    let mut st = new_words();
+    let (r, _) = Probe::probe_stat(fd, inout st);
+    if r < 0 {
+        return 0;
+    }
+    st.w1
+}
+fn looked() -> u64 eff [Ffi[Probe]] {
+    let st = new_words();
+    Probe::probe_look(in st)
+}
 fn main() -> u64 eff [Ffi[Probe]] {
+    let _sa = stat_of(5);
+    let _lk = looked();
+    let _va = varied(1, 2);
+    let _ct = controlled(3, 4);
+    let _er = status(3);
+    let _mv = moved(4);
+    let _op = opens(in \"f\", 5);
     let _st = step_once(9);
     let _nm = named(in \"name\");
     let _fs = find_step(in \"step\");
@@ -3280,11 +3478,12 @@ fn main() -> u64 eff [Ffi[Ops]] {
 
 /// `fnptrs.ves`'s `find` (a C string argument and an `Option` of a
 /// callback result), `double`, `call`, `call_unary` (calls through C
-/// function pointers) and `combine` (handle and word fields of an `in`
-/// struct as arguments), at both optimizer settings. `open` and `missing`
-/// call `find` with a `Str` (not a plain call of the walk) and `pick` and
-/// `swap` choose and assign struct fields: those stay on the walk.
-const MIN_FNPTRS_BODIES: u64 = 10;
+/// function pointers), `combine` (handle and word fields of an `in`
+/// struct as arguments), `pick` (a struct field chosen by an `if`) and
+/// `swap` (struct fields of an `inout` struct assigned, #2811), at both
+/// optimizer settings. `open` and `missing` call `find` with a `Str` (not
+/// a plain call of the walk): those stay on the walk.
+const MIN_FNPTRS_BODIES: u64 = 14;
 
 /// `FFI_SOURCE`'s `sum`, `word`, `small`, `signed`, `unit` (foreign calls of
 /// scalars, narrow results and `bool`s), `use_ctx`, `peek` and `close`
@@ -3292,8 +3491,12 @@ const MIN_FNPTRS_BODIES: u64 = 10;
 /// function), `blen`, `blen_text`, `words` and `fill` (slices) and
 /// `opened` (a nullable handle result), `stepped` (a call through a C
 /// function pointer) and `named` and `find_step` (C string arguments, a
-/// refusable call's `Result`), at both optimizer settings.
-const MIN_FOREIGN_BODIES: u64 = 34;
+/// refusable call's `Result`) and `status`, `moved` and `opens` (`errno`
+/// imports' `(value, code)` pairs, one refusable) and `varied` and
+/// `controlled` (variadic calls) and `new_words`, `stat_of` and `looked`
+/// (a struct in its C layout lent `inout` and `in` to a pointer), at both
+/// optimizer settings.
+const MIN_FOREIGN_BODIES: u64 = 50;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
@@ -4220,6 +4423,56 @@ fn vesper_unit_arms_and_nested_enums_match() {
     });
 }
 
+/// `String` building in the body hook (#2653): an empty literal in a
+/// local's storage, `reserve` on it (through the sequence runtime when it
+/// grows), and the string returned through the result pointer, as the
+/// prelude's `String::with_capacity`.
+const STR_BUILD: &str = "
+fn with_room(n: u64) -> String {
+    let mut s = \"\";
+    s.reserve(n);
+    s
+}
+fn reserved(n: u64) -> u64 {
+    let s = with_room(n);
+    s.len()
+}
+fn main() -> i64 {
+    let a = with_room(4);
+    let b = with_room(100);
+    wrapping_i64(a.len() ^ reserved(7) ^ b.len())
+}
+";
+
+#[test]
+fn vesper_string_building_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STR_BUILD);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("str_build", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "str_build: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_STR_BUILD_EMITTED / 2
+        } else {
+            MIN_STR_BUILD_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} string building functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The sample std driver (crates/vesper-std-driver, #1125) over
 /// @vesper-std/fs, process and env, built from `run` (#2751).
 #[test]
@@ -4243,6 +4496,10 @@ fn vesper_bodies_of_the_std_driver_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// `STR_BUILD`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_STR_BUILD_EMITTED: u64 = 4;
 
 /// The std driver's bodies emitted from Vesper, both settings (of 368).
 const MIN_STD_DRIVER_BODIES: u64 = 198;
