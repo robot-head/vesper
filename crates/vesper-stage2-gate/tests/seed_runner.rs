@@ -216,26 +216,6 @@ fn source_module(bytes: &[u8]) -> String {
     out
 }
 
-/// driver.ves's `parse_main` without its `region parser_arena` block,
-/// which stage A refuses (#2867); the parser allocates nothing, so the
-/// region only bounds itself and the digest is the same. Call `parse_main`
-/// once #2867 lands.
-const PARSE_ENTRY: &str = "
-fn gate_parse_main() -> i64 {
-    handle Fail[ArithOverflow] in {
-        handle Fail[Diag] in {
-            parse_digest()
-        } with {
-            return value => value,
-            raise(d, resume) => diag_code(d),
-        }
-    } with {
-        return value => value,
-        raise(overflow, resume) => -1 - 3 * 4294967296,
-    }
-}
-";
-
 /// `(name, result)` of every program in bootstrap/stage1.lock.
 fn stage1_results() -> Vec<(String, i64)> {
     let lock = std::fs::read_to_string(repo().join("bootstrap/stage1.lock")).unwrap();
@@ -283,8 +263,8 @@ fn stage1_front_end_runs_under_vwasm() {
                 let source =
                     std::fs::read(root.join(format!("bootstrap/corpus/{name}.ves"))).unwrap();
                 (
-                    format!("{frontend}{}{PARSE_ENTRY}", source_module(&source)),
-                    "gate_parse_main",
+                    format!("{frontend}{}", source_module(&source)),
+                    "parse_main",
                 )
             };
             let text = format!("{body}\npub fn main() -> u64 {{ wrapping_u64({entry}()) }}\n");
