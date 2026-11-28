@@ -3890,3 +3890,56 @@ fn vesper_array_elements_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+/// `String` building in the body hook (#2653): an empty literal in a
+/// local's storage, `reserve` on it (through the sequence runtime when it
+/// grows), and the string returned through the result pointer, as the
+/// prelude's `String::with_capacity`.
+const STR_BUILD: &str = "
+fn with_room(n: u64) -> String {
+    let mut s = \"\";
+    s.reserve(n);
+    s
+}
+fn reserved(n: u64) -> u64 {
+    let s = with_room(n);
+    s.len()
+}
+fn main() -> i64 {
+    let a = with_room(4);
+    let b = with_room(100);
+    wrapping_i64(a.len() ^ reserved(7) ^ b.len())
+}
+";
+
+#[test]
+fn vesper_string_building_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STR_BUILD);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("str_build", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "str_build: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_STR_BUILD_EMITTED / 2
+        } else {
+            MIN_STR_BUILD_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} string building functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `STR_BUILD`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_STR_BUILD_EMITTED: u64 = 4;
