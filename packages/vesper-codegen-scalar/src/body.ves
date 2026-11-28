@@ -46,14 +46,14 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use super::{
     CONV_NARROW, FOP_ABS, FOP_CEIL, FOP_FLOOR, FOP_FMA, FOP_FROM_BITS_F32, FOP_FROM_BITS_F64,
     FOP_MAX, FOP_MIN, FOP_NEAREST_F32, FOP_NEAREST_F64, FOP_ROUND, FOP_SAT_BASE, FOP_SQRT,
-    FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get,
+    FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get, kind_bits,
     kind_unsigned
 };
 use super::blocks::{layout};
 use super::refusals::{
-    WHY_CAPTURES, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE,
-    WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TERMINATOR, WHY_TRAILER, WHY_VALUE_LANE,
-    why_of
+    WHY_CAPTURES, WHY_DROP_SLOTS, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT,
+    WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TERMINATOR,
+    WHY_TRAILER, WHY_VALUE_LANE, why_of
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -211,6 +211,24 @@ const SEQ_SET: u64 = 35;
 const SEQ_PUSH: u64 = 36;
 // `ChunkSeq::new`: the shared empty header (`seq_empty_header`).
 const SEQ_NEW: u64 = 37;
+// A `ChunkSeq`'s `resize` (`SEQ_RESIZE_CMP`, `SEQ_RESIZE_SHRINK`, then
+// `seq_reserve_then` with `SEQ_RESIZE_GROW_TAIL`): the element's stride
+// and `seq_elem_desc` flags and type code, then the receiver's local.
+const SEQ_RESIZE: u64 = 38;
+// A `ChunkSeq`'s `extend` from a slice or a sequence (`seq_reserve_then`
+// with `SEQ_EXTEND_TAIL`): the element's stride, the receiver's local,
+// then whether the source is a sequence.
+const SEQ_EXTEND: u64 = 39;
+// `seq_elem_desc`'s flag bits and the shift of its integer bit count.
+const ELEM_SIGNED: u64 = 2;
+const ELEM_F64: u64 = 16;
+const ELEM_BITS_SHIFT: u64 = 8;
+// `codegen_swap::ty_code` of the one-word scalar lanes.
+const TY_CODE_I8: u64 = 1;
+const TY_CODE_I16: u64 = 2;
+const TY_CODE_I32: u64 = 3;
+const TY_CODE_I64: u64 = 4;
+const TY_CODE_F64: u64 = 7;
 // The plan's runtime word: the body grows a sequence, or reads the
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
@@ -587,8 +605,6 @@ pub struct Header {
     // the names and handler capabilities the graph takes from outside
     // (a nested graph's)
     captures: u64,
-    // the effect row is empty (`register_locals`' pure callee)
-    pure: bool,
 }
 
 impl Gen {
@@ -665,8 +681,9 @@ impl Gen {
     }
 
     // An enum kept in memory (#2654) whose variants' fields are register
-    // scalars or products of them: its register holds a pointer to its
-    // storage, as a product's does.
+    // scalars, enums kept in memory, or products whose own aggregate fields
+    // are such products or enums (tcp's `Option[RstSpec]`, #2873): its
+    // register holds a pointer to its storage, as a product's does.
     fn body_enum_layout_ok(inout self, l: u32) -> bool {
         let node = self.layouts.node(l);
         for k in 0..widen_u64(node.n) {
@@ -681,9 +698,7 @@ impl Gen {
                         // #2657), copied by words like a product.
                         self.body_enum_layout_ok(field.layout)
                     } else {
-                        kind == L_PRODUCT
-                            && self.body_product_layout_ok(field.layout)
-                            && self.body_plain_product(field.ty)
+                        kind == L_PRODUCT && self.body_product_layout_ok(field.layout)
                     }
                 } else {
                     self.body_register(field.ty)
@@ -1012,8 +1027,7 @@ impl Gen {
             ppass: ChunkSeq::new[u64](),
             fails: ChunkSeq::new[u64](),
             plain: true,
-            captures: 0,
-            pure: true
+            captures: 0
         };
         let mut i = f.ha;
         let np = self.program.op(i);
@@ -1030,7 +1044,6 @@ impl Gen {
         h.result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
         let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
-        h.pure = row.tail == 0 && row.n == 0;
         if row.tail != 0 {
             h.plain = false;
         } else {
@@ -2632,9 +2645,12 @@ impl Gen {
         let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut kind = INST_PLANNED;
         let mut extra: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        if i.op == Op::Const || i.op == Op::Unit || i.op == Op::Loop {
+        // An empty tuple `()` is the unit value, as `Codegen::data_into`
+        // makes of a layout with no words (bbr `ack_check`, #2873).
+        let unit = i.op == Op::Unit || (i.op == Op::Tuple && self.program.op(i.a) == 0);
+        if i.op == Op::Const || unit || i.op == Op::Loop {
             if planned == NONE64 {
-                if i.op == Op::Unit || i.op == Op::Loop {
+                if unit || i.op == Op::Loop {
                     kind = INST_ICONST;
                     extra.push(0);
                 } else if i.op != Op::Const {
@@ -2788,9 +2804,18 @@ impl Gen {
                 }
             } else {
                 let res_lane = self.body_lane(i.ty);
-                // An aggregate field is read as its place (`array_field_place`).
-                let place = res_lane == LANE_PRODUCT;
-                if res_lane == 0 || (place && !self.array_field_place(i)) || post != 0 {
+                // An aggregate field is read as its place (`array_field_place`),
+                // and an `in` read of a struct field lends its storage: the
+                // field's address (a foreign handle argument's place,
+                // #2751).
+                let place = res_lane == LANE_PRODUCT && self.array_field_place(i);
+                let lent_field = res_lane == LANE_PRODUCT
+                    && !place
+                    && self.program.op(add(i.a, 2)) == PASS_IN;
+                if res_lane == 0
+                    || (res_lane == LANE_PRODUCT && !place && !lent_field)
+                    || post != 0
+                {
                     return false;
                 }
                 let mut cur_ty = self.body_local_type(in h, k);
@@ -2878,6 +2903,15 @@ impl Gen {
                 extra.push(stride);
                 extra.push(u64_at(in self.fused, add(fused, FUSED_LANE)));
             } else if pat == Pat::Wild {
+                extra.push(NO_LOCAL);
+            } else if pat == Pat::Literal {
+                // A match arm's literal over a scalar binds nothing, as in
+                // Rust `bind_ir` (#2830).
+                let lkind = self.program.op(add(inc(i.a), PAT_LIT_KIND_OFFSET));
+                let vlane = self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, 0))));
+                if lkind == Lit::String || vlane == 0 || vlane > LANE_I128 {
+                    return false;
+                }
                 extra.push(NO_LOCAL);
             } else if pat == Pat::Bind {
                 let k = self.body_local(in h, self.program.op(add(i.a, 4)));
@@ -3116,6 +3150,7 @@ impl Gen {
             if self.body_lane(i.ty) == LANE_PRODUCT
                 && kind != INST_READ
                 && kind != INST_READ_COPY
+                && kind != INST_READ_FIELD
                 && kind != INST_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
@@ -3328,6 +3363,40 @@ impl Gen {
             extra.push(stride);
             extra.push(self.body_kind(elem));
             extra.push(l);
+            return true;
+        }
+        if chunk && n == 3 && label == ops_s.seq_resize {
+            let (stride, lane) = self.body_elem(receiver);
+            let l = self.body_receiver_local(in h, i);
+            if stride == 0 || l == NONE64 {
+                return false;
+            }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let (flags, ty) = self.body_elem_desc(elem, stride, lane);
+            extra.push(SEQ_RESIZE);
+            extra.push(stride);
+            extra.push(flags);
+            extra.push(ty);
+            extra.push(l);
+            return true;
+        }
+        if chunk && n == 2 && label == ops_s.seq_extend {
+            let (stride, lane) = self.body_elem(receiver);
+            let l = self.body_receiver_local(in h, i);
+            let source = default_type(
+                inout self.ctx.types,
+                n32(u64_at(in h.vty, u64_at(in ops, 1)))
+            );
+            let sn = self.ctx.types.node(source);
+            let from_seq = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.chunk_seq;
+            let from_slice = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.slice;
+            if stride == 0 || l == NONE64 || !(from_seq || from_slice) {
+                return false;
+            }
+            extra.push(SEQ_EXTEND);
+            extra.push(stride);
+            extra.push(l);
+            extra.push(if from_seq { 1 } else { 0 });
             return true;
         }
         let get = (slice && label == ops_s.seq_slice_get) || (chunk && label == ops_s.seq_get);
@@ -4053,7 +4122,10 @@ impl Gen {
                 if pool.kind != POOL_SEQ {
                     continue;
                 }
-                if pool.label == self.ops.seq_push {
+                if pool.label == self.ops.seq_push
+                    || pool.label == self.ops.seq_resize
+                    || pool.label == self.ops.seq_extend
+                {
                     uses = uses | RUNTIME_GROWS;
                 } else if pool.label == self.ops.seq_new {
                     uses = uses | RUNTIME_EMPTY_HEADER;
@@ -4061,6 +4133,33 @@ impl Gen {
             }
         }
         uses
+    }
+
+    // `seq_elem_desc` of one-word element `elem` of `stride` bytes on
+    // `lane`: its flags (signedness and integer bits, or an `f64`) and
+    // `ty_code` of its scalar.
+    fn body_elem_desc(in self, elem: u32, stride: u64, lane: u64) -> (u64, u64) {
+        if lane == LANE_F64 {
+            return (ELEM_F64, TY_CODE_F64);
+        }
+        let kind = self.kind_of(elem);
+        let mut flags: u64 = 0;
+        if kind != 0 {
+            if !kind_unsigned(kind) {
+                flags = flags | ELEM_SIGNED;
+            }
+            flags = flags | (kind_bits(kind) << ELEM_BITS_SHIFT);
+        }
+        let ty = if stride == STRIDE_BYTE {
+            TY_CODE_I8
+        } else if stride == STRIDE_HALF {
+            TY_CODE_I16
+        } else if stride == STRIDE_QUARTER {
+            TY_CODE_I32
+        } else {
+            TY_CODE_I64
+        };
+        (flags, ty)
     }
 
     // Whether `t` is a `ChunkSeq[T]` (#2750).
@@ -4203,6 +4302,23 @@ impl Gen {
         add(i, PAT_WILD_WORDS)
     }
 
+    // Whether `f`'s effect row is empty (`register_locals`' pure callee):
+    // the header's effects word after its parameters and result.
+    fn body_pure(inout self, f: FnRow) -> bool {
+        let mut i = f.ha;
+        let np = self.program.op(i);
+        i = inc(i);
+        for k in 0..np {
+            let nproj = self.program.op(add(i, 2));
+            // name, pass, projection count, projections, then type, span
+            // start, span end
+            i = add(add(add(i, 3), nproj), 3);
+        }
+        let effects = n32(self.program.op(inc(i)));
+        let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
+        row.tail == 0 && row.n == 0
+    }
+
     // The locals that keep a home slot on the optimize path as well
     // (`register_locals`): those lent `inout` or `sink` to a call with a
     // non-empty effect row, which may fail or perform an effect and so
@@ -4233,8 +4349,7 @@ impl Gen {
                 let pure = if callee == NONE64 {
                     false
                 } else {
-                    let ch = self.body_header(self.program.function(callee));
-                    ch.pure
+                    self.body_pure(self.program.function(callee))
                 };
                 if pure {
                     continue;
@@ -4541,6 +4656,7 @@ impl Gen {
         let mut graph_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if !self.body_drop_slots(f, in h, inout slots) {
+            self.why = why_of(WHY_DROP_SLOTS, 0);
             return;
         }
         self.drops = slots;
