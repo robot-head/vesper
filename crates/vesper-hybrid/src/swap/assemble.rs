@@ -1,8 +1,8 @@
 // The package assembly of the Vesper driver's package load (#1986): the
-// driver reads the graph itself (modules/driver/src/load.ves, slice 2, the
+// driver reads the graph itself (packages/vesper-driver-passes/src/load.ves, slice 2, the
 // `load` swap) or the Rust loader reads it (`packages::read_for_target`),
 // the driver assembles it with `@vesper/check-names-packages`
-// (modules/driver/src/assemble.ves, which documents the stream), and this
+// (packages/vesper-driver-passes/src/assemble.ves, which documents the stream), and this
 // file reads the result back into `packages::Assembled`.
 
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ use super::parse::parse_words;
 use super::{Registry, Swap, env_off, on, open, stats};
 
 /// The layout version this reader understands (`assembled_format()` in
-/// modules/driver/src/assemble.ves).
+/// packages/vesper-driver-passes/src/assemble.ves).
 const FORMAT: u64 = 1;
 
 /// Package graphs the Vesper driver assembled.
@@ -114,7 +114,7 @@ impl Words<'_> {
 }
 
 /// The graph of `loading`, as the Vesper driver assembled it into `words`
-/// (`assembled_words` of modules/driver/src/assemble.ves): its modules
+/// (`assembled_words` of packages/vesper-driver-passes/src/assemble.ves): its modules
 /// joined in load order like `Loader::assemble`'s, with the qualified
 /// names and the assembler's diagnostics. A graph with parse diagnostics
 /// is `rust`'s, the Rust loader's load, which reports them. A malformed
