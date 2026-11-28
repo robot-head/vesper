@@ -27,6 +27,8 @@ mod aggregate_facts;
 mod check_harness;
 #[path = "../../../tests/common/check_words.rs"]
 mod check_words;
+#[path = "../../../tests/common/foreign_facts.rs"]
+mod foreign_facts;
 #[path = "../../../tests/common/handler_facts.rs"]
 mod handler_facts;
 #[path = "../../../tests/common/ir_words.rs"]
@@ -124,6 +126,10 @@ fn plan_of(world: &vesper::check::World, program: &Program, optimize: bool) -> P
         // What each handler's expression holds (#2657), before the
         // optimize path's enum facts.
         input.extend(handler_facts::facts(world, program));
+        // The foreign operations it calls (#2751), from the library plan
+        // the compile installed.
+        let foreign_target = target().or_else(host_target).unwrap_or_default();
+        input.extend(foreign_facts::facts(world, program, foreign_target));
         if optimize {
             input.extend(aggregate_facts::facts(world, program));
         }
@@ -1299,8 +1305,9 @@ fn vesper_explicit_raises_match() {
 /// element of a local's copy in place. The walk's `index_below` elides the
 /// check of an index it can bound: a literal or a mask by one of the same
 /// block (`fixed`, `masked`) has none from Vesper too, while a local's
-/// constant (`local_const`) stays with the walk, as does a narrow element
-/// (`small`).
+/// constant (`local_const`) stays with the walk. A narrow element (`small`)
+/// is narrowed once for the index and again where it leaves the function,
+/// as the walk does.
 const TABLES: &str = "
 const TABLE: [u64; 4] = [3, 5, 9, 17];
 const FLAGS: [bool; 3] = [true, false, true];
@@ -1408,9 +1415,10 @@ fn vesper_constant_tables_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        // look, look_raise, flag, real, whole, search, in_runs, fixed, masked
-        // and copied, in both builds (and again for the JIT runs off-cross).
-        let min_emitted = if cross() { 20 } else { 40 };
+        // look, look_raise, flag, real, whole, search, in_runs, fixed, masked,
+        // copied and small, in both builds (and again for the JIT runs
+        // off-cross).
+        let min_emitted = if cross() { 22 } else { 44 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} table functions came from Vesper (expected {min_emitted})"
@@ -2974,6 +2982,165 @@ fn vesper_inout_arguments_to_fail_only_callees_match() {
 /// comparisons of a JIT-running host.
 const MIN_FAIL_SRET: u64 = 16;
 
+/// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
+/// passive for the frame, and a foreign operation is a direct call of its
+/// import symbol.
+const FFI_VSYS: &str = r#"sys library Probe (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "probe", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    linear extern type Ctx;
+    fn probe_sum(a: u32, b: u64) -> ForeignVal[u32];
+    fn probe_word(x: u64) -> ForeignVal[u64];
+    fn probe_byte(x: u8) -> ForeignVal[u16];
+    fn probe_signed(x: i64) -> ForeignVal[i32];
+    fn probe_unit(x: u64, f: bool) -> ForeignVal[Unit];
+    fn probe_new() -> ForeignVal[Option[Ctx]];
+    fn probe_use(inout c: Ctx, x: u32) -> ForeignVal[u32];
+    fn probe_peek(in c: Ctx) -> ForeignVal[u64];
+    fn probe_free(sink c: Ctx) -> ForeignVal[Unit];
+}
+"#;
+
+const FFI_SOURCE: &str = "
+fn sum(a: u32, b: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_sum(a, b)
+}
+fn word(x: u64) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_word(x)
+}
+fn small(x: u8) -> u16 eff [Ffi[Probe]] {
+    Probe::probe_byte(x)
+}
+fn signed(y: i64) -> i32 eff [Ffi[Probe]] {
+    Probe::probe_signed(y)
+}
+fn twice(x: u64) -> u64 eff [Ffi[Probe]] {
+    let y = word(x);
+    word(wrapping_add(y, 1))
+}
+fn unit(x: u64) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_unit(x, true);
+    x
+}
+fn use_ctx(inout c: Ctx, x: u32) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_use(inout c, x)
+}
+fn peek(in c: Ctx) -> u64 eff [Ffi[Probe]] {
+    Probe::probe_peek(in c)
+}
+fn main() -> u64 eff [Ffi[Probe]] {
+    let s = sum(1, 2);
+    let t = twice(3);
+    let u = unit(4);
+    let v = small(5);
+    let w = signed(-6);
+    match Probe::probe_new() {
+        Some(c) => {
+            let mut c = c;
+            let k = use_ctx(inout c, s);
+            let p = peek(in c);
+            Probe::probe_free(c);
+            wrapping_add(wrapping_add(t, u), wrapping_add(p, widen_u64(k)))
+        },
+        None => 0,
+    }
+}
+";
+
+fn ffi_abi(target: &str) -> &'static str {
+    match target {
+        "x86_64-unknown-linux-gnu" => "sysv64",
+        "x86_64-pc-windows-msvc" => "win64",
+        "aarch64-apple-darwin" => "darwin64",
+        _ => "aapcs64",
+    }
+}
+
+/// Builds `entry` of a foreign program with its call plan in place.
+fn build_ffi(
+    checked: &vesper::ffi_lowering::ForeignChecked,
+    target: &'static str,
+    optimize: bool,
+) -> Result<Build, String> {
+    checked
+        .with_lowering(Some(target), |w| {
+            vesper::native::object_with_options(w, "main", Some(target), optimize)
+        })
+        .map(|(object, clif)| Build {
+            clif: split_clif(&clif),
+            object,
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn vesper_bodies_with_foreign_calls_match() {
+    big_stack(|| {
+        // Compile the planner and hook first: their own compile would
+        // replace the foreign-call plan the builds below install.
+        vesper();
+        let target = target().unwrap_or("x86_64-unknown-linux-gnu");
+        let vsys = FFI_VSYS
+            .replace("@TARGET@", target)
+            .replace("@ABI@", ffi_abi(target));
+        let mut imports = vesper::ffi_lowering::Imports::new();
+        imports
+            .add(&vsys, vesper::ffi_lowering::Handler::Direct)
+            .expect("the probe library imports");
+        let checked =
+            vesper::ffi_lowering::check_source(FFI_SOURCE, &imports).unwrap_or_else(|e| {
+                panic!(
+                    "the foreign program does not check: {e} {:?}",
+                    e.diagnostics
+                )
+            });
+        let mut total = Diff::default();
+        let before = EMITTED.load(Ordering::Relaxed);
+        for optimize in [true, false] {
+            PLAN.with(|p| *p.borrow_mut() = None);
+            let rust = build_ffi(&checked, target, optimize);
+            let hooked =
+                codegen_swap::with_hooks(hooks(), || build_ffi(&checked, target, optimize));
+            let (r, h) = (rust.expect("rust build"), hooked.expect("hooked build"));
+            let mut d = Diff {
+                worlds: 1,
+                functions: r.clif.len(),
+                ..Diff::default()
+            };
+            for (key, text) in &r.clif {
+                match h.clif.get(key) {
+                    Some(t) if t == text => {}
+                    Some(t) => d
+                        .clif
+                        .push(("ffi".into(), key.clone(), first_difference(text, t))),
+                    None => d.clif.push(("ffi".into(), key.clone(), "missing".into())),
+                }
+            }
+            if r.object != h.object {
+                d.objects.push(format!("ffi (optimize {optimize})"));
+            }
+            total.add(d);
+        }
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "foreign bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_FOREIGN_BODIES,
+            "only {emitted} foreign bodies came from Vesper (expected >= {MIN_FOREIGN_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FFI_SOURCE`'s `sum`, `word`, `small`, `signed`, `unit` (foreign calls of
+/// scalars, narrow results and `bool`s) and `twice` (calls of an `Ffi` function), at both optimizer
+/// settings. The handle calls and `main`'s match stay on the walk.
+const MIN_FOREIGN_BODIES: u64 = 12;
+
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
 const SCALARS_6Y: &str = "
@@ -3141,6 +3308,141 @@ fn vesper_fused_try_get_matches_match() {
     });
 }
 
+/// ChunkSeq values (#2750): a sequence is its header's handle word, read
+/// through `len`, a checked element and `as_slice`, kept in a register or
+/// a home slot as the walk keeps it, passed `in` and `inout`.
+const CHUNK_SEQS: &str = "
+fn count(in s: ChunkSeq[u64]) -> u64 {
+    s.len()
+}
+fn count_plus(in s: ChunkSeq[u8], k: u64) -> u64 {
+    wrapping_add(s.len(), k)
+}
+fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    s[i]
+}
+fn small_at(in s: ChunkSeq[u8], in t: ChunkSeq[u32], i: u64) -> u64 eff [Fail[RuntimeError]] {
+    wrapping_add(widen_u64(s[i]), widen_u64(t[i]))
+}
+fn half_at(in s: ChunkSeq[u16], in z: ChunkSeq[i32], i: u64) -> i64 eff [Fail[RuntimeError]] {
+    wrapping_add(widen_i64(s[i]), widen_i64(z[i]))
+}
+fn float_at(in s: ChunkSeq[f64], i: u64) -> f64 eff [Fail[RuntimeError]] {
+    s[i] * 2.0
+}
+fn slice_len(in xs: Slice[u64]) -> u64 {
+    wrapping_mul(xs.len(), 3)
+}
+fn via_slice(in s: ChunkSeq[u64]) -> u64 {
+    slice_len(in s.as_slice())
+}
+fn inout_len(inout s: ChunkSeq[u64]) -> u64 {
+    s.len()
+}
+fn relay_len(in s: ChunkSeq[u64]) -> u64 {
+    wrapping_add(count(in s), 1)
+}
+fn pass_on(n: u64) -> ChunkSeq[u64] {
+    let t: ChunkSeq[u64] = made(n);
+    t
+}
+fn grow(inout s: ChunkSeq[u64], x: u64) {
+    s.push(x);
+}
+fn grow_twice(inout s: ChunkSeq[u32], x: u32) -> u64 {
+    s.push(x);
+    s.push(x);
+    s.len()
+}
+fn resize_to(inout s: ChunkSeq[u64], n: u64) {
+    if s.len() < n {
+        s.resize(n, 0);
+    }
+}
+fn set_at(inout s: ChunkSeq[u64], i: u64, x: u64) -> bool {
+    s.try_set(i, x)
+}
+fn put_at(inout s: ChunkSeq[u64], i: u64, x: u64) eff [Fail[RuntimeError]] {
+    s.set(i, x);
+}
+fn made(n: u64) -> ChunkSeq[u64] {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s
+}
+fn main() -> i64 {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    w.push(7);
+    w.push(11);
+    let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    b.push(200);
+    b.push(3);
+    let mut q: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    q.push(70000);
+    q.push(5);
+    let mut h: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    h.push(300);
+    h.push(40000);
+    let mut z: ChunkSeq[i32] = ChunkSeq::new[i32]();
+    z.push(-3);
+    z.push(9);
+    let mut f: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    f.push(1.5);
+    f.push(-2.25);
+    grow(inout w, 13);
+    let g = grow_twice(inout q, 6);
+    resize_to(inout w, 6);
+    let ok = set_at(inout w, 4, 99);
+    let lens = count(in w) ^ count_plus(in b, 5) ^ via_slice(in w) ^ inout_len(inout w)
+        ^ relay_len(in w) ^ g ^ (if ok { 1 } else { 0 });
+    let m = pass_on(41);
+    handle Fail[RuntimeError] in {
+        put_at(inout w, 5, 17);
+        let a = word_at(in w, 1) ^ small_at(in b, in q, 0) ^ word_at(in m, 0);
+        let c = half_at(in h, in z, 1);
+        let d = saturating_i64(float_at(in f, 1));
+        let e = word_at(in w, 9);
+        wrapping_i64(a ^ lens ^ word_at(in w, 5)) ^ c ^ d ^ wrapping_i64(e)
+    } with {
+        return value => value,
+        raise(error, resume) => 4242,
+    }
+}
+";
+
+#[test]
+fn vesper_chunk_seq_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CHUNK_SEQS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("chunk_seqs", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "chunk_seqs: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_CHUNK_SEQ_EMITTED / 2
+        } else {
+            MIN_CHUNK_SEQ_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} ChunkSeq functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_CHUNK_SEQ_EMITTED: u64 = 44;
+
 /// Generic function instances (#2715), lent with their types substituted:
 /// type parameters at scalar arguments (`i64`, `u8`, `bool`, `f64`) and at
 /// a plain generic struct, a generic calling a non-generic function, and
@@ -3242,7 +3544,10 @@ const MIN_GENERIC_INSTANCES: u64 = 14;
 /// struct elements, copied out and in; and indexes `index_below` proves in
 /// bounds (a literal, a mask or a remainder by one), which have no check;
 /// and compound element writes, checked where they may overflow (`add_all`,
-/// `signed_down`, `report_add`). A mask wider than the array (`wide_mask`)
+/// `signed_down`, `report_add`). Narrow elements (`[u8; 32]`, `[i8; 4]`,
+/// `[u16; 4]`) are narrowed after each load and before each store, the way
+/// the walk coerces them (`digest_byte`, `digest_mark`, `digest_bump`,
+/// `signed_bytes`, `narrow_sum`). A mask wider than the array (`wide_mask`)
 /// stays with the walk.
 const ARRAYS: &str = "
 fn total(in xs: [u64; 16]) -> u64 {
@@ -3361,6 +3666,45 @@ fn signed_down(n: i64) -> i64 eff [Fail[ArithOverflow]] {
     }
     a[1]
 }
+copy struct Digest {
+    len: u64,
+    hash: [u8; 32]
+}
+fn digest_new(len: u64) -> Digest {
+    Digest { len: len, hash: [0; 32] }
+}
+fn digest_byte(in d: Digest, i: u64) -> u64 {
+    if i < 32 { widen_u64(d.hash[i]) } else { d.len }
+}
+fn digest_mark(inout d: Digest, at: u64, b: u8) {
+    d.hash[at & 31] = b;
+    d.hash[0] = 255;
+}
+fn digest_bump(inout d: Digest, at: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    d.hash[at] += 200;
+}
+fn signed_bytes(i: u64) -> i64 eff [Fail[ArithOverflow]] {
+    let mut a: [i8; 4] = [-3, 4, -5, 6];
+    for j in 0..4 {
+        a[j] -= 100;
+    }
+    if i < 4 { widen_i64(a[i]) } else { 0 }
+}
+fn narrow_sum(in xs: [u16; 4]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..4 {
+        s = wrapping_add(s, widen_u64(xs[i]));
+    }
+    s
+}
+fn digest_run(i: u64) -> u64 {
+    let mut d = digest_new(i);
+    digest_mark(inout d, i, 7);
+    let a = handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { digest_bump(inout d, i); 1 } with { return v => v, raise(x, k) => 5050, } } with { return v => v, raise(x, k) => 5151, };
+    let b = handle Fail[ArithOverflow] in { wrapping_u64(signed_bytes(i)) } with { return v => v, raise(x, k) => 5252, };
+    let hs: [u16; 4] = [1, 65535, 3, 4];
+    wrapping_add(wrapping_add(a, b), wrapping_add(digest_byte(d, i), wrapping_add(digest_byte(d, 0), narrow_sum(hs))))
+}
 fn caught(i: u64) -> u64 {
     let ys: [u64; 4] = [1, 2, 3, 4];
     let a = handle Fail[RuntimeError] in { pick(ys, i) } with { return v => v, raise(e, k) => 4242, };
@@ -3386,6 +3730,7 @@ fn main() -> u64 {
     let xs: [u64; 16] = [7; 16];
     let ys: [u64; 4] = [1, 2, 3, 4];
     let sum = wrapping_add(total(xs), wrapping_add(pick_safe(ys, 2), wrapping_add(fill(3), bump(5))));
+    let sum = wrapping_add(sum, wrapping_add(digest_run(0), wrapping_add(digest_run(3), digest_run(40))));
     wrapping_add(sum, wrapping_add(caught(1), caught(7)))
 }
 ";
@@ -3408,9 +3753,10 @@ fn vesper_array_elements_match() {
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
         // total, pick, pick_safe, fill, put, bump, report_new, report_word,
         // report_set, report_put, reversed, board_new, board_covered,
-        // board_put, board_shift, masked_put, rem_pick, add_all, signed_down
-        // and report_add, at least once in each build.
-        let min_emitted = if cross() { 20 } else { 40 };
+        // board_put, board_shift, masked_put, rem_pick, add_all, signed_down,
+        // report_add, digest_byte, digest_mark, digest_bump, signed_bytes and
+        // narrow_sum, at least once in each build.
+        let min_emitted = if cross() { 25 } else { 50 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} array functions came from Vesper (expected {min_emitted})"
