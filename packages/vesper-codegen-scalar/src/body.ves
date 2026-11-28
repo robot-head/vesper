@@ -124,6 +124,10 @@ pub const INST_ARRAY_WRITE: u64 = 114;
 // The `(index, value)` pair of an element write (`written_pair`), which the
 // walk does not build: its operands are read, and its value is zero.
 pub const INST_PAIR: u64 = 115;
+// The address of an array field of a local (`Codegen::address` of a
+// field path), read only to be indexed: the local, then the offsets of
+// its path's fields.
+pub const INST_PLACE: u64 = 116;
 // `INST_SEQ`'s forms: a header word loaded at an offset (`Str::len`,
 // `Slice::len`); the operand itself (`as_str`); a byte view of a string
 // (`as_bytes`); a checked byte (`byte_at`); a checked slice element
@@ -2087,11 +2091,11 @@ impl Gen {
     ) -> bool {
         let place = self.program.op(i.a);
         let assign = n32(self.program.op(inc(i.a)));
-        let k = self.body_local(in h, place);
-        if k != NONE64 && assign == self.ops.array_assign {
+        if assign == self.ops.array_assign {
             kind = INST_ARRAY_WRITE;
-            return self.body_array_write(in h, i, k, inout ops, inout extra);
+            return self.body_array_write(in h, i, inout ops, inout extra);
         }
+        let k = self.body_local(in h, place);
         if k == NONE64 || !self.body_operand(in h, add(i.a, 2), inout ops) {
             return false;
         }
@@ -2583,7 +2587,9 @@ impl Gen {
                 }
             } else {
                 let res_lane = self.body_lane(i.ty);
-                if res_lane == 0 || res_lane == LANE_PRODUCT || post != 0 {
+                // An aggregate field is read as its place (`array_field_place`).
+                let place = res_lane == LANE_PRODUCT;
+                if res_lane == 0 || (place && !self.array_field_place(i)) || post != 0 {
                     return false;
                 }
                 let mut cur_ty = self.body_local_type(in h, k);
@@ -2628,9 +2634,14 @@ impl Gen {
                 if self.body_kind(i.ty) != 0 && self.body_opaque_products(in h) {
                     return false;
                 }
-                kind = INST_READ_FIELD;
-                extra.push(k);
-                extra.push(res_lane);
+                if place {
+                    kind = INST_PLACE;
+                    extra.push(k);
+                } else {
+                    kind = INST_READ_FIELD;
+                    extra.push(k);
+                    extra.push(res_lane);
+                }
                 extra.push(offs.len());
                 extra.extend(in offs.as_slice());
             }
@@ -2892,6 +2903,8 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_TABLE
                 && kind != INST_PAIR
+                && kind != INST_INDEX
+                && kind != INST_PLACE
             {
                 return false;
             }
@@ -2903,6 +2916,7 @@ impl Gen {
                 && kind != INST_RAISE
                 && kind != INST_INDEX
                 && kind != INST_ARRAY_WRITE
+                && kind != INST_PAIR
             {
                 for k in 0..ops.len() {
                     if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) == LANE_PRODUCT {
