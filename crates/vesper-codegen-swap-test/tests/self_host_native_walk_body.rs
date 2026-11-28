@@ -81,6 +81,9 @@ struct Plan {
 
 thread_local! {
     static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
+    /// The functions emitted from Vesper on this thread: unlike
+    /// `EMITTED`, tests running beside it do not add to it.
+    static EMITTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Functions emitted from Vesper, and functions the Rust walk kept
@@ -209,6 +212,7 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
     match answer {
         HANDLED => {
             EMITTED.fetch_add(1, Ordering::Relaxed);
+            EMITTED_HERE.with(|n| n.set(n.get() + 1));
             if instance.is_some() {
                 INSTANCES.fetch_add(1, Ordering::Relaxed);
             }
@@ -3519,9 +3523,9 @@ fn vesper_seq_drop_slots_match() {
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let checked = vesper::check::check(&parsed.module);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
-        let before = EMITTED.load(Ordering::Relaxed);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
         let total = both("seq_drops", &checked.world, true);
-        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
         eprintln!(
             "seq_drops: {}; {emitted} functions emitted from Vesper",
             total.summary()
@@ -3541,9 +3545,10 @@ fn vesper_seq_drop_slots_match() {
     });
 }
 
-/// `SEQ_DROPS`'s functions emitted from Vesper, both settings, both
-/// comparisons of a JIT-running host.
-const MIN_SEQ_DROPS_EMITTED: u64 = 28;
+/// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host. Most drop fixtures
+/// pass or return sequences, which plain calls take only from #2786.
+const MIN_SEQ_DROPS_EMITTED: u64 = 4;
 
 /// Generic function instances (#2715), lent with their types substituted:
 /// type parameters at scalar arguments (`i64`, `u8`, `bool`, `f64`) and at
