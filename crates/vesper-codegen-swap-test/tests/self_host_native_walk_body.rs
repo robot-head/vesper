@@ -3421,6 +3421,17 @@ fn resize_to(inout s: ChunkSeq[u64], n: u64) {
         s.resize(n, 0);
     }
 }
+fn shrink_to(inout s: ChunkSeq[u8], n: u64) -> u64 {
+    s.resize(n, 7);
+    s.len()
+}
+fn append(inout s: ChunkSeq[u64], in xs: Slice[u64]) {
+    s.extend(in xs);
+}
+fn append_seq(inout s: ChunkSeq[u16], in t: ChunkSeq[u16]) -> u64 {
+    s.extend(in t.as_slice());
+    s.len()
+}
 fn set_at(inout s: ChunkSeq[u64], i: u64, x: u64) -> bool {
     s.try_set(i, x)
 }
@@ -3460,9 +3471,16 @@ fn main() -> i64 {
     grow(inout w, 13);
     let g = grow_twice(inout q, 6);
     resize_to(inout w, 6);
+    let mut sb: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let sl = shrink_to(inout sb, 5) ^ shrink_to(inout sb, 2) ^ shrink_to(inout sb, 9);
+    let mut ws: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    append(inout ws, in w.as_slice());
+    append(inout ws, in w.as_slice());
+    let mut hs: ChunkSeq[u16] = ChunkSeq::new[u16]();
+    let hl = append_seq(inout hs, in h) ^ append_seq(inout hs, in h) ^ ws.len() ^ sl;
     let ok = set_at(inout w, 4, 99);
     let lens = count(in w) ^ count_plus(in b, 5) ^ via_slice(in w) ^ inout_len(inout w)
-        ^ relay_len(in w) ^ g ^ (if ok { 1 } else { 0 });
+        ^ relay_len(in w) ^ g ^ hl ^ (if ok { 1 } else { 0 });
     let m = pass_on(41);
     let mut e = fresh();
     grow(inout e, 3);
@@ -3513,7 +3531,7 @@ fn vesper_chunk_seq_bodies_match() {
 
 /// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
-const MIN_CHUNK_SEQ_EMITTED: u64 = 54;
+const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
 
 /// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls, freed
 /// when bound again and at each return, left empty when moved out; and
@@ -4035,6 +4053,78 @@ fn vesper_array_elements_match() {
     });
 }
 
+/// Unit arms and enums whose payload struct has an enum field (#2873): an
+/// arm `Option::None => ()` builds the empty tuple, which is the unit value
+/// (bbr `ack_check`); an `Option[Spec]` whose `Spec` holds an `Option[u32]`
+/// is kept in memory and copied by words like any other payload (tcp's
+/// `Tcb.pending_rst: Option[RstSpec]`).
+const UNIT_AND_NESTED_ENUMS: &str = "
+copy struct Spec {
+    port: u16,
+    seq: u32,
+    ack: Option[u32]
+}
+fn spec_new(seq: u32, has: bool) -> Option[Spec] {
+    if has {
+        Option::Some(Spec { port: 7, seq: seq, ack: Option::Some(seq) })
+    } else {
+        Option::None
+    }
+}
+fn spec_seq(s: Option[Spec]) -> u64 {
+    match s {
+        Option::Some(x) => widen_u64(x.seq),
+        Option::None => 0,
+    }
+}
+fn spec_or(s: Option[Spec], d: Option[Spec]) -> Option[Spec] {
+    match s {
+        Option::Some(x) => Option::Some(x),
+        Option::None => d,
+    }
+}
+fn unit_arm(x: Option[u64]) -> u64 {
+    let mut n: u64 = 1;
+    match x {
+        Option::Some(v) => {
+            n = v;
+        },
+        Option::None => (),
+    }
+    n
+}
+fn main() -> u64 {
+    let a = wrapping_add(spec_seq(spec_new(5, true)), spec_seq(spec_new(1, false)));
+    let b = spec_seq(spec_or(spec_new(0, false), spec_new(9, true)));
+    wrapping_add(wrapping_add(a, b), wrapping_add(unit_arm(Option::Some(3)), unit_arm(Option::None)))
+}
+";
+
+#[test]
+fn vesper_unit_arms_and_nested_enums_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(UNIT_AND_NESTED_ENUMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("unit and nested enums", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "unit and nested enums: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() { 5 } else { 10 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The sample std driver (crates/vesper-std-driver, #1125) over
 /// @vesper-std/fs, process and env, built from `run` (#2751).
 #[test]
@@ -4060,7 +4150,7 @@ fn vesper_bodies_of_the_std_driver_match() {
 }
 
 /// The std driver's bodies emitted from Vesper, both settings (of 368).
-const MIN_STD_DRIVER_BODIES: u64 = 185;
+const MIN_STD_DRIVER_BODIES: u64 = 198;
 
 /// Match arms of integer, `Bool` and wide literals whose arm `Bind`s bind
 /// nothing (#2830), the shapes of the std driver's `errno_kind`,
