@@ -3155,6 +3155,11 @@ const FFI_VSYS: &str = r#"sys library Probe (
     fn probe_step() -> ForeignVal[Option[Step]];
     fn probe_name(nocapture in name: CStr) -> ForeignVal[u64];
     fn probe_find(nocapture in name: CStr) -> ForeignVal[Option[Step]];
+    fn probe_errno(x: i32) -> ForeignVal[i32] errno;
+    fn probe_errno_word(x: u64) -> ForeignVal[i64] errno;
+    fn probe_open(nocapture in name: CStr, x: i32) -> ForeignVal[i32] errno;
+    fn probe_vary(a: u32, ..., b: u64) -> ForeignVal[u32];
+    fn probe_control(fd: i32, cmd: i32, ..., arg: i64) -> ForeignVal[i32] errno;
 }
 "#;
 
@@ -3231,7 +3236,33 @@ fn find_step(in s: Str) -> Option[Step] eff [Ffi[Probe]] {
         Result::Err(_) => Option::None,
     }
 }
+fn status(x: i32) -> u32 eff [Ffi[Probe]] {
+    let (r, e) = Probe::probe_errno(x);
+    if r < 0 { e } else { 0 }
+}
+fn moved(x: u64) -> i64 eff [Ffi[Probe]] {
+    let (n, e) = Probe::probe_errno_word(x);
+    if e == 4 { -1 } else { n }
+}
+fn opens(in s: Str, x: i32) -> u32 eff [Ffi[Probe]] {
+    match Probe::probe_open(in s.as_bytes(), x) {
+        Result::Ok((fd, e)) => if fd < 0 { e } else { 0 },
+        Result::Err(_) => 7,
+    }
+}
+fn varied(a: u32, b: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_vary(a, b)
+}
+fn controlled(fd: i32, arg: i64) -> i32 eff [Ffi[Probe]] {
+    let (r, e) = Probe::probe_control(fd, 4, arg);
+    if e == 4 { -1 } else { r }
+}
 fn main() -> u64 eff [Ffi[Probe]] {
+    let _va = varied(1, 2);
+    let _ct = controlled(3, 4);
+    let _er = status(3);
+    let _mv = moved(4);
+    let _op = opens(in \"f\", 5);
     let _st = step_once(9);
     let _nm = named(in \"name\");
     let _fs = find_step(in \"step\");
@@ -3273,12 +3304,13 @@ fn ffi_abi(target: &str) -> &'static str {
 /// Builds `entry` of a foreign program with its call plan in place.
 fn build_ffi(
     checked: &vesper::ffi_lowering::ForeignChecked,
+    entry: &str,
     target: &'static str,
     optimize: bool,
 ) -> Result<Build, String> {
     checked
         .with_lowering(Some(target), |w| {
-            vesper::native::object_with_options(w, "main", Some(target), optimize)
+            vesper::native::object_with_options(w, entry, Some(target), optimize)
         })
         .map(|(object, clif)| Build {
             clif: split_clif(&clif),
@@ -3308,12 +3340,26 @@ fn foreign_bodies(vsys: &str, source: &str, label: &str) -> (Diff, u64) {
             e.diagnostics
         )
     });
+    checked_bodies(&checked, "main", label)
+}
+
+/// Builds `checked` from `entry` with and without the body hook at both
+/// optimizer settings: the differences and the bodies that came from
+/// Vesper.
+fn checked_bodies(
+    checked: &vesper::ffi_lowering::ForeignChecked,
+    entry: &str,
+    label: &str,
+) -> (Diff, u64) {
+    vesper();
+    let target = target().unwrap_or("x86_64-unknown-linux-gnu");
     let mut total = Diff::default();
     let before = EMITTED.load(Ordering::Relaxed);
     for optimize in [true, false] {
         PLAN.with(|p| *p.borrow_mut() = None);
-        let rust = build_ffi(&checked, target, optimize);
-        let hooked = codegen_swap::with_hooks(hooks(), || build_ffi(&checked, target, optimize));
+        let rust = build_ffi(checked, entry, target, optimize);
+        let hooked =
+            codegen_swap::with_hooks(hooks(), || build_ffi(checked, entry, target, optimize));
         let (r, h) = (rust.expect("rust build"), hooked.expect("hooked build"));
         let mut d = Diff {
             worlds: 1,
@@ -3423,8 +3469,10 @@ const MIN_FNPTRS_BODIES: u64 = 14;
 /// function), `blen`, `blen_text`, `words` and `fill` (slices) and
 /// `opened` (a nullable handle result), `stepped` (a call through a C
 /// function pointer) and `named` and `find_step` (C string arguments, a
-/// refusable call's `Result`), at both optimizer settings.
-const MIN_FOREIGN_BODIES: u64 = 34;
+/// refusable call's `Result`) and `status`, `moved` and `opens` (`errno`
+/// imports' `(value, code)` pairs, one refusable) and `varied` and
+/// `controlled` (variadic calls), at both optimizer settings.
+const MIN_FOREIGN_BODIES: u64 = 44;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
@@ -4251,6 +4299,187 @@ fn vesper_unit_arms_and_nested_enums_match() {
         assert!(
             emitted >= min_emitted,
             "only {emitted} functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `String` building in the body hook (#2653): an empty literal in a
+/// local's storage, `reserve` on it (through the sequence runtime when it
+/// grows), and the string returned through the result pointer, as the
+/// prelude's `String::with_capacity`.
+const STR_BUILD: &str = "
+fn with_room(n: u64) -> String {
+    let mut s = \"\";
+    s.reserve(n);
+    s
+}
+fn reserved(n: u64) -> u64 {
+    let s = with_room(n);
+    s.len()
+}
+fn main() -> i64 {
+    let a = with_room(4);
+    let b = with_room(100);
+    wrapping_i64(a.len() ^ reserved(7) ^ b.len())
+}
+";
+
+#[test]
+fn vesper_string_building_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STR_BUILD);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("str_build", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "str_build: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_STR_BUILD_EMITTED / 2
+        } else {
+            MIN_STR_BUILD_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} string building functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The sample std driver (crates/vesper-std-driver, #1125) over
+/// @vesper-std/fs, process and env, built from `run` (#2751).
+#[test]
+fn vesper_bodies_of_the_std_driver_match() {
+    big_stack(|| {
+        vesper();
+        let checked = vesper_codegen_swap_test::foreign_package(
+            &check_harness::repo(),
+            "crates/vesper-std-driver/vesper",
+        );
+        let (total, emitted) = checked_bodies(&checked, "run", "stddriver");
+        eprintln!(
+            "std driver bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_STD_DRIVER_BODIES,
+            "only {emitted} std driver bodies came from Vesper (expected >= {MIN_STD_DRIVER_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `STR_BUILD`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_STR_BUILD_EMITTED: u64 = 4;
+
+/// The std driver's bodies emitted from Vesper, both settings (of 368).
+const MIN_STD_DRIVER_BODIES: u64 = 198;
+
+/// Match arms of integer, `Bool` and wide literals whose arm `Bind`s bind
+/// nothing (#2830), the shapes of the std driver's `errno_kind`,
+/// `open_flags` and `stat_word`.
+const LITERAL_ARMS: &str = "
+const OS: u64 = 1;
+const O_WRONLY: i32 = 1;
+const O_CREAT: i32 = 64;
+const O_EXCL: i32 = 128;
+const O_APPEND: i32 = 1024;
+const O_CLOEXEC: i32 = 524288;
+struct Pair {
+    a: u64,
+    b: u64,
+}
+fn errno_kind(e: u32) -> u32 {
+    if OS == 3 {
+        return match e {
+            2 => 1,
+            5 => 2,
+            _ => 13,
+        };
+    }
+    match e {
+        2 => 3,
+        13 => 4,
+        _ => 9,
+    }
+}
+fn open_flags(mode: u32) -> i32 {
+    let f = match mode {
+        0 => 0,
+        1 => O_WRONLY | O_CREAT,
+        2 => O_WRONLY | O_CREAT | O_EXCL,
+        _ => O_WRONLY | O_APPEND | O_CREAT,
+    };
+    f | O_CLOEXEC
+}
+fn pair_word(in p: Pair, i: u64) -> u64 {
+    match i {
+        0 => p.a,
+        1 => p.b,
+        _ => 0,
+    }
+}
+fn byte_class(b: u8) -> i64 {
+    match b {
+        95 => 1,
+        48 => 2,
+        _ => 0,
+    }
+}
+fn flag_word(c: bool) -> i64 {
+    match c {
+        true => 5,
+        false => 7,
+    }
+}
+fn wide_class(x: i128) -> i64 {
+    match x {
+        0 => 1,
+        7 => 2,
+        _ => 3,
+    }
+}
+fn main() -> i64 {
+    let p = Pair { a: 3, b: 4 };
+    let k: u32 = errno_kind(2) ^ errno_kind(13) ^ errno_kind(40);
+    let f: i32 = open_flags(0) ^ open_flags(2) ^ open_flags(9);
+    let w: u64 = pair_word(in p, 1) ^ pair_word(in p, 5);
+    let c: i64 = byte_class(95) ^ byte_class(1) ^ flag_word(true) ^ wide_class(widen_i128(7));
+    widen_i64(k) ^ widen_i64(f) ^ wrapping_i64(w) ^ c
+}
+";
+
+#[test]
+fn vesper_literal_match_arms_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LITERAL_ARMS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("literal_arms", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "literal_arms: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // 50 with the literal arm binds, 24 without them (#2830).
+        let min_emitted = if cross() { 24 } else { 48 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} literal-arm functions came from Vesper (expected {min_emitted})"
         );
         assert!(total.is_clean(), "{}", total.summary());
     });
