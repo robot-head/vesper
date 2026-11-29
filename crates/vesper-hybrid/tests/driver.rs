@@ -680,6 +680,43 @@ fn compile_commands_run_in_the_vesper_driver() {
     assert_eq!(passes(&["fmt", "--help"]), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn native_driver_writes_the_published_object_and_reports_write_errors() {
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-published-object-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let source = scratch.join("main.ves");
+    let output = scratch.join("main.o");
+    std::fs::write(&source, "fn main() -> i64 { 42 }").unwrap();
+
+    let emit = |path: &Path| {
+        Command::new(hybrid())
+            .env("VESPER_HYBRID_DRIVER_NATIVE", "1")
+            .env("VESPER_HYBRID_STATS", "1")
+            .args(["emit", "--emit", "object", "-o"])
+            .arg(path)
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    let written = emit(&output);
+    let stderr = String::from_utf8_lossy(&written.stderr);
+    assert!(written.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("driver built 1 native objects with @vesper/native-lib"),
+        "{stderr}"
+    );
+    let bytes = std::fs::read(output).unwrap();
+    assert!(object::File::parse(bytes.as_slice()).is_ok());
+
+    let failed = emit(&scratch);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{stderr}");
+    assert!(stderr.contains("Is a directory"), "{stderr}");
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
 /// Help, the version banner, no arguments and an unknown command: the
 /// driver's help path and the commands it hands back to the Rust CLI.
 #[test]
@@ -1041,7 +1078,7 @@ fn ebpf_build_matches_the_rust_pass() {
                 .collect();
             cases.push((copy.clone(), name, false));
         }
-        // Truncated sources: parse and check errors stay Rust's.
+        // Truncated sources exercise the parse and check diagnostic text.
         for cut in [text.len() / 3, text.len() / 2, text.len() * 9 / 10] {
             let mut cut = cut;
             while !text.is_char_boundary(cut) {
@@ -1052,6 +1089,15 @@ fn ebpf_build_matches_the_rust_pass() {
             cases.push((t, "main".into(), false));
         }
     }
+    let unbounded = scratch.join("unbounded.ves");
+    std::fs::write(
+        &unbounded,
+        "copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect }
+         fn spin(i: u32) -> u32 { if i == 4294967295 { i } else { spin(wrapping_add(i, 0)) } }
+         fn main() -> XdpAction { if spin(0) == 0 { XdpAction::Pass } else { XdpAction::Drop } }",
+    )
+    .unwrap();
+    cases.push((unbounded, "main".into(), false));
     let mut corpus = vec![];
     for dir in ["bootstrap/corpus", "examples", "tests/fixtures"] {
         ves_files(&root.join(dir), &mut corpus);

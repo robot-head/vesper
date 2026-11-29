@@ -196,8 +196,14 @@ fn stage2_wasm_uses_the_projected_integer_width() {
         let source = r#"
 copy struct Point { n: u8 }
 trait Score { type Out: mod copy; fn score(in self) -> Self::Out; }
-impl Score for Point { type Out = u8; fn score(in self) -> u8 { self.n } }
-model Wide: Score for Point { type Out = u64; fn score(in self) -> u64 { self.n :> u64 } }
+impl Score for Point { type Out = u8; fn score(in self) -> Self::Out { self.n } }
+model Wide: Score for Point {
+    type Out = u64;
+    fn score(in self) -> [Self as Score]::Out {
+        let value: Self::Out = 255 +% 3;
+        value
+    }
+}
 fn answer() -> [Point as Score]::Out { 255 +% 3 }
 fn main() -> u64 {
     let narrow: Point::Out = answer();
@@ -205,13 +211,61 @@ fn main() -> u64 {
         let v: [Point as Score]::Out = 255 +% 3;
         v
     };
-    if wide == 258 { (narrow :> u64) +% 40u64 } else { wide }
+    let point = Point { n: 42 };
+    let method = with model Wide { point.score() };
+    if wide == 258 && method == 258 && narrow == 2 { point.score() :> u64 } else { method }
 }"#;
         let component = build(&compiler, &dir, "associated-type-width", source).unwrap();
         assert_eq!(
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+    });
+}
+
+#[test]
+fn stage2_expands_transparent_type_aliases() {
+    with_large_stack(|| {
+        let dir = fresh("transparent-type-aliases");
+        let compiler = stage_a(&dir);
+        let source = r#"
+use self::types::Counts;
+type Answer = Counts[u64];
+fn identity[Answer: copy](in n: Answer) -> Answer { n }
+copy struct Point { value: u64 }
+type PointAlias = Point;
+trait Score { fn score(in self) -> u64; }
+impl Score for PointAlias { fn score(in self) -> u64 { self.value } }
+fn main() -> u64 {
+    let pair: Answer = (20, 22);
+    let (a, b) = pair;
+    let point = Point { value: identity(a) +% b };
+    point.score()
+}"#;
+        let package = dir.join("wrap");
+        write_probe(&package, &manifest("type-aliases"), source);
+        std::fs::write(
+            package.join("src/types.ves"),
+            "type Word = u64; pub type Counts[T] = (T, Word);",
+        )
+        .unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        for (label, source) in [
+            ("cycle", "type A = B; type B = A; fn main() -> u64 { 42 }"),
+            ("wrong-arity", "type A[T] = T; fn main() -> A { 42 }"),
+            (
+                "duplicate-parameter",
+                "type A[T, T] = T; fn main() -> u64 { 42 }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E0221"), "{label}: {error}");
+        }
     });
 }
 
