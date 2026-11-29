@@ -41,6 +41,7 @@ pub const E_TRY: u64 = 23;
 pub const E_CLOSURE: u64 = 24;
 pub const E_ARRAY_WRITE: u64 = 25;
 pub const E_WIDE_INT: u64 = 26;
+pub const E_BYTE_STRING: u64 = 27;
 pub const E_INDEX: u64 = 40;
 
 // Literal pattern kinds (`LIT_*` in exprs.ves).
@@ -50,6 +51,8 @@ pub const LIT_BOOL: u64 = 2;
 pub const LIT_WIDE_INT: u64 = 3;
 pub const LIT_TYPED_INT: u64 = 4;
 pub const LIT_STRING: u64 = 5;
+pub const LIT_TYPED_FLOAT: u64 = 6;
+pub const LIT_BYTE_STRING: u64 = 7;
 
 const U_CONVERT: u64 = 4;
 
@@ -92,6 +95,9 @@ fn binary_code(op: &str) -> u64 {
         "*%" => 21,
         "<<%" => 22,
         ">>%" => 23,
+        "+|" => 24,
+        "-|" => 25,
+        "*|" => 26,
         _ => 0,
     }
 }
@@ -139,6 +145,16 @@ fn encode_pattern(e: &mut Enc, p: &Pattern, out: &mut Vec<u64>) {
             out.extend([4, s, t]);
             if let Some(kind) = p.integer_kind {
                 out.extend([LIT_TYPED_INT, e.name(kind.name())]);
+                let (negative, magnitude) = match l {
+                    Literal::Int(n) => (*n < 0, n.unsigned_abs()),
+                    Literal::WideInt(n) => (false, *n),
+                    _ => unreachable!("typed integer pattern"),
+                };
+                out.extend(wide_words(negative, magnitude));
+                return;
+            }
+            if let Some(kind) = p.float_kind {
+                out.extend([LIT_TYPED_FLOAT, e.name(kind.name())]);
                 return;
             }
             // The literal's type (`literal_type`), for `bind_mode`. An
@@ -150,6 +166,7 @@ fn encode_pattern(e: &mut Enc, p: &Pattern, out: &mut Vec<u64>) {
                 Literal::Bool(_) => LIT_BOOL,
                 Literal::Int(_) | Literal::WideInt(_) => LIT_WIDE_INT,
                 Literal::String(_) => LIT_STRING,
+                Literal::ByteString(_) => LIT_BYTE_STRING,
             });
             if let Literal::Int(n) = l
                 && fits_literal(*n)
@@ -296,6 +313,7 @@ fn encode_expr(w: &Src, e: &mut Enc, x: &Expr, out: &mut Vec<u64>) {
         ExprKind::Literal(Literal::Float(_)) => out.extend([E_FLOAT, s, t]),
         ExprKind::Literal(Literal::Bool(b)) => out.extend([E_BOOL, s, t, *b as u64]),
         ExprKind::Literal(Literal::String(_)) => out.extend([E_STRING, s, t]),
+        ExprKind::Literal(Literal::ByteString(_)) => out.extend([E_BYTE_STRING, s, t]),
         ExprKind::Name(n) => {
             out.extend([E_NAME, s, t]);
             name_words(e, n, out);

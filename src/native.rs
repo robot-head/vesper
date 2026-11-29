@@ -4418,10 +4418,19 @@ impl<M: Module> Codegen<'_, '_, M> {
         // optimize path (`aggregates::plain_data`).
         // A `fail_only` callee (#2873) takes the storage first and its
         // failure record last.
+        // A result that is not plain data (#2962) takes zeroed storage
+        // (`ZEROED_CALL`), as `call_function_into` allocates it.
         let sret_result = self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
-            && aggregates::plain_data(self.world, &result_type);
+            // A `String` result stays with the walk, which frees it as a
+            // string temporary.
+            && !crate::strings::is_string_type(&result_type);
+        let zeroed = if sret_result && !aggregates::plain_data(self.world, &result_type) {
+            crate::codegen_swap::body::ZEROED_CALL
+        } else {
+            0
+        };
         // A struct or enum passed `in` by value (#2841, such as the
         // `Option[T]` that `Option::unwrap_or` hands on to the free
         // `unwrap_or` when the inliner keeps the call): the call passes the
@@ -4471,13 +4480,16 @@ impl<M: Module> Codegen<'_, '_, M> {
         Some(if words_result {
             id | crate::codegen_swap::body::WORDS_CALL
         } else if sret_result && !fails {
-            id | crate::codegen_swap::body::SRET_CALL
+            id | crate::codegen_swap::body::SRET_CALL | zeroed
         } else if sret_result && abi.status {
             id | crate::codegen_swap::body::SRET_CALL
                 | crate::codegen_swap::body::FAIL_CALL
                 | crate::codegen_swap::body::STATUS_CALL
+                | zeroed
         } else if sret_result {
-            id | crate::codegen_swap::body::SRET_CALL | crate::codegen_swap::body::FAIL_CALL
+            id | crate::codegen_swap::body::SRET_CALL
+                | crate::codegen_swap::body::FAIL_CALL
+                | zeroed
         } else if !fails {
             id
         } else if abi.status {
@@ -6774,6 +6786,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     let literal = self.string(s)?;
                     self.equal(value, literal, ty)?
                 }
+                Literal::ByteString(_) => return Err("byte string pattern".into()),
             },
             PatternKind::Tuple(ps) => {
                 let layout = Layout::of(self.world, ty)?;
@@ -7810,6 +7823,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 Literal::Float(n) => self.b.ins().f64const(*n),
                 Literal::Bool(b) => self.b.ins().iconst(types::I64, i64::from(*b)),
                 Literal::String(s) => self.string(s)?,
+                Literal::ByteString(s) => self.byte_string_literal(s)?,
             },
             ExprKind::Name(n) if self.split_of(n).is_some() => self.split_read(n, &[], None)?,
             ExprKind::Name(n) => {
@@ -8041,6 +8055,15 @@ impl<M: Module> Codegen<'_, '_, M> {
                 let op = crate::numeric::wrapping_operator(op).unwrap_or(op);
                 let value = self.binary(op, av, bv, false)?;
                 self.coerce(value, Some(&self.ty(e)))
+            }
+            ExprKind::Binary(op, a, b)
+                if let Some(base) = crate::numeric::saturating_operator(op) =>
+            {
+                let kind = crate::numeric::IntegerKind::from_type(&self.ty(a))
+                    .ok_or("native saturating operator on a non-integer value")?;
+                let av = self.expr(a)?;
+                let bv = self.expr(b)?;
+                self.saturating_arithmetic(base, kind, av, bv)?
             }
             ExprKind::Binary(op, a, b) if op == "&&" || op == "||" => {
                 let lit = Expr {
@@ -9080,10 +9103,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         let (conversion, to) =
             crate::numeric::conversion(name).ok_or("unknown native conversion")?;
         let from = from.ok_or("native conversion of a non-integer value")?;
-        if from.wide() || to.wide() {
-            return self.wide_convert(conversion, from, to, v, span);
-        }
         match conversion {
+            Conversion::Saturating => Ok(self.saturating_convert(from, to, v)),
+            _ if from.wide() || to.wide() => self.wide_convert(conversion, from, to, v, span),
             Conversion::Widen => Ok(v),
             Conversion::Wrapping => Ok(self.coerce(v, Some(&to.ty()))),
             Conversion::Narrow => {
@@ -9165,13 +9187,26 @@ impl<M: Module> Codegen<'_, '_, M> {
         a: ir::Value,
         b: ir::Value,
     ) -> Result<ir::Value, String> {
-        use crate::numeric::IntegerKind as K;
         if kind.wide() {
             return self.wide_checked(op, kind, a, b);
         }
+        if let Some(overflow) = self.arithmetic_overflow(op, kind, a, b) {
+            self.check_overflow(overflow)?;
+        }
+        self.binary(op, a, b, kind.unsigned())
+    }
+
+    fn arithmetic_overflow(
+        &mut self,
+        op: &str,
+        kind: crate::numeric::IntegerKind,
+        a: ir::Value,
+        b: ir::Value,
+    ) -> Option<ir::Value> {
+        use crate::numeric::IntegerKind as K;
         // SH4 swap point (#1280): the `scalar` hook may emit the test.
         let swapped = self.swap_overflow(op, kind, a, b);
-        let overflow = match (op, kind) {
+        match (op, kind) {
             _ if swapped.is_some() => swapped,
             ("+" | "-" | "*", K::I8 | K::I16 | K::I32) => {
                 // Exact in 64 bits; overflow iff the result leaves the kind.
@@ -9243,12 +9278,77 @@ impl<M: Module> Codegen<'_, '_, M> {
                 Some(self.b.ins().band(min, minus_one))
             }
             _ => None,
-        };
-        if let Some(overflow) = overflow {
-            self.check_overflow(overflow)?;
         }
-        self.binary(op, a, b, kind.unsigned())
     }
+
+    fn saturating_arithmetic(
+        &mut self,
+        op: &str,
+        kind: crate::numeric::IntegerKind,
+        a: ir::Value,
+        b: ir::Value,
+    ) -> Result<ir::Value, String> {
+        let (overflow, product) = if kind.wide() {
+            self.wide_arithmetic_overflow(op, kind, a, b)
+        } else {
+            (self.arithmetic_overflow(op, kind, a, b), None)
+        };
+        let value = match product {
+            Some(product) => product,
+            None => self.binary(op, a, b, kind.unsigned())?,
+        };
+        let Some(overflow) = overflow else {
+            return Ok(value);
+        };
+        let bound = if kind.unsigned() {
+            let bits = if op == "-" {
+                0
+            } else {
+                kind.max_u128() as i128
+            };
+            self.saturation_bound(kind, bits)
+        } else {
+            let sign_operand = if op == "*" {
+                self.b.ins().bxor(a, b)
+            } else {
+                a
+            };
+            let negative = if kind.wide() {
+                self.wide_negative(sign_operand)
+            } else {
+                self.b
+                    .ins()
+                    .icmp_imm(IntCC::SignedLessThan, sign_operand, 0)
+            };
+            let min = self.saturation_bound(kind, kind.min());
+            let max = self.saturation_bound(kind, kind.max());
+            self.select_integer(negative, min, max)
+        };
+        Ok(self.select_integer(overflow, bound, value))
+    }
+
+    fn select_integer(&mut self, condition: ir::Value, yes: ir::Value, no: ir::Value) -> ir::Value {
+        if self.b.func.dfg.value_type(yes) == types::I128 {
+            // Cranelift may turn a wide select into a wide min or max, which
+            // the backend cannot lower. Select the two words separately.
+            let (yes_low, yes_high) = self.b.ins().isplit(yes);
+            let (no_low, no_high) = self.b.ins().isplit(no);
+            let low = self.b.ins().select(condition, yes_low, no_low);
+            let high = self.b.ins().select(condition, yes_high, no_high);
+            self.b.ins().iconcat(low, high)
+        } else {
+            self.b.ins().select(condition, yes, no)
+        }
+    }
+
+    fn saturation_bound(&mut self, kind: crate::numeric::IntegerKind, bits: i128) -> ir::Value {
+        if kind.wide() {
+            self.wide_const(bits)
+        } else {
+            self.b.ins().iconst(types::I64, bits as i64)
+        }
+    }
+
     /// After a call to a `fail_only` function, raise its recorded failure
     /// through the capability selected for that effect instance.
     /// `tag` is the record's status word, or the status register of a
