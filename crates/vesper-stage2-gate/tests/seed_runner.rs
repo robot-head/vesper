@@ -308,6 +308,28 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                  fn main() -> i64 { region a { region r { let x = a.box(1); read(x) } } }",
                 "E0792: expected RegionBox",
             ),
+            (
+                "region-affine-move",
+                "affine struct A { v: i64 }
+                 fn main() -> i64 { region r {
+                     let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(b); v
+                 } }",
+                "E0303: use of moved place 'b'",
+            ),
+            (
+                "region-linear-rewind",
+                "linear struct T { v: i64 }
+                 fn main() -> i64 { region r {
+                     let b = r.box(T { v: 1 }); let m = r.checkpoint();
+                     r.rewind(m); let T { v } = r.take(b); v
+                 } }",
+                "E0795: cannot rewind while the linear region payload 'b' is live",
+            ),
+            (
+                "region-watermark-leak",
+                "fn main() -> i64 { region r { let m = r.checkpoint(); 1 } }",
+                "E0302: linear value 'm' must be consumed exactly once",
+            ),
         ] {
             let error = build(&a, &dir, name, src).expect_err("Stage 2 rejects the region program");
             assert!(error.contains(expected), "{name}: {error}");
