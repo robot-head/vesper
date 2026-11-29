@@ -506,13 +506,26 @@ pub const STAGE2_CRANELIFT_PACKAGES: &[(&str, &str, &str, &str)] = &[
 /// @vesper/driver-engines (#1996):
 /// `vesper lsp` there is refused, prints its refusal to WASI stderr (#2507),
 /// and exits with [`DRIVER_REFUSAL_EXIT`].
-pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[(
-    "driver-commands",
-    "@vesper/driver-commands",
-    "packages/vesper-driver-commands",
-    "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
-    DRIVER_REFUSAL_EXIT,
-)];
+pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[
+    (
+        "driver-commands",
+        "@vesper/driver-commands",
+        "packages/vesper-driver-commands",
+        "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
+        DRIVER_REFUSAL_EXIT,
+    ),
+    (
+        "tempest",
+        "@vesper-test/tempest",
+        "packages/vesper-tempest",
+        "use @vesper-test/tempest::nemesis::{GrudgeTopology, link_allowed};\npub fn main() -> u64 { if link_allowed(GrudgeTopology::Bisect, 4, 0, 1) && !link_allowed(GrudgeTopology::Bisect, 4, 0, 3) { TEMPEST_PROBE_EXIT } else { 0 } }\nconst TEMPEST_PROBE_EXIT: u64 = 7;\n",
+        TEMPEST_PROBE_EXIT,
+    ),
+];
+
+/// The exit code of the @vesper-test/tempest probe: Bisect on four nodes
+/// links 0 to 1 and cuts 0 from 3.
+pub const TEMPEST_PROBE_EXIT: u64 = 7;
 
 /// The exit code of @vesper/driver-commands when a command is refused on
 /// wasm32-wasip2 and printed cleanly to stderr (#2507).
@@ -542,7 +555,11 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cli-commands",
-        "the commands that run in Vesper end to end (`vesper fmt`, #2906), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and natively inside the Rust-free `vesper` (vesper-cli)",
+        "the commands that run in Vesper end to end (`vesper fmt`, `vesper graph` and `vesper proof-audit`, #2906), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and natively inside the Rust-free `vesper` (vesper-cli)",
+    ),
+    (
+        "vesper-cli-engine-commands",
+        "the commands whose option parsing is Vesper but whose engines are still Rust's (`vesper lint`, `forge`, `doc`, `test`, #2921), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and inside the Rust-free `vesper` (vesper-cli) over its @vesper/driver-engines override",
     ),
     (
         "vesper-driver-engines",
@@ -557,8 +574,12 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper build --lib`'s interface and binding from Stage 2's front end (#2270) as a native executable beside the Rust CLI (tests/self_host_codegen_export.rs); Stage 2 builds it inside @vesper/port-builder (//:vesper-port-builder.wasm, #2666)",
     ),
     (
+        "vesper-driver-front",
+        "the front of the compile commands' pass sequence over its host seam (src/host.ves, #2922): @vesper/driver-passes builds on it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it inside @vesper/cli once the cli replaces the host module (stage2-override)",
+    ),
+    (
         "vesper-driver-passes",
-        "the compile commands' pass sequence over its host seam (src/host.ves, #2919): the hybrid's driver module (crates/vesper-hybrid/modules/driver) is a thin wrapper over it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it once @vesper/cli replaces the host module",
+        "the compile commands' backends after @vesper/driver-front's host seam (#2919, #2922): the hybrid's driver module (crates/vesper-hybrid/modules/driver) is a thin wrapper over it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it once @vesper/cli replaces the host module",
     ),
     (
         "vesper-cli",

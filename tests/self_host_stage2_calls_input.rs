@@ -95,7 +95,7 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 116;
+const MIN_SAME_FUNCTIONS: usize = 117;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -621,8 +621,14 @@ pub fn first(v: u8) -> u8 {
     let mut a: [u8; 2] = [0, 0];
     a.set(0, v);
     a[0]
+}
+pub fn wide(v: u128) -> u128 {
+    let mut a: [(u128, u128); 2] = [(v, v), (v, v)];
+    a.set(0, (1, 2));
+    let (x, _) = a[0];
+    x
 }",
-        &["put", "first"],
+        &["put", "first", "wide"],
     ),
 ];
 
@@ -1027,6 +1033,16 @@ const ELEMENT_VIEW_LIBRARIES: &[(&str, &str, bool)] = &[
     (
         "mut_view",
         "pub fn bump(i: u64) -> u64 { let mut v = ChunkSeq::new[u64](); v.push(i); match v.try_get_mut(0) { Option::Some(x) => { x = wrapping_add(x, 1); }, Option::None => {} } v.len() }",
+        true,
+    ),
+    (
+        "checked_copy_read",
+        "pub fn at(i: u64) -> u64 { let mut v = ChunkSeq::new[u64](); v.push(i); v[?0] ?? 0 }",
+        false,
+    ),
+    (
+        "checked_write",
+        "pub fn bump(i: u64) -> bool { let mut v = ChunkSeq::new[u64](); v.push(i); v[?0] = 9u64 }",
         true,
     ),
 ];

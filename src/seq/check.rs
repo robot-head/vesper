@@ -255,7 +255,7 @@ impl Checker<'_> {
         // `inout` argument of a call does.
         for (place, _) in &places {
             if let Some(binding) = env.bindings.get_mut(&place.root) {
-                binding.mutation = std::sync::Arc::new(());
+                binding.mutation = super::mutation_stamp();
                 binding.integer = None;
                 binding.nonzero = false;
             }
@@ -310,7 +310,23 @@ impl Checker<'_> {
                 base_ty = slice_of(Type::named("u8"));
             }
         }
+        let checked = matches!(method, CHECKED_INDEX | CHECKED_INDEX_MUT);
+        if checked && base_ty == Type::Infer && Place::from_expr(base).is_none() {
+            base_ty = self.receiver_type(base, env);
+        }
         if !is_seq_or_slice(&base_ty) {
+            if checked {
+                self.error(
+                    "E1525",
+                    "checked indexing requires a ChunkSeq or Slice",
+                    span,
+                );
+                self.expr(base, env, Usage::Borrow(Pass::In));
+                for arg in args {
+                    self.expr(&arg.expr, env, Usage::Own);
+                }
+                return Some(Type::Infer);
+            }
             return None;
         }
         let elem_ty = elem(&base_ty).cloned().unwrap_or(Type::Infer);
@@ -398,7 +414,7 @@ impl Checker<'_> {
         } else {
             None
         };
-        if method == "try_get_mut" && element_view.is_none() {
+        if matches!(method, "try_get_mut" | CHECKED_INDEX_MUT) && element_view.is_none() {
             self.error(
                 "E1522",
                 "'try_get_mut' lends an element in place: write it as the scrutinee of a match (`match s.try_get_mut(i) { Some(x) => .., None => .. }`)",
@@ -536,8 +552,12 @@ impl Checker<'_> {
                 }
                 self.slice_args
                     .insert((a.expr.span.start, a.expr.span.end), Pass::In);
-                let t = self.expr(&a.expr, env, Usage::Borrow(Pass::In));
-                self.expect_type(&slice_of(elem_ty.clone()), &t, a.expr.span.clone());
+                self.expr_expected(
+                    &a.expr,
+                    env,
+                    Usage::Borrow(Pass::In),
+                    &slice_of(elem_ty.clone()),
+                );
                 // `eq` only reads, so it may compare two views of one sequence.
                 // Distinct field paths are disjoint, as for call arguments.
                 if let (true, Some(src), Some(dst)) = (
@@ -659,8 +679,8 @@ impl Checker<'_> {
             return None;
         };
         let pass = match method.as_str() {
-            "try_get" => Pass::In,
-            "try_get_mut" => Pass::Inout,
+            "try_get" | CHECKED_INDEX => Pass::In,
+            "try_get_mut" | CHECKED_INDEX_MUT => Pass::Inout,
             _ => return None,
         };
         if args.len() != 1 {
@@ -733,7 +753,7 @@ impl Checker<'_> {
             let t = self.place(&p, env, Usage::Borrow(Pass::Inout), base.span.clone());
             self.types.insert((base.span.start, base.span.end), t);
             if let Some(b) = env.bindings.get_mut(&p.root) {
-                b.mutation = std::sync::Arc::new(());
+                b.mutation = super::mutation_stamp();
             }
         } else {
             self.expr(base, env, Usage::Borrow(Pass::In));
