@@ -108,7 +108,7 @@ fn tuple(items: &[String]) -> String {
 #[test]
 fn binary_operators_agree_on_every_kind_at_boundaries() {
     type Reference = fn(IntegerKind, i128, i128) -> Result<i128, ArithFailure>;
-    let operators: [(&str, Reference); 13] = [
+    let operators: [(&str, Reference); 16] = [
         ("a + b", |k, a, b| k.checked("+", a, b)),
         ("a - b", |k, a, b| k.checked("-", a, b)),
         ("a * b", |k, a, b| k.checked("*", a, b)),
@@ -120,6 +120,9 @@ fn binary_operators_agree_on_every_kind_at_boundaries() {
         ("wrapping_add(a, b)", |k, a, b| Ok(k.wrapping("+", a, b))),
         ("wrapping_sub(a, b)", |k, a, b| Ok(k.wrapping("-", a, b))),
         ("wrapping_mul(a, b)", |k, a, b| Ok(k.wrapping("*", a, b))),
+        ("a +% b", |k, a, b| Ok(k.wrapping("+", a, b))),
+        ("a -% b", |k, a, b| Ok(k.wrapping("-", a, b))),
+        ("a *% b", |k, a, b| Ok(k.wrapping("*", a, b))),
         ("if a < b { a } else { b }", |_, a, b| Ok(a.min(b))),
         ("if a == b { a } else { ~b }", |k, a, b| {
             Ok(if a == b { a } else { k.not(b) })
@@ -144,6 +147,16 @@ fn binary_operators_agree_on_every_kind_at_boundaries() {
             );
         }
     }
+}
+
+#[test]
+fn wrapping_infix_is_total_and_uses_arithmetic_precedence() {
+    agree(
+        "fn main() -> (u8, u8) { let wrapping_add: u8 = 20; let n: u8 = 250 +% 3 *% 4 -% 1; (n, wrapping_add) }",
+        "(5, 20)",
+    );
+    rejects("fn f(a: f64, b: f64) -> f64 { a +% b }", "E0200");
+    rejects("fn f(a: u8, b: u16) -> u8 { a *% b }", "E0200");
 }
 
 #[test]
@@ -173,9 +186,15 @@ fn shifts_and_rotations_agree_on_every_kind() {
             .flat_map(|a| amounts.iter().map(move |b| (*a, *b)))
             .collect();
         type Reference = fn(IntegerKind, i128, i128) -> Result<i128, ArithFailure>;
-        let operators: [(&str, Reference); 4] = [
+        let operators: [(&str, Reference); 6] = [
             ("a << b", |k, a, b| k.shift("<<", a, b)),
             ("a >> b", |k, a, b| k.shift(">>", a, b)),
+            ("a <<% b", |k, a, b| {
+                k.shift("<<", a, b.rem_euclid(i128::from(k.bits())))
+            }),
+            ("a >>% b", |k, a, b| {
+                k.shift(">>", a, b.rem_euclid(i128::from(k.bits())))
+            }),
             ("rotate_left(a, b)", |k, a, b| Ok(k.rotate(true, a, b))),
             ("rotate_right(a, b)", |k, a, b| Ok(k.rotate(false, a, b))),
         ];
@@ -202,6 +221,20 @@ fn shifts_and_rotations_agree_on_every_kind() {
             .collect::<Vec<_>>(),
     );
     agree(&program("i64", "u8", "i64", "a << b", &cases), &expected);
+}
+
+#[test]
+fn wrapping_shifts_use_the_left_width_with_wide_amounts() {
+    agree(
+        "fn left(a: u128, b: i128) -> u128 { a <<% b }
+         fn right(a: i128, b: u128) -> i128 { a >>% b }
+         fn narrow(a: u8, b: u128) -> u8 { a <<% b }
+         fn main() -> (u128, i128, u8) {
+             (left(1, -1), right(-8, 129), narrow(5, 340282366920938463463374607431768211455))
+         }",
+        "(170141183460469231731687303715884105728, -4, 128)",
+    );
+    rejects("fn f(a: u64, n: f64) -> u64 { a <<% n }", "E0200");
 }
 
 #[test]

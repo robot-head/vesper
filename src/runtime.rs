@@ -3367,12 +3367,13 @@ fn unary(op: &str, v: Value) -> Result<Value, Fault> {
 /// Binary operators under `vesper.arith.checked/1`. Integer operands share a
 /// kind; an untyped `Int` operand adopts its unsigned partner's kind.
 fn binary(op: &str, a: Value, b: Value) -> Result<Value, Fault> {
+    let op = crate::numeric::wrapping_operator(op).unwrap_or(op);
     if wide_kind(&a).is_some() || wide_kind(&b).is_some() {
         return wide_binary(op, &a, &b);
     }
     if let (Some((ak, x)), Some((bk, y))) = (value_kind(&a), value_kind(&b)) {
         // The amount of a shift or rotation keeps its own kind.
-        if crate::numeric::is_shift(op) {
+        if crate::numeric::is_shift(op) || crate::numeric::wrapping_shift(op).is_some() {
             return Ok(integer_value(ak, ak.shift(op, x, y).map_err(arith_fault)?));
         }
         if let Some(left) = crate::numeric::rotate_intrinsic(op) {
@@ -3478,6 +3479,20 @@ fn wide_binary(op: &str, a: &Value, b: &Value) -> Result<Value, Fault> {
         (Some(x), Some(y)) => (x, y),
         _ => return Err("invalid 128-bit operands".into()),
     };
+    if crate::numeric::wrapping_shift(op).is_some() {
+        // The low bits determine the residue for every supported width.
+        let amount = (be.pattern % u128::from(ak.bits())) as i128;
+        return Ok(match wide_kind(a) {
+            Some((k, p)) => wide_value(
+                k,
+                k.shift(op, p as i128, amount).map_err(arith_fault)? as u128,
+            ),
+            None => {
+                let (k, n) = value_kind(a).ok_or("invalid shift operand")?;
+                integer_value(k, k.shift(op, n, amount).map_err(arith_fault)?)
+            }
+        });
+    }
     if crate::numeric::is_shift(op) || crate::numeric::rotate_intrinsic(op).is_some() {
         // A rotation reads its amount modulo the width, which divides 128,
         // so the pattern's remainder mod 128 is exact for every kind (and

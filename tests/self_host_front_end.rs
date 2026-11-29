@@ -263,16 +263,26 @@ fn edge_cases_and_typed_errors() {
     on_big_stack(|| {
         let front_end = read_front_end();
         let cases: &[(&str, Expect)] = &[
+            (
+                "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
+                Expect::Seed,
+            ),
+            (
+                "fn f(a: u8, n: i64) -> u8 { a <<% n +% 1 >>% 9 }",
+                Expect::Seed,
+            ),
             // Longest-match numbers: floats, exponents, radices and separators.
             ("fn f() -> f64 { 1.5e3 + 2e-4 + 3.25E+2 }", Expect::Seed),
             ("fn f() -> f64 { 1_000.5_00e-0_3 }", Expect::Seed),
             ("fn f() -> u64 { 0B10_10 + 0o7_6 }", Expect::Seed),
             (r##"fn f() { r#"λ\n"# }"##, Expect::Seed),
             ("fn f() { \"\"\"\n  \"line\"\\n\n  \"\"\" }", Expect::Seed),
+            (r#"fn f() { "\0\xE9\u{1F642}\'" }"#, Expect::Seed),
             (
                 "fn f(x: u64) { x |= 1; x &= 3; x ^= 2; x <<= 1; x >>= 3; }",
                 Expect::Seed,
             ),
+            ("fn f() -> u64 { region r(cap = 4096) { 1 } }", Expect::Seed),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
             (
                 "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",
@@ -313,10 +323,7 @@ fn edge_cases_and_typed_errors() {
                 "fn selfish(iff: bool, inn: bool) -> bool { iff && inn || !iff != inn }",
                 Expect::Seed,
             ),
-            (
-                "fn f() -> String { \"a\\n\\t\\\"\\\\\\/ é\" }",
-                Expect::Seed,
-            ),
+            ("fn f() -> String { \"a\\n\\t\\\"\\\\/ é\" }", Expect::Seed),
             ("fn f() -> i64 { region r(1073741824) { 1 } }", Expect::Seed),
             // Literal checks the seed performs after lexing. The seed takes
             // literals up to `u128::MAX` since #1244; this (Stage 1, guarded)
@@ -386,7 +393,7 @@ fn edge_cases_and_typed_errors() {
                 "struct P {\n    x: i64\n}\nimpl Score for P {\n    fn score(in self) -> i64 {\n        self.x\n    }\n}",
                 Expect::Seed,
             ),
-            ("fn f() -> String { \"\\u0041\" }", Expect::Seed),
+            ("fn f() -> String { \"\\u{41}\" }", Expect::Seed),
             ("fn f[T](x: T) -> T::Out { x }", Expect::Seed),
             (
                 "fn f[e: eff](x: (i64, i64), i: i64) -> i64 eff [Fail[RuntimeError] | e] { x[i] }",

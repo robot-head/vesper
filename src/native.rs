@@ -8035,6 +8035,13 @@ impl<M: Module> Codegen<'_, '_, M> {
                 let bv = self.expr(b)?;
                 self.bit_builtin(op, av, Some(bv))?
             }
+            ExprKind::Binary(op, a, b) if crate::numeric::wrapping_operator(op).is_some() => {
+                let av = self.expr(a)?;
+                let bv = self.expr(b)?;
+                let op = crate::numeric::wrapping_operator(op).unwrap_or(op);
+                let value = self.binary(op, av, bv, false)?;
+                self.coerce(value, Some(&self.ty(e)))
+            }
             ExprKind::Binary(op, a, b) if op == "&&" || op == "||" => {
                 let lit = Expr {
                     kind: ExprKind::Literal(Literal::Bool(op == "||")),
@@ -8056,6 +8063,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             }
             ExprKind::Binary(op, a, b)
                 if crate::numeric::is_shift(op)
+                    || crate::numeric::wrapping_shift(op).is_some()
                     || crate::numeric::rotate_intrinsic(op).is_some() =>
             {
                 let kind = crate::numeric::IntegerKind::from_type(&self.ty(a))
@@ -8695,6 +8703,16 @@ impl<M: Module> Codegen<'_, '_, M> {
             };
             self.check_overflow(bad)?;
         }
+        let (op, n) = if let Some(base) = crate::numeric::wrapping_shift(op) {
+            let n = if self.b.func.dfg.value_type(n) == types::I128 {
+                self.b.ins().ireduce(types::I64, n)
+            } else {
+                n
+            };
+            (base, self.b.ins().band_imm(n, i64::from(kind.bits()) - 1))
+        } else {
+            (op, n)
+        };
         if let Some(r) = self.wide_shift_const(op, kind, a, n) {
             return Ok(r);
         }

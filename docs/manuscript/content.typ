@@ -458,14 +458,16 @@ ClosureExpr    ::= ( '||' | '|' ClosureParams '|' ) ( '@' ModeSpec )?
                    ( '->' Type )? EffClause? Expr ;
 ClosureParams  ::= ( 'cap' LowerIdent | Param ) ( ',' ClosureParams )? ;
 GhostExpr      ::= 'ghost' PrimaryExpr ;
+RegionExpr     ::= 'region' LowerIdent ( '(' ( 'cap' '=' )? IntLit ')' )? Block ;
 
 AssignExpr     ::= PipeExpr ( AssignOp Expr )? ;
 AssignOp       ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '|=' | '&=' | '^=' | '<<=' | '>>=' ;
 PipeExpr       ::= BinaryExpr ( ( '|>' | '|?>' ) BinaryExpr )* ;
 BinaryExpr     ::= UnaryExpr ( ( BinOp | DottedBinOp ) UnaryExpr )* ;
 BinOp          ::= '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>='
-                 | '|' | '^' | '&' | '<<' | '>>'      (* loosest to tightest, *)
-                 | '+' | '-' | '*' | '/' | '%' ;      (* left-associative    *)
+                 | '|' | '^' | '&' | '<<' | '>>' | '<<%' | '>>%'    (* loosest to tightest *)
+                 | '+' | '-' | '+%' | '-%'             (* additive           *)
+                 | '*' | '/' | '%' | '*%' ;            (* multiplicative, all left-associative *)
 DottedBinOp    ::= '.' ( '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
                        | '==' | '!=' | '<' | '>' ) SymbolTail? ;
 UnaryExpr      ::= ( '!' | '-' | '~' )? PostfixExpr ;
@@ -480,7 +482,7 @@ ArgList        ::= Arg ( ',' Arg )* ','? ;
 Arg            ::= GhostMod? PassMode? Expr ;
 
 PrimaryExpr    ::= Literal | TaggedDelimExpr | LowerIdent | '(' ExprList? ')'
-                 | ArrayExpr | Block | IfExpr | MatchExpr
+                 | ArrayExpr | Block | IfExpr | MatchExpr | RegionExpr
                  | Path ( '{' FieldInitList? '}' )? ;
 ArrayExpr      ::= '[' ( ExprList | Expr ';' IntLit )? ']' ;   (* [a, b, c] or [x; N] *)
 TaggedDelimExpr ::= TagIdent ( StringLit | '{' SugarToken* '}' ) ;
@@ -513,9 +515,20 @@ Raw strings open with `r"` or an `r` followed by one or more `#` characters and 
 
 Cooked multiline strings open with three quotes and a line break. The closing triple quote begins a line after optional spaces or tabs. Each nonblank content line must start with that exact indentation, which is stripped. Blank lines contribute empty lines. Content line breaks become LF, and the opening and closing delimiters contribute no line breaks. Interior double quotes may be unescaped. Cooked escapes apply within each content line.
 
+Cooked source strings and test attribute strings accept `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN`, and `\u{H}`. In a text literal, `\xNN` inserts the scalar U+00NN and `\u{H}` takes one to six hexadecimal digits. Surrogates and values above U+10FFFF are invalid in braced escapes. For example, migrate a JSON surrogate pair for U+1F600 to `\u{1f600}`.
+
 `|=`, `&=` and `^=` have the same precedence as other assignments. The target must be a mutable integer place and the right operand must have the same integer kind. The operation reads and writes the selected place once.
 
+`+%`, `-%` and `*%` compute addition, subtraction and multiplication modulo $2^w$ for integers of one kind with width $w$. A signed result interprets those bits as two’s complement. These operations are total and share the corresponding checked operator’s precedence and left associativity. The operands evaluate left to right. For example, `250 +% 3 *% 4 -% 1` gives `5` when the result is `u8`. The named wrapping intrinsics continue to use the same arithmetic.
+
+`<<%` and `>>%` shift by the amount modulo the left operand's bit width. The amount may be of any integer kind. A signed negative amount is reduced to its nonnegative residue. An unsuffixed literal amount has type `u32`. The left operand supplies the result type. Right shifts fill with the sign bit for signed values and with zero for unsigned values. Wrapping shifts are total and have the same precedence as checked shifts.
+
 `<<=` and `>>=` have assignment precedence and each is a single token. The target must be a mutable integer place, and the amount follows the rules of `<<` and `>>`. The assignment evaluates the place and the amount once. A checked shift failure occurs before the store.
+
+`region r(cap = 256_000_000) { ... }` sets the lexical region's capacity in bytes.
+The capacity is an integer literal between one byte and one GiB inclusive.
+The positional spelling `region r(256_000_000) { ... }` uses the same capacity.
+Omit parentheses to use the default capacity.
 
 An omitted handler `return` clause forwards the body's normal result. With explicit handler state, the implicit pattern matches the result and discards the final state, subject to the ordinary discardability rules. A handler with linear state therefore needs an explicit clause that accounts for that state.
 
@@ -573,17 +586,17 @@ The following additions and migrations are design proposals. They describe how t
 
 Reserve `b"..."` and `b'c'` before adjacent-tag recognition. User-defined adjacent tags start with at least two letters. A character literal `'c'` denotes one Unicode scalar of type `u32`. A byte literal `b'c'` denotes one `u8`, and a byte string denotes a read-only `Slice[u8]` over static storage. Byte literals accept ASCII source characters and byte escapes, so no UTF-8 encoding step changes their length. Invalid scalars, multiple characters in a character literal and out-of-range byte escapes receive lexical diagnostics.
 
-Use one escape vocabulary for cooked source strings, test attribute strings and FFI strings. It includes `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xNN` and `\u{H}`, where `H` has one to six hex digits and denotes a Unicode scalar. In a text literal, `\xNN` inserts the scalar U+00NN. In a byte literal, it inserts the byte itself. Unicode escapes are for text and character literals, and surrogate code points are invalid. Convert legacy JSON-style escapes before switching grammars, including paired UTF-16 escapes to one scalar escape.
+Byte literals use `\xNN` to insert the byte itself. Unicode escapes are for text and character literals.
 
 A suffix such as `u8`, `u64` or `f32` fixes the literal's type, with an optional separator before the suffix. Check the literal's range at that type.
 
-Retain checked arithmetic as the default. Give `+%`, `-%`, `*%`, `<<%` and `>>%` the precedence of their checked counterparts and the semantics of their wrapping intrinsics. `+|`, `-|` and `*|` saturate at the result type's bounds. Casts associate left to right and bind more tightly than binary arithmetic. The operator `:>` requires a lossless conversion that the checker can establish from the source and target types. `as%` is a modular integer cast, `as|` clamps to the target bounds and maps floating NaN to zero, and `as?` raises `Fail[ArithOverflow]` unless the conversion succeeds or the checker proves it in range. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
+`+|`, `-|` and `*|` saturate at the result type's bounds. Casts associate left to right and bind more tightly than binary arithmetic. The operator `:>` requires a lossless conversion that the checker can establish from the source and target types. `as%` is a modular integer cast, `as|` clamps to the target bounds and maps floating NaN to zero, and `as?` raises `Fail[ArithOverflow]` unless the conversion succeeds or the checker proves it in range. Floating bit reinterpretation is explicit through `x.to_bits()` and `f64::from_bits(bits)`, with the corresponding `f32` forms.
 
 ==== Parameter modes, projections and effects
 
 Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters, including intrinsics. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Method receivers follow the same rules via `(inout x).update()` or `(sink tx).commit()`. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. An `in` parameter expecting `Slice[T]` or `Str` may borrow a `ChunkSeq[T]` or `String` directly. The inserted view lives for the call and obeys the same overlap and escape rules as an explicit view.
 
-Use leading mode qualifiers in item, function type and field declarations, and write modal and trait bounds in one list. Examples include `copy struct Scratch`, `linear fn()`, `copy id: u32` and `T: copy + Ord`. A field qualifier constrains the field's storage and must respect the mode of its type. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. A named `region r(cap = 256_000_000)` argument makes the byte capacity explicit. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
+Use leading mode qualifiers in item, function type and field declarations, and write modal and trait bounds in one list. Examples include `copy struct Scratch`, `linear fn()`, `copy id: u32` and `T: copy + Ord`. A field qualifier constrains the field's storage and must respect the mode of its type. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
 
 `effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` introduces a transparent effect-row abbreviation. Expand aliases before effect comparison, and reject recursive aliases. A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
@@ -4551,7 +4564,7 @@ sys library LibLz4 (pkg_config = "liblz4 ^1.9.4", header = "lz4frame.h") {
 }
 ```
 
-`@link_name("symbol")` on a foreign `fn` supplies the C symbol as a C identifier. The declaration's own name remains its Vesper name. `fn flush();` is equivalent to `fn flush() -> ForeignVal[Unit];`. Callback type declarations require an explicit result. Existing manifests can also use `#[link_name = "symbol"]`.
+`@link_name("symbol")` on a foreign `fn` supplies the C symbol as a C identifier. The declaration's own name remains its Vesper name. `fn flush();` is equivalent to `fn flush() -> ForeignVal[Unit];`. Callback type declarations require an explicit result. Existing manifests can also use `#[link_name = "symbol"]`. Manifest strings recognize the cooked escapes and require the decoded value to contain only printable ASCII.
 
 A fixed byte count in a wire field such as `ByteArray[PAYLOAD_SIZE]` or `ZeroPad[PAD_SIZE]` may name an integer constant from the same `.vsys` library. The constant can be declared in either order relative to the wire struct. The compiler resolves the constant before checking field alignment and the wire layout. The byte count must be in `1..=1048576`.
 
