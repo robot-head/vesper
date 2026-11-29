@@ -347,6 +347,35 @@ fn small_sources_match_rust() {
     );
 }
 
+/// Sources where an `ok` once held fewer diagnostics than Rust's, or a
+/// different message: each must match Rust or decline in both entries.
+const REVIEW_SOURCES: &[&str] = &[
+    "fn bad(in x: T) -> u64 { true }",
+    "enum O[T] { S(T) } fn bad(in x: T) -> u64 { true }",
+    "fn bad(in x: Option[T]) -> u64 { true }",
+    "fn bad(in x: u64[bool]) -> u64 { true }",
+    "fn bad(in x: bool[u64]) -> u64 { true }",
+    "fn bad() -> u64 eff [Ghost] { true }",
+    "effect G[T] { fn g() -> u64; } fn bad() -> u64 eff [G] { true }",
+    "fn bad() -> u64 eff [Fail[u64] | e] { true }",
+    "fn bad(a: u64, b: u64) -> bool { a / b }",
+    "fn bad(a: u64, b: u64) -> bool { a + b }",
+    "linear struct L {} fn bad(sink x: L) -> u64 { true }",
+    "struct A { v: u64 } fn bad(in x: A) -> u64 { let y = x; true }",
+    "fn bad(f: fn(u64) -> u64) -> u64 { f() }",
+];
+
+#[test]
+fn review_sources_match_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in REVIEW_SOURCES.iter().enumerate() {
+        tally.compare(&format!("review {i}"), source);
+    }
+    tally.report("review sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
 #[test]
 fn diagnostics_match_rust() {
     let _quiet = quiet_panics();
