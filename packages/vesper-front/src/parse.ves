@@ -16,7 +16,7 @@ use self::kinds::{
     k_star_eq, k_slash_eq, k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent,
     k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot,
     k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq,
-    kind_name, k_caret_eq
+    kind_name, k_caret_eq, k_shl_eq, k_shr_eq
 };
 use self::words::{
     w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_wire, w_for, w_where,
@@ -30,7 +30,10 @@ use self::util::{
 };
 use self::tree::{Event, NodeKind};
 use self::diag::{diags_new, diag_push_limit, limit_message};
-use self::lex::{trivia_kind, max_diagnostics, token_end, token_word, token_sym, tokens_new};
+use self::lex::{
+    multiline_layout, multiline_line, triple_quote_at, trivia_kind, max_diagnostics, token_end,
+    token_word, token_sym, tokens_new
+};
 
 // ---------------------------------------------------------------- kinds
 
@@ -600,19 +603,16 @@ fn hex4(in src: Slice[u8], at: u64, end: u64) -> u64 {
     v
 }
 
-// Whether String token `i` is a JSON string (`serde_json::from_str`):
-// JSON escapes only, no raw control characters, surrogates in pairs.
-fn json_string(in p: P, i: u64) -> bool {
-    let s = tstart(in p, i);
-    let end = wrapping_sub(tend(in p, i), 1);
-    let src = p.src.as_slice();
-    let mut j = inc(s);
+// The cooked text uses JSON escapes and paired surrogates. Multiline
+// content also permits literal tabs after trimming indentation.
+fn cooked_text(in src: Slice[u8], start: u64, end: u64, multiline: bool) -> bool {
+    let mut j = start;
     loop {
         if j >= end {
             return true;
         }
         let c = byte(in src, j);
-        if c < 32 {
+        if c < 32 && !(multiline && c == 9) {
             return false;
         }
         if c == 92 {
@@ -651,6 +651,33 @@ fn json_string(in p: P, i: u64) -> bool {
         } else {
             j = inc(j);
         }
+    }
+}
+
+fn valid_multiline(in src: Slice[u8], start: u64, end: u64) -> bool {
+    let layout = match multiline_layout(in src, start, end) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let indent = src[layout.indent_start..layout.indent_end];
+    let mut at = layout.body_start;
+    loop {
+        if at >= layout.body_end {
+            return true;
+        }
+        let (line_start, line_end, next, _) = match multiline_line(
+            in src,
+            at,
+            layout.body_end,
+            in indent
+        ) {
+            Option::Some(line) => line,
+            Option::None => return false,
+        };
+        if !cooked_text(in src, line_start, line_end, true) {
+            return false;
+        }
+        at = next;
     }
 }
 
@@ -728,7 +755,22 @@ fn literal(inout p: P) -> (u8, u64) {
         (l_bool(), 0)
     } else if k == k_string() {
         let i = bump(inout p);
-        if !json_string(in p, i) {
+        let start = tstart(in p, i);
+        let end = tend(in p, i);
+        let (multiline, valid) = {
+            let src = p.src.as_slice();
+            let multiline = triple_quote_at(in src, start);
+            let valid = if multiline {
+                valid_multiline(in src, start, end)
+            } else {
+                byte(in src, start) == 114
+                    || cooked_text(in src, inc(start), wrapping_sub(end, 1), false)
+            };
+            (multiline, valid)
+        };
+        if !valid && multiline {
+            err(inout p, in "invalid multiline string indentation or escape");
+        } else if !valid {
             err(inout p, in "invalid string escape");
         }
         (l_string(), 0)
@@ -2613,7 +2655,7 @@ fn binary_operand(inout p: P, min: u64, pipe: bool) -> Ex {
 const PRECEDENCE: [u64; 128] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 10, 10, 11, 11, 11, 4, 4, 5,
-    5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 1, 1, 0, 0, 8, 7, 9, 9, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 1, 1, 0, 0, 8, 7, 9, 9, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0,
 ];
@@ -3696,9 +3738,11 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
     } else if next == k_lt()
         || next == k_le()
         || next == k_shl()
+        || next == k_shl_eq()
         || next == k_gt()
         || next == k_ge()
         || next == k_shr()
+        || next == k_shr_eq()
     {
         10
     } else if next == k_pipe() || next == k_pipe_eq() || next == k_or() {

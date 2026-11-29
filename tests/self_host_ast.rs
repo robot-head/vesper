@@ -1205,9 +1205,27 @@ fn default_handler_return_matches_rust_parse() {
 #[test]
 fn bitwise_compound_assignments_match_rust_parse() {
     assert_eq!(
-        compare("fn f(inout x: u64) { x |= 1 & 3; x &= 7; x ^= 2; }"),
+        compare("fn f(inout x: u64) { x |= 1 & 3; x &= 7; x ^= 2; x <<= 1; x >>= 3 + 1; }"),
         None
     );
+}
+
+#[test]
+fn raw_strings_match_rust_parse() {
+    let source = r###"fn f() { (r"\n", r##"λ\n"#
+// raw string content"##) }"###;
+    assert_eq!(compare(source), None);
+}
+
+#[test]
+fn multiline_strings_match_rust_parse() {
+    for source in [
+        "fn f() { \"\"\"\r\n\t\"first\"\\n\r\n\t\tsecond\r\n  \r\n\t\"\"\" }",
+        "fn f() { \"\"\"\n  \"\"\" }",
+        "fn f() { \"\"\"\nindented incorrectly\n  \"\"\" }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
 }
 
 #[test]

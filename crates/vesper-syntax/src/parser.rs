@@ -49,6 +49,14 @@ pub const SUGAR_HOLE: SyntaxKind = SyntaxKind(217);
 /// A pattern-position sugar use, distinct from a declaration's rule pattern.
 pub const SUGAR_PAT: SyntaxKind = SyntaxKind(218);
 
+/// Script metadata retained in the surface CST for tools. The standalone
+/// script loader derives and checks the entry before executable parsing.
+pub const SCRIPT_CLI_ATTRIBUTE: SyntaxKind = SyntaxKind(227);
+pub const SCRIPT_CLI_RANGE: SyntaxKind = SyntaxKind(228);
+pub const SCRIPT_CLI_NAME: &str = "cli";
+pub const SCRIPT_CLI_ANNOTATION: &str = "@cli";
+pub const SCRIPT_CLI_RANGE_WORD: &str = "is";
+
 pub fn is_sugar_node(kind: SyntaxKind) -> bool {
     matches!(
         kind,
@@ -136,8 +144,8 @@ pub(crate) fn parse_expansion_scopes(
 /// The CST and diagnostics of [`parse_expansion_scopes`] without its
 /// expression macro validation (`macro_source::validate_surface`): what
 /// the self-hosted surface profile (`@vesper/front`'s
-/// `parse_surface_tables`) reproduces. Test hook for
-/// tests/self_host_front_v2.rs; nothing else calls it.
+/// `parse_surface_tables`) reproduces. Used to compare the frontends and
+/// inspect standalone script declarations before full module expansion.
 #[doc(hidden)]
 pub fn parse_surface_cst(
     source: &str,
@@ -1062,7 +1070,7 @@ impl<'a> Parser<'a> {
         self.expect(K::RBracket);
         out
     }
-    fn fields(&mut self) -> Vec<Field> {
+    fn fields(&mut self, cli: bool) -> Vec<Field> {
         let mut out = vec![];
         self.expect(K::LBrace);
         while !self.at(K::RBrace) && !self.at(K::Eof) {
@@ -1087,6 +1095,17 @@ impl<'a> Parser<'a> {
             let name = self.lower();
             self.expect(K::Colon);
             let ty = self.ty();
+            if cli && self.at_word(0, SCRIPT_CLI_RANGE_WORD) {
+                self.trivia();
+                self.builder.start_node(SCRIPT_CLI_RANGE);
+                self.bump();
+                self.eat(K::Minus);
+                self.expect(K::Int);
+                self.expect(K::DotDotEq);
+                self.eat(K::Minus);
+                self.expect(K::Int);
+                self.builder.finish_node();
+            }
             let modality = if self.eat(K::AtAt) {
                 Some(self.mode().unwrap_or_else(|| {
                     self.error("expected field modality");
@@ -1268,6 +1287,17 @@ impl<'a> Parser<'a> {
             self.eat(K::Semi);
             return None;
         }
+        let cli = self.surface
+            && self.at(K::At)
+            && self.at_word(1, SCRIPT_CLI_NAME)
+            && self.tokens[self.index(1)].span.start == self.span().end;
+        if cli {
+            self.trivia();
+            self.builder.start_node(SCRIPT_CLI_ATTRIBUTE);
+            self.bump();
+            self.bump();
+            self.builder.finish_node();
+        }
         let mut fip = false;
         let mut has_test_attr = false;
         let mut public = false;
@@ -1304,6 +1334,13 @@ impl<'a> Parser<'a> {
         }
         if has_test_attr && !self.at(K::Fn) {
             self.error("@test and @test_case may only annotate a fn declaration");
+        }
+        if cli
+            && !(self.at(K::Struct)
+                || matches!(self.kind(), K::Copy | K::Affine | K::Linear)
+                    && self.nth(1) == K::Struct)
+        {
+            self.error("@cli must precede a non-generic struct");
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
             return Some((Item::Function(Box::new(self.const_item(start))), public));
@@ -1348,8 +1385,11 @@ impl<'a> Parser<'a> {
                 self.bump_token();
                 let name = self.upper();
                 let generics = self.generics();
+                if cli && !generics.is_empty() {
+                    self.error("@cli must precede a non-generic struct");
+                }
                 self.own_type_bounds(&name);
-                let fields = self.fields();
+                let fields = self.fields(cli);
                 Some(Item::Adt(Adt {
                     name: name.clone(),
                     mode,
@@ -1388,7 +1428,7 @@ impl<'a> Parser<'a> {
                     let name = self.upper();
                     let named = self.at(K::LBrace);
                     let fields = if named {
-                        self.fields()
+                        self.fields(false)
                     } else if self.eat(K::LParen) {
                         let mut fields = vec![];
                         while !self.at(K::RParen) && !self.at(K::Eof) {
@@ -3381,6 +3421,18 @@ impl<'a> Parser<'a> {
             }
             K::String => {
                 let s = self.bump();
+                if s.starts_with('r') {
+                    let quote = s.find('"').expect("raw string token has an opening quote");
+                    return Some(Literal::String(s[quote + 1..s.len() - quote].to_owned()));
+                }
+                if s.starts_with("\"\"\"") {
+                    return Some(Literal::String(multiline_string_value(&s).unwrap_or_else(
+                        || {
+                            self.error("invalid multiline string indentation or escape");
+                            String::new()
+                        },
+                    )));
+                }
                 Some(Literal::String(serde_json::from_str(&s).unwrap_or_else(
                     |_| {
                         self.error("invalid string escape");
@@ -3757,6 +3809,48 @@ impl<'a> Parser<'a> {
             named,
         }
     }
+}
+
+fn multiline_string_value(token: &str) -> Option<String> {
+    let text = &token[3..token.len() - 3];
+    let text = text
+        .strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix('\n'))?;
+    let (body, indent) = text.rsplit_once('\n').unwrap_or(("", text));
+    let blank = |line: &str| line.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
+    if !blank(indent) {
+        return None;
+    }
+    let mut result = String::with_capacity(body.len());
+    let mut quoted = String::new();
+    for (i, line) in body.split('\n').enumerate() {
+        if i != 0 {
+            result.push('\n');
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if blank(line) {
+            continue;
+        }
+        let line = line.strip_prefix(indent)?;
+        // Interior quotes need no escapes in a triple-quoted string.
+        quoted.clear();
+        quoted.push('"');
+        let mut escaped = false;
+        for ch in line.chars() {
+            if !escaped && ch == '\t' {
+                quoted.push_str("\\t");
+                continue;
+            }
+            if !escaped && ch == '"' {
+                quoted.push('\\');
+            }
+            quoted.push(ch);
+            escaped = !escaped && ch == '\\';
+        }
+        quoted.push('"');
+        result.push_str(&serde_json::from_str::<String>(&quoted).ok()?);
+    }
+    Some(result)
 }
 
 fn pattern_bindings(p: &Pattern, names: &mut scope::ScopedNames) {

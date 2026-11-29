@@ -93,6 +93,13 @@ fn assert_same(world: &World, qs: &[Query], what: &str) -> usize {
     n
 }
 
+fn cold_world(world: &World) -> World {
+    World {
+        adts: (*world.adts).clone().into(),
+        ..world.clone()
+    }
+}
+
 #[test]
 fn corpus_modes_match_the_reference() {
     // Every n-th corpus world (`WORLD_MODE_STEP`, default 1 in release
@@ -106,18 +113,16 @@ fn corpus_modes_match_the_reference() {
     assert!(!corpus.is_empty());
     let (mut total, mut memo) = (0, 0);
     for case in &corpus {
-        let world = case.world.clone();
-        world.clear_mode_cache();
+        let world = cold_world(&case.world);
         let qs = queries(&world);
         total += assert_same(&world, &qs, &case.name);
-        // A clone answers from the same memo. Reset it before the reverse
-        // pass so that different expansions are recorded first.
+        // A clone answers from the same memo. Use a fresh memo for the
+        // reverse pass so that different expansions are recorded first.
         let cloned = world.clone();
         assert_same(&cloned, &qs, &case.name);
         memo += world.mode_cache_len();
-        cloned.clear_mode_cache();
         let backwards: Vec<_> = qs.iter().rev().cloned().collect();
-        assert_same(&cloned, &backwards, &case.name);
+        assert_same(&cold_world(&world), &backwards, &case.name);
     }
     println!(
         "{} worlds, {total} queries, {memo} memoized expansions",
@@ -258,9 +263,12 @@ fn random_worlds_match_the_reference() {
     for seed in 0..400 {
         let (world, qs) = random_world(seed);
         total += assert_same(&world, &qs, &format!("seed {seed}"));
-        world.clear_mode_cache();
         let backwards: Vec<_> = qs.iter().rev().cloned().collect();
-        assert_same(&world, &backwards, &format!("seed {seed}, backwards"));
+        assert_same(
+            &cold_world(&world),
+            &backwards,
+            &format!("seed {seed}, backwards"),
+        );
     }
     println!("400 random worlds, {total} queries");
 }
@@ -283,13 +291,10 @@ fn bench_world_mode() {
             }
         }
         let reference = start.elapsed();
-        for (world, _) in &all {
-            world.clear_mode_cache();
-        }
         let start = std::time::Instant::now();
         let mut memo_sum = 0u64;
         for (w, qs) in &all {
-            let w = w.clone();
+            let w = cold_world(w);
             for (t, b) in qs {
                 memo_sum += w.mode(t, b) as u64;
             }

@@ -297,13 +297,10 @@ pub struct LayoutTable {
     pub of: fn(&World, &Type) -> Result<Layout, String>,
 }
 
-/// The Rust layout, the default [`LayoutTable`].
-pub const RUST_LAYOUT: LayoutTable = LayoutTable { of: rust_layout_of };
-
 static LAYOUT_TABLE: std::sync::OnceLock<LayoutTable> = std::sync::OnceLock::new();
 
-/// Replace [`RUST_LAYOUT`] for the rest of the process. Only the first call
-/// takes effect; a later one returns its table back.
+/// Replace the Rust layout ([`rust_layout_of`]) for the rest of the process.
+/// Only the first call takes effect; a later one returns its table back.
 pub fn install_layout(table: LayoutTable) -> Result<(), LayoutTable> {
     LAYOUT_TABLE.set(table)
 }

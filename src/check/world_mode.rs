@@ -36,9 +36,12 @@ struct AdtData {
     modes: ModeCache,
 }
 
-impl AdtTable {
-    pub(super) fn clear_modes(&self) {
-        self.0.modes.clear();
+impl From<BTreeMap<String, Adt>> for AdtTable {
+    fn from(declarations: BTreeMap<String, Adt>) -> Self {
+        Self(Arc::new(AdtData {
+            declarations,
+            modes: ModeCache::default(),
+        }))
     }
 }
 
@@ -111,12 +114,6 @@ impl ModeCache {
         if !row.iter().any(|(a, _)| *a == key.1) {
             row.push((key.1, Entry { mode, reached }));
         }
-    }
-    fn clear(&self) {
-        self.entries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
     }
     fn len(&self) -> usize {
         self.entries
