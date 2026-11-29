@@ -18,6 +18,13 @@ pub struct Message {
     pub name_end: u64,
     pub fields: ChunkSeq[Field],
     pub reserved_numbers: ChunkSeq[ReservedRange],
+    pub reserved_names: ChunkSeq[ReservedName],
+}
+
+// Byte offsets exclude the surrounding quotes in the schema source.
+pub copy struct ReservedName {
+    pub start: u64,
+    pub end: u64,
 }
 
 pub copy struct ReservedRange {
@@ -51,6 +58,13 @@ fn is_identifier(token: ProtoToken) -> bool {
 fn is_number(token: ProtoToken) -> bool {
     match token.kind {
         ProtoTokenKind::Number => true,
+        _ => false,
+    }
+}
+
+fn is_string(token: ProtoToken) -> bool {
+    match token.kind {
+        ProtoTokenKind::StringLiteral => true,
         _ => false,
     }
 }
@@ -112,8 +126,7 @@ fn reserved_number(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken], pos: u
     }
 }
 
-// Parse `reserved 1, 4 to 7, 9 to max;`. Named reservations need string
-// escape resolution and remain rejected until that resolution is implemented.
+// Parse `reserved 1, 4 to 7, 9 to max;`.
 fn reserved_ranges(
     in source: Slice[u8],
     in tokens: ChunkSeq[ProtoToken],
@@ -149,6 +162,59 @@ fn reserved_ranges(
             }
         }
         ranges.push(ReservedRange { first: first, last: last });
+        if token_is(in source, in tokens, pos, in ";".as_bytes()) {
+            return Option::Some(wrapping_add(pos, 1));
+        }
+        if !token_is(in source, in tokens, pos, in ",".as_bytes()) {
+            return Option::None;
+        }
+        pos = wrapping_add(pos, 1);
+    }
+}
+
+// Accept unescaped identifier names only. Escaped spellings remain rejected
+// until the parser can resolve their exact Protobuf string-literal semantics.
+fn reserved_names(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    start: u64,
+    inout names: ChunkSeq[ReservedName]
+) -> Option[u64] {
+    let mut pos = start;
+    loop {
+        let token = match at(in tokens, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !is_string(token) || wrapping_sub(token.end, token.start) < 2 {
+            return Option::None;
+        }
+        let name = ReservedName {
+            start: wrapping_add(token.start, 1),
+            end: wrapping_sub(token.end, 1)
+        };
+        let pieces = match tokenize(in source[name.start..name.end]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let part = match pieces.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if pieces.len() != 1
+            || !is_identifier(part)
+            || part.start != 0
+            || part.end != wrapping_sub(name.end, name.start)
+        {
+            return Option::None;
+        }
+        for prior in names.as_slice() {
+            if source[prior.start..prior.end].eq(in source[name.start..name.end]) {
+                return Option::None;
+            }
+        }
+        names.push(name);
+        pos = wrapping_add(pos, 1);
         if token_is(in source, in tokens, pos, in ";".as_bytes()) {
             return Option::Some(wrapping_add(pos, 1));
         }
@@ -264,6 +330,7 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
     let semi_text = ";";
     let mut fields = ChunkSeq::new[Field]();
     let mut reserved_numbers = ChunkSeq::new[ReservedRange]();
+    let mut reserved_field_names = ChunkSeq::new[ReservedName]();
     let mut pos: u64 = wrapping_add(start, 3);
     loop {
         let first = match at(in tokens, pos) {
@@ -277,12 +344,17 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
             break;
         }
         if text_is(in source, first, in "reserved".as_bytes()) {
-            pos = match reserved_ranges(
-                in source,
-                in tokens,
-                wrapping_add(pos, 1),
-                inout reserved_numbers
-            ) {
+            let next = wrapping_add(pos, 1);
+            let next_token = match at(in tokens, next) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let end = if is_string(next_token) {
+                reserved_names(in source, in tokens, next, inout reserved_field_names)
+            } else {
+                reserved_ranges(in source, in tokens, next, inout reserved_numbers)
+            };
+            pos = match end {
                 Option::Some(value) => value,
                 Option::None => return Option::None,
             };
@@ -362,12 +434,18 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
                 return Option::None;
             }
         }
+        for name in reserved_field_names.as_slice() {
+            if source[field.name_start..field.name_end].eq(in source[name.start..name.end]) {
+                return Option::None;
+            }
+        }
     }
     Option::Some(Message {
         name_start: name.start,
         name_end: name.end,
         fields: fields,
-        reserved_numbers: reserved_numbers
+        reserved_numbers: reserved_numbers,
+        reserved_names: reserved_field_names
     })
 }
 
@@ -392,12 +470,29 @@ test {
         let after = "message M { bool a = 3; reserved 2 to 4; }";
         let overlap = "message M { reserved 2 to 4; reserved 4 to 8; }";
         let reverse = "message M { reserved 8 to 2; }";
-        let names = "message M { reserved \"old_name\"; }";
         parse_message(in before.as_bytes()) == Option::None
             && parse_message(in after.as_bytes()) == Option::None
             && parse_message(in overlap.as_bytes()) == Option::None
             && parse_message(in reverse.as_bytes()) == Option::None
-            && parse_message(in names.as_bytes()) == Option::None
+    }
+
+    fn test_reserved_names_and_collisions() -> bool {
+        let valid = "message M { reserved \"old_name\", 'other'; bool active = 1; }";
+        let before = "message M { reserved \"old_name\"; bool old_name = 1; }";
+        let after = "message M { bool old_name = 1; reserved 'old_name'; }";
+        let duplicate = "message M { reserved \"same\", 'same'; }";
+        let mixed = "message M { reserved \"name\", 2; }";
+        let escaped = "message M { reserved \"old\\x5fname\"; }";
+        let parsed = match parse_message(in valid.as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        parsed.reserved_names.len() == 2
+            && parse_message(in before.as_bytes()) == Option::None
+            && parse_message(in after.as_bytes()) == Option::None
+            && parse_message(in duplicate.as_bytes()) == Option::None
+            && parse_message(in mixed.as_bytes()) == Option::None
+            && parse_message(in escaped.as_bytes()) == Option::None
     }
 
     fn test_optional_labels_and_dialect_restrictions() -> bool {
