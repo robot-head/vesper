@@ -122,14 +122,20 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 .and_then(|_| path.file_name())
                 .and_then(|file| file.to_str());
             let result = build(&a, &dir, &format!("corpus-{tag}"), &src);
-            if region_fixture == Some("reject_use_after_rewind.ves") {
+            let region_error = match region_fixture {
+                Some("reject_signature.ves") => Some(
+                    "E0797: the first argument of RegionBox must name a region capability in scope, found r",
+                ),
+                Some("reject_use_after_rewind.ves") => {
+                    Some("E0796: region box 'b' is used after a rewind discarded its allocation")
+                }
+                _ => None,
+            };
+            if let Some(expected) = region_error {
                 match result {
-                    Err(error)
-                        if error.contains(
-                            "E0796: region box 'b' is used after a rewind discarded its allocation",
-                        ) => {}
-                    Err(error) => diffs.push(format!("{name}: expected E0796, got {error}")),
-                    Ok(_) => diffs.push(format!("{name}: Stage 2 accepted a discarded box")),
+                    Err(error) if error.contains(expected) => {}
+                    Err(error) => diffs.push(format!("{name}: expected {expected}, got {error}")),
+                    Ok(_) => diffs.push(format!("{name}: Stage 2 compiled a rejected fixture")),
                 }
                 continue;
             }

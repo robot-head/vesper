@@ -47,6 +47,7 @@ use self::sugar_policy::{
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
 use self::linear::{LinearCode, check_linear, write_linear_fault};
 use self::region_flow::{check_region_rewinds};
+use self::region_signatures::{check_region_signatures};
 
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
 
@@ -452,10 +453,14 @@ pub fn stage2_lower_dir_with(
             return Option::None;
         },
     };
-    let (ir_ast0, names_seed, types_seed, world0, dyn_out) = front_with_traits(
+    let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match front_with_traits(
         in mods,
-        inout foreign
-    );
+        inout foreign,
+        inout err
+    ) {
+        Option::Some(front) => front,
+        Option::None => return Option::None,
+    };
     let mut names0 = names_seed;
     let mut ir_ast = ir_ast0;
     rename_foreign_calls(inout ir_ast, inout names0, in foreign);
@@ -551,17 +556,22 @@ fn rows_of_nested(inout low: L, top_fns: u64) {
 // `check_lowered_package` checks pass 1 and then the elaborated module.
 fn front_with_traits(
     in mods: ChunkSeq[AssembledModule],
-    inout foreign: Foreign
-) -> (IrAst, Names, Types, World, DynOut) {
+    inout foreign: Foreign,
+    inout err: ChunkSeq[u8]
+) -> Option[(IrAst, Names, Types, World, DynOut)] {
     // The heap mark before the first pass (0 without Stage 2's heap).
     let scratch = stage2_heap_mark();
     let mut names0 = names_new();
     let types0 = types_new(inout names0);
     let mut first = collect_program_traits(in mods, sink names0, sink types0, sink mono_plan_new());
+    check_region_signatures(inout first, inout err);
+    if err.len() != 0 {
+        return Option::None;
+    }
     if first.tr.traits.len() == 0 && first.tr.confs.len() == 0 {
         add_foreign_decls(inout first, inout foreign);
         let (ir, n, t, wd) = build_ir_ast_for_entry(sink first, in mods, in "");
-        return (ir, n, t, wd, dyn_out_new());
+        return Option::Some((ir, n, t, wd, dyn_out_new()));
     }
     let (ir1, names1, types1, world1, tr1) = build_ir_ast_traits(sink first, in mods, in "");
     let (names2, types2, _world2, _rows, _pairs, _bad, calls, tr2) = typecheck_ast_traits(
@@ -586,7 +596,7 @@ fn front_with_traits(
     let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
     add_foreign_decls(inout second, inout foreign);
     let (ir, n, t, wd) = build_ir_ast_for_entry(sink second, in mods, in "");
-    (ir, n, t, wd, dyn_k)
+    Option::Some((ir, n, t, wd, dyn_k))
 }
 
 // What the first pass hands the second (its names, types, plan and `dyn`
@@ -703,7 +713,14 @@ pub fn stage2_lower_entry(
         },
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
-    let collected = collect_program(in mods);
+    let mut collected = collect_program(in mods);
+    let mut detail = ChunkSeq::new[u8]();
+    check_region_signatures(inout collected, inout detail);
+    if detail.len() != 0 {
+        write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+        fault = (2, detail.len());
+        return Option::None;
+    }
     write_stage(want_syms, in out_wasm, in "build_ir_ast", inout stage_log);
     let (ir_ast0, names_seed, types_seed, world0_in) = build_ir_ast_for_entry(
         sink collected,

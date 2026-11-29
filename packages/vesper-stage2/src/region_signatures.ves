@@ -1,0 +1,187 @@
+// The Region part of src/check.rs valid_type for function signatures.
+use @vesper/check-collect::regions::{region_operation};
+use @vesper/check-data::diag::{Diags, diags_new};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind, Types, vars_new};
+use @vesper/check-data::util::{add, push_decimal, u8_at, w};
+use @vesper/check-data::world::{Known};
+use @vesper/check-regions-seqs::regions::{is_handle_name, normalize, validate_type};
+use self::collect::{CollectedProgram, FnInfo};
+
+const REGION_OPERATIONS: u64 = 8;
+const COLON: u8 = 58;
+
+fn builtin(in program: CollectedProgram) -> bool {
+    for i in 0..program.eff_decls.len() {
+        let effect = match program.eff_decls.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        if effect.name != program.world.k.region {
+            continue;
+        }
+        if !effect.linear || effect.gn != 0 || w(effect.on) != REGION_OPERATIONS {
+            return false;
+        }
+        for i in 0..w(effect.on) {
+            let op = match program.eff_ops.try_get(add(w(effect.oa), i)) {
+                Option::Some(op) => op,
+                Option::None => return false,
+            };
+            if !program.names.spells(op.name, in region_operation(i).as_bytes()) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+// Whether validation can report a Region type error anywhere in this type.
+fn has_region(in types: Types, known: Known, ty: u32) -> bool {
+    let node = types.node(ty);
+    if node.kind == TyKind::Named
+        && (is_handle_name(known, node.name) || (node.name == known.tiled_seq && node.n == 2))
+    {
+        return true;
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            if has_region(in types, known, types.arg(ty, i)) {
+                return true;
+            }
+        }
+    }
+    node.kind == TyKind::Fn && has_region(in types, known, node.r)
+}
+
+fn valid_region_type(
+    in types: Types,
+    in names: Names,
+    known: Known,
+    ty: u32,
+    start: u64,
+    stop: u64,
+    inout diags: Diags
+) {
+    let node = types.node(ty);
+    if validate_type(in types, in names, known, ty, start, stop, inout diags) {
+        // The region rules already validate the capability argument itself.
+        if node.name == known.tiled_seq {
+            valid_region_type(
+                in types,
+                in names,
+                known,
+                types.arg(ty, 0),
+                start,
+                stop,
+                inout diags
+            );
+        } else {
+            for i in 1..w(node.n) {
+                valid_region_type(
+                    in types,
+                    in names,
+                    known,
+                    types.arg(ty, i),
+                    start,
+                    stop,
+                    inout diags
+                );
+            }
+        }
+    } else if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
+        for i in 0..w(node.n) {
+            valid_region_type(
+                in types,
+                in names,
+                known,
+                types.arg(ty, i),
+                start,
+                stop,
+                inout diags
+            );
+        }
+        if node.kind == TyKind::Fn {
+            valid_region_type(in types, in names, known, node.r, start, stop, inout diags);
+        }
+    }
+}
+
+fn check_type(
+    inout program: CollectedProgram,
+    f: FnInfo,
+    ty: u32,
+    start: u32,
+    stop: u32,
+    inout diags: Diags
+) {
+    let known = program.world.k;
+    if !has_region(in program.types, known, ty) {
+        return;
+    }
+    let mut labels = vars_new();
+    let effects = program.types.row(f.effects);
+    for i in 0..w(effects.n) {
+        let effect = program.types.effect_at(add(w(effects.a), i));
+        if effect.label != 0 && effect.name == known.region {
+            let source = wrapping_sub(effect.label, 1);
+            let mut key = ChunkSeq::new[u8]();
+            key.extend(in "$fncap:".as_bytes());
+            program.names.write(f.name, inout key);
+            key.push(COLON);
+            push_decimal(inout key, i);
+            labels.set(source, program.names.intern(in key.as_slice()));
+        }
+    }
+    let normalized = normalize(inout program.types, known, ty, in labels);
+    valid_region_type(
+        in program.types,
+        in program.names,
+        known,
+        normalized,
+        w(start),
+        w(stop),
+        inout diags
+    );
+}
+
+fn write_range(inout out: ChunkSeq[u8], in diags: Diags, start: u64, stop: u64) {
+    for i in start..stop {
+        out.push(u8_at(in diags.text, i));
+    }
+}
+
+pub fn check_region_signatures(inout program: CollectedProgram, inout out: ChunkSeq[u8]) {
+    if !builtin(in program) {
+        return;
+    }
+    let mut diags = diags_new();
+    for i in 0..program.fns.len() {
+        let f = match program.fns.try_get(i) {
+            Option::Some(row) => row,
+            Option::None => continue,
+        };
+        check_type(inout program, f, f.result, f.start, f.end, inout diags);
+        for i in 0..w(f.pn) {
+            let p = match program.params.try_get(add(w(f.pa), i)) {
+                Option::Some(p) => p,
+                Option::None => continue,
+            };
+            check_type(inout program, f, p.ty, p.start, p.end, inout diags);
+        }
+    }
+    for i in 0..diags.len() {
+        let row = diags.row(i);
+        write_range(inout out, in diags, row.code_a, row.msg_a);
+        out.extend(in ": ".as_bytes());
+        write_range(inout out, in diags, row.msg_a, row.msg_b);
+        out.extend(in " (bytes ".as_bytes());
+        push_decimal(inout out, row.start);
+        out.extend(in "..".as_bytes());
+        push_decimal(inout out, row.stop);
+        out.extend(in ")\n".as_bytes());
+        write_range(inout out, in diags, row.help_a, row.end);
+        out.push(10);
+    }
+}
