@@ -95,13 +95,15 @@ const DECLINES: &[&str] = &[
 /// The functions Stage 2 must lower as Rust does today. The rest differ
 /// where Stage 2's checker records less than Rust's: overflow and partial
 /// operations (`fallible`) and the unit type of statements.
-const MIN_SAME_FUNCTIONS: usize = 77;
+const MIN_SAME_FUNCTIONS: usize = 96;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
 /// declared the `.vsys` constants, #2741, result ranges across calls, and
-/// the option prelude parsed from its file as Rust parses it).
-const MIN_SAME_PORT_FUNCTIONS: usize = 20796;
+/// the option and Beacon preludes parsed from their files as Rust parses them,
+/// handler literal joins, `let` pattern spans compared within the body, and
+/// ebpf once or-pattern arms kept their callees).
+const MIN_SAME_PORT_FUNCTIONS: usize = 21892;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -145,16 +147,36 @@ fn functions(dump: &str) -> std::collections::BTreeMap<String, Vec<String>> {
     out
 }
 
-/// The range `lo..=hi` of a body's `@a..b` spans.
+/// How far a `bind` line's pattern span sits after its `bind` word
+/// (`bind %value count start end`).
+const BIND_SPAN_OFFSET: usize = 3;
+
+/// The range `lo..=hi` of a body's `@a..b` spans and `bind` pattern spans
+/// (a `let` pattern sits before its value's first span).
 fn span_range(body: &[String]) -> Option<(u64, u64)> {
     let mut range: Option<(u64, u64)> = None;
-    for w in body.iter().flat_map(|l| l.split(' ')) {
-        let Some((a, b)) = w.strip_prefix('@').and_then(|s| s.split_once("..")) else {
-            continue;
-        };
-        if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
-            let (lo, hi) = range.unwrap_or((a, b));
-            range = Some((lo.min(a), hi.max(b)));
+    let mut widen = |a: u64, b: u64| {
+        let (lo, hi) = range.unwrap_or((a, b));
+        range = Some((lo.min(a), hi.max(b)));
+    };
+    for line in body {
+        let words: Vec<&str> = line.split(' ').collect();
+        let number = |i: usize| words.get(i).and_then(|w| w.parse::<u64>().ok());
+        if let Some(i) = words.iter().position(|w| *w == "bind")
+            && let (Some(a), Some(b)) = (
+                number(i + BIND_SPAN_OFFSET),
+                number(i + BIND_SPAN_OFFSET + 1),
+            )
+        {
+            widen(a, b);
+        }
+        for w in &words {
+            let Some((a, b)) = w.strip_prefix('@').and_then(|s| s.split_once("..")) else {
+                continue;
+            };
+            if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) {
+                widen(a, b);
+            }
         }
     }
     range
@@ -429,6 +451,25 @@ pub fn pick(t: [u64; 4], x: u64) -> u64 { t[lane(x)] }",
         "fn take(in s: ChunkSeq[u8]) -> u64 { s.len() }
 pub fn part(d: u64, in s: ChunkSeq[u8]) -> u64 eff [Fail[RuntimeError]] { if d != 0 { let n = take(in s); n / d } else { 0 } }",
         &["part", "take"],
+    ),
+    // Or-pattern arms (ebpf's `decode_slot`): each alternative calls its
+    // body's callees.
+    (
+        "or_arms",
+        "fn low(x: u64) -> u64 { x }
+fn high(x: u64) -> u64 { wrapping_add(x, 1) }
+pub fn pick(x: u64) -> u64 { match x & 7 { 4 | 7 => low(x), 5 | 6 => high(x), 0 => 1, _ => 0 } }",
+        &["high", "low", "pick"],
+    ),
+    // A literal handler type bound to a `let` its uses type (`failed` is
+    // `u64`): the handler's span takes that kind.
+    (
+        "handler_literals",
+        "fn emit(x: u64) -> u64 { x }
+pub fn code(d: u64) -> u64 { let failed = handle Fail[RuntimeError] in { let q = 10 / d; 0 } with { return v => v, raise(e, k) => d, }; emit(wrapping_sub(failed, 1000)) }
+pub fn magic(m: u64) -> u64 { let r = handle Fail[RuntimeError] in { let q = 10 / m; if q != 2 { 4 } else { 0 } } with { return x => x, raise(e, k) => 3, }; emit(r) }
+pub fn nest(d: u64) -> u64 { handle Fail[RuntimeError] in { handle Fail[ArithOverflow] in { let q = 10 / d; 0 } with { return v => v, raise(e, k) => 1, } } with { return v => v, raise(e, k) => 1, } }",
+        &["code", "emit", "magic", "nest"],
     ),
     (
         "floats",
@@ -827,6 +868,9 @@ fn stage2_port_calls_inputs_read_as_rust_ones() {
         "only {} port functions lowered as Rust lowers them",
         t.same_fns
     );
+    // Every port library has Rust's instances and declarations (ebpf was
+    // the last, until or-pattern arms kept their callees).
+    assert!(t.failures.is_empty(), "{}", t.failures.join("\n\n"));
 }
 
 /// The calls section's world-flags bit for element views

@@ -55,6 +55,7 @@ use @vesper/cranelift::{
     module_pointer_type
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
+use @vesper/codegen-seq-emit::{runtime_args};
 use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words};
 use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, pass_steps, run_steps};
 use @vesper/native-vectorize::{vectorize_script};
@@ -65,9 +66,7 @@ use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why,
 use @vesper/codegen-calls::data::{calls_input_round_trip};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/place-ir::{Program, read_program};
-use @vesper/codegen-aggregates::homes::{
-    HOMES_ELSEWHERE, HOMES_LISTED, HOMES_SPLIT, HOMES_UNPLANNED
-};
+use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNPLANNED};
 use @vesper/bounds-hoist::pass::{entry_views};
 use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
@@ -76,7 +75,7 @@ use self::declare::{
     Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, declare_executable,
     declare_library, declared_new, exports_new
 };
-use self::generic::{HOME_HEADER_WORDS, NO_INSTANCE_PLAN, home_entry, instance_plans};
+use self::generic::{HOMES_ENTRY, HOME_HEADER_WORDS, NO_INSTANCE_PLAN, home_entry, instance_plans};
 
 // The answer's status words.
 const OK: u64 = 0;
@@ -136,8 +135,6 @@ const REFUSED_TAIL: Str = " definitions refused";
 // Between the definition and why the planner gave it no plan.
 const WHY_SEPARATOR: Str = ": ";
 const RESULT_HOMES: Str = "a definition builds its result in place, but has no result pointer: ";
-const NO_HOMES: Str = "a definition has no result homes: ";
-const SPLIT_LOCALS: Str = "a definition splits locals, which the walk lowers itself: ";
 const ELSEWHERE_HOMES: Str = "a definition builds a value in place outside its result: ";
 const NO_REFUSAL: Str = "";
 
@@ -231,11 +228,13 @@ fn define_one(
     locations: u64,
     in d: Declared,
     in plans: Plans,
-    in calls: CallWords
+    in calls: CallWords,
+    in runtime: Slice[u64],
+    inout pending: ChunkSeq[Builder],
+    inout pending_at: ChunkSeq[u64]
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let optimize = if d.optimize { SET } else { 0 };
-    let const_time = at64(in d.const_time, index) == SET;
     if at64(in d.plain, index) != SET || !plans.graph_plain(index) {
         err.extend(in NOT_PLAIN.as_bytes());
         push_dec(inout err, index);
@@ -315,13 +314,14 @@ fn define_one(
     } else {
         at64(in homes, 0)
     };
-    let refusal = if home_status == HOMES_SPLIT {
-        SPLIT_LOCALS
-    } else if home_status == HOMES_ELSEWHERE {
+    // A graph the walk lowers itself (split locals, another home, no
+    // plan) lists no homes, as before result homes; one that also builds
+    // in its result stays refused.
+    let listed = home_status == HOMES_LISTED;
+    let in_result = homes.len() >= HOME_HEADER_WORDS && at64(in homes, 1) != 0;
+    let refusal = if home_status == HOMES_ELSEWHERE && in_result {
         ELSEWHERE_HOMES
-    } else if home_status != HOMES_LISTED {
-        NO_HOMES
-    } else if at64(in homes, 1) != 0 && !has_pointer {
+    } else if listed && in_result && !has_pointer {
         RESULT_HOMES
     } else {
         NO_REFUSAL
@@ -361,7 +361,11 @@ fn define_one(
     args.push(nc);
     args.extend(in callees.as_slice());
     args.push(result);
-    args.extend(in homes[1..homes.len()]);
+    if listed {
+        args.extend(in homes[1..homes.len()]);
+    } else {
+        args.push(0);
+    }
     // No parameter has an address: every one is its block parameter
     // (`codegen_swap::body::NO_VALUE` per parameter, #2563).
     args.push(widen_u64(wrapping_sub(np, first)));
@@ -389,9 +393,11 @@ fn define_one(
             }
         }
     }
-    // No sequence runtime words: a body that frees drop slots in an
-    // object without the runtime is declined (#2653).
-    args.push(0);
+    // The sequence runtime's words (#2653): a body that grows a sequence
+    // or frees a drop slot defines the runtime at its first use, as the
+    // walk does.
+    args.push(runtime.len());
+    args.extend(in runtime);
     args.extend(in plans.words[at..plan_end]);
     let answer = emit_body_words(args, inout b, inout m);
     if answer != HANDLED {
@@ -414,11 +420,39 @@ fn define_one(
             return err;
         }
     }
+    // `native.rs` defers an optimized definition until every function is
+    // lowered (`deferred_defs`): what a lowering defines into the module,
+    // such as the sequence runtime at a body's first growth (#2653), comes
+    // before it.
+    if optimize == SET {
+        pending.push(b);
+        pending_at.push(index);
+        return err;
+    }
     let func = FuncId { id: wrapping_u32(id) };
-    // `native.rs` outlines the cold paths of a deferred (optimized)
-    // definition unless it is constant-time, then defines it and its
-    // helpers in outline order.
-    if optimize == SET && !const_time {
+    if !define_with_cold_helpers(inout m, func, b) {
+        let message = module_error_text(in m);
+        err.extend(in message.as_slice());
+        if err.len() == 0 {
+            err.extend(in DEFINE_FAILED.as_bytes());
+        }
+    }
+    err
+}
+
+// A deferred definition of instance `index` (`native.rs`'s
+// `deferred_defs` loop): its cold paths outlined unless it is
+// constant-time, then it and its helpers defined in outline order. Empty
+// on success, else the error.
+fn define_deferred(
+    inout m: Module,
+    index: u64,
+    sink b: Builder,
+    in d: Declared
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut b = b;
+    if at64(in d.const_time, index) != SET {
         let words = function_words(inout b, 0, ty_i64().code);
         let script = outline_script(in words.as_slice());
         if words.len() == 0 || outline_cold(inout b, inout m, in script.as_slice()) == invalid() {
@@ -429,6 +463,7 @@ fn define_one(
             return err;
         }
     }
+    let func = FuncId { id: wrapping_u32(at64(in d.ids, index)) };
     if !define_with_cold_helpers(inout m, func, b) {
         let message = module_error_text(in m);
         err.extend(in message.as_slice());
@@ -437,6 +472,66 @@ fn define_one(
         }
     }
     err
+}
+
+// The deferred definitions, in lowering order (`pending` holds them in
+// that order; `pending_at` their instances). Empty on success, else the
+// first error, with every builder freed.
+fn define_pending(
+    inout m: Module,
+    sink pending: ChunkSeq[Builder],
+    in pending_at: ChunkSeq[u64],
+    in d: Declared
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    // Popped once into `order`, the builders come off it first to last.
+    let mut rest = pending;
+    let mut order: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
+    loop {
+        match rest.pop() {
+            Option::Some(b) => order.push(b),
+            Option::None => break,
+        }
+    }
+    drained(rest);
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut k: u64 = 0;
+    loop {
+        match order.pop() {
+            Option::Some(b) => {
+                if err.len() != 0 {
+                    builder_free(b);
+                } else {
+                    err = define_deferred(inout m, at64(in pending_at, k), b, in d);
+                }
+                k = wrapping_add(k, 1);
+            }
+            Option::None => break,
+        }
+    }
+    drained(order);
+    err
+}
+
+// Frees the builders of `pending`.
+fn free_pending(sink pending: ChunkSeq[Builder]) eff [Ffi[Cranelift]] {
+    let mut rest = pending;
+    loop {
+        match rest.pop() {
+            Option::Some(b) => builder_free(b),
+            Option::None => break,
+        }
+    }
+    drained(rest);
+}
+
+// Consumes `s`, which every caller has emptied.
+fn drained(sink s: ChunkSeq[Builder]) {
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(s)
+    } with {
+        return u => u,
+        raise(e, k) => (),
+    }
 }
 
 // The CLIF passes of an optimized definition, as `native.rs` runs them
@@ -615,6 +710,8 @@ fn plans_of(
     // per program function: the start of its plan words
     let mut by_row: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // The optimize path's result homes of the program's graphs.
+    let mut main_homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut k: u64 = 0;
     loop {
         if wrapping_add(k, PLAN_HEADER_WORDS) > words.len() {
@@ -622,6 +719,13 @@ fn plans_of(
         }
         let row = at64(in words, k);
         let n = at64(in words, wrapping_add(k, 1));
+        if row == HOMES_ENTRY {
+            let start = wrapping_add(k, PLAN_HEADER_WORDS);
+            let end = wrapping_add(start, n);
+            main_homes.extend(in words[start..end]);
+            k = end;
+            continue;
+        }
         // A function's nested calls, for `call_words_of`.
         if row >= NESTED_CALLS_ENTRY {
             let start = wrapping_add(k, PLAN_HEADER_WORDS);
@@ -664,7 +768,8 @@ fn plans_of(
         let mut plan = NO_PLAN;
         let mut plain: u64 = 0;
         // the start of the instance's result homes entry, in
-        // `generic.homes` for a generic instance, else `generic.main_homes`
+        // `generic.words` (after its plan words) for a generic instance,
+        // else in `main_homes`
         let mut home = NO_PLAN;
         let mut from_instance = false;
         let mut view = NO_PLAN;
@@ -677,7 +782,7 @@ fn plans_of(
                     Option::None => NO_PLAN,
                 };
                 plain = if graph_plain(in p, j) { SET } else { 0 };
-                home = home_entry(in generic.main_homes, j);
+                home = home_entry(in main_homes, j);
                 // The slice parameters the optimize path reads once at
                 // entry (`entry_views`); any other header hoist leaves the
                 // graph to the walk.
@@ -699,11 +804,10 @@ fn plans_of(
             } else {
                 wrapping_add(words.len(), own)
             };
-            let own_home = at64(in generic.home_at, i);
-            home = if own_home == NO_INSTANCE_PLAN {
+            home = if own == NO_INSTANCE_PLAN || !d.optimize {
                 NO_PLAN
             } else {
-                own_home
+                wrapping_add(own, at64(in generic.words, wrapping_sub(own, 1)))
             };
             from_instance = true;
             reason = at64(in generic.why, i);
@@ -712,9 +816,9 @@ fn plans_of(
         graph.push(plain);
         home_at.push(
             if from_instance {
-                copy_homes(in generic.homes, home, inout homes)
+                copy_homes(in generic.words, home, inout homes)
             } else {
-                copy_homes(in generic.main_homes, home, inout homes)
+                copy_homes(in main_homes, home, inout homes)
             }
         );
         view_at.push(view);
@@ -864,6 +968,37 @@ pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]]
     object_of(in req, true)
 }
 
+// The triples' operating system word that makes the runtime's Windows
+// flag.
+const WINDOWS: Str = "windows";
+
+// The sequence runtime's argument words for `triple`
+// (`codegen_swap::seq::runtime_args`).
+pub fn runtime_words(in triple: Slice[u8]) -> ChunkSeq[u64] {
+    runtime_args(contains(in triple, WINDOWS))
+}
+
+// Whether `word` occurs in `s`.
+fn contains(in s: Slice[u8], in word: Str) -> bool {
+    let w = word.as_bytes();
+    if w.len() > s.len() {
+        return false;
+    }
+    for at in 0..wrapping_add(wrapping_sub(s.len(), w.len()), 1) {
+        let mut same = true;
+        for i in 0..w.len() {
+            if s.try_get(wrapping_add(at, i)).unwrap_or(0) != w.try_get(i).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
 fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
@@ -920,15 +1055,29 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
     let plans = plans_of(in walk.as_slice(), in calls[from..calls.len()], in d, executable);
     let count = d.ids.len();
     let callees = call_words_of(in walk.as_slice(), in plans.nested.as_slice(), count);
+    let runtime = runtime_words(in triple.as_slice());
+    let mut pending: ChunkSeq[Builder] = ChunkSeq::new[Builder]();
+    let mut pending_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // A library stops at its first refused definition. An executable
     // goes on through the rest, so its error also says how many the body
     // hook still refuses (the Rust-free vesper's meter, #2831).
     let mut first_err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut refused: u64 = 0;
     for index in 0..count {
-        let err = define_one(inout m, index, locations, in d, in plans, in callees);
+        let err = define_one(
+            inout m,
+            index,
+            locations,
+            in d,
+            in plans,
+            in callees,
+            in runtime.as_slice(),
+            inout pending,
+            inout pending_at
+        );
         if err.len() != 0 {
             if !executable {
+                free_pending(pending);
                 module_free(m);
                 return failure(in err.as_slice());
             }
@@ -939,6 +1088,7 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         }
     }
     if refused != 0 {
+        free_pending(pending);
         module_free(m);
         first_err.push(NEWLINE);
         push_dec(inout first_err, refused);
@@ -946,6 +1096,11 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         push_dec(inout first_err, count);
         first_err.extend(in REFUSED_TAIL.as_bytes());
         return failure(in first_err.as_slice());
+    }
+    let err = define_pending(inout m, pending, in pending_at, in d);
+    if err.len() != 0 {
+        module_free(m);
+        return failure(in err.as_slice());
     }
     if !executable {
         // `compile_exports` after the walk: the 128-bit export entries, then
