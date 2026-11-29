@@ -294,6 +294,13 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
         CompilerExecCheck::NonZero,
     ),
     (
+        "check-lower-input",
+        "@vesper/check-lower-input",
+        "packages/vesper-check-lower-input",
+        "lower_input_words(in \"\").len()",
+        CompilerExecCheck::NonZero,
+    ),
+    (
         "check-diagnostics",
         "@vesper/check-diagnostics",
         "packages/vesper-check-diagnostics",
@@ -551,7 +558,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-driver-passes",
-        "the compile commands' pass sequence over its `DriverHost` seam (#2919): the hybrid's driver module (crates/vesper-hybrid/modules/driver) is a thin handler over it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it once @vesper/cli handles the seam",
+        "the compile commands' pass sequence over its host seam (src/host.ves, #2919): the hybrid's driver module (crates/vesper-hybrid/modules/driver) is a thin wrapper over it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it once @vesper/cli replaces the host module",
     ),
     (
         "vesper-cli",
