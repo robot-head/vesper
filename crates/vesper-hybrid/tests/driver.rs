@@ -893,6 +893,10 @@ fn wasm_build_matches_the_rust_pass() {
         ("generic-entry.ves", "fn main[T](in x: T) -> i64 { 42 }"),
         ("inout-entry.ves", "fn main(inout x: i64) -> i64 { x }"),
         (
+            "open-entry-row.ves",
+            "fn main[r: eff]() -> i64 eff [r] { 42 }",
+        ),
+        (
             "unhandled-entry-effect.ves",
             "effect Ping { fn ping(); } fn main() eff [Ping] { Ping::ping(); }",
         ),
