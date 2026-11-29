@@ -1810,8 +1810,6 @@ fn define_instances_observed_with_trace<M: Module>(
         matches!(linkage, DefinitionLinkage::Object) && observer.is_none() && instrument.is_none();
     let mut deferred_defs = Vec::new();
     let mut fbctx = FunctionBuilderContext::new();
-    let mut strings = std::collections::HashMap::new();
-    let mut tables = std::collections::HashMap::new();
     for (key, (name, generic_vars)) in instances {
         let f = concrete(world, name, generic_vars)?;
         let entry_name = trace_entry.map(|(e, _)| e).unwrap_or("");
@@ -1903,8 +1901,6 @@ fn define_instances_observed_with_trace<M: Module>(
                 world,
                 ids,
                 program,
-                strings: &mut strings,
-                tables: &mut tables,
                 invariant_headers: BTreeSet::new(),
                 capabilities: BTreeMap::new(),
                 next_capability: 0,
@@ -3254,8 +3250,6 @@ struct Codegen<'a, 'b, M: Module> {
     world: &'b World,
     ids: &'b BTreeMap<String, FuncId>,
     program: &'b crate::ir::Program,
-    strings: &'b mut std::collections::HashMap<Box<[u8]>, cranelift_module::DataId>,
-    tables: &'b mut std::collections::HashMap<String, (cranelift_module::DataId, u32)>,
     /// View and handle pointers of borrowed parameters whose header words
     /// are invariant for the whole call ([`crate::bounds_hoist::stable_views`]).
     invariant_headers: BTreeSet<ir::Value>,
@@ -8040,6 +8034,13 @@ impl<M: Module> Codegen<'_, '_, M> {
                 let av = self.expr(a)?;
                 let bv = self.expr(b)?;
                 self.bit_builtin(op, av, Some(bv))?
+            }
+            ExprKind::Binary(op, a, b) if crate::numeric::wrapping_operator(op).is_some() => {
+                let av = self.expr(a)?;
+                let bv = self.expr(b)?;
+                let op = crate::numeric::wrapping_operator(op).unwrap_or(op);
+                let value = self.binary(op, av, bv, false)?;
+                self.coerce(value, Some(&self.ty(e)))
             }
             ExprKind::Binary(op, a, b) if op == "&&" || op == "||" => {
                 let lit = Expr {
