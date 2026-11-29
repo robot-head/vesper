@@ -704,6 +704,7 @@ impl<'m> Writer<'m> {
         let Module {
             items,
             type_aliases,
+            symbolic_array_lengths: _,
             sugar_origins: _,
             model_uses,
             trait_bounds,

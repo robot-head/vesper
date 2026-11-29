@@ -197,9 +197,9 @@ fn array_types_and_literals_are_homogeneous_tuples() {
 }
 
 #[test]
-fn array_lengths_must_be_integer_literals() {
+fn repeated_values_require_literals_and_type_lengths_are_bounded() {
+    rejects("fn f(in n: u64, in a: [u64; n]) -> u64 { 0 }", "E0221");
     for source in [
-        "fn f(in a: [u64; n]) -> u64 { 0 }",
         "fn f() -> u64 { let a = [0; n]; 0 }",
         "fn f(in a: [u64; 99999999]) -> u64 { 0 }",
     ] {
