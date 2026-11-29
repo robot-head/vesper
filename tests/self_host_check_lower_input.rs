@@ -149,9 +149,11 @@ fn lowering_over_vesper_input_matches_rust() {
         eprintln!("  {d}");
     }
     assert!(differ.is_empty());
-    // A coverage floor: more files lowered from the Vesper input than
-    // declined (131 of 237 on the whole corpus).
-    assert!(matched > total, "{matched} match, {total} declined");
+    // A coverage floor on the whole corpus (BUILD.bazel samples every
+    // fourth file): more files lowered from the Vesper input than declined.
+    if !sampled() {
+        assert!(matched > total, "{matched} match, {total} declined");
+    }
 }
 
 /// `@vesper/ir-check` over the Vesper program against `ir_check::validate`
@@ -172,6 +174,15 @@ fn ir_check_difference(
     };
     let found = check_words::decode_diagnostics(&check.words(&input));
     (found != expected).then(|| format!("IR check: rust {expected:?}, vesper {found:?}"))
+}
+
+/// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floor
+/// counts the whole corpus.
+fn sampled() -> bool {
+    std::env::var("CHECK_HARNESS_STRIDE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n > 1)
 }
 
 /// The decline code of a world check-collect reports a diagnostic for
