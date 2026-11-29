@@ -166,6 +166,7 @@ impl Session {
                     o.entry(),
                     o.target(),
                     o.optimize,
+                    o.slot(TARGET_FEATURES).is_some_and(|f| !f.is_empty()),
                 ) {
                     Some(request) => {
                         self.text = request;

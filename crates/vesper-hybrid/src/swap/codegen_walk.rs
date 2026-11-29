@@ -97,6 +97,10 @@ const EXE_SOURCE_LOCATIONS: u64 = 1;
 const EXE_EXPORTS: u64 = 1;
 // The calls task flag of an optimized entry (@vesper/codegen-calls `Task`).
 const TASK_OPTIMIZE: u64 = 1;
+// The opt-in switch of the executable path: Rust's object stays the default
+// until the path clears its flip gate (AGENTS.md, Rust-exit rules).
+const DRIVER_NATIVE_SWITCH: &str = "VESPER_HYBRID_DRIVER_NATIVE";
+const DRIVER_NATIVE_ON: &str = "1";
 
 /// The @vesper/native-lib executable request the Vesper driver builds the
 /// object of `vesper build` and `vesper emit --format object` from
@@ -106,16 +110,19 @@ const TASK_OPTIMIZE: u64 = 1;
 /// the calls input of the entry's first lowering. `None` leaves the build
 /// to Rust: an entry other than an effect-free `main`, a world the walk
 /// path does not cover (traces, a Windows target, an `inout` parameter,
-/// whose calls @vesper/native-lib does not lower as Rust does yet), a
-/// calls input that does not encode, or `VESPER_HYBRID_DRIVER_NATIVE=0`
-/// (the baseline).
+/// whose calls @vesper/native-lib does not lower as Rust does yet, or
+/// explicit `--target-features`, which native-lib's ISA does not read), a
+/// calls input that does not encode, or no `VESPER_HYBRID_DRIVER_NATIVE=1`
+/// (opt-in until the path clears its flip gate).
 pub(crate) fn driver_exe_request(
     world: &vesper::check::World,
     entry: &str,
     target: Option<&str>,
     optimize: bool,
+    target_features: bool,
 ) -> Option<Vec<u8>> {
-    if env_off("VESPER_HYBRID_DRIVER_NATIVE") || entry != EXE_ENTRY {
+    let opted_in = std::env::var_os(DRIVER_NATIVE_SWITCH).is_some_and(|v| v == DRIVER_NATIVE_ON);
+    if !opted_in || target_features || entry != EXE_ENTRY {
         return None;
     }
     let f = world.functions.get(entry)?;
