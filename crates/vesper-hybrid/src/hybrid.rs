@@ -20,10 +20,10 @@
 //! which swaps were on.
 //!
 //! Set `VESPER_HYBRID_SWAPS=gated` to install only the swaps whose flip gate
-//! passed, or `none` for none (`swaps`).
+//! passed (`swaps`).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-// Which swaps `install` installs: all, the flip-gated ones, or none
+// Which swaps `install` installs: all or the flip-gated ones
 // (`VESPER_HYBRID_SWAPS`, SH6 lane 2, #1397).
 #[path = "swaps.rs"]
 mod swaps;
@@ -257,7 +257,9 @@ pub(crate) use place_ir::driver_ir_lower_input;
 
 /// The Vesper driver's native executable code (#1894) takes the walk
 /// swap's calls input.
-pub(crate) use codegen_walk::driver_exe_request;
+pub(crate) use codegen_walk::{
+    DRIVER_NATIVE_FALLBACKS, DRIVER_NATIVE_REQUESTS, driver_exe_request,
+};
 
 /// The Vesper driver's `run` (#2053) evaluates through the run swap.
 pub(crate) use run::driver_run;

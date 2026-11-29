@@ -312,6 +312,11 @@ impl Tables {
                 self.name(s);
                 self.raw(0);
             }
+            Literal::ByteString(bytes) => {
+                self.raw(5);
+                self.name(&vesper::ast::byte_string_symbol(bytes));
+                self.raw(0);
+            }
             // A literal past `i128::MAX`: two raw words, like an Int.
             Literal::WideInt(n) => {
                 self.raw(4);
@@ -907,12 +912,16 @@ pub fn function_fits(f: &FunctionIr) -> bool {
 
 /// Whether [`program_input`] can encode the world and the program.
 pub fn encodable(w: &World, p: &Program) -> bool {
+    encodable_untyped(w, p) && w.types.values().all(literal_fits)
+}
+
+/// Whether the IR and the world without its expression types can be encoded.
+pub fn encodable_untyped(w: &World, p: &Program) -> bool {
     w.adts.values().all(|a| {
         a.variants
             .iter()
             .all(|v| v.fields.iter().all(|f| literal_fits(&f.ty)))
-    }) && w.types.values().all(literal_fits)
-        && p.functions.values().all(function_fits)
+    }) && p.functions.values().all(function_fits)
 }
 
 /// The input of a `@vesper/place-ir` entry: check-data's names, types and
@@ -1710,6 +1719,12 @@ impl Dec<'_> {
                 let hi = self.next() as u128;
                 Literal::WideInt(hi << 64 | lo)
             }
+            5 => {
+                let bytes =
+                    vesper::ast::bytes_from_symbol(&self.name()).expect("byte string symbol");
+                self.next();
+                Literal::ByteString(bytes)
+            }
             _ => {
                 let s = self.name();
                 self.next();
@@ -1724,6 +1739,7 @@ impl Dec<'_> {
         if depth > 512 {
             return Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span,
             };
@@ -1757,6 +1773,7 @@ impl Dec<'_> {
             kind,
             span,
             integer_kind: None,
+            float_kind: None,
         }
     }
 

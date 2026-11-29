@@ -20,14 +20,16 @@
 // paths are transliterated.
 
 use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST};
 use self::{
     Ast, ast_clone_in_heap, ast_new, none, ListRef, Lit, ExprNode, PatNode, TypeNode, StmtNode,
     ArgNode, ClauseNode, ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode,
-    AdtNode, FnNode, EffectDeclNode, ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode,
-    AssocBindNode, ConfNode, ItemNode, ModelUseNode, BoundNode, UseNode, UseNameNode, list_len,
-    list_at, expr_at, pat_at, type_at, lit_at, type_name
+    TypeAliasNode, AdtNode, FnNode, EffectDeclNode, ImplNode, TraitNode, AssocDeclNode,
+    TraitRefNode, WhereNode, AssocBindNode, ConfNode, ItemNode, ModelUseNode, BoundNode, UseNode,
+    UseNameNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, type_name, LIT_BYTE_STRING
 };
-use self::text::{parse_float, decode_string};
+use self::text::{parse_float, parse_f32, decode_string};
+use self::effect_aliases::{expand_effect_aliases};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/front::{P};
@@ -36,9 +38,11 @@ use @vesper/front::lex::{
     trivia_kind
 };
 use @vesper/front::diag::{diags_new};
+use @vesper/front::util::{character_scalar, byte_string_byte, integer_suffix_start};
 use @vesper/front::parse::{
-    hard_depth, head_word, parse_surface_tokens, parse_template_tokens, parse_test_tokens,
-    parse_tokens, sugar_operator_at
+    BracketType, bracket_member_at, bracket_type_at, value_type_arg, hard_depth, head_word,
+    parse_surface_tokens, parse_template_tokens, parse_test_tokens, parse_tokens, sugar_operator_at,
+    integer_word, integer_wide
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::kinds::{
@@ -49,16 +53,22 @@ use @vesper/front::kinds::{
     k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq, k_star_eq, k_slash_eq, k_percent_eq,
     k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent, k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge,
     k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot, k_dot_dot_eq, k_amp, k_caret, k_shl,
-    k_shr
+    k_shr, k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul,
+    k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap,
+    k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int, k_suffixed_float,
+    k_byte_string, k_coalesce, k_require_some
 };
 use @vesper/front::words::{
-    w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_trait, w_tiled, w_wire, w_for, w_where,
-    w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
-    w_underscore, w_super, w_const, is_primitive_word
+    w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
+    w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
+    w_continue, w_underscore, w_super, w_const, is_primitive_word, w_while, w_from_bits,
+    is_float_kind_word, w_alias, w_derive, derive_bit, w_export
 };
 
 // Symbols the lowering writes itself.
 pub copy struct Syms {
+    widen_character: u32,
+    widen_byte: u32,
     error: u32,
     empty: u32,
     ret: u32,
@@ -80,6 +90,21 @@ pub copy struct Syms {
     minus: u32
 }
 
+// An `effect alias Name = eff [..];` item: its name, its row and its span.
+pub copy struct EffectAlias {
+    name: u32,
+    row: u32,
+    start: u32,
+    end: u32
+}
+
+copy struct ConditionalBinding {
+    name: u32,
+    temporary: u32,
+    start: u64,
+    end: u64
+}
+
 // The lowering state.
 pub struct L {
     // The front end's parse: tokens, CST events, `halted`.
@@ -94,6 +119,8 @@ pub struct L {
     // End of the last consumed token (`Parser::end`).
     last: u64,
     no_struct: bool,
+    conditional_pattern: bool,
+    conditional_bindings: ChunkSeq[ConditionalBinding],
     // `bound_values`: a live count per AST symbol and an undo trail.
     vals: ChunkSeq[u32],
     vals_trail: ChunkSeq[u32],
@@ -108,6 +135,7 @@ pub struct L {
     // 1 for an untyped value enum member (`enum E: _`), whose uses are its
     // literal.
     const_untyped: ChunkSeq[u8],
+    aliases: ChunkSeq[EffectAlias],
     // Further items of the latest declaration: the member constants of a
     // value enum after its first (`Parser::extra_items`).
     extra: ChunkSeq[u32],
@@ -129,19 +157,19 @@ pub struct L {
 
 // ---------------------------------------------------------------- helpers
 
-fn inc(x: u64) -> u64 {
+pub fn inc(x: u64) -> u64 {
     wrapping_add(x, 1)
 }
 
-fn n32(x: u64) -> u32 {
+pub fn n32(x: u64) -> u32 {
     wrapping_u32(x)
 }
 
-fn w(x: u32) -> u64 {
+pub fn w(x: u32) -> u64 {
     widen_u64(x)
 }
 
-fn u32_at(in s: ChunkSeq[u32], i: u64) -> u32 {
+pub fn u32_at(in s: ChunkSeq[u32], i: u64) -> u32 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0,
@@ -404,16 +432,16 @@ fn bind_pattern(inout l: L, pat: u32) {
 
 // ---------------------------------------------------------------- nodes
 
-fn mark(in l: L) -> u64 {
+pub fn mark(in l: L) -> u64 {
     l.stk.len()
 }
 
-fn push(inout l: L, v: u32) {
+pub fn push(inout l: L, v: u32) {
     l.stk.push(v);
 }
 
 // The words pushed on the scratch stack since `m`, as a list.
-fn list_from(inout l: L, m: u64) -> u32 {
+pub fn list_from(inout l: L, m: u64) -> u32 {
     let n = wrapping_sub(l.stk.len(), m);
     if n == 0 {
         return 0;
@@ -440,6 +468,7 @@ fn lit_wide(inout l: L, kind: u8, neg: bool, bits: u64, hi: u64) -> u32 {
 
 // The high word of 2^127, the magnitude of `i128::MIN`.
 const HI_I128_MIN: u64 = 9223372036854775808;
+const MAX_U64: u64 = 18446744073709551615;
 
 // Whether `-` of literal `v` folds to a literal: any Int but `i128::MIN`,
 // and the WideInt 2^127 (which becomes `i128::MIN`).
@@ -570,86 +599,10 @@ fn item_node(inout l: L, kind: u8, node: u32) -> u32 {
 
 // ---------------------------------------------------------------- literals
 
-fn hex_value(c: u8) -> u64 {
-    if c >= 48 && c <= 57 {
-        widen_u64(wrapping_sub(c, 48))
-    } else if c >= 97 && c <= 102 {
-        widen_u64(wrapping_sub(c, 87))
-    } else if c >= 65 && c <= 70 {
-        widen_u64(wrapping_sub(c, 55))
-    } else {
-        16
-    }
-}
-
 // The value of Int token `i` (`_` removed), and whether it is at most
 // `u64::MAX`.
 fn int_value(in l: L, i: u64) -> (bool, u64) {
-    let s = tstart(in l, i);
-    let e = tend(in l, i);
-    let x = u8_at(in l.p.src, inc(s));
-    let hex = wrapping_sub(e, s) >= 2 && u8_at(in l.p.src, s) == 48 && (x == 120 || x == 88);
-    let from = if hex { wrapping_add(s, 2) } else { s };
-    let mut v: u64 = 0;
-    let mut digits: u64 = 0;
-    for j in from..e {
-        let c = u8_at(in l.p.src, j);
-        if c != 95 {
-            let d = hex_value(c);
-            if hex {
-                if v > 1152921504606846975 {
-                    return (false, 0);
-                }
-                v = wrapping_add(wrapping_shl_u64(v, 4), d);
-            } else {
-                if v > 1844674407370955161 || (v == 1844674407370955161 && d > 5) {
-                    return (false, 0);
-                }
-                v = wrapping_add(wrapping_mul(v, 10), d);
-            }
-            digits = inc(digits);
-        }
-    }
-    if digits == 0 {
-        return (false, 0);
-    }
-    (true, v)
-}
-
-// The value of Int token `i` (`_` removed) as a 128-bit (high, low) pair,
-// and whether it is at most `u128::MAX`.
-fn int_value_wide(in l: L, i: u64) -> (bool, u64, u64) {
-    let s = tstart(in l, i);
-    let e = tend(in l, i);
-    let x = u8_at(in l.p.src, inc(s));
-    let hex = wrapping_sub(e, s) >= 2 && u8_at(in l.p.src, s) == 48 && (x == 120 || x == 88);
-    let from = if hex { wrapping_add(s, 2) } else { s };
-    let base: u128 = if hex { 16 } else { 10 };
-    let mut v: u128 = 0;
-    let mut digits: u64 = 0;
-    for j in from..e {
-        let c = u8_at(in l.p.src, j);
-        if c != 95 {
-            let d = widen_u128(hex_value(c));
-            v = match checked_mul_u128(v, base) {
-                Option::Some(m) => m,
-                Option::None => {
-                    return (false, 0, 0);
-                }
-            };
-            v = match checked_add_u128(v, d) {
-                Option::Some(a) => a,
-                Option::None => {
-                    return (false, 0, 0);
-                }
-            };
-            digits = inc(digits);
-        }
-    }
-    if digits == 0 {
-        return (false, 0, 0);
-    }
-    (true, wrapping_u64(v >> 64), wrapping_u64(v))
+    integer_word(in l.p.src.as_slice(), tstart(in l, i), tend(in l, i))
 }
 
 // `digits.parse::<u32>()` on the raw text of Int token `i`.
@@ -673,24 +626,55 @@ fn u32_value(in l: L, i: u64) -> (bool, u64) {
 // `Parser::literal`: a Lit index, or NONE.
 fn literal(inout l: L) -> u32 {
     let k = kind(in l);
-    if k == k_int() {
+    if k == k_character() || k == k_byte() {
         let i = bump(inout l);
-        let (ok, v) = int_value(in l, i);
+        let is_byte = k == k_byte();
+        let start = wrapping_add(tstart(in l, i), if is_byte { 2 } else { 1 });
+        let end = wrapping_sub(tend(in l, i), 1);
+        let scalar = character_scalar(in l.p.src.as_slice(), start, end, is_byte).unwrap_or(0);
+        lit(inout l, 1, false, widen_u64(scalar))
+    } else if k == k_int() || k == k_suffixed_int() {
+        let i = bump(inout l);
+        let p = tstart(in l, i);
+        let end = tend(in l, i);
+        let digit_end = if k == k_suffixed_int() {
+            integer_suffix_start(in l.p.src.as_slice(), p, end)
+        } else {
+            end
+        };
+        let (ok, v) = integer_word(in l.p.src.as_slice(), p, digit_end);
         if ok {
             return lit(inout l, 1, false, v);
         }
-        // `Literal::int`: an Int up to `i128::MAX`, a WideInt above.
-        let (wide, hi, lo) = int_value_wide(in l, i);
-        if !wide {
-            lit(inout l, 1, false, 0)
-        } else if hi >= HI_I128_MIN {
+        // The largest positive values remain WideInt in the AST.
+        let wide = match integer_wide(in l.p.src.as_slice(), p, digit_end) {
+            Option::Some(v) => v,
+            Option::None => return lit(inout l, 1, false, 0),
+        };
+        let hi = wrapping_u64(wide >> 64);
+        let lo = wrapping_u64(wide);
+        if hi >= HI_I128_MIN {
             lit_wide(inout l, 5, false, lo, hi)
         } else {
             lit_wide(inout l, 1, false, lo, hi)
         }
-    } else if k == k_float() {
+    } else if k == k_float() || k == k_suffixed_float() {
         let i = bump(inout l);
-        let bits = parse_float(in l.p.src, tstart(in l, i), tend(in l, i));
+        let start = tstart(in l, i);
+        let end = tend(in l, i);
+        let suffix_length: u64 = 3;
+        let digit_end = if k == k_suffixed_float() {
+            wrapping_sub(end, suffix_length)
+        } else {
+            end
+        };
+        let bits = if k == k_suffixed_float()
+            && u8_at(in l.p.src, wrapping_add(digit_end, 1)) == 51
+        {
+            parse_f32(in l.p.src, start, digit_end)
+        } else {
+            parse_float(in l.p.src, start, digit_end)
+        };
         lit(inout l, 2, false, bits)
     } else if k == k_true() {
         bump(inout l);
@@ -698,6 +682,25 @@ fn literal(inout l: L) -> u32 {
     } else if k == k_false() {
         bump(inout l);
         lit(inout l, 3, false, 0)
+    } else if k == k_byte_string() {
+        let i = bump(inout l);
+        let mut at = wrapping_add(tstart(in l, i), 2);
+        let end = wrapping_sub(tend(in l, i), 1);
+        l.buf.clear();
+        loop {
+            if at >= end {
+                break;
+            }
+            match byte_string_byte(in l.p.src.as_slice(), at, end) {
+                Option::Some((byte, next)) => {
+                    let _ = l.buf.push_char(widen_u32(byte));
+                    at = next;
+                },
+                Option::None => break,
+            }
+        }
+        let s = intern_buf(inout l);
+        lit(inout l, LIT_BYTE_STRING, false, widen_u64(s))
     } else if k == k_string() {
         let i = bump(inout l);
         l.buf.clear();
@@ -781,6 +784,9 @@ fn pass_word_is_mode(in l: L, params: bool) -> bool {
         || n == k_int()
         || n == k_float()
         || n == k_string()
+        || n == k_character()
+        || n == k_byte()
+        || n == k_byte_string()
         || n == k_true()
         || n == k_false()
         || n == k_l_brace()
@@ -821,7 +827,7 @@ fn at_path_root(in l: L) -> bool {
         return nth(in l, 1) == k_colon_colon();
     }
     if k == k_lower() {
-        return at_word(in l, 0, w_super()) && nth(in l, 1) == k_colon_colon();
+        return nth(in l, 1) == k_colon_colon();
     }
     if k != k_at() {
         return false;
@@ -845,15 +851,30 @@ fn at_path_root(in l: L) -> bool {
 fn package_name_buf(inout l: L) {
     let i = bump(inout l);
     push_tok(inout l, i);
+    let root = l.last;
+    let mut separated = false;
     loop {
         let k = kind(in l);
-        if !(k == k_lower() || k == k_minus() || k == k_slash() || k == k_int())
-            || cur_start(in l) != l.last
-        {
+        let start = cur_start(in l);
+        if start != l.last {
             return;
         }
-        let j = bump(inout l);
-        push_tok(inout l, j);
+        if k == k_lower() || k == k_minus() || k == k_slash() || k == k_int() {
+            separated = separated || k == k_slash();
+            let j = bump(inout l);
+            push_tok(inout l, j);
+        } else if k == k_colon_colon()
+            && !separated
+            && start > root
+            && nth(in l, 1) == k_lower()
+            && tend(in l, idx(in l, 0)) == tstart(in l, idx(in l, 1))
+        {
+            separated = true;
+            bump(inout l);
+            l.buf.push_str(in "/");
+        } else {
+            return;
+        }
     }
 }
 
@@ -968,7 +989,9 @@ fn generics(inout l: L) -> u32 {
                         });
                         l.pending.push(b.raw());
                     } else {
-                        expect(inout l, k_mod());
+                        if !is_mode_kind(kind(in l)) {
+                            expect(inout l, k_mod());
+                        }
                         let md = mode(inout l);
                         bound = if md == 3 { 2 } else { md };
                     }
@@ -998,23 +1021,30 @@ fn fields(inout l: L) -> u32 {
         if at_word(in l, 0, w_pub())
             && ((nth(in l, 1) == k_lower() && nth(in l, 2) == k_colon())
                 || ((at_word(in l, 1, w_hot()) || at_word(in l, 1, w_cold()))
-                    && nth(in l, 2) == k_lower()
-                    && nth(in l, 3) == k_colon()))
+                    && ((nth(in l, 2) == k_lower() && nth(in l, 3) == k_colon())
+                        || is_mode_kind(nth(in l, 2))))
+                || is_mode_kind(nth(in l, 1)))
         {
             bump(inout l);
         }
         let mut temperature: u8 = 0;
-        if at_word(in l, 0, w_hot()) && nth(in l, 1) == k_lower() {
+        if at_word(in l, 0, w_hot()) && (nth(in l, 1) == k_lower() || is_mode_kind(nth(in l, 1))) {
             bump(inout l);
             temperature = 1;
-        } else if at_word(in l, 0, w_cold()) && nth(in l, 1) == k_lower() {
+        } else if at_word(in l, 0, w_cold())
+            && (nth(in l, 1) == k_lower() || is_mode_kind(nth(in l, 1)))
+        {
             bump(inout l);
             temperature = 2;
         }
+        let mut modality = if nth(in l, 1) != k_colon() {
+            mode(inout l)
+        } else {
+            3
+        };
         let name = lower(inout l);
         expect(inout l, k_colon());
         let t = ty(inout l);
-        let mut modality: u8 = 3;
         if eat(inout l, k_at_at()) {
             let md = mode(inout l);
             modality = if md == 3 { 2 } else { md };
@@ -1032,7 +1062,7 @@ fn fields(inout l: L) -> u32 {
 }
 
 // `Parser::attr_paren_args`: a balanced `(...)` after `@test` or
-// `@test_case`.
+// `@test_case` or `@case`.
 fn attr_paren_args(inout l: L) {
     expect(inout l, k_l_paren());
     let mut depth: u64 = 1;
@@ -1051,7 +1081,11 @@ fn attr_paren_args(inout l: L) {
 
 // `Parser::test_attr`.
 fn test_attr(inout l: L) -> bool {
-    if at(in l, k_at()) && (at_word(in l, 1, w_test()) || at_word(in l, 1, w_test_case())) {
+    if at(in l, k_at())
+        && (at_word(in l, 1, w_test())
+            || at_word(in l, 1, w_test_case())
+            || at_word(in l, 1, w_case()))
+    {
         bump(inout l);
         bump(inout l);
         if at(in l, k_l_paren()) {
@@ -1061,6 +1095,33 @@ fn test_attr(inout l: L) -> bool {
     } else {
         false
     }
+}
+
+fn derive_attr(inout l: L, inout requests: ChunkSeq[u32], seen: u8) -> u8 {
+    bump(inout l);
+    bump(inout l);
+    expect(inout l, k_l_paren());
+    let mut traits = seen;
+    loop {
+        if at(in l, k_r_paren()) || at(in l, k_eof()) || l.p.halted {
+            break;
+        }
+        let bit = derive_bit(tword(in l, idx(in l, 0)));
+        if bit != 0 && traits & bit == 0 {
+            let start = cur_start(in l);
+            let name = upper(inout l);
+            let end = l.last;
+            requests.push(trait_ref_node(inout l, none(), name, 0, start, end));
+            traits = traits | bit;
+        } else {
+            bump(inout l);
+        }
+        if !eat(inout l, k_comma()) {
+            break;
+        }
+    }
+    expect(inout l, k_r_paren());
+    traits
 }
 
 // `Parser::at_test_block`: `test { ... }`.
@@ -1093,6 +1154,7 @@ fn skip_test_block(inout l: L) {
 fn pub_item_follows(in l: L) -> bool {
     at_word(in l, 1, w_trait())
         || (at_word(in l, 1, w_const()) && nth(in l, 2) == k_upper())
+        || (at_word(in l, 1, w_type()) && nth(in l, 2) == k_upper())
         || at_word(in l, 1, w_model())
         || nth(in l, 1) == k_fn()
         || is_type_decl_kind(nth(in l, 1))
@@ -1100,7 +1162,9 @@ fn pub_item_follows(in l: L) -> bool {
         || (nth(in l, 1) == k_at()
             && (at_word(in l, 2, w_fip())
                 || at_word(in l, 2, w_test())
-                || at_word(in l, 2, w_test_case())))
+                || at_word(in l, 2, w_test_case())
+                || at_word(in l, 2, w_case())
+                || at_word(in l, 2, w_derive())))
 }
 
 fn fip_attr(inout l: L) -> bool {
@@ -1161,6 +1225,15 @@ fn item(inout l: L) {
     }
     if at_test_block(in l) {
         skip_test_block(inout l);
+        return;
+    }
+    if at(in l, k_at()) && at_word(in l, 1, w_export()) {
+        bump(inout l);
+        bump(inout l);
+        if at(in l, k_l_paren()) {
+            attr_paren_args(inout l);
+            eat(inout l, k_semi());
+        }
         return;
     }
     if l.p.surface && node_ahead(in l, 208) {
@@ -1228,6 +1301,8 @@ fn declaration(inout l: L) -> u32 {
     }
     let mut fip = false;
     let mut has_test_attr = false;
+    let mut derive_requests = ChunkSeq::new[u32]();
+    let mut seen: u8 = 0;
     let mut public = false;
     loop {
         if fip_attr(inout l) {
@@ -1236,6 +1311,10 @@ fn declaration(inout l: L) -> u32 {
         }
         if test_attr(inout l) {
             has_test_attr = true;
+            continue;
+        }
+        if at(in l, k_at()) && at_word(in l, 1, w_derive()) {
+            seen = derive_attr(inout l, inout derive_requests, seen);
             continue;
         }
         if !public && at_word(in l, 0, w_pub()) && pub_item_follows(in l) {
@@ -1249,6 +1328,20 @@ fn declaration(inout l: L) -> u32 {
     if at_word(in l, 0, w_const()) && nth(in l, 1) == k_upper() {
         let f = const_item(inout l, start);
         return item_node(inout l, 2, f);
+    }
+    if at_word(in l, 0, w_type()) {
+        lower_type_alias(inout l, start, public);
+        return none();
+    }
+    if at(in l, k_effect()) && at_word(in l, 1, w_alias()) {
+        bump(inout l);
+        bump(inout l);
+        let name = upper(inout l);
+        expect(inout l, k_eq());
+        let row = effect_row(inout l);
+        expect(inout l, k_semi());
+        l.aliases.push(EffectAlias { name: name, row: row, start: n32(start), end: n32(l.last) });
+        return none();
     }
     if at_word(in l, 0, w_trait()) {
         let t = trait_decl(inout l, start, public);
@@ -1305,6 +1398,9 @@ fn declaration(inout l: L) -> u32 {
             start: n32(start),
             end: n32(end)
         });
+        if derive_requests.len() != 0 {
+            request_derivations(inout l, name, gs, in derive_requests);
+        }
         item_node(inout l, 1, a.raw())
     } else if k == k_enum() {
         bump(inout l);
@@ -1498,6 +1594,74 @@ fn trait_ref_node(inout l: L, package: u32, name: u32, args: u32, start: u64, en
     i.raw()
 }
 
+fn request_derivations(inout l: L, name: u32, generics: u32, in requests: ChunkSeq[u32]) {
+    let mark = mark(in l);
+    for i in 0..list_len(in l.ast, generics) {
+        let id = list_at(in l.ast, generics, i);
+        let generic = l.ast
+            .generics
+            .get_or(idx_from_raw[GenericNode](id), GenericNode { name: 0, bound: 0, row: false });
+        let arg = named(inout l, generic.name, 0);
+        push(inout l, arg);
+    }
+    let args = list_from(inout l, mark);
+    let self_ty = named(inout l, name, args);
+    for i in 0..requests.len() {
+        let id = u32_at(in requests, i);
+        let trait_ref = l.ast.trait_refs.get_or(
+            idx_from_raw[TraitRefNode](id),
+            TraitRefNode { package: none(), name: 0, args: 0, start: 0, end: 0 }
+        );
+        let conformance = l.ast.confs.alloc(ConfNode {
+            model: none(),
+            public: false,
+            generics,
+            trait_ref: id,
+            self_ty,
+            wheres: 0,
+            assoc: 0,
+            methods: 0,
+            start: trait_ref.start,
+            end: trait_ref.end
+        });
+        let item = item_node(inout l, 6, conformance.raw());
+        l.extra.push(item);
+    }
+}
+
+fn lower_type_alias(inout l: L, start: u64, public: bool) {
+    bump(inout l);
+    let name = upper(inout l);
+    let params_start = mark(in l);
+    if eat(inout l, k_l_bracket()) {
+        loop {
+            if at(in l, k_r_bracket()) || at(in l, k_eof()) {
+                break;
+            }
+            let param = upper(inout l);
+            push(inout l, param);
+            if !eat(inout l, k_comma()) {
+                break;
+            }
+        }
+        expect(inout l, k_r_bracket());
+    }
+    let params = list_from(inout l, params_start);
+    expect(inout l, k_eq());
+    let target = ty(inout l);
+    expect(inout l, k_semi());
+    let _ = l.ast.type_aliases.alloc(TypeAliasNode {
+        name: name,
+        params: params,
+        ty: target,
+        start: n32(start),
+        end: n32(l.last)
+    });
+    if public {
+        l.ast.m_public.push(name);
+    }
+}
+
 // `Parser::function_header` and `Parser::function`: a FnNode index.
 fn function(inout l: L, op: bool, fip: bool) -> u32 {
     let old_values = vals_mark(in l);
@@ -1602,7 +1766,7 @@ fn const_item(inout l: L, start: u64) -> u32 {
     push_name(inout l, name);
     let fname = intern_buf(inout l);
     l.consts.push(name);
-    let cl = const_lit(inout l, value);
+    let cl = const_pattern_lit(inout l, value, result);
     l.const_lits.push(cl);
     l.const_untyped.push(0);
     let vs = espan_start(in l, value);
@@ -1641,6 +1805,15 @@ fn int_of(in l: L, e: u32) -> (bool, bool, u64, u64) {
         let min = neg && hi == HI_I128_MIN && bits == 0;
         return (ok && !min, !neg && (bits != 0 || hi != 0), bits, hi);
     }
+    if x.kind == 10 && (x.a == l.s.widen_byte || x.a == l.s.widen_character) {
+        let (ok, neg, bits, hi) = int_of(in l, x.b);
+        let maximum: u64 = if x.a == l.s.widen_byte {
+            255
+        } else {
+            4294967295
+        };
+        return (ok && !neg && hi == 0 && bits <= maximum, neg, bits, hi);
+    }
     if x.kind == 5 && x.a == 0 && x.b != none() {
         return int_of(in l, x.b);
     }
@@ -1668,22 +1841,101 @@ fn const_lit(inout l: L, value: u32) -> u32 {
     none()
 }
 
-// `fold_member`: the value of a member initializer built from non-negative
-// literals, earlier non-negative members (`names`/`negs`/`bits`, latest
-// last) and `ops` (`+ - * / % & | ^ << >>`, in that order), as (folds,
-// value), when every step stays within u64.
+copy struct IntegerFoldBounds {
+    maximum: u64,
+    width: u64
+}
+
+fn const_pattern_lit(inout l: L, value: u32, ty: u32) -> u32 {
+    let literal = const_lit(inout l, value);
+    if literal != none() {
+        return literal;
+    }
+    let name = type_name(in l.ast, ty);
+    if name == none() {
+        return none();
+    }
+    l.buf.clear();
+    push_name(inout l, name);
+    let (width, unsigned): (u64, bool) = {
+        let text = l.buf.as_str();
+        if text == "u8" {
+            (8, true)
+        } else if text == "i8" {
+            (8, false)
+        } else if text == "u16" {
+            (16, true)
+        } else if text == "i16" {
+            (16, false)
+        } else if text == "u32" {
+            (32, true)
+        } else if text == "i32" {
+            (32, false)
+        } else if text == "u64" || text == "usize" {
+            (64, true)
+        } else if text == "i64" || text == "isize" {
+            (64, false)
+        } else {
+            return none();
+        }
+    };
+    let value_bits = if unsigned {
+        width
+    } else {
+        wrapping_sub(width, 1)
+    };
+    let bounds = IntegerFoldBounds {
+        maximum: wrapping_shr_u64(MAX_U64, wrapping_u32(wrapping_sub(64, value_bits))),
+        width: width
+    };
+    let ops = fold_operators(inout l);
+    let (ok, n) = fold_member(
+        in l,
+        value,
+        in ops,
+        in ChunkSeq::new[u32](),
+        in ChunkSeq::new[u8](),
+        in ChunkSeq::new[u64](),
+        bounds
+    );
+    if ok {
+        lit(inout l, 1, false, n)
+    } else {
+        none()
+    }
+}
+
+fn fold_operators(inout l: L) -> ChunkSeq[u32] {
+    let mut ops = ChunkSeq::new[u32]();
+    ops.push(l.ast.names.intern(in "+").id());
+    ops.push(l.ast.names.intern(in "-").id());
+    ops.push(l.ast.names.intern(in "*").id());
+    ops.push(l.ast.names.intern(in "/").id());
+    ops.push(l.ast.names.intern(in "%").id());
+    ops.push(l.ast.names.intern(in "&").id());
+    ops.push(l.ast.names.intern(in "|").id());
+    ops.push(l.ast.names.intern(in "^").id());
+    ops.push(l.ast.names.intern(in "<<").id());
+    ops.push(l.ast.names.intern(in ">>").id());
+    ops
+}
+
+// `fold_nonnegative_integer`: non-negative literals, earlier members
+// (`names`/`negs`/`bits`, latest last) and `ops` (`+ - * / % & | ^ << >>`).
+// A result is usable only if every step fits the given bound and width.
 fn fold_member(
     in l: L,
     e: u32,
     in ops: ChunkSeq[u32],
     in names: ChunkSeq[u32],
     in negs: ChunkSeq[u8],
-    in bits: ChunkSeq[u64]
+    in bits: ChunkSeq[u64],
+    bounds: IntegerFoldBounds
 ) -> (bool, u64) {
     let x = ex(in l, e);
     if x.kind == 1 {
         let v = lit_at(in l.ast, x.a);
-        return (v.kind == 1 && !v.neg && v.hi == 0, v.bits);
+        return (v.kind == 1 && !v.neg && v.hi == 0 && v.bits <= bounds.maximum, v.bits);
     }
     if x.kind == 2 {
         let mut i = names.len();
@@ -1697,18 +1949,18 @@ fn fold_member(
                     Option::Some(v) => v,
                     Option::None => 0,
                 };
-                return (u8_at(in negs, i) == 0, v);
+                return (u8_at(in negs, i) == 0 && v <= bounds.maximum, v);
             }
         }
     }
     if x.kind == 5 && x.a == 0 && x.b != none() {
-        return fold_member(in l, x.b, in ops, in names, in negs, in bits);
+        return fold_member(in l, x.b, in ops, in names, in negs, in bits, bounds);
     }
     if x.kind != 11 {
         return (false, 0);
     }
-    let (oka, a) = fold_member(in l, x.b, in ops, in names, in negs, in bits);
-    let (okb, b) = fold_member(in l, x.c, in ops, in names, in negs, in bits);
+    let (oka, a) = fold_member(in l, x.b, in ops, in names, in negs, in bits, bounds);
+    let (okb, b) = fold_member(in l, x.c, in ops, in names, in negs, in bits, bounds);
     if !oka || !okb {
         return (false, 0);
     }
@@ -1736,9 +1988,10 @@ fn fold_member(
     } else if op == 7 {
         Some(a ^ b)
     } else if op == 8 {
-        if b < 64 {
-            let shifted = a << b;
-            if shifted >> b == a {
+        if b < 64 && b < bounds.width {
+            let amount = wrapping_u32(b);
+            let shifted = wrapping_shl_u64(a, amount);
+            if wrapping_shr_u64(shifted, amount) == a {
                 Some(shifted)
             } else {
                 None
@@ -1747,12 +2000,16 @@ fn fold_member(
             None
         }
     } else if op == 9 {
-        if b < 64 { Some(a >> b) } else { None }
+        if b < 64 && b < bounds.width {
+            Some(wrapping_shr_u64(a, wrapping_u32(b)))
+        } else {
+            None
+        }
     } else {
         None
     };
     match r {
-        Some(v) => (true, v),
+        Some(v) => (v <= bounds.maximum, v),
         None => (false, 0)
     }
 }
@@ -1770,17 +2027,8 @@ fn value_enum(inout l: L, name: u32) -> u32 {
         ty(inout l)
     };
     expect(inout l, k_l_brace());
-    let mut ops = ChunkSeq::new[u32]();
-    ops.push(l.ast.names.intern(in "+").id());
-    ops.push(l.ast.names.intern(in "-").id());
-    ops.push(l.ast.names.intern(in "*").id());
-    ops.push(l.ast.names.intern(in "/").id());
-    ops.push(l.ast.names.intern(in "%").id());
-    ops.push(l.ast.names.intern(in "&").id());
-    ops.push(l.ast.names.intern(in "|").id());
-    ops.push(l.ast.names.intern(in "^").id());
-    ops.push(l.ast.names.intern(in "<<").id());
-    ops.push(l.ast.names.intern(in ">>").id());
+    let ops = fold_operators(inout l);
+    let bounds = IntegerFoldBounds { maximum: MAX_U64, width: 64 };
     let mut names = ChunkSeq::new[u32]();
     let mut negs = ChunkSeq::new[u8]();
     let mut bits = ChunkSeq::new[u64]();
@@ -1827,7 +2075,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
                 mk(inout l, 11, start, end, plus, pn, on)
             }
         };
-        let (folds, v) = fold_member(in l, raw, in ops, in names, in negs, in bits);
+        let (folds, v) = fold_member(in l, raw, in ops, in names, in negs, in bits, bounds);
         let value = if folds {
             let li = lit(inout l, 1, false, v);
             let vs = espan_start(in l, raw);
@@ -1977,12 +2225,18 @@ fn place_tree(inout l: L) -> u32 {
 // ---------------------------------------------------------------- types
 
 fn ty(inout l: L) -> u32 {
+    let leading = if is_mode_kind(kind(in l)) && nth(in l, 1) == k_fn() {
+        mode(inout l)
+    } else {
+        3
+    };
+    let brackets = bracket_type_at(in l.p.t, idx(in l, 0), l.p.ntok);
     let result = if eat(inout l, k_fn()) {
         let md = if eat(inout l, k_at()) {
             let m = mode(inout l);
             if m == 3 { 1 } else { m }
         } else {
-            1
+            if leading == 3 { 1 } else { leading }
         };
         function_signature(inout l, md)
     } else if eat(inout l, k_l_paren()) {
@@ -2000,7 +2254,7 @@ fn ty(inout l: L) -> u32 {
         expect(inout l, k_r_paren());
         let args = list_from(inout l, m);
         mkt(inout l, 2, args, 0, 0, 0)
-    } else if at(in l, k_l_bracket()) && array_type_ahead(in l) {
+    } else if brackets == BracketType::ArrayBracket {
         bump(inout l);
         let element = ty(inout l);
         expect(inout l, k_semi());
@@ -2015,6 +2269,23 @@ fn ty(inout l: L) -> u32 {
         }
         let args = list_from(inout l, m);
         mkt(inout l, 2, args, 0, 0, 0)
+    } else if at(in l, k_lt()) || brackets == BracketType::ProjectionBracket {
+        let end = if at(in l, k_lt()) {
+            k_gt()
+        } else {
+            k_r_bracket()
+        };
+        bump(inout l);
+        let self_ty = ty(inout l);
+        if at_word(in l, 0, w_as()) {
+            bump(inout l);
+        }
+        let trait_name = upper(inout l);
+        let trait_args = type_args(inout l);
+        expect(inout l, end);
+        expect(inout l, k_colon_colon());
+        let assoc = upper(inout l);
+        projection(inout l, self_ty, trait_name, trait_args, assoc)
     } else if eat(inout l, k_l_bracket()) {
         let m = mark(in l);
         loop {
@@ -2032,17 +2303,6 @@ fn ty(inout l: L) -> u32 {
         let dims = list_from(inout l, m);
         let s = l.s.shape;
         named(inout l, s, dims)
-    } else if eat(inout l, k_lt()) {
-        let self_ty = ty(inout l);
-        if at_word(in l, 0, w_as()) {
-            bump(inout l);
-        }
-        let trait_name = upper(inout l);
-        let trait_args = type_args(inout l);
-        expect(inout l, k_gt());
-        expect(inout l, k_colon_colon());
-        let assoc = upper(inout l);
-        projection(inout l, self_ty, trait_name, trait_args, assoc)
     } else if at_word(in l, 0, w_dyn()) && nth(in l, 1) == k_upper() {
         bump(inout l);
         let name = upper(inout l);
@@ -2124,28 +2384,6 @@ fn function_signature(inout l: L, md: u8) -> u32 {
     mkt(inout l, 3, ps, result, effs, widen_u32(md))
 }
 
-fn array_type_ahead(in l: L) -> bool {
-    let mut depth: u64 = 0;
-    for i in l.pos..l.p.ntok {
-        let k = tk(in l, i);
-        if k == k_l_bracket() || k == k_l_paren() || k == k_l_brace() {
-            depth = inc(depth);
-        } else if k == k_r_bracket() || k == k_r_paren() || k == k_r_brace() {
-            if depth > 0 {
-                depth = wrapping_sub(depth, 1);
-            }
-            if depth == 0 {
-                return false;
-            }
-        } else if k == k_semi() && depth == 1 {
-            return true;
-        } else if k == k_eof() {
-            return false;
-        }
-    }
-    false
-}
-
 // `Parser::array_length`: 0 after an error.
 fn array_length(inout l: L) -> u64 {
     if !at(in l, k_int()) {
@@ -2176,7 +2414,7 @@ fn or_pattern_expansion() -> u64 {
     262144
 }
 
-fn saturating_add_u64(a: u64, b: u64) -> u64 {
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
     let s = wrapping_add(a, b);
     if s < a { 18446744073709551615 } else { s }
 }
@@ -2234,7 +2472,17 @@ fn type_args(inout l: L) -> u32 {
             break;
         }
         let cur = idx(in l, 0);
-        if at(in l, k_lower())
+        if at(in l, k_eff()) && (nth(in l, 1) == k_lower() || nth(in l, 1) == k_l_bracket()) {
+            bump(inout l);
+            let effs = if at(in l, k_l_bracket()) {
+                effect_row(inout l)
+            } else {
+                let tail = lower(inout l);
+                effects_node(inout l, 0, tail)
+            };
+            let t = mkt(inout l, 4, effs, 0, 0, 0);
+            push(inout l, t);
+        } else if at(in l, k_lower())
             && !is_primitive_word(tword(in l, cur))
             && !at_path_root(in l)
             && !(tword(in l, cur) == w_dyn() && nth(in l, 1) == k_upper())
@@ -2261,7 +2509,8 @@ fn type_args(inout l: L) -> u32 {
                 let t = mkt(inout l, 4, effs, 0, 0, 0);
                 push(inout l, t);
             }
-        } else if at(in l, k_int()) {
+        } else if at(in l, k_int()) || value_type_arg(kind(in l), nth(in l, 1), nth(in l, 2)) {
+            eat(inout l, k_at());
             let i = bump(inout l);
             let n = tok_name(inout l, i);
             let t = named(inout l, n, 0);
@@ -2298,6 +2547,10 @@ fn effects(inout l: L) -> u32 {
     if !eat(inout l, k_eff()) {
         return effects_node(inout l, 0, none());
     }
+    effect_row(inout l)
+}
+
+fn effect_row(inout l: L) -> u32 {
     expect(inout l, k_l_bracket());
     let m = mark(in l);
     let mut tail: u32 = none();
@@ -2337,6 +2590,9 @@ fn effects(inout l: L) -> u32 {
     let inst = list_from(inout l, m);
     effects_node(inout l, inst, tail)
 }
+
+// `ExprNode.kind` of a `handle` or `region` expression.
+pub const HANDLER_EXPR_KIND: u8 = 16;
 
 // `use (@scope/name | self | super ..) :: .. ;` (a `pub` has been consumed).
 fn use_item(inout l: L, public: bool) {
@@ -2486,6 +2742,10 @@ fn use_model(inout l: L, scope_start: u64, scope_end: u64) {
     bump(inout l);
     let model = upper(inout l);
     expect(inout l, k_semi());
+    push_model_use(inout l, model, start, scope_start, scope_end);
+}
+
+fn push_model_use(inout l: L, model: u32, start: u64, scope_start: u64, scope_end: u64) {
     let end = l.last;
     let u = l.ast.model_uses.alloc(ModelUseNode {
         model: model,
@@ -2704,26 +2964,48 @@ fn block(inout l: L) -> u32 {
             }
             continue;
         }
+        let let_start = cur_start(in l);
         if eat(inout l, k_let()) {
+            let let_end = l.last;
             let mutable = at_word(in l, 0, w_mut()) && nth(in l, 1) != k_colon();
             if mutable {
                 bump(inout l);
             }
             let pat = pattern(inout l);
-            let t = if eat(inout l, k_colon()) {
+            let annotated = eat(inout l, k_colon());
+            let t = if annotated {
                 ty(inout l)
             } else {
                 infer(inout l)
             };
             expect(inout l, k_eq());
             let value = expr(inout l);
+            let else_start = cur_start(in l);
+            let (binding, annotation, initializer) = if eat(inout l, k_else()) {
+                let else_end = l.last;
+                let fallback = block(inout l);
+                lower_let_else(
+                    inout l,
+                    pat,
+                    if type_at(in l.ast, t).kind == 5 {
+                        none()
+                    } else {
+                        t
+                    },
+                    value,
+                    fallback,
+                    (let_start, let_end),
+                    (else_start, else_end)
+                )
+            } else {
+                (pat, t, value)
+            };
             expect(inout l, k_semi());
             bind_pattern(inout l, pat);
-            let s = l.ast
-                .stmts
-                .alloc(StmtNode { kind: 1, pat: pat, ty: t, value: value, mutable: mutable });
-            push(inout l, s.raw());
+            let s = let_stmt(inout l, binding, annotation, initializer, mutable);
+            push(inout l, s);
         } else {
+            let scoped_model = scoped_model_starts(in l);
             let e = expr(inout l);
             if eat(inout l, k_semi()) {
                 push_stmt(inout l, e);
@@ -2733,7 +3015,7 @@ fn block(inout l: L) -> u32 {
                 let closes = end != 0
                     && end <= l.p.src.len()
                     && u8_at(in l.p.src, wrapping_sub(end, 1)) == 125;
-                if is_block_like(en.kind)
+                if (scoped_model || is_block_like(en.kind))
                     && closes
                     && !at(in l, k_r_brace())
                     && !at(in l, k_eof())
@@ -2769,6 +3051,93 @@ fn block(inout l: L) -> u32 {
     mk(inout l, 5, start, end, stmts, tail, none())
 }
 
+fn let_stmt(inout l: L, pat: u32, annotation: u32, value: u32, mutable: bool) -> u32 {
+    let node = l.ast
+        .stmts
+        .alloc(StmtNode { kind: 1, pat: pat, ty: annotation, value: value, mutable: mutable });
+    node.raw()
+}
+
+fn let_else_binders(inout l: L, pat: u32) {
+    let p = pat_at(in l.ast, pat);
+    if p.kind == 2 {
+        push(inout l, pat);
+    } else if p.kind == 4 {
+        for i in 0..list_len(in l.ast, p.a) {
+            let child = list_at(in l.ast, p.a, i);
+            let_else_binders(inout l, child);
+        }
+    } else if p.kind == 5 {
+        for i in 0..(list_len(in l.ast, p.b) >> 1) {
+            let child = list_at(in l.ast, p.b, wrapping_add(wrapping_mul(i, 2), 1));
+            let_else_binders(inout l, child);
+        }
+    }
+}
+
+fn lower_let_else(
+    inout l: L,
+    pat: u32,
+    annotation: u32,
+    value: u32,
+    failure: u32,
+    keyword: (u64, u64),
+    otherwise: (u64, u64)
+) -> (u32, u32, u32) {
+    let (start, let_end) = keyword;
+    let (else_start, else_end) = otherwise;
+    let binding_mark = mark(in l);
+    let_else_binders(inout l, pat);
+    let binders = list_from(inout l, binding_mark);
+    let pattern = pat_at(in l.ast, pat);
+    let outer = mkp(inout l, 4, w(pattern.start), w(pattern.end), binders, none(), none());
+
+    let success_mark = mark(in l);
+    for i in 0..list_len(in l.ast, binders) {
+        let binder = pat_at(in l.ast, list_at(in l.ast, binders, i));
+        let name = mk(inout l, 2, w(binder.start), w(binder.end), binder.a, none(), none());
+        push(inout l, name);
+    }
+    let payloads = list_from(inout l, success_mark);
+    let success = mk(inout l, 3, start, let_end, payloads, none(), none());
+
+    let scrutinee = if annotation == none() {
+        value
+    } else {
+        let name = l.ast.names.intern(in "$let_else_value").id();
+        let binder = mkp(inout l, 2, let_end, let_end, name, none(), none());
+        let bind = let_stmt(inout l, binder, annotation, value, false);
+        let body_mark = mark(in l);
+        push(inout l, bind);
+        let statements = list_from(inout l, body_mark);
+        let tail = mk(inout l, 2, let_end, let_end, name, none(), none());
+        let value_end = espan_end(in l, value);
+        mk(inout l, 5, let_end, value_end, statements, tail, none())
+    };
+
+    let wild = mkp(inout l, 1, else_start, else_end, none(), none(), none());
+    let never_name = l.ast.names.intern(in "Never").id();
+    let never = named(inout l, never_name, 0);
+    let end = espan_end(in l, failure);
+    let name = l.ast.names.intern(in "$let_else_never").id();
+    let binder = mkp(inout l, 2, end, end, name, none(), none());
+    let ensure_never = let_stmt(inout l, binder, never, failure, false);
+    let failure_mark = mark(in l);
+    push(inout l, ensure_never);
+    let failure_statements = list_from(inout l, failure_mark);
+    let unreachable = mk(inout l, 2, end, end, name, none(), none());
+    let fallback = mk(inout l, 5, else_start, end, failure_statements, unreachable, none());
+
+    let arms_mark = mark(in l);
+    push(inout l, pat);
+    push(inout l, success);
+    push(inout l, wild);
+    push(inout l, fallback);
+    let arms = list_from(inout l, arms_mark);
+    let initializer = mk(inout l, 14, start, end, scrutinee, arms, none());
+    (outer, infer(inout l), initializer)
+}
+
 fn push_stmt(inout l: L, e: u32) {
     let s = l.ast
         .stmts
@@ -2782,6 +3151,8 @@ fn expr(inout l: L) -> u32 {
     let k = kind(in l);
     if k == k_handle() && handle_starts(in l) {
         handle_expr(inout l)
+    } else if scoped_model_starts(in l) {
+        scoped_model(inout l)
     } else if k == k_lower()
         && at_word(in l, 0, w_region())
         && nth(in l, 1) == k_lower()
@@ -2794,9 +3165,29 @@ fn expr(inout l: L) -> u32 {
         if_expr(inout l)
     } else if k == k_lower() && at_word(in l, 0, w_loop()) && nth(in l, 1) == k_l_brace() {
         loop_expr(inout l)
+    } else if k == k_lower() && at_word(in l, 0, w_while()) {
+        while_expr(inout l)
     } else {
         expr_rest(inout l, k)
     }
+}
+
+fn scoped_model_starts(in l: L) -> bool {
+    at(in l, k_with()) && at_word(in l, 1, w_model())
+}
+
+fn scoped_model(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    bump(inout l);
+    bump(inout l);
+    let model = upper(inout l);
+    let body_start = cur_start(in l);
+    push_model_use(inout l, model, start, body_start, body_start);
+    let id = block(inout l);
+    let mut body = ex(in l, id);
+    body.start = n32(start);
+    l.ast.exprs.set(idx_from_raw[ExprNode](id), body);
+    id
 }
 
 fn expr_rest(inout l: L, k: u8) -> u32 {
@@ -2826,6 +3217,29 @@ fn loop_expr(inout l: L) -> u32 {
     let body = block(inout l);
     let end = l.last;
     mk(inout l, 17, start, end, body, none(), none())
+}
+
+fn while_expr(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    bump(inout l);
+    let keyword_end = l.last;
+    let (pat, binding_start) = condition_pattern(inout l);
+    let condition = restricted(inout l);
+    let body = condition_block(inout l, pat, binding_start);
+    let end = l.last;
+    let exit = mk(inout l, 20, start, keyword_end, none(), none(), none());
+    let guard_start = espan_start(in l, condition);
+    let guard = conditional(
+        inout l,
+        pat,
+        condition,
+        body,
+        exit,
+        (start, keyword_end),
+        guard_start,
+        end
+    );
+    mk(inout l, 17, start, end, guard, none(), none())
 }
 
 fn for_header(in l: L) -> bool {
@@ -2903,8 +3317,10 @@ fn restricted(inout l: L) -> u32 {
 fn if_expr(inout l: L) -> u32 {
     let start = cur_start(in l);
     expect(inout l, k_if());
+    let keyword_end = l.last;
+    let (pat, binding_start) = condition_pattern(inout l);
     let condition = restricted(inout l);
-    let then = block(inout l);
+    let then = condition_block(inout l, pat, binding_start);
     let otherwise = if eat(inout l, k_else()) {
         if at(in l, k_if()) {
             if_expr(inout l)
@@ -2915,7 +3331,90 @@ fn if_expr(inout l: L) -> u32 {
         none()
     };
     let end = l.last;
-    mk(inout l, 13, start, end, condition, then, otherwise)
+    conditional(inout l, pat, condition, then, otherwise, (start, keyword_end), start, end)
+}
+
+fn condition_pattern(inout l: L) -> (u32, u64) {
+    let binding_start = l.conditional_bindings.len();
+    let pat = if eat(inout l, k_let()) {
+        let previous = l.conditional_pattern;
+        l.conditional_pattern = true;
+        let pat = pattern(inout l);
+        l.conditional_pattern = previous;
+        expect(inout l, k_eq());
+        pat
+    } else {
+        none()
+    };
+    (pat, binding_start)
+}
+
+fn condition_block(inout l: L, pat: u32, binding_start: u64) -> u32 {
+    let outer = vals_mark(in l);
+    if pat != none() {
+        bind_pattern(inout l, pat);
+    }
+    let binding_end = l.conditional_bindings.len();
+    for i in binding_start..binding_end {
+        match l.conditional_bindings.try_get(i) {
+            Option::Some(binding) => val_insert(inout l, binding.name),
+            Option::None => (),
+        };
+    }
+    let body = block(inout l);
+    vals_restore(inout l, outer);
+    if binding_start != binding_end {
+        let mut node = ex(in l, body);
+        let stmts = mark(in l);
+        for i in binding_start..binding_end {
+            let binding = match l.conditional_bindings.try_get(i) {
+                Option::Some(binding) => binding,
+                Option::None => continue,
+            };
+            let p = mkp(inout l, 2, binding.start, binding.end, binding.name, none(), none());
+            let v = mk(inout l, 2, binding.start, binding.end, binding.temporary, none(), none());
+            let ty = infer(inout l);
+            let s = let_stmt(inout l, p, ty, v, true);
+            push(inout l, s);
+        }
+        for i in 0..list_len(in l.ast, node.a) {
+            let s = list_at(in l.ast, node.a, i);
+            push(inout l, s);
+        }
+        node.a = list_from(inout l, stmts);
+        l.ast.exprs.set(idx_from_raw[ExprNode](body), node);
+        l.conditional_bindings.truncate(binding_start);
+    }
+    body
+}
+
+fn conditional(
+    inout l: L,
+    pat: u32,
+    value: u32,
+    then: u32,
+    otherwise: u32,
+    keyword: (u64, u64),
+    start: u64,
+    end: u64
+) -> u32 {
+    if pat == none() {
+        return mk(inout l, 13, start, end, value, then, otherwise);
+    }
+    let (ks, ke) = keyword;
+    let wild = mkp(inout l, 1, ks, ke, none(), none(), none());
+    let fallback = if otherwise == none() {
+        mk(inout l, 3, ke, ke, 0, none(), none())
+    } else {
+        otherwise
+    };
+    let arms_start = mark(in l);
+    push(inout l, pat);
+    push(inout l, then);
+    push(inout l, wild);
+    push(inout l, fallback);
+    let arms = list_from(inout l, arms_start);
+    mk(inout l, 14, start, end, value, arms, none())
 }
 
 fn match_expr(inout l: L) -> u32 {
@@ -3057,19 +3556,24 @@ fn handle_expr(inout l: L) -> u32 {
     let body = block(inout l);
     expect(inout l, k_with());
     expect(inout l, k_l_brace());
-    expect(inout l, k_return());
-    let pat = pattern(inout l);
-    expect(inout l, k_fat_arrow());
-    let outer = vals_mark(in l);
-    bind_pattern(inout l, pat);
-    let ret_body = expr(inout l);
-    vals_restore(inout l, outer);
-    let pm = mark(in l);
-    push(inout l, pat);
-    let pats = list_from(inout l, pm);
-    let r = l.s.ret;
-    let ret = clause(inout l, r, pats, ret_body);
-    eat(inout l, k_comma());
+    let ret = if eat(inout l, k_return()) {
+        let pat = pattern(inout l);
+        expect(inout l, k_fat_arrow());
+        let outer = vals_mark(in l);
+        bind_pattern(inout l, pat);
+        let ret_body = expr(inout l);
+        vals_restore(inout l, outer);
+        let pm = mark(in l);
+        push(inout l, pat);
+        let pats = list_from(inout l, pm);
+        let r = l.s.ret;
+        let ret = clause(inout l, r, pats, ret_body);
+        eat(inout l, k_comma());
+        ret
+    } else {
+        let binder = l.ast.names.intern(in "$handler_return").id();
+        identity_return(inout l, binder, body, state_pat != none())
+    };
     let cm = mark(in l);
     push(inout l, ret);
     loop {
@@ -3095,10 +3599,32 @@ fn handle_expr(inout l: L) -> u32 {
     expect(inout l, k_r_brace());
     let clauses = list_from(inout l, cm);
     let end = l.last;
-    mk5(inout l, 16, start, end, eff_node, state_pat, state_expr, body, clauses)
+    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, state_pat, state_expr, body, clauses)
 }
 
-// `region r { body }` / `region r(capacity) { body }` as a handler of the
+fn identity_return(inout l: L, binder: u32, body: u32, stateful: bool) -> u32 {
+    let be = espan_end(in l, body);
+    let at_start = if be == 0 { 0 } else { wrapping_sub(be, 1) };
+    let bind = mkp(inout l, 2, at_start, be, binder, none(), none());
+    let pat = if stateful {
+        let fields = mark(in l);
+        push(inout l, bind);
+        let state = mkp(inout l, 1, at_start, be, none(), none(), none());
+        push(inout l, state);
+        let items = list_from(inout l, fields);
+        mkp(inout l, 4, at_start, be, items, none(), none())
+    } else {
+        bind
+    };
+    let pm = mark(in l);
+    push(inout l, pat);
+    let pats = list_from(inout l, pm);
+    let ret_body = mk(inout l, 2, at_start, be, binder, none(), none());
+    let r = l.s.ret;
+    clause(inout l, r, pats, ret_body)
+}
+
+// `region r { body }` / `region r(cap = capacity) { body }` as a handler of the
 // built-in `Region` effect.
 fn region(inout l: L) -> u32 {
     let start = cur_start(in l);
@@ -3106,6 +3632,10 @@ fn region(inout l: L) -> u32 {
     let label = lower(inout l);
     let mut marker = l.s.region_marker;
     if eat(inout l, k_l_paren()) {
+        if at_text(in l, 0, in "cap") {
+            bump(inout l);
+            expect(inout l, k_eq());
+        }
         let mut capacity: u64 = 1;
         if at(in l, k_int()) {
             let li = literal(inout l);
@@ -3122,21 +3652,13 @@ fn region(inout l: L) -> u32 {
     }
     let body = block(inout l);
     let end = l.last;
-    let be = espan_end(in l, body);
-    let at_start = if be == 0 { 0 } else { wrapping_sub(be, 1) };
-    let bind = mkp(inout l, 2, at_start, be, marker, none(), none());
-    let pm = mark(in l);
-    push(inout l, bind);
-    let pats = list_from(inout l, pm);
-    let ret_body = mk(inout l, 2, at_start, be, marker, none(), none());
-    let r = l.s.ret;
-    let ret = clause(inout l, r, pats, ret_body);
+    let ret = identity_return(inout l, marker, body, false);
     let cm = mark(in l);
     push(inout l, ret);
     let clauses = list_from(inout l, cm);
     let rg = l.s.region;
     let eff_node = effect_node(inout l, label, rg, 0);
-    mk5(inout l, 16, start, end, eff_node, none(), none(), body, clauses)
+    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
 }
 
 // The binding power of the operator at the cursor (0 for none) and
@@ -3148,6 +3670,11 @@ fn precedence(k: u8) -> (u8, bool) {
         || k == k_star_eq()
         || k == k_slash_eq()
         || k == k_percent_eq()
+        || k == k_pipe_eq()
+        || k == k_amp_eq()
+        || k == k_caret_eq()
+        || k == k_shl_eq()
+        || k == k_shr_eq()
     {
         (1, true)
     } else if k == k_or() {
@@ -3170,11 +3697,22 @@ fn precedence_bits(k: u8) -> (u8, bool) {
         (7, false)
     } else if k == k_amp() {
         (8, false)
-    } else if k == k_shl() || k == k_shr() {
+    } else if k == k_shl() || k == k_shr() || k == k_wrap_shl() || k == k_wrap_shr() {
         (9, false)
-    } else if k == k_plus() || k == k_minus() {
+    } else if k == k_plus()
+        || k == k_minus()
+        || k == k_wrap_add()
+        || k == k_wrap_sub()
+        || k == k_sat_add()
+        || k == k_sat_sub()
+    {
         (10, false)
-    } else if k == k_star() || k == k_slash() || k == k_percent() {
+    } else if k == k_star()
+        || k == k_slash()
+        || k == k_percent()
+        || k == k_wrap_mul()
+        || k == k_sat_mul()
+    {
         (11, false)
     } else {
         (0, false)
@@ -3183,16 +3721,31 @@ fn precedence_bits(k: u8) -> (u8, bool) {
 
 // `Parser::binary` at Rust's levels (twice `precedence`'s, which leaves
 // the odd level 3 for the surface pipeline).
+const CAST_PRECEDENCE: u8 = 23;
+const OPTION_PRECEDENCE: u8 = 3;
+
 fn binary(inout l: L, min: u8) -> u32 {
     let k = kind(in l);
     let mut lhs = if k == k_minus() || k == k_bang() || k == k_tilde() {
         let start = cur_start(in l);
         let oi = bump(inout l);
         let op = tok_name(inout l, oi);
+        let token = idx(in l, 0);
+        let suffix_operand = kind(in l) == k_suffixed_int();
         let v = binary(inout l, 24);
         let vn = ex(in l, v);
         let end = l.last;
-        if k == k_minus() && vn.kind == 1 && negatable(lit_at(in l.ast, vn.a)) {
+        if k == k_minus()
+            && suffix_operand
+            && vn.kind == 10
+            && w(vn.start) == tstart(in l, token)
+            && w(vn.end) == tend(in l, token)
+        {
+            let operand = ex(in l, vn.b);
+            let n = negate(inout l, operand.a);
+            let numeric = mk(inout l, 1, w(operand.start), w(operand.end), n, none(), none());
+            mk(inout l, 10, start, end, vn.a, numeric, none())
+        } else if k == k_minus() && vn.kind == 1 && negatable(lit_at(in l.ast, vn.a)) {
             let n = negate(inout l, vn.a);
             mk(inout l, 1, start, end, n, none(), none())
         } else {
@@ -3207,15 +3760,47 @@ fn binary(inout l: L, min: u8) -> u32 {
         } else {
             (0, 0)
         };
-        let (core, right) = precedence(kind(in l));
+        let k = kind(in l);
+        let option_operator = k == k_coalesce() || k == k_require_some();
+        let cast = k == k_cast_widen()
+            || k == k_cast_wrap()
+            || k == k_cast_check()
+            || k == k_cast_saturating();
+        let (core, right) = precedence(k);
         let prec: u8 = if custom != 0 {
             wrapping_u8(custom)
+        } else if cast {
+            CAST_PRECEDENCE
+        } else if option_operator {
+            OPTION_PRECEDENCE
         } else {
             wrapping_u8(wrapping_mul(widen_u64(core), 2))
         };
         if prec == 0 || prec < min {
             break;
         }
+        if cast {
+            bump(inout l);
+            let target_token = bump(inout l);
+            let target = tok_name(inout l, target_token);
+            l.buf.clear();
+            if k == k_cast_widen() {
+                l.buf.push_str(in "widen_");
+            } else if k == k_cast_wrap() {
+                l.buf.push_str(in "wrapping_");
+            } else if k == k_cast_check() {
+                l.buf.push_str(in "narrow_");
+            } else {
+                l.buf.push_str(in "saturating$");
+            }
+            push_name(inout l, target);
+            let op = intern_buf(inout l);
+            let start = espan_start(in l, lhs);
+            lhs = mk(inout l, 10, start, l.last, op, lhs, none());
+            continue;
+        }
+        let operator_start = cur_start(in l);
+        let operator_end = tend(in l, idx(in l, 0));
         let op = if custom != 0 {
             // `consume_sugar_operator`: the operator's text.
             let a = cur_start(in l);
@@ -3233,14 +3818,150 @@ fn binary(inout l: L, min: u8) -> u32 {
         };
         let rhs = if right && custom == 0 {
             expr(inout l)
+        } else if option_operator {
+            binary(inout l, prec)
         } else {
             binary(inout l, wrapping_add(prec, 1))
         };
         let s = espan_start(in l, lhs);
         let e = espan_end(in l, rhs);
-        lhs = mk(inout l, if right { 12 } else { 11 }, s, e, op, lhs, rhs);
+        lhs = if option_operator {
+            option_fallback(inout l, lhs, rhs, operator_start, operator_end, k == k_require_some())
+        } else if k == k_eq() && custom == 0 {
+            assignment(inout l, lhs, rhs, op, operator_start, operator_end)
+        } else {
+            mk(inout l, if right { 12 } else { 11 }, s, e, op, lhs, rhs)
+        };
     }
     lhs
+}
+
+fn generated_binder(inout l: L, in prefix: Str, start: u64) -> u32 {
+    l.buf.clear();
+    l.buf.push_str(in prefix);
+    push_decimal(inout l.buf, start);
+    intern_buf(inout l)
+}
+
+fn option_patterns(inout l: L, binder_name: u32, op_start: u64) -> (u32, u32) {
+    let bind = mkp(inout l, 2, op_start, op_start, binder_name, none(), none());
+    let some_name = l.ast.names.intern(in "Option::Some").id();
+    let none_name = l.ast.names.intern(in "Option::None").id();
+    let field = l.ast.names.intern(in "0").id();
+    let fields_mark = mark(in l);
+    push(inout l, field);
+    push(inout l, bind);
+    let fields = list_from(inout l, fields_mark);
+    let some = mkp(inout l, 5, op_start, op_start, some_name, fields, 0);
+    let absent = mkp(inout l, 5, op_start, op_start, none_name, 0, 0);
+    (some, absent)
+}
+
+fn option_arms(inout l: L, some: u32, yes: u32, absent: u32, no: u32) -> u32 {
+    let m = mark(in l);
+    push(inout l, some);
+    push(inout l, yes);
+    push(inout l, absent);
+    push(inout l, no);
+    list_from(inout l, m)
+}
+
+// The arms of an Option fallback. For `!?`, ordinary Result propagation
+// consumes the result of the match.
+fn option_fallback(
+    inout l: L,
+    value: u32,
+    fallback: u32,
+    op_start: u64,
+    op_end: u64,
+    require: bool
+) -> u32 {
+    let binder_name = generated_binder(inout l, "$option", op_start);
+    let (some, absent) = option_patterns(inout l, binder_name, op_start);
+    let start = espan_start(in l, value);
+    let end = espan_end(in l, fallback);
+    let payload = mk(inout l, 2, op_start, op_start, binder_name, none(), none());
+    let yes = if require {
+        result_arm(inout l, "Result::Ok", payload, op_start, op_end, op_end)
+    } else {
+        payload
+    };
+    let no = if require {
+        result_arm(inout l, "Result::Err", fallback, op_start, op_start, end)
+    } else {
+        fallback
+    };
+    let arms = option_arms(inout l, some, yes, absent, no);
+    let selected = mk(inout l, 14, start, if require { op_end } else { end }, value, arms, none());
+    if require {
+        mk(inout l, 9, start, end, selected, none(), none())
+    } else {
+        selected
+    }
+}
+
+// A checked write borrows and updates the actual element only in Some.
+fn assignment(inout l: L, lhs: u32, rhs: u32, op: u32, op_start: u64, op_end: u64) -> u32 {
+    let value = ex(in l, lhs);
+    let start = widen_u64(value.start);
+    let end = espan_end(in l, rhs);
+    if value.kind != 6 {
+        return mk(inout l, 12, start, end, op, lhs, rhs);
+    }
+    let callee = ex(in l, value.a);
+    if callee.kind != 7 {
+        return mk(inout l, 12, start, end, op, lhs, rhs);
+    }
+    let read = l.ast.names.intern(in CHECKED_INDEX).id();
+    if callee.b != read {
+        return mk(inout l, 12, start, end, op, lhs, rhs);
+    }
+    let write = l.ast.names.intern(in CHECKED_INDEX_MUT).id();
+    let mut field = callee;
+    field.b = write;
+    l.ast.exprs.set(idx_from_raw[ExprNode](value.a), field);
+    let binder = generated_binder(inout l, "$element", op_start);
+    let (some, absent) = option_patterns(inout l, binder, op_start);
+    let target = mk(inout l, 2, op_start, op_start, binder, none(), none());
+    let assign = mk(inout l, 12, op_start, end, op, target, rhs);
+    let yes_lit = lit(inout l, 3, false, 1);
+    let yes_tail = mk(inout l, 1, op_end, op_end, yes_lit, none(), none());
+    let m = mark(in l);
+    push_stmt(inout l, assign);
+    let stmts = list_from(inout l, m);
+    let yes = mk(inout l, 5, op_start, op_end, stmts, yes_tail, none());
+    let no_lit = lit(inout l, 3, false, 0);
+    let no = mk(inout l, 1, op_start, op_start, no_lit, none(), none());
+    let arms = option_arms(inout l, some, yes, absent, no);
+    mk(inout l, 14, start, end, lhs, arms, none())
+}
+
+fn result_arm(inout l: L, in constructor: Str, value: u32, at: u64, start: u64, end: u64) -> u32 {
+    let name = l.ast.names.intern(in constructor).id();
+    let callee = mk(inout l, 2, at, at, name, none(), none());
+    unary_arg_call(inout l, callee, value, start, end)
+}
+
+fn unary_arg_call(inout l: L, callee: u32, value: u32, start: u64, end: u64) -> u32 {
+    let arg = l.ast.args.alloc(ArgNode { pass: 0, explicit: false, expr: value }).raw();
+    let m = mark(in l);
+    push(inout l, arg);
+    let args = list_from(inout l, m);
+    mk(inout l, 6, start, end, callee, 0, args)
+}
+
+fn append_type_args(inout l: L, outer: u32, inner: u32) -> u32 {
+    if inner == 0 {
+        return outer;
+    }
+    let m = mark(in l);
+    for i in 0..list_len(in l.ast, outer) {
+        push(inout l, list_at(in l.ast, outer, i));
+    }
+    for i in 0..list_len(in l.ast, inner) {
+        push(inout l, list_at(in l.ast, inner, i));
+    }
+    list_from(inout l, m)
 }
 
 fn postfix(inout l: L) -> u32 {
@@ -3264,7 +3985,41 @@ fn postfix(inout l: L) -> u32 {
             let end = l.last;
             e = mk(inout l, 6, start, end, e, 0, a);
         } else if k == k_l_bracket() {
-            if index_ahead(in l) {
+            let base = ex(in l, e);
+            let typed_member = base.kind == 2
+                && l.pos != 0
+                && tk(in l, wrapping_sub(l.pos, 1)) == k_upper()
+                && bracket_member_at(in l.p.t, idx(in l, 0), l.p.ntok);
+            if typed_member {
+                let outer = type_args(inout l);
+                expect(inout l, k_colon_colon());
+                let member = lower(inout l);
+                l.buf.clear();
+                push_name(inout l, base.a);
+                l.buf.push_str(in "::");
+                push_name(inout l, member);
+                let name = intern_buf(inout l);
+                let end = l.last;
+                let callee = mk(inout l, 2, start, end, name, none(), none());
+                let inner = type_args(inout l);
+                let types = append_type_args(inout l, outer, inner);
+                expect(inout l, k_l_paren());
+                let a = args(inout l);
+                expect(inout l, k_r_paren());
+                let end = l.last;
+                e = mk(inout l, 6, start, end, callee, types, a);
+            } else if nth(in l, 1) == k_question() {
+                bump(inout l);
+                let marker = cur_start(in l);
+                bump(inout l);
+                let marker_end = l.last;
+                let index = dexpr(inout l);
+                expect(inout l, k_r_bracket());
+                let end = l.last;
+                let name = l.ast.names.intern(in CHECKED_INDEX).id();
+                let callee = mk(inout l, 7, marker, marker_end, e, name, none());
+                e = unary_arg_call(inout l, callee, index, start, end);
+            } else if index_ahead(in l) {
                 bump(inout l);
                 let index = if at(in l, k_dot_dot()) {
                     open_interval(inout l, e, none())
@@ -3329,9 +4084,41 @@ fn args(inout l: L) -> u32 {
 
 fn primary(inout l: L) -> u32 {
     let start = cur_start(in l);
+    let token_kind = kind(in l);
     let li = literal(inout l);
     if li != none() {
         let end = l.last;
+        if token_kind == k_character() || token_kind == k_byte() {
+            let op = if token_kind == k_byte() {
+                l.s.widen_byte
+            } else {
+                l.s.widen_character
+            };
+            let operand = mk(inout l, 1, start, start, li, none(), none());
+            return mk(inout l, 10, start, end, op, operand, none());
+        }
+        if token_kind == k_suffixed_int() || token_kind == k_suffixed_float() {
+            let suffix = if token_kind == k_suffixed_int() {
+                integer_suffix_start(in l.p.src.as_slice(), start, end)
+            } else {
+                wrapping_sub(end, 3)
+            };
+            let kind = intern_text(inout l, suffix, end);
+            l.buf.clear();
+            l.buf.push_str(
+                in (
+                    if token_kind == k_suffixed_int() {
+                        "widen_"
+                    } else {
+                        "nearest_"
+                    }
+                )
+            );
+            push_name(inout l, kind);
+            let op = intern_buf(inout l);
+            let operand = mk(inout l, 1, start, start, li, none(), none());
+            return mk(inout l, 10, start, end, op, operand, none());
+        }
         return mk(inout l, 1, start, end, li, none(), none());
     }
     let k = kind(in l);
@@ -3345,7 +4132,12 @@ fn primary(inout l: L) -> u32 {
     if l.p.surface && node_ahead(in l, 223) && !at_word(in l, 0, w_underscore()) {
         return tagged_literal(inout l, start);
     }
-    if at_path_root(in l) {
+    if at_path_root(in l)
+        || (at(in l, k_lower())
+            && is_float_kind_word(tword(in l, idx(in l, 0)))
+            && nth(in l, 1) == k_colon_colon()
+            && at_word(in l, 2, w_from_bits()))
+    {
         let (name, upper_last) = qualified_path(inout l);
         if upper_last && at(in l, k_l_brace()) && !l.no_struct {
             return struct_literal(inout l, start, name);
@@ -3622,11 +4414,46 @@ fn pattern(inout l: L) -> u32 {
         return mkp(inout l, 1, start, end, none(), none(), none());
     }
     let negative = eat(inout l, k_minus());
+    if !negative
+        && l.conditional_pattern
+        && at_word(in l, 0, w_mut())
+        && (nth(in l, 1) == k_lower() || contextual_name(nth(in l, 1)))
+    {
+        bump(inout l);
+        let binding_start = cur_start(in l);
+        let binding = lower(inout l);
+        let end = l.last;
+        l.buf.clear();
+        l.buf.push_str(in "$mut_pat_");
+        push_decimal(inout l.buf, binding_start);
+        let temporary = intern_buf(inout l);
+        l.conditional_bindings.push(ConditionalBinding {
+            name: binding,
+            temporary: temporary,
+            start: binding_start,
+            end: end
+        });
+        return mkp(inout l, 2, start, end, temporary, none(), none());
+    }
+    let token_kind = kind(in l);
     let li = literal(inout l);
     if li != none() {
         let v = if negative { negate(inout l, li) } else { li };
         let end = l.last;
-        return mkp(inout l, 3, start, end, v, none(), none());
+        let literal_kind = if token_kind == k_character() {
+            l.ast.names.intern(in "u32").id()
+        } else if token_kind == k_byte() {
+            l.ast.names.intern(in "u8").id()
+        } else if token_kind == k_suffixed_int() {
+            let suffix = integer_suffix_start(in l.p.src.as_slice(), start, end);
+            intern_text(inout l, suffix, end)
+        } else if token_kind == k_suffixed_float() {
+            let float_suffix_length: u64 = 3;
+            intern_text(inout l, wrapping_sub(end, float_suffix_length), end)
+        } else {
+            none()
+        };
+        return mkp(inout l, 3, start, end, v, literal_kind, none());
     }
     let k = kind(in l);
     if at_path_root(in l) {
@@ -3685,6 +4512,15 @@ fn constructor_pattern(inout l: L, start: u64, name: u32) -> u32 {
                 break;
             }
             let fs = cur_start(in l);
+            if eat(inout l, k_dot_dot()) {
+                let end = l.last;
+                let field = l.ast.names.intern(in PATTERN_REST).id();
+                let wild = mkp(inout l, 1, fs, end, none(), none(), none());
+                push(inout l, field);
+                push(inout l, wild);
+                eat(inout l, k_comma());
+                break;
+            }
             let field = lower(inout l);
             let p = if eat(inout l, k_colon()) {
                 pattern(inout l)
@@ -3785,6 +4621,8 @@ fn syms_new(inout a: Ast) -> Syms {
         ret: a.names.intern(in "return").id(),
         region: a.names.intern(in "Region").id(),
         region_marker: a.names.intern(in "$region").id(),
+        widen_character: a.names.intern(in "widen_u32").id(),
+        widen_byte: a.names.intern(in "widen_u8").id(),
         dyn_: a.names.intern(in "dyn").id(),
         shape: a.names.intern(in "[]").id(),
         star: a.names.intern(in "*").id(),
@@ -3820,6 +4658,9 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
     }
     let m_parse = stage2_heap_mark();
     let raw = lower_utf8(in source);
+    if raw.p.d.code.len() != 0 {
+        return raw;
+    }
     let mut tmp = String::new();
     let s_ast = stage2_heap_swap(ast_perm);
     let mut ed = diags_new();
@@ -3830,6 +4671,8 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
     let out_const_lits = copy_seq[u32](in raw.const_lits);
     let out_const_untyped = copy_seq[u8](in raw.const_untyped);
     let out_s = Syms {
+        widen_character: raw.s.widen_character,
+        widen_byte: raw.s.widen_byte,
         error: raw.s.error,
         empty: raw.s.empty,
         ret: raw.s.ret,
@@ -3859,6 +4702,8 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
         pos: 0,
         last: 0,
         no_struct: false,
+        conditional_pattern: false,
+        conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
@@ -3866,6 +4711,7 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
         consts: out_consts,
         const_lits: out_const_lits,
         const_untyped: out_const_untyped,
+        aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
         evc: 0,
@@ -3923,6 +4769,8 @@ fn lower_core_source(in source: Str, include_tests: bool) -> L {
         pos: 0,
         last: 0,
         no_struct: false,
+        conditional_pattern: false,
+        conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
@@ -3930,6 +4778,7 @@ fn lower_core_source(in source: Str, include_tests: bool) -> L {
         consts: ChunkSeq::new[u32](),
         const_lits: ChunkSeq::new[u32](),
         const_untyped: ChunkSeq::new[u8](),
+        aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
         evc: 0,
@@ -4016,6 +4865,8 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         pos: 0,
         last: 0,
         no_struct: false,
+        conditional_pattern: false,
+        conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
@@ -4023,6 +4874,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         consts: ChunkSeq::new[u32](),
         const_lits: ChunkSeq::new[u32](),
         const_untyped: ChunkSeq::new[u8](),
+        aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
         evc: 0,
@@ -4120,6 +4972,9 @@ fn run(inout l: L) {
     }
     if !l.p.surface {
         lower_const_uses(inout l);
+        if l.aliases.len() != 0 && l.p.d.code.len() == 0 {
+            expand_effect_aliases(inout l);
+        }
     }
 }
 

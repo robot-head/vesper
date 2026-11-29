@@ -5,6 +5,7 @@
 //! lanes that move these steps to Vesper touch only their own file).
 
 use super::*;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// `EmitIr`'s flag bits (`emit_*` in packages/vesper-driver-passes/src/lib.ves): run the
 /// IR optimizer; hand the Vesper driver the lowering input instead of a
@@ -27,7 +28,11 @@ const NATIVE_VERIFIED: u8 = 2;
 const NATIVE_EXE_REQUEST: u8 = 3;
 const NATIVE_EXE_DECLINED: i64 = 0;
 const NATIVE_EXE_MADE: i64 = 1;
-
+/// The request's second byte opts into sharing the finished object with the host.
+const NATIVE_EXE_ACCEPTS_PUBLICATION: u8 = 1;
+const NATIVE_EXE_PUBLISH: i64 = 2;
+/// Write a published object. The request payload is its little-endian ID and path.
+const NATIVE_WRITE_PUBLISHED: u8 = 4;
 impl Session {
     pub(super) fn native_step(&mut self, step: Step, arg: &[u8]) -> Result<i64, String> {
         let o = &self.o;
@@ -39,7 +44,9 @@ impl Session {
                     .ok_or("driver: no check yet")?
                     .expression_types;
                 let parsed = self.parsed.as_mut().ok_or("driver: no parse yet")?;
-                optimize::optimize(&mut parsed.module, expression_types);
+                if !optimize::optimize(&mut parsed.module, expression_types) {
+                    return Ok(0);
+                }
                 let checked = check::check(&parsed.module);
                 if !checked.diagnostics.is_empty() {
                     return Err(format!(
@@ -152,6 +159,12 @@ impl Session {
         };
         let o = &self.o;
         let world = &self.checked()?.world;
+        let linking = o.command == "build";
+        let options = native::CodegenOptions {
+            emit_clif_text: clif,
+            function_sections: linking,
+            ..Default::default()
+        };
         match op {
             NATIVE_NEEDS_VERIFY => Ok(i64::from(
                 !o.verifiers.is_empty()
@@ -170,14 +183,40 @@ impl Session {
                 ) {
                     Some(request) => {
                         self.text = request;
-                        Ok(NATIVE_EXE_MADE)
+                        crate::vesper_hybrid::DRIVER_NATIVE_REQUESTS.fetch_add(1, Relaxed);
+                        self.native_exe_pending = true;
+                        Ok(if has_policy == NATIVE_EXE_ACCEPTS_PUBLICATION {
+                            NATIVE_EXE_PUBLISH
+                        } else {
+                            NATIVE_EXE_MADE
+                        })
                     }
                     None => Ok(NATIVE_EXE_DECLINED),
                 }
             }
+            NATIVE_WRITE_PUBLISHED if !clif && self.native_exe_pending => {
+                let (id, path) = policy.split_at_checked(size_of::<u64>()).ok_or_else(bad)?;
+                let id = u64::from_le_bytes(id.try_into().expect("one publication ID"));
+                let object = vesper_cranelift_sys::take_published(id)
+                    .ok_or("driver: native object publication is missing")?;
+                self.native_exe_pending = false;
+                std::fs::write(utf8(path)?, object).map_err(|error| error.to_string())?;
+                Ok(0)
+            }
             NATIVE_PLAIN => {
-                let (bytes, text) =
-                    native::object_with_options(world, o.entry(), o.target(), o.optimize)?;
+                let result = native::object_with_codegen_options(
+                    world,
+                    o.entry(),
+                    o.target(),
+                    o.optimize,
+                    None,
+                    None,
+                    options,
+                );
+                if !clif && std::mem::take(&mut self.native_exe_pending) {
+                    crate::vesper_hybrid::DRIVER_NATIVE_FALLBACKS.fetch_add(1, Relaxed);
+                }
+                let (bytes, text) = result?;
                 self.text = if clif { text.into_bytes() } else { bytes };
                 Ok(0)
             }
@@ -190,13 +229,14 @@ impl Session {
                     },
                     _ => nv::NativeVerifierPolicy::parse(utf8(policy)?)?,
                 };
-                let (bytes, text, report) = nv::verify_native_with_capabilities(
+                let (bytes, text, report) = nv::verify_native_with_options(
                     world,
                     o.entry(),
                     o.target(),
                     o.optimize,
                     &o.verifiers,
                     &policy,
+                    options,
                 )?;
                 let rendered = nv::render(&report, o.input(), &self.source);
                 let names: Vec<_> = report.verifiers.iter().map(|v| v.name()).collect();

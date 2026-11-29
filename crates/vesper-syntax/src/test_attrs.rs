@@ -1,4 +1,4 @@
-//! Token-stream parser for `@test`, `@test(...)`, and `@test_case(...)`
+//! Token-stream parser for `@test`, `@test(...)`, `@test_case(...)` and `@case(...)`
 //! attributes attached to module functions, including functions inside a test block.
 //!
 //! This module extracts structured test metadata directly from the real
@@ -102,7 +102,16 @@ pub struct TestAttr {
     pub extra: BTreeMap<String, AttrValue>,
 }
 
-/// All `@test` / `@test_case` attributes attached to a top-level `fn`.
+/// One repeatable `@case(label(arguments))` attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedCaseAttr {
+    /// Byte span of the complete attribute.
+    pub span: Span,
+    /// Byte span of the invocation inside the attribute's parentheses.
+    pub invocation: Span,
+}
+
+/// All test attributes attached to a top-level `fn`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionTestAttrs {
     /// Name of the annotated function.
@@ -115,16 +124,16 @@ pub struct FunctionTestAttrs {
     pub test: Option<TestAttr>,
     /// Repeatable `@test_case(...)` attributes in source order.
     pub test_cases: Vec<TestCaseAttr>,
+    /// Repeatable `@case(...)` attributes in source order.
+    pub named_cases: Vec<NamedCaseAttr>,
 }
 
-/// Extracts all `@test` and `@test_case` attribute sets attached to top-level
-/// `fn` declarations in `source`.
+/// Extracts all test attribute sets attached to top-level `fn` declarations.
 pub fn extract_test_attrs(source: &str) -> Vec<FunctionTestAttrs> {
     extract_test_attrs_with_diagnostics(source).0
 }
 
-/// Extracts all `@test` and `@test_case` attribute sets along with any
-/// attribute-argument parse diagnostics.
+/// Extracts all test attribute sets along with attribute-argument diagnostics.
 pub fn extract_test_attrs_with_diagnostics(
     source: &str,
 ) -> (Vec<FunctionTestAttrs>, Vec<Diagnostic>) {
@@ -200,6 +209,7 @@ impl<'a> AttrStream<'a> {
         let mut test_block = false;
         let mut pending_test: Option<TestAttr> = None;
         let mut pending_cases: Vec<TestCaseAttr> = Vec::new();
+        let mut pending_named_cases: Vec<NamedCaseAttr> = Vec::new();
         let mut first_attr_start: Option<usize> = None;
 
         while self.kind() != K::Eof {
@@ -216,6 +226,7 @@ impl<'a> AttrStream<'a> {
             if !test_block && self.at_word(0, "test") && self.nth_kind(1) == K::LBrace {
                 pending_test = None;
                 pending_cases.clear();
+                pending_named_cases.clear();
                 first_attr_start = None;
                 self.bump();
                 self.bump();
@@ -225,6 +236,7 @@ impl<'a> AttrStream<'a> {
             if test_block && self.kind() == K::RBrace {
                 pending_test = None;
                 pending_cases.clear();
+                pending_named_cases.clear();
                 first_attr_start = None;
                 self.bump();
                 test_block = false;
@@ -247,6 +259,14 @@ impl<'a> AttrStream<'a> {
                 continue;
             }
 
+            if self.kind() == K::At && self.at_word(1, "case") {
+                if let Some(attr) = self.parse_named_case() {
+                    first_attr_start.get_or_insert(attr.span.start);
+                    pending_named_cases.push(attr);
+                }
+                continue;
+            }
+
             if self.kind() == K::At && self.at_word(1, "fip") {
                 // `@fip` may appear before or after `@test` / `@test_case`.
                 self.bump();
@@ -265,7 +285,10 @@ impl<'a> AttrStream<'a> {
                 if matches!(self.kind(), K::Lower | K::Upper) {
                     let name_tok = self.bump();
                     let fn_name = self.source[name_tok.span.clone()].to_owned();
-                    if pending_test.is_some() || !pending_cases.is_empty() {
+                    if pending_test.is_some()
+                        || !pending_cases.is_empty()
+                        || !pending_named_cases.is_empty()
+                    {
                         let start = first_attr_start.unwrap_or(fn_tok.span.start);
                         results.push(FunctionTestAttrs {
                             fn_name,
@@ -273,21 +296,24 @@ impl<'a> AttrStream<'a> {
                             span: start..name_tok.span.end,
                             test: pending_test.take(),
                             test_cases: std::mem::take(&mut pending_cases),
+                            named_cases: std::mem::take(&mut pending_named_cases),
                         });
                         first_attr_start = None;
                     }
                 } else {
                     pending_test = None;
                     pending_cases.clear();
+                    pending_named_cases.clear();
                     first_attr_start = None;
                 }
                 continue;
             }
 
             // Any other top-level token breaks attribute attachment to a following `fn`.
-            if pending_test.is_some() || !pending_cases.is_empty() {
+            if first_attr_start.is_some() {
                 pending_test = None;
                 pending_cases.clear();
+                pending_named_cases.clear();
                 first_attr_start = None;
             }
 
@@ -303,6 +329,36 @@ impl<'a> AttrStream<'a> {
         }
 
         results
+    }
+
+    fn parse_named_case(&mut self) -> Option<NamedCaseAttr> {
+        let start = self.bump().span.start;
+        self.bump();
+        if self.kind() != K::LParen {
+            return None;
+        }
+        self.bump();
+        let invocation_start = self.span_at(0).start;
+        let mut invocation_end = invocation_start;
+        let mut depth = 1;
+        while self.kind() != K::Eof {
+            let token = self.bump();
+            match token.kind {
+                K::LParen => depth += 1,
+                K::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(NamedCaseAttr {
+                            span: start..token.span.end,
+                            invocation: invocation_start..invocation_end,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            invocation_end = token.span.end;
+        }
+        None
     }
 
     fn parse_test_attr(&mut self) -> TestAttr {
@@ -531,7 +587,14 @@ impl<'a> AttrStream<'a> {
         let span = start_byte..end_byte;
         let value = match slice {
             [tok] if tok.kind == K::String => {
-                AttrValue::String(unescape_string(&self.source[tok.span.clone()]))
+                let text = &self.source[tok.span.clone()];
+                if let Some(value) = crate::parser::string_literal_value(text) {
+                    AttrValue::String(value)
+                } else {
+                    let raw = text.to_owned();
+                    self.error("invalid string escape", span.clone());
+                    AttrValue::Raw(raw)
+                }
             }
             [tok] if tok.kind == K::True => AttrValue::Bool(true),
             [tok] if tok.kind == K::False => AttrValue::Bool(false),
@@ -579,45 +642,8 @@ impl<'a> AttrStream<'a> {
 }
 
 fn parse_int(raw: &str, negative: bool) -> Option<i128> {
-    let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
-    let magnitude = if let Some(hex) = cleaned
-        .strip_prefix("0x")
-        .or_else(|| cleaned.strip_prefix("0X"))
-    {
-        i128::from_str_radix(hex, 16).ok()?
-    } else {
-        cleaned.parse::<i128>().ok()?
-    };
+    let magnitude = i128::try_from(lexer::integer_magnitude(raw.to_owned()).ok()?).ok()?;
     Some(if negative { -magnitude } else { magnitude })
-}
-
-fn unescape_string(raw: &str) -> String {
-    let inner = raw
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(raw);
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('0') => out.push('\0'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -666,7 +692,7 @@ pub fn unit_fallible() -> i64 eff [Fail[RuntimeError]] {
         let src = r#"
 @test(cases = 1000)
 @test_case(0, 1)
-@test_case(x = -42, y = 0xFF, label = "edge\ncase", flag = true)
+@test_case(x = -42, y = 0xFF, label = "edge\n\x63\u{61}se", flag = true)
 fn prop_commutative(x: i64, y: i64) -> bool {
     x + y == y + x
 }

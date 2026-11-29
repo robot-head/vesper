@@ -4,7 +4,6 @@
 use super::{Checker, Env, Usage};
 use crate::ast::*;
 use crate::numeric::{Conversion, IntegerKind};
-use std::collections::BTreeSet;
 
 impl Checker<'_> {
     /// Records the contextual integer type of an unsuffixed literal operand.
@@ -79,7 +78,9 @@ impl Checker<'_> {
             }
             return t;
         };
-        if !amount.is_some_and(|(lo, hi)| lo >= 0 && hi < i128::from(kind.bits())) {
+        if crate::numeric::is_shift(op)
+            && !amount.is_some_and(|(lo, hi)| lo >= 0 && hi < i128::from(kind.bits()))
+        {
             self.overflow_failure(env, span);
         }
         t
@@ -95,17 +96,42 @@ impl Checker<'_> {
             );
         }
     }
-    /// Prefix `!` on an integer operand is its bitwise complement, `~`
-    /// (manuscript ch. 3, "Integer kinds"): records the span, so the module
-    /// is rewritten to `~` and checked again, and returns whether `t` is an
-    /// integer kind. A literal operand defaults like any literal (`!0` is
-    /// an `i64`).
-    pub(super) fn integer_not(&mut self, t: &Type, span: Span) -> bool {
-        if IntegerKind::from_type(t).is_none() {
-            return false;
+
+    pub(super) fn check_compound_operands(&mut self, op: &str, ty: &Type, span: Span) {
+        if op
+            .strip_suffix('=')
+            .is_some_and(crate::numeric::is_bit_operator)
+        {
+            if !super::integer(ty) {
+                self.error(
+                    "E0200",
+                    "bitwise assignment requires integer operands",
+                    span,
+                );
+            }
+        } else if op != "=" && !super::numeric(ty) {
+            self.error(
+                "E0200",
+                "compound assignment requires numeric operands",
+                span,
+            );
         }
-        self.integer_nots.insert((span.start, span.end));
-        true
+    }
+
+    pub(super) fn check_shift_assignment_amount(
+        &mut self,
+        op: &str,
+        ty: &Type,
+        amount: &Expr,
+        env: &mut Env,
+        span: Span,
+    ) {
+        let bounds = self.shift_amount(amount, env, &format!("'{op}'"));
+        if let Some(kind) = IntegerKind::from_type(ty)
+            && !bounds.is_some_and(|(lo, hi)| lo >= 0 && hi < i128::from(kind.bits()))
+        {
+            self.overflow_failure(env, span);
+        }
     }
     /// Prefix `~`: the bitwise complement of one integer operand.
     pub(super) fn check_complement(&mut self, t: &Type, span: Span) {
@@ -136,7 +162,7 @@ impl Checker<'_> {
             );
         }
         for a in args {
-            if a.pass != Pass::In || a.explicit {
+            if a.pass != Pass::In {
                 self.error(
                     "E0308",
                     format!("'{name}' takes its operands by value"),
@@ -159,25 +185,36 @@ impl Checker<'_> {
         let Some(a) = args.first() else {
             return to.ty();
         };
-        let t = self.expr_expected(&a.expr, env, Usage::Own, &Type::Infer);
-        let fact = self.integer_bounds(&a.expr, env);
+        self.conversion_expr(name, (conversion, to), &a.expr, env, span)
+    }
+
+    pub(super) fn conversion_expr(
+        &mut self,
+        name: &str,
+        (conversion, to): (Conversion, IntegerKind),
+        operand: &Expr,
+        env: &mut Env,
+        span: Span,
+    ) -> Type {
+        let t = self.expr_expected(operand, env, Usage::Own, &Type::Infer);
+        let fact = self.integer_bounds(operand, env);
         let t = match t {
             // An unsuffixed literal keeps its default kind, except that a
             // widening takes it at the target kind when it fits.
             Type::IntLiteral(n) if conversion == Conversion::Widen && to.fits(n) => {
-                self.settle_literal(&a.expr, &Type::IntLiteral(n), &to.ty())
+                self.settle_literal(operand, &Type::IntLiteral(n), &to.ty())
             }
             Type::IntLiteral(n) => {
                 let d = IntegerKind::default_for(n).ty();
-                self.settle_literal(&a.expr, &Type::IntLiteral(n), &d)
+                self.settle_literal(operand, &Type::IntLiteral(n), &d)
             }
             t => t,
         };
         // A conversion accepts any kind: it does not type an open literal
         // binding (`literal_typing`).
-        self.literal_unconstrained(&a.expr);
+        self.literal_unconstrained(operand);
         if let Some(from) = crate::numeric::FloatKind::from_type(&t) {
-            self.float_to_integer(name, conversion, from, a, env, span);
+            self.float_to_integer(name, conversion, from, operand, env, span);
             return to.ty();
         }
         let Some(from) = IntegerKind::from_type(&t) else {
@@ -185,7 +222,7 @@ impl Checker<'_> {
                 self.error(
                     "E0200",
                     format!("'{name}' requires an integer operand, found {t}"),
-                    a.expr.span.clone(),
+                    operand.span.clone(),
                 );
             }
             return to.ty();
@@ -199,7 +236,7 @@ impl Checker<'_> {
                     to.name(),
                     to.name()
                 ),
-                a.expr.span.clone(),
+                operand.span.clone(),
             ),
             Conversion::Narrow
                 if !from.widens_to(to) && !fact.is_some_and(|(lo, hi)| to.fits(lo) && to.fits(hi)) =>
@@ -365,37 +402,4 @@ impl Checker<'_> {
             .is_some_and(named)
             || matches!(&e.kind, ExprKind::Name(n) if env.bindings.get(n).is_some_and(|b| named(&b.ty)))
     }
-}
-
-/// Rewrites every prefix `!` whose span is in `nots` to `~` (see
-/// [`Checker::integer_not`]). Spans are kept, so the second check reports at
-/// the source's `!`.
-pub(super) fn complement_nots(module: &Module, nots: &BTreeSet<(usize, usize)>) -> Module {
-    fn rewrite(e: &mut Expr, nots: &BTreeSet<(usize, usize)>) {
-        if let ExprKind::Unary(op, _) = &mut e.kind
-            && op == "!"
-            && nots.contains(&(e.span.start, e.span.end))
-        {
-            *op = "~".into();
-        }
-        for child in super::try_option::children(e) {
-            rewrite(child, nots);
-        }
-    }
-    let mut module = module.clone();
-    for item in &mut module.items {
-        let functions: Vec<&mut Function> = match item {
-            Item::Function(f) => vec![f],
-            Item::Impl { methods, .. } => methods.iter_mut().collect(),
-            Item::Trait(t) => t.methods.iter_mut().collect(),
-            Item::Conformance(c) => c.methods.iter_mut().collect(),
-            Item::Adt(_) | Item::Effect(_) => vec![],
-        };
-        for f in functions {
-            if let Some(body) = &mut f.body {
-                rewrite(body, nots);
-            }
-        }
-    }
-    module
 }

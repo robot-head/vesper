@@ -62,19 +62,11 @@ const X_CONTINUE: u8 = 19;
 const X_RETURN: u8 = 20;
 const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
-// `loop_breaks` results, in increasing order (constants do not cross
-// modules, so typecheck.ves reads the first two through functions).
-const LOOP_NEVER_BREAKS: u8 = 0;
-const LOOP_BREAKS: u8 = 1;
+// `loop_breaks` results, in increasing order.
+pub const LOOP_NEVER_BREAKS: u8 = 0;
+pub const LOOP_BREAKS: u8 = 1;
 const LOOP_BREAKS_VALUE: u8 = 2;
 
-pub fn loop_never_breaks() -> u8 {
-    LOOP_NEVER_BREAKS
-}
-
-pub fn loop_plain_breaks() -> u8 {
-    LOOP_BREAKS
-}
 // No expression (a missing row).
 const X_NONE: u8 = 255;
 
@@ -895,12 +887,21 @@ fn integer_fact(in fw: Fw, in a: Ast, id: u64) -> OptV {
         if !r.has {
             return no_v();
         }
-        let op = single_op(in fw, n32(e.a));
-        let out = fact_checked(in fw, k, op, l.v, r.v);
-        if out.st != R_OK {
-            return no_v();
+        let spelling = n32(e.a);
+        let wrap = wrapping_operator(in fw, spelling);
+        if wrap != 0 {
+            let out = wrapping_fact(k, wrap, l.v, r.v);
+            if !out.has {
+                return no_v();
+            }
+            out.v
+        } else {
+            let out = fact_checked(in fw, k, single_op(in fw, spelling), l.v, r.v);
+            if out.st != R_OK {
+                return no_v();
+            }
+            out.v
         }
-        out.v
     } else if e.kind == X_CALL {
         let callee = ex(in a, e.a);
         if callee.kind != X_NAME {
@@ -913,15 +914,10 @@ fn integer_fact(in fw: Fw, in a: Ast, id: u64) -> OptV {
         if e.x != I_WRAPPING || lookup(in fw, sym) != NONE64 || e.n != 2 {
             return no_v();
         }
-        let op = if spells(in fw, sym, "wrapping_add") {
-            43
-        } else if spells(in fw, sym, "wrapping_sub") {
-            45
-        } else if spells(in fw, sym, "wrapping_mul") {
-            42
-        } else {
+        let op = wrapping_operator(in fw, sym);
+        if op == 0 {
             return no_v();
-        };
+        }
         let l = integer_fact(in fw, in a, call_arg(in a, e, 0));
         if !l.has {
             return no_v();
@@ -1855,10 +1851,20 @@ fn conversion_target(in fw: Fw, sym: u32, in prefix_text: Str) -> K {
     kind_of_sym(in fw, target)
 }
 
+fn wrapping_operator(in fw: Fw, sym: u32) -> u8 {
+    if spells(in fw, sym, "wrapping_add") {
+        43
+    } else if spells(in fw, sym, "wrapping_sub") {
+        45
+    } else if spells(in fw, sym, "wrapping_mul") {
+        42
+    } else {
+        0
+    }
+}
+
 fn is_wrapping_intrinsic(in fw: Fw, sym: u32) -> bool {
-    spells(in fw, sym, "wrapping_add")
-        || spells(in fw, sym, "wrapping_sub")
-        || spells(in fw, sym, "wrapping_mul")
+    wrapping_operator(in fw, sym) != 0
 }
 
 // `world.constructor(name)`: a variant named by the path's last segment.
@@ -2197,10 +2203,8 @@ fn summary_value(
             if is_let {
                 let declared = kind_range(in fw, let_annotation(in fw, in a, pat));
                 let (simple, mutable) = match a.pts.try_get(pat) {
-                    Option::Some(p) => (
-                        p.kind == Pat::Bind,
-                        p.kind == Pat::Bind && p.b == PT_MUTABLE
-                    ),
+                    Option::Some(p) =>
+                        (p.kind == Pat::Bind, p.kind == Pat::Bind && p.b == PT_MUTABLE),
                     Option::None => (false, false),
                 };
                 let b = if simple && !mutable {
@@ -2674,6 +2678,8 @@ fn ev_kind(inout fw: Fw, in a: Ast, e: Ex) -> bool {
                     overflow_failure(inout fw, e);
                 }
             }
+        } else {
+            ev_narrow(inout fw, in a, e, n32(e.a), e.b);
         }
         return false;
     }
@@ -2754,6 +2760,23 @@ fn ev_index(inout fw: Fw, in a: Ast, e: Ex) {
     }
 }
 
+fn shift_assignment(in fw: Fw, op: u32) -> bool {
+    spells(in fw, op, "<<=") || spells(in fw, op, ">>=")
+}
+
+fn ev_shift_amount(inout fw: Fw, in a: Ast, e: Ex, value: u64, kind: K, checked: bool) {
+    fw.total_operands = wrapping_add(fw.total_operands, 1);
+    let _v = ev(inout fw, in a, value);
+    fw.total_operands = wrapping_sub(fw.total_operands, 1);
+    let amount = operand_bounds(in fw, in a, value);
+    if checked
+        && kind.bits != 0
+        && !(amount.has && !amount.lo.neg && !amount.hi.big && amount.hi.mag < w(kind.bits))
+    {
+        overflow_failure(inout fw, e);
+    }
+}
+
 fn ev_binary(inout fw: Fw, in a: Ast, e: Ex) {
     let op = n32(e.a);
     let l = ex(in a, e.b);
@@ -2765,21 +2788,14 @@ fn ev_binary(inout fw: Fw, in a: Ast, e: Ex) {
         let _r = ev(inout fw, in a, e.c);
         return;
     }
-    if spells(in fw, op, "<<") || spells(in fw, op, ">>") {
+    let checked_shift = spells(in fw, op, "<<") || spells(in fw, op, ">>");
+    if checked_shift || spells(in fw, op, "<<%") || spells(in fw, op, ">>%") {
         let _l = ev(inout fw, in a, e.b);
-        fw.total_operands = wrapping_add(fw.total_operands, 1);
-        let _r = ev(inout fw, in a, e.c);
-        fw.total_operands = wrapping_sub(fw.total_operands, 1);
-        let amount = operand_bounds(in fw, in a, e.c);
         let mut k = kind_of(in fw, e);
         if k.bits == 0 {
             k = kind_of(in fw, l);
         }
-        if k.bits != 0
-            && !(amount.has && !amount.lo.neg && !amount.hi.big && amount.hi.mag < w(k.bits))
-        {
-            overflow_failure(inout fw, e);
-        }
+        ev_shift_amount(inout fw, in a, e, e.c, k, checked_shift);
         return;
     }
     let _l = ev(inout fw, in a, e.b);
@@ -2842,9 +2858,13 @@ fn array_write(inout fw: Fw, in a: Ast, e: Ex, op: u32, index: u64, value: u64, 
     if !array_index_total(in fw, in a, index, n) {
         primitive_failure(inout fw, e);
     }
-    let _v = ev(inout fw, in a, value);
+    let k = kind_of_ty(in fw, elem);
+    if shift_assignment(in fw, op) {
+        ev_shift_amount(inout fw, in a, e, value, k, true);
+    } else {
+        let _v = ev(inout fw, in a, value);
+    }
     if !spells(in fw, op, "=") {
-        let k = kind_of_ty(in fw, elem);
         if k.bits != 0 && may_overflow(in fw, op, k) {
             overflow_failure(inout fw, e);
         }
@@ -2919,8 +2939,12 @@ fn ev_assign(inout fw: Fw, in a: Ast, e: Ex) {
     } else {
         no_bounds()
     };
-    let _v = ev(inout fw, in a, e.c);
     let k = kind_of(in fw, target);
+    if shift_assignment(in fw, op) {
+        ev_shift_amount(inout fw, in a, e, e.c, k, true);
+    } else {
+        let _v = ev(inout fw, in a, e.c);
+    }
     let assign = spells(in fw, op, "=");
     if k.bits != 0
         && (spells(in fw, op, "/=") || spells(in fw, op, "%="))
@@ -3178,25 +3202,28 @@ fn ev_call(inout fw: Fw, in a: Ast, e: Ex) {
         return;
     }
     if e.x & I_CONVERSION != 0 && e.n == 1 && lookup(in fw, sym) == NONE64 {
-        let to = narrow_target(in fw, sym);
-        if to.bits == 0 {
-            return;
-        }
-        let arg = call_arg(in a, e, 0);
-        let from_ty = ty_of(in fw, ex(in a, arg));
-        let kk = fw.world.k;
-        if is_named(in fw, from_ty, kk.f32_) || is_named(in fw, from_ty, kk.f64_) {
-            overflow_failure(inout fw, e);
-            return;
-        }
-        let from = kind_of_ty(in fw, from_ty);
-        if from.bits == 0 || widens_to(from, to) {
-            return;
-        }
-        let b = integer_bounds(in fw, in a, arg);
-        if !(b.has && fits(to, b.lo) && fits(to, b.hi)) {
-            overflow_failure(inout fw, e);
-        }
+        ev_narrow(inout fw, in a, e, sym, call_arg(in a, e, 0));
+    }
+}
+
+fn ev_narrow(inout fw: Fw, in a: Ast, e: Ex, sym: u32, arg: u64) {
+    let to = narrow_target(in fw, sym);
+    if to.bits == 0 {
+        return;
+    }
+    let from_ty = ty_of(in fw, ex(in a, arg));
+    let kk = fw.world.k;
+    if is_named(in fw, from_ty, kk.f32_) || is_named(in fw, from_ty, kk.f64_) {
+        overflow_failure(inout fw, e);
+        return;
+    }
+    let from = kind_of_ty(in fw, from_ty);
+    if from.bits == 0 || widens_to(from, to) {
+        return;
+    }
+    let b = integer_bounds(in fw, in a, arg);
+    if !(b.has && fits(to, b.lo) && fits(to, b.hi)) {
+        overflow_failure(inout fw, e);
     }
 }
 
@@ -3491,11 +3518,12 @@ fn copy_ranges(in ranges: ChunkSeq[RR]) -> ChunkSeq[RR] {
     let mut out = ChunkSeq::with_capacity[RR](ranges.len());
     for i in 0..ranges.len() {
         match ranges.try_get(i) {
-            Option::Some(r) => out.push(RR {
-                st: r.st,
-                lo: V { neg: r.lo.neg, mag: r.lo.mag, big: r.lo.big },
-                hi: V { neg: r.hi.neg, mag: r.hi.mag, big: r.hi.big }
-            }),
+            Option::Some(r) =>
+                out.push(RR {
+                    st: r.st,
+                    lo: V { neg: r.lo.neg, mag: r.lo.mag, big: r.lo.big },
+                    hi: V { neg: r.hi.neg, mag: r.hi.mag, big: r.hi.big }
+                }),
             Option::None => {},
         }
     }

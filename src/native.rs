@@ -1168,6 +1168,7 @@ fn compile<M: Module>(
         options,
         EntryEffects::Handled,
         DefinitionLinkage::Object,
+        &BTreeMap::new(),
     )
 }
 fn compile_jit(
@@ -1189,6 +1190,7 @@ fn compile_jit(
         options,
         EntryEffects::Handled,
         DefinitionLinkage::Jit,
+        &BTreeMap::new(),
     )
 }
 /// [`compile`]; `entry_effects` controls whether an entry may leave `Fail`
@@ -1207,6 +1209,7 @@ fn compile_entry<M: Module>(
     options: CodegenOptions,
     entry_effects: EntryEffects,
     linkage: DefinitionLinkage,
+    imports: &BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, FuncId>, String), String> {
     // One encode-once swap input per compilation (SH4 lane 2, #1276).
     let _inputs = crate::swap_input::open(world);
@@ -1250,8 +1253,10 @@ fn compile_entry<M: Module>(
     // from the first lowering, the instances, their entry-block plans and
     // their internal conventions, trace hosts included. Without the hook,
     // discovery comes first as before.
-    let hook = crate::codegen_swap::installed().entry_plans;
-    let (instances, mut program, plans) = match hook {
+    let hook = crate::codegen_swap::installed()
+        .entry_plans
+        .filter(|_| imports.is_empty());
+    let (mut instances, mut program, plans) = match hook {
         Some(hook) => {
             let program = crate::ir_swap::lower(world);
             let plans = hook(world, &program, entry, optimize, trace_ok);
@@ -1279,10 +1284,14 @@ fn compile_entry<M: Module>(
                 .collect(),
             optimize,
         },
-        _ => NativeAbi::plan(world, &instances, optimize, |key| key == entry)?,
+        _ => NativeAbi::plan(world, &instances, optimize, |key| {
+            key == entry || imports.contains_key(key)
+        })?,
     };
-    let (ids, trace_entry_id) =
-        declare_instances_with_trace(m, world, entry, &instances, linkage, trace_ok, &abi)?;
+    let (ids, trace_entry_id) = declare_instances_with_trace(
+        m, world, entry, &instances, linkage, trace_ok, &abi, imports,
+    )?;
+    instances.retain(|key, _| !imports.contains_key(key));
     let trace_entry = trace_entry_id.map(|id| (entry, id));
     // Observers learn which bodies each function holds (inline provenance).
     let observed = observer.is_some();
@@ -1686,10 +1695,19 @@ fn declare_instances<M: Module>(
     instances: &InstanceMap,
     linkage: DefinitionLinkage,
 ) -> Result<BTreeMap<String, FuncId>, String> {
-    let (ids, _) =
-        declare_instances_with_trace(m, world, entry, instances, linkage, false, &DEFAULT_ABI)?;
+    let (ids, _) = declare_instances_with_trace(
+        m,
+        world,
+        entry,
+        instances,
+        linkage,
+        false,
+        &DEFAULT_ABI,
+        &BTreeMap::new(),
+    )?;
     Ok(ids)
 }
+#[allow(clippy::too_many_arguments)]
 fn declare_instances_with_trace<M: Module>(
     m: &mut M,
     world: &World,
@@ -1698,6 +1716,7 @@ fn declare_instances_with_trace<M: Module>(
     linkage: DefinitionLinkage,
     trace_host: bool,
     abi: &NativeAbi,
+    imports: &BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, FuncId>, Option<FuncId>), String> {
     let mut ids = BTreeMap::new();
     let mut trace_entry_id = None;
@@ -1718,15 +1737,17 @@ fn declare_instances_with_trace<M: Module>(
             trace_entry_id = Some(internal_id);
         } else {
             let pass_trace = uses_trace_fail(world, trace_host, key, entry, &f);
-            let symbol = if key == entry {
-                entry.to_owned()
+            let (symbol, declaration) = if let Some(symbol) = imports.get(key) {
+                (symbol.clone(), Linkage::Import)
+            } else if key == entry {
+                (entry.to_owned(), linkage.function(true))
             } else {
-                local_symbol(i, key)
+                (local_symbol(i, key), linkage.function(false))
             };
             let id = m
                 .declare_function(
                     &symbol,
-                    linkage.function(key == entry),
+                    declaration,
                     &signature_with_abi(m, world, &f, pass_trace, abi.of(key))?,
                 )
                 .map_err(|e| e.to_string())?;
@@ -1788,6 +1809,7 @@ fn define_instances_observed_with_trace<M: Module>(
     let try_machine =
         matches!(linkage, DefinitionLinkage::Object) && observer.is_none() && instrument.is_none();
     let mut deferred_defs = Vec::new();
+    let mut fbctx = FunctionBuilderContext::new();
     for (key, (name, generic_vars)) in instances {
         let f = concrete(world, name, generic_vars)?;
         let entry_name = trace_entry.map(|(e, _)| e).unwrap_or("");
@@ -1820,7 +1842,6 @@ fn define_instances_observed_with_trace<M: Module>(
                 trace_host,
             )?,
         };
-        let mut fbctx = FunctionBuilderContext::new();
         let (wide_divisions, body_gate) = {
             let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
             let entry = b.create_block();
@@ -2012,7 +2033,7 @@ fn define_instances_observed_with_trace<M: Module>(
         };
         // No JIT caller reads the CLIF text, and printing it costs as much
         // as half of Cranelift's own work on a large function (#1151).
-        if matches!(linkage, DefinitionLinkage::Object) {
+        if options.emit_clif_text && matches!(linkage, DefinitionLinkage::Object) {
             clif.push_str(&format!("; {key}\n{}\n", ctx.func.display()));
         }
         if let Some(observe) = observer.as_mut() {
@@ -2067,7 +2088,7 @@ fn define_instances_observed_with_trace<M: Module>(
                 })
                 .collect()
         };
-        if matches!(linkage, DefinitionLinkage::Object) {
+        if options.emit_clif_text && matches!(linkage, DefinitionLinkage::Object) {
             clif.push_str(&format!("; {key}\n{}\n", ctx.func.display()));
             for (_, cold_key, cold_func) in &cold_helpers {
                 clif.push_str(&format!("; {cold_key}\n{}\n", cold_func.display()));
@@ -2279,6 +2300,7 @@ impl WordFunction {
             CodegenOptions::default(),
             EntryEffects::Handled,
             DefinitionLinkage::Jit,
+            &BTreeMap::new(),
         )?;
         let sig = signature(&m, world, f)?;
         if sig.params.len() != f.params.len()
@@ -2467,6 +2489,7 @@ fn jit_run_entry(
         CodegenOptions::default(),
         entry_effects,
         DefinitionLinkage::Jit,
+        &BTreeMap::new(),
     )?;
     m.finalize_definitions().map_err(|e| e.to_string())?;
     let code = m.get_finalized_function(ids[entry]);
@@ -2556,6 +2579,50 @@ pub fn object_with_options(
     optimize: bool,
 ) -> Result<(Vec<u8>, String), String> {
     object_with_observer(world, entry, target, optimize, None)
+}
+
+/// Compile an AOT script against checked declarations with stable native
+/// export symbols. Imported bodies are absent from the caller's world.
+pub fn script_caller_object(
+    world: &World,
+    entry: &str,
+    target: Option<&str>,
+    imports: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, String> {
+    let isa = object_isa_optimized(world, target, true)?;
+    fn compile_caller(
+        m: &mut impl Module,
+        world: &World,
+        entry: &str,
+        imports: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        compile_entry(
+            m,
+            world,
+            entry,
+            true,
+            None,
+            None,
+            CodegenOptions {
+                source_locations: false,
+                emit_clif_text: false,
+                function_sections: false,
+            },
+            EntryEffects::Handled,
+            DefinitionLinkage::Object,
+            imports,
+        )
+        .map(|(_, clif)| clif)
+    }
+    if windows::is_windows(isa.triple()) {
+        return windows::emit_with(isa, "vesper", |m| compile_caller(m, world, entry, imports))
+            .map(|(bytes, _)| bytes);
+    }
+    let builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
+        .map_err(|e| e.to_string())?;
+    let mut module = ObjectModule::new(builder);
+    compile_caller(&mut module, world, entry, imports)?;
+    module.finish().emit().map_err(|e| e.to_string())
 }
 /// The ISA (target and codegen flags) object emission compiles with. The
 /// stack verifier measures frames with exactly this ISA.
@@ -2704,9 +2771,34 @@ pub fn object_for_isa(
     optimize: bool,
     observer: Option<&mut dyn FnMut(EmittedFunction)>,
 ) -> Result<(Vec<u8>, String), String> {
-    let builder = ObjectBuilder::new(isa, "vesper", cranelift_module::default_libcall_names())
-        .map_err(|e| e.to_string())?;
-    let mut m = ObjectModule::new(builder);
+    object_for_isa_inner(world, entry, isa, optimize, observer, false)
+        .map(|(object, clif, _)| (object, clif))
+}
+
+type ObjectWithMachineCode = (Vec<u8>, String, elf::MachineCode);
+
+pub(crate) fn object_for_isa_with_machine_code(
+    world: &World,
+    entry: &str,
+    isa: std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
+    optimize: bool,
+    observer: &mut dyn FnMut(EmittedFunction),
+) -> Result<ObjectWithMachineCode, String> {
+    object_for_isa_inner(world, entry, isa, optimize, Some(observer), true)
+}
+
+fn object_for_isa_inner(
+    world: &World,
+    entry: &str,
+    isa: std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>,
+    optimize: bool,
+    observer: Option<&mut dyn FnMut(EmittedFunction)>,
+    capture_machine_code: bool,
+) -> Result<ObjectWithMachineCode, String> {
+    let mut m = elf::ObjectModule::new(isa, false, false)?;
+    if capture_machine_code {
+        m.capture_machine_code();
+    }
     let (_, clif) = compile_entry(
         &mut m,
         world,
@@ -2717,9 +2809,11 @@ pub fn object_for_isa(
         CodegenOptions::default(),
         EntryEffects::FailOnly,
         DefinitionLinkage::Object,
+        &BTreeMap::new(),
     )?;
-    let bytes = m.finish().emit().map_err(|e| e.to_string())?;
-    Ok((bytes, clif))
+    let machine_code = m.take_machine_code();
+    let bytes = m.emit().map_err(|e| e.to_string())?;
+    Ok((bytes, clif, machine_code))
 }
 /// [`object_with_options`] for an entry carrying `eff [Trace]` lowered to
 /// `vesper_trace_*` runtime imports.
@@ -2743,6 +2837,7 @@ pub fn object_traced_with_options(
         CodegenOptions::default(),
         EntryEffects::TraceHost,
         DefinitionLinkage::Object,
+        &BTreeMap::new(),
     )?;
     let bytes = m.finish().emit().map_err(|e| e.to_string())?;
     Ok((bytes, clif))
@@ -2771,6 +2866,7 @@ pub fn emit_capability_entry(
         CodegenOptions::default(),
         EntryEffects::CapabilityOrFail,
         DefinitionLinkage::Object,
+        &BTreeMap::new(),
     )?;
     Ok(())
 }
@@ -2812,7 +2908,7 @@ pub fn object_with_codegen_options(
         return windows::object(world, entry, isa, optimize, observer, instrument, options);
     }
     let capture_elf = observer.is_none() && instrument.is_none() && elf::enabled(isa.triple());
-    let mut m = elf::ObjectModule::new(isa, capture_elf)?;
+    let mut m = elf::ObjectModule::new(isa, capture_elf, options.function_sections)?;
     let (_, clif) = compile(
         &mut m, world, entry, optimize, observer, instrument, options,
     )?;
@@ -3022,6 +3118,10 @@ struct EntryView {
     /// The byte offset of each field on the way from the parameter to the
     /// sequence field (none for the parameter itself).
     offsets: Vec<u64>,
+    /// For a receiver read in a loop's preheader instead (#3132): the
+    /// preheader's block and whether the receiver is a slice. `param` is
+    /// then its root's index among the graph's locals.
+    preheader: Option<(usize, bool)>,
 }
 #[derive(Clone)]
 struct Handler {
@@ -3331,11 +3431,17 @@ pub struct CodegenOptions {
     /// as `@xxxx` and in [`EmittedFunction::function`]; object bytes do not
     /// change, because no debug information is emitted.
     pub source_locations: bool,
+    /// Collect the textual CLIF alongside the object.
+    pub emit_clif_text: bool,
+    /// Give each native function its own section when the object writer supports it.
+    pub function_sections: bool,
 }
 impl Default for CodegenOptions {
     fn default() -> Self {
         Self {
             source_locations: true,
+            emit_clif_text: true,
+            function_sections: false,
         }
     }
 }
@@ -4262,6 +4368,13 @@ impl<M: Module> Codegen<'_, '_, M> {
                 (Pass::Sink, Pass::Sink) => {}
                 (Pass::Inout, Pass::Inout) if whole_local => {}
                 (Pass::Inout, Pass::Inout) if lent_place && lent_type(&p.ty) => {}
+                // A `ChunkSeq` field of a local (#3104) is lent the
+                // address of its handle word (`Codegen::address`), as a
+                // struct field is.
+                (Pass::Inout, Pass::Inout)
+                    if lent_place
+                        && a.place.as_ref().is_some_and(|place| !place.path.is_empty())
+                        && crate::seq::is_seq_type(&p.ty) => {}
                 _ => return None,
             }
         }
@@ -4313,14 +4426,17 @@ impl<M: Module> Codegen<'_, '_, M> {
             });
         // A struct or enum result written through the result pointer
         // (#2654): the caller passes storage that needs no zeroing on the
-        // optimize path when it is plain data (`aggregates::plain_data`),
-        // and zeroed storage when it owns a sequence, string or handle
-        // (#2909, `ZEROED_CALL`).
+        // optimize path (`aggregates::plain_data`).
         // A `fail_only` callee (#2873) takes the storage first and its
         // failure record last.
+        // A result that is not plain data (#2962) takes zeroed storage
+        // (`ZEROED_CALL`), as `call_function_into` allocates it.
         let sret_result = self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
-            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate());
+            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
+            // A `String` result stays with the walk, which frees it as a
+            // string temporary.
+            && !crate::strings::is_string_type(&result_type);
         let zeroed = if sret_result && !aggregates::plain_data(self.world, &result_type) {
             crate::codegen_swap::body::ZEROED_CALL
         } else {
@@ -4329,14 +4445,15 @@ impl<M: Module> Codegen<'_, '_, M> {
         // A struct or enum passed `in` by value (#2841, such as the
         // `Option[T]` that `Option::unwrap_or` hands on to the free
         // `unwrap_or` when the inliner keeps the call): the call passes the
-        // address of the argument's value (`call_function_into`).
+        // address of the argument's value (`call_function_into`), plain
+        // data or not (#3104).
         let in_aggregate = |p: &Param| {
             p.pass == Pass::In
                 && !crate::seq::is_seq_type(&p.ty)
                 && !crate::seq::is_slice_type(&p.ty)
                 && !contains_function(self.world, &p.ty)
+                && !crate::strings::is_text(&p.ty)
                 && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
-                && aggregates::plain_data(self.world, &p.ty)
         };
         if specialized_function(self.world, &f)
             || fail_only(self.world, &f) != fails
@@ -4592,19 +4709,36 @@ impl<M: Module> Codegen<'_, '_, M> {
         // The slice parameters read once at entry (#2653), and the sequence
         // fields of struct parameters (#2873): each one's parameter index
         // (with its field count above `VIEW_STEPS_SHIFT`), the reads that
-        // take its receiver and its fields' offsets.
+        // take its receiver and its fields' offsets. A local read in a
+        // loop's preheader (#3132) is flagged `PREHEADER_VIEW`, with its
+        // preheader block after its reads.
         let views = self
             .entry_views(body)
             .ok_or("a header hoist the body hook refused")?;
         args.push(views.len() as u64);
         for view in views {
+            let flags = match view.preheader {
+                Some((_, slice)) => {
+                    crate::codegen_swap::body::PREHEADER_VIEW
+                        | if slice {
+                            crate::codegen_swap::body::PREHEADER_SLICE
+                        } else {
+                            0
+                        }
+                }
+                None => 0,
+            };
             args.push(
                 view.param as u64
-                    | (view.offsets.len() as u64) << crate::codegen_swap::body::VIEW_STEPS_SHIFT,
+                    | (view.offsets.len() as u64) << crate::codegen_swap::body::VIEW_STEPS_SHIFT
+                    | flags,
             );
             args.push(view.reads.len() as u64);
             args.extend(view.reads);
             args.extend(view.offsets);
+            if let Some((block, _)) = view.preheader {
+                args.push(block as u64);
+            }
         }
         // The sequence runtime's argument words (#2653): the first free of
         // a drop slot in an object defines the runtime there, as
@@ -4756,37 +4890,61 @@ impl<M: Module> Codegen<'_, '_, M> {
         let mut views = vec![];
         for hoist in crate::bounds_hoist::header_hoists(graph) {
             let seq = crate::seq::is_seq_type(&hoist.ty);
-            if !hoist.entry
-                || !(crate::seq::is_slice_type(&hoist.ty) || seq)
-                || (!hoist.place.path.is_empty() && (!seq || !self.generic_vars.is_empty()))
-            {
+            let slice = crate::seq::is_slice_type(&hoist.ty);
+            if !(slice || seq) {
                 return None;
-            }
-            let param = graph
-                .params
-                .iter()
-                .position(|p| p.name == hoist.place.root)?;
-            // A field's handle is loaded from its offset in the struct the
-            // parameter points to (`Codegen::expr` of the field place).
-            let mut offsets = vec![];
-            let mut ty = crate::numeric::default_type(&graph.params[param].ty);
-            for field in &hoist.place.path {
-                let layout = Layout::of(self.world, &ty).ok()?;
-                let f = layout.field(field)?;
-                offsets.push(f.offset as i64 as u64);
-                ty = crate::numeric::default_type(&f.ty);
             }
             let mut reads = vec![];
             for read in &hoist.reads {
                 reads.push(graph.values.keys().position(|v| v == read)? as u64);
             }
+            // A loop's preheader reads a whole local or parameter
+            // (`seq_hoist_header`): its index among the graph's locals,
+            // which the plan lists in the same order.
+            if !hoist.place.path.is_empty() && (!seq || !self.generic_vars.is_empty()) {
+                return None;
+            }
+            if !hoist.entry {
+                let (local, root) = graph
+                    .locals
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (l, _))| **l == hoist.place.root)
+                    .map(|(k, (_, ty))| (k, ty))?;
+                views.push(EntryView {
+                    param: local,
+                    reads,
+                    offsets: self.field_offsets(root, &hoist.place.path)?,
+                    preheader: Some((hoist.preheader, slice)),
+                });
+                continue;
+            }
+            let param = graph
+                .params
+                .iter()
+                .position(|p| p.name == hoist.place.root)?;
             views.push(EntryView {
                 param,
                 reads,
-                offsets,
+                offsets: self.field_offsets(&graph.params[param].ty, &hoist.place.path)?,
+                preheader: None,
             });
         }
         Some(views)
+    }
+    /// The byte offset of each field of `path` from a value of type `ty`:
+    /// a sequence field's handle is loaded from its offset in the struct
+    /// its root points to (`Codegen::expr` of the field place).
+    fn field_offsets(&self, ty: &Type, path: &[String]) -> Option<Vec<u64>> {
+        let mut offsets = vec![];
+        let mut ty = crate::numeric::default_type(ty);
+        for field in path {
+            let layout = Layout::of(self.world, &ty).ok()?;
+            let f = layout.field(field)?;
+            offsets.push(f.offset as i64 as u64);
+            ty = crate::numeric::default_type(&f.ty);
+        }
+        Some(offsets)
     }
     /// The enum shape a top-level graph `f` returns as words: the
     /// function's own register-result ABI when its result is a small enum
@@ -6681,6 +6839,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     let literal = self.string(s)?;
                     self.equal(value, literal, ty)?
                 }
+                Literal::ByteString(_) => return Err("byte string pattern".into()),
             },
             PatternKind::Tuple(ps) => {
                 let layout = Layout::of(self.world, ty)?;
@@ -7717,6 +7876,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 Literal::Float(n) => self.b.ins().f64const(*n),
                 Literal::Bool(b) => self.b.ins().iconst(types::I64, i64::from(*b)),
                 Literal::String(s) => self.string(s)?,
+                Literal::ByteString(s) => self.byte_string_literal(s)?,
             },
             ExprKind::Name(n) if self.split_of(n).is_some() => self.split_read(n, &[], None)?,
             ExprKind::Name(n) => {
@@ -7942,6 +8102,22 @@ impl<M: Module> Codegen<'_, '_, M> {
                 let bv = self.expr(b)?;
                 self.bit_builtin(op, av, Some(bv))?
             }
+            ExprKind::Binary(op, a, b) if crate::numeric::wrapping_operator(op).is_some() => {
+                let av = self.expr(a)?;
+                let bv = self.expr(b)?;
+                let op = crate::numeric::wrapping_operator(op).unwrap_or(op);
+                let value = self.binary(op, av, bv, false)?;
+                self.coerce(value, Some(&self.ty(e)))
+            }
+            ExprKind::Binary(op, a, b)
+                if let Some(base) = crate::numeric::saturating_operator(op) =>
+            {
+                let kind = crate::numeric::IntegerKind::from_type(&self.ty(a))
+                    .ok_or("native saturating operator on a non-integer value")?;
+                let av = self.expr(a)?;
+                let bv = self.expr(b)?;
+                self.saturating_arithmetic(base, kind, av, bv)?
+            }
             ExprKind::Binary(op, a, b) if op == "&&" || op == "||" => {
                 let lit = Expr {
                     kind: ExprKind::Literal(Literal::Bool(op == "||")),
@@ -7963,6 +8139,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             }
             ExprKind::Binary(op, a, b)
                 if crate::numeric::is_shift(op)
+                    || crate::numeric::wrapping_shift(op).is_some()
                     || crate::numeric::rotate_intrinsic(op).is_some() =>
             {
                 let kind = crate::numeric::IntegerKind::from_type(&self.ty(a))
@@ -7970,15 +8147,6 @@ impl<M: Module> Codegen<'_, '_, M> {
                 let av = self.expr(a)?;
                 let bv = self.expr(b)?;
                 self.shift(op, kind, av, bv, &e.span)?
-            }
-            ExprKind::Binary(op, a, b) if matches!(op.as_str(), "&" | "|" | "^") => {
-                let av = self.expr(a)?;
-                let bv = self.expr(b)?;
-                match op.as_str() {
-                    "&" => self.b.ins().band(av, bv),
-                    "|" => self.b.ins().bor(av, bv),
-                    _ => self.b.ins().bxor(av, bv),
-                }
             }
             ExprKind::Binary(op, a, b)
                 if crate::strings::is_comparison(op)
@@ -8045,12 +8213,6 @@ impl<M: Module> Codegen<'_, '_, M> {
                 {
                     self.check_divisor(value)?;
                 }
-                // Checked compound assignment raises before its store.
-                let checked = crate::numeric::IntegerKind::from_type(&ty).filter(|_| {
-                    self.world
-                        .overflow_ops
-                        .contains(&(e.span.start, e.span.end))
-                });
                 let split = self.split_place(l);
                 if let Some((root, path)) = split
                     && (op == "=" || self.split_word(&root, &path).is_some())
@@ -8063,18 +8225,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                             .split_word(&root, &path)
                             .ok_or("native split field lacks a word")?;
                         let old = self.use_var(var);
-                        let unsigned = crate::numeric::IntegerKind::from_type(&ty)
-                            .is_some_and(|k| k.unsigned());
-                        let v = if let Some(kind) = checked {
-                            self.checked_arithmetic(&op[..1], kind, old, value)?
-                        } else {
-                            let flush = self.flushes(&e.span);
-                            let old = self.flush(flush, old);
-                            let value = self.flush(flush, value);
-                            let r = self.binary(&op[..1], old, value, unsigned)?;
-                            self.flush(flush, r)
-                        };
-                        self.coerce(v, Some(&ty))
+                        self.compound_value(op, &ty, old, value, &e.span)?
                     };
                     self.split_write(&root, &path, value)?;
                 } else if let ExprKind::Name(n) = &l.kind {
@@ -8083,18 +8234,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                         value
                     } else {
                         let old = self.use_var(var);
-                        let unsigned = crate::numeric::IntegerKind::from_type(&ty)
-                            .is_some_and(|k| k.unsigned());
-                        let v = if let Some(kind) = checked {
-                            self.checked_arithmetic(&op[..1], kind, old, value)?
-                        } else {
-                            let flush = self.flushes(&e.span);
-                            let old = self.flush(flush, old);
-                            let value = self.flush(flush, value);
-                            let r = self.binary(&op[..1], old, value, unsigned)?;
-                            self.flush(flush, r)
-                        };
-                        self.coerce(v, Some(&ty))
+                        self.compound_value(op, &ty, old, value, &e.span)?
                     };
                     if layout.aggregate() {
                         let ptr = self.use_var(var);
@@ -8111,17 +8251,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                         value
                     } else {
                         let old = self.load(ptr, &ty)?;
-                        let unsigned = crate::numeric::IntegerKind::from_type(&ty)
-                            .is_some_and(|k| k.unsigned());
-                        if let Some(kind) = checked {
-                            self.checked_arithmetic(&op[..1], kind, old, value)?
-                        } else {
-                            let flush = self.flushes(&e.span);
-                            let old = self.flush(flush, old);
-                            let value = self.flush(flush, value);
-                            let r = self.binary(&op[..1], old, value, unsigned)?;
-                            self.flush(flush, r)
-                        }
+                        self.compound_value(op, &ty, old, value, &e.span)?
                     };
                     self.store(ptr, value, &ty)?;
                 }
@@ -8594,6 +8724,35 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         v
     }
+    /// Combine a compound assignment's operands before storing the result.
+    fn compound_value(
+        &mut self,
+        op: &str,
+        ty: &Type,
+        old: ir::Value,
+        value: ir::Value,
+        span: &Span,
+    ) -> Result<ir::Value, String> {
+        let op = op.strip_suffix('=').ok_or("invalid compound assignment")?;
+        let kind = crate::numeric::IntegerKind::from_type(ty);
+        let result = if crate::numeric::is_shift(op) {
+            let kind = kind.ok_or("native shift of a non-integer value")?;
+            self.shift(op, kind, old, value, span)?
+        } else if let Some(kind) = kind
+            && self.world.overflow_ops.contains(&(span.start, span.end))
+        {
+            self.checked_arithmetic(op, kind, old, value)?
+        } else {
+            let flush = self.flushes(span);
+            let old = self.flush(flush, old);
+            let value = self.flush(flush, value);
+            let unsigned = kind.is_some_and(|k| k.unsigned());
+            let result = self.binary(op, old, value, unsigned)?;
+            self.flush(flush, result)
+        };
+        Ok(self.coerce(result, Some(ty)))
+    }
+
     /// `<<`, `>>` (raising `Fail[ArithOverflow]` when the checker could not
     /// prove the amount in range) and `rotate_left`/`rotate_right` on a
     /// canonical `kind` lane. Callers reduce the result with `coerce`.
@@ -8620,6 +8779,16 @@ impl<M: Module> Codegen<'_, '_, M> {
             };
             self.check_overflow(bad)?;
         }
+        let (op, n) = if let Some(base) = crate::numeric::wrapping_shift(op) {
+            let n = if self.b.func.dfg.value_type(n) == types::I128 {
+                self.b.ins().ireduce(types::I64, n)
+            } else {
+                n
+            };
+            (base, self.b.ins().band_imm(n, i64::from(kind.bits()) - 1))
+        } else {
+            (op, n)
+        };
         if let Some(r) = self.wide_shift_const(op, kind, a, n) {
             return Ok(r);
         }
@@ -8987,10 +9156,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         let (conversion, to) =
             crate::numeric::conversion(name).ok_or("unknown native conversion")?;
         let from = from.ok_or("native conversion of a non-integer value")?;
-        if from.wide() || to.wide() {
-            return self.wide_convert(conversion, from, to, v, span);
-        }
         match conversion {
+            Conversion::Saturating => Ok(self.saturating_convert(from, to, v)),
+            _ if from.wide() || to.wide() => self.wide_convert(conversion, from, to, v, span),
             Conversion::Widen => Ok(v),
             Conversion::Wrapping => Ok(self.coerce(v, Some(&to.ty()))),
             Conversion::Narrow => {
@@ -9072,13 +9240,26 @@ impl<M: Module> Codegen<'_, '_, M> {
         a: ir::Value,
         b: ir::Value,
     ) -> Result<ir::Value, String> {
-        use crate::numeric::IntegerKind as K;
         if kind.wide() {
             return self.wide_checked(op, kind, a, b);
         }
+        if let Some(overflow) = self.arithmetic_overflow(op, kind, a, b) {
+            self.check_overflow(overflow)?;
+        }
+        self.binary(op, a, b, kind.unsigned())
+    }
+
+    fn arithmetic_overflow(
+        &mut self,
+        op: &str,
+        kind: crate::numeric::IntegerKind,
+        a: ir::Value,
+        b: ir::Value,
+    ) -> Option<ir::Value> {
+        use crate::numeric::IntegerKind as K;
         // SH4 swap point (#1280): the `scalar` hook may emit the test.
         let swapped = self.swap_overflow(op, kind, a, b);
-        let overflow = match (op, kind) {
+        match (op, kind) {
             _ if swapped.is_some() => swapped,
             ("+" | "-" | "*", K::I8 | K::I16 | K::I32) => {
                 // Exact in 64 bits; overflow iff the result leaves the kind.
@@ -9150,12 +9331,77 @@ impl<M: Module> Codegen<'_, '_, M> {
                 Some(self.b.ins().band(min, minus_one))
             }
             _ => None,
-        };
-        if let Some(overflow) = overflow {
-            self.check_overflow(overflow)?;
         }
-        self.binary(op, a, b, kind.unsigned())
     }
+
+    fn saturating_arithmetic(
+        &mut self,
+        op: &str,
+        kind: crate::numeric::IntegerKind,
+        a: ir::Value,
+        b: ir::Value,
+    ) -> Result<ir::Value, String> {
+        let (overflow, product) = if kind.wide() {
+            self.wide_arithmetic_overflow(op, kind, a, b)
+        } else {
+            (self.arithmetic_overflow(op, kind, a, b), None)
+        };
+        let value = match product {
+            Some(product) => product,
+            None => self.binary(op, a, b, kind.unsigned())?,
+        };
+        let Some(overflow) = overflow else {
+            return Ok(value);
+        };
+        let bound = if kind.unsigned() {
+            let bits = if op == "-" {
+                0
+            } else {
+                kind.max_u128() as i128
+            };
+            self.saturation_bound(kind, bits)
+        } else {
+            let sign_operand = if op == "*" {
+                self.b.ins().bxor(a, b)
+            } else {
+                a
+            };
+            let negative = if kind.wide() {
+                self.wide_negative(sign_operand)
+            } else {
+                self.b
+                    .ins()
+                    .icmp_imm(IntCC::SignedLessThan, sign_operand, 0)
+            };
+            let min = self.saturation_bound(kind, kind.min());
+            let max = self.saturation_bound(kind, kind.max());
+            self.select_integer(negative, min, max)
+        };
+        Ok(self.select_integer(overflow, bound, value))
+    }
+
+    fn select_integer(&mut self, condition: ir::Value, yes: ir::Value, no: ir::Value) -> ir::Value {
+        if self.b.func.dfg.value_type(yes) == types::I128 {
+            // Cranelift may turn a wide select into a wide min or max, which
+            // the backend cannot lower. Select the two words separately.
+            let (yes_low, yes_high) = self.b.ins().isplit(yes);
+            let (no_low, no_high) = self.b.ins().isplit(no);
+            let low = self.b.ins().select(condition, yes_low, no_low);
+            let high = self.b.ins().select(condition, yes_high, no_high);
+            self.b.ins().iconcat(low, high)
+        } else {
+            self.b.ins().select(condition, yes, no)
+        }
+    }
+
+    fn saturation_bound(&mut self, kind: crate::numeric::IntegerKind, bits: i128) -> ir::Value {
+        if kind.wide() {
+            self.wide_const(bits)
+        } else {
+            self.b.ins().iconst(types::I64, bits as i64)
+        }
+    }
+
     /// After a call to a `fail_only` function, raise its recorded failure
     /// through the capability selected for that effect instance.
     /// `tag` is the record's status word, or the status register of a
@@ -9350,6 +9596,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                 ("+" | "wrapping_add", false) => self.b.ins().iadd(a, b),
                 ("-" | "wrapping_sub", false) => self.b.ins().isub(a, b),
                 ("*" | "wrapping_mul", false) => self.b.ins().imul(a, b),
+                ("&", false) => self.b.ins().band(a, b),
+                ("|", false) => self.b.ins().bor(a, b),
+                ("^", false) => self.b.ins().bxor(a, b),
                 ("/", false) => {
                     if unsigned {
                         self.b.ins().udiv(a, b)

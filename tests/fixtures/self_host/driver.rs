@@ -471,7 +471,11 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
                     continue;
                 }
                 walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "ves") {
+            } else if path.extension().is_some_and(|e| e == "ves")
+                // The command engine split (#2919) gave this module a public
+                // re-export. Stage 1 cannot parse imports yet (#880).
+                && !path.ends_with("packages/vesper-driver-engines/src/lib.ves")
+            {
                 out.push(path);
             }
         }
@@ -487,16 +491,19 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
     ] {
         walk(&root().join(dir), &mut out);
     }
-    // Loops, early exits and `let mut` (lane F6, #876) are not in the
-    // self-hosted parser yet; such sources join the corpus once
-    // packages/vesper-compiler parses them.
+    // Loops, early exits and `let mut` (lane F6, #876): most such sources
+    // also use syntax the self-hosted parser lacks (`use`, #880), so they
+    // join the corpus once packages/vesper-compiler parses them. Its own
+    // sources (`FRONT_END`) use early exits and stay.
     // Nor are const items (`const NAME: T = v;`, #2204) or value enums
     // (`enum Word: _ { Int = 0, .. }`, claim #1159): the Stage 1 parser has
     // no const item, so it stops at the first one.
     out.retain(|path| {
         std::fs::read_to_string(path).map_or(true, |source| {
             let module = vesper::parser::parse(&source).module;
-            !vesper::loops::uses_loop_syntax(&module) && !module.items.iter().any(is_const_item)
+            let own = FRONT_END.iter().any(|own| path.ends_with(own));
+            (own || !vesper::loops::uses_loop_syntax(&module))
+                && !module.items.iter().any(is_const_item)
         })
     });
     out.sort();

@@ -24,8 +24,8 @@
 //
 // Named models and `use model` scopes select instance evidence
 // (`Mono::evidence`), and boxed `dyn` calls go through vtable stubs.
-// Coherence and associated types are not part of it yet; the Rust
-// frontend has accepted every package Stage 2 lowers here.
+// Concrete associated-type bindings participate in signature and local
+// annotation lowering. Coherence is checked by the Rust frontend.
 
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, Vars, substitute, vars_new};
@@ -47,6 +47,11 @@ const DOLLAR: u8 = 36;
 const BOX_TYPE: Str = "Box";
 const DYN_TYPE: Str = "dyn";
 const VTABLE_STUB: Str = "vtable$";
+const PROJECTION: Str = "$projection";
+const ANY_TRAIT: Str = "$any";
+const PROJECTION_ARITY: u32 = 3;
+const PROJECTION_DEPTH: u64 = 64;
+const PROJECTION_WORK: u64 = 4096;
 
 // A trait: its method names are `methods[m0..m0+mn]`, their stubs
 // `stubs[m0..m0+mn]`.
@@ -82,6 +87,17 @@ pub copy struct ModelUseRow {
     s1: u64,
 }
 
+pub copy struct AssociatedBinding {
+    conf: u64,
+    name: u32,
+    ty: u32,
+}
+
+pub copy struct AssociatedDecl {
+    trait_name: u32,
+    name: u32,
+}
+
 // One trait bound `param: trait_name` of function `owner`.
 pub copy struct BoundRow {
     owner: u32,
@@ -104,6 +120,8 @@ pub struct TraitInfo {
     // By function symbol: 1 for a stub.
     is_stub: ChunkSeq[u32],
     muses: ChunkSeq[ModelUseRow],
+    associated: ChunkSeq[AssociatedBinding],
+    assoc_decls: ChunkSeq[AssociatedDecl],
 }
 
 pub fn trait_info_new(active: bool) -> TraitInfo {
@@ -119,7 +137,9 @@ pub fn trait_info_new(active: bool) -> TraitInfo {
         bounds: ChunkSeq::new[BoundRow](),
         bounded: ChunkSeq::new[u32](),
         is_stub: ChunkSeq::new[u32](),
-        muses: ChunkSeq::new[ModelUseRow]()
+        muses: ChunkSeq::new[ModelUseRow](),
+        associated: ChunkSeq::new[AssociatedBinding](),
+        assoc_decls: ChunkSeq::new[AssociatedDecl]()
     }
 }
 
@@ -149,15 +169,16 @@ fn trait_at(in tr: TraitInfo, i: u64) -> TraitRow {
 fn conf_at(in tr: TraitInfo, i: u64) -> ConfRow {
     match tr.confs.try_get(i) {
         Option::Some(c) => c,
-        Option::None => ConfRow {
-            trait_name: NONE32,
-            model: NONE32,
-            self_ty: NONE32,
-            g0: 0,
-            gn: 0,
-            f0: 0,
-            fnn: 0
-        },
+        Option::None =>
+            ConfRow {
+                trait_name: NONE32,
+                model: NONE32,
+                self_ty: NONE32,
+                g0: 0,
+                gn: 0,
+                f0: 0,
+                fnn: 0
+            },
     }
 }
 
@@ -365,8 +386,9 @@ pub fn select_conf(
                 continue;
             }
             let inner = match tr.muses.try_get(best_use) {
-                Option::Some(b) => u.s0 > b.s0
-                    || (u.s0 == b.s0 && (u.s1 < b.s1 || (u.s1 == b.s1 && u.start > b.start))),
+                Option::Some(b) =>
+                    u.s0 > b.s0
+                        || (u.s0 == b.s0 && (u.s1 < b.s1 || (u.s1 == b.s1 && u.start > b.start))),
                 Option::None => true,
             };
             if inner {
@@ -386,6 +408,204 @@ pub fn select_conf(
         }
     }
     NONE64
+}
+
+pub copy struct ProjectionSite {
+    span: u64,
+    conf: u64,
+}
+
+pub fn projection_owner(in tr: TraitInfo, function: u32) -> u64 {
+    if tr.associated.len() == 0 {
+        return NONE64;
+    }
+    for ci in 0..tr.confs.len() {
+        let conf = conf_at(in tr, ci);
+        for i in 0..w(conf.fnn) {
+            if u32_at(in tr.cf_fn, wrapping_add(w(conf.f0), i)) == function {
+                return ci;
+            }
+        }
+    }
+    NONE64
+}
+
+fn associated_binding(in tr: TraitInfo, conf: u64, assoc: u32) -> u32 {
+    let mut result = NONE32;
+    for i in 0..tr.associated.len() {
+        match tr.associated.try_get(i) {
+            Option::Some(binding) => {
+                if binding.conf == conf && binding.name == assoc {
+                    if result != NONE32 {
+                        return NONE32;
+                    }
+                    result = binding.ty;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    result
+}
+
+fn concrete_projection(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    owner: u32,
+    from_self: bool,
+    trait_ty: u32,
+    assoc_ty: u32,
+    site: ProjectionSite
+) -> (u32, u64) {
+    let requested = types.name(trait_ty);
+    let assoc = types.name(assoc_ty);
+    if types.arity(trait_ty) != 0 {
+        return (NONE32, NONE64);
+    }
+    let any = names.spells(requested, in ANY_TRAIT.as_bytes());
+    if from_self && site.conf != NONE64 {
+        let conf = conf_at(in tr, site.conf);
+        if any || conf.trait_name == requested {
+            let binding = associated_binding(in tr, site.conf, assoc);
+            if binding != NONE32 {
+                return (binding, site.conf);
+            }
+        }
+    }
+    let mut trait_name = NONE32;
+    for i in 0..tr.assoc_decls.len() {
+        match tr.assoc_decls.try_get(i) {
+            Option::Some(decl) => {
+                if decl.name == assoc && (any || decl.trait_name == requested) {
+                    if trait_name != NONE32 && trait_name != decl.trait_name {
+                        return (NONE32, NONE64);
+                    }
+                    trait_name = decl.trait_name;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if trait_name == NONE32 {
+        return (NONE32, NONE64);
+    }
+    let selected = select_conf(in tr, inout types, trait_name, NONE32, owner, site.span);
+    (associated_binding(in tr, selected, assoc), selected)
+}
+
+pub fn normalize_associated(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    ty: u32,
+    site: ProjectionSite
+) -> u32 {
+    if tr.associated.len() == 0 {
+        return ty;
+    }
+    let mut budget = PROJECTION_WORK;
+    normalize_associated_type(in tr, in names, inout types, ty, site, 0, inout budget)
+}
+
+fn normalize_associated_type(
+    in tr: TraitInfo,
+    in names: Names,
+    inout types: Types,
+    ty: u32,
+    site: ProjectionSite,
+    depth: u64,
+    inout budget: u64
+) -> u32 {
+    if budget == 0 || depth == PROJECTION_DEPTH {
+        return ty;
+    }
+    budget = wrapping_sub(budget, 1);
+    let node = types.node(ty);
+    if site.conf != NONE64 && is_projection_self(in names, in types, ty) {
+        return conf_at(in tr, site.conf).self_ty;
+    }
+    let next = wrapping_add(depth, 1);
+    if node.kind == TyKind::Named
+        && node.n == PROJECTION_ARITY
+        && names.spells(node.name, in PROJECTION.as_bytes())
+    {
+        let raw_owner = types.arg(ty, 0);
+        let trait_ty = types.arg(ty, 1);
+        let assoc_ty = types.arg(ty, 2);
+        let from_self = is_projection_self(in names, in types, raw_owner);
+        let owner = normalize_associated_type(
+            in tr,
+            in names,
+            inout types,
+            raw_owner,
+            site,
+            next,
+            inout budget
+        );
+        let (resolved, selected) = concrete_projection(
+            in tr,
+            in names,
+            inout types,
+            owner,
+            from_self,
+            trait_ty,
+            assoc_ty,
+            site
+        );
+        if resolved == NONE32 || resolved == ty {
+            return ty;
+        }
+        return normalize_associated_type(
+            in tr,
+            in names,
+            inout types,
+            resolved,
+            ProjectionSite { span: site.span, conf: selected },
+            next,
+            inout budget
+        );
+    }
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple && node.kind != TyKind::Fn {
+        return ty;
+    }
+    if node.n == 0 && node.kind != TyKind::Fn {
+        return ty;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        let arg = types.arg(ty, i);
+        let normalized = normalize_associated_type(
+            in tr,
+            in names,
+            inout types,
+            arg,
+            site,
+            next,
+            inout budget
+        );
+        args.push(normalized);
+        changed = changed || arg != normalized;
+        if node.kind == TyKind::Fn {
+            passes.push(types.param_pass(ty, i));
+        }
+    }
+    let result = if node.kind == TyKind::Fn {
+        normalize_associated_type(in tr, in names, inout types, node.r, site, next, inout budget)
+    } else {
+        node.r
+    };
+    if !changed && result == node.r {
+        return ty;
+    }
+    types.mk_with(node.kind, node.mode, node.name, in args, in passes, result, node.r2, node.lit)
+}
+
+fn is_projection_self(in names: Names, in types: Types, ty: u32) -> bool {
+    let node = types.node(ty);
+    node.kind == TyKind::Named && node.n == 0 && names.spells(node.name, in "Self".as_bytes())
 }
 
 // `key_segment`: the injective encoding of a type in generated names.
@@ -668,14 +888,15 @@ fn copy_insts(in seq: ChunkSeq[Inst]) -> ChunkSeq[Inst] {
     let mut out = ChunkSeq::with_capacity[Inst](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
-            Option::Some(v) => out.push(Inst {
-                origin: v.origin,
-                name: v.name,
-                v0: v.v0,
-                vn: v.vn,
-                e0: v.e0,
-                en: v.en
-            }),
+            Option::Some(v) =>
+                out.push(Inst {
+                    origin: v.origin,
+                    name: v.name,
+                    v0: v.v0,
+                    vn: v.vn,
+                    e0: v.e0,
+                    en: v.en
+                }),
             Option::None => {},
         }
     }
@@ -697,14 +918,15 @@ fn copy_renames(in seq: ChunkSeq[Rename]) -> ChunkSeq[Rename] {
     let mut out = ChunkSeq::with_capacity[Rename](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
-            Option::Some(v) => out.push(Rename {
-                ctx: v.ctx,
-                s0: v.s0,
-                s1: v.s1,
-                target: v.target,
-                pass0: v.pass0,
-                inst: v.inst
-            }),
+            Option::Some(v) =>
+                out.push(Rename {
+                    ctx: v.ctx,
+                    s0: v.s0,
+                    s1: v.s1,
+                    target: v.target,
+                    pass0: v.pass0,
+                    inst: v.inst
+                }),
             Option::None => {},
         }
     }
@@ -715,13 +937,14 @@ fn copy_thunks(in seq: ChunkSeq[Thunk]) -> ChunkSeq[Thunk] {
     let mut out = ChunkSeq::with_capacity[Thunk](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
-            Option::Some(v) => out.push(Thunk {
-                name: v.name,
-                trait_name: v.trait_name,
-                method: v.method,
-                self_ty: v.self_ty,
-                target: v.target
-            }),
+            Option::Some(v) =>
+                out.push(Thunk {
+                    name: v.name,
+                    trait_name: v.trait_name,
+                    method: v.method,
+                    self_ty: v.self_ty,
+                    target: v.target
+                }),
             Option::None => {},
         }
     }
@@ -732,12 +955,8 @@ fn copy_vtabs(in seq: ChunkSeq[VTab]) -> ChunkSeq[VTab] {
     let mut out = ChunkSeq::with_capacity[VTab](seq.len());
     for i in 0..seq.len() {
         match seq.try_get(i) {
-            Option::Some(v) => out.push(VTab {
-                object: v.object,
-                self_ty: v.self_ty,
-                t0: v.t0,
-                tn: v.tn
-            }),
+            Option::Some(v) =>
+                out.push(VTab { object: v.object, self_ty: v.self_ty, t0: v.t0, tn: v.tn }),
             Option::None => {},
         }
     }
@@ -747,13 +966,14 @@ fn copy_vtabs(in seq: ChunkSeq[VTab]) -> ChunkSeq[VTab] {
 pub fn thunk_at(in plan: MonoPlan, i: u64) -> Thunk {
     match plan.thunks.try_get(i) {
         Option::Some(v) => v,
-        Option::None => Thunk {
-            name: NONE32,
-            trait_name: NONE32,
-            method: NONE32,
-            self_ty: NONE32,
-            target: NONE32
-        },
+        Option::None =>
+            Thunk {
+                name: NONE32,
+                trait_name: NONE32,
+                method: NONE32,
+                self_ty: NONE32,
+                target: NONE32
+            },
     }
 }
 

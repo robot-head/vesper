@@ -327,6 +327,8 @@ pub struct CodegenHooks {
     pub interface_json: Option<InterfaceJsonHook>,
     pub freestanding: Option<FreestandingHook>,
     pub wasm: Option<WasmHook>,
+    /// Sandbox-only support for constructs the primary backend cannot lower.
+    pub script_wasm_fallback: Option<WasmHook>,
     pub component: Option<ComponentHook>,
     pub ebpf: Option<EbpfHook>,
     pub verifiers: Option<VerifierHook>,
@@ -360,6 +362,7 @@ impl CodegenHooks {
             || self.interface_json.is_some()
             || self.freestanding.is_some()
             || self.wasm.is_some()
+            || self.script_wasm_fallback.is_some()
             || self.component.is_some()
             || self.ebpf.is_some()
             || self.verifiers.is_some()
@@ -1377,9 +1380,9 @@ pub mod body {
     /// failure record still follows the arguments.
     pub const SRET_CALL: u64 = 1 << 35;
 
-    /// With [`SRET_CALL`] (#2909): the result is not plain data (it owns a
-    /// sequence, string or handle), so the fresh storage is zeroed on the
-    /// optimize path too, as `call_function_into` allocates it.
+    /// With [`SRET_CALL`]: the result holds words that are not plain data
+    /// (a sequence, string, box, handle or `f32` half-word, #2962), so the
+    /// fresh storage the caller passes is zeroed (`Codegen::alloc`).
     pub const ZEROED_CALL: u64 = 1 << 36;
 
     /// [`FUNCTION`]'s leading flags, `status` and `locations`: the words
@@ -1431,10 +1434,26 @@ pub mod body {
     /// byte offsets follow the view's reads; the parameter index is below.
     pub const VIEW_STEPS_SHIFT: u32 = 32;
 
+    /// The bits above [`VIEW_STEPS_SHIFT`] that hold an entry view's field
+    /// count; the flags are above them.
+    pub const VIEW_STEPS_MASK: u64 = 0xffff;
+
+    /// An entry view's flag (#3132): the receiver is a local (or a
+    /// parameter) read once in a loop's preheader
+    /// (`Codegen::seq_hoist_header`), not at entry. The word's low bits are
+    /// then its root's index among the graph's locals, and its preheader's
+    /// block index follows its field offsets.
+    pub const PREHEADER_VIEW: u64 = 1 << 62;
+
+    /// With [`PREHEADER_VIEW`]: the receiver is a slice, whose view words
+    /// are read before its handle's.
+    pub const PREHEADER_SLICE: u64 = 1 << 61;
+
     /// A [`FUNCTION`] request's entry views (#2653): for each slice
     /// parameter (or sequence field of a struct parameter, #2873) read
     /// once at entry, its index, its read count, the reads and its fields'
-    /// offsets; `None` when the arguments do not have that layout.
+    /// offsets, and each local a loop's preheader reads ([`PREHEADER_VIEW`],
+    /// #3132); `None` when the arguments do not have that layout.
     pub fn entry_views(args: &[u64]) -> Option<&[u64]> {
         full(args).map(|(_, _, _, _, views, _)| views)
     }
@@ -1471,9 +1490,12 @@ pub mod body {
         let mut at = views_at + 1;
         for _ in 0..views {
             // A sequence field's offsets follow its reads (#2873).
-            let steps = usize::try_from(*args.get(at)? >> VIEW_STEPS_SHIFT).ok()?;
+            let word = *args.get(at)?;
+            let steps = usize::try_from(word >> VIEW_STEPS_SHIFT & VIEW_STEPS_MASK).ok()?;
+            // A preheader view's block follows its reads (#3132).
+            let block = usize::from(word & PREHEADER_VIEW != 0);
             let reads = usize::try_from(*args.get(at + 1)?).ok()?;
-            at += 2 + reads + steps;
+            at += 2 + reads + steps + block;
         }
         let view_words = args.get(views_at + 1..at)?;
         // The sequence runtime's argument words, or none (#2653).

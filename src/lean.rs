@@ -402,13 +402,13 @@ fn prelude() -> Result<Vec<Declaration>, String> {
                 BinaryOp::And,
                 Term::binary(
                     BinaryOp::Le,
-                    literal(&Literal::Int(i64::MIN.into())),
+                    literal(&Literal::Int(i64::MIN.into()))?,
                     named("x"),
                 ),
                 Term::binary(
                     BinaryOp::Le,
                     named("x"),
-                    literal(&Literal::Int(i64::MAX.into())),
+                    literal(&Literal::Int(i64::MAX.into()))?,
                 ),
             )],
         ),
@@ -2657,6 +2657,7 @@ impl Generator<'_> {
                 }
                 Literal::Bool(b) => LP::Bool(*b),
                 Literal::String(s) => LP::String(s.clone()),
+                Literal::ByteString(_) => return Err("byte string pattern".into()),
                 Literal::Float(_) => {
                     return Err(
                         "Lean extraction does not support floating-point literal patterns".into(),
@@ -2901,7 +2902,7 @@ impl Generator<'_> {
                 let term = match self.type_of(e) {
                     Some(t) => crate::lean_nodes::typed_literal(l, &t),
                     None => literal(l),
-                };
+                }?;
                 if let Some(t) = self.type_of(e) {
                     ascribe(term, self.ty(&t)?)
                 } else {
@@ -3088,6 +3089,11 @@ impl Generator<'_> {
                     .and_then(crate::numeric::IntegerKind::from_type);
                 let vs = self.operands(&[a, b], out)?;
                 let (a, b) = (vs[0].clone(), vs[1].clone());
+                if let Some(op) = crate::numeric::wrapping_operator(op)
+                    .and_then(crate::numeric::wrapping_intrinsic)
+                {
+                    return arith_term(op, None, a, b);
+                }
                 let key = (e.span.start, e.span.end);
                 if self.world.partial_ops.contains(&key) || self.world.overflow_ops.contains(&key) {
                     self.sync_abort(out)?;
@@ -3356,6 +3362,7 @@ impl Generator<'_> {
                     let new = if op == "=" {
                         value
                     } else {
+                        let operator = op.trim_end_matches('=');
                         let old = self.place_term(&place)?;
                         let key = (e.span.start, e.span.end);
                         let kind = self
@@ -3372,7 +3379,7 @@ impl Generator<'_> {
                             let_local(&mut statements, left.clone(), old, None, false);
                             let_local(&mut statements, right.clone(), value, None, false);
                             statements.extend(self.failure_checks(
-                                &op[..1],
+                                operator,
                                 kind,
                                 key,
                                 reference(&left),
@@ -3381,7 +3388,7 @@ impl Generator<'_> {
                             let action = sequence(
                                 statements,
                                 pure(arith_term(
-                                    &op[..1],
+                                    operator,
                                     kind,
                                     reference(&left),
                                     reference(&right),
@@ -3390,7 +3397,7 @@ impl Generator<'_> {
                             bind_local(out, t.clone(), action, None);
                             reference(&t)
                         } else {
-                            arith_term(&op[..1], kind, old, value)?
+                            arith_term(operator, kind, old, value)?
                         }
                     };
                     self.assign(&place, new, out)?;

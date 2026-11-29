@@ -229,6 +229,43 @@ fn unsupported(source: &str, construct: Unsupported) {
     }
 }
 
+#[test]
+fn script_fallback_runs_only_for_unsupported_constructs() {
+    use vesper::codegen_swap::{CodegenHooks, WasmHook, with_hooks};
+
+    let fallback: WasmHook = |_, entry, options| {
+        assert_eq!(options.effects, EffectLowering::Portable);
+        Some(wasm_backend::compile(
+            &world("fn main() -> i64 { 6 }"),
+            entry,
+            options,
+        ))
+    };
+    let hooks = CodegenHooks {
+        script_wasm_fallback: Some(fallback),
+        ..Default::default()
+    };
+    let supported = world("fn main() -> i64 { 42 }");
+    let view = world(
+        r#"fn size(in path: OsStrView) -> i64 { wrapping_i64(path.len()) }
+           fn main() -> i64 { size(in "hé") }"#,
+    );
+    with_hooks(hooks, || {
+        let artifact = wasm_backend::compile_script(&supported, "main").unwrap();
+        assert_eq!(run(&supported, &artifact).unwrap(), "42");
+        assert!(matches!(
+            wasm_backend::compile_script(&supported, "missing"),
+            Err(WasmError::Entry(_))
+        ));
+        assert!(matches!(
+            compile(&view, &WasmOptions::default()),
+            Err(WasmError::Unsupported { .. })
+        ));
+        let artifact = wasm_backend::compile_script(&view, "main").unwrap();
+        assert_eq!(run(&view, &artifact).unwrap(), "6");
+    });
+}
+
 // ---- scalars and checked arithmetic ---------------------------------------
 
 #[test]
@@ -271,6 +308,15 @@ fn checked_arithmetic_matches_the_evaluator() {
         "let a: i64 = 9223372036854775807; wrapping_add(a, 1)",
         "let a: i64 = -9223372036854775808; wrapping_sub(a, 1)",
         "let a: i64 = 4611686018427387904; wrapping_mul(a, 4)",
+        "let a: i64 = -8; let n: u8 = 65; a >>% n",
+        "let a: i64 = -9223372036854775808; a *| -1",
+        "let x: i64 = -1; if x as| u8 == 0 { 1 } else { 0 }",
+        "let x: u64 = 18446744073709551615; x as| i64",
+        "let x: f64 = 0.0 / 0.0; x as| i64",
+        "let x: f64 = 340.5; if x as| u8 == 255 { 1 } else { 0 }",
+        "let a: u8 = 0; if a -| 4 == 0 { 1 } else { 0 }",
+        "let a: u32 = 4294967295; if a +| 1 == a { 1 } else { 0 }",
+        "let a: u8 = 129; let n: i64 = -7; if a <<% n == 2 { 1 } else { 0 }",
         "let x: u8 = 200; let y: u8 = 100; let z = x + y; 0",
         "let x: u8 = 200; let y: u8 = 100; if wrapping_add(x, y) == 44 { 1 } else { 0 }",
         "let x: u8 = 3; let y: u8 = 4; let z = x - y; 0",
@@ -313,6 +359,44 @@ fn failure_selects_its_own_instance() {
         "fn main() -> i64 { handle Fail[i64] in { let x: Result[u8, i64] = Err(7); let y = x?; 1 } with { return x => x, raise(e, k) => e, } }",
     );
     differential("fn main() -> i64 { let xs = (20, 42, 3); let index = 1; xs[index] }");
+}
+
+#[test]
+fn result_try_returns_from_a_pure_function() {
+    differential(
+        "fn next(sink r: Result[u64, u64]) -> Result[bool, u64] {
+             let value = r?;
+             Ok(value == 17)
+         }
+         fn main() -> u64 {
+             let ok = match next(Ok(17)) { Ok(true) => 17, _ => 0 };
+             let err = match next(Err(25)) { Err(e) => e, _ => 0 };
+             wrapping_add(ok, err)
+         }",
+    );
+}
+
+#[test]
+fn option_fallbacks_are_lazy_in_wasm() {
+    differential(
+        "fn required(x: Option[u64]) -> Result[u64, u64] { Result::Ok(x !? 25) }
+         fn main() -> u64 {
+             let ok = match required(Option::Some(17)) { Result::Ok(v) => v, _ => 0 };
+             let err = match required(Option::None) { Result::Err(e) => e, _ => 0 };
+             wrapping_add(ok, Option::None ?? err)
+         }",
+    );
+}
+
+#[test]
+fn let_else_returns_when_the_pattern_does_not_match() {
+    differential(
+        "fn get(x: Option[u64]) -> u64 {
+             let Some(value) = x else { return 7; };
+             value
+         }
+         fn main() -> u64 { wrapping_add(get(Some(13)), get(None)) }",
+    );
 }
 
 // ---- aggregates ----------------------------------------------------------
@@ -437,6 +521,50 @@ fn deep_non_tail_recursion_traps_instead_of_corrupting() {
 }
 
 // ---- effects ---------------------------------------------------------------
+
+#[test]
+fn call_polls_require_a_reachable_aborting_handler() {
+    use wasm_encoder::{BlockType, Encode, Instruction};
+
+    // The heap global is declared first, followed by the abort frame.
+    const ABORT_GLOBAL: u32 = 1;
+    let mut poll = Vec::new();
+    for inst in [
+        Instruction::GlobalGet(ABORT_GLOBAL),
+        Instruction::I64Const(0),
+        Instruction::I64Ne,
+        Instruction::If(BlockType::Empty),
+        Instruction::I64Const(0),
+        Instruction::Return,
+        Instruction::End,
+    ] {
+        inst.encode(&mut poll);
+    }
+    let pure = "fn next(x: i64) -> i64 { wrapping_add(x, 1) }
+                fn main() -> i64 { wrapping_add(next(20), next(20)) }";
+    let aborting = "effect Stop { fn stop() -> Never; }
+                    fn stop() -> i64 eff [Stop] { Stop::stop(); 0 }
+                    fn main() -> i64 {
+                        handle Stop in { wrapping_add(stop(), 99) }
+                        with { return x => x, stop(k) => 42, }
+                    }";
+    for (source, expects_poll) in [(pure, false), (aborting, true)] {
+        let w = world(source);
+        let artifact = compile(
+            &w,
+            &WasmOptions {
+                optimize: false,
+                ..WasmOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            artifact.core.windows(poll.len()).any(|w| w == poll),
+            expects_poll
+        );
+        assert_eq!(run(&w, &artifact).unwrap(), "42");
+    }
+}
 
 #[test]
 fn tail_resumptive_and_aborting_handlers_are_portable() {

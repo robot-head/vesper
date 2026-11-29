@@ -34,7 +34,7 @@ use self::load::{GraphRead, read_graph};
 // The checked world's declarations from the Vesper collector (#2024).
 use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
-use self::front::{FrontParse, parse_front, cst_text};
+use self::front::{FrontParse, parse_front, cst_text, expansion_diagnostic_message, report_of};
 use self::interface::{interface_json};
 use self::check::{CH_LF, check, emit_diagnostics, emit_report};
 // The checked world the driver holds (#2024).
@@ -62,17 +62,15 @@ pub fn step_ebpf_build() -> u32 {
     3
 }
 
+// 5 (`EmitCst`) and 6 (`ReportSyntax`) moved to the driver's own parse
+// (front.ves, #1893).
 pub fn step_parse() -> u32 {
     4
 }
 
-pub fn step_emit_cst() -> u32 {
-    5
-}
-
-pub fn step_report_syntax() -> u32 {
-    6
-}
+// The driver reports every syntax error itself (`parse_front`); a session
+// parse with any left is the driver's bug.
+const UNREPORTED_SYNTAX: Str = "driver: the session's parse has syntax errors the driver did not report";
 
 pub fn step_package_vsys() -> u32 {
     7
@@ -273,13 +271,20 @@ pub fn load_input(
             return error(in err.as_slice());
         }
         let target = value(in o, slot_target());
-        load_package(
+        let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let r = load_package(
             inout s,
             in input.as_slice(),
             has(in o, slot_target()),
             in target.as_slice(),
-            o.json
-        )
+            o.json,
+            o.include_tests,
+            inout failure
+        );
+        if failure.len() != 0 {
+            return error(in failure.as_slice());
+        }
+        r
     } else {
         let failed = handle Fail[IoError] in {
             source = read_path(in input.as_slice());
@@ -315,11 +320,20 @@ pub fn load_package(
     in input: Slice[u8],
     has_target: bool,
     in target: Slice[u8],
-    json: bool
+    json: bool,
+    include_tests: bool,
+    inout failure: ChunkSeq[u8]
 ) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    match read_graph(inout s, in input, has_target, in target, os() == os_windows()) {
+    match read_graph(
+        inout s,
+        in input,
+        has_target,
+        in target,
+        os() == os_windows(),
+        include_tests
+    ) {
         GraphRead::GraphReadDone(graph, assembly, origins) => {
-            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins);
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             return dh_assembled(inout s, in words.as_slice());
         },
         // `package_diagnostics` of the manifest errors.
@@ -332,6 +346,11 @@ pub fn load_package(
                 print(stderr_stream(), in lines.as_slice());
             }
             return wrapping_i64(n);
+        },
+        // The loader's error, which `failure` gets.
+        GraphRead::GraphLoadFailed(message) => {
+            failure = message;
+            return fail_code();
         },
         GraphRead::GraphHandedBack => {},
     }
@@ -403,6 +422,11 @@ const NO_INTERFACE_PACKAGE: Str = "interface export requires --package @org/name
 pub fn declined() -> i64 {
     -3
 }
+
+// The fallback returned one Forge diagnostic as count, code, message,
+// primary span, related labels, and help.
+const FORGE_DIAGNOSTIC: i64 = -4;
+const DIAGNOSTIC_WORD_BYTES: u64 = 8;
 
 // `WorldDecls`: with the world swap on and a standalone source the driver
 // parsed itself (`held`), the Vesper collector's declarations of its
@@ -588,22 +612,23 @@ pub fn drive_front(
         return FrontEnd::FrontBpf;
     }
     let emit_cst_format = c == cmd_emit() && is(in o, slot_format(), in "cst");
-    // The driver's parse is the parse swap's: with that swap off
-    // (`VESPER_HYBRID_SWAPS`), the session parses.
-    let front = !package && dh_front_begin() == 1;
+    // The driver parses a standalone source in every swap set
+    // (`VESPER_HYBRID_SWAPS`); `dh_front_begin` starts its stats clock. A
+    // package's load parsed it, and `--emit cst` of a package is refused
+    // at the load.
+    let front = !package;
+    if front {
+        dh_front_begin();
+    }
     if emit_cst_format && front {
         let input = value(in o, slot_input());
-        match cst_text(in source.as_slice(), in input.as_slice(), o.json) {
-            Option::Some(cst) => {
-                emit_report(in cst.report.as_slice());
-                return FrontEnd::FrontDone(write_output(inout s, in o, in cst.text.as_slice()));
-            },
-            Option::None => (),
-        }
+        let cst = cst_text(in source.as_slice(), in input.as_slice(), o.json);
+        emit_report(in cst.report.as_slice());
+        return FrontEnd::FrontDone(write_output(inout s, in o, in cst.text.as_slice()));
     }
     let mut r = declined();
     let mut sugared = false;
-    if front && !emit_cst_format {
+    if front {
         let input = value(in o, slot_input());
         match parse_front(in source, in input.as_slice(), o.json, o.include_tests) {
             FrontParse::ParsedClean(words) => {
@@ -620,7 +645,7 @@ pub fn drive_front(
                 }
                 sugared = true;
             },
-            // `ReportSyntax`'s report, without the session's `Parse`.
+            // The syntax errors' report, without the session's `Parse`.
             FrontParse::SyntaxErrors(n, report) => {
                 emit_report(in report.as_slice());
                 return FrontEnd::FrontDone(count_error(wrapping_i64(n), in "syntax error(s)"));
@@ -639,26 +664,37 @@ pub fn drive_front(
     // declarations.
     let held = r != declined() && !sugared && !o.include_tests;
     if r == declined() {
-        // A package's load parsed it (the assembled module).
+        // A package's load parsed it (the assembled module); a standalone
+        // source the driver declines declares Forge `macro`s, which only
+        // the session's `Parse` expands (a checked program, or the
+        // expansion's error).
         r = if package {
             0
         } else {
             step(inout s, step_parse())
         };
     }
+    if r == FORGE_DIAGNOSTIC {
+        let fields = text(in s);
+        let input = value(in o, slot_input());
+        match String::from_utf8(in source.as_slice()) {
+            Option::Some(original) => {
+                let report = report_of(in original, in input.as_slice(), in fields, o.json);
+                emit_report(in report.as_slice());
+            },
+            Option::None => (),
+        };
+        let bytes = fields.as_slice();
+        let first = DIAGNOSTIC_WORD_BYTES;
+        let end = bytes.len();
+        let message = expansion_diagnostic_message(in bytes[first..end]);
+        return FrontEnd::FrontDone(error(in message.as_slice()));
+    }
     if is_failure(r) {
         return FrontEnd::FrontDone(pass_failed(in s, r));
     }
-    if emit_cst_format {
-        return FrontEnd::FrontDone(emit_text(inout s, in o, step_emit_cst(), in "".as_bytes()));
-    }
     if r > 0 {
-        let q = step(inout s, step_report_syntax());
-        if is_failure(q) {
-            return FrontEnd::FrontDone(pass_failed(in s, q));
-        }
-        emit_diagnostics(in s);
-        return FrontEnd::FrontDone(count_error(r, in "syntax error(s)"));
+        return FrontEnd::FrontDone(error(in UNREPORTED_SYNTAX.as_bytes()));
     }
     let lib = lib_mode(in o);
     let r = step(inout s, step_package_vsys());

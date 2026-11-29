@@ -28,6 +28,7 @@ use self::exprs::{Arm, Arg, Ck, Ex, Stmt, put, put_u64};
 use self::relations::{lit_of};
 use self::ints::{default_of};
 use self::callfacts::{CallRange, all_ranges, call_bounds};
+use self::unhandled::{failure_rows};
 
 // Keep equal to exprs.ves.
 const NONE32: u32 = 4294967295;
@@ -64,6 +65,7 @@ const E_ARRAY_WRITE: u8 = 25;
 const U_NOT: u32 = 1;
 const U_NEG: u32 = 2;
 const U_COMPLEMENT: u32 = 3;
+const U_CONVERT: u32 = 4;
 const B_ADD: u32 = 1;
 const B_SUB: u32 = 2;
 const B_MUL: u32 = 3;
@@ -80,6 +82,14 @@ const B_OR: u32 = 13;
 const B_BIT_AND: u32 = 14;
 const B_SHL: u32 = 17;
 const B_SHR: u32 = 18;
+const B_WRAP_ADD: u32 = 19;
+const B_WRAP_SUB: u32 = 20;
+const B_WRAP_MUL: u32 = 21;
+const B_WRAP_SHL: u32 = 22;
+const B_WRAP_SHR: u32 = 23;
+const B_SAT_ADD: u32 = 24;
+const B_SAT_SUB: u32 = 25;
+const B_SAT_MUL: u32 = 26;
 // Pattern kinds (keep equal to patterns.ves).
 const P_BIND: u8 = 1;
 const P_TUPLE: u8 = 5;
@@ -303,6 +313,7 @@ pub fn write_ops(inout ck: Ck) {
         } else {
             copy_spans(in ck.facts.overflow)
         };
+        failure_rows(inout ck, in rows, pass == 0);
         for i in 0..rows.len() / 2 {
             if pass == 0 {
                 put(inout ck.out, "P ");
@@ -968,6 +979,28 @@ fn wrapping_fact(k: K, op: u32, a: V, b: V) -> OptV {
     some_v(v_small(false, bits))
 }
 
+// The exact value of a saturating operator on a known integer kind.
+fn saturating_fact(k: K, op: u32, lhs: V, rhs: V) -> OptV {
+    if k.bits == 0 || k.bits > WORD_BITS || lhs.big || rhs.big {
+        return no_v();
+    }
+    let result = fact_checked(k, op, lhs, rhs);
+    if result.st == R_OK {
+        return some_v(result.v);
+    }
+    if result.st != R_OVERFLOW {
+        return no_v();
+    }
+    let low = if !k.signed {
+        op == B_SUB
+    } else if op == B_MUL {
+        lhs.neg != rhs.neg
+    } else {
+        lhs.neg
+    };
+    some_v(if low { kind_min(k) } else { kind_max(k) })
+}
+
 // The body of a module constant whose initializer is an integer literal.
 fn const_value(in ck: Ck, sym: u32) -> OptV {
     let mut body = NONE32;
@@ -1062,11 +1095,41 @@ fn integer_fact(in ck: Ck, in fw: Fw, id: u32) -> OptV {
         if !r.has {
             return no_v();
         }
-        let out = fact_checked(k, e.y, l.v, r.v);
-        if out.st != R_OK {
-            return no_v();
+        let wrap = if e.y == B_WRAP_ADD {
+            B_ADD
+        } else if e.y == B_WRAP_SUB {
+            B_SUB
+        } else if e.y == B_WRAP_MUL {
+            B_MUL
+        } else {
+            0
+        };
+        let sat = if e.y == B_SAT_ADD {
+            B_ADD
+        } else if e.y == B_SAT_SUB {
+            B_SUB
+        } else if e.y == B_SAT_MUL {
+            B_MUL
+        } else {
+            0
+        };
+        if wrap != 0 || sat != 0 {
+            let out = if wrap != 0 {
+                wrapping_fact(k, wrap, l.v, r.v)
+            } else {
+                saturating_fact(k, sat, l.v, r.v)
+            };
+            if !out.has {
+                return no_v();
+            }
+            out.v
+        } else {
+            let out = fact_checked(k, e.y, l.v, r.v);
+            if out.st != R_OK {
+                return no_v();
+            }
+            out.v
         }
-        out.v
     } else if e.kind == E_CALL {
         let callee = ck.ex(e.x);
         if callee.kind != E_NAME {
@@ -2047,6 +2110,8 @@ fn ev_kind(in ck: Ck, inout fw: Fw, id: u32, e: Ex) -> bool {
                     overflow_failure(inout fw, e);
                 }
             }
+        } else if e.y == U_CONVERT {
+            ev_marked_operation(in ck, inout fw, e, e.x);
         }
         return false;
     }
@@ -2134,6 +2199,19 @@ fn ev_index(in ck: Ck, inout fw: Fw, e: Ex) {
     }
 }
 
+fn ev_shift_amount(in ck: Ck, inout fw: Fw, e: Ex, value: u32, kind: K, checked: bool) {
+    fw.total_operands = wrapping_add(fw.total_operands, 1);
+    let _v = ev(in ck, inout fw, value);
+    fw.total_operands = wrapping_sub(fw.total_operands, 1);
+    let amount = operand_bounds(in ck, in fw, value);
+    if checked
+        && kind.bits != 0
+        && !(amount.has && !amount.lo.neg && !amount.hi.big && amount.hi.mag < w(kind.bits))
+    {
+        overflow_failure(inout fw, e);
+    }
+}
+
 fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
     let op = e.y;
     if is_comparison(op)
@@ -2143,21 +2221,14 @@ fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
         let _r = ev(in ck, inout fw, e.z);
         return;
     }
-    if op == B_SHL || op == B_SHR {
+    let checked_shift = op == B_SHL || op == B_SHR;
+    if checked_shift || op == B_WRAP_SHL || op == B_WRAP_SHR {
         let _l = ev(in ck, inout fw, e.x);
-        fw.total_operands = wrapping_add(fw.total_operands, 1);
-        let _r = ev(in ck, inout fw, e.z);
-        fw.total_operands = wrapping_sub(fw.total_operands, 1);
-        let amount = operand_bounds(in ck, in fw, e.z);
         let mut k = kind_of(in ck, id);
         if k.bits == 0 {
             k = kind_of(in ck, e.x);
         }
-        if k.bits != 0
-            && !(amount.has && !amount.lo.neg && !amount.hi.big && amount.hi.mag < w(k.bits))
-        {
-            overflow_failure(inout fw, e);
-        }
+        ev_shift_amount(in ck, inout fw, e, e.z, k, checked_shift);
         return;
     }
     let _l = ev(in ck, inout fw, e.x);
@@ -2243,9 +2314,13 @@ fn ev_array_write(in ck: Ck, inout fw: Fw, e: Ex) {
     if !array_index_total(in ck, in fw, index, n) {
         primitive_failure(inout fw, e);
     }
-    let _v = ev(in ck, inout fw, value);
+    let k = kind_of_ty(in ck, array_element(in ck, base_ty));
+    if e.y == B_SHL || e.y == B_SHR {
+        ev_shift_amount(in ck, inout fw, e, value, k, true);
+    } else {
+        let _v = ev(in ck, inout fw, value);
+    }
     if e.y != 0 {
-        let k = kind_of_ty(in ck, array_element(in ck, base_ty));
         if k.bits != 0 && may_overflow(e.y, k) {
             overflow_failure(inout fw, e);
         }
@@ -2288,8 +2363,12 @@ fn ev_assign(in ck: Ck, inout fw: Fw, e: Ex) {
     } else {
         no_bounds()
     };
-    let _v = ev(in ck, inout fw, e.z);
     let k = kind_of(in ck, e.x);
+    if op == B_SHL || op == B_SHR {
+        ev_shift_amount(in ck, inout fw, e, e.z, k, true);
+    } else {
+        let _v = ev(in ck, inout fw, e.z);
+    }
     let assign = op == 0;
     if k.bits != 0 && (op == B_DIV || op == B_REM) && !nonzero(in ck, in fw, e.z) {
         primitive_failure(inout fw, e);
@@ -2405,16 +2484,24 @@ fn ev_call(in ck: Ck, inout fw: Fw, e: Ex) {
             }
         }
     }
+    let operand = if e.n == 1 {
+        arg_at(in ck, e, 0).expr
+    } else {
+        NONE32
+    };
+    ev_marked_operation(in ck, inout fw, e, operand);
+}
+
+fn ev_marked_operation(in ck: Ck, inout fw: Fw, e: Ex, operand: u32) {
     let mut datum: u64 = 0;
     let marked = mark_at(in ck.facts, e.start, e.end, inout datum);
     if marked == MARK_PARTIAL {
         primitive_failure(inout fw, e);
     } else if marked == MARK_OVERFLOW {
         overflow_failure(inout fw, e);
-    } else if marked == MARK_NARROW && e.n == 1 {
+    } else if marked == MARK_NARROW && operand != NONE32 {
         let to = kind_of_sym(in ck, n32(datum));
-        let arg = arg_at(in ck, e, 0).expr;
-        let b = integer_bounds(in ck, in fw, arg);
+        let b = integer_bounds(in ck, in fw, operand);
         if !(b.has && fits(to, b.lo) && fits(to, b.hi)) {
             overflow_failure(inout fw, e);
         }

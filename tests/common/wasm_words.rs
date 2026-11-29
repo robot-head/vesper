@@ -109,6 +109,11 @@ impl Sec<'_> {
                 self.name(t);
                 self.raw(0);
             }
+            Literal::ByteString(bytes) => {
+                self.raw(5);
+                self.name(&vesper::ast::byte_string_symbol(bytes));
+                self.raw(0);
+            }
             // A literal past `i128::MAX`: two raw words, like an Int.
             Literal::WideInt(n) => {
                 self.raw(4);
@@ -267,7 +272,7 @@ fn wasm_element_views<'a>(w: &World, program: &'a Program) -> Option<Cow<'a, Pro
 }
 
 pub fn wasm_input(w: &World, program: &Program, entry: &str, o: &WasmOptions) -> Option<Vec<u8>> {
-    if !ir_words::encodable(w, program) {
+    if !ir_words::encodable_untyped(w, program) {
         return None;
     }
     let program = wasm_element_views(w, program)?;
@@ -288,7 +293,7 @@ pub fn wasm_input(w: &World, program: &Program, entry: &str, o: &WasmOptions) ->
         t.enc.name(l);
     }
     let mut section = t.section();
-    let world = t.enc.world(w);
+    let world = t.enc.world_untyped(w);
     let items = t.pool.items.clone();
     let mut s = Sec {
         enc: &mut t.enc,

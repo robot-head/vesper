@@ -17,13 +17,14 @@
 //! `stack_words.rs`), so keep it free of test-only dependencies.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 use vesper::ast::*;
 
 /// The format of the `parse_words` stream this writes the `ast` section of.
 pub const AST_WORDS_FORMAT: u64 = 1;
 
 const NONE: u64 = u32::MAX as u64;
+const TYPE_ALIAS_ARENA: u64 = u64::MAX;
 
 fn mode(m: Mode) -> u64 {
     match m {
@@ -79,8 +80,8 @@ impl<const W: usize> Arena<W> {
 
 /// The arenas being written.
 struct Writer<'m> {
-    syms: HashMap<&'m str, u64>,
-    names: Vec<&'m str>,
+    syms: HashMap<Cow<'m, str>, u64>,
+    names: Vec<Cow<'m, str>>,
     lits: Arena<4>,
     exprs: Arena<8>,
     pats: Arena<6>,
@@ -110,6 +111,7 @@ struct Writer<'m> {
     uses: Arena<7>,
     use_names: Arena<4>,
     lists: Arena<2>,
+    type_aliases: Arena<5>,
     pool: Vec<u64>,
 }
 
@@ -150,16 +152,21 @@ impl<'m> Writer<'m> {
             uses: Arena::new(),
             use_names: Arena::new(),
             lists,
+            type_aliases: Arena::new(),
             pool: Vec::new(),
         }
     }
 
     fn name(&mut self, s: &'m str) -> u64 {
-        if let Some(&i) = self.syms.get(s) {
+        self.intern_name(Cow::Borrowed(s))
+    }
+
+    fn intern_name(&mut self, s: Cow<'m, str>) -> u64 {
+        if let Some(&i) = self.syms.get(s.as_ref()) {
             return i;
         }
         let i = self.names.len() as u64;
-        self.names.push(s);
+        self.names.push(s.clone());
         self.syms.insert(s, i);
         i
     }
@@ -187,6 +194,12 @@ impl<'m> Writer<'m> {
             Literal::Float(f) => [2, 0, f.to_bits(), 0],
             Literal::Bool(v) => [3, 0, b(*v), 0],
             Literal::String(s) => [4, 0, self.name(s), 0],
+            Literal::ByteString(bytes) => [
+                6,
+                0,
+                self.intern_name(Cow::Owned(byte_string_symbol(bytes))),
+                0,
+            ],
         };
         self.lits.push(row)
     }
@@ -257,8 +270,8 @@ impl<'m> Writer<'m> {
             PatternKind::Bind(n) => (2, self.name(n), 0, 0),
             PatternKind::Literal(l) => {
                 let l = self.lit(l);
-                let k = match p.integer_kind {
-                    Some(k) => self.name(k.name()),
+                let k = match p.literal_kind_name() {
+                    Some(k) => self.name(k),
                     None => NONE,
                 };
                 (3, l, k, 0)
@@ -679,6 +692,7 @@ impl<'m> Writer<'m> {
     fn module(&mut self, m: &'m Module) -> [Vec<u64>; 5] {
         let Module {
             items,
+            type_aliases,
             sugar_origins: _,
             model_uses,
             trait_bounds,
@@ -738,6 +752,19 @@ impl<'m> Writer<'m> {
                 ])
             })
             .collect();
+        for alias in type_aliases {
+            let name = self.name(&alias.name);
+            let params: Vec<u64> = alias.params.iter().map(|name| self.name(name)).collect();
+            let params = self.list(&params);
+            let ty = self.ty(&alias.ty);
+            self.type_aliases.push([
+                name,
+                params,
+                ty,
+                alias.span.start as u64,
+                alias.span.end as u64,
+            ]);
+        }
         let public = public_items.iter().map(|p| self.name(p)).collect();
         [items, model_uses, bounds, uses, public]
     }
@@ -810,6 +837,10 @@ pub fn put_module(out: &mut Vec<u64>, m: &Module) {
     w.uses.write(out);
     w.use_names.write(out);
     w.lists.write(out);
+    if !w.type_aliases.rows.is_empty() {
+        out.push(TYPE_ALIAS_ARENA);
+        w.type_aliases.write(out);
+    }
     seq(out, &w.pool);
     for l in &lists {
         seq(out, l);

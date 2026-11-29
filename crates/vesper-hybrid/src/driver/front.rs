@@ -6,14 +6,14 @@
 
 use super::*;
 
-/// Tag byte for `self.text` when `ReportSyntax` / `CheckReport` hands JSON
+/// Tag byte for `self.text` when `CheckReport` hands JSON
 /// diagnostics to `@vesper/driver::diagnostics_json` (single file).
 const DIAG_JSON_SINGLE: u8 = 0;
 /// Tag byte for `self.text` when `CheckReport` hands JSON diagnostics to
 /// `@vesper/driver::package_diagnostics_json` (package).
 const DIAG_JSON_PACKAGE: u8 = 1;
-/// Tag byte for `self.text` when `ReportSyntax` / `CheckReport` hands stderr
-/// diagnostic chunks to `packages/vesper-driver-passes/src/lib.ves` (`emit_diagnostics`).
+/// Tag byte for `self.text` when `CheckReport` hands stderr diagnostic
+/// chunks to `packages/vesper-driver-passes/src/lib.ves` (`emit_diagnostics`).
 const DIAG_TEXT_STREAM: u8 = 2;
 
 /// Chunk tags inside `DIAG_TEXT_STREAM`.
@@ -22,7 +22,7 @@ const DIAG_CHUNK_RAW: u8 = 1;
 const DIAG_CHUNK_MANIFEST: u8 = 2;
 const DIAG_CHUNK_UNLOCATED: u8 = 3;
 
-fn push_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn push_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(bytes);
 }
@@ -215,6 +215,9 @@ fn encode_package_diagnostics_json_stream(
     out
 }
 
+/// `Parse` left one Forge diagnostic's fields in the session text.
+const FORGE_DIAGNOSTIC: i64 = -4;
+
 impl Session {
     pub(super) fn front_step(&mut self, step: Step, _arg: &[u8]) -> Result<i64, String> {
         let o = &self.o;
@@ -223,22 +226,20 @@ impl Session {
                 let parsed = match &self.loaded {
                     // A package's load parses it (`package_loaded`).
                     Some(_) => return Err("driver: a package is parsed by its load".into()),
-                    // `--emit cst` parses in its own pass.
-                    None if o.command == "emit" && o.format() == "cst" => return Ok(0),
                     None => {
-                        let (source, parsed, map) = vesper::forge_frontend::parse_compiler_input(
-                            &self.original,
-                            o.include_tests,
-                        )
-                        .map_err(|diagnostic| {
-                            crate::diagnostics(
-                                o.input(),
+                        let (source, parsed, map) =
+                            match vesper::forge_frontend::parse_compiler_input(
                                 &self.original,
-                                std::slice::from_ref(&diagnostic),
-                                o.json,
-                            );
-                            format!("{}: {}", diagnostic.code, diagnostic.message)
-                        })?;
+                                o.include_tests,
+                            ) {
+                                Ok(expansion) => expansion,
+                                Err(diagnostic) => {
+                                    let mut text = 1u64.to_le_bytes().to_vec();
+                                    push_diag_fields(&mut text, &diagnostic);
+                                    self.text = text;
+                                    return Ok(FORGE_DIAGNOSTIC);
+                                }
+                            };
                         self.source = source.into_owned();
                         self.source_map = map;
                         parsed
@@ -247,32 +248,6 @@ impl Session {
                 let n = count(parsed.diagnostics.len());
                 self.parsed = Some(parsed);
                 Ok(n)
-            }
-            Step::EmitCst => {
-                let original = &self.original;
-                let core = parser::parse(original);
-                let syntax = if core.diagnostics.is_empty() {
-                    core.syntax()
-                } else if let Ok(surface) =
-                    parser::parse_surface_with_limits(original, Default::default())
-                    && surface.diagnostics.is_empty()
-                {
-                    surface.syntax()
-                } else {
-                    crate::diagnostics(o.input(), original, &core.diagnostics, o.json);
-                    core.syntax()
-                };
-                self.text = format!("{syntax:#?}\n").into_bytes();
-                Ok(0)
-            }
-            Step::ReportSyntax => {
-                let ds = &self.parsed()?.diagnostics;
-                self.text = if o.json {
-                    encode_diagnostics_json_stream(ds, &self.source_map)
-                } else {
-                    encode_diagnostics_text_stream(o.input(), &self.original, ds, &self.source_map)
-                };
-                Ok(0)
             }
             Step::Check => {
                 let checked = check::check(&self.parsed()?.module);

@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, ops::Range};
 
+mod spans;
+pub use spans::VisitSpans;
+
 pub type Span = Range<usize>;
 pub type TypeMap = std::collections::BTreeMap<(usize, usize), Type>;
 /// A supplied secondary source label. Its range and causal meaning are
@@ -288,6 +291,9 @@ pub struct SugarEffectRegion {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Module {
     pub items: Vec<Item>,
+    /// Transparent type definitions, resolved before collecting checked types.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_aliases: Vec<TypeAlias>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sugar_origins: Vec<SugarEffectRegion>,
     /// Frontend-only lexical `use model M;` declarations.
@@ -307,6 +313,15 @@ pub struct Module {
     /// module, in source order. Other modules may import only these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public_items: Vec<String>,
+}
+
+/// `type Name[T] = T;` at module scope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TypeAlias {
+    pub name: String,
+    pub params: Vec<String>,
+    pub ty: Type,
+    pub span: Span,
 }
 
 /// `use @scope/pkg::module::item;`, `use self::module::{a, b as c};`,
@@ -452,6 +467,9 @@ pub const PROJECTION_TYPE: &str = "$projection";
 /// (`vesper::dyn_trait`) admits it only as an `in`, `inout` or `sink`
 /// parameter type.
 pub const DYN_TYPE: &str = "dyn";
+
+/// A shared OS-byte parameter that accepts a text view by coercion.
+pub const OS_STR_VIEW_TYPE: &str = "OsStrView";
 /// Placeholder trait of a shorthand projection whose trait is inferred.
 pub const PROJECTION_ANY_TRAIT: &str = "$any";
 
@@ -544,6 +562,8 @@ pub enum Literal {
     /// `u128` holds it. Every other integer literal is an [`Literal::Int`]
     /// (`Literal::int` picks the variant).
     WideInt(u128),
+    /// A read-only slice of exact bytes held in static storage.
+    ByteString(Vec<u8>),
 }
 impl Literal {
     /// The literal for magnitude `n`: an [`Literal::Int`] up to `i128::MAX`,
@@ -554,6 +574,19 @@ impl Literal {
             Err(_) => Literal::WideInt(n),
         }
     }
+}
+
+/// Encode exact bytes for formats that intern UTF-8 symbols. Each byte is
+/// the scalar of the same value, so the representation is reversible.
+pub fn byte_string_symbol(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+pub fn bytes_from_symbol(symbol: &str) -> Option<Vec<u8>> {
+    symbol
+        .chars()
+        .map(|byte| u8::try_from(u32::from(byte)).ok())
+        .collect()
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Arg {
@@ -580,6 +613,14 @@ pub struct Clause {
     pub pats: Vec<Pattern>,
     pub body: Expr,
 }
+/// Unspellable method name used to elaborate checked sequence indexing.
+pub const CHECKED_INDEX: &str = "$checked_index";
+/// Unspellable marker for the trailing rest of a named-field pattern.
+pub const PATTERN_REST: &str = "$pattern_rest";
+
+/// Mutable element loan used for the in-bounds branch of a checked write.
+pub const CHECKED_INDEX_MUT: &str = "$checked_index_mut";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ExprKind {
     Literal(Literal),
@@ -688,6 +729,15 @@ pub struct Pattern {
     /// Declared integer kind of a constant lowered to a literal pattern.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integer_kind: Option<crate::numeric::IntegerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_kind: Option<crate::numeric::FloatKind>,
+}
+impl Pattern {
+    pub fn literal_kind_name(&self) -> Option<&'static str> {
+        self.integer_kind
+            .map(crate::numeric::IntegerKind::name)
+            .or_else(|| self.float_kind.map(crate::numeric::FloatKind::name))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum PatternKind {

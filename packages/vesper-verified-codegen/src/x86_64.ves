@@ -28,6 +28,22 @@ const JE: u8 = 4;
 const JNE: u8 = 5;
 const JA: u8 = 7;
 
+const WORD_BYTES: u64 = 8;
+const INCOMING_OFFSET: u64 = 16;
+const DISP8_MAX: u32 = 127;
+const MODRM_DISP8: u8 = 0x40;
+const MODRM_DISP32: u8 = 0x80;
+const MODRM_REG_STRIDE: u8 = 8;
+const MODRM_SIB: u8 = 4;
+const MODRM_RBP: u8 = 5;
+const SIB_RSP: u8 = 0x24;
+const REX_W: u8 = 0x48;
+const OPCODE_MOV_IMM: u8 = 0xb8;
+const OPCODE_MOV_SIGN_EXT_IMM: u8 = 0xc7;
+const MODRM_DIRECT_RAX: u8 = 0xc0;
+const ZERO_EXT_IMM_MAX: u64 = 0xffffffff;
+const SIGN_EXT_IMM_MIN: u64 = 0xffffffff80000000;
+
 fn bytes2(inout a: Asm, x: u8, y: u8) {
     byte(inout a, x);
     byte(inout a, y);
@@ -45,13 +61,26 @@ fn bytes4(inout a: Asm, x: u8, y: u8, z: u8, t: u8) {
 }
 
 fn mem(inout a: Asm, opcode: u8, r: u8, loc: u8, n: u64) {
-    let rr = wrapping_mul(r, 8);
-    if loc == L_IN {
-        bytes3(inout a, 72, opcode, 133 | rr);
-        put_u32(inout a, wrapping_u32(wrapping_add(16, wrapping_mul(n, 8))));
+    let words = wrapping_mul(n, WORD_BYTES);
+    let incoming = loc == L_IN;
+    let offset = wrapping_u32(
+        if incoming {
+            wrapping_add(INCOMING_OFFSET, words)
+        } else {
+            words
+        }
+    );
+    let short = offset <= DISP8_MAX;
+    let mode = if short { MODRM_DISP8 } else { MODRM_DISP32 };
+    let base = if incoming { MODRM_RBP } else { MODRM_SIB };
+    bytes3(inout a, REX_W, opcode, mode | wrapping_mul(r, MODRM_REG_STRIDE) | base);
+    if !incoming {
+        byte(inout a, SIB_RSP);
+    }
+    if short {
+        byte(inout a, wrapping_u8(offset));
     } else {
-        bytes4(inout a, 72, opcode, 132 | rr, 36);
-        put_u32(inout a, wrapping_u32(wrapping_mul(n, 8)));
+        put_u32(inout a, offset);
     }
 }
 
@@ -84,8 +113,17 @@ pub fn emit(inout a: Asm, in m: M) {
     } else if o == M_ST {
         mem(inout a, 137, m.a, m.b, m.n);
     } else if o == M_IMM {
-        bytes2(inout a, 72, wrapping_add(184, m.a));
-        put_u64(inout a, m.n);
+        if m.n <= ZERO_EXT_IMM_MAX {
+            // A write to a 32-bit register clears its upper 32 bits.
+            byte(inout a, wrapping_add(OPCODE_MOV_IMM, m.a));
+            put_u32(inout a, wrapping_u32(m.n));
+        } else if m.n >= SIGN_EXT_IMM_MIN {
+            bytes3(inout a, REX_W, OPCODE_MOV_SIGN_EXT_IMM, MODRM_DIRECT_RAX | m.a);
+            put_u32(inout a, wrapping_u32(m.n));
+        } else {
+            bytes2(inout a, REX_W, wrapping_add(OPCODE_MOV_IMM, m.a));
+            put_u64(inout a, m.n);
+        }
     } else if o == M_ADD_CHK {
         // add rax, rcx; jo/jb
         bytes3(inout a, 72, 1, 200);

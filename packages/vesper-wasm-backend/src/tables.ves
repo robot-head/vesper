@@ -1,11 +1,10 @@
 // Constant tables in the port: a use of a constant aggregate
 // (`$table$NAME`, src/arrays.rs) as read-only static data.
 
-use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::names::{Names};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
-use @vesper/check-data::types::{TyKind, TyMode, types_new};
-use @vesper/check-data::world::{Bounds, Known, mode_of, world_new};
-use @vesper/place-ir::{program_new};
+use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::world::{Bounds, Known, mode_of};
 use @vesper/place-ir::codes::{Lit, Op};
 use @vesper/check-data::util::{add, inc, n32, u64_at, u8_at, w};
 use self::host::{
@@ -19,10 +18,12 @@ use self::enc::{
     OP_I64_SHL, OP_I64_SHR_U, OP_I64_SUB, OP_IF, OP_LOOP, OP_RETURN, OP_SELECT, OP_I64_EQ,
     OP_UNREACHABLE, code_for
 };
-use self::ir::{FnInfo, empty_facts, ir_new};
+use self::ir::{FnInfo};
 use self::lower::{L, lowerer_new, set64};
 use self::module::{Builder, PAGE_BYTES, wide_heap};
-use self::plan::{Cx, Inst, SH_ENUM, SH_SCALAR, SH_STR, SH_STRUCT, SH_TUPLE, Syms, empty_plan};
+use self::plan::{
+    Cx, Inst, SH_ENUM, SH_SCALAR, SH_STR, SH_STRUCT, SH_TUPLE, Syms, dummy_cx, empty_plan
+};
 
 // Consts do not cross modules: src/err.ves, src/lower.ves.
 const K_UNSUPPORTED: u8 = 0;
@@ -457,46 +458,64 @@ impl L {
     pub fn find_heap_movers(inout self) {
         let name_count = self.ctx.names.len();
         self.heap_movers.reserve(name_count);
+        let mut heads = ChunkSeq::new[u64]();
+        heads.reserve(name_count);
         for _ in 0..name_count {
             self.heap_movers.push(0);
+            heads.push(0);
         }
-        let mut changed = true;
-        loop {
-            if !changed {
-                break;
+        // Reverse edges by callee symbol. Heads and links are one-based
+        // indices so the same zero sentinel works for both.
+        let mut callers = ChunkSeq::new[u32]();
+        let mut next = ChunkSeq::new[u64]();
+        let mut pending = ChunkSeq::new[u32]();
+        for fn_index in 0..self.ctx.ir.program.fn_count() {
+            let row = self.ctx.ir.program.function(fn_index);
+            let name = w(row.name);
+            if self.heap_movers.try_get(name).unwrap_or(1) != 0 {
+                continue;
             }
-            changed = false;
-            for fn_index in 0..self.ctx.ir.program.fn_count() {
-                let name = self.ctx.ir.program.function(fn_index).name;
-                if self.heap_movers.try_get(w(name)).unwrap_or(1) != 0 {
-                    continue;
-                }
-                if self.calls_heap_mover(fn_index) {
-                    let ok = self.heap_movers.try_set(w(name), 1);
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    // Whether function `fn_index` directly calls a function in `heap_movers`.
-    fn calls_heap_mover(in self, fn_index: u64) -> bool {
-        let row = self.ctx.ir.program.function(fn_index);
-        for block_index in 0..row.bc {
-            let blk = self.ctx.ir.program.block(add(row.b0, block_index));
-            for ii in 0..blk.ic {
-                let instr = self.ctx.ir.program.inst(add(blk.i0, ii));
-                if instr.op == Op::Call {
-                    let callee = n32(self.ctx.ir.word(instr.a));
-                    if self.moves_heap(callee)
-                        || self.heap_movers.try_get(w(callee)).unwrap_or(0) != 0
-                    {
-                        return true;
+            for block_index in 0..row.bc {
+                let blk = self.ctx.ir.program.block(add(row.b0, block_index));
+                for ii in 0..blk.ic {
+                    let instr = self.ctx.ir.program.inst(add(blk.i0, ii));
+                    if instr.op == Op::Call {
+                        let callee = n32(self.ctx.ir.word(instr.a));
+                        if self.moves_heap(callee) {
+                            if self.heap_movers.try_get(name).unwrap_or(1) == 0 {
+                                let marked = self.heap_movers.try_set(name, 1);
+                                pending.push(row.name);
+                            }
+                        } else if w(callee) < name_count {
+                            callers.push(row.name);
+                            next.push(u64_at(in heads, w(callee)));
+                            let linked = heads.try_set(w(callee), callers.len());
+                        }
                     }
                 }
             }
         }
-        false
+        let mut at: u64 = 0;
+        loop {
+            if at >= pending.len() {
+                break;
+            }
+            let callee = pending.try_get(at).unwrap_or(0);
+            at = inc(at);
+            let mut edge = u64_at(in heads, w(callee));
+            loop {
+                if edge == 0 {
+                    break;
+                }
+                let index = wrapping_sub(edge, 1);
+                let caller = callers.try_get(index).unwrap_or(0);
+                edge = u64_at(in next, index);
+                if self.heap_movers.try_get(w(caller)).unwrap_or(1) == 0 {
+                    let marked = self.heap_movers.try_set(w(caller), 1);
+                    pending.push(caller);
+                }
+            }
+        }
     }
 
     // Whether `callee` is a heap intrinsic that moves the heap pointer.
@@ -812,9 +831,7 @@ impl L {
             || sym_ends_with(in self.ctx.names, callee, in "stage2_heap_limit".as_bytes())
         {
             let dest = self.dest(dest_val);
-            self.cur_fn
-                .code
-                .i64_const(wrapping_i64(wrapping_mul(self.ctx.facts.max_pages, PAGE_BYTES)));
+            self.cur_fn.code.u64_const(wrapping_mul(self.ctx.facts.max_pages, PAGE_BYTES));
             self.cur_fn.code.set(dest);
             return true;
         }
@@ -942,21 +959,7 @@ impl L {
 }
 
 pub fn dummy_l(known: Known, syms: Syms) -> L eff [Fail[WErr]] {
-    let mut names = names_new();
-    let types = types_new(inout names);
-    let world = world_new(known);
-    let facts = empty_facts(0, 1, 1, 1);
-    let ir = ir_new(program_new());
-    let ctx = Cx {
-        names: names,
-        types: types,
-        world: world,
-        known: known,
-        facts: facts,
-        ir: ir,
-        syms: syms,
-    };
-    lowerer_new(ctx, empty_plan(), 0)
+    lowerer_new(dummy_cx(known, syms), empty_plan(), 0)
 }
 
 pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
@@ -967,6 +970,7 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         funcs,
         heap,
         abort,
+        may_abort,
         cps,
         tail_mark,
         env_keys,
@@ -1060,6 +1064,7 @@ pub fn rebuild_l(sink old_lowerer: L, d_mark: u64, d_perm: u64) -> (L, u64) {
         funcs: funcs,
         heap: heap,
         abort: abort,
+        may_abort: may_abort,
         cps: cps,
         tail_mark: tail_mark,
         env_keys: env_keys,

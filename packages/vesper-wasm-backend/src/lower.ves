@@ -353,6 +353,7 @@ pub struct L {
     funcs: ChunkSeq[u32],
     heap: u32,
     abort: u32,
+    may_abort: bool,
     cps: u32,
     tail_mark: u32,
     // the evidence globals, in key order (`env`)
@@ -463,7 +464,7 @@ pub fn ik_mask(scalar: u8) -> u64 {
     }
 }
 
-fn ik_min(scalar: u8) -> i64 {
+pub fn ik_min(scalar: u8) -> i64 {
     if scalar == SC_I8 {
         -128
     } else if scalar == SC_I16 {
@@ -475,7 +476,7 @@ fn ik_min(scalar: u8) -> i64 {
     }
 }
 
-fn ik_max(scalar: u8) -> i64 {
+pub fn ik_max(scalar: u8) -> i64 {
     if scalar == SC_I8 {
         127
     } else if scalar == SC_I16 {
@@ -525,6 +526,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
             seqs = true;
         }
     }
+    let may_abort = plan.may_abort();
     L {
         ctx: ctx,
         plan: plan,
@@ -532,6 +534,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         funcs: ChunkSeq::new[u32](),
         heap: heap,
         abort: abort,
+        may_abort: may_abort,
         cps: cps,
         tail_mark: tail_mark,
         env_keys: env_keys,
@@ -1057,22 +1060,23 @@ impl L {
     pub fn hfn(in self, i: u64) -> HFns {
         match self.hfns.try_get(i) {
             Option::Some(row) => row,
-            Option::None => HFns {
-                dispatch_slot: 0,
-                dispatch: 0,
-                ret: 0,
-                abort: 0,
-                body_entry: 0,
-                run: 0,
-                fx_op: 0,
-                cps_resume: NONE32,
-                frame_size: 0,
-                pending_offset: 0,
-                env_offset: 0,
-                body_offset: 0,
-                c0: 0,
-                cn: 0
-            },
+            Option::None =>
+                HFns {
+                    dispatch_slot: 0,
+                    dispatch: 0,
+                    ret: 0,
+                    abort: 0,
+                    body_entry: 0,
+                    run: 0,
+                    fx_op: 0,
+                    cps_resume: NONE32,
+                    frame_size: 0,
+                    pending_offset: 0,
+                    env_offset: 0,
+                    body_offset: 0,
+                    c0: 0,
+                    cn: 0
+                },
         }
     }
 
@@ -1315,9 +1319,12 @@ impl L {
     }
 
     // The `fields` closure of `copy_fn`.
-    fn copy_fields(inout self, inout code: Code, in field_tys: ChunkSeq[u32], base: u64) eff [
-        Fail[WErr]
-    ] {
+    fn copy_fields(
+        inout self,
+        inout code: Code,
+        in field_tys: ChunkSeq[u32],
+        base: u64
+    ) eff [Fail[WErr]] {
         let value: u32 = 0;
         let mark: u32 = 1;
         let delta: u32 = 2;
@@ -1516,9 +1523,39 @@ impl L {
             bytes.push(wrapping_u8(wrapping_shr_u64(n, wrapping_u32(wrapping_mul(k, 8))) & 255));
         }
         self.ctx.write_name(text, inout bytes);
-        let at = self.builder.data(in bytes);
+        let at = self.builder.packed_data(in bytes);
         set64(inout self.strings, text, inc(at));
         at
+    }
+
+    fn byte_string_literal(inout self, text: u32) -> u64 {
+        let limit = self.ctx.names.size(text);
+        // The seed Stage 2 (bootstrap/stage2-seed) compiles no `while`,
+        // `ChunkSeq::with_capacity` or narrow shift, so this file keeps to a
+        // `loop`, `ChunkSeq::new` and a word's shift.
+        let mut bytes = ChunkSeq::new[u8]();
+        let mut i: u64 = 0;
+        let ascii_limit: u8 = 128;
+        let continuation_mask: u8 = 63;
+        let byte_scalar_lead_mask: u8 = 3;
+        let tail_width: u32 = 6;
+        loop {
+            if i >= limit {
+                break;
+            }
+            let lead = self.ctx.names.byte(text, i);
+            i = inc(i);
+            if lead < ascii_limit {
+                bytes.push(lead);
+            } else {
+                let tail = self.ctx.names.byte(text, i);
+                let high = wrapping_shl_u64(widen_u64(lead & byte_scalar_lead_mask), tail_width);
+                bytes.push(wrapping_u8(high) | (tail & continuation_mask));
+                i = inc(i);
+            }
+        }
+        let address = self.builder.packed_data(in bytes);
+        self.literal_view(address, bytes.len())
     }
 
     // `$str_eq(a, b)`.
@@ -1809,6 +1846,9 @@ impl L {
     }
 
     fn abort_check(inout self) {
+        if !self.may_abort {
+            return;
+        }
         self.cur_fn.code.global_get(self.abort);
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.op(OP_I64_NE);
@@ -2258,9 +2298,11 @@ impl L {
         self.cur_fn.code.return_call(self.func_of(key));
     }
 
-    fn reclaim_before_tail_call(inout self, in ptys: ChunkSeq[u32], in args: ChunkSeq[u32]) eff [
-        Fail[WErr]
-    ] {
+    fn reclaim_before_tail_call(
+        inout self,
+        in ptys: ChunkSeq[u32],
+        in args: ChunkSeq[u32]
+    ) eff [Fail[WErr]] {
         if self.cur_fn.heap_mark == NONE32 {
             return;
         }
@@ -2423,6 +2465,8 @@ impl L {
                 self.cur_fn.code.u64_const(lit_addr);
                 self.cur_fn.code.call(str_eq_idx);
                 self.cur_fn.code.op(OP_I32_WRAP_I64);
+            } else if lit_kind == Lit::ByteString {
+                Fail::raise(werr(K_UNSUPPORTED, U_GENERIC_OPERATION, lit_kind));
             } else if self.is_u128(ty) {
                 self.wide_lit_eq(val, lo, hi);
             } else {
@@ -2646,6 +2690,11 @@ impl L {
                 let dest = self.dest(dest_val);
                 self.cur_fn.code.u64_const(value);
                 self.cur_fn.code.set(dest);
+            } else if lit_kind == Lit::ByteString {
+                let value = self.byte_string_literal(n32(lo));
+                let dest = self.dest(dest_val);
+                self.cur_fn.code.u64_const(value);
+                self.cur_fn.code.set(dest);
             } else if self.is_u128(ty) {
                 self.wide_const(dest_val, lo, hi);
             } else {
@@ -2769,19 +2818,12 @@ impl L {
                 return;
             }
             let scalar = self.scalar_of(operand_ty);
+            let from_float = scalar == SC_F32 || scalar == SC_F64;
             let dest = self.dest(dest_val);
             if self.is_op(op_sym, "!") && scalar == SC_BOOL {
                 self.cur_fn.code.get(operand);
                 self.cur_fn.code.op(OP_I64_EQZ);
                 self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
-            } else if self.is_op(op_sym, "!") && is_int(scalar) {
-                self.cur_fn.code.get(operand);
-                if ik_unsigned(scalar) {
-                    self.cur_fn.code.u64_const(ik_mask(scalar));
-                } else {
-                    self.cur_fn.code.i64_const(-1);
-                }
-                self.cur_fn.code.op(OP_I64_XOR);
             } else if self.is_op(op_sym, "-") && scalar == SC_F64 {
                 self.cur_fn.code.get(operand);
                 self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
@@ -2810,6 +2852,21 @@ impl L {
             } else if self.float_unary(op_sym, operand, scalar, ty) {
                 // a float conversion or bit reinterpretation: the value on
                 // the stack.
+            } else if self.has_prefix(op_sym, "saturating$")
+                || (from_float
+                    && self.has_prefix(op_sym, "saturating_")
+                    && is_int(self.scalar_of(ty)))
+            {
+                let to = self.scalar_of(ty);
+                let (word, from) = if from_float {
+                    let word = self.local();
+                    self.float_trunc_sat(operand, scalar, ik_signed(to));
+                    self.cur_fn.code.set(word);
+                    (word, if ik_signed(to) { SC_I64 } else { SC_U64 })
+                } else {
+                    (operand, scalar)
+                };
+                self.clamp_integer_word(word, from, to);
             } else if self.conversion(op_sym, operand, scalar, ty) {
                 // `widen_k`, `narrow_k` or `wrapping_k`: the value on the
                 // stack.
@@ -3037,6 +3094,40 @@ impl L {
             self.set_value(dest_val, block);
         } else {
             Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 200));
+        }
+    }
+
+    // Push a clamped word. The signed lower comparison and the upper
+    // comparison both use the original value in its source representation.
+    fn clamp_integer_word(inout self, word: u32, from: u8, to: u8) {
+        self.cur_fn.code.get(word);
+        if ik_signed(from) && (ik_unsigned(to) || ik_bits(from) > ik_bits(to)) {
+            let min = if ik_signed(to) { ik_min(to) } else { 0 };
+            self.cur_fn.code.i64_const(min);
+            self.cur_fn.code.get(word);
+            self.cur_fn.code.i64_const(min);
+            self.cur_fn.code.op(OP_I64_GE_S);
+            self.cur_fn.code.op(OP_SELECT);
+        }
+        if ik_bits(from) > ik_bits(to)
+            || (ik_bits(from) == ik_bits(to) && ik_unsigned(from) && ik_signed(to))
+        {
+            let max = if ik_signed(to) {
+                wrapping_u64(ik_max(to))
+            } else {
+                ik_mask(to)
+            };
+            self.cur_fn.code.u64_const(max);
+            self.cur_fn.code.get(word);
+            self.cur_fn.code.u64_const(max);
+            self.cur_fn.code.op(
+                if ik_signed(from) {
+                    OP_I64_LE_S
+                } else {
+                    OP_I64_LE_U
+                }
+            );
+            self.cur_fn.code.op(OP_SELECT);
         }
     }
 
@@ -3656,9 +3747,13 @@ impl L {
     // A call of a StdEnv or StdFs function: its shim (src/host.ves) on the
     // argument words, with handles, `FsMeta` and `Option` results built
     // here.
-    fn host_call(inout self, dest_val: u64, ename: u32, opname: u32, operands: u64) eff [
-        Fail[WErr]
-    ] {
+    fn host_call(
+        inout self,
+        dest_val: u64,
+        ename: u32,
+        opname: u32,
+        operands: u64
+    ) eff [Fail[WErr]] {
         let decl_id = self.ctx.facts.decl_of(ename);
         if decl_id == 0 {
             Fail::raise(werr(K_UNSUPPORTED, U_EXTERNAL_FUNCTION, 243));
@@ -4425,6 +4520,32 @@ impl L {
         if !is_int(lhs_scalar) || !is_int(rhs_scalar) {
             Fail::raise(werr_syms(K_UNSUPPORTED, U_OPERATION, 252, self.cur_fn.inst.base, op_sym));
         }
+        if self.is_op(op_sym, "<<%") || self.is_op(op_sym, ">>%") {
+            let wasm_op = if self.is_op(op_sym, "<<%") {
+                OP_I64_SHL
+            } else if ik_unsigned(lhs_scalar) {
+                OP_I64_SHR_U
+            } else {
+                OP_I64_SHR_S
+            };
+            self.cur_fn.code.get(lhs);
+            self.cur_fn.code.get(rhs);
+            self.cur_fn.code.u64_const(wrapping_sub(ik_bits(lhs_scalar), 1));
+            self.cur_fn.code.op(OP_I64_AND);
+            self.cur_fn.code.op(wasm_op);
+            if ik_unsigned(lhs_scalar) {
+                self.cur_fn.code.u64_const(ik_mask(lhs_scalar));
+                self.cur_fn.code.op(OP_I64_AND);
+            } else if ik_bits(lhs_scalar) < 64 {
+                let shift = wrapping_sub(64, ik_bits(lhs_scalar));
+                self.cur_fn.code.u64_const(shift);
+                self.cur_fn.code.op(OP_I64_SHL);
+                self.cur_fn.code.u64_const(shift);
+                self.cur_fn.code.op(OP_I64_SHR_S);
+            }
+            self.cur_fn.code.set(result);
+            return result;
+        }
         let kind = if ik_unsigned(lhs_scalar) {
             lhs_scalar
         } else {
@@ -4470,6 +4591,41 @@ impl L {
                 self.cur_fn.code.u64_const(shift);
                 self.cur_fn.code.op(OP_I64_SHR_S);
             }
+        } else if self.is_op(op_sym, "+|") || self.is_op(op_sym, "-|") || self.is_op(op_sym, "*|") {
+            let wasm_op = if self.is_op(op_sym, "+|") {
+                OP_I64_ADD
+            } else if self.is_op(op_sym, "-|") {
+                OP_I64_SUB
+            } else {
+                OP_I64_MUL
+            };
+            self.arithmetic_overflow_flag(wasm_op, kind, lhs, rhs);
+            self.cur_fn.code.open_result(OP_IF, vt(VT_I64));
+            if signed {
+                self.cur_fn.code.i64_const(ik_min(kind));
+                self.cur_fn.code.i64_const(ik_max(kind));
+                self.cur_fn.code.get(lhs);
+                if wasm_op == OP_I64_MUL {
+                    self.cur_fn.code.get(rhs);
+                    self.cur_fn.code.op(OP_I64_XOR);
+                }
+                self.cur_fn.code.i64_const(0);
+                self.cur_fn.code.op(OP_I64_LT_S);
+                self.cur_fn.code.op(OP_SELECT);
+            } else {
+                self.cur_fn.code.u64_const(
+                    if wasm_op == OP_I64_SUB {
+                        0
+                    } else {
+                        ik_mask(kind)
+                    }
+                );
+            }
+            self.cur_fn.code.op(OP_ELSE);
+            self.cur_fn.code.get(lhs);
+            self.cur_fn.code.get(rhs);
+            self.cur_fn.code.op(wasm_op);
+            self.cur_fn.code.op(OP_END);
         } else if self.is_op(op_sym, "+") || self.is_op(op_sym, "-") || self.is_op(op_sym, "*") {
             self.overflow_check(op_sym, kind, lhs, rhs);
             let wasm_op = if self.is_op(op_sym, "+") {
@@ -4609,9 +4765,29 @@ impl L {
     }
 
     fn overflow_check(inout self, op_sym: u32, kind: u8, lhs: u32, rhs: u32) eff [Fail[WErr]] {
-        let add_ = self.is_op(op_sym, "+");
-        let sub_ = self.is_op(op_sym, "-");
-        let mul_ = self.is_op(op_sym, "*");
+        let wasm_op = if self.is_op(op_sym, "+") {
+            OP_I64_ADD
+        } else if self.is_op(op_sym, "-") {
+            OP_I64_SUB
+        } else {
+            OP_I64_MUL
+        };
+        self.arithmetic_overflow_flag(wasm_op, kind, lhs, rhs);
+        self.cur_fn.code.open(OP_IF);
+        self.raise_overflow();
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn arithmetic_overflow_flag(
+        inout self,
+        wasm_op: u8,
+        kind: u8,
+        lhs: u32,
+        rhs: u32
+    ) eff [Fail[WErr]] {
+        let add_ = wasm_op == OP_I64_ADD;
+        let sub_ = wasm_op == OP_I64_SUB;
+        let mul_ = wasm_op == OP_I64_MUL;
         if (add_ || mul_) && (kind == SC_U8 || kind == SC_U16 || kind == SC_U32) {
             self.cur_fn.code.get(lhs);
             self.cur_fn.code.get(rhs);
@@ -4708,9 +4884,6 @@ impl L {
         } else {
             Fail::raise(werr(K_INVALID, 0, 254));
         }
-        self.cur_fn.code.open(OP_IF);
-        self.raise_overflow();
-        self.cur_fn.code.op(OP_END);
     }
 
     // ----- sequences, slices and strings (#1506) ---------------------------
@@ -5151,9 +5324,14 @@ impl L {
     }
 
     // Append the `n` elements at `src` to the receiver buffer `buf`.
-    fn append_elems(inout self, args_at: u64, buf: u32, src: u32, n: u32, stride: u64) eff [
-        Fail[WErr]
-    ] {
+    fn append_elems(
+        inout self,
+        args_at: u64,
+        buf: u32,
+        src: u32,
+        n: u32,
+        stride: u64
+    ) eff [Fail[WErr]] {
         let buf_ty = self.seq_ty(args_at, 0);
         let (buf_addr, len) = self.parts(buf, buf_ty);
         let need = self.add_locals(len, n);
@@ -5556,9 +5734,15 @@ impl L {
 
     // `read_u32_le`, `try_write_u64_be` and the other fixed-width accesses
     // of a byte sequence or slice (`Wide`, variant `k` of `seq_code`).
-    fn wide(inout self, args_at: u64, k: u64, recv: u32, recv_ty: u32, ty: u32, dest_val: u64) eff [
-        Fail[WErr]
-    ] {
+    fn wide(
+        inout self,
+        args_at: u64,
+        k: u64,
+        recv: u32,
+        recv_ty: u32,
+        ty: u32,
+        dest_val: u64
+    ) eff [Fail[WErr]] {
         let bytes = wide_bytes(k);
         let big = (k & 4) != 0;
         let write = (k & 2) != 0;
