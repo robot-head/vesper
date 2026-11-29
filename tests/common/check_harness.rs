@@ -266,15 +266,13 @@ const MAX_LOAD_WORKERS: usize = 8;
 const LOAD_STACK_BYTES: usize = 256 << 20;
 
 /// Free memory a loader thread waits for before it starts another
-/// program while another is loading. The large packages
-/// (`packages/vesper-cli`, `packages/vesper-driver-passes`,
-/// `crates/vesper-hybrid/modules/driver`) each take 1-3 GiB while they
-/// check. Four loaders at once peaked at 13 GiB and a Claude cloud
-/// session (4 CPUs, 15.7 GiB) killed `self_host_native_walk_body`
-/// during the load (#3046); with this gate that test peaks at 8.0 GiB
-/// there (9.7 GiB at 8 GiB of headroom), 205 s against 186 s ungated
-/// without vesper-tempest. On a machine with 10 GiB to spare it never
-/// waits.
+/// program while another is loading. Large packages take 1-3 GiB each
+/// while they check: before [`RUST_CHECKER_REJECTS`], four loaders at
+/// once peaked at 13 GiB and a Claude cloud session (4 CPUs, 15.7 GiB)
+/// killed `self_host_native_walk_body` during the load; this gate alone
+/// brought that test to 8.0 GiB there (9.7 GiB at 8 GiB of headroom).
+/// It keeps the next large package from doing the same (#3046). On a
+/// machine with 10 GiB to spare it never waits.
 const LOAD_HEADROOM_BYTES: u64 = 10 << 30;
 
 /// How often a waiting loader thread looks at free memory again.
