@@ -6294,6 +6294,91 @@ fn vesper_inout_result_calls_match() {
     });
 }
 
+/// A `Fail::raise` whose `Never` result stands in a struct-typed `if`
+/// (#2962, prism's `decoder_core_new`): one branch raises, the other
+/// builds the struct, which holds sequences and is returned through the
+/// result pointer.
+const RAISE_PRODUCT: &str = "
+copy enum Error {
+    InvalidLimits,
+    Other
+}
+copy struct Limits {
+    head: u64,
+    body: u64,
+    most: u64
+}
+struct Head {
+    method: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    length: u64,
+    close: bool
+}
+struct Core {
+    limits: Limits,
+    scan: u64,
+    ended: bool,
+    head: Head
+}
+fn empty_head() -> Head {
+    Head { method: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64](), length: 0, close: false }
+}
+fn core_new(limits: Limits) -> Core eff [Fail[Error]] {
+    let sum = wrapping_add(limits.head, limits.body);
+    if limits.head < 4 || sum < limits.head || sum > limits.most {
+        Fail::raise(Error::InvalidLimits)
+    } else {
+        Core { limits: limits, scan: 0, ended: false, head: empty_head() }
+    }
+}
+fn scan_of(limits: Limits) -> u64 eff [Fail[Error]] {
+    let c = core_new(limits);
+    wrapping_add(c.scan, c.head.length)
+}
+fn main() -> u64 {
+    let good = handle Fail[Error] in {
+        scan_of(Limits { head: 8, body: 8, most: 64 })
+    } with {
+        return v => v,
+        raise(_e, _) => 7,
+    };
+    let bad = handle Fail[Error] in {
+        scan_of(Limits { head: 1, body: 8, most: 64 })
+    } with {
+        return v => v,
+        raise(_e, _) => 7,
+    };
+    wrapping_add(good, bad)
+}
+";
+
+/// `core_new` and `empty_head` at both optimizer settings.
+const MIN_RAISE_PRODUCT_EMITTED: u64 = 4;
+
+#[test]
+fn vesper_raise_in_struct_results_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(RAISE_PRODUCT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("raise_product", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "raise_product: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_RAISE_PRODUCT_EMITTED,
+            "only {emitted} raise-in-struct functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The emissions from Vesper `INOUT_RESULTS` must reach over both builds:
 /// 58, against 34 with none of these calls planned (before `bin_sum`'s
 /// functions, which bring 54 without `ZEROED_CALL`). `use_all`,
