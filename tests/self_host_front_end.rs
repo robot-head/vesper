@@ -279,6 +279,14 @@ fn edge_cases_and_typed_errors() {
                 "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
                 Expect::Seed,
             ),
+            (r"fn f() { 'λ'; b'\xFF'; '\u{1F642}'; b'\'' }", Expect::Seed),
+            ("fn f() { 'ab'; }", Expect::LexError(9)),
+            ("fn f() { b'λ'; }", Expect::LexError(9)),
+            (r"fn f() { b'\u{65}'; }", Expect::LexError(9)),
+            (
+                "fn f() { 0xff_u8; -128i8; 1u128; 3isize; 1f32; 1.5e-2f64; }",
+                Expect::Seed,
+            ),
             // Longest-match numbers: floats, exponents, radices and separators.
             ("fn f() -> f64 { 1.5e3 + 2e-4 + 3.25E+2 }", Expect::Seed),
             ("fn f() -> f64 { 1_000.5_00e-0_3 }", Expect::Seed),
@@ -298,6 +306,10 @@ fn edge_cases_and_typed_errors() {
             ),
             (
                 "fn f(x: Option[u64]) { while let Some(x) = x { sink_it(x); } }",
+                Expect::Seed,
+            ),
+            (
+                "fn f(x: Option[u64]) -> u64 { let mut Some(y): Option[u64] = x else { return 0; }; y }",
                 Expect::Seed,
             ),
             (
