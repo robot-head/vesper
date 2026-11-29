@@ -294,6 +294,13 @@ pub const COMPILER_PACKAGES: &[(&str, &str, &str, &str, CompilerExecCheck)] = &[
         CompilerExecCheck::NonZero,
     ),
     (
+        "check-diagnostics",
+        "@vesper/check-diagnostics",
+        "packages/vesper-check-diagnostics",
+        "checked_diagnostics(in \"\").len()",
+        CompilerExecCheck::NonZero,
+    ),
+    (
         "preludes",
         "@vesper/preludes",
         "packages/vesper-preludes",
@@ -514,6 +521,10 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 /// [`STAGE2_CRANELIFT_PACKAGES`] and [`STAGE2_PACKAGE_GAPS`], with where they
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "vesper-tour",
+        "the language tour's engine, built by stage A as a bare core module and run under Wasmtime with no imports (tests/tour.rs, #2978)",
+    ),
     (
         "vesper-compiler",
         "Stage 1 front end, checked as one unit; bootstrap/stage1.lock under the seed C runner (tests/seed_runner.rs)",
