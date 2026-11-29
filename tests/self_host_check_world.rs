@@ -52,11 +52,13 @@ fn vesper_input(source: &str) -> Option<Vec<u8>> {
     Some(words[1..].iter().flat_map(|w| w.to_le_bytes()).collect())
 }
 
-/// The Rust stream over `World::collect`'s world of the parsed module (no
-/// expression types or inferred results yet).
+/// The Rust stream over `World::collect`'s world of the module the checker
+/// collects (the parsed one, with the Beacon prelude when it asks for it;
+/// no expression types or inferred results yet).
 fn rust_input(module: &vesper::ast::Module) -> Vec<u8> {
-    let (world, _) = World::collect(module);
-    collected_exprs_input(&world, module)
+    let beacon = vesper::trace_effects::with_prelude(module);
+    let (world, _) = World::collect(beacon.module());
+    collected_exprs_input(&world, beacon.module())
 }
 
 /// The names table of a stream.
@@ -141,6 +143,10 @@ fn small_sources_match_rust() {
         "enum K { Hash, Lru } fn n(k: K) -> u64 { match k { K::Hash => 1, K::Lru => 2 } }",
         // An escape outside a string literal spells nothing.
         "// a \\u0045q:: escape\nfn p() -> u64 { 1 }",
+        // The Beacon prelude's declarations come first, at their own spans.
+        "fn t() -> u64 eff [Trace] { let s = Trace::start_span(1, \"t\"); Trace::emit_ok(s, 0); 1 }",
+        // A module declaring a prelude name keeps its own.
+        "struct SpanContext { id: u64 } fn u(c: SpanContext) -> u64 { c.id }",
         // A closure, with the names its body may capture.
         "fn q(y: u64) -> u64 { let f = |x: u64| { let z = x; z + y }; f(2) }",
     ];
@@ -161,6 +167,8 @@ fn elaborated_sources_decline() {
         // An escape spells a path call's needle in a decoded literal.
         "fn g() -> u64 { let s = \"\\u0045q::eq\"; 1 }",
         "fn h() -> u64 { let s = \"\\u004frdering\"; 1 }",
+        // The Beacon prelude's `Telemetrable` trait.
+        "fn r(x: u64) -> u64 eff [Trace] { Telemetrable::attr(x); 1 }",
     ];
     for source in sources {
         assert_eq!(vesper_input(source), None, "{source}");
@@ -168,9 +176,9 @@ fn elaborated_sources_decline() {
 }
 
 /// The corpus files the package declines (the checker elaborates them
-/// first): bounded generics, traits and conformances, `dyn`, the trace and
-/// tensor preludes.
-const MAX_DECLINED: usize = 22;
+/// first): bounded generics, traits and conformances, `dyn`, the
+/// `Telemetrable` trait and the tensor prelude.
+const MAX_DECLINED: usize = 20;
 
 #[test]
 fn typing_input_matches_rust() {
@@ -203,7 +211,7 @@ fn typing_input_matches_rust() {
 /// The functions core typing checks over the Vesper input. The Rust input
 /// of the checked world checks more: it carries the inferred results and
 /// handler effects.
-const MIN_CHECKED: usize = 950;
+const MIN_CHECKED: usize = 956;
 
 #[test]
 fn typing_over_vesper_input_matches_rust() {
