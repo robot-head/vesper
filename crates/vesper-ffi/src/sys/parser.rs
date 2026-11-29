@@ -83,6 +83,43 @@ fn lex_number(bytes: &[u8], start: usize) -> Result<(u64, usize), Error> {
     }
     Ok((value, at))
 }
+fn manifest_escape(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let code = *bytes.get(start)?;
+    let next = start + 1;
+    let simple = match code {
+        b'"' | b'\'' | b'\\' => u32::from(code),
+        b'0' => 0,
+        b'n' => u32::from(b'\n'),
+        b'r' => u32::from(b'\r'),
+        b't' => u32::from(b'\t'),
+        b'x' | b'u' => {
+            let (digits, end) = if code == b'x' {
+                (bytes.get(next..next + 2)?, next + 2)
+            } else {
+                if bytes.get(next) != Some(&b'{') {
+                    return None;
+                }
+                let first = next + 1;
+                let width = bytes
+                    .get(first..)?
+                    .iter()
+                    .take(7)
+                    .position(|byte| *byte == b'}')?;
+                if width == 0 {
+                    return None;
+                }
+                (bytes.get(first..first + width)?, first + width + 1)
+            };
+            let scalar = digits.iter().try_fold(0, |value, byte| {
+                Some(value * 16 + char::from(*byte).to_digit(16)?)
+            })?;
+            return char::from_u32(scalar).map(|_| (scalar, end));
+        }
+        _ => return None,
+    };
+    Some((simple, next))
+}
+
 fn lex(source: &str, limits: Limits) -> Result<Vec<Token>, Error> {
     if source.len() > limits.source_bytes {
         return Err(Error::new(
@@ -143,26 +180,21 @@ fn lex(source: &str, limits: Limits) -> Result<Vec<Token>, Error> {
                         closed = true;
                         break;
                     }
-                    let c = if bytes[at] == b'\\' {
-                        at += 1;
-                        match bytes.get(at) {
-                            Some(b'"') => b'"',
-                            Some(b'\\') => b'\\',
-                            _ => {
-                                return Err(Error::new(
-                                    ErrorKind::Syntax,
-                                    start..at,
-                                    "only quote/backslash string escapes are supported",
-                                ));
-                            }
-                        }
+                    let (scalar, next) = if bytes[at] == b'\\' {
+                        manifest_escape(bytes, at + 1).ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::Syntax,
+                                start..at + 1,
+                                "invalid manifest string escape",
+                            )
+                        })?
                     } else {
-                        bytes[at]
+                        (u32::from(bytes[at]), at + 1)
                     };
-                    if !(0x20..=0x7e).contains(&c) {
+                    if !(0x20..=0x7e).contains(&scalar) {
                         return Err(Error::new(
                             ErrorKind::Syntax,
-                            start..at + 1,
+                            start..next,
                             "manifest strings must be printable ASCII",
                         ));
                     }
@@ -173,8 +205,8 @@ fn lex(source: &str, limits: Limits) -> Result<Vec<Token>, Error> {
                             "string byte budget exceeded",
                         ));
                     }
-                    s.push(c as char);
-                    at += 1;
+                    s.push(char::from_u32(scalar).expect("checked ASCII"));
+                    at = next;
                 }
                 if !closed {
                     return Err(Error::new(
@@ -194,7 +226,7 @@ fn lex(source: &str, limits: Limits) -> Result<Vec<Token>, Error> {
                 TokenKind::Ellipsis
             }
             c @ (b'{' | b'}' | b'(' | b')' | b'[' | b']' | b',' | b';' | b':' | b'=' | b'#'
-            | b'-') => {
+            | b'-' | b'@') => {
                 at += 1;
                 TokenKind::Punct(c)
             }
@@ -516,7 +548,7 @@ impl Parser {
             let field = self.word()?;
             self.expect(b':')?;
             let ty = self.wire_field_type()?;
-            fields.push(crate::Field::new(field, ty));
+            fields.push((field, ty));
             if !self.eat(b',') {
                 self.expect(b'}')?;
                 break;
@@ -526,35 +558,38 @@ impl Parser {
             return Err(self.error(ErrorKind::Type, "empty wire struct is unsupported"));
         }
         unique(
-            fields.iter().map(|f| f.name.as_str()),
+            fields.iter().map(|(name, _)| name.as_str()),
             "duplicate wire struct field",
         )?;
         Ok(RawWireStruct {
-            declaration: crate::Declaration::new(name, fields),
+            name,
+            fields,
             span: start..self.tokens[self.at.saturating_sub(1)].span.end,
         })
     }
-    fn wire_field_type(&mut self) -> Result<crate::WireType, Error> {
+    fn wire_field_type(&mut self) -> Result<RawWireType, Error> {
         use crate::{Endian, Integer, WireType};
         let name = self.word()?;
         if name == "ByteArray" || name == "ZeroPad" {
             self.expect(b'[')?;
+            let padding = name == "ZeroPad";
+            if matches!(self.token().kind, TokenKind::Word(_)) {
+                let span = self.token().span.clone();
+                let name = self.word()?;
+                self.expect(b']')?;
+                return Ok(RawWireType::NamedLength {
+                    name,
+                    padding,
+                    span,
+                });
+            }
             let n = self.number()?;
             self.expect(b']')?;
-            let n = usize::try_from(n)
-                .ok()
-                .filter(|n| *n > 0 && *n <= MAX_WIRE_STRUCT_BYTES)
-                .ok_or_else(|| {
-                    self.error(
-                        ErrorKind::Limit,
-                        "byte array length must be 1..=1048576 bytes",
-                    )
-                })?;
-            return Ok(if name == "ByteArray" {
-                WireType::ByteArray(n)
-            } else {
-                WireType::ZeroPad(n)
-            });
+            return Ok(RawWireType::Fixed(wire_array_type(
+                i128::from(n),
+                padding,
+                self.token().span.clone(),
+            )?));
         }
         let (base, endian) = if let Some(b) = name.strip_suffix("be") {
             (b, Endian::Big)
@@ -577,11 +612,11 @@ impl Parser {
                 ));
             }
             let bits = u16::from(s.bits());
-            return Ok(WireType::Integer(if s.signed() {
+            return Ok(RawWireType::Fixed(WireType::Integer(if s.signed() {
                 Integer::signed(bits, endian)
             } else {
                 Integer::unsigned(bits, endian)
-            }));
+            })));
         }
         if matches!(
             name.as_str(),
@@ -603,26 +638,75 @@ impl Parser {
                 "wire struct fields must admit every bit pattern: fixed-width integers, ByteArray[N], ZeroPad[N] or wire structs",
             ));
         }
-        Ok(WireType::Struct(name))
+        Ok(RawWireType::Fixed(WireType::Struct(name)))
     }
-    /// `#[link_name = "symbol"]` before a `fn`: the C symbol it imports.
+    /// `@link_name("symbol")` before a `fn`: the C symbol it imports.
     fn link_attribute(&mut self) -> Result<String, Error> {
-        self.expect(b'#')?;
-        self.expect(b'[')?;
-        self.keyword("link_name")?;
-        self.expect(b'=')?;
+        let close = if self.eat(b'@') {
+            self.keyword("link_name")?;
+            self.expect(b'(')?;
+            b')'
+        } else {
+            self.expect(b'#')?;
+            self.expect(b'[')?;
+            self.keyword("link_name")?;
+            self.expect(b'=')?;
+            b']'
+        };
         let symbol = self.text()?;
-        self.expect(b']')?;
+        self.expect(close)?;
         if !c_identifier(&symbol) {
             return Err(self.error(ErrorKind::Syntax, "link_name must be a C identifier"));
         }
-        if !self.is_word("fn") {
-            return Err(self.error(
-                ErrorKind::Syntax,
-                "#[link_name] applies to the `fn` that follows it",
-            ));
-        }
         Ok(symbol)
+    }
+
+    fn cfg_attribute(&mut self, target: Target) -> Result<bool, Error> {
+        self.expect(b'@')?;
+        self.keyword("cfg")?;
+        self.expect(b'(')?;
+        let mut os = None;
+        let mut arch = None;
+        loop {
+            let key = self.word()?;
+            self.expect(b'=')?;
+            let value = self.text()?;
+            let (condition, matches) = match key.as_str() {
+                "os" => {
+                    let matches = match value.as_str() {
+                        "linux" => matches!(target, Target::LinuxX86_64 | Target::LinuxAarch64),
+                        "macos" => target == Target::DarwinAarch64,
+                        "windows" => target == Target::WindowsX86_64,
+                        _ => {
+                            return Err(
+                                self.error(ErrorKind::Target, "unknown @cfg operating system")
+                            );
+                        }
+                    };
+                    (&mut os, matches)
+                }
+                "arch" => {
+                    let matches = match value.as_str() {
+                        "x86_64" => matches!(target, Target::LinuxX86_64 | Target::WindowsX86_64),
+                        "aarch64" => matches!(target, Target::LinuxAarch64 | Target::DarwinAarch64),
+                        _ => return Err(self.error(ErrorKind::Target, "unknown @cfg architecture")),
+                    };
+                    (&mut arch, matches)
+                }
+                _ => return Err(self.error(ErrorKind::Syntax, "@cfg accepts os and arch")),
+            };
+            if condition.replace(matches).is_some() {
+                return Err(self.error(ErrorKind::Duplicate, "duplicate @cfg option"));
+            }
+            if self.eat(b')') {
+                break;
+            }
+            self.expect(b',')?;
+            if self.eat(b')') {
+                break;
+            }
+        }
+        Ok(os.unwrap_or(true) && arch.unwrap_or(true))
     }
     /// `fn symbol(..) -> ForeignVal[T];`, or with `keyword` "callback",
     /// `callback Name(..) -> ForeignVal[T];`: the signature of a C
@@ -820,6 +904,28 @@ impl Parser {
             parameters.iter().map(|(n, _)| n.as_str()),
             "duplicate parameter",
         )?;
+        let (result, errno, length) = if keyword == "fn" && self.peek_punct(0) == Some(b';') {
+            (RawType::Name("Unit".into()), false, None)
+        } else {
+            self.foreign_result(keyword == "callback")?
+        };
+        self.expect(b';')?;
+        Ok(RawFunction {
+            symbol,
+            parameters,
+            result,
+            errno,
+            variadic,
+            length,
+            link_name: None,
+            indirect: keyword == "callback",
+        })
+    }
+
+    fn foreign_result(
+        &mut self,
+        is_callback: bool,
+    ) -> Result<(RawType, bool, Option<String>), Error> {
         if self.bump() != TokenKind::Arrow {
             return Err(self.error(
                 ErrorKind::Syntax,
@@ -842,7 +948,7 @@ impl Parser {
             }
             self.expect(b']')?;
             if name == "CStr" && length.is_none() {
-                if keyword == "callback" {
+                if is_callback {
                     return Err(self.error(
                         ErrorKind::Unsupported,
                         "a callback cannot return a C string: nothing would own or free it",
@@ -850,7 +956,7 @@ impl Parser {
                 }
                 RawType::OptionCStr
             } else if name == "CWStr" && length.is_none() {
-                if keyword == "callback" {
+                if is_callback {
                     return Err(self.error(
                         ErrorKind::Unsupported,
                         "a callback cannot return a wide C string: nothing would own or free it",
@@ -877,17 +983,7 @@ impl Parser {
         } else {
             false
         };
-        self.expect(b';')?;
-        Ok(RawFunction {
-            symbol,
-            parameters,
-            result,
-            errno,
-            variadic,
-            length,
-            link_name: None,
-            indirect: keyword == "callback",
-        })
+        Ok((result, errno, length))
     }
     /// The type after `nocapture <access> name:`: a slice, a single pointee,
     /// or an explicitly nullable `Option[...]` of either.
@@ -1017,11 +1113,43 @@ impl Parser {
     }
 }
 struct RawWireStruct {
-    declaration: crate::Declaration,
+    name: String,
+    fields: Vec<(String, RawWireType)>,
     span: Range<usize>,
 }
+enum RawWireType {
+    Fixed(crate::WireType),
+    NamedLength {
+        name: String,
+        padding: bool,
+        span: Range<usize>,
+    },
+}
+
 /// Largest accepted wire struct pointee, and largest byte array field.
 const MAX_WIRE_STRUCT_BYTES: usize = 1 << 20;
+
+fn wire_array_type(
+    length: i128,
+    padding: bool,
+    span: Range<usize>,
+) -> Result<crate::WireType, Error> {
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|length| (1..=MAX_WIRE_STRUCT_BYTES).contains(length))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Limit,
+                span,
+                format!("byte array length must be 1..={MAX_WIRE_STRUCT_BYTES} bytes"),
+            )
+        })?;
+    Ok(if padding {
+        crate::WireType::ZeroPad(length)
+    } else {
+        crate::WireType::ByteArray(length)
+    })
+}
 #[derive(Clone)]
 enum RawType {
     Name(String),
@@ -1101,7 +1229,7 @@ fn in_place_scalar(s: Scalar) -> bool {
         Scalar::U8 | Scalar::U32 | Scalar::U64 | Scalar::I64 | Scalar::Usize
     )
 }
-/// A C identifier: what `#[link_name]` may name.
+/// A C identifier: what `@link_name` may name.
 fn c_identifier(n: &str) -> bool {
     n.as_bytes()
         .first()
@@ -1415,35 +1543,57 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
     let mut extern_types: Vec<ExternTypeDescriptor> = vec![];
     let mut consts = vec![];
     while !p.eat(b'}') {
+        let mut active = true;
+        let mut link_name = None;
+        while matches!(p.peek_punct(0), Some(b'#' | b'@')) {
+            if p.peek_punct(0) == Some(b'@') && p.peek_word(1) == Some("cfg") {
+                active &= p.cfg_attribute(target)?;
+            } else if link_name.replace(p.link_attribute()?).is_some() {
+                return Err(p.error(ErrorKind::Duplicate, "duplicate link_name attribute"));
+            }
+        }
+        if link_name.is_some() && !p.is_word("fn") {
+            return Err(p.error(
+                ErrorKind::Syntax,
+                "link_name applies to the `fn` that follows it",
+            ));
+        }
         if p.is_word("wire") {
-            if raw_structs.len() >= limits.wire_structs {
+            if active && raw_structs.len() >= limits.wire_structs {
                 return Err(p.error(ErrorKind::Limit, "wire struct declaration budget exceeded"));
             }
-            raw_structs.push(p.wire_struct()?);
+            let declaration = p.wire_struct()?;
+            if active {
+                raw_structs.push(declaration);
+            }
         } else if p.is_word("enum") {
-            if enums.len() >= limits.enums {
+            if active && enums.len() >= limits.enums {
                 return Err(p.error(ErrorKind::Limit, "enum declaration budget exceeded"));
             }
-            enums.push(p.enumeration()?);
+            let declaration = p.enumeration()?;
+            if active {
+                enums.push(declaration);
+            }
         } else if p.is_word("const") {
-            if consts.len() >= limits.variants {
+            if active && consts.len() >= limits.variants {
                 return Err(p.error(ErrorKind::Limit, "constant declaration budget exceeded"));
             }
-            consts.push(p.constant()?);
+            let declaration = p.constant()?;
+            if active {
+                consts.push(declaration);
+            }
         } else if (p.is_word("linear") || p.is_word("affine")) && p.peek_word(1) == Some("extern") {
-            if extern_types.len() >= limits.enums {
+            if active && extern_types.len() >= limits.enums {
                 return Err(p.error(ErrorKind::Limit, "extern type declaration budget exceeded"));
             }
-            extern_types.push(p.extern_type()?);
-        } else if p.is_word("fn") || p.is_word("callback") || p.peek_punct(0) == Some(b'#') {
-            if raw_functions.len() >= limits.functions {
+            let declaration = p.extern_type()?;
+            if active {
+                extern_types.push(declaration);
+            }
+        } else if p.is_word("fn") || p.is_word("callback") {
+            if active && raw_functions.len() >= limits.functions {
                 return Err(p.error(ErrorKind::Limit, "function declaration budget exceeded"));
             }
-            let link_name = if p.peek_punct(0) == Some(b'#') {
-                Some(p.link_attribute()?)
-            } else {
-                None
-            };
             let keyword = if p.is_word("callback") {
                 "callback"
             } else {
@@ -1454,7 +1604,9 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
             if f.indirect && f.variadic.is_some() {
                 return Err(p.error(ErrorKind::Unsupported, "a callback type cannot be variadic"));
             }
-            raw_functions.push(f);
+            if active {
+                raw_functions.push(f);
+            }
         } else {
             return Err(p.error(
                 ErrorKind::Unsupported,
@@ -1506,7 +1658,7 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
     extern_types.sort_by(|a, b| a.name.cmp(&b.name));
     for t in &extern_types {
         if enums.iter().any(|e| e.name() == t.name())
-            || raw_structs.iter().any(|w| w.declaration.name == t.name())
+            || raw_structs.iter().any(|w| w.name == t.name())
         {
             return Err(Error::new(
                 ErrorKind::Duplicate,
@@ -1518,7 +1670,7 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
             ));
         }
     }
-    let wire_structs = compile_wire_structs(raw_structs, &enums)?;
+    let wire_structs = compile_wire_structs(raw_structs, &enums, &consts)?;
     let mut functions = vec![];
     for f in raw_functions {
         let mut parameters = vec![];
@@ -1824,18 +1976,43 @@ pub(super) fn parse(source: &str, limits: Limits) -> Result<LibraryDescriptor, E
 fn compile_wire_structs(
     raw: Vec<RawWireStruct>,
     enums: &[EnumDescriptor],
+    consts: &[ConstDescriptor],
 ) -> Result<Vec<WireStructDescriptor>, Error> {
-    for w in &raw {
-        let name = &w.declaration.name;
-        if enums.iter().any(|e| e.name() == name) {
+    unique(
+        raw.iter().map(|w| w.name.as_str()),
+        "duplicate wire struct declaration",
+    )?;
+    let mut declarations = Vec::with_capacity(raw.len());
+    for w in raw {
+        if enums.iter().any(|e| e.name() == w.name) {
             return Err(Error::new(
                 ErrorKind::Duplicate,
                 w.span.clone(),
                 "wire struct name collides with an enum",
             ));
         }
-        for f in &w.declaration.fields {
-            if let crate::WireType::Struct(n) = &f.ty
+        let mut fields = Vec::with_capacity(w.fields.len());
+        for (name, ty) in w.fields {
+            let ty = match ty {
+                RawWireType::Fixed(ty) => ty,
+                RawWireType::NamedLength {
+                    name,
+                    padding,
+                    span,
+                } => {
+                    let index = consts
+                        .binary_search_by(|c| c.name().cmp(&name))
+                        .map_err(|_| {
+                            Error::new(
+                                ErrorKind::Type,
+                                span.clone(),
+                                format!("unknown wire array length constant `{name}`"),
+                            )
+                        })?;
+                    wire_array_type(consts[index].value(), padding, span)?
+                }
+            };
+            if let crate::WireType::Struct(n) = &ty
                 && enums.iter().any(|e| e.name() == n)
             {
                 return Err(Error::new(
@@ -1843,33 +2020,35 @@ fn compile_wire_structs(
                     w.span.clone(),
                     format!(
                         "field `{}` uses enum `{n}`; sparse enums do not admit every bit pattern",
-                        f.name
+                        name
                     ),
                 ));
             }
+            fields.push(crate::Field::new(name, ty));
         }
+        declarations.push((crate::Declaration::new(w.name, fields), w.span));
     }
-    unique(
-        raw.iter().map(|w| w.declaration.name.as_str()),
-        "duplicate wire struct declaration",
-    )?;
-    let registry = crate::Registry::new(raw.iter().map(|w| w.declaration.clone()))
-        .map_err(|e| Error::new(ErrorKind::Duplicate, 0..0, e.to_string()))?;
+    let registry = crate::Registry::new(
+        declarations
+            .iter()
+            .map(|(declaration, _)| declaration.clone()),
+    )
+    .map_err(|e| Error::new(ErrorKind::Duplicate, 0..0, e.to_string()))?;
     let mut out = vec![];
-    for w in raw {
+    for (declaration, span) in declarations {
         let layout = registry
-            .compile(&w.declaration.name)
-            .map_err(|e| Error::new(ErrorKind::Type, w.span.clone(), e.to_string()))?;
+            .compile(&declaration.name)
+            .map_err(|e| Error::new(ErrorKind::Type, span.clone(), e.to_string()))?;
         if layout.size() > MAX_WIRE_STRUCT_BYTES {
             return Err(Error::new(
                 ErrorKind::Limit,
-                w.span,
+                span,
                 "wire struct pointee exceeds 1048576 bytes",
             ));
         }
         out.push(WireStructDescriptor {
             shared: Arc::new(WireStructData {
-                declaration: w.declaration,
+                declaration,
                 layout,
             }),
         });

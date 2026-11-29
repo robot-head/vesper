@@ -145,38 +145,76 @@ fn compress(h: [u32; 8], in bytes: Slice[u8], base: u64) -> [u32; 8] {
     ]
 }
 
+pub struct Sha256 {
+    state: [u32; 8],
+    total: u64,
+    tail: ChunkSeq[u8],
+}
+
+pub fn sha256_new() -> Sha256 {
+    Sha256 { state: H0, total: 0, tail: ChunkSeq::with_capacity[u8](BLOCK_BYTES) }
+}
+
+impl Sha256 {
+    pub fn update(inout self, in bytes: Slice[u8]) {
+        let n = bytes.len();
+        self.total = wrapping_add(self.total, n);
+        let mut done: u64 = 0;
+        if self.tail.len() != 0 {
+            let needed = wrapping_sub(BLOCK_BYTES, self.tail.len());
+            done = if needed < n { needed } else { n };
+            self.tail.extend(in bytes[0..done]);
+            if self.tail.len() != BLOCK_BYTES {
+                return;
+            }
+            let next = compress(self.state, in self.tail.as_slice(), 0);
+            self.state = next;
+            self.tail.truncate(0);
+        }
+        loop {
+            if wrapping_sub(n, done) < BLOCK_BYTES {
+                break;
+            }
+            self.state = compress(self.state, in bytes, done);
+            done = wrapping_add(done, BLOCK_BYTES);
+        }
+        self.tail.extend(in bytes[done..n]);
+    }
+
+    pub fn finish(in self) -> ChunkSeq[u8] {
+        let mut h = self.state;
+        let rest = self.tail.len();
+        let mut tail = ChunkSeq::with_capacity[u8](wrapping_mul(BLOCK_BYTES, 2));
+        tail.extend(in self.tail.as_slice());
+        tail.push(PAD_MARKER);
+        let tail_len = if wrapping_add(rest, wrapping_add(1, LENGTH_BYTES)) > BLOCK_BYTES {
+            wrapping_mul(BLOCK_BYTES, 2)
+        } else {
+            BLOCK_BYTES
+        };
+        tail.resize(tail_len, 0);
+        tail.try_write_u64_be(
+            wrapping_sub(tail_len, LENGTH_BYTES),
+            wrapping_mul(self.total, BITS_PER_BYTE)
+        );
+        let blocks = tail_len / BLOCK_BYTES;
+        for block in 0..blocks {
+            h = compress(h, in tail.as_slice(), wrapping_mul(block, BLOCK_BYTES));
+        }
+        let mut out = ChunkSeq::with_capacity[u8](32);
+        out.resize(32, 0);
+        for i in 0..DIGEST_WORDS {
+            if i < 8 {
+                out.try_write_u32_be(wrapping_mul(i, 4), h[i]);
+            }
+        }
+        out
+    }
+}
+
 // The SHA-256 digest of `bytes`, 32 bytes.
 pub fn sha256_digest(in bytes: Slice[u8]) -> ChunkSeq[u8] {
-    let n = bytes.len();
-    let mut h: [u32; 8] = H0;
-    let full = n / BLOCK_BYTES;
-    for block in 0..full {
-        h = compress(h, in bytes, wrapping_mul(block, BLOCK_BYTES));
-    }
-    // The tail, the marker byte, zeros and the 64-bit bit length: one or
-    // two blocks.
-    let done = wrapping_mul(full, BLOCK_BYTES);
-    let rest = wrapping_sub(n, done);
-    let mut tail: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(BLOCK_BYTES, 2));
-    tail.extend(in bytes[done..n]);
-    tail.push(PAD_MARKER);
-    let tail_len = if wrapping_add(rest, wrapping_add(1, LENGTH_BYTES)) > BLOCK_BYTES {
-        wrapping_mul(BLOCK_BYTES, 2)
-    } else {
-        BLOCK_BYTES
-    };
-    tail.resize(tail_len, 0);
-    tail.try_write_u64_be(wrapping_sub(tail_len, LENGTH_BYTES), wrapping_mul(n, BITS_PER_BYTE));
-    let blocks = tail_len / BLOCK_BYTES;
-    for block in 0..blocks {
-        h = compress(h, in tail.as_slice(), wrapping_mul(block, BLOCK_BYTES));
-    }
-    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](32);
-    out.resize(32, 0);
-    for i in 0..DIGEST_WORDS {
-        if i < 8 {
-            out.try_write_u32_be(wrapping_mul(i, 4), h[i]);
-        }
-    }
-    out
+    let mut hash = sha256_new();
+    hash.update(in bytes);
+    hash.finish()
 }

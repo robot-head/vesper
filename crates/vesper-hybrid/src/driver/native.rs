@@ -5,6 +5,7 @@
 //! lanes that move these steps to Vesper touch only their own file).
 
 use super::*;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// `EmitIr`'s flag bits (`emit_*` in packages/vesper-driver-passes/src/lib.ves): run the
 /// IR optimizer; hand the Vesper driver the lowering input instead of a
@@ -27,6 +28,11 @@ const NATIVE_VERIFIED: u8 = 2;
 const NATIVE_EXE_REQUEST: u8 = 3;
 const NATIVE_EXE_DECLINED: i64 = 0;
 const NATIVE_EXE_MADE: i64 = 1;
+/// Whether the last executable request was made and its object not built
+/// yet: a plain object request after it is native-lib's refusal falling
+/// back to Rust (the driver's `native_code`).
+static NATIVE_EXE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 impl Session {
     pub(super) fn native_step(&mut self, step: Step, arg: &[u8]) -> Result<i64, String> {
@@ -39,7 +45,9 @@ impl Session {
                     .ok_or("driver: no check yet")?
                     .expression_types;
                 let parsed = self.parsed.as_mut().ok_or("driver: no parse yet")?;
-                optimize::optimize(&mut parsed.module, expression_types);
+                if !optimize::optimize(&mut parsed.module, expression_types) {
+                    return Ok(0);
+                }
                 let checked = check::check(&parsed.module);
                 if !checked.diagnostics.is_empty() {
                     return Err(format!(
@@ -152,6 +160,12 @@ impl Session {
         };
         let o = &self.o;
         let world = &self.checked()?.world;
+        let linking = o.command == "build";
+        let options = native::CodegenOptions {
+            emit_clif_text: clif,
+            function_sections: linking,
+            ..Default::default()
+        };
         match op {
             NATIVE_NEEDS_VERIFY => Ok(i64::from(
                 !o.verifiers.is_empty()
@@ -170,14 +184,26 @@ impl Session {
                 ) {
                     Some(request) => {
                         self.text = request;
+                        crate::vesper_hybrid::DRIVER_NATIVE_REQUESTS.fetch_add(1, Relaxed);
+                        NATIVE_EXE_PENDING.store(true, Relaxed);
                         Ok(NATIVE_EXE_MADE)
                     }
                     None => Ok(NATIVE_EXE_DECLINED),
                 }
             }
             NATIVE_PLAIN => {
-                let (bytes, text) =
-                    native::object_with_options(world, o.entry(), o.target(), o.optimize)?;
+                if !clif && NATIVE_EXE_PENDING.swap(false, Relaxed) {
+                    crate::vesper_hybrid::DRIVER_NATIVE_FALLBACKS.fetch_add(1, Relaxed);
+                }
+                let (bytes, text) = native::object_with_codegen_options(
+                    world,
+                    o.entry(),
+                    o.target(),
+                    o.optimize,
+                    None,
+                    None,
+                    options,
+                )?;
                 self.text = if clif { text.into_bytes() } else { bytes };
                 Ok(0)
             }
@@ -190,13 +216,14 @@ impl Session {
                     },
                     _ => nv::NativeVerifierPolicy::parse(utf8(policy)?)?,
                 };
-                let (bytes, text, report) = nv::verify_native_with_capabilities(
+                let (bytes, text, report) = nv::verify_native_with_options(
                     world,
                     o.entry(),
                     o.target(),
                     o.optimize,
                     &o.verifiers,
                     &policy,
+                    options,
                 )?;
                 let rendered = nv::render(&report, o.input(), &self.source);
                 let names: Vec<_> = report.verifiers.iter().map(|v| v.name()).collect();

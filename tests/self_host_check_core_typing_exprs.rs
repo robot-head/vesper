@@ -64,6 +64,28 @@ fn typed_constant_pattern_checks_the_scrutinee() {
     );
 }
 
+#[test]
+fn suffixed_patterns_check_kind_and_range() {
+    let source = "fn f(x: u8) { match x { 256u8 => (), _ => () } }
+                  fn g(x: f32) { match x { 1f64 => (), _ => () } }
+                  fn h(x: f32) { match x { -1.5f32 => (), _ => () } }
+                  fn text(in x: String) { match x { \"word\" => (), _ => () } }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let module = parsed.module;
+    let (world, errors) = World::collect(&module);
+    assert!(errors.is_empty());
+    let result = package()
+        .entry("core_typing_exprs", true)
+        .text(&exprs_input(&world, &module));
+    let codes = result
+        .lines()
+        .filter_map(|line| line.strip_prefix("D "))
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(codes, ["E0209", "E0200"], "{result}");
+}
+
 /// A `break` whose value breaks out of the same loop keeps the inner
 /// break's result: the frame is read again after the value is checked.
 #[test]
@@ -79,6 +101,112 @@ fn nested_break_keeps_the_inner_result() {
     let (v, checked, skipped) = vesper_types(&text);
     assert_eq!((checked.len(), skipped), (1, 0));
     assert_eq!(first_difference(&rust_types(&world, &checked), &v), None);
+}
+
+#[test]
+fn floating_bit_method_types_match_rust() {
+    let source = "fn f(x: u32) -> u32 { f32::from_bits(x).to_bits() }
+                  fn g(x: u64) -> u64 { f64::from_bits(x).to_bits() }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let module = parsed.module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty());
+    let world = checked.world;
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&world, &module));
+    let (vesper, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (2, 0), "{text}");
+    assert_eq!(
+        first_difference(&rust_types(&world, &functions), &vesper),
+        None
+    );
+}
+
+#[test]
+fn explicit_shared_intrinsic_arguments_match_rust() {
+    let source = "fn add(x: u64) -> u64 { wrapping_add(in x, in 1) }
+                  fn rotate(x: u8) -> u64 { widen_u64(in rotate_left(in x, in 1)) }
+                  fn root(x: f32) -> f32 { sqrt(in x) }
+                  fn vector(x: Vec[u8, 16]) -> Vec[u8, 16] eff [Isa[Baseline128]] {
+                      Vec::add(in x, in x)
+                  }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&checked.world, &parsed.module));
+    let (vesper, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (4, 0), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("D ")), "{text}");
+    assert_eq!(
+        first_difference(&rust_types(&checked.world, &functions), &vesper),
+        None
+    );
+}
+
+#[test]
+fn byte_string_view_types_match_rust() {
+    let source = r#"fn f() -> u64 { let bytes = b"A\xFF\0"; bytes.len() +% b"".len() }"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let module = parsed.module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = checked.world;
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&world, &module));
+    let (vesper, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (1, 0), "{text}");
+    assert_eq!(
+        first_difference(&rust_types(&world, &functions), &vesper),
+        None
+    );
+}
+
+#[test]
+fn checked_index_types_match_rust() {
+    let source = "fn read(in s: Slice[u8], i: u64) -> Option[u8] { s[?i] }
+                  fn write(inout s: Slice[u8], i: u64) -> bool { s[?i] = 42u8 }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let module = parsed.module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = checked.world;
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&world, &module));
+    let (vesper, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (2, 0), "{text}");
+    assert_eq!(
+        first_difference(&rust_types(&world, &functions), &vesper),
+        None
+    );
+}
+
+#[test]
+fn implicit_sequence_views_type_check() {
+    let source = "fn length[T: copy](in x: Slice[T]) -> u64 { x.len() }
+                  fn read(in source: ChunkSeq[u8]) -> u64 { length(source) }
+                  fn append(in source: ChunkSeq[u8], inout dest: ChunkSeq[u8]) {
+                      dest.extend(source);
+                  }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let module = parsed.module;
+    let checked = vesper::check::check(&module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let text = package()
+        .entry("core_typing_exprs", false)
+        .text(&exprs_input(&checked.world, &module));
+    let (_, functions, skipped) = vesper_types(&text);
+    assert_eq!((functions.len(), skipped), (3, 0), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("D ")), "{text}");
 }
 
 #[test]

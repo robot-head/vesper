@@ -83,6 +83,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variab
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Module as _};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
@@ -146,6 +147,8 @@ pub struct Module {
     error: Option<String>,
     /// Keep the CLIF text of each defined function (`vcl_module_keep_clif`).
     keep_clif: bool,
+    /// Copy definition metadata into the FFI readback buffers.
+    capture_definitions: bool,
     clif: String,
     code_bytes: u64,
     /// The machine code of the last `vcl_compile` and the Windows x64
@@ -254,6 +257,7 @@ impl Module {
             ctx: None,
             error: None,
             keep_clif: false,
+            capture_definitions: true,
             clif: String::new(),
             code_bytes: 0,
             last_code: Vec::new(),
@@ -276,6 +280,12 @@ impl Module {
         self.last_frame_size = done.frame_size;
         self.last_clif = clif.unwrap_or_default();
     }
+}
+
+thread_local! {
+    // Cranelift clears the context on successful finalization. Keep one per
+    // thread so sequential builders reuse its allocations.
+    static BUILDER_CONTEXT: Cell<Option<Box<FunctionBuilderContext>>> = const { Cell::new(None) };
 }
 
 /// A function under construction. `fb` borrows `func` and `fctx`, which are
@@ -352,7 +362,12 @@ impl Builder {
             UserFuncName::default(),
             sig,
         ))));
-        let fctx = NonNull::from(Box::leak(Box::new(FunctionBuilderContext::new())));
+        let context = BUILDER_CONTEXT
+            .try_with(Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let fctx = NonNull::from(Box::leak(context));
         // SAFETY: both boxes live until Drop/finish, which drop `fb` first;
         // nothing else touches them while `fb` borrows them.
         let fb = unsafe { FunctionBuilder::new(&mut *func.as_ptr(), &mut *fctx.as_ptr()) };
@@ -405,6 +420,12 @@ impl Builder {
         let fb = self.fb.take().ok_or("builder already finished")?;
         catch_unwind(AssertUnwindSafe(|| fb.finalize())).map_err(panic_message)?;
         self.finalized = true;
+        if let Some(c) = self.fctx.take() {
+            // SAFETY: the successfully finalized builder released its borrow
+            // and cleared the context. The handle no longer owns this box.
+            let context = unsafe { Box::from_raw(c.as_ptr()) };
+            let _ = BUILDER_CONTEXT.try_with(|slot| slot.set(Some(context)));
+        }
         if let (Some(calls), Some(f)) = (self.trace.take(), self.func) {
             // SAFETY: `fb` is gone, so nothing else borrows the function.
             trace::finished(calls, unsafe { f.as_ref() }.display().to_string());
@@ -421,6 +442,41 @@ impl Builder {
     }
     fn live(&self) -> bool {
         self.fb.is_some() || self.lent.is_some()
+    }
+}
+
+#[cfg(test)]
+mod builder_context_tests {
+    use super::*;
+    use cranelift_codegen::isa::CallConv;
+
+    #[test]
+    fn only_finalized_contexts_are_reused() {
+        let sig = Signature::new(CallConv::SystemV);
+        let mut first = Builder::new(sig.clone());
+        let context = first.fctx.unwrap();
+        let mut abandoned = Builder::new(sig.clone());
+        assert_ne!(abandoned.fctx, Some(context));
+        abandoned.fb().declare_var(ir::types::I64);
+        drop(abandoned);
+        assert!(BUILDER_CONTEXT.with(Cell::take).is_none());
+
+        let fb = first.fb();
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.ins().return_(&[]);
+        fb.seal_all_blocks();
+        first.finalize().unwrap();
+        assert!(first.fctx.is_none());
+
+        let mut reused = Builder::new(sig);
+        assert_eq!(reused.fctx, Some(context));
+        let fb = reused.fb();
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.ins().return_(&[]);
+        fb.seal_all_blocks();
+        reused.finalize().unwrap();
     }
 }
 
@@ -596,25 +652,89 @@ fn value(v: u32) -> ir::Value {
 fn block(v: u32) -> ir::Block {
     ir::Block::from_u32(v)
 }
-/// The values of an argument list. [`INVALID`] (the answer of a failed
-/// call) is an error here rather than a Cranelift panic, so the call fails
-/// the same way in every build: debug or release, native or in the Wasm
-/// component, where a panic cannot be caught (#2210).
-fn values(ptr: *const u32, len: usize) -> Result<Vec<ir::Value>, String> {
-    // SAFETY: the `.vsys` CSlice contract.
-    unsafe { slice(ptr, len) }
-        .iter()
-        .map(|&v| {
-            if v == INVALID {
-                Err("invalid value number in an argument list".to_string())
-            } else {
-                Ok(value(v))
-            }
-        })
-        .collect()
+/// Most calls and branches pass at most this many operands.
+const INLINE_ARGUMENT_CAPACITY: usize = 8;
+
+enum Arguments<T> {
+    Inline {
+        storage: [T; INLINE_ARGUMENT_CAPACITY],
+        len: usize,
+    },
+    Heap(Vec<T>),
 }
-fn block_args(ptr: *const u32, len: usize) -> Result<Vec<BlockArg>, String> {
-    Ok(values(ptr, len)?.into_iter().map(BlockArg::Value).collect())
+
+impl<T> Arguments<T> {
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { storage, len } => &storage[..*len],
+            Self::Heap(values) => values,
+        }
+    }
+}
+
+/// Decode directly to the operands the instruction needs. Report [`INVALID`]
+/// as an error in all builds, including the Wasm component where a panic
+/// cannot be caught (#2210).
+fn arguments<T: Copy>(
+    ptr: *const u32,
+    len: usize,
+    convert: impl Fn(ir::Value) -> T,
+) -> Result<Arguments<T>, String> {
+    // SAFETY: the `.vsys` CSlice contract.
+    let ids = unsafe { slice(ptr, len) };
+    let items = ids.iter().map(|&v| {
+        if v == INVALID {
+            Err("invalid value number in an argument list".to_string())
+        } else {
+            Ok(convert(value(v)))
+        }
+    });
+    if ids.len() > INLINE_ARGUMENT_CAPACITY {
+        return items.collect::<Result<Vec<_>, _>>().map(Arguments::Heap);
+    }
+    let mut storage = [convert(value(0)); INLINE_ARGUMENT_CAPACITY];
+    for (slot, item) in storage.iter_mut().zip(items) {
+        *slot = item?;
+    }
+    Ok(Arguments::Inline {
+        storage,
+        len: ids.len(),
+    })
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::*;
+
+    #[test]
+    fn short_and_long_operands_keep_their_order() {
+        let ids: [u32; INLINE_ARGUMENT_CAPACITY + 1] = std::array::from_fn(|i| (i + 1) as u32);
+        for len in [0, 1, INLINE_ARGUMENT_CAPACITY, ids.len()] {
+            let args = arguments(ids.as_ptr(), len, BlockArg::Value).unwrap();
+            let expected: Vec<_> = ids[..len]
+                .iter()
+                .map(|&id| BlockArg::Value(value(id)))
+                .collect();
+            assert_eq!(args.as_slice(), expected);
+            assert_eq!(
+                matches!(args, Arguments::Inline { .. }),
+                len <= INLINE_ARGUMENT_CAPACITY
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_operands_are_errors_in_both_storage_paths() {
+        let mut ids = [1; INLINE_ARGUMENT_CAPACITY + 1];
+        ids[INLINE_ARGUMENT_CAPACITY - 1] = INVALID;
+        for len in [INLINE_ARGUMENT_CAPACITY, ids.len()] {
+            let err = arguments(ids.as_ptr(), len, std::convert::identity).err();
+            assert_eq!(
+                err.as_deref(),
+                Some("invalid value number in an argument list")
+            );
+        }
+    }
 }
 fn copy_out(src: &[u8], offset: u64, out: *mut u8, len: usize) -> u64 {
     // SAFETY: the `.vsys` CSlice contract.
@@ -628,6 +748,10 @@ fn copy_out(src: &[u8], offset: u64, out: *mut u8, len: usize) -> u64 {
 // ---------------------------------------------------------------------------
 // Modules.
 
+/// A module flag for consumers that only finish and emit the object.
+const SKIP_DEFINITION_READBACK: &str = "vesper_definition_readback=false";
+const SPLIT_FUNCTION_SECTIONS: &str = "vesper_function_sections=true";
+
 /// The ISA for `triple` (empty: the host) with Cranelift `flags`.
 fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut fb = settings::builder();
@@ -637,11 +761,9 @@ fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTar
         let t: target_lexicon::Triple = triple.parse().map_err(|e| format!("triple: {e}"))?;
         cranelift_codegen::isa::lookup(t).map_err(|e| e.to_string())?
     };
-    for line in flags
-        .split([';', '\n'])
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-    {
+    for line in flags.split([';', '\n']).map(str::trim).filter(|l| {
+        !l.is_empty() && ![SKIP_DEFINITION_READBACK, SPLIT_FUNCTION_SECTIONS].contains(l)
+    }) {
         let (k, v) = line
             .split_once('=')
             .ok_or_else(|| format!("flag '{line}' is not key=value"))?;
@@ -676,10 +798,15 @@ fn host_isa_builder() -> Result<cranelift_codegen::isa::Builder, String> {
 fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
     let isa = isa_for(triple, flags)?;
     let name = if name.is_empty() { "vesper" } else { name };
-    let builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
+    let is_windows = isa.triple().operating_system == target_lexicon::OperatingSystem::Windows;
+    let has_flag = |flag| flags.split([';', '\n']).any(|part| part.trim() == flag);
+    let mut builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names())
         .map_err(|e| e.to_string())?;
+    builder.per_function_section(!is_windows && has_flag(SPLIT_FUNCTION_SECTIONS));
     born(MODULE);
-    Ok(Module::empty(Backend::Object(ObjectModule::new(builder))))
+    let mut module = Module::empty(Backend::Object(ObjectModule::new(builder)));
+    module.capture_definitions = !has_flag(SKIP_DEFINITION_READBACK);
+    Ok(module)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -970,6 +1097,7 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
         let f = b.finish()?;
         let keep_clif = m.keep_clif;
         let jit = m.jit;
+        let capture = m.capture_definitions;
         let (module, ctx) = m.parts();
         ctx.func = f;
         if jit {
@@ -977,13 +1105,13 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
         }
         let clif = keep_clif.then(|| ctx.func.display().to_string());
         let r = module.define_function(id, ctx);
-        let r = finished(module.isa(), ctx, r);
+        let r = finished(module.isa(), ctx, r, capture);
         module.clear_context(ctx);
         if let Some(clif) = &clif {
             m.clif.push_str(clif);
         }
         let done = r?;
-        m.code_bytes += done.code.len() as u64;
+        m.code_bytes += done.code_size;
         m.keep_last(done, clif);
         Ok(0)
     })
@@ -1022,6 +1150,7 @@ unsafe fn take_builder(b: *mut Builder) -> Option<Box<Builder>> {
 /// What [`finished`] keeps of a compiled function.
 #[derive(Default)]
 struct Finished {
+    code_size: u64,
     code: Vec<u8>,
     /// Windows x64 unwind information (empty elsewhere).
     unwind: Vec<u8>,
@@ -1039,12 +1168,20 @@ fn finished(
     isa: &dyn cranelift_codegen::isa::TargetIsa,
     ctx: &Context,
     r: Result<(), cranelift_module::ModuleError>,
+    capture: bool,
 ) -> Result<Finished, String> {
     match r {
         Ok(()) => {
             let Some(c) = ctx.compiled_code() else {
                 return Ok(Finished::default());
             };
+            let code_size = c.code_buffer().len() as u64;
+            if !capture {
+                return Ok(Finished {
+                    code_size,
+                    ..Default::default()
+                });
+            }
             let mut unwind = Vec::new();
             if isa.triple().operating_system == target_lexicon::OperatingSystem::Windows
                 && let Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::WindowsX64(info))) =
@@ -1060,6 +1197,7 @@ fn finished(
                 .flat_map(|t| [u64::from(t.offset), u64::from(t.code.as_raw().get())])
                 .collect();
             Ok(Finished {
+                code_size,
                 code: c.code_buffer().to_vec(),
                 unwind,
                 traps,
@@ -2500,8 +2638,11 @@ pub unsafe extern "C" fn vcl_call(
     let answer: u32 = {
         with_builder(b, INVALID, |b| {
             // Converted inside the panic boundary: an invalid number panics.
-            let args = values(args, args_len)?;
-            let i = b.fb().ins().call(ir::FuncRef::from_u32(fref), &args);
+            let args = arguments(args, args_len, std::convert::identity)?;
+            let i = b
+                .fb()
+                .ins()
+                .call(ir::FuncRef::from_u32(fref), args.as_slice());
             placed(b, i);
             Ok(b.fb().inst_results(i).len() as u32)
         })
@@ -2531,11 +2672,12 @@ pub unsafe extern "C" fn vcl_call_indirect(
     let answer: u32 = {
         with_builder(b, INVALID, |b| {
             // Converted inside the panic boundary: an invalid number panics.
-            let args = values(args, args_len)?;
-            let i = b
-                .fb()
-                .ins()
-                .call_indirect(ir::SigRef::from_u32(sigref), value(callee), &args);
+            let args = arguments(args, args_len, std::convert::identity)?;
+            let i = b.fb().ins().call_indirect(
+                ir::SigRef::from_u32(sigref),
+                value(callee),
+                args.as_slice(),
+            );
             placed(b, i);
             Ok(b.fb().inst_results(i).len() as u32)
         })
@@ -2563,8 +2705,11 @@ pub unsafe extern "C" fn vcl_return_call(
 ) {
     with_builder(b, (), |b| {
         // Converted inside the panic boundary: an invalid number panics.
-        let args = values(args, args_len)?;
-        let i = b.fb().ins().return_call(ir::FuncRef::from_u32(fref), &args);
+        let args = arguments(args, args_len, std::convert::identity)?;
+        let i = b
+            .fb()
+            .ins()
+            .return_call(ir::FuncRef::from_u32(fref), args.as_slice());
         placed(b, i);
         Ok(())
     });
@@ -2585,8 +2730,8 @@ pub unsafe extern "C" fn vcl_return_call(
 pub unsafe extern "C" fn vcl_jump(b: *mut Builder, blk: u32, args: *const u32, args_len: usize) {
     with_builder(b, (), |b| {
         // Converted inside the panic boundary: an invalid number panics.
-        let args = block_args(args, args_len)?;
-        let i = b.fb().ins().jump(block(blk), &args);
+        let args = arguments(args, args_len, BlockArg::Value)?;
+        let i = b.fb().ins().jump(block(blk), args.as_slice());
         placed(b, i);
         Ok(())
     });
@@ -2616,12 +2761,15 @@ pub unsafe extern "C" fn vcl_brif(
 ) {
     with_builder(b, (), |b| {
         // Converted inside the panic boundary: an invalid number panics.
-        let t = block_args(then_args, then_len)?;
-        let e = block_args(else_args, else_len)?;
-        let i = b
-            .fb()
-            .ins()
-            .brif(value(c), block(then_blk), &t, block(else_blk), &e);
+        let then_args = arguments(then_args, then_len, BlockArg::Value)?;
+        let else_args = arguments(else_args, else_len, BlockArg::Value)?;
+        let i = b.fb().ins().brif(
+            value(c),
+            block(then_blk),
+            then_args.as_slice(),
+            block(else_blk),
+            else_args.as_slice(),
+        );
         placed(b, i);
         Ok(())
     });
@@ -2644,8 +2792,8 @@ pub unsafe extern "C" fn vcl_brif(
 pub unsafe extern "C" fn vcl_return(b: *mut Builder, vals: *const u32, len: usize) {
     with_builder(b, (), |b| {
         // Converted inside the panic boundary: an invalid number panics.
-        let vals = values(vals, len)?;
-        let i = b.fb().ins().return_(&vals);
+        let vals = arguments(vals, len, std::convert::identity)?;
+        let i = b.fb().ins().return_(vals.as_slice());
         placed(b, i);
         Ok(())
     });
@@ -2875,7 +3023,7 @@ pub unsafe extern "C" fn vcl_compile(m: *mut Module, b: *mut Builder) -> u64 {
             )
             .map(|_| ())
             .map_err(|e| cranelift_module::ModuleError::Compilation(e.inner));
-        let r = finished(isa, ctx, r);
+        let r = finished(isa, ctx, r, true);
         module.clear_context(ctx);
         let done = r?;
         m.keep_last(done, clif);

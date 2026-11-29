@@ -1,8 +1,8 @@
 // The package assembly of the Vesper driver's package load (#1986): the
-// driver reads the graph itself (packages/vesper-driver-passes/src/load.ves, slice 2, the
+// driver reads the graph itself (packages/vesper-driver-front/src/load.ves, slice 2, the
 // `load` swap) or the Rust loader reads it (`packages::read_for_target`),
 // the driver assembles it with `@vesper/check-names-packages`
-// (packages/vesper-driver-passes/src/assemble.ves, which documents the stream), and this
+// (packages/vesper-driver-front/src/assemble.ves, which documents the stream), and this
 // file reads the result back into `packages::Assembled`.
 
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ use super::parse::parse_words;
 use super::{Registry, Swap, env_off, on, open, stats};
 
 /// The layout version this reader understands (`assembled_format()` in
-/// packages/vesper-driver-passes/src/assemble.ves).
+/// packages/vesper-driver-front/src/assemble.ves).
 const FORMAT: u64 = 2;
 
 /// Package graphs the Vesper driver assembled.
@@ -118,7 +118,7 @@ impl Words<'_> {
 }
 
 /// The graph of `loading`, as the Vesper driver assembled it into `words`
-/// (`assembled_words` of packages/vesper-driver-passes/src/assemble.ves): its modules
+/// (`assembled_words` of packages/vesper-driver-front/src/assemble.ves): its modules
 /// joined in load order like `Loader::assemble`'s, with the qualified
 /// names and the assembler's diagnostics. A graph with parse diagnostics
 /// is `rust`'s, the Rust loader's load, which reports them. A malformed
@@ -221,7 +221,7 @@ fn assembled_from(
 }
 
 /// The passes of a sugar place in the `sugar` section (the expander's
-/// `expand_words` numbering, which packages/vesper-driver-passes/src/assemble.ves passes
+/// `expand_words` numbering, which packages/vesper-driver-front/src/assemble.ves passes
 /// through); any other word is `Sink`.
 const PASS_IN: u64 = 1;
 const PASS_INOUT: u64 = 2;
@@ -241,7 +241,7 @@ fn sugar_pass(word: u64) -> SugarPass {
 
 /// One expanded sugar region of the assembled module, its spans already
 /// in the joined sources and its `emits` row renamed where the sugar is
-/// defined (the `sugar` section of packages/vesper-driver-passes/src/assemble.ves).
+/// defined (the `sugar` section of packages/vesper-driver-front/src/assemble.ves).
 fn sugar_region(words: &[u64], r: &mut Words<'_>) -> SugarEffectRegion {
     let expanded = r.span();
     let holes = (0..r.count()).map(|_| r.span()).collect();
@@ -302,10 +302,15 @@ static READ: AtomicU64 = AtomicU64::new(0);
 /// Rust loader (a manifest or I/O error, or a graph it does not cover).
 static READ_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the Vesper driver reads the package graph itself (the load swap
-/// is on, and not `VESPER_HYBRID_LOAD=0`), when it assembles it.
-pub(crate) fn driver_reads(include_tests: bool) -> bool {
-    driver_assembles(include_tests) && on("load") && !env_off("VESPER_HYBRID_LOAD")
+/// Whether the Vesper driver reads the package graph itself: the assemble
+/// and load swaps are on (and not `VESPER_HYBRID_ASSEMBLE=0` or
+/// `VESPER_HYBRID_LOAD=0`). Its read parses the root package with its test
+/// blocks for `--include-tests` itself.
+pub(crate) fn driver_reads() -> bool {
+    on("assemble")
+        && !env_off("VESPER_HYBRID_ASSEMBLE")
+        && on("load")
+        && !env_off("VESPER_HYBRID_LOAD")
 }
 
 /// The Vesper driver starts its read: with stats on, its Vesper time runs
@@ -487,7 +492,11 @@ impl DriverGraph {
         }
         Assembled {
             module,
-            sources: SourceMap { files, qualified },
+            sources: SourceMap {
+                files,
+                qualified,
+                expansions: Default::default(),
+            },
             diagnostics,
             manifest_errors: vec![],
             package,

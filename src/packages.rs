@@ -30,6 +30,7 @@
 //! - Each file's spans are shifted by its offset in a virtual concatenation
 //!   of all sources ([`SourceMap`]), so span-keyed checker tables never
 //!   collide and diagnostics map back to the right file.
+pub mod script;
 mod sugar;
 
 use crate::ast::*;
@@ -75,8 +76,37 @@ pub struct SourceMap {
     pub files: Vec<SourceFile>,
     /// Qualified display name of each renamed item (`@demo/geometry::area`).
     pub qualified: BTreeMap<String, String>,
+    /// Optional projections from executable script text to the user's source.
+    pub expansions: BTreeMap<usize, SourceExpansion>,
 }
+
+#[derive(Debug, Clone)]
+pub struct SourceExpansion {
+    /// File index of the original script.
+    pub original: usize,
+    pub spans: Vec<vesper_syntax::sugar_expand::SugarSourceSpan>,
+}
+
 impl SourceMap {
+    /// Project a file-local diagnostic for display, leaving backend spans unchanged.
+    pub fn for_display(&self, input: &PackageDiagnostic) -> PackageDiagnostic {
+        let Some(expansion) = input.file.and_then(|file| self.expansions.get(&file)) else {
+            return input.clone();
+        };
+        let project = |span: &Span| {
+            vesper_syntax::sugar_expand::original_span(&expansion.spans, span.clone())
+        };
+        let mut diagnostic = input.diagnostic.clone();
+        diagnostic.span = project(&diagnostic.span);
+        for label in &mut diagnostic.related {
+            label.span = project(&label.span);
+        }
+        PackageDiagnostic {
+            file: Some(expansion.original),
+            diagnostic,
+        }
+    }
+
     /// Every source concatenated at its base offset (separated by `\n`).
     pub fn combined(&self) -> String {
         let mut out = String::new();
@@ -622,7 +652,7 @@ pub fn expand_includes(text: &str, package_dir: &Path) -> Result<String, String>
                 let contents = fs::read_to_string(&file)
                     .map_err(|error| fail(format!("{}: {error}", file.display())))?;
                 out.push_str(&text[copied..start]);
-                out.push_str(&serde_json::to_string(&contents).expect("a string serializes"));
+                out.push_str(&crate::parser::quote_string_literal(&contents));
                 // A call over several lines keeps its line breaks after the
                 // literal, so the lines after it keep their numbers.
                 let breaks = b[start..j].iter().filter(|&&c| c == b'\n').count();
@@ -1046,7 +1076,7 @@ fn escape_component(s: &str, out: &mut String) {
 /// The internal name of `item` in module `path` of package `name`: escaped
 /// components joined by `__` (`@demo/geometry` `util` `abs` ->
 /// `demo__geometry__util__abs`). The encoding is injective.
-fn mangled(name: &str, path: &[String], item: &str) -> String {
+pub(crate) fn mangled(name: &str, path: &[String], item: &str) -> String {
     let mut out = String::new();
     let (scope, pkg) = name
         .trim_start_matches('@')
@@ -1275,12 +1305,26 @@ impl Loader<'_> {
         });
         self.by_path.insert(canonical.clone(), index);
         stack.push((canonical, name.as_str().to_owned()));
+        self.dependencies(index, &manifest, dir, &shown, &manifest_shown, stack)?;
+        stack.pop();
+        Ok(Some(index))
+    }
+
+    fn dependencies(
+        &mut self,
+        index: usize,
+        manifest: &Manifest,
+        dir: &Path,
+        shown: &Path,
+        manifest_shown: &str,
+        stack: &mut Vec<(PathBuf, String)>,
+    ) -> Result<(), String> {
         // Optional dependencies are enabled only through features, which
         // package checking does not select yet, so they are not loaded.
         for (dep_name, dep) in manifest.dependencies.iter().filter(|(_, d)| !d.optional) {
             let Some(path) = &dep.path else {
                 self.manifest_errors.push((
-                    manifest_shown.clone(),
+                    manifest_shown.to_owned(),
                     manifest_error(
                         INVALID_PACKAGE,
                         format!(
@@ -1294,7 +1338,7 @@ impl Loader<'_> {
             let dep_dir = dir.join(path);
             if !dep_dir.join("Loom.toml").is_file() {
                 self.manifest_errors.push((
-                    manifest_shown.clone(),
+                    manifest_shown.to_owned(),
                     manifest_error(
                         INVALID_PACKAGE,
                         format!("dependency {}: no Loom.toml in '{path}'", dep_name.as_str()),
@@ -1310,7 +1354,7 @@ impl Loader<'_> {
             let found = &self.packages[dep_index];
             if found.name != *dep_name {
                 self.manifest_errors.push((
-                    manifest_shown.clone(),
+                    manifest_shown.to_owned(),
                     manifest_error(
                         INVALID_PACKAGE,
                         format!(
@@ -1324,7 +1368,7 @@ impl Loader<'_> {
             }
             if !dep.version.matches(&found.manifest.package.version) {
                 self.manifest_errors.push((
-                    manifest_shown.clone(),
+                    manifest_shown.to_owned(),
                     manifest_error(
                         INVALID_PACKAGE,
                         format!(
@@ -1341,8 +1385,7 @@ impl Loader<'_> {
                 .deps
                 .insert(dep_name.as_str().to_owned(), dep_index);
         }
-        stack.pop();
-        Ok(Some(index))
+        Ok(())
     }
 
     /// Read the `.vsys` files `[package] vsys` names: relative paths inside
@@ -1571,6 +1614,7 @@ impl Loader<'_> {
         resolver.reexports();
         let mut diagnostics = vec![];
         resolver.overrides(&mut diagnostics);
+        resolver.module_aliases(&mut diagnostics);
         for (file, d) in diagnostics {
             self.diagnostics.push(PackageDiagnostic {
                 file: Some(file),
@@ -1757,6 +1801,14 @@ impl Loader<'_> {
                             n.span.clone(),
                         ) {
                             Ok(found) => found,
+                            Err(d)
+                                if d.code == UNKNOWN_IMPORT
+                                    && resolver
+                                        .imported_module(target_pkg, &target_path, u, n)
+                                        .is_some() =>
+                            {
+                                continue;
+                            }
                             Err(d) => {
                                 self.diagnostics.push(PackageDiagnostic {
                                     file: Some(file),
@@ -1975,6 +2027,7 @@ struct Resolver<'a> {
     tables: BTreeMap<ModuleKey, Table>,
     /// `pub use` names of each module: local name -> the original item.
     reexported: BTreeMap<ModuleKey, BTreeMap<String, (ItemKey, Kind)>>,
+    aliases: BTreeMap<ModuleKey, BTreeMap<String, ModuleKey>>,
     /// Items the root module re-exports, renamed to the root's local name
     /// so the export path sees them as root items (`pub use self::m::f;`).
     renamed: BTreeMap<ItemKey, String>,
@@ -2021,6 +2074,7 @@ impl<'a> Resolver<'a> {
             root,
             tables,
             reexported: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             renamed: BTreeMap::new(),
         }
     }
@@ -2083,6 +2137,87 @@ impl<'a> Resolver<'a> {
             ));
         }
         Ok((target_pkg, path, module_shown))
+    }
+    fn imported_module(
+        &self,
+        package: usize,
+        parent: &[String],
+        import: &UseDecl,
+        name: &UseName,
+    ) -> Option<ModuleKey> {
+        if import.public
+            || !name
+                .alias
+                .as_deref()
+                .is_some_and(|alias| alias.starts_with(|c: char| c.is_ascii_lowercase()))
+        {
+            return None;
+        }
+        let mut path = parent.to_vec();
+        path.push(name.name.clone());
+        let key = (package, path);
+        self.tables.contains_key(&key).then_some(key)
+    }
+
+    fn module_aliases(&mut self, diagnostics: &mut Vec<(usize, Diagnostic)>) {
+        for (package, source) in self.packages.iter().enumerate() {
+            for module in &source.modules {
+                let mut aliases = BTreeMap::new();
+                for import in &module.parsed.uses {
+                    if import.public || import.names.iter().all(|name| name.alias.is_none()) {
+                        continue;
+                    }
+                    let Ok((target, path, shown)) = self.use_module(package, &module.path, import)
+                    else {
+                        continue;
+                    };
+                    let same = target == package && path == module.path;
+                    for name in &import.names {
+                        let Some(key) = self.imported_module(target, &path, import, name) else {
+                            continue;
+                        };
+                        let lookup =
+                            self.lookup(target, &path, &name.name, same, &shown, name.span.clone());
+                        if !lookup.is_err_and(|d| d.code == UNKNOWN_IMPORT)
+                            || self
+                                .group(target, &path, &name.name, same, &shown, name.span.clone())
+                                .is_some()
+                        {
+                            continue;
+                        }
+                        let local = name.local().to_owned();
+                        match aliases.entry(local) {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(key);
+                            }
+                            std::collections::btree_map::Entry::Occupied(entry)
+                                if *entry.get() != key =>
+                            {
+                                diagnostics.push((
+                                    module.file,
+                                    Diagnostic::new(
+                                        AMBIGUOUS,
+                                        format!(
+                                            "module alias '{}' is imported from different modules",
+                                            entry.key()
+                                        ),
+                                        name.span.clone(),
+                                    ),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !aliases.is_empty() {
+                    self.aliases.insert((package, module.path.clone()), aliases);
+                }
+            }
+        }
+    }
+
+    fn module_alias(&self, package: usize, path: &[String], alias: &str) -> Option<&ModuleKey> {
+        self.aliases.get(&(package, path.to_vec()))?.get(alias)
     }
     /// A path root: `self` (the package root), `super` repeated `supers`
     /// times (ancestors of `current`) or a dependency `@scope/name`.
@@ -2386,7 +2521,16 @@ impl<'a> Resolver<'a> {
         } else {
             (None, 0, &segments[1..])
         };
-        let (pkg, base, shown) = self.root_of(p, current, package, supers, span.clone())?;
+        let (pkg, base, shown) =
+            if let Some((pkg, path)) = self.module_alias(p, current, segments[0]) {
+                let shown = std::iter::once(self.packages[*pkg].name.as_str())
+                    .chain(path.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("::");
+                (*pkg, path.clone(), shown)
+            } else {
+                self.root_of(p, current, package, supers, span.clone())?
+            };
         if rest.is_empty() {
             return Err(Diagnostic::new(
                 UNKNOWN_IMPORT,
@@ -2663,7 +2807,14 @@ impl Renamer<'_> {
             *n = target;
             return;
         }
-        if is_qualified(n) {
+        let (package, module) = self
+            .definition(span)
+            .map_or((self.package, self.module), |(p, m)| (*p, m.as_slice()));
+        if is_qualified(n)
+            || n.split_once("::").is_some_and(|(head, _)| {
+                self.resolver.module_alias(package, module, head).is_some()
+            })
+        {
             self.qualified(n, span);
             return;
         }
@@ -3154,7 +3305,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "fn f() -> Str {\n    \"one \\\"two\\\"\\\\\\n\\tthree\\u0001é\\n\"\n}\nfn g() {}\n"
+            "fn f() -> Str {\n    \"one \\\"two\\\"\\\\\\n\\tthree\\u{1}é\\n\"\n}\nfn g() {}\n"
         );
         let parsed = crate::parser::parse(&out);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);

@@ -44,6 +44,7 @@ const OBJECT_DECLINES: &[&str] = &[
     "native-lib ran out of Stage 2's memory",
     "the program needs capability verifiers",
     "the program has foreign operations",
+    "a phase parked its result (the next phase did not run)",
 ];
 
 fn fixtures() -> PathBuf {
@@ -233,6 +234,9 @@ const MAX_CLI_REFUSED: usize = 16;
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
 /// What the Rust-free `vesper` says for a command it does not have yet.
 const NOT_YET: &str = "not yet in the Rust-free vesper";
+/// A compiler command the Rust-free `vesper` does not run yet (`fmt`,
+/// `graph`, `ebpf` and the tool hand-off run in Vesper since #2906).
+const NOT_YET_COMMAND: &str = "jit";
 /// What wasmtime says when the builder traps (#2931).
 const WASM_TRAP: &str = "wasm trap";
 
@@ -332,9 +336,9 @@ fn stage2_builds_the_rust_free_vesper() {
             "vesper {args:?} answers differently"
         );
     }
-    let fmt = run(Command::new(&exe).arg("fmt")).unwrap();
-    assert_eq!(fmt.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&fmt.stderr).contains(NOT_YET));
+    let later = run(Command::new(&exe).arg(NOT_YET_COMMAND)).unwrap();
+    assert_eq!(later.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&later.stderr).contains(NOT_YET));
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

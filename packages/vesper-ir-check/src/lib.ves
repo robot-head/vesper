@@ -222,6 +222,10 @@ const F_EFFECTFUL: u64 = 2;
 const F_ACTION: u64 = 4;
 const F_TOKEN: u64 = 8;
 const F_NEVER: u64 = 16;
+// An element view's `try_get` (§13): the element stays its sequence's, and
+// the match binds it `in` (or `inout` for `try_get_mut`).
+const F_VIEW_IN: u64 = 32;
+const F_VIEW_INOUT: u64 = 64;
 
 pub copy struct Inst {
     dest: u32,
@@ -303,35 +307,37 @@ impl Program {
     pub fn inst(in self, i: u64) -> Inst {
         match self.insts.try_get(i) {
             Option::Some(inst) => inst,
-            Option::None => Inst {
-                dest: 0,
-                ty: 0,
-                s0: 0,
-                s1: 0,
-                tok_in: 0,
-                tok_out: 0,
-                flags: 0,
-                op: 0,
-                operand_start: 0
-            },
+            Option::None =>
+                Inst {
+                    dest: 0,
+                    ty: 0,
+                    s0: 0,
+                    s1: 0,
+                    tok_in: 0,
+                    tok_out: 0,
+                    flags: 0,
+                    op: 0,
+                    operand_start: 0
+                },
         }
     }
 
     pub fn block(in self, i: u64) -> Blk {
         match self.blocks.try_get(i) {
             Option::Some(block) => block,
-            Option::None => Blk {
-                entry: 0,
-                in_start: 0,
-                in_count: 0,
-                out_tok: 0,
-                param_start: 0,
-                param_count: 0,
-                inst_start: 0,
-                inst_count: 0,
-                term: 4,
-                term_start: 0
-            },
+            Option::None =>
+                Blk {
+                    entry: 0,
+                    in_start: 0,
+                    in_count: 0,
+                    out_tok: 0,
+                    param_start: 0,
+                    param_count: 0,
+                    inst_start: 0,
+                    inst_count: 0,
+                    term: 4,
+                    term_start: 0
+                },
         }
     }
 
@@ -794,28 +800,47 @@ fn set_insert(inout set: ChunkSeq[u32], value: u32) -> bool {
     true
 }
 
+// A predecessor entry is two wire words, with the source in the upper
+// half of the packed comparison key.
+const PHI_PAIR_WORDS: u64 = 2;
+const PHI_TOKEN_RADIX: u64 = 4294967296;
+const PHI_UNMATCHED: u64 = 18446744073709551615;
+
+fn phi_edge(source: u64, token: u64) -> u64 {
+    wrapping_add(wrapping_mul(source, PHI_TOKEN_RADIX), token)
+}
+
+fn phi_at(in program: Program, block: Blk, index: u64) -> u64 {
+    let at = add(w(block.in_start), wrapping_mul(index, PHI_PAIR_WORDS));
+    phi_edge(program.op(at), program.op(inc(at)))
+}
+
 pub fn evidence(in program: Program, inout diags: Diags) {
     let mut successors: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut matched: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut outgoing: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for fi in 0..program.fns.len() {
         let func = match program.fns.try_get(fi) {
             Option::Some(func) => func,
-            Option::None => FnRow {
-                param_start: 0,
-                param_count: 0,
-                bound_start: 0,
-                bound_count: 0,
-                capture_start: 0,
-                capture_count: 0,
-                value_ty_start: 0,
-                value_ty_count: 0,
-                block_start: 0,
-                block_count: 0
-            },
+            Option::None =>
+                FnRow {
+                    param_start: 0,
+                    param_count: 0,
+                    bound_start: 0,
+                    bound_count: 0,
+                    capture_start: 0,
+                    capture_count: 0,
+                    value_ty_start: 0,
+                    value_ty_count: 0,
+                    block_start: 0,
+                    block_count: 0
+                },
         };
-        let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        // incoming edges per block: (source << 32 | token), sorted later
-        let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut edge_block: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        defs.clear();
+        outgoing.clear();
+        matched.clear();
+        matched.resize(w(func.block_count), 0);
         for bi in 0..w(func.block_count) {
             let block = program.block(add(w(func.block_start), bi));
             if !set_insert(inout defs, block.entry) {
@@ -862,49 +887,88 @@ pub fn evidence(in program: Program, inout diags: Diags) {
             if current != block.out_tok {
                 e0411(inout diags, "block returns stale state evidence", 0, 0);
             }
+            outgoing.push(current);
             targets(in program, block, inout successors);
             for k in 0..successors.len() {
-                let target = u32_at(in successors, k);
-                if w(target) < w(func.block_count) {
-                    edge_block.push(target);
-                    edges.push(wrapping_add(wrapping_mul(bi, 4294967296), w(current)));
+                let target = w(u32_at(in successors, k));
+                if target < w(func.block_count) {
+                    let cursor = u64_at(in matched, target);
+                    let successor = program.block(add(w(func.block_start), target));
+                    let next = if cursor < w(successor.in_count)
+                        && phi_at(in program, successor, cursor) == phi_edge(bi, w(current))
+                    {
+                        inc(cursor)
+                    } else {
+                        PHI_UNMATCHED
+                    };
+                    let ok = matched.try_set(target, next);
                 } else {
                     e0411(inout diags, "control-flow edge targets a missing block", 0, 0);
                 }
             }
         }
-        let mut actual: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut expect: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for bi in 0..w(func.block_count) {
             let block = program.block(add(w(func.block_start), bi));
-            actual.clear();
-            expect.clear();
-            for k in 0..w(block.in_count) {
-                let pair_at = add(w(block.in_start), wrapping_mul(k, 2));
-                sorted_insert(
-                    inout actual,
-                    wrapping_add(
-                        wrapping_mul(program.op(pair_at), 4294967296),
-                        program.op(inc(pair_at))
-                    )
+            if u64_at(in matched, bi) != w(block.in_count) {
+                check_unordered_phis(
+                    in program,
+                    func,
+                    in matched,
+                    in outgoing,
+                    inout successors,
+                    inout diags
                 );
+                break;
             }
-            for k in 0..edges.len() {
-                if w(u32_at(in edge_block, k)) == bi {
-                    sorted_insert(inout expect, u64_at(in edges, k));
+        }
+    }
+}
+
+// Token threading emits predecessors in source order. Other producers may
+// reorder them, so compare the complete multiset for unmatched blocks.
+fn check_unordered_phis(
+    in program: Program,
+    func: FnRow,
+    in matched: ChunkSeq[u64],
+    in outgoing: ChunkSeq[u32],
+    inout successors: ChunkSeq[u32],
+    inout diags: Diags
+) {
+    let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut edge_blocks: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for source in 0..w(func.block_count) {
+        let block = program.block(add(w(func.block_start), source));
+        let edge = phi_edge(source, w(u32_at(in outgoing, source)));
+        targets(in program, block, inout successors);
+        for k in 0..successors.len() {
+            edge_blocks.push(u32_at(in successors, k));
+            edges.push(edge);
+        }
+    }
+    let mut actual: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for bi in 0..w(func.block_count) {
+        let block = program.block(add(w(func.block_start), bi));
+        if u64_at(in matched, bi) == w(block.in_count) {
+            continue;
+        }
+        actual.clear();
+        for k in 0..w(block.in_count) {
+            sorted_insert(inout actual, phi_at(in program, block, k));
+        }
+        let mut seen: u64 = 0;
+        let mut same = true;
+        // `edges` is already sorted by source and each source has one token.
+        for k in 0..edges.len() {
+            if w(u32_at(in edge_blocks, k)) == bi {
+                if seen >= actual.len() || u64_at(in actual, seen) != u64_at(in edges, k) {
+                    same = false;
+                    break;
                 }
+                seen = inc(seen);
             }
-            let mut same = actual.len() == expect.len();
-            if same {
-                for k in 0..actual.len() {
-                    if u64_at(in actual, k) != u64_at(in expect, k) {
-                        same = false;
-                    }
-                }
-            }
-            if !same {
-                e0411(inout diags, "state-token phi does not match predecessor evidence", 0, 0);
-            }
+        }
+        if !same || seen != actual.len() {
+            e0411(inout diags, "state-token phi does not match predecessor evidence", 0, 0);
         }
     }
 }
@@ -1284,16 +1348,17 @@ impl Pool {
         }
         let record = match self.stored.try_get(w(wrapping_sub(stored_index, 1))) {
             Option::Some(row) => row,
-            Option::None => Stored {
-                slot_start: 0,
-                slot_count: 0,
-                moved_start: 0,
-                moved_count: 0,
-                value_start: 0,
-                value_count: 0,
-                loan_start: 0,
-                loan_count: 0
-            },
+            Option::None =>
+                Stored {
+                    slot_start: 0,
+                    slot_count: 0,
+                    moved_start: 0,
+                    moved_count: 0,
+                    value_start: 0,
+                    value_count: 0,
+                    loan_start: 0,
+                    loan_count: 0
+                },
         };
         state
             .slots
@@ -1428,6 +1493,10 @@ pub struct Flow {
     scrutinees: ChunkSeq[u32],
     // The function values `func` calls indirectly (`callees`, #1242), sorted.
     callees: ChunkSeq[u32],
+    // The element view `try_get` values whose match binds `in`, and those
+    // that bind `inout` (`element_views`), sorted.
+    views_in: ChunkSeq[u32],
+    views_inout: ChunkSeq[u32],
     origins: Origins,
     // local consume witnesses: id -> span, cleared per block
     has_witness: ChunkSeq[u8],
@@ -1448,6 +1517,8 @@ pub fn flow_new() -> Flow {
         reservable: ChunkSeq::new[u32](),
         scrutinees: ChunkSeq::new[u32](),
         callees: ChunkSeq::new[u32](),
+        views_in: ChunkSeq::new[u32](),
+        views_inout: ChunkSeq::new[u32](),
         origins: origins_new(),
         has_witness: ChunkSeq::new[u8](),
         witness_s0: ChunkSeq::new[u64](),
@@ -2254,12 +2325,6 @@ impl Flow {
         let mut loan_pass: u8 = 255;
         let mut loan_from: u64 = 0;
         let mut loan_count: u64 = 0;
-        // Element view matches (`match s.try_get(i)`, #1221) are not
-        // ported: the encoder (`program_encodable` in
-        // tests/common/check_words.rs) refuses every world with element
-        // views, and the hybrid build runs `rust_validate` for it, so no
-        // `try_get` payload reaches this checker. Test:
-        // `element_views_stay_on_rust` in tests/hybrid_ir_check.rs.
         if inst.op == OP_READ {
             let root = n32(program.op(operand_start));
             let read_pass = wrapping_u8(program.op(inc(operand_start)));
@@ -2329,11 +2394,16 @@ impl Flow {
             } else {
                 types.infer
             };
-            // A borrowed scrutinee binds borrows of its payloads.
+            // An element view's match binds its element as the view lends
+            // it; a borrowed scrutinee binds borrows of its payloads.
             let borrowed = self.scrutinee(value)
                 && val_index < 9223372036854775808
                 && !state.val_at(val_index).owned;
-            let pass = if borrowed {
+            let pass = if sorted_contains(in self.views_in, value) {
+                TyPass::In
+            } else if sorted_contains(in self.views_inout, value) {
+                TyPass::Inout
+            } else if borrowed {
                 TyPass::In
             } else {
                 self.consume(inout state, inout types, in names, in world, value, s0, s1);
@@ -2461,6 +2531,11 @@ impl Flow {
                 }
             }
         } else if inst.op == OP_SEQ || inst.op == OP_CALL {
+            // An element view's `try_get` names an element its sequence
+            // keeps owning.
+            if inst.op == OP_SEQ && (inst.flags & (F_VIEW_IN | F_VIEW_INOUT)) != 0 {
+                owned = false;
+            }
             self.activate(
                 in state,
                 inout types,
@@ -2939,6 +3014,20 @@ impl Flow {
                 );
             }
         }
+        // `views_in` and `views_inout`: the element view `try_get` values.
+        self.views_in.clear();
+        self.views_inout.clear();
+        for bi in 0..w(func.block_count) {
+            let block = program.block(add(w(func.block_start), bi));
+            for ii in 0..w(block.inst_count) {
+                let inst = program.inst(add(w(block.inst_start), ii));
+                if inst.op == OP_SEQ && (inst.flags & F_VIEW_IN) != 0 {
+                    let added = set_insert(inout self.views_in, inst.dest);
+                } else if inst.op == OP_SEQ && (inst.flags & F_VIEW_INOUT) != 0 {
+                    let added = set_insert(inout self.views_inout, inst.dest);
+                }
+            }
+        }
         // `callees`: the function values `func` calls. Calling a borrowed slot
         // of a function type that is not `copy` (a lent function
         // parameter, §4.2) reads it.
@@ -3107,18 +3196,19 @@ pub fn validate_digest(
     for fi in 0..program.fns.len() {
         let func = match program.fns.try_get(fi) {
             Option::Some(func) => func,
-            Option::None => FnRow {
-                param_start: 0,
-                param_count: 0,
-                bound_start: 0,
-                bound_count: 0,
-                capture_start: 0,
-                capture_count: 0,
-                value_ty_start: 0,
-                value_ty_count: 0,
-                block_start: 0,
-                block_count: 0
-            },
+            Option::None =>
+                FnRow {
+                    param_start: 0,
+                    param_count: 0,
+                    bound_start: 0,
+                    bound_count: 0,
+                    capture_start: 0,
+                    capture_count: 0,
+                    value_ty_start: 0,
+                    value_ty_count: 0,
+                    block_start: 0,
+                    block_count: 0
+                },
         };
         flow.function(
             inout types,
@@ -3183,18 +3273,19 @@ pub fn validate_into(
     for fi in 0..program.fns.len() {
         let func = match program.fns.try_get(fi) {
             Option::Some(func) => func,
-            Option::None => FnRow {
-                param_start: 0,
-                param_count: 0,
-                bound_start: 0,
-                bound_count: 0,
-                capture_start: 0,
-                capture_count: 0,
-                value_ty_start: 0,
-                value_ty_count: 0,
-                block_start: 0,
-                block_count: 0
-            },
+            Option::None =>
+                FnRow {
+                    param_start: 0,
+                    param_count: 0,
+                    bound_start: 0,
+                    bound_count: 0,
+                    capture_start: 0,
+                    capture_count: 0,
+                    value_ty_start: 0,
+                    value_ty_count: 0,
+                    block_start: 0,
+                    block_count: 0
+                },
         };
         flow.function(
             inout types,

@@ -155,6 +155,57 @@ fn ir_check_unoptimized_matches_rust() {
     assert_eq!(bad, 0);
 }
 
+#[test]
+fn state_token_phis_match_rust() {
+    let parsed = vesper::parser::parse(
+        "fn main() -> i64 { let mut x = 0; if true { x = 1; } else { x = 2; }; x }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    let mut program = vesper::ir::lower_world(world);
+    let words = package().entry("check_ir_words", true);
+    let diagnostics = |program: &vesper::ir::Program| {
+        let input = check_words::ir_input(world, program).expect("IR input encodes");
+        let actual = check_words::decode_diagnostics(&words.words(&input));
+        assert_eq!(actual, vesper::ir_check::validate(world, program));
+        actual
+    };
+    assert!(diagnostics(&program).is_empty());
+
+    let function = program.functions.get_mut("main").unwrap();
+    let join = function
+        .blocks
+        .iter_mut()
+        .find(|block| block.incoming_tokens.len() > 1)
+        .expect("the branch has a join");
+    join.incoming_tokens.reverse();
+    let predecessor = join.incoming_tokens[0].0;
+    assert!(diagnostics(&program).is_empty());
+
+    let function = program.functions.get_mut("main").unwrap();
+    function.blocks[predecessor].outgoing_token ^= 1;
+    let errors = diagnostics(&program);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].message, "block returns stale state evidence");
+
+    vesper::ir::thread_tokens(&mut program);
+    let function = program.functions.get_mut("main").unwrap();
+    let join = function
+        .blocks
+        .iter_mut()
+        .find(|block| block.incoming_tokens.len() > 1)
+        .expect("the branch has a join");
+    join.incoming_tokens.pop();
+    let errors = diagnostics(&program);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        errors[0].message,
+        "state-token phi does not match predecessor evidence"
+    );
+}
+
 /// Origin labels past Rust's indexing limits (`Origins::try_build`): every
 /// parameter renamed to a name over 1,024 bytes, so Rust keeps no origins
 /// for the function and reports its diagnostics without related labels or
@@ -217,11 +268,11 @@ fn ir_check_origin_limits_match_rust() {
     assert_eq!(bad, 0);
 }
 
-/// Element view matches (#1221) are not in `@vesper/ir-check` yet, so the
-/// hybrid build leaves their programs to Rust: `ir_input` refuses them, and
-/// the Rust check of the valid linear-element program reports nothing.
+/// Element view matches (#1221) reach `@vesper/ir-check` as instruction
+/// flags: the valid linear-element program checks clean in Rust and in
+/// Vesper, and its IR mutants get the same diagnostics from both.
 #[test]
-fn element_views_stay_on_rust() {
+fn element_views_match_rust() {
     let source = "linear struct Ticket { id: u64 }
 fn id(in t: Ticket) -> u64 { t.id }
 fn stamp(inout t: Ticket) { t.id = wrapping_add(t.id, 10); }
@@ -243,8 +294,33 @@ fn main() -> u64 { handle Fail[RuntimeError] in { body() } with { return x => x,
     let w = &checked.world;
     assert!(!w.element_views.is_empty(), "no element views recorded");
     let program = vesper::ir::lower_world(w);
-    assert!(check_words::ir_input(w, &program).is_none());
+    let input = check_words::ir_input(w, &program).expect("element views encode");
     assert_eq!(vesper::ir_check::validate(w, &program), vec![]);
+    let words = package().entry("check_ir_words", true);
+    assert_eq!(
+        check_words::decode_diagnostics(&words.words(&input)),
+        vec![]
+    );
+    // Every mutant of it agrees too (they make the checker's diagnostics
+    // fire around the views).
+    let text = package().entry("check_ir_text", true);
+    for m in 1..=IR_MUTANTS {
+        let mutant = ir_mutant(&program, m);
+        let Some(input) = check_words::ir_input(w, &mutant) else {
+            continue;
+        };
+        let rust = vesper::ir_check::validate(w, &mutant);
+        assert_eq!(
+            first_difference(&diagnostics_text(&rust), &text.text(&input)),
+            None,
+            "mutant {m}"
+        );
+        assert_eq!(
+            check_words::decode_diagnostics(&words.words(&input)),
+            rust,
+            "mutant {m}"
+        );
+    }
 }
 
 /// Lent closures and lent function parameters (#1261): calling a lent

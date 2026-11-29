@@ -107,11 +107,11 @@ fn traits_models_projections_unicode_and_row_shadowing() {
             "pub trait Tr[T: mod copy, e: eff] { type A: mod copy; fn f(in self, x: T::A) -> <T as Tr>::A eff [e]; } model ByX[T: Tr]: Tr[T] for T where T: Tr { type A = i64; fn f(in self, x: T::A) -> <T as Tr>::A { x } } use model ByX;",
             "impl @scope/codec::Codec for Item { type Out = Item; fn go(in self) -> Item { self } }",
             "fn f[e: eff](xs: (i64, i64), i: i64) -> i64 { xs[i] }",
-            "fn f[e: eff]() { handle E state foo = foo[e]() in {} with { return x => x, op(y, k) => k(y), } }",
-            "fn grouped[e: eff](xs: (i64, i64), e: i64) { (xs)[e]; (((xs)))[e]; (xs,)[e](); (helper)[e](); }",
+            "fn f[e: eff]() { handle E state foo = foo[eff e]() in {} with { return x => x, op(y, k) => k(y), } }",
+            "fn grouped[e: eff](xs: (i64, i64), e: i64) { (xs)[e]; (((xs)))[e]; (xs,)[e](); (helper)[eff e](); }",
             "fn f[e: eff](e: i64, xs: (i64, i64)) -> i64 { let get = |values: (i64, i64)| values[e]; match Some(xs) { Some(values) => values[e], None => 0, } }",
-            "fn f[e: eff](xs: (i64, i64)) { let e = 0; xs[e]; helper[e](); { let xs = 1; helper[e](); } }",
-            "fn f() -> String { \"\\u0000\\u0041\\u00e9\\uD834\\uDD1E\" }",
+            "fn f[e: eff](xs: (i64, i64)) { let e = 0; xs[e]; helper[eff e](); { let xs = 1; helper[eff e](); } }",
+            "fn f() -> String { \"\\0\\x41\\u{e9}\\u{1D11E}\" }",
         ] {
             let expected = parser::parse(source);
             assert!(
@@ -133,7 +133,7 @@ fn traits_models_projections_unicode_and_row_shadowing() {
             "\\uD800\\u0041",
             "\\u0z01",
             "\\u123",
-            "\\u{41}",
+            "\\u0041",
         ] {
             let source = format!("fn f() -> String {{ \"{escape}\" }}");
             let program = program(&front, source.as_bytes());
@@ -181,8 +181,8 @@ fn truncated_declarations_keep_the_seed_first_diagnostic() {
             "trait T[A: mod copy] { type Out: mod copy; fn f(in self) -> A; }",
             "model M: T for X { type Out = X; fn f(in self) -> X { self } }",
             "fn f[e: eff](xs: (i64, i64), i: i64) -> i64 { xs[i] }",
-            "fn f[e: eff]() { handle E state foo = foo[e]() in {} with { return x => x, op(y, k) => k(y), } }",
-            "fn f() -> String { \"\\uD834\\uDD1E\" }",
+            "fn f[e: eff]() { handle E state foo = foo[eff e]() in {} with { return x => x, op(y, k) => k(y), } }",
+            "fn f() -> String { \"\\u{1D11E}\" }",
         ] {
             for end in (0..=whole.len())
                 .step_by(7)

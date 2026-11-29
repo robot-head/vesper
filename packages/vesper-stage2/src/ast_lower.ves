@@ -3,30 +3,233 @@
 
 use @vesper/ast::{
     ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, Lit as SurfLit, ParamNode, PatNode,
-    StmtNode, list_at, list_len, none as ast_none
+    StmtNode, list_at, list_len, none as ast_none, LIT_BYTE_STRING
 };
-use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{EffNode, Types, Vars, substitute, vars_new};
+use @vesper/check-data::names::{Names, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST};
+use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, u32_at, w};
-use @vesper/check-data::world::{Generic, World, set_by_symbol};
+use @vesper/check-data::world::{Bounds, Generic, World, bounds_new, constructor, set_by_symbol};
 use @vesper/check-names-packages::{AssembledModule};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
     Ast as IrAst, Cl, Ef, Eop, Ex, FnR, Gn, Hd, PathR, Pm, Pt, hd_lit_tys
 };
+use @vesper/place-ir-lower::lower::{wrapping_op};
 use @vesper-std/arena::{idx_from_raw};
 use self::collect::{CollectedProgram, ParamInfo, lower_effects, lower_ty, translate_sym};
 use self::float_math::{
     FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, UNARY_FLOAT_ARGUMENTS, math_arity, math_op
 };
 use self::traits::{MonoPlan, Rename, TraitInfo, find_rename, inst_vars, thunk_at};
+use self::typecheck::{split_last_colon};
 
 const NONE64: u64 = 18446744073709551615;
 const NONE32: u32 = 4294967295;
+const PATTERN_FIELD_WORDS: u64 = 2;
+const COPY_FIELD_FLOOR: u8 = 1;
+const CONSTRUCTOR_VARIANT_MASK: u64 = 4294967295;
+const REST_FIELD_WORK_LIMIT: u64 = 1048576;
+const REST_TYPE_DEPTH_LIMIT: u64 = 128;
 
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
+
+pub fn contains_byte_strings(in ast: IrAst) -> bool {
+    for i in 0..ast.exs.len() {
+        let expr = ast.ex(i);
+        if expr.kind == X_LITERAL && expr.a == Lit::ByteString {
+            return true;
+        }
+    }
+    for i in 0..ast.pts.len() {
+        let pat = ast.pt(i);
+        if pat.kind == Pat::Literal && pat.a == Lit::ByteString {
+            return true;
+        }
+    }
+    false
+}
+fn rest_field(in ast: IrAst, p: Pt, in names: Names) -> u64 {
+    if p.kind == Pat::Constructor && p.n != 0 {
+        let field = wrapping_add(p.b, wrapping_mul(wrapping_sub(p.n, 1), PATTERN_FIELD_WORDS));
+        if names.spells(n32(ast.px(field)), in PATTERN_REST.as_bytes()) {
+            return field;
+        }
+    }
+    NONE64
+}
+
+pub fn contains_pattern_rests(in ast: IrAst, in names: Names) -> bool {
+    for i in 0..ast.pts.len() {
+        if rest_field(in ast, ast.pt(i), in names) != NONE64 {
+            return true;
+        }
+    }
+    false
+}
+
+// An explicit Copy floor cannot make an intrinsically owned component
+// disposable. Check the fields against their actual type arguments.
+fn rest_type_copy(
+    in types: Types,
+    in world: World,
+    ty: u32,
+    in bounds: Bounds,
+    depth: u64,
+    inout remaining: u64
+) -> bool {
+    if remaining == 0 || depth == REST_TYPE_DEPTH_LIMIT {
+        return false;
+    }
+    remaining = wrapping_sub(remaining, 1);
+    let node = types.node(ty);
+    let next = wrapping_add(depth, 1);
+    if node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if !rest_type_copy(
+                in types,
+                in world,
+                types.arg(ty, i),
+                in bounds,
+                next,
+                inout remaining
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    if node.n == 0 && (world.k.is_scalar(node.name) || bounds.get(node.name) == TyMode::Copy) {
+        return true;
+    }
+    let index = world.lookup(node.name);
+    if index == NONE32 {
+        return false;
+    }
+    let adt = world.adt(index);
+    if adt.mode != TyMode::Copy || adt.gn != node.n {
+        return false;
+    }
+    let mut component = bounds_new();
+    for i in 0..w(adt.gn) {
+        if !rest_type_copy(in types, in world, types.arg(ty, i), in bounds, next, inout remaining) {
+            return false;
+        }
+        let param = world.generic(wrapping_add(w(adt.ga), i));
+        component.set(param.name, TyMode::Copy);
+    }
+    for i in 0..w(adt.vn) {
+        let variant = world.variant(wrapping_add(w(adt.va), i));
+        for j in 0..w(variant.fc) {
+            let field = world.field(wrapping_add(w(variant.fa), j));
+            if field.modality > COPY_FIELD_FLOOR
+                || !rest_type_copy(
+                    in types,
+                    in world,
+                    field.ty,
+                    in component,
+                    next,
+                    inout remaining
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// The existing wildcard lowering can discard a field known to be Copy
+// without a drop or a partial move. Leave any other rest for the guard in
+// lib.ves, which precedes code generation.
+fn expand_copy_pattern_rests(inout lc: LowerCtx, in world: World) {
+    let mut remaining = REST_FIELD_WORK_LIMIT;
+    for i in 0..lc.ir.pts.len() {
+        let mut p = lc.ir.pt(i);
+        let rest = rest_field(in lc.ir, p, in lc.names);
+        if rest == NONE64 || p.c == 0 {
+            continue;
+        }
+        let (qualifier, name) = split_last_colon(inout lc.names, n32(p.a));
+        let ctor = constructor(in world, qualifier, name);
+        if ctor == NONE64 {
+            continue;
+        }
+        let variant = world.variant(ctor & CONSTRUCTOR_VARIANT_MASK);
+        let fields = w(variant.fc);
+        let cost = match checked_mul_u64(fields, p.n) {
+            Option::Some(cost) => cost,
+            Option::None => continue,
+        };
+        if !variant.named || cost > remaining {
+            continue;
+        }
+        remaining = wrapping_sub(remaining, cost);
+        let mut present = ChunkSeq::new[u8]();
+        present.resize(fields, 0);
+        let mut valid = true;
+        for j in 0..wrapping_sub(p.n, 1) {
+            let at = wrapping_add(p.b, wrapping_mul(j, PATTERN_FIELD_WORDS));
+            let field = world.find_field(variant, n32(lc.ir.px(at)));
+            if field == NONE32 {
+                valid = false;
+                break;
+            }
+            let offset = wrapping_sub(w(field), w(variant.fa));
+            if present.try_get(offset).unwrap_or(1) != 0 {
+                valid = false;
+                break;
+            }
+            present.try_set(offset, 1);
+        }
+        if !valid {
+            continue;
+        }
+        let bounds = bounds_new();
+        for j in 0..fields {
+            if present.try_get(j).unwrap_or(1) == 0 {
+                let field = world.field(wrapping_add(w(variant.fa), j));
+                if field.modality > COPY_FIELD_FLOOR
+                    || !rest_type_copy(
+                        in lc.types,
+                        in world,
+                        field.ty,
+                        in bounds,
+                        0,
+                        inout remaining
+                    )
+                {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let first = lc.ir.pxs.len();
+        let wildcard = lc.ir.px(wrapping_add(rest, 1));
+        for at in p.b..rest {
+            let value = lc.ir.px(at);
+            lc.ir.pxs.push(value);
+        }
+        for j in 0..fields {
+            if present.try_get(j).unwrap_or(1) == 0 {
+                let field = world.field(wrapping_add(w(variant.fa), j));
+                lc.ir.pxs.push(w(field.name));
+                lc.ir.pxs.push(wildcard);
+            }
+        }
+        p.b = first;
+        p.n = fields;
+        lc.ir.pts.try_set(i, p);
+    }
+}
+
 const X_STRUCT: u8 = 4;
 const X_FIELD: u8 = 5;
 const X_INDEX: u8 = 6;
@@ -91,13 +294,8 @@ fn sym(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, sym_id: u32) -> u32 {
         return ast_none();
     }
     match lc.caches.try_get_mut(mod_idx) {
-        Option::Some(cache) => translate_sym(
-            in ast,
-            sym_id,
-            inout lc.names,
-            inout cache,
-            inout lc.tmp
-        ),
+        Option::Some(cache) =>
+            translate_sym(in ast, sym_id, inout lc.names, inout cache, inout lc.tmp),
         Option::None => ast_none(),
     }
 }
@@ -138,10 +336,12 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
             Lit::Bool
         } else if lit.kind == 4 {
             Lit::String
+        } else if lit.kind == LIT_BYTE_STRING {
+            Lit::ByteString
         } else {
             Lit::Int
         };
-        let lo = if lit.kind == 4 {
+        let lo = if lit.kind == 4 || lit.kind == LIT_BYTE_STRING {
             widen_u64(sym(inout lc, in ast, mod_idx, n32(lit.bits)))
         } else if lit.kind == 1 && lit.neg {
             wrapping_sub(0, lit.bits)
@@ -183,12 +383,13 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
     let n = list_len(in ast, p.b) / 2;
     let mut pairs = ChunkSeq::new[u64]();
     for i in 0..n {
-        let fnm = sym(inout lc, in ast, mod_idx, list_at(in ast, p.b, wrapping_mul(i, 2)));
+        let field = wrapping_mul(i, PATTERN_FIELD_WORDS);
+        let fnm = sym(inout lc, in ast, mod_idx, list_at(in ast, p.b, field));
         let sub = lower_pat(
             inout lc,
             in ast,
             mod_idx,
-            list_at(in ast, p.b, wrapping_add(wrapping_mul(i, 2), 1))
+            list_at(in ast, p.b, wrapping_add(field, 1))
         );
         pairs.push(widen_u64(fnm));
         pairs.push(sub);
@@ -311,7 +512,10 @@ fn intrinsic_class(in names: Names, sym: u32) -> u64 {
             || name_starts(in names, sym, in NEAREST_PREFIX)
             || name_starts(in names, sym, in "to_bits_")
             || name_starts(in names, sym, in "from_bits_"));
-    if float_conversion {
+    if float_conversion
+        || name_eq(in names, sym, in "f32::from_bits")
+        || name_eq(in names, sym, in "f64::from_bits")
+    {
         // `widen_<f>` is both a conversion and a float intrinsic: unary
         // either way.
         return I_FLOAT;
@@ -364,10 +568,12 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             Lit::Bool
         } else if lit.kind == 4 {
             Lit::String
+        } else if lit.kind == LIT_BYTE_STRING {
+            Lit::ByteString
         } else {
             Lit::Int
         };
-        let lo = if lit.kind == 4 {
+        let lo = if lit.kind == 4 || lit.kind == LIT_BYTE_STRING {
             widen_u64(sym(inout lc, in ast, mod_idx, n32(lit.bits)))
         } else if lit.kind == 1 && lit.neg {
             wrapping_sub(0, lit.bits)
@@ -484,14 +690,15 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                         }
                         if st.ty != ast_none() {
                             let lty = match lc.caches.try_get_mut(mod_idx) {
-                                Option::Some(cache) => lower_ty(
-                                    in ast,
-                                    st.ty,
-                                    inout lc.names,
-                                    inout lc.types,
-                                    inout cache,
-                                    inout lc.tmp
-                                ),
+                                Option::Some(cache) =>
+                                    lower_ty(
+                                        in ast,
+                                        st.ty,
+                                        inout lc.names,
+                                        inout lc.types,
+                                        inout cache,
+                                        inout lc.tmp
+                                    ),
                                 Option::None => 0,
                             };
                             let lty = inst_ty(inout lc, lty);
@@ -542,14 +749,15 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             let mut targs = ChunkSeq::new[u64]();
             for i in 0..m {
                 let ty = match lc.caches.try_get_mut(mod_idx) {
-                    Option::Some(cache) => lower_ty(
-                        in ast,
-                        list_at(in ast, e.b, i),
-                        inout lc.names,
-                        inout lc.types,
-                        inout cache,
-                        inout lc.tmp
-                    ),
+                    Option::Some(cache) =>
+                        lower_ty(
+                            in ast,
+                            list_at(in ast, e.b, i),
+                            inout lc.names,
+                            inout lc.types,
+                            inout cache,
+                            inout lc.tmp
+                        ),
                     Option::None => 0,
                 };
                 let ty = inst_ty(inout lc, ty);
@@ -582,10 +790,11 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                         let (rhs, pass) = match ast.args
                             .get(idx_from_raw[ArgNode](list_at(in ast, e.c, 0)))
                         {
-                            Option::Some(ag) => (
-                                lower_expr(inout lc, in ast, mod_idx, ag.expr),
-                                widen_u64(ag.pass)
-                            ),
+                            Option::Some(ag) =>
+                                (
+                                    lower_expr(inout lc, in ast, mod_idx, ag.expr),
+                                    widen_u64(ag.pass)
+                                ),
                             Option::None => (0, 0),
                         };
                         // The `.eq` call's callee and argument pass stay on
@@ -653,7 +862,14 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
     }
     if e.kind == 7 {
         let base = lower_expr(inout lc, in ast, mod_idx, e.a);
-        let fnm = sym(inout lc, in ast, mod_idx, e.b);
+        let name = sym(inout lc, in ast, mod_idx, e.b);
+        let fnm = if lc.names.spells(name, in CHECKED_INDEX.as_bytes()) {
+            lc.names.intern(in "try_get".as_bytes())
+        } else if lc.names.spells(name, in CHECKED_INDEX_MUT.as_bytes()) {
+            lc.names.intern(in "try_get_mut".as_bytes())
+        } else {
+            name
+        };
         let idx = lc.ir.exs.len();
         lc.ir.exs.push(Ex {
             kind: X_FIELD,
@@ -722,7 +938,8 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         return idx;
     }
     if e.kind == 11 || e.kind == 12 {
-        let mut op = sym(inout lc, in ast, mod_idx, e.a);
+        let source_op = sym(inout lc, in ast, mod_idx, e.a);
+        let mut op = wrapping_op(inout lc.names, source_op);
         let mut l = lower_expr(inout lc, in ast, mod_idx, e.b);
         let mut r = lower_expr(inout lc, in ast, mod_idx, e.c);
         if e.kind == 12 {
@@ -811,14 +1028,15 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         let tn = list_len(in ast, eff_node.args);
         for ti in 0..tn {
             let ty = match lc.caches.try_get_mut(mod_idx) {
-                Option::Some(cache) => lower_ty(
-                    in ast,
-                    list_at(in ast, eff_node.args, ti),
-                    inout lc.names,
-                    inout lc.types,
-                    inout cache,
-                    inout lc.tmp
-                ),
+                Option::Some(cache) =>
+                    lower_ty(
+                        in ast,
+                        list_at(in ast, eff_node.args, ti),
+                        inout lc.names,
+                        inout lc.types,
+                        inout cache,
+                        inout lc.tmp
+                    ),
                 Option::None => 0,
             };
             let ty = inst_ty(inout lc, ty);
@@ -951,14 +1169,15 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         for pi in 0..pn {
             let pm = match ast.params.get(idx_from_raw[ParamNode](list_at(in ast, e.a, pi))) {
                 Option::Some(v) => v,
-                Option::None => ParamNode {
-                    name: ast_none(),
-                    pass: 0,
-                    projections: 0,
-                    ty: ast_none(),
-                    start: 0,
-                    end: 0
-                },
+                Option::None =>
+                    ParamNode {
+                        name: ast_none(),
+                        pass: 0,
+                        projections: 0,
+                        ty: ast_none(),
+                        start: 0,
+                        end: 0
+                    },
             };
             let pname = if pm.name == ast_none() {
                 0
@@ -969,14 +1188,15 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                 0
             } else {
                 match lc.caches.try_get_mut(mod_idx) {
-                    Option::Some(cache) => lower_ty(
-                        in ast,
-                        pm.ty,
-                        inout lc.names,
-                        inout lc.types,
-                        inout cache,
-                        inout lc.tmp
-                    ),
+                    Option::Some(cache) =>
+                        lower_ty(
+                            in ast,
+                            pm.ty,
+                            inout lc.names,
+                            inout lc.types,
+                            inout cache,
+                            inout lc.tmp
+                        ),
                     Option::None => 0,
                 }
             };
@@ -996,6 +1216,32 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         } else {
             lower_expr(inout lc, in ast, mod_idx, e.e)
         };
+        let (result, effects) = match lc.caches.try_get_mut(mod_idx) {
+            Option::Some(cache) => {
+                let result = if e.c == ast_none() {
+                    lc.types.infer
+                } else {
+                    lower_ty(in ast, e.c, inout lc.names, inout lc.types, inout cache, inout lc.tmp)
+                };
+                let effects = lower_effects(
+                    in ast,
+                    e.d,
+                    inout lc.names,
+                    inout lc.types,
+                    inout cache,
+                    inout lc.tmp
+                );
+                (result, effects)
+            },
+            Option::None => (lc.types.infer, lc.types.empty_row),
+        };
+        let result = inst_ty(inout lc, result);
+        // Stage 2 has no explicit move list here. With m = 0, use x to
+        // retain the surface closure's signature for the Stage 2 checker.
+        let signature = lc.ir.xs.len();
+        lc.ir.xs.push(w(result));
+        lc.ir.xs.push(w(effects));
+        lc.ir.xs.push(w(e.b));
         let pool = lc.ir.pool_count;
         lc.ir.pool_count = wrapping_add(lc.ir.pool_count, 1);
         let idx = lc.ir.exs.len();
@@ -1008,7 +1254,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             c: body,
             n: pn,
             m: 0,
-            x: 0
+            x: signature
         });
         return idx;
     }
@@ -1136,14 +1382,15 @@ fn lower_renamed_call(
         let mut targs = ChunkSeq::new[u64]();
         for i in 0..m {
             let ty = match lc.caches.try_get_mut(mod_idx) {
-                Option::Some(cache) => lower_ty(
-                    in ast,
-                    list_at(in ast, e.b, i),
-                    inout lc.names,
-                    inout lc.types,
-                    inout cache,
-                    inout lc.tmp
-                ),
+                Option::Some(cache) =>
+                    lower_ty(
+                        in ast,
+                        list_at(in ast, e.b, i),
+                        inout lc.names,
+                        inout lc.types,
+                        inout cache,
+                        inout lc.tmp
+                    ),
                 Option::None => 0,
             };
             let ty = inst_ty(inout lc, ty);
@@ -1231,6 +1478,9 @@ pub fn build_ir_ast_traits(
         eff_decls: prog_eff_decls,
         eff_ops: prog_eff_ops,
         eff_gens: prog_eff_gens,
+        adt_sites: _,
+        region_declarations: _,
+        region_active: _,
         tr: prog_tr,
         mono: prog_mono,
     } = prog;
@@ -1329,6 +1579,16 @@ pub fn build_ir_ast_traits(
         let ex1 = lc.ir.exs.len();
         ex_start.push(ex0);
         ex_end.push(ex1);
+        let cap_start = lc.ir.caps.len();
+        let effects = lc.types.row(f.effects);
+        let mut cap_count: u64 = 0;
+        for i in 0..w(effects.n) {
+            let effect = lc.types.effect_at(wrapping_add(w(effects.a), i));
+            if effect.label != 0 && effect.name == prog_world.k.region {
+                lc.ir.add_cap(wrapping_sub(effect.label, 1), effect.name);
+                cap_count = wrapping_add(cap_count, 1);
+            }
+        }
         let fidx = lc.ir.fns.len();
         lc.ir.fns.push(FnR {
             key: f.name,
@@ -1341,8 +1601,8 @@ pub fn build_ir_ast_traits(
             effects: f.effects,
             generic_start: ga,
             generic_count: widen_u64(f.gn),
-            cap_start: 0,
-            cap_count: 0,
+            cap_start: cap_start,
+            cap_count: cap_count,
             owner: f.name,
             ext_start: 0,
             ext_count: 0
@@ -1507,5 +1767,6 @@ pub fn build_ir_ast_traits(
             }
         }
     }
+    expand_copy_pattern_rests(inout lc, in prog_world);
     (lc.ir, lc.names, lc.types, prog_world, prog_tr)
 }

@@ -34,8 +34,8 @@ use self::load::{
     effect_decl_at, fn_at, item_at, item_name, tr, variant_name
 };
 use self::resolve::{
-    ambiguous, group, is_foreign, is_generated, local_of, lookup, name_of, no_key, overrides,
-    reexports, shown, use_module
+    collect_module_aliases, imported_module, unknown_import, ambiguous, group, is_foreign,
+    is_generated, local_of, lookup, name_of, no_key, overrides, reexports, shown, use_module
 };
 use self::rename::{assoc_decl_at, conf_at, effects, item, owner, trait_ref};
 
@@ -328,6 +328,12 @@ fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 end
             );
             if key == no_key() {
+                if loader.err_code == unknown_import()
+                    && imported_module(in loader, target_module, use_row, name_row) != none()
+                {
+                    loader.err_code = 0;
+                    continue;
+                }
                 emit(inout loader, file);
                 continue;
             }
@@ -685,7 +691,11 @@ pub struct AssemblyMetadata {
     // for none); the message and help bytes follow each other in
     // `diagnostic_text`.
     diagnostic_rows: ChunkSeq[u64],
-    diagnostic_text: ChunkSeq[u8]
+    diagnostic_text: ChunkSeq[u8],
+    // The parse diagnostics, as rows of the same shape, which
+    // `packages::load` reports before the assembler's.
+    parse_diagnostic_rows: ChunkSeq[u64],
+    parse_diagnostic_text: ChunkSeq[u8]
 }
 
 // A package-loader expansion plan consumes the same relative module IDs
@@ -739,14 +749,12 @@ pub fn resolve_sugar_imports_bytes(in input: Slice[u8]) -> ChunkSeq[ResolvedSuga
                     push_sym(in loader, local_of(in loader, name_row), inout local_name);
                     let mut definition_name = String::new();
                     push_sym(in loader, lo(key), inout definition_name);
-                    resolved.push(
-                        sink ResolvedSugarImport {
-                            caller_module: n32(module),
-                            local_name: local_name,
-                            definition_module: hi(key),
-                            definition_name: definition_name
-                        }
-                    );
+                    resolved.push(sink ResolvedSugarImport {
+                        caller_module: n32(module),
+                        local_name: local_name,
+                        definition_module: hi(key),
+                        definition_name: definition_name
+                    });
                 }
             }
         }
@@ -759,11 +767,20 @@ pub fn assembly_begin(in input: Str) -> Assembly {
 }
 
 pub fn assembly_begin_bytes(in input: Slice[u8]) -> Assembly {
+    assembly_begin_tests_bytes(in input, w(none()))
+}
+
+/// `assembly_begin_bytes` with the modules of package `tests_package`
+/// parsed with their test blocks (the root package of a load with
+/// `--include-tests`); `u32::MAX` for none.
+pub fn assembly_begin_tests_bytes(in input: Slice[u8], tests_package: u64) -> Assembly {
     let mut loader = st_new();
     decode_bytes(inout loader, in input);
+    loader.tests_package = n32(tests_package);
     collect_all_bytes(inout loader, in input);
     reexports(inout loader);
     overrides(inout loader);
+    collect_module_aliases(inout loader);
     hidden_and_variants(inout loader);
     literals(inout loader);
     Assembly { loader: loader, next_module: 0 }
@@ -868,7 +885,9 @@ pub fn assembly_metadata(sink assembly: Assembly) -> AssemblyMetadata {
         sugar_policy_truncated: assembly.loader.sugar_policy_truncated,
         diagnostics: assembly.loader.diags,
         diagnostic_rows: assembly.loader.diag_rows,
-        diagnostic_text: assembly.loader.diag_text
+        diagnostic_text: assembly.loader.diag_text,
+        parse_diagnostic_rows: assembly.loader.parse_diag_rows,
+        parse_diagnostic_text: assembly.loader.parse_diag_text
     }
 }
 

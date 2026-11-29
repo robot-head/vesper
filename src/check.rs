@@ -1,7 +1,10 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
 #[path = "vector/check.rs"]
 mod vector_check;
 
@@ -27,12 +30,15 @@ mod layered;
 mod literal_typing;
 #[path = "loops/check.rs"]
 mod loop_rules;
+#[path = "check/script_ops.rs"]
+mod script_ops;
 #[path = "check/sugar.rs"]
 mod sugar;
 #[path = "loops/try_option.rs"]
 mod try_option;
 #[path = "check/world_mode.rs"]
 mod world_mode;
+pub use world_mode::AdtTable;
 
 const TRY_OPERAND: &str = "'?' requires Result[T, E], or Option[T] in a function returning Option";
 #[path = "seq/check.rs"]
@@ -42,7 +48,7 @@ mod string_rules;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
-    pub adts: BTreeMap<String, Adt>,
+    pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
     pub effects: BTreeMap<String, EffectDecl>,
     pub types: TypeMap,
@@ -82,22 +88,22 @@ pub struct World {
     /// Second-class trait objects: `dyn` parameters, vtable stubs and the
     /// vtables the program needs (empty without `dyn`; §7.1).
     pub dyn_objects: crate::dyn_trait::DynObjects,
-    /// Memoized ADT expansions of [`World::mode`]. A clone starts empty and
-    /// it never makes two worlds unequal.
-    pub mode_cache: world_mode::ModeCache,
 }
 impl World {
     pub fn collect(module: &Module) -> (Self, Vec<Diagnostic>) {
         let mut w = Self::default();
         let mut errors = vec![];
-        let mut builtins = crate::parser::parse(&format!("copy enum Option[T] {{ None, Some(T) }} copy enum Result[T, E] {{ Ok(T), Err(E) }} copy enum RuntimeError {{ DivisionByZero, IndexOutOfBounds }} {} effect Fail[E] {{ fn raise(sink error: E) -> Never; }}", crate::numeric::OVERFLOW_DECLARATION)).module;
-        if crate::regions::needs_prelude(module) {
-            builtins.items.extend(crate::regions::prelude());
-        }
-        if crate::fip::needs_prelude(module) {
-            builtins.items.extend(crate::fip::prelude());
-        }
-        let builtin_count = builtins.items.len();
+        static BUILTINS: LazyLock<Vec<Item>> = LazyLock::new(|| {
+            crate::parser::parse(&format!("copy enum Option[T] {{ None, Some(T) }} copy enum Result[T, E] {{ Ok(T), Err(E) }} copy enum RuntimeError {{ DivisionByZero, IndexOutOfBounds }} {} effect Fail[E] {{ fn raise(sink error: E) -> Never; }}", crate::numeric::OVERFLOW_DECLARATION)).module.items
+        });
+        let regions = crate::regions::needs_prelude(module).then(crate::regions::prelude);
+        let fip = crate::fip::needs_prelude(module).then(crate::fip::prelude);
+        let builtins = BUILTINS
+            .iter()
+            .chain(regions.iter().flat_map(|items| items.iter()))
+            .chain(fip.iter().flat_map(|items| items.iter()));
+        let builtin_count =
+            BUILTINS.len() + regions.map_or(0, <[Item]>::len) + fip.as_ref().map_or(0, Vec::len);
         // Built-in secret operations used by the module (§23.2).
         let secret_prelude = crate::capability_effects::secret_prelude(module);
         // Byte-order intrinsics used by the module (`vesper.arith.checked/1`).
@@ -153,8 +159,6 @@ impl World {
             })
             .collect();
         for (index, item) in builtins
-            .items
-            .iter()
             .chain(module.items.iter())
             .chain(secret_prelude.items.iter())
             .chain(width_prelude.items.iter())
@@ -296,7 +300,7 @@ impl World {
         })
     }
     /// The mode of `ty` in this world, with `bounds` giving the modes of
-    /// type parameters. ADT expansions are memoized per world
+    /// type parameters. ADT expansions are memoized per declaration snapshot
     /// ([`world_mode`]); the answer is the original algorithm's
     /// ([`world_mode::reference`]).
     pub fn mode(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
@@ -306,11 +310,6 @@ impl World {
     #[doc(hidden)]
     pub fn mode_reference(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
         world_mode::reference(self, ty, bounds)
-    }
-    /// Forgets the memoized modes. Call it after changing `adts` of a world
-    /// that has answered a `mode` query.
-    pub fn clear_mode_cache(&self) {
-        self.mode_cache.clear();
     }
     /// How many ADT expansions the mode memo holds.
     #[doc(hidden)]
@@ -408,10 +407,10 @@ impl World {
         world.function_results.remove(&func_norm.name);
 
         let mut diagnostics;
-        let mut option_tries;
-        let mut integer_nots: BTreeSet<(usize, usize)>;
+        let mut early_tries;
         let mut types;
         let mut for_plans;
+        let mut view_args;
         let mut iteration = 0usize;
         loop {
             iteration += 1;
@@ -453,29 +452,31 @@ impl World {
                 control: vec![],
                 shadowed: vec![],
                 literals: Default::default(),
-                option_tries: BTreeSet::new(),
+                early_tries: BTreeMap::new(),
                 for_sequences: BTreeMap::new(),
                 loop_borrows: vec![],
                 view_sources: vec![],
                 result_ranges: Default::default(),
                 total_operands: 0,
-                integer_nots: BTreeSet::new(),
+                script_pipes: None,
+                os_view_params: None,
+                view_args: BTreeMap::new(),
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
                 diagnostics: errors,
                 results,
                 handler_effects,
-                option_tries: tries,
+                early_tries: tries,
                 types: checked_types,
                 for_sequences: plans,
-                integer_nots: nots,
+                view_args: borrowed,
                 ..
             } = c;
-            integer_nots = nots;
-            option_tries = tries;
+            early_tries = tries;
             types = checked_types.into_map();
             for_plans = plans;
+            view_args = borrowed;
             let changed =
                 world.function_results != results || world.handler_effects != handler_effects;
             world.function_results = results;
@@ -511,7 +512,7 @@ impl World {
             }
             return diagnostics;
         }
-        if !option_tries.is_empty() {
+        if !early_tries.is_empty() {
             let after = func_norm
                 .span
                 .end
@@ -521,20 +522,9 @@ impl World {
                 items: vec![Item::Function(Box::new(func_norm.clone()))],
                 ..Module::default()
             };
-            let desugared = try_option::desugar(&single, &option_tries, after);
+            let desugared = try_option::desugar(&single, &early_tries, after);
             if let Some(Item::Function(desugared_fn)) = desugared.items.into_iter().next() {
                 return self.check_isolated_item(&desugared_fn);
-            }
-        }
-        if !integer_nots.is_empty() {
-            // Check the complements `!` on integers means instead.
-            let single = Module {
-                items: vec![Item::Function(Box::new(func_norm.clone()))],
-                ..Module::default()
-            };
-            let rewritten = integer_widths_rules::complement_nots(&single, &integer_nots);
-            if let Some(Item::Function(rewritten_fn)) = rewritten.items.into_iter().next() {
-                return self.check_isolated_item(&rewritten_fn);
             }
         }
         let after = func_norm
@@ -542,6 +532,18 @@ impl World {
             .end
             .max(types.keys().map(|k| k.1).max().unwrap_or(0))
             + 1;
+        if !view_args.is_empty() {
+            let single = Module {
+                items: vec![Item::Function(Box::new(func_norm.clone()))],
+                ..Module::default()
+            };
+            if let Some(Item::Function(rewritten)) =
+                script_ops::lower_view_args(&single, &view_args, after)
+                    .and_then(|m| m.items.into_iter().next())
+            {
+                return self.check_isolated_item(&rewritten);
+            }
+        }
         if let Some(rewritten) =
             crate::seq::element_paths::desugar_function(&func_norm, &world, &types, after)
         {
@@ -552,17 +554,6 @@ impl World {
         diagnostics
             .retain(|d| seen.insert((d.code.clone(), d.span.start, d.span.end, d.message.clone())));
         diagnostics
-    }
-
-    /// Convenience wrapper around [`Self::check_isolated_item`] returning `Ok(())`
-    /// when `func` produces zero diagnostics, or `Err(diagnostics)` otherwise.
-    pub fn check_isolated_module_fn(&self, func: &Function) -> Result<(), Vec<Diagnostic>> {
-        let diagnostics = self.check_isolated_item(func);
-        if diagnostics.is_empty() {
-            Ok(())
-        } else {
-            Err(diagnostics)
-        }
     }
 }
 
@@ -673,7 +664,7 @@ struct MoveCause {
 struct IntRange {
     lo: i128,
     hi: i128,
-    at: Arc<()>,
+    at: u64,
     /// The range of a `for` loop index (#1091), whose arithmetic may use
     /// its bounds to rule out overflow.
     looped: bool,
@@ -692,7 +683,7 @@ struct Binding {
     /// while `mutation` is the identity they were taken under.
     range: Option<IntRange>,
     // Identity changes on actual writes/invalidation, never on branch refinement.
-    mutation: Arc<()>,
+    mutation: u64,
     /// Bound by `let` without `mut`: assignment and `inout` borrows are
     /// rejected (E0313).
     frozen: bool,
@@ -728,10 +719,15 @@ struct HandlerFrame {
 struct Env {
     bindings: BTreeMap<String, Binding>,
 }
+// Forked environments share stamps until their bindings are reassigned.
+fn mutation_stamp() -> u64 {
+    static NEXT_STAMP: AtomicU64 = AtomicU64::new(0);
+    NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
+}
 impl Env {
     fn invalidate_borrowed_facts(&mut self) {
         for binding in self.bindings.values_mut().filter(|b| b.pass != Pass::Sink) {
-            binding.mutation = Arc::new(());
+            binding.mutation = mutation_stamp();
             binding.integer = None;
             binding.nonzero = false;
         }
@@ -781,6 +777,27 @@ pub fn check(module: &Module) -> Checked {
     checked
 }
 
+thread_local! {
+    // These declarations have ordinary Vesper signatures and a separately
+    // linked native definition. Source callers cannot opt into this scope.
+    static NATIVE_IMPORTS: std::cell::RefCell<BTreeSet<String>> = const {
+        std::cell::RefCell::new(BTreeSet::new())
+    };
+}
+
+pub(crate) fn with_native_imports<R>(names: BTreeSet<String>, check: impl FnOnce() -> R) -> R {
+    struct Restore(BTreeSet<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NATIVE_IMPORTS.with(|imports| {
+                imports.replace(std::mem::take(&mut self.0));
+            });
+        }
+    }
+    let _restore = Restore(NATIVE_IMPORTS.with(|imports| imports.replace(names)));
+    check()
+}
+
 /// Whether `t` is a builtin scalar (an integer, float, `bool` or `Unit`),
 /// which every backend passes as one word by value. Two-phase argument
 /// loans (§4.3) let such a value be read from a reserved `inout` place.
@@ -819,14 +836,18 @@ pub(crate) fn check_core(
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
     let module = with_consts.as_ref().unwrap_or(module);
+    let views = script_ops::prepare_views(module);
     let ceilings = sugar::Ceilings::new(&module.sugar_origins);
-    let (mut world, collection_errors) = World::collect(module);
+    let (mut world, mut collection_errors) =
+        World::collect(views.as_ref().map_or(module, |(view, _)| view));
+    crate::rest_patterns::expand(&mut world, &mut collection_errors);
     let mut resolved;
     let mut diagnostics = vec![];
     let mut iteration = 0;
-    let mut option_tries: BTreeSet<(usize, usize)>;
-    let mut integer_nots: BTreeSet<(usize, usize)>;
+    let mut early_tries: BTreeMap<(usize, usize), try_option::EarlyTry>;
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
+    let mut script_pipes;
+    let mut view_args;
     loop {
         iteration += 1;
         let mut c = Checker {
@@ -867,13 +888,15 @@ pub(crate) fn check_core(
             control: vec![],
             shadowed: vec![],
             literals: Default::default(),
-            option_tries: BTreeSet::new(),
+            early_tries: BTreeMap::new(),
             for_sequences: BTreeMap::new(),
             loop_borrows: vec![],
             view_sources: vec![],
             result_ranges: Default::default(),
             total_operands: 0,
-            integer_nots: BTreeSet::new(),
+            script_pipes: Some(BTreeMap::new()),
+            os_view_params: views.as_ref().map(|(_, sites)| sites),
+            view_args: BTreeMap::new(),
         };
         c.declarations();
         for f in world.functions.values() {
@@ -892,13 +915,15 @@ pub(crate) fn check_core(
             lent_bodies,
             string_capacity,
             resolved: trait_calls,
-            option_tries: tries,
+            early_tries: tries,
             for_sequences: plans,
-            integer_nots: nots,
+            script_pipes: pipes,
+            view_args: borrowed,
             ..
         } = c;
-        integer_nots = nots;
-        option_tries = tries;
+        script_pipes = pipes;
+        view_args = borrowed;
+        early_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
         let changed = world.function_results != results || world.handler_effects != handler_effects;
@@ -942,8 +967,13 @@ pub(crate) fn check_core(
             + 1;
         return check_core(&for_sequences::desugar(module, &for_plans, after), traits);
     }
-    if !option_tries.is_empty() {
-        // Check the early exits `?` on `Option` means instead (`try_option`).
+    if let Some(module) = script_pipes
+        .as_ref()
+        .and_then(|sites| script_ops::lower_pipes(module, sites))
+    {
+        return check_core(&module, traits);
+    }
+    if !view_args.is_empty() {
         let after = world
             .functions
             .values()
@@ -952,14 +982,21 @@ pub(crate) fn check_core(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core(&try_option::desugar(module, &option_tries, after), traits);
+        if let Some(module) = script_ops::lower_view_args(module, &view_args, after) {
+            return check_core(&module, traits);
+        }
     }
-    if !integer_nots.is_empty() {
-        // Check the complements `!` on integers means instead.
-        return check_core(
-            &integer_widths_rules::complement_nots(module, &integer_nots),
-            traits,
-        );
+    if !early_tries.is_empty() {
+        // Recheck the early-return branches with the ordinary ownership rules.
+        let after = world
+            .functions
+            .values()
+            .map(|f| f.span.end)
+            .chain(world.types.keys().map(|k| k.1))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        return check_core(&try_option::desugar(module, &early_tries, after), traits);
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -976,30 +1013,32 @@ pub(crate) fn check_core(
     {
         return check_core(&rewritten, traits);
     }
-    if diagnostics.is_empty() && traits.is_none() {
-        diagnostics.extend(crate::capability_effects::check_world(&world));
-        diagnostics.extend(crate::vector::check_world(&world));
-        diagnostics.extend(crate::tiled::check_world_adts(&world));
-    }
     if traits.is_none() {
-        // Slice placement is independent of every other judgment.
-        diagnostics.extend(crate::seq::check_world(&world));
-        diagnostics.extend(crate::strings::check_world(&world));
-        diagnostics.extend(crate::atomics::check_world(&world));
-    }
-    if diagnostics.is_empty() && traits.is_none() {
-        diagnostics.extend(crate::regions::check_world(&world));
-        diagnostics.extend(crate::fip::check_world(&world));
-    }
-    if traits.is_none() {
-        diagnostics.extend(crate::arrays::check_world(&world));
+        {
+            let _inputs = crate::swap_input::open(&world);
+            if diagnostics.is_empty() {
+                diagnostics.extend(crate::capability_effects::check_world(&world));
+                diagnostics.extend(crate::vector::check_world(&world));
+                diagnostics.extend(crate::tiled::check_world_adts(&world));
+            }
+            // Slice placement is independent of every other judgment.
+            diagnostics.extend(crate::seq::check_world(&world));
+            diagnostics.extend(crate::strings::check_world(&world));
+            diagnostics.extend(crate::atomics::check_world(&world));
+            if diagnostics.is_empty() {
+                diagnostics.extend(crate::regions::check_world(&world));
+                diagnostics.extend(crate::fip::check_world(&world));
+            }
+            diagnostics.extend(crate::arrays::check_world(&world));
+        }
         // Array writes and `len` in the forms Place IR carries (§5).
         crate::arrays::lower_world(&mut world);
-    }
-    if diagnostics.is_empty() && traits.is_none() {
-        let program = crate::ir::lower_world(&world);
-        diagnostics.extend(crate::ir_check::validate(&world, &program));
-        diagnostics.extend(crate::atomics::check_program(&world, &program));
+        if diagnostics.is_empty() {
+            let _inputs = crate::swap_input::open(&world);
+            let program = crate::ir::lower_world(&world);
+            diagnostics.extend(crate::ir_check::validate(&world, &program));
+            diagnostics.extend(crate::atomics::check_program(&world, &program));
+        }
     }
     (finish_check(world, diagnostics), resolved)
 }
@@ -1073,14 +1112,17 @@ struct Checker<'a> {
     traits: Option<&'a dyn TraitCalls>,
     current: String,
     resolved: BTreeMap<(usize, usize), String>,
+    script_pipes: Option<BTreeMap<(usize, usize), String>>,
+    os_view_params: Option<&'a BTreeSet<(usize, usize)>>,
+    view_args: script_ops::ViewSites,
     /// Loop, function and handler boundaries for `break`/`return`.
     control: Vec<loop_rules::ControlFrame>,
     /// Bindings each enclosing block has shadowed, innermost last.
     shadowed: Vec<BTreeMap<String, Binding>>,
     /// Literal-initialized bindings typed from their uses.
     literals: literal_typing::LiteralTyping,
-    /// Spans of `?` on `Option` ([`try_option`]), rewritten after checking.
-    option_tries: BTreeSet<(usize, usize)>,
+    /// Typed early-return forms of postfix `?`, rewritten after checking.
+    early_tries: BTreeMap<(usize, usize), try_option::EarlyTry>,
     /// `for` loops over arrays and sequences by the span of their iterable
     /// ([`for_sequences`]), rewritten to index loops after checking.
     for_sequences: BTreeMap<(usize, usize), for_sequences::Plan>,
@@ -1099,9 +1141,6 @@ struct Checker<'a> {
     /// and `*` may be proven in range by range facts
     /// ([`crate::integer_widths`] check rules).
     total_operands: usize,
-    /// Spans of prefix `!` on an integer operand: the bitwise complement,
-    /// rewritten to `~` and checked again.
-    integer_nots: BTreeSet<(usize, usize)>,
 }
 impl Checker<'_> {
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
@@ -1537,7 +1576,7 @@ impl Checker<'_> {
                         moved: vec![],
                         move_causes: vec![],
                         span: p.span.clone(),
-                        mutation: Arc::new(()),
+                        mutation: mutation_stamp(),
                         frozen: false,
                         integer: None,
                         nonzero: false,
@@ -1567,7 +1606,7 @@ impl Checker<'_> {
                 env.bindings.keys().cloned().collect(),
                 body.span.clone(),
             );
-        } else {
+        } else if !NATIVE_IMPORTS.with(|imports| imports.borrow().contains(&f.name)) {
             self.error(
                 "E0103",
                 "a function outside an effect declaration requires a body",
@@ -1804,12 +1843,17 @@ impl Checker<'_> {
                 }
             }
             Usage::Borrow(Pass::Inout) if b.pass == Pass::In => {
+                let (role, declaration) = if b.frozen {
+                    ("view", "shared view bound here")
+                } else {
+                    ("parameter", "shared parameter declared here")
+                };
                 self.error(
                     "E0307",
-                    format!("cannot mutate shared parameter '{}'", p.root),
+                    format!("cannot mutate shared {role} '{}'", p.root),
                     span,
                 );
-                self.related(b.span.clone(), "shared parameter declared here");
+                self.related(b.span.clone(), declaration);
             }
             _ => {}
         }
@@ -1836,6 +1880,17 @@ impl Checker<'_> {
         };
         let ty = match &e.kind {
             ExprKind::Literal(l) => {
+                if matches!(l, Literal::ByteString(_))
+                    && !matches!(usage, Usage::Borrow(Pass::In))
+                    && !(matches!(usage, Usage::Own)
+                        && self.slice_args.get(&(e.span.start, e.span.end)) == Some(&Pass::In))
+                {
+                    self.error(
+                        "E1531",
+                        "a byte string is a read-only slice; bind it with let or borrow it in",
+                        e.span.clone(),
+                    );
+                }
                 if let Literal::String(s) = l {
                     self.string_capacity = self.string_capacity.max(s.len());
                 }
@@ -1960,7 +2015,7 @@ impl Checker<'_> {
                     self.error(
                         "E0202",
                         format!(
-                            "cannot access TiledSeq column '{f}' directly; use col_get[{f}], col_set[{f}], or load_tile_vec[{f}]"
+                            "cannot access TiledSeq column '{f}' directly; use col_get[@{f}], col_set[@{f}], or load_tile_vec[@{f}]"
                         ),
                         e.span.clone(),
                     );
@@ -2139,7 +2194,7 @@ impl Checker<'_> {
                                 binding.range = bounds.map(|(lo, hi)| IntRange {
                                     lo,
                                     hi,
-                                    at: Arc::clone(&binding.mutation),
+                                    at: binding.mutation,
                                     looped: false,
                                 });
                                 if bound_view {
@@ -2198,13 +2253,19 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
+                self.conversion_expr(op, conversion, v, env, e.span.clone())
+            }
+            ExprKind::Unary(op, v)
+                if let Some(conversion) = crate::numeric::float::float_conversion(op) =>
+            {
+                self.float_conversion_expr(op, conversion, v, env)
+            }
             ExprKind::Unary(op, v) => {
                 let t = self.expr_expected(v, env, Usage::Own, expected);
                 let t = crate::numeric::default_type(&t);
                 if op == "~" {
                     self.check_complement(&t, e.span.clone());
-                    t
-                } else if op == "!" && self.integer_not(&t, e.span.clone()) {
                     t
                 } else if op == "!" {
                     self.expect_type(&Type::named("bool"), &t, e.span.clone());
@@ -2230,10 +2291,24 @@ impl Checker<'_> {
             {
                 self.string_comparison(l, r, env)
             }
-            ExprKind::Binary(op, l, r) if crate::numeric::is_shift(op) => {
+            ExprKind::Binary(op, l, r)
+                if crate::numeric::is_shift(op) || crate::numeric::wrapping_shift(op).is_some() =>
+            {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
             }
-            ExprKind::Binary(op, l, r) => {
+            ExprKind::Binary(op, l, r)
+                if crate::numeric::wrapping_operator(op).is_some()
+                    || crate::numeric::saturating_operator(op).is_some() =>
+            {
+                self.total_integer_operands(
+                    op,
+                    [l.as_ref(), r.as_ref()].into_iter(),
+                    env,
+                    e.span.clone(),
+                    expected,
+                )
+            }
+            ExprKind::Binary(op, l, r) => 'binary: {
                 let bit = crate::numeric::is_bit_operator(op);
                 let arithmetic = bit || matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
                 let goal = if matches!(op.as_str(), "&&" | "||") {
@@ -2250,8 +2325,13 @@ impl Checker<'_> {
                 let left_bounds = self.integer_bounds(l, env);
                 let left_index = Self::loop_index(l, env);
                 let left_operand = self.total_operand_bounds(l, env);
+                let pipe = (op == script_ops::PIPE_OPERATOR && self.script_pipes.is_some())
+                    .then(|| script_ops::pipe_function(self.world, &a))
+                    .flatten();
                 let right_goal = if goal != Type::Infer {
                     goal
+                } else if let Some(pipe) = pipe {
+                    pipe.params[1].ty.clone()
                 } else if float_math_rules::float_literal_tree(l) {
                     // `2.0 * x`: the right operand decides the float kind.
                     Type::Infer
@@ -2282,6 +2362,12 @@ impl Checker<'_> {
                 } else {
                     self.expr_expected(r, env, Usage::Own, &right_goal)
                 };
+                if let (Some(pipe), Some(sites)) = (pipe, &mut self.script_pipes)
+                    && b == pipe.params[1].ty
+                {
+                    sites.insert((e.span.start, e.span.end), pipe.name.clone());
+                    break 'binary pipe.result.clone();
+                }
                 // A float literal left operand takes an f32 right operand's
                 // kind (`2.0 * x`).
                 let a = self.retype_float_literal(l, env, &a, &b);
@@ -2396,21 +2482,26 @@ impl Checker<'_> {
                     env.bindings
                         .get(&p.root)
                         .filter(|_| p.path.is_empty())
-                        .map(|b| Arc::clone(&b.mutation))
+                        .map(|b| b.mutation)
                 };
                 let state_before = target_state(env);
                 let bounds_before = state_before
                     .as_ref()
                     .and_then(|_| self.integer_bounds(l, env));
-                let goal = self.literal_assignment(&p, r, env, &expected);
-                let actual = self.expr_expected(r, env, Usage::Own, &goal);
-                self.expect_type(&expected, &actual, r.span.clone());
-                if bound_capabilities(&expected) != bound_capabilities(&actual) {
-                    self.error(
-                        "E0403",
-                        "assignment cannot change a place's lexical capability scope",
-                        r.span.clone(),
-                    );
+                let base_op = op.strip_suffix('=').unwrap_or(op);
+                if crate::numeric::is_shift(base_op) {
+                    self.check_shift_assignment_amount(base_op, &expected, r, env, e.span.clone());
+                } else {
+                    let goal = self.literal_assignment(&p, r, env, &expected);
+                    let actual = self.expr_expected(r, env, Usage::Own, &goal);
+                    self.expect_type(&expected, &actual, r.span.clone());
+                    if bound_capabilities(&expected) != bound_capabilities(&actual) {
+                        self.error(
+                            "E0403",
+                            "assignment cannot change a place's lexical capability scope",
+                            r.span.clone(),
+                        );
+                    }
                 }
                 if self.mode(&expected) == Mode::Linear {
                     self.error(
@@ -2419,13 +2510,7 @@ impl Checker<'_> {
                         l.span.clone(),
                     );
                 }
-                if op != "=" && !numeric(&expected) {
-                    self.error(
-                        "E0200",
-                        "compound assignment requires numeric operands",
-                        l.span.clone(),
-                    );
-                }
+                self.check_compound_operands(op, &expected, l.span.clone());
                 if matches!(op.as_str(), "/=" | "%=") && integer(&expected) && !self.nonzero(r, env)
                 {
                     self.primitive_failure(env, e.span.clone());
@@ -2435,15 +2520,15 @@ impl Checker<'_> {
                 let old = target_fact(env).filter(|_| target_fact(env) == before);
                 let value = self.integer_fact(r, env);
                 let value_bounds = self.integer_bounds(r, env);
-                let old_bounds = bounds_before.filter(|_| {
-                    matches!((&state_before, target_state(env)), (Some(a), Some(b)) if Arc::ptr_eq(a, &b))
-                });
+                let old_bounds = bounds_before.filter(
+                    |_| matches!((&state_before, target_state(env)), (Some(a), Some(b)) if *a == b),
+                );
                 let kind = crate::numeric::IntegerKind::from_type(&expected);
                 if let Some(kind) = kind
                     && op != "="
                     && crate::numeric::may_overflow(op, kind)
-                    && !self.in_range(&op[..1], kind, old, value)
-                    && !Self::quotient_in_range(&op[..1], kind, old_bounds, value_bounds)
+                    && !self.in_range(base_op, kind, old, value)
+                    && !Self::quotient_in_range(base_op, kind, old_bounds, value_bounds)
                 {
                     self.overflow_failure(env, e.span.clone());
                 }
@@ -2451,20 +2536,20 @@ impl Checker<'_> {
                     value
                 } else {
                     kind.zip(old).zip(value).and_then(|((k, a), b)| {
-                        integer_widths_rules::fact_checked(k, &op[..1], a, b).ok()
+                        integer_widths_rules::fact_checked(k, base_op, a, b).ok()
                     })
                 };
                 let nonzero = fact.is_some_and(|n| n != 0) || (op == "=" && self.nonzero(r, env));
                 // A write to a field never establishes a fact about its root.
                 let range = value_bounds.filter(|_| op == "=" && p.path.is_empty());
                 if let Some(binding) = env.bindings.get_mut(&p.root) {
-                    binding.mutation = Arc::new(());
+                    binding.mutation = mutation_stamp();
                     binding.integer = fact.filter(|_| p.path.is_empty());
                     binding.nonzero = nonzero && p.path.is_empty();
                     binding.range = range.map(|(lo, hi)| IntRange {
                         lo,
                         hi,
-                        at: Arc::clone(&binding.mutation),
+                        at: binding.mutation,
                         looped: false,
                     });
                 }
@@ -2510,8 +2595,8 @@ impl Checker<'_> {
                             && binding.span == before.span
                             && a.span == before.span
                             && b.span == before.span
-                            && Arc::ptr_eq(&before.mutation, &a.mutation)
-                            && Arc::ptr_eq(&before.mutation, &b.mutation)
+                            && before.mutation == a.mutation
+                            && before.mutation == b.mutation
                         {
                             binding.integer = before.integer;
                         }
@@ -2644,29 +2729,7 @@ impl Checker<'_> {
                 }
                 if let Type::Named(n, args) = t {
                     if n == "Result" && args.len() == 2 {
-                        self.require_effect(
-                            &Effect {
-                                label: None,
-                                name: "Fail".into(),
-                                args: vec![args[1].clone()],
-                            },
-                            env,
-                            e.span.clone(),
-                        );
-                        if args[0] == Type::Infer {
-                            // `Err(e)?` with nothing to infer its `Ok` type
-                            // from: the operand never succeeds, so its `Ok`
-                            // payload is `Unit` and every backend has a
-                            // layout for it (SH5 lane 6, #1329).
-                            let ok = Type::unit();
-                            self.constrain_literals(
-                                value,
-                                &Type::Named("Result".into(), vec![ok.clone(), args[1].clone()]),
-                            );
-                            ok
-                        } else {
-                            args[0].clone()
-                        }
+                        self.try_result(e, value, env, &args[0], &args[1])
                     } else {
                         self.error("E0200", TRY_OPERAND, e.span.clone());
                         Type::Infer
@@ -2738,7 +2801,18 @@ impl Checker<'_> {
                 ops,
             } => self.handle(effect, state, body, ret, ops, env, e.span.clone(), expected),
         };
-        let ty = instantiate_latent_effects(&ty, expected);
+        let ty = if matches!(usage, Usage::Borrow(Pass::In))
+            && crate::seq::is_slice_type(expected)
+            && crate::seq::is_seq_type(&ty)
+            && Place::from_expr(e).is_some()
+            && let Some(element) = crate::seq::elem(&ty)
+        {
+            self.view_args
+                .insert((e.span.start, e.span.end), script_ops::BorrowedView::Slice);
+            crate::seq::slice_of(element.clone())
+        } else {
+            instantiate_latent_effects(&ty, expected)
+        };
         if *expected != Type::Infer {
             self.expect_type(expected, &ty, e.span.clone());
             // A literal in an aggregate takes its 128-bit field's kind, whose
@@ -3086,6 +3160,22 @@ impl Checker<'_> {
                 // A literal or call receiver (`"a".concat(b)`).
                 t = self.receiver_type(base, env);
             }
+            if method == "to_bits"
+                && (crate::numeric::FloatKind::from_type(&t).is_some()
+                    || t == Type::Infer && Place::from_expr(base).is_none())
+            {
+                self.by_value_operands("to_bits", types, args, 0, &span);
+                let ty = self.expr(base, env, Usage::Own);
+                if let Some(kind) = crate::numeric::FloatKind::from_type(&ty) {
+                    return kind.bits_kind().ty();
+                }
+                self.error(
+                    "E0200",
+                    format!("'to_bits' requires a float, found {ty}"),
+                    span,
+                );
+                return Type::Infer;
+            }
             let name = format!("{}::{method}", t.name());
             if let Some(f) = self.world.functions.get(&name) {
                 return self.apply(f, types, args, Some(base), env, span, expected);
@@ -3316,6 +3406,12 @@ impl Checker<'_> {
                     .get(n)
                     .filter(|f| f.generics.is_empty())
                     .map(|f| f.result.clone())
+                    .or_else(|| {
+                        let (false, kind) = crate::numeric::float::bits_intrinsic(n)? else {
+                            return None;
+                        };
+                        Some(kind.ty())
+                    })
                     .unwrap_or(Type::Infer),
                 ExprKind::Field(base, method) => {
                     let base_ty = self.receiver_type(base, env);
@@ -3750,6 +3846,9 @@ impl Checker<'_> {
                 self.lent_closures.insert((expr.span.start, expr.span.end));
             }
             let captures_base = self.lent_captures.len();
+            let os_view = self
+                .os_view_params
+                .is_some_and(|sites| sites.contains(&(param.span.start, param.span.end)));
             let mut actual = if !param.projections.is_empty() {
                 if let Some(p) = &place {
                     for path in &param.projections {
@@ -3764,7 +3863,7 @@ impl Checker<'_> {
             } else {
                 if param.pass == Pass::Inout {
                     self.expr(expr, env, usage)
-                } else if crate::strings::is_str_type(&target) {
+                } else if os_view || crate::strings::is_str_type(&target) {
                     // A String argument is coerced to its view below.
                     self.expr(expr, env, usage)
                 } else {
@@ -3839,7 +3938,7 @@ impl Checker<'_> {
                 if let Some(place) = &place
                     && let Some(binding) = env.bindings.get_mut(&place.root)
                 {
-                    binding.mutation = Arc::new(());
+                    binding.mutation = mutation_stamp();
                     binding.integer = None;
                     binding.nonzero = false;
                 }
@@ -3860,6 +3959,13 @@ impl Checker<'_> {
                 && crate::strings::is_str_type(&target)
                 && crate::strings::is_string_type(&actual)
             {
+                actual = target.clone();
+            }
+            if os_view && crate::strings::is_text(&actual) {
+                self.view_args.insert(
+                    (expr.span.start, expr.span.end),
+                    script_ops::BorrowedView::Bytes,
+                );
                 actual = target.clone();
             }
             infer(&param.ty, &actual, &f.generics, vars);
@@ -4043,7 +4149,9 @@ impl Checker<'_> {
         }
     }
     fn peek_type(&self, e: &Expr, env: &Env) -> Type {
-        if let Some(p) = Place::from_expr(e) {
+        if let ExprKind::Literal(l @ Literal::ByteString(_)) = &e.kind {
+            literal_type(l)
+        } else if let Some(p) = Place::from_expr(e) {
             env.bindings
                 .get(&p.root)
                 .and_then(|b| self.world.field(&b.ty, &p.path))
@@ -4333,10 +4441,10 @@ impl Checker<'_> {
                         }
                     }
                 }
-                binding.mutation = if x.span == y.span && Arc::ptr_eq(&x.mutation, &y.mutation) {
-                    Arc::clone(&x.mutation)
+                binding.mutation = if x.span == y.span && x.mutation == y.mutation {
+                    x.mutation
                 } else {
-                    Arc::new(())
+                    mutation_stamp()
                 };
                 // Each branch's bounds hold where it ends, so their hull
                 // holds after the join, under the joined identity.
@@ -4347,14 +4455,14 @@ impl Checker<'_> {
                     .map(|((a, b), (c, d))| IntRange {
                         lo: a.min(c),
                         hi: b.max(d),
-                        at: Arc::clone(&binding.mutation),
+                        at: binding.mutation,
                         looped,
                     });
                 binding.integer = x.integer.filter(|n| Some(*n) == y.integer);
                 binding.nonzero = x.nonzero && y.nonzero;
             } else {
                 // A missing branch binding cannot certify an unchanged value.
-                binding.mutation = Arc::new(());
+                binding.mutation = mutation_stamp();
             }
         }
     }
@@ -4459,7 +4567,7 @@ impl Checker<'_> {
             );
         }
         for a in args {
-            if a.pass != Pass::In || a.explicit {
+            if a.pass != Pass::In {
                 self.error(
                     "E0308",
                     format!("'{name}' takes its operands by value"),
@@ -4467,6 +4575,17 @@ impl Checker<'_> {
                 );
             }
         }
+        self.total_integer_operands(name, args.iter().map(|arg| &arg.expr), env, span, expected)
+    }
+
+    fn total_integer_operands<'a>(
+        &mut self,
+        spelling: &str,
+        operands: impl Iterator<Item = &'a Expr> + Clone,
+        env: &mut Env,
+        span: Span,
+        expected: &Type,
+    ) -> Type {
         let goal = if crate::numeric::IntegerKind::from_type(expected).is_some()
             && !matches!(expected, Type::IntLiteral(_))
         {
@@ -4476,13 +4595,13 @@ impl Checker<'_> {
         };
         let mut common = goal.clone();
         let mut actual = vec![];
-        for a in args {
+        for operand in operands.clone() {
             let goal = if matches!(common, Type::IntLiteral(_)) {
                 Type::Infer
             } else {
                 common.clone()
             };
-            let t = self.expr_expected(&a.expr, env, Usage::Own, &goal);
+            let t = self.expr_expected(operand, env, Usage::Own, &goal);
             if matches!(common, Type::Infer | Type::IntLiteral(_)) {
                 common = match (&common, &t) {
                     (Type::IntLiteral(x), Type::IntLiteral(y)) => Type::IntLiteral((*x).max(*y)),
@@ -4495,16 +4614,16 @@ impl Checker<'_> {
         if crate::numeric::IntegerKind::from_type(&common).is_none() {
             self.error(
                 "E0200",
-                format!("'{name}' requires integer operands of one kind, found {common}"),
+                format!("'{spelling}' requires integer operands of one kind, found {common}"),
                 span.clone(),
             );
             return Type::Infer;
         }
-        for (a, t) in args.iter().zip(&actual) {
-            self.expect_type(&common, t, a.expr.span.clone());
-            if matches!(t, Type::IntLiteral(_)) {
+        for (operand, ty) in operands.zip(&actual) {
+            self.expect_type(&common, ty, operand.span.clone());
+            if matches!(ty, Type::IntLiteral(_)) {
                 self.types
-                    .insert((a.expr.span.start, a.expr.span.end), common.clone());
+                    .insert((operand.span.start, operand.span.end), common.clone());
             }
         }
         common
@@ -4534,7 +4653,17 @@ impl Checker<'_> {
             ExprKind::Binary(op, a, b) => {
                 let k = kind(a).or_else(|| kind(e))?;
                 let (a, b) = (self.integer_fact(a, env)?, self.integer_fact(b, env)?);
-                integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                if let Some(op) = crate::numeric::wrapping_operator(op)
+                    .and_then(crate::numeric::wrapping_intrinsic)
+                {
+                    k.wrapping(op, a, b)
+                } else if let Some(base) = crate::numeric::saturating_operator(op) {
+                    k.saturating(base, a, b)?
+                } else if crate::numeric::wrapping_shift(op).is_some() {
+                    k.shift(op, a, b).ok()?
+                } else {
+                    integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                }
             }
             ExprKind::Call { callee, args, .. } => {
                 let ExprKind::Name(name) = &callee.kind else {
@@ -4696,7 +4825,7 @@ impl Checker<'_> {
                 binding.range = Some(IntRange {
                     lo,
                     hi,
-                    at: Arc::clone(&binding.mutation),
+                    at: binding.mutation,
                     looped,
                 });
             }
@@ -4708,7 +4837,7 @@ impl Checker<'_> {
     fn loop_range(b: &Binding) -> bool {
         b.range
             .as_ref()
-            .is_some_and(|r| r.looped && Arc::ptr_eq(&r.at, &b.mutation))
+            .is_some_and(|r| r.looped && r.at == b.mutation)
     }
     /// Whether `e` names a `for` loop index in its range.
     fn loop_index(e: &Expr, env: &Env) -> bool {
@@ -4727,7 +4856,7 @@ impl Checker<'_> {
                 (k.min(), k.max())
             }
         };
-        if let Some(r) = b.range.as_ref().filter(|r| Arc::ptr_eq(&r.at, &b.mutation)) {
+        if let Some(r) = b.range.as_ref().filter(|r| r.at == b.mutation) {
             lo = lo.max(r.lo);
             hi = hi.min(r.hi);
         }
@@ -4831,7 +4960,7 @@ impl Checker<'_> {
                         moved: vec![],
                         move_causes: vec![],
                         span: p.span.clone(),
-                        mutation: Arc::new(()),
+                        mutation: mutation_stamp(),
                         frozen: false,
                         integer: None,
                         nonzero: false,
@@ -4840,10 +4969,33 @@ impl Checker<'_> {
                 );
             }
             PatternKind::Literal(l) => {
+                if matches!(l, Literal::ByteString(_)) {
+                    self.error("E0210", "a byte string cannot be a pattern", p.span.clone());
+                    return;
+                }
                 if let Literal::String(s) = l {
                     self.string_capacity = self.string_capacity.max(s.len());
                 }
                 let lt = if let Some(kind) = p.integer_kind {
+                    let out_of_range = match l {
+                        Literal::Int(n) if !kind.fits(*n) => Some(n.to_string()),
+                        Literal::WideInt(n) if kind != crate::numeric::IntegerKind::U128 => {
+                            Some(n.to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = out_of_range {
+                        self.error(
+                            "E0209",
+                            format!(
+                                "integer literal {n} is outside the range of {}",
+                                kind.name()
+                            ),
+                            p.span.clone(),
+                        );
+                    }
+                    kind.ty()
+                } else if let Some(kind) = p.float_kind {
                     kind.ty()
                 } else if matches!(l, Literal::Float(_))
                     && crate::numeric::FloatKind::from_type(ty)
@@ -4913,7 +5065,18 @@ impl Checker<'_> {
                         self.error("E0211", "duplicate pattern field", p.span.clone());
                     }
                     if let Some(f) = v.fields.iter().find(|f| &f.name == n) {
-                        self.bind_mode(p, &substitute(&f.ty, &vars), env, pass);
+                        if pass == Pass::Sink
+                            && f.modality == Some(Mode::Linear)
+                            && matches!(p.kind, PatternKind::Wild)
+                        {
+                            self.error(
+                                "E0302",
+                                "wildcard cannot discard a linear field",
+                                p.span.clone(),
+                            );
+                        } else {
+                            self.bind_mode(p, &substitute(&f.ty, &vars), env, pass);
+                        }
                     } else {
                         self.error("E0211", "unknown pattern field", p.span.clone());
                     }
@@ -5046,7 +5209,7 @@ impl Checker<'_> {
                     moved: vec![],
                     move_causes: vec![],
                     span: p.span.clone(),
-                    mutation: Arc::new(()),
+                    mutation: mutation_stamp(),
                     frozen: false,
                     integer: None,
                     nonzero: false,
@@ -5244,7 +5407,7 @@ impl Checker<'_> {
                 if outer
                     .bindings
                     .get(n)
-                    .is_some_and(|o| !Arc::ptr_eq(&o.mutation, &b.mutation))
+                    .is_some_and(|o| o.mutation != b.mutation)
                 {
                     b.integer = None;
                     b.nonzero = false;
@@ -5412,6 +5575,7 @@ pub fn literal_type(l: &Literal) -> Type {
         Literal::Float(_) => Type::named("f64"),
         Literal::Bool(_) => Type::named("bool"),
         Literal::String(_) => Type::named("String"),
+        Literal::ByteString(_) => crate::seq::slice_of(Type::named("u8")),
     }
 }
 pub fn integer(t: &Type) -> bool {
@@ -5800,6 +5964,7 @@ fn matrix_covered(world: &World, rows: &[Vec<Pattern>], types: &[Type], depth: u
                     .iter()
                     .map(|_| Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Wild,
                         span: p.span.clone(),
                     })
@@ -6391,11 +6556,11 @@ fn ok_tx() -> i64 {
             "expected E0301 with related span, got: {e0301_diags:?}"
         );
         assert!(
-            world.check_isolated_module_fn(&ok_fn).is_ok(),
+            world.check_isolated_item(&ok_fn).is_empty(),
             "expected ok_tx to pass isolated check"
         );
         assert!(
-            world.check_isolated_module_fn(&leak_fn).is_err(),
+            !world.check_isolated_item(&leak_fn).is_empty(),
             "expected leak_tx to fail isolated check"
         );
         // Parent world must remain unmodified.

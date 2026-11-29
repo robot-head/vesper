@@ -26,6 +26,7 @@ pub const TYPE: SyntaxKind = SyntaxKind(204);
 pub const BLOCK: SyntaxKind = SyntaxKind(205);
 pub const ERROR_NODE: SyntaxKind = SyntaxKind(206);
 pub const INCOMPLETE: SyntaxKind = SyntaxKind(207);
+mod effect_aliases;
 mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
@@ -48,6 +49,14 @@ pub const SUGAR_CONTINUATION: SyntaxKind = SyntaxKind(216);
 pub const SUGAR_HOLE: SyntaxKind = SyntaxKind(217);
 /// A pattern-position sugar use, distinct from a declaration's rule pattern.
 pub const SUGAR_PAT: SyntaxKind = SyntaxKind(218);
+
+/// Script metadata retained in the surface CST for tools. The standalone
+/// script loader derives and checks the entry before executable parsing.
+pub const SCRIPT_CLI_ATTRIBUTE: SyntaxKind = SyntaxKind(227);
+pub const SCRIPT_CLI_RANGE: SyntaxKind = SyntaxKind(228);
+pub const SCRIPT_CLI_NAME: &str = "cli";
+pub const SCRIPT_CLI_ANNOTATION: &str = "@cli";
+pub const SCRIPT_CLI_RANGE_WORD: &str = "is";
 
 pub fn is_sugar_node(kind: SyntaxKind) -> bool {
     matches!(
@@ -136,8 +145,8 @@ pub(crate) fn parse_expansion_scopes(
 /// The CST and diagnostics of [`parse_expansion_scopes`] without its
 /// expression macro validation (`macro_source::validate_surface`): what
 /// the self-hosted surface profile (`@vesper/front`'s
-/// `parse_surface_tables`) reproduces. Test hook for
-/// tests/self_host_front_v2.rs; nothing else calls it.
+/// `parse_surface_tables`) reproduces. Used to compare the frontends and
+/// inspect standalone script declarations before full module expansion.
 #[doc(hidden)]
 pub fn parse_surface_cst(
     source: &str,
@@ -456,6 +465,8 @@ fn parse_module_profile(
         trait_bounds: vec![],
         uses: vec![],
         public_items: vec![],
+        effect_aliases: vec![],
+        conditional_bindings: None,
         extra_items: vec![],
         pending_bounds: vec![],
         limits,
@@ -475,8 +486,8 @@ fn parse_module_profile(
     while !p.at(K::Eof) {
         if include_tests && p.at_test_block() {
             p.builder.start_node(ITEM);
-            p.bump();
-            p.bump();
+            p.bump_token();
+            p.bump_token();
             while !p.at(K::RBrace) && !p.at(K::Eof) {
                 if p.at_test_block() {
                     p.error("test blocks must be at module scope");
@@ -500,6 +511,13 @@ fn parse_module_profile(
     }
     if !surface {
         lower_const_uses(&mut module);
+        if !p.halted
+            && !p.effect_aliases.is_empty()
+            && let Err(diagnostic) =
+                effect_aliases::expand(&mut module, std::mem::take(&mut p.effect_aliases), p.limits)
+        {
+            p.diagnostic(diagnostic);
+        }
     }
     let green = p.builder.finish();
     if let Some(macros) = macros
@@ -522,6 +540,13 @@ fn parse_module_profile(
         diagnostics: p.diagnostics,
     })
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BracketType {
+    Shape,
+    Array,
+    Projection,
+}
+
 struct Parser<'a> {
     surface: bool,
     template_scopes: bool,
@@ -541,6 +566,8 @@ struct Parser<'a> {
     uses: Vec<UseDecl>,
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
+    effect_aliases: Vec<effect_aliases::Alias>,
+    conditional_bindings: Option<Vec<ConditionalBinding>>,
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
@@ -550,7 +577,7 @@ struct Parser<'a> {
     depth: usize,
     halted: bool,
     halt_kind: Option<lexer::LexLimitKind>,
-    expr_heights: std::collections::BTreeMap<(usize, usize), usize>,
+    expr_heights: std::collections::HashMap<(usize, usize), usize>,
     /// Token weight of the or-pattern bodies copied so far (see
     /// [`OR_PATTERN_EXPANSION`]).
     expansion: usize,
@@ -560,7 +587,7 @@ struct Parser<'a> {
     sites: Vec<TraceSite>,
     headers: Vec<HeaderNote>,
 }
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn index(&self, n: usize) -> usize {
         self.tokens
             .iter()
@@ -610,18 +637,21 @@ impl Parser<'_> {
         }
     }
     fn bump(&mut self) -> String {
+        self.bump_token().to_owned()
+    }
+    fn bump_token(&mut self) -> &'a str {
         self.trivia();
         let t = &self.tokens[self.pos];
-        let s = self.source[t.span.clone()].to_owned();
+        let text = &self.source[t.span.clone()];
         if t.kind != K::Eof {
-            self.builder.token(SyntaxKind(t.kind as u16), &s);
+            self.builder.token(SyntaxKind(t.kind as u16), text);
             self.pos += 1;
         }
-        s
+        text
     }
     fn eat(&mut self, k: K) -> bool {
         if self.at(k) {
-            self.bump();
+            self.bump_token();
             true
         } else {
             false
@@ -820,6 +850,7 @@ impl Parser<'_> {
     fn placeholder_pattern(&self) -> Pattern {
         Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Wild,
             span: self.start()..self.start(),
         }
@@ -900,6 +931,11 @@ impl Parser<'_> {
             | K::Int
             | K::Float
             | K::String
+            | K::Character
+            | K::Byte
+            | K::ByteString
+            | K::SuffixedInt
+            | K::SuffixedFloat
             | K::True
             | K::False
             | K::LBrace
@@ -929,7 +965,7 @@ impl Parser<'_> {
     fn at_path_root(&self) -> bool {
         match self.kind() {
             K::SelfKw => self.nth(1) == K::ColonColon,
-            K::Lower => self.text(0) == "super" && self.nth(1) == K::ColonColon,
+            K::Lower => self.nth(1) == K::ColonColon,
             K::At => {
                 // The adjacent tokens of a package name, then `::`.
                 let mut end = self.tokens[self.index(0)].span.end;
@@ -956,7 +992,7 @@ impl Parser<'_> {
         while self.at(K::ColonColon)
             && (matches!(self.nth(1), K::Lower | K::Upper) || contextual_kind(self.nth(1)))
         {
-            self.bump();
+            self.bump_token();
             path.push_str("::");
             path.push_str(&self.bump());
         }
@@ -971,19 +1007,22 @@ impl Parser<'_> {
     fn mode(&mut self) -> Option<Mode> {
         match self.kind() {
             K::Copy => {
-                self.bump();
+                self.bump_token();
                 Some(Mode::Copy)
             }
             K::Affine => {
-                self.bump();
+                self.bump_token();
                 Some(Mode::Affine)
             }
             K::Linear => {
-                self.bump();
+                self.bump_token();
                 Some(Mode::Linear)
             }
             _ => None,
         }
+    }
+    fn at_mode(&self, offset: usize) -> bool {
+        matches!(self.nth(offset), K::Copy | K::Affine | K::Linear)
     }
     /// A pass mode (`in`, `inout`, `sink`) in a function type, where one is
     /// always a mode.
@@ -1003,7 +1042,7 @@ impl Parser<'_> {
         if pass != Pass::In && list.is_some_and(|params| !self.pass_word_is_mode(params)) {
             return (Pass::In, false);
         }
-        self.bump();
+        self.bump_token();
         (pass, true)
     }
     fn generics(&mut self) -> Vec<Generic> {
@@ -1022,10 +1061,10 @@ impl Parser<'_> {
                 } else if self.at_word(0, "dim") {
                     // `N: dim` (§28.2): a tensor dimension parameter. Its kind
                     // is recovered from use by `vesper::tensor_types`.
-                    self.bump();
+                    self.bump_token();
                 } else {
-                    // `T: Ord`, `T: mod copy`, or several joined by `+`
-                    // (`T: mod copy + Ord + Hash`).
+                    // Trait bounds and an optional usage bound share one list.
+                    let mut saw_mode = false;
                     loop {
                         if self.at(K::Upper) {
                             let start = self.start();
@@ -1037,7 +1076,13 @@ impl Parser<'_> {
                                 owner: String::new(),
                             });
                         } else {
-                            self.expect(K::Mod);
+                            if !self.at_mode(0) {
+                                self.expect(K::Mod);
+                            }
+                            if saw_mode {
+                                self.error("duplicate modal bound");
+                            }
+                            saw_mode = true;
                             bound = self.mode().unwrap_or_else(|| {
                                 self.error("expected modal bound");
                                 Mode::Linear
@@ -1059,7 +1104,7 @@ impl Parser<'_> {
         self.expect(K::RBracket);
         out
     }
-    fn fields(&mut self) -> Vec<Field> {
+    fn fields(&mut self, cli: bool) -> Vec<Field> {
         let mut out = vec![];
         self.expect(K::LBrace);
         while !self.at(K::RBrace) && !self.at(K::Eof) {
@@ -1067,30 +1112,50 @@ impl Parser<'_> {
             if self.at_word(0, "pub")
                 && ((self.nth(1) == K::Lower && self.nth(2) == K::Colon)
                     || ((self.at_word(1, "hot") || self.at_word(1, "cold"))
-                        && self.nth(2) == K::Lower
-                        && self.nth(3) == K::Colon))
+                        && (self.nth(2) == K::Lower && self.nth(3) == K::Colon || self.at_mode(2)))
+                    || self.at_mode(1))
             {
-                self.bump();
+                self.bump_token();
             }
-            let temperature = if self.at_word(0, "hot") && self.nth(1) == K::Lower {
-                self.bump();
-                Some(FieldTemperature::Hot)
-            } else if self.at_word(0, "cold") && self.nth(1) == K::Lower {
-                self.bump();
-                Some(FieldTemperature::Cold)
+            let temperature =
+                if self.at_word(0, "hot") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Hot)
+                } else if self.at_word(0, "cold") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Cold)
+                } else {
+                    None
+                };
+            let leading = if self.nth(1) != K::Colon {
+                self.mode()
             } else {
                 None
             };
             let name = self.lower();
             self.expect(K::Colon);
             let ty = self.ty();
+            if cli && self.at_word(0, SCRIPT_CLI_RANGE_WORD) {
+                self.trivia();
+                self.builder.start_node(SCRIPT_CLI_RANGE);
+                self.bump();
+                self.eat(K::Minus);
+                self.expect(K::Int);
+                self.expect(K::DotDotEq);
+                self.eat(K::Minus);
+                self.expect(K::Int);
+                self.builder.finish_node();
+            }
             let modality = if self.eat(K::AtAt) {
+                if leading.is_some() {
+                    self.error("duplicate field modality");
+                }
                 Some(self.mode().unwrap_or_else(|| {
                     self.error("expected field modality");
                     Mode::Linear
                 }))
             } else {
-                None
+                leading
             };
             out.push(Field {
                 name,
@@ -1107,14 +1172,14 @@ impl Parser<'_> {
     }
     fn fip_attr(&mut self) -> bool {
         if self.at(K::At) && self.at_word(1, "fip") {
-            self.bump();
-            self.bump();
+            self.bump_token();
+            self.bump_token();
             true
         } else {
             false
         }
     }
-    /// Consumes a balanced `(...)` argument list for `@test(...)` or `@test_case(...)`.
+    /// Consumes a balanced parenthesized attribute argument list.
     fn attr_paren_args(&mut self) {
         self.expect(K::LParen);
         let mut depth: usize = 1;
@@ -1122,14 +1187,14 @@ impl Parser<'_> {
             match self.kind() {
                 K::LParen => {
                     depth += 1;
-                    self.bump();
+                    self.bump_token();
                 }
                 K::RParen => {
                     depth -= 1;
-                    self.bump();
+                    self.bump_token();
                 }
                 _ => {
-                    self.bump();
+                    self.bump_token();
                 }
             }
         }
@@ -1139,32 +1204,73 @@ impl Parser<'_> {
     }
     fn test_attr(&mut self) -> bool {
         if self.at(K::At) && self.at_word(1, "test") {
-            self.bump();
-            self.bump();
+            self.bump_token();
+            self.bump_token();
             if self.at(K::LParen) {
                 self.attr_paren_args();
             }
             true
         } else if self.at(K::At) && self.at_word(1, "test_case") {
-            self.bump();
-            self.bump();
+            self.bump_token();
+            self.bump_token();
             if self.at(K::LParen) {
                 self.attr_paren_args();
             } else {
                 self.error("@test_case requires an argument list in parentheses");
             }
             true
+        } else if self.at(K::At) && self.at_word(1, "case") {
+            self.bump_token();
+            self.bump_token();
+            if self.at(K::LParen) {
+                self.attr_paren_args();
+            } else {
+                self.error("@case requires a named invocation in parentheses");
+            }
+            true
         } else {
             false
         }
+    }
+    fn derive_attr(&mut self, requests: &mut Vec<TraitRef>) {
+        self.bump_token();
+        self.bump_token();
+        self.expect(K::LParen);
+        if self.at(K::RParen) {
+            self.error("@derive requires at least one trait");
+        }
+        while !self.at(K::RParen) && !self.at(K::Eof) {
+            let span = self.span();
+            if self.at(K::Upper) && matches!(self.text(0), "Eq" | "Ord" | "Hash") {
+                if requests.iter().any(|request| request.name == self.text(0)) {
+                    self.error("duplicate trait in @derive");
+                    self.bump_token();
+                } else {
+                    let name = self.bump();
+                    requests.push(TraitRef {
+                        package: None,
+                        name,
+                        args: vec![],
+                        span,
+                    });
+                }
+            } else {
+                self.error("expected Eq, Ord or Hash in @derive");
+                self.bump_token();
+            }
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.expect(K::RParen);
     }
     fn at_test_block(&self) -> bool {
         self.at_word(0, "test") && self.nth(1) == K::LBrace
     }
 
     fn skip_test_block(&mut self) {
-        self.bump();
-        self.bump();
+        self.bump_token();
+        self.bump_token();
         let mut depth = 1;
         while depth != 0 && !self.at(K::Eof) {
             match self.kind() {
@@ -1172,7 +1278,7 @@ impl Parser<'_> {
                 K::RBrace => depth -= 1,
                 _ => {}
             }
-            self.bump();
+            self.bump_token();
         }
         if depth != 0 {
             self.expect(K::RBrace);
@@ -1189,7 +1295,7 @@ impl Parser<'_> {
         self.builder.finish_node();
         if self.pos == before {
             self.error("expected a declaration");
-            self.bump();
+            self.bump_token();
         }
     }
 
@@ -1208,6 +1314,17 @@ impl Parser<'_> {
         }
         if self.at_test_block() {
             self.skip_test_block();
+            return None;
+        }
+        if self.at(K::At) && self.at_word(1, "export") {
+            self.bump_token();
+            self.bump_token();
+            if self.at(K::LParen) {
+                self.attr_paren_args();
+                self.eat(K::Semi);
+            } else {
+                self.error("@export requires an argument list in parentheses");
+            }
             return None;
         }
         if self.surface
@@ -1249,14 +1366,14 @@ impl Parser<'_> {
             && self.at_word(1, "use")
             && (matches!(self.nth(2), K::At | K::SelfKw) || self.at_word(2, "super"))
         {
-            self.bump();
+            self.bump_token();
             self.use_item(true);
             return None;
         }
         if self.at_word(0, "use") && self.nth(1) == K::Lower && self.nth(2) == K::ColonColon {
             self.error("an import path starts with `@scope/package`, `self` or `super`");
-            self.bump();
-            self.bump();
+            self.bump_token();
+            self.bump_token();
             while self.eat(K::ColonColon) {
                 if !self.eat(K::Lower) && !self.eat(K::Upper) {
                     break;
@@ -1265,8 +1382,20 @@ impl Parser<'_> {
             self.eat(K::Semi);
             return None;
         }
+        let cli = self.surface
+            && self.at(K::At)
+            && self.at_word(1, SCRIPT_CLI_NAME)
+            && self.tokens[self.index(1)].span.start == self.span().end;
+        if cli {
+            self.trivia();
+            self.builder.start_node(SCRIPT_CLI_ATTRIBUTE);
+            self.bump();
+            self.bump();
+            self.builder.finish_node();
+        }
         let mut fip = false;
         let mut has_test_attr = false;
+        let mut derive_requests = vec![];
         let mut public = false;
         loop {
             if self.fip_attr() {
@@ -1275,6 +1404,10 @@ impl Parser<'_> {
             }
             if self.test_attr() {
                 has_test_attr = true;
+                continue;
+            }
+            if self.at(K::At) && self.at_word(1, "derive") {
+                self.derive_attr(&mut derive_requests);
                 continue;
             }
             if !public
@@ -1288,9 +1421,11 @@ impl Parser<'_> {
                     || (self.nth(1) == K::At
                         && (self.at_word(2, "fip")
                             || self.at_word(2, "test")
-                            || self.at_word(2, "test_case"))))
+                            || self.at_word(2, "test_case")
+                            || self.at_word(2, "case")
+                            || self.at_word(2, "derive"))))
             {
-                self.bump();
+                self.bump_token();
                 public = true;
                 continue;
             }
@@ -1300,10 +1435,43 @@ impl Parser<'_> {
             self.error("@fip may only annotate a fn declaration");
         }
         if has_test_attr && !self.at(K::Fn) {
-            self.error("@test and @test_case may only annotate a fn declaration");
+            self.error("@test, @test_case and @case may only annotate a fn declaration");
+        }
+        if !derive_requests.is_empty()
+            && !(self.at(K::Struct)
+                || (matches!(self.kind(), K::Copy | K::Affine | K::Linear)
+                    && self.nth(1) == K::Struct)
+                || (self.at_word(0, "wire") && self.nth(1) == K::Struct)
+                || self.at_word(0, "tiled"))
+        {
+            self.error("@derive may only annotate a struct declaration");
+        }
+        if cli
+            && !(self.at(K::Struct)
+                || matches!(self.kind(), K::Copy | K::Affine | K::Linear)
+                    && self.nth(1) == K::Struct)
+        {
+            self.error("@cli must precede a non-generic struct");
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
             return Some((Item::Function(Box::new(self.const_item(start))), public));
+        }
+        if self.at(K::Effect) && self.at_word(1, "alias") {
+            if public {
+                self.error("effect-row aliases are local to their module");
+            }
+            self.bump_token();
+            self.bump_token();
+            let name = self.upper();
+            self.expect(K::Eq);
+            let row = self.effect_row();
+            self.expect(K::Semi);
+            self.effect_aliases.push(effect_aliases::Alias {
+                name,
+                row,
+                span: start..self.end(),
+            });
+            return None;
         }
         if self.at_word(0, "trait") {
             return Some((Item::Trait(self.trait_decl(start, public)), public));
@@ -1312,7 +1480,7 @@ impl Parser<'_> {
             return Some((Item::Conformance(self.model_decl(start, public)), public));
         }
         let tile_width = if self.at_word(0, "tiled") && self.nth(1) == K::LParen {
-            self.bump();
+            self.bump_token();
             self.expect(K::LParen);
             let width = if self.at(K::Int) {
                 let digits = self.bump();
@@ -1332,7 +1500,7 @@ impl Parser<'_> {
         // `wire struct` (§13.2, §28.2): a padding-free byte layout. It is a
         // copy struct in the AST; `vesper::tensor_types` checks its layout.
         let mode = if self.at_word(0, "wire") && self.nth(1) == K::Struct {
-            self.bump();
+            self.bump_token();
             Mode::Copy
         } else {
             self.mode().unwrap_or_default()
@@ -1342,11 +1510,36 @@ impl Parser<'_> {
         }
         match self.kind() {
             K::Struct => {
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 let generics = self.generics();
+                if cli && !generics.is_empty() {
+                    self.error("@cli must precede a non-generic struct");
+                }
                 self.own_type_bounds(&name);
-                let fields = self.fields();
+                let fields = self.fields(cli);
+                if !derive_requests.is_empty() {
+                    let self_ty = Type::Named(
+                        name.clone(),
+                        generics
+                            .iter()
+                            .map(|g| Type::Named(g.name.clone(), vec![]))
+                            .collect(),
+                    );
+                    self.extra_items
+                        .extend(derive_requests.into_iter().map(|trait_ref| {
+                            Item::Conformance(Conformance {
+                                kind: ConformanceKind::Canonical,
+                                generics: generics.clone(),
+                                self_ty: self_ty.clone(),
+                                span: trait_ref.span.clone(),
+                                trait_ref,
+                                where_clauses: vec![],
+                                assoc: vec![],
+                                methods: vec![],
+                            })
+                        }));
+                }
                 Some(Item::Adt(Adt {
                     name: name.clone(),
                     mode,
@@ -1362,7 +1555,7 @@ impl Parser<'_> {
                 }))
             }
             K::Enum => {
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 let bracket = self.at(K::LBracket);
                 let generics = self.generics();
@@ -1385,7 +1578,7 @@ impl Parser<'_> {
                     let name = self.upper();
                     let named = self.at(K::LBrace);
                     let fields = if named {
-                        self.fields()
+                        self.fields(false)
                     } else if self.eat(K::LParen) {
                         let mut fields = vec![];
                         while !self.at(K::RParen) && !self.at(K::Eof) {
@@ -1425,7 +1618,7 @@ impl Parser<'_> {
                 }))
             }
             K::Effect => {
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 let generics = self.generics();
                 self.expect(K::LBrace);
@@ -1452,7 +1645,7 @@ impl Parser<'_> {
                 Some(Item::Function(Box::new(function)))
             }
             K::Impl => {
-                self.bump();
+                self.bump_token();
                 let generics = self.generics();
                 let bounds = std::mem::take(&mut self.pending_bounds);
                 let old_rows = self.row_names.clone();
@@ -1461,7 +1654,7 @@ impl Parser<'_> {
                 if self.at(K::At) {
                     let trait_ref = self.trait_ref();
                     if self.at_word(0, "for") {
-                        self.bump();
+                        self.bump_token();
                     } else {
                         self.error("expected 'for' after the impl's trait");
                     }
@@ -1478,7 +1671,7 @@ impl Parser<'_> {
                 let trait_start = self.start();
                 let ty = self.ty();
                 if self.at_word(0, "for") {
-                    self.bump();
+                    self.bump_token();
                     let trait_ref = match ty {
                         Type::Named(name, args) => TraitRef {
                             package: None,
@@ -1594,7 +1787,7 @@ impl Parser<'_> {
         let public = self.at_word(0, "pub")
             && (self.nth(1) == K::Fn || (!fip && self.nth(1) == K::At && self.at_word(2, "fip")));
         if public {
-            self.bump();
+            self.bump_token();
         }
         if !fip {
             fip = self.fip_attr();
@@ -1661,7 +1854,7 @@ impl Parser<'_> {
         // `enum Name: _ { .. }`: untyped members, integer literals that
         // take their type from each use.
         let repr = if self.at_word(0, "_") {
-            self.bump();
+            self.bump_token();
             Type::Infer
         } else {
             self.ty()
@@ -1700,7 +1893,12 @@ impl Parser<'_> {
             };
             // A value built from literals and earlier members by operators
             // is folded to its literal, so every use is free and a pattern.
-            let value = match fold_member(&value, name, &known) {
+            let earlier_member = |n: &str| {
+                let member = n.strip_prefix(name)?.strip_prefix("::")?;
+                u64::try_from(*known.get(member)?).ok()
+            };
+            let value = match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, &earlier_member)
+            {
                 Some(n) => Expr {
                     kind: ExprKind::Literal(Literal::Int(i128::from(n))),
                     span: value.span.clone(),
@@ -1740,7 +1938,7 @@ impl Parser<'_> {
     /// function [`CONST_PREFIX`]`NAME`, whose every use the checker reads
     /// as a call (`vesper::arrays`).
     fn const_item(&mut self, start: usize) -> Function {
-        self.bump();
+        self.bump_token();
         let name = self.upper();
         self.expect(K::Colon);
         let result = self.ty();
@@ -1864,43 +2062,46 @@ impl Parser<'_> {
             mode,
         }
     }
-    /// Whether the `[` at the cursor opens an array type `[T; N]`: a `;`
-    /// at bracket depth one before the matching `]`. A tensor shape
-    /// `[M, N]` has none.
-    fn array_type_ahead(&self) -> bool {
+    /// Distinguish `[T; N]`, `[T as Trait]::Assoc` and a tensor shape.
+    fn bracket_type_ahead(&self) -> BracketType {
+        if !self.at(K::LBracket) {
+            return BracketType::Shape;
+        }
         let mut depth = 0usize;
-        for token in &self.tokens[self.pos..] {
+        let mut subject = false;
+        let mut after_as = false;
+        for token in self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia()) {
             let k = token.kind;
-            if k.trivia() {
-                continue;
+            if after_as && k == K::Upper {
+                return BracketType::Projection;
             }
+            after_as =
+                depth == 1 && subject && k == K::Lower && &self.source[token.span.clone()] == "as";
+            subject |= depth == 1;
             match k {
-                K::LBracket | K::LParen | K::LBrace => depth += 1,
-                K::RBracket | K::RParen | K::RBrace => {
+                K::LBracket | K::LParen | K::LBrace | K::Lt => depth += 1,
+                K::RBracket | K::RParen | K::RBrace | K::Gt => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return false;
+                        break;
                     }
                 }
-                K::Semi if depth == 1 => return true,
-                K::Eof => return false,
+                K::Semi if depth == 1 => return BracketType::Array,
+                K::Eof => break,
                 _ => {}
             }
         }
-        false
+        BracketType::Shape
     }
-    /// The length `N` of `[T; N]` or `[x; N]`: a decimal or hex literal.
+    /// The integer literal length `N` of `[T; N]` or `[x; N]`.
     fn array_length(&mut self) -> usize {
         if !self.at(K::Int) {
             self.error("expected an integer literal array length");
             return 0;
         }
-        let text = self.bump().replace('_', "");
-        let n = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-            usize::from_str_radix(hex, 16).ok()
-        } else {
-            text.parse().ok()
-        };
+        let n = lexer::integer_magnitude(self.bump())
+            .ok()
+            .and_then(|n| usize::try_from(n).ok());
         match n.filter(|n| *n <= MAX_ARRAY_LENGTH) {
             Some(n) => n,
             None => {
@@ -1913,11 +2114,20 @@ impl Parser<'_> {
     }
     fn ty_inner(&mut self) -> Type {
         self.builder.start_node(TYPE);
+        let brackets = self.bracket_type_ahead();
+        let leading = if self.at_mode(0) && self.nth(1) == K::Fn {
+            self.mode()
+        } else {
+            None
+        };
         let result = if self.eat(K::Fn) {
             let mode = if self.eat(K::At) {
+                if leading.is_some() {
+                    self.error("duplicate function type modality");
+                }
                 self.mode().unwrap_or(Mode::Affine)
             } else {
-                Mode::Affine
+                leading.unwrap_or(Mode::Affine)
             };
             self.function_signature(mode)
         } else if self.eat(K::LParen) {
@@ -1930,9 +2140,9 @@ impl Parser<'_> {
             }
             self.expect(K::RParen);
             Type::Tuple(args)
-        } else if self.at(K::LBracket) && self.array_type_ahead() {
+        } else if brackets == BracketType::Array {
             // A fixed-size array `[T; N]` (§5): the homogeneous `N`-tuple.
-            self.bump();
+            self.bump_token();
             let element = self.ty();
             self.expect(K::Semi);
             let mut n = self.array_length();
@@ -1944,6 +2154,22 @@ impl Parser<'_> {
                 n = 0;
             }
             Type::Tuple(vec![element; n])
+        } else if self.at(K::Lt) || brackets == BracketType::Projection {
+            let end = if self.at(K::Lt) { K::Gt } else { K::RBracket };
+            self.bump_token();
+            // `[T as Trait[args]]::Assoc`, with legacy angle brackets.
+            let self_ty = self.ty();
+            if self.at_word(0, "as") {
+                self.bump_token();
+            } else {
+                self.error("expected 'as' in a qualified projection");
+            }
+            let trait_name = self.upper();
+            let trait_args = self.type_args();
+            self.expect(end);
+            self.expect(K::ColonColon);
+            let assoc = self.upper();
+            projection_type(self_ty, Some((trait_name, trait_args)), assoc)
         } else if self.eat(K::LBracket) {
             // A tensor shape `[M, N * K, 128]` (§28.2), encoded as the
             // unspellable `[]` type over its dimensions (see SHAPE_TYPE).
@@ -1957,23 +2183,9 @@ impl Parser<'_> {
             }
             self.expect(K::RBracket);
             Type::Named(SHAPE_TYPE.into(), dims)
-        } else if self.eat(K::Lt) {
-            // `<T as Trait[args]>::Assoc`
-            let self_ty = self.ty();
-            if self.at_word(0, "as") {
-                self.bump();
-            } else {
-                self.error("expected 'as' in a qualified projection");
-            }
-            let trait_name = self.upper();
-            let trait_args = self.type_args();
-            self.expect(K::Gt);
-            self.expect(K::ColonColon);
-            let assoc = self.upper();
-            projection_type(self_ty, Some((trait_name, trait_args)), assoc)
         } else if self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper {
             // `dyn Trait[args]` (manuscript §5 `DynType`, §7.1).
-            self.bump();
+            self.bump_token();
             let name = self.upper();
             if matches!(name.as_str(), "Fn" | "FnMut" | "FnOnce") && self.at(K::LParen) {
                 // A function object `dyn FnMut(A) -> R eff [E]` (§7.3).
@@ -1992,7 +2204,7 @@ impl Parser<'_> {
             let name = self.ident();
             if self.at(K::ColonColon) && self.nth(1) == K::Upper {
                 // Shorthand projection `T::Assoc` (trait inferred).
-                self.bump();
+                self.bump_token();
                 let assoc = self.upper();
                 projection_type(Type::Named(name, vec![]), None, assoc)
             } else {
@@ -2023,13 +2235,28 @@ impl Parser<'_> {
             self.ty()
         }
     }
-    /// `@scope/name` at `@`: the adjacent tokens of a package name.
+    /// Adjacent tokens of `@scope::name` or the package ID `@scope/name`.
     fn package_name(&mut self) -> String {
         let mut package = self.bump();
-        while matches!(self.kind(), K::Lower | K::Minus | K::Slash | K::Int)
-            && self.tokens[self.index(0)].span.start == self.end()
-        {
-            package.push_str(&self.bump());
+        let mut separated = false;
+        while self.start() == self.end() {
+            match self.kind() {
+                K::Lower | K::Minus | K::Slash | K::Int => {
+                    separated |= self.at(K::Slash);
+                    package.push_str(&self.bump());
+                }
+                K::ColonColon
+                    if !separated
+                        && package.len() > 1
+                        && self.nth(1) == K::Lower
+                        && self.span().end == self.tokens[self.index(1)].span.start =>
+                {
+                    separated = true;
+                    self.bump_token();
+                    package.push('/');
+                }
+                _ => break,
+            }
         }
         package
     }
@@ -2038,21 +2265,21 @@ impl Parser<'_> {
     /// `UseDecl`); a `pub` before it has been consumed.
     fn use_item(&mut self, public: bool) {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let mut supers = 0;
         let package = if self.at(K::At) {
             Some(self.package_name())
         } else if self.at_word(0, "super") {
-            self.bump();
+            self.bump_token();
             supers = 1;
             while self.at(K::ColonColon) && self.at_word(1, "super") {
-                self.bump();
-                self.bump();
+                self.bump_token();
+                self.bump_token();
                 supers += 1;
             }
             None
         } else {
-            self.bump();
+            self.bump_token();
             None
         };
         let mut path = vec![];
@@ -2063,7 +2290,7 @@ impl Parser<'_> {
                 break;
             }
             if self.at(K::LBrace) {
-                self.bump();
+                self.bump_token();
                 while !self.at(K::RBrace) && !self.at(K::Eof) {
                     let before = self.pos;
                     names.push(self.use_name());
@@ -2103,7 +2330,7 @@ impl Parser<'_> {
             "<error>".into()
         };
         let alias = if self.at_word(0, "as") {
-            self.bump();
+            self.bump_token();
             if matches!(self.kind(), K::Lower | K::Upper) || self.at_contextual_name() {
                 Some(self.bump())
             } else {
@@ -2141,7 +2368,7 @@ impl Parser<'_> {
     /// `where T: Trait[args], U: Other` (the leading `where` is current).
     fn where_clauses(&mut self) -> Vec<WhereClause> {
         let mut out = vec![];
-        self.bump();
+        self.bump_token();
         loop {
             let start = self.start();
             let ty = self.ty();
@@ -2161,8 +2388,8 @@ impl Parser<'_> {
     /// `use model Name;` with the given scope.
     fn use_model(&mut self, scope: Span) {
         let start = self.start();
-        self.bump();
-        self.bump();
+        self.bump_token();
+        self.bump_token();
         let model = self.upper();
         self.expect(K::Semi);
         self.model_uses.push(ModelUse {
@@ -2173,7 +2400,7 @@ impl Parser<'_> {
     }
     /// `trait Name[params] { type A: mod m; fn sig; }` (at `trait`).
     fn trait_decl(&mut self, start: usize, public: bool) -> TraitDecl {
-        self.bump();
+        self.bump_token();
         let name = self.upper();
         let generics = self.generics();
         for b in std::mem::take(&mut self.pending_bounds) {
@@ -2193,7 +2420,7 @@ impl Parser<'_> {
             let before = self.pos;
             if self.at_word(0, "type") {
                 let start = self.start();
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 let bound = if self.eat(K::Colon) {
                     self.expect(K::Mod);
@@ -2218,7 +2445,7 @@ impl Parser<'_> {
                 self.error("expected 'type' or 'fn' in a trait");
             }
             if self.pos == before {
-                self.bump();
+                self.bump_token();
             }
         }
         self.expect(K::RBrace);
@@ -2234,7 +2461,7 @@ impl Parser<'_> {
     }
     /// `model Name[params]: Trait[args] for Type where ... { ... }` (at `model`).
     fn model_decl(&mut self, start: usize, public: bool) -> Conformance {
-        self.bump();
+        self.bump_token();
         let name = self.upper();
         let generics = self.generics();
         let bounds = std::mem::take(&mut self.pending_bounds);
@@ -2244,7 +2471,7 @@ impl Parser<'_> {
         self.expect(K::Colon);
         let trait_ref = self.trait_ref();
         if self.at_word(0, "for") {
-            self.bump();
+            self.bump_token();
         } else {
             self.error("expected 'for' after the model's trait");
         }
@@ -2301,7 +2528,7 @@ impl Parser<'_> {
             let before = self.pos;
             if self.at_word(0, "type") {
                 let start = self.start();
-                self.bump();
+                self.bump_token();
                 let name = self.upper();
                 self.expect(K::Eq);
                 let ty = self.ty();
@@ -2319,7 +2546,7 @@ impl Parser<'_> {
                 self.error("expected 'type' or 'fn' in an impl or model");
             }
             if self.pos == before {
-                self.bump();
+                self.bump_token();
             }
         }
         self.expect(K::RBrace);
@@ -2347,7 +2574,18 @@ impl Parser<'_> {
         let mut args = vec![];
         if self.eat(K::LBracket) {
             while !self.at(K::RBracket) && !self.at(K::Eof) {
-                if self.at(K::Lower)
+                if self.at(K::Eff) && matches!(self.nth(1), K::Lower | K::LBracket) {
+                    self.bump_token();
+                    let row = if self.at(K::LBracket) {
+                        self.effect_row()
+                    } else {
+                        Effects {
+                            instances: vec![],
+                            tail: Some(self.lower()),
+                        }
+                    };
+                    args.push(Type::Row(row));
+                } else if self.at(K::Lower)
                     && !self.primitive()
                     && !self.at_path_root()
                     && !(self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper)
@@ -2375,10 +2613,11 @@ impl Parser<'_> {
                             tail: Some(label),
                         }));
                     }
-                } else if self.at(K::Int) {
+                } else if self.at(K::Int) || self.explicit_value_arg() {
                     // A decimal lane count, as in `Vec[u8, 16]` (§14.3). No
                     // identifier can spell an all-digit type name.
                     self.builder.start_node(TYPE);
+                    self.eat(K::At);
                     let digits = self.bump();
                     self.builder.finish_node();
                     args.push(Type::Named(digits, vec![]));
@@ -2415,10 +2654,19 @@ impl Parser<'_> {
         vesper_core::numeric::is_scalar_name(&self.source[self.span()])
             && !matches!(&self.source[self.span()], "Unit" | "Never")
     }
+    /// A sigilled value atom, distinct from a qualified package type.
+    fn explicit_value_arg(&self) -> bool {
+        self.at(K::At)
+            && matches!(self.nth(1), K::Int | K::Lower | K::Upper)
+            && matches!(self.nth(2), K::Comma | K::RBracket)
+    }
     fn effects(&mut self) -> Effects {
         if !self.eat(K::Eff) {
             return Effects::default();
         }
+        self.effect_row()
+    }
+    fn effect_row(&mut self) -> Effects {
         self.expect(K::LBracket);
         let mut out = Effects::default();
         while !self.at(K::RBracket) && !self.at(K::Eof) {
@@ -2455,10 +2703,11 @@ impl Parser<'_> {
     fn statement_anchor(&self) -> bool {
         matches!(self.kind(), K::Let | K::Match | K::Return | K::If)
             || (self.at(K::Handle) && self.handle_starts())
+            || (self.at_word(0, "while") && self.core_while())
     }
     fn recover_statement(&mut self) {
         if self.at(K::Semi) {
-            self.bump();
+            self.bump_token();
             return;
         }
         if self.statement_anchor() || matches!(self.kind(), K::RBrace | K::Eof) {
@@ -2494,7 +2743,7 @@ impl Parser<'_> {
                     break;
                 }
             }
-            self.bump();
+            self.bump_token();
         }
         let end = self.end();
         self.builder.finish_node();
@@ -2502,7 +2751,7 @@ impl Parser<'_> {
             self.site(start..end, crate::recovery::SiteKind::Unexpected, None);
         }
         if self.at(K::Semi) {
-            self.bump();
+            self.bump_token();
         }
     }
     fn block(&mut self) -> Expr {
@@ -2538,11 +2787,12 @@ impl Parser<'_> {
                 }
                 continue;
             }
+            let let_keyword = self.span();
             if self.eat(K::Let) {
                 // `let mut` (manuscript `LetStmt`); `mut` is a contextual word.
                 let mutable = self.at_word(0, "mut") && self.nth(1) != K::Colon;
                 if mutable {
-                    self.bump();
+                    self.bump_token();
                 }
                 let pat = self.pattern();
                 let ty = if self.eat(K::Colon) {
@@ -2552,12 +2802,19 @@ impl Parser<'_> {
                 };
                 self.expect(K::Eq);
                 let value = self.expr();
+                let else_keyword = self.span();
+                let failure = self.eat(K::Else).then(|| self.block());
                 let missing_semi = self.editor && !self.at(K::Semi);
                 self.expect(K::Semi);
                 if missing_semi {
                     self.recover_statement();
                 }
                 pattern_bindings(&pat, &mut self.bound_values);
+                let (pat, ty, value) = if let Some(failure) = failure {
+                    self.let_else(pat, ty, value, failure, let_keyword, else_keyword)
+                } else {
+                    (pat, ty, value)
+                };
                 statements.push(Statement::Let {
                     pat,
                     ty,
@@ -2566,17 +2823,20 @@ impl Parser<'_> {
                 });
             } else {
                 let diagnostics_before = self.diagnostics.len();
+                let scoped_model = self.scoped_model_starts();
                 let e = self.expr();
                 if self.eat(K::Semi) {
                     statements.push(Statement::Expr(e));
-                } else if matches!(
-                    e.kind,
-                    ExprKind::Loop(_)
-                        | ExprKind::For { .. }
-                        | ExprKind::If { .. }
-                        | ExprKind::Match { .. }
-                        | ExprKind::Handle { .. }
-                ) && self.source[..e.span.end.min(self.source.len())].ends_with('}')
+                } else if (scoped_model
+                    || matches!(
+                        e.kind,
+                        ExprKind::Loop(_)
+                            | ExprKind::For { .. }
+                            | ExprKind::If { .. }
+                            | ExprKind::Match { .. }
+                            | ExprKind::Handle { .. }
+                    ))
+                    && self.source[..e.span.end.min(self.source.len())].ends_with('}')
                     && !matches!(self.kind(), K::RBrace | K::Eof)
                 {
                     // A block-like statement ending in `}` needs no `;` before
@@ -2597,7 +2857,7 @@ impl Parser<'_> {
                 }
             }
             if before == self.pos {
-                self.bump();
+                self.bump_token();
             }
         }
         self.expect(K::RBrace);
@@ -2616,6 +2876,110 @@ impl Parser<'_> {
             span,
         }
     }
+    /// Extract the successful bindings as a tuple. The enclosing let still
+    /// owns their lifetimes and handles shadowing exactly like any other let.
+    fn let_else(
+        &mut self,
+        pat: Pattern,
+        ty: Type,
+        value: Expr,
+        failure: Expr,
+        let_keyword: Span,
+        else_keyword: Span,
+    ) -> (Pattern, Type, Expr) {
+        let mut binders = vec![];
+        let_else_binders(&pat, &mut binders);
+        let success_values = binders
+            .iter()
+            .map(|p| {
+                let PatternKind::Bind(name) = &p.kind else {
+                    unreachable!()
+                };
+                Expr {
+                    kind: ExprKind::Name(name.clone()),
+                    span: p.span.clone(),
+                }
+            })
+            .collect();
+        let success = self.record_expr(Expr {
+            kind: ExprKind::Tuple(success_values),
+            span: let_keyword.clone(),
+        });
+        let outer_pat = Pattern {
+            integer_kind: None,
+            float_kind: None,
+            span: pat.span.clone(),
+            kind: PatternKind::Tuple(binders),
+        };
+
+        let value = if ty == Type::Infer {
+            value
+        } else {
+            let span = let_keyword.end..value.span.end;
+            let point = let_keyword.end..let_keyword.end;
+            let name = "$let_else_value".to_string();
+            self.record_expr(Expr {
+                kind: ExprKind::Block {
+                    statements: vec![Statement::Let {
+                        pat: Pattern {
+                            integer_kind: None,
+                            float_kind: None,
+                            span: point.clone(),
+                            kind: PatternKind::Bind(name.clone()),
+                        },
+                        ty,
+                        value,
+                        mutable: false,
+                    }],
+                    tail: Some(Box::new(Expr {
+                        kind: ExprKind::Name(name),
+                        span: point,
+                    })),
+                },
+                span,
+            })
+        };
+
+        let wildcard = Pattern {
+            integer_kind: None,
+            float_kind: None,
+            kind: PatternKind::Wild,
+            span: else_keyword.clone(),
+        };
+        let end = failure.span.end;
+        let point = end..end;
+        let name = "$let_else_never".to_string();
+        // Binding the failure to Never requires it to leave this branch.
+        let fallback = self.record_expr(Expr {
+            kind: ExprKind::Block {
+                statements: vec![Statement::Let {
+                    pat: Pattern {
+                        integer_kind: None,
+                        float_kind: None,
+                        span: point.clone(),
+                        kind: PatternKind::Bind(name.clone()),
+                    },
+                    ty: Type::named("Never"),
+                    value: failure,
+                    mutable: false,
+                }],
+                tail: Some(Box::new(Expr {
+                    kind: ExprKind::Name(name),
+                    span: point,
+                })),
+            },
+            span: else_keyword.start..end,
+        });
+        let desugared = self.record_expr(Expr {
+            kind: ExprKind::Match {
+                value: Box::new(value),
+                arms: vec![(pat, success), (wildcard, fallback)],
+            },
+            span: let_keyword.start..end,
+        });
+        (outer_pat, Type::Infer, desugared)
+    }
+
     fn expr(&mut self) -> Expr {
         let previous = self.depth;
         if !self.enter() {
@@ -2629,6 +2993,7 @@ impl Parser<'_> {
         self.builder.start_node(EXPR);
         let e = match self.kind() {
             K::Handle if self.handle_starts() => self.handle(),
+            K::With if self.scoped_model_starts() => self.scoped_model(),
             K::Lower
                 if self.at_word(0, "region")
                     && self.nth(1) == K::Lower
@@ -2639,6 +3004,7 @@ impl Parser<'_> {
             K::Match => self.match_expr(),
             K::If => self.if_expr(),
             K::Lower if self.at_word(0, "loop") && self.nth(1) == K::LBrace => self.loop_expr(),
+            K::Lower if self.at_word(0, "while") && self.core_while() => self.while_expr(),
             K::Lower if self.at_word(0, "for") && self.for_header() => self.for_expr(),
             K::Lower if self.at_word(0, "break") && !self.bound_values.contains("break") => {
                 self.jump_expr(false)
@@ -2652,14 +3018,96 @@ impl Parser<'_> {
         self.builder.finish_node();
         e
     }
+    fn scoped_model_starts(&self) -> bool {
+        self.at(K::With) && self.at_word(1, "model")
+    }
+
+    fn scoped_model(&mut self) -> Expr {
+        let start = self.start();
+        self.bump_token();
+        self.bump_token();
+        let model = self.upper();
+        let body_start = self.start();
+        self.model_uses.push(ModelUse {
+            model,
+            span: start..self.end(),
+            scope: body_start..body_start,
+        });
+        let mut body = self.block();
+        body.span.start = start;
+        body
+    }
+
     /// `loop { body }` (manuscript `LoopExpr`).
     fn loop_expr(&mut self) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let body = Box::new(self.block());
         Expr {
             kind: ExprKind::Loop(body),
             span: start..self.end(),
+        }
+    }
+
+    /// Whether `while` starts a core `while` loop: its header runs to a `{`
+    /// with no head word after a complete operand. A word there continues a
+    /// clause sugar such as std/verify's
+    /// `while c invariant phi decreases d { ... }`, which parses as a phrase.
+    fn core_while(&self) -> bool {
+        let mut depth = 0usize;
+        let mut after_operand = false;
+        let header = self.tokens[self.pos..]
+            .iter()
+            .filter(|t| !t.kind.trivia())
+            .skip(1);
+        for token in header {
+            match token.kind {
+                K::Eof => return true,
+                K::LBrace if depth == 0 => return true,
+                K::LParen | K::LBracket | K::LBrace => depth += 1,
+                K::RParen | K::RBracket | K::RBrace => depth = depth.saturating_sub(1),
+                K::Lower if depth == 0 && after_operand => return false,
+                _ => {}
+            }
+            after_operand = matches!(
+                token.kind,
+                K::Lower
+                    | K::Upper
+                    | K::Int
+                    | K::Float
+                    | K::SuffixedInt
+                    | K::SuffixedFloat
+                    | K::String
+                    | K::ByteString
+                    | K::Character
+                    | K::Byte
+                    | K::True
+                    | K::False
+                    | K::SelfKw
+                    | K::RParen
+                    | K::RBracket
+            );
+        }
+        true
+    }
+
+    fn while_expr(&mut self) -> Expr {
+        let start = self.start();
+        self.bump_token();
+        let keyword = start..self.end();
+        let (pattern, mutable) = self.condition_pattern();
+        let condition = Box::new(self.restricted());
+        let then = self.condition_block(pattern.as_ref(), mutable);
+        let end = self.end();
+        let span = condition.span.start..end;
+        let exit = Box::new(Expr {
+            kind: ExprKind::Break(None),
+            span: keyword.clone(),
+        });
+        let guard = Self::conditional(pattern, condition, then, Some(exit), keyword, span);
+        Expr {
+            kind: ExprKind::Loop(Box::new(guard)),
+            span: start..end,
         }
     }
     /// Whether `for` starts a `ForExpr` (`for Pat in`), not a value named `for`.
@@ -2674,7 +3122,7 @@ impl Parser<'_> {
     /// is any restricted expression; `a..b` and `a..=b` build a range.
     fn for_expr(&mut self) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let pat = self.pattern();
         self.expect(K::In);
         let old = self.no_struct;
@@ -2682,7 +3130,7 @@ impl Parser<'_> {
         let first = self.binary(3);
         let iter = if matches!(self.kind(), K::DotDot | K::DotDotEq) {
             let inclusive = self.at(K::DotDotEq);
-            self.bump();
+            self.bump_token();
             let end = self.binary(3);
             let span = first.span.start..end.span.end;
             self.record_expr(Expr {
@@ -2713,7 +3161,7 @@ impl Parser<'_> {
     /// `return value?` or `break value?` (manuscript `ReturnExpr`, `BreakExpr`).
     fn jump_expr(&mut self, ret: bool) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let value = if matches!(
             self.kind(),
             K::Semi | K::RBrace | K::RParen | K::RBracket | K::Comma | K::Eof
@@ -2745,7 +3193,7 @@ impl Parser<'_> {
     /// `continue` (manuscript `ContinueExpr`).
     fn continue_expr(&mut self) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         Expr {
             kind: ExprKind::Continue,
             span: start..self.end(),
@@ -2770,8 +3218,10 @@ impl Parser<'_> {
     fn if_expr_inner(&mut self) -> Expr {
         let start = self.start();
         self.expect(K::If);
+        let keyword = start..self.end();
+        let (pattern, mutable) = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = Box::new(self.block());
+        let then = self.condition_block(pattern.as_ref(), mutable);
         let otherwise = if self.eat(K::Else) {
             Some(Box::new(if self.at(K::If) {
                 self.if_expr()
@@ -2781,14 +3231,99 @@ impl Parser<'_> {
         } else {
             None
         };
-        Expr {
-            kind: ExprKind::If {
+        Self::conditional(
+            pattern,
+            condition,
+            then,
+            otherwise,
+            keyword,
+            start..self.end(),
+        )
+    }
+
+    fn condition_pattern(&mut self) -> (Option<Pattern>, Vec<ConditionalBinding>) {
+        if self.eat(K::Let) {
+            let previous = self.conditional_bindings.replace(vec![]);
+            let pattern = self.pattern();
+            let bindings =
+                std::mem::replace(&mut self.conditional_bindings, previous).unwrap_or_default();
+            self.expect(K::Eq);
+            (Some(pattern), bindings)
+        } else {
+            (None, vec![])
+        }
+    }
+
+    fn condition_block(
+        &mut self,
+        pattern: Option<&Pattern>,
+        mutable: Vec<ConditionalBinding>,
+    ) -> Box<Expr> {
+        let outer = self.bound_values.mark();
+        if let Some(pattern) = pattern {
+            pattern_bindings(pattern, &mut self.bound_values);
+        }
+        for binding in &mutable {
+            self.bound_values.insert(binding.name.clone());
+        }
+        let mut block = self.block();
+        self.bound_values.restore(outer);
+        if let ExprKind::Block { statements, .. } = &mut block.kind
+            && !mutable.is_empty()
+        {
+            statements.splice(
+                0..0,
+                mutable.into_iter().map(|binding| Statement::Let {
+                    pat: Pattern {
+                        kind: PatternKind::Bind(binding.name),
+                        integer_kind: None,
+                        float_kind: None,
+                        span: binding.span.clone(),
+                    },
+                    ty: Type::Infer,
+                    value: Expr {
+                        kind: ExprKind::Name(binding.temporary),
+                        span: binding.span,
+                    },
+                    mutable: true,
+                }),
+            );
+            block = self.record_expr(block);
+        }
+        Box::new(block)
+    }
+
+    fn conditional(
+        pattern: Option<Pattern>,
+        condition: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Option<Box<Expr>>,
+        keyword: Span,
+        span: Span,
+    ) -> Expr {
+        let kind = if let Some(pattern) = pattern {
+            let fallback = otherwise.map(|e| *e).unwrap_or_else(|| Expr {
+                kind: ExprKind::Tuple(vec![]),
+                span: keyword.end..keyword.end,
+            });
+            let wild = Pattern {
+                integer_kind: None,
+                float_kind: None,
+                kind: PatternKind::Wild,
+                span: keyword,
+            };
+            ExprKind::Match {
+                value: condition,
+                arms: vec![(pattern, *then), (wild, fallback)],
+            }
+        } else {
+            ExprKind::If {
                 condition,
                 then,
                 otherwise,
-            },
-            span: start..self.end(),
-        }
+            }
+        };
+        Expr { kind, span }
     }
     fn match_expr(&mut self) -> Expr {
         let start = self.start();
@@ -2908,18 +3443,22 @@ impl Parser<'_> {
         let body = Box::new(self.block());
         self.expect(K::With);
         self.expect(K::LBrace);
-        self.expect(K::Return);
-        let pat = self.pattern();
-        self.expect(K::FatArrow);
-        let outer_values = self.bound_values.mark();
-        pattern_bindings(&pat, &mut self.bound_values);
-        let ret = Box::new(Clause {
-            name: "return".into(),
-            pats: vec![pat],
-            body: self.expr(),
-        });
-        self.bound_values.restore(outer_values);
-        self.eat(K::Comma);
+        let ret = if self.eat(K::Return) {
+            let pat = self.pattern();
+            self.expect(K::FatArrow);
+            let outer_values = self.bound_values.mark();
+            pattern_bindings(&pat, &mut self.bound_values);
+            let ret = Clause {
+                name: "return".into(),
+                pats: vec![pat],
+                body: self.expr(),
+            };
+            self.bound_values.restore(outer_values);
+            self.eat(K::Comma);
+            ret
+        } else {
+            Self::identity_return("$handler_return".into(), &body, state.is_some())
+        };
         let mut ops = vec![];
         while !self.at(K::RBrace) && !self.at(K::Eof) {
             let name = self.lower();
@@ -2942,21 +3481,61 @@ impl Parser<'_> {
                 effect: Effect { label, name, args },
                 state,
                 body,
-                ret,
+                ret: Box::new(ret),
                 ops,
             },
             span: start..self.end(),
         }
     }
-    /// `region r { body }` or `region r(capacity) { body }` (design §15.2):
+
+    fn identity_return(binder: String, body: &Expr, stateful: bool) -> Clause {
+        // Give the synthetic binding and its use the closing brace's span.
+        let at = body.span.end.saturating_sub(1)..body.span.end;
+        let value = Pattern {
+            integer_kind: None,
+            float_kind: None,
+            kind: PatternKind::Bind(binder.clone()),
+            span: at.clone(),
+        };
+        let pat = if stateful {
+            let state = Pattern {
+                integer_kind: None,
+                float_kind: None,
+                kind: PatternKind::Wild,
+                span: at.clone(),
+            };
+            Pattern {
+                integer_kind: None,
+                float_kind: None,
+                kind: PatternKind::Tuple(vec![value, state]),
+                span: at.clone(),
+            }
+        } else {
+            value
+        };
+        Clause {
+            name: "return".into(),
+            pats: vec![pat],
+            body: Expr {
+                kind: ExprKind::Name(binder),
+                span: at,
+            },
+        }
+    }
+
+    /// `region r { body }` or `region r(cap = capacity) { body }` (design §15.2):
     /// a lexical region capability `r`, encoded as a handler of the built-in
     /// [`REGION_EFFECT`] with a reserved return binder and no clauses.
     fn region(&mut self) -> Expr {
         let start = self.start();
-        self.bump();
+        self.bump_token();
         let label = self.lower();
         let mut marker = REGION_MARKER.to_owned();
         if self.eat(K::LParen) {
+            if self.at_word(0, "cap") {
+                self.bump_token();
+                self.expect(K::Eq);
+            }
             let capacity = if self.at(K::Int) {
                 match self.literal() {
                     Some(Literal::Int(n)) if n > 0 && n <= MAX_REGION_CAPACITY as i128 => n,
@@ -2974,20 +3553,7 @@ impl Parser<'_> {
         }
         let body = Box::new(self.block());
         let span = start..self.end();
-        // The closing brace: no other expression or pattern starts there.
-        let at = body.span.end.saturating_sub(1)..body.span.end;
-        let ret = Box::new(Clause {
-            name: "return".into(),
-            pats: vec![Pattern {
-                integer_kind: None,
-                kind: PatternKind::Bind(marker.clone()),
-                span: at.clone(),
-            }],
-            body: Expr {
-                kind: ExprKind::Name(marker),
-                span: at,
-            },
-        });
+        let ret = Box::new(Self::identity_return(marker, &body, false));
         Expr {
             kind: ExprKind::Handle {
                 effect: Effect {
@@ -3016,13 +3582,31 @@ impl Parser<'_> {
         self.record_expr(result)
     }
     fn binary_inner(&mut self, min: u8, pipeline_rhs: bool) -> Expr {
+        const CAST_PRECEDENCE: u8 = 23;
         let checkpoint = self.builder.checkpoint();
         let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde) {
             let start = self.start();
             let op = self.bump();
+            let suffixed_integer = self.at(K::SuffixedInt).then(|| self.span());
             let v = self.binary(24);
             let kind = if op == "-" {
                 match v.kind {
+                    ExprKind::Unary(conversion, mut literal)
+                        if suffixed_integer.as_ref() == Some(&v.span) =>
+                    {
+                        literal.kind = ExprKind::Literal(match literal.kind {
+                            ExprKind::Literal(Literal::Int(n)) => Literal::Int(-n),
+                            ExprKind::Literal(Literal::WideInt(n)) if n == WIDE_NEG_MIN => {
+                                Literal::Int(i128::MIN)
+                            }
+                            ExprKind::Literal(Literal::WideInt(_)) => {
+                                self.error("integer literal exceeds i128 range when negated");
+                                Literal::Int(0)
+                            }
+                            _ => unreachable!("a suffixed integer contains an integer literal"),
+                        });
+                        ExprKind::Unary(conversion, literal)
+                    }
                     // `i128::MIN` has no negation: `- -170..728` stays a
                     // unary minus (and overflows when checked).
                     ExprKind::Literal(Literal::Int(n)) if n != i128::MIN => {
@@ -3045,9 +3629,17 @@ impl Parser<'_> {
             self.postfix(pipeline_rhs)
         };
         loop {
+            let cast = match self.kind() {
+                K::CastWiden => Some(vesper_core::numeric::Conversion::Widen),
+                K::CastWrap => Some(vesper_core::numeric::Conversion::Wrapping),
+                K::CastCheck => Some(vesper_core::numeric::Conversion::Narrow),
+                K::CastSaturating => Some(vesper_core::numeric::Conversion::Saturating),
+                _ => None,
+            };
             let custom = self.surface_operator();
             let operator = custom
                 .map(|(level, _)| (level, false))
+                .or_else(|| cast.map(|_| (CAST_PRECEDENCE, false)))
                 .or_else(|| sugar_ops::core_operator(self.kind()));
             let Some((prec, right)) = operator.filter(|(level, _)| *level >= min) else {
                 break;
@@ -3059,6 +3651,30 @@ impl Parser<'_> {
             if !self.enter() {
                 break;
             }
+            if let Some(conversion) = cast {
+                self.bump_token();
+                let target = self.text(0);
+                let valid = vesper_core::numeric::IntegerKind::from_name(target).is_some()
+                    || conversion == vesper_core::numeric::Conversion::Widen
+                        && vesper_core::numeric::FloatKind::from_name(target).is_some();
+                let op = if valid {
+                    format!("{}{}", conversion.prefix(), self.bump())
+                } else {
+                    self.error("expected a numeric cast target type");
+                    if matches!(self.kind(), K::Lower | K::Upper) {
+                        self.bump_token();
+                    }
+                    conversion.name(vesper_core::numeric::IntegerKind::I64)
+                };
+                let span = lhs.span.start..self.end();
+                lhs = self.record_expr(Expr {
+                    kind: ExprKind::Unary(op, Box::new(lhs)),
+                    span,
+                });
+                continue;
+            }
+            let option_operator = matches!(self.kind(), K::Coalesce | K::RequireSome);
+            let operator_span = self.span();
             let op = if let Some((_, end)) = custom {
                 self.consume_sugar_operator(end)
             } else {
@@ -3066,12 +3682,16 @@ impl Parser<'_> {
             };
             let rhs = if right {
                 self.expr()
+            } else if option_operator {
+                self.binary_operand(prec, false)
             } else {
                 self.binary_operand(prec + 1, custom.is_some() && prec == 3)
             };
             let span = lhs.span.start..rhs.span.end;
             let kind = if right {
-                ExprKind::Assign(op, Box::new(lhs), Box::new(rhs))
+                self.assignment(op, lhs, rhs, operator_span)
+            } else if option_operator {
+                option_fallback(lhs, rhs, operator_span, op == "!?")
             } else {
                 ExprKind::Binary(op, Box::new(lhs), Box::new(rhs))
             };
@@ -3084,6 +3704,49 @@ impl Parser<'_> {
         }
         lhs
     }
+    fn assignment(&mut self, op: String, mut lhs: Expr, rhs: Expr, operator: Span) -> ExprKind {
+        let ExprKind::Call { callee, .. } = &mut lhs.kind else {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        };
+        let ExprKind::Field(_, method) = &mut callee.kind else {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        };
+        if method != CHECKED_INDEX || op != "=" {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        }
+        *method = CHECKED_INDEX_MUT.into();
+        let name = format!("$element{}", operator.start);
+        let at = operator.start..operator.start;
+        let (some, none) = option_patterns(&name, &at);
+        let target = Expr {
+            span: at.clone(),
+            kind: ExprKind::Name(name),
+        };
+        let assign = self.record_expr(Expr {
+            span: operator.start..rhs.span.end,
+            kind: ExprKind::Assign(op, Box::new(target), Box::new(rhs)),
+        });
+        let success = Expr {
+            span: operator.end..operator.end,
+            kind: ExprKind::Literal(Literal::Bool(true)),
+        };
+        let yes = self.record_expr(Expr {
+            span: operator.clone(),
+            kind: ExprKind::Block {
+                statements: vec![Statement::Expr(assign)],
+                tail: Some(Box::new(success)),
+            },
+        });
+        let no = Expr {
+            span: at,
+            kind: ExprKind::Literal(Literal::Bool(false)),
+        };
+        ExprKind::Match {
+            value: Box::new(lhs),
+            arms: vec![(some, yes), (none, no)],
+        }
+    }
+
     fn postfix(&mut self, pipeline_rhs: bool) -> Expr {
         let previous = self.depth;
         if !self.enter() {
@@ -3093,6 +3756,26 @@ impl Parser<'_> {
         self.depth = previous;
         self.record_expr(result)
     }
+    // An upper-case path may supply type arguments before its method name.
+    fn bracket_member_ahead(&self) -> bool {
+        let mut tokens = self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia());
+        let mut depth = 0usize;
+        while let Some(token) = tokens.next() {
+            match token.kind {
+                K::LBracket => depth += 1,
+                K::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return tokens.next().is_some_and(|t| t.kind == K::ColonColon);
+                    }
+                }
+                K::Eof => break,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn postfix_inner(&mut self, pipeline_rhs: bool) -> Expr {
         let checkpoint = self.builder.checkpoint();
         let mut e = self.primary();
@@ -3112,7 +3795,7 @@ impl Parser<'_> {
             let start = e.span.start;
             let kind = match self.kind() {
                 K::LParen => {
-                    self.bump();
+                    self.bump_token();
                     let args = self.args(pipeline_rhs);
                     self.expect(K::RParen);
                     ExprKind::Call {
@@ -3122,31 +3805,19 @@ impl Parser<'_> {
                     }
                 }
                 K::LBracket => {
+                    let typed_member = matches!(e.kind, ExprKind::Name(_))
+                        && self.pos != 0
+                        && self.tokens[self.pos - 1].kind == K::Upper
+                        && self.bracket_member_ahead();
                     let named_row = self.nth(1) == K::Lower && self.nth(2) == K::Colon;
-                    let tiled_col_arg = match &e.kind {
-                        ExprKind::Field(_, m) => {
-                            matches!(m.as_str(), "load_tile_vec" | "col_get" | "col_set")
-                        }
-                        ExprKind::Name(n) => matches!(
-                            n.as_str(),
-                            "TiledSeq::load_tile_vec" | "TiledSeq::col_get" | "TiledSeq::col_set"
-                        ),
-                        _ => false,
-                    } && self.nth(1) == K::Lower
-                        && self.nth(2) == K::RBracket
-                        && self.nth(3) == K::LParen;
-                    let scoped_row = {
-                        let i = self.index(1);
-                        let text = &self.source[self.tokens[i].span.clone()];
-                        self.row_names.contains(text)
-                            && !matches!(&e.kind,ExprKind::Name(n) if self.bound_values.contains(n))
-                    };
                     // `Tensor::reshape[[M, N]](x)`: no index expression starts with `[`.
-                    let generic = named_row
-                        || tiled_col_arg
-                        || scoped_row
+                    let generic = typed_member
+                        || (self.nth(1) == K::Eff
+                            && matches!(self.nth(2), K::Lower | K::LBracket))
+                        || named_row
                         || self.nth(1) == K::Upper
                         || self.nth(1) == K::LBracket
+                        || (self.at_mode(1) && self.nth(2) == K::Fn)
                         // `f[self::m::T](x)`, `f[@scope/name::T](x)`: a
                         // qualified type argument (ch 11.3).
                         || self.nth(1) == K::At
@@ -3162,7 +3833,17 @@ impl Parser<'_> {
                                     && !matches!(text, "Unit" | "Never"))
                         };
                     if generic {
-                        let types = self.type_args();
+                        let mut types = self.type_args();
+                        if typed_member {
+                            self.expect(K::ColonColon);
+                            let member = self.lower();
+                            if let ExprKind::Name(path) = &mut e.kind {
+                                path.push_str("::");
+                                path.push_str(&member);
+                            }
+                            e.span.end = self.end();
+                            types.extend(self.type_args());
+                        }
                         self.expect(K::LParen);
                         let args = self.args(pipeline_rhs);
                         self.expect(K::RParen);
@@ -3171,8 +3852,26 @@ impl Parser<'_> {
                             types,
                             args,
                         }
+                    } else if self.nth(1) == K::Question {
+                        self.bump_token();
+                        let marker = self.span();
+                        self.bump_token();
+                        let index = self.delimited_expr();
+                        self.expect(K::RBracket);
+                        ExprKind::Call {
+                            callee: Box::new(self.record_expr(Expr {
+                                span: marker,
+                                kind: ExprKind::Field(Box::new(e), CHECKED_INDEX.into()),
+                            })),
+                            types: vec![],
+                            args: vec![Arg {
+                                expr: index,
+                                pass: Pass::In,
+                                explicit: false,
+                            }],
+                        }
                     } else {
-                        self.bump();
+                        self.bump_token();
                         let index = if self.at(K::DotDot) {
                             // `p[..]` and `p[..b]`: open slice intervals.
                             self.open_interval(&e, None)
@@ -3201,7 +3900,7 @@ impl Parser<'_> {
                     }
                 }
                 K::Dot => {
-                    self.bump();
+                    self.bump_token();
                     if self.editor
                         && !matches!(self.kind(), K::Lower | K::SelfKw)
                         && !self.at_contextual_name()
@@ -3218,7 +3917,7 @@ impl Parser<'_> {
                     }
                 }
                 K::Question => {
-                    self.bump();
+                    self.bump_token();
                     ExprKind::Try(Box::new(e))
                 }
                 _ => break,
@@ -3256,13 +3955,19 @@ impl Parser<'_> {
     }
     fn literal(&mut self) -> Option<Literal> {
         match self.kind() {
-            K::Int => {
-                let text = self.bump().replace('_', "");
-                let n = if text.starts_with("0x") || text.starts_with("0X") {
-                    u128::from_str_radix(&text[2..], 16)
+            kind @ (K::Character | K::Byte) => {
+                let text = self.bump();
+                let scalar = character_scalar(&text, kind).unwrap_or(0);
+                Some(Literal::Int(i128::from(scalar)))
+            }
+            token_kind @ (K::Int | K::SuffixedInt) => {
+                let token = self.bump();
+                let digits = if token_kind == K::SuffixedInt {
+                    lexer::integer_suffix(&token).map_or(token.as_str(), |(digits, _)| digits)
                 } else {
-                    text.parse()
+                    token.as_str()
                 };
+                let n = lexer::integer_magnitude(digits.to_owned());
                 Some(match n {
                     Ok(n) => Literal::int(n),
                     Err(_) => {
@@ -3271,26 +3976,46 @@ impl Parser<'_> {
                     }
                 })
             }
-            K::Float => {
-                let s = self.bump();
-                Some(Literal::Float(s.parse().unwrap_or(0.0)))
+            K::Float | K::SuffixedFloat => {
+                let token = self.bump();
+                let (digits, kind) = lexer::float_suffix(&token)
+                    .map_or((token.as_str(), None), |(digits, kind)| {
+                        (digits, Some(kind))
+                    });
+                let digits = digits.replace('_', "");
+                let value = if kind == Some(vesper_core::numeric::FloatKind::F32) {
+                    f64::from(digits.parse::<f32>().unwrap_or(0.0))
+                } else {
+                    digits.parse::<f64>().unwrap_or(0.0)
+                };
+                Some(Literal::Float(value))
             }
             K::True => {
-                self.bump();
+                self.bump_token();
                 Some(Literal::Bool(true))
             }
             K::False => {
-                self.bump();
+                self.bump_token();
                 Some(Literal::Bool(false))
             }
             K::String => {
-                let s = self.bump();
-                Some(Literal::String(serde_json::from_str(&s).unwrap_or_else(
-                    |_| {
-                        self.error("invalid string escape");
+                let token = self.bump();
+                Some(Literal::String(
+                    string_literal_value(&token).unwrap_or_else(|| {
+                        if token.starts_with("\"\"\"") {
+                            self.error("invalid multiline string indentation or escape");
+                        } else {
+                            self.error("invalid string escape");
+                        }
                         String::new()
-                    },
-                )))
+                    }),
+                ))
+            }
+            K::ByteString => {
+                let token = self.bump();
+                Some(Literal::ByteString(
+                    byte_string_value(&token).unwrap_or_default(),
+                ))
             }
             _ => None,
         }
@@ -3306,8 +4031,36 @@ impl Parser<'_> {
     }
     fn primary_inner(&mut self) -> Expr {
         let start = self.start();
+        let conversion = character_kind(self.kind())
+            .or_else(|| {
+                if self.at(K::SuffixedInt) {
+                    lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+                } else {
+                    None
+                }
+            })
+            .map(|kind| vesper_core::numeric::Conversion::Widen.name(kind))
+            .or_else(|| {
+                if self.at(K::SuffixedFloat) {
+                    lexer::float_suffix(self.text(0)).map(|(_, kind)| {
+                        vesper_core::numeric::float::FloatConversion::Nearest.name(kind)
+                    })
+                } else {
+                    None
+                }
+            });
         let kind = if let Some(l) = self.literal() {
-            ExprKind::Literal(l)
+            if let Some(op) = conversion {
+                ExprKind::Unary(
+                    op,
+                    Box::new(Expr {
+                        kind: ExprKind::Literal(l),
+                        span: start..start,
+                    }),
+                )
+            } else {
+                ExprKind::Literal(l)
+            }
         } else {
             match self.kind() {
                 _ if self.surface && self.at_word(0, "_") => {
@@ -3318,6 +4071,13 @@ impl Parser<'_> {
                 }
                 K::Lower if self.surface && self.nth(1) == K::Bang => self.surface_macro_call(),
                 _ if self.at_tagged_literal() => self.tagged_literal(),
+                K::Lower
+                    if self.nth(1) == K::ColonColon
+                        && self.text(2) == "from_bits"
+                        && vesper_core::numeric::float::is_float_name(self.text(0)) =>
+                {
+                    ExprKind::Name(self.qualified_path())
+                }
                 _ if self.at_path_root() => {
                     // `self::m::f`, `super::m::T { .. }`, `@scope/name::m::E::V`.
                     let name = self.qualified_path();
@@ -3352,7 +4112,7 @@ impl Parser<'_> {
                     }
                 }
                 K::LParen => {
-                    self.bump();
+                    self.bump_token();
                     let mut values = vec![];
                     let mut comma = false;
                     while !self.at(K::RParen) && !self.at(K::Eof) {
@@ -3399,7 +4159,7 @@ impl Parser<'_> {
                         if self.editor {
                             self.builder.start_node(ERROR_NODE);
                         }
-                        self.bump();
+                        self.bump_token();
                         if self.editor {
                             self.builder.finish_node();
                         }
@@ -3503,7 +4263,7 @@ impl Parser<'_> {
     }
     /// `Name { field: value, field }` at `{`.
     fn struct_literal(&mut self, name: String) -> ExprKind {
-        self.bump();
+        self.bump_token();
         let mut fields = vec![];
         while !self.at(K::RBrace) && !self.at(K::Eof) {
             let start = self.start();
@@ -3547,7 +4307,40 @@ impl Parser<'_> {
         self.builder.start_node(PATTERN);
         let start = self.start();
         let negative = self.eat(K::Minus);
-        let kind = if !negative && self.surface && self.at_pattern_phrase() {
+        let integer_kind = character_kind(self.kind()).or_else(|| {
+            if self.at(K::SuffixedInt) {
+                lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+            } else {
+                None
+            }
+        });
+        let float_kind = if self.at(K::SuffixedFloat) {
+            lexer::float_suffix(self.text(0)).map(|(_, kind)| kind)
+        } else {
+            None
+        };
+        let kind = if !negative
+            && self.conditional_bindings.is_some()
+            && self.at_word(0, "mut")
+            && (self.nth(1) == K::Lower || contextual_kind(self.nth(1)))
+        {
+            self.bump_token();
+            let span = self.span();
+            if self.at_word(0, "_") {
+                self.error("expected pattern");
+            }
+            let name = self.lower();
+            let temporary = format!("$mut_pat_{}", span.start);
+            self.conditional_bindings
+                .as_mut()
+                .expect("conditional pattern bindings are active")
+                .push(ConditionalBinding {
+                    name,
+                    temporary: temporary.clone(),
+                    span,
+                });
+            PatternKind::Bind(temporary)
+        } else if !negative && self.surface && self.at_pattern_phrase() {
             self.pattern_phrase();
             PatternKind::Wild
         } else if let Some(l) = self.literal() {
@@ -3594,7 +4387,7 @@ impl Parser<'_> {
                     self.constructor_pattern(name)
                 }
                 K::LParen => {
-                    self.bump();
+                    self.bump_token();
                     let p = self.pattern_list(K::RParen);
                     self.expect(K::RParen);
                     PatternKind::Tuple(p)
@@ -3606,13 +4399,13 @@ impl Parser<'_> {
                     self.error(format!(
                         "expected pattern, found the keyword `{word}`, which cannot be a name"
                     ));
-                    self.bump();
+                    self.bump_token();
                     PatternKind::Wild
                 }
                 _ => {
                     self.error("expected pattern");
                     if !self.at(K::Eof) {
-                        self.bump();
+                        self.bump_token();
                     }
                     PatternKind::Wild
                 }
@@ -3620,13 +4413,14 @@ impl Parser<'_> {
         };
         self.builder.finish_node();
         Pattern {
-            integer_kind: None,
+            integer_kind,
+            float_kind,
             kind,
             span: start..self.end(),
         }
     }
     /// The fields of a constructor pattern after its name: `(p, ..)`,
-    /// `{ f: p, f }` or none.
+    /// `{ f: p, f, .. }` or none.
     fn constructor_pattern(&mut self, name: String) -> PatternKind {
         let named = self.at(K::LBrace);
         let mut fields = vec![];
@@ -3638,12 +4432,26 @@ impl Parser<'_> {
         } else if self.eat(K::LBrace) {
             while !self.at(K::RBrace) && !self.at(K::Eof) {
                 let start = self.start();
+                if self.eat(K::DotDot) {
+                    fields.push((
+                        PATTERN_REST.into(),
+                        Pattern {
+                            integer_kind: None,
+                            float_kind: None,
+                            kind: PatternKind::Wild,
+                            span: start..self.end(),
+                        },
+                    ));
+                    self.eat(K::Comma);
+                    break;
+                }
                 let field = self.lower();
                 let p = if self.eat(K::Colon) {
                     self.pattern()
                 } else {
                     Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(field.clone()),
                         span: start..self.end(),
                     }
@@ -3660,6 +4468,280 @@ impl Parser<'_> {
             fields,
             named,
         }
+    }
+}
+
+fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
+    let pattern = |kind| Pattern {
+        kind,
+        span: placeholder.clone(),
+        integer_kind: None,
+        float_kind: None,
+    };
+    let some = pattern(PatternKind::Constructor {
+        name: "Option::Some".into(),
+        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.into())))],
+        named: false,
+    });
+    let none = pattern(PatternKind::Constructor {
+        name: "Option::None".into(),
+        fields: vec![],
+        named: false,
+    });
+    (some, none)
+}
+
+fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -> ExprKind {
+    let bind = format!("$option{}", operator.start);
+    let placeholder = operator.start..operator.start;
+    let (some, none) = option_patterns(&bind, &placeholder);
+    let payload = Expr {
+        kind: ExprKind::Name(bind),
+        span: placeholder.clone(),
+    };
+    if !require {
+        return ExprKind::Match {
+            value: Box::new(value),
+            arms: vec![(some, payload), (none, fallback)],
+        };
+    }
+
+    // Construct the failure result only in the None arm. The ordinary
+    // propagation rules choose the enclosing effect or early return.
+    let result = |name: &str, expr, span| Expr {
+        kind: ExprKind::Call {
+            callee: Box::new(Expr {
+                kind: ExprKind::Name(name.into()),
+                span: placeholder.clone(),
+            }),
+            types: vec![],
+            args: vec![Arg {
+                expr,
+                pass: Pass::In,
+                explicit: false,
+            }],
+        },
+        span,
+    };
+    let missing = operator.start..fallback.span.end;
+    let present = operator.end..operator.end;
+    let match_span = value.span.start..operator.end;
+    ExprKind::Try(Box::new(Expr {
+        span: match_span,
+        kind: ExprKind::Match {
+            value: Box::new(value),
+            arms: vec![
+                (some, result("Result::Ok", payload, present)),
+                (none, result("Result::Err", fallback, missing)),
+            ],
+        },
+    }))
+}
+
+fn character_kind(kind: K) -> Option<vesper_core::numeric::IntegerKind> {
+    use vesper_core::numeric::IntegerKind as Int;
+    match kind {
+        K::Character => Some(Int::U32),
+        K::Byte => Some(Int::U8),
+        _ => None,
+    }
+}
+
+pub(crate) fn character_scalar(token: &str, kind: K) -> Option<u32> {
+    const MAX_ESCAPE_BYTES: usize = 10; // backslash, u, braces and up to six digits
+    let prefix = if kind == K::Byte { "b'" } else { "'" };
+    let contents = token.strip_prefix(prefix)?.strip_suffix('\'')?;
+    if contents.len() > MAX_ESCAPE_BYTES {
+        return None;
+    }
+    if kind == K::Byte && (!contents.is_ascii() || contents.starts_with("\\u")) {
+        return None;
+    }
+    let mode = if kind == K::Byte {
+        Cooked::Bytes
+    } else {
+        Cooked::Text
+    };
+    let decoded = cooked_string_value(contents, mode)?;
+    let mut scalars = decoded.chars();
+    let scalar = u32::from(scalars.next()?);
+    scalars.next().is_none().then_some(scalar)
+}
+
+/// Decode a complete string token from the Vesper lexer.
+pub fn string_literal_value(token: &str) -> Option<String> {
+    if token.starts_with('r') {
+        let quote = token.find('"')?;
+        let hashes = token.get(1..quote)?;
+        if !hashes.bytes().all(|byte| byte == b'#') {
+            return None;
+        }
+        return token
+            .get(quote + 1..)?
+            .strip_suffix(hashes)?
+            .strip_suffix('"')
+            .map(str::to_owned);
+    }
+    if token.starts_with("\"\"\"") {
+        return multiline_string_value(token);
+    }
+    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, Cooked::Text)
+}
+
+pub fn byte_string_value(token: &str) -> Option<Vec<u8>> {
+    let contents = token.strip_prefix("b\"")?.strip_suffix('"')?;
+    cooked_string_value(contents, Cooked::Bytes)?
+        .chars()
+        .map(|scalar| u8::try_from(u32::from(scalar)).ok())
+        .collect()
+}
+
+/// Size of one scalar when written inside a cooked source string.
+pub fn string_scalar_source_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\0' | '\n' | '\r' | '\t' => 2,
+        ch if ch < '\u{20}' => {
+            // A braced escape with one or two hex digits.
+            5 + usize::from(ch >= '\u{10}')
+        }
+        ch => ch.len_utf8(),
+    }
+}
+
+/// Write a cooked Vesper source literal for a string value.
+pub fn quote_string_literal(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut literal = String::with_capacity(text.len() + 2);
+    literal.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => literal.push_str("\\\""),
+            '\\' => literal.push_str("\\\\"),
+            '\0' => literal.push_str("\\0"),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            ch if ch < '\u{20}' => write!(literal, "\\u{{{:x}}}", ch as u32).unwrap(),
+            ch => literal.push(ch),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+fn hex_scalar(bytes: &[u8]) -> Option<u32> {
+    bytes.iter().try_fold(0, |value, byte| {
+        Some(value * 16 + char::from(*byte).to_digit(16)?)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cooked {
+    Text,
+    Multiline,
+    Bytes,
+}
+
+fn cooked_string_value(text: &str, mode: Cooked) -> Option<String> {
+    if mode == Cooked::Bytes && !text.is_ascii() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut value = String::with_capacity(bytes.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c < 32 && !(mode == Cooked::Multiline && c == b'\t') {
+            return None;
+        }
+        if c != b'\\' {
+            i += 1;
+            continue;
+        }
+        value.push_str(&text[start..i]);
+        let escape = *bytes.get(i + 1)?;
+        i += 2;
+        let decoded = match escape {
+            b'"' | b'\'' | b'\\' => char::from(escape),
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'0' => '\0',
+            b'x' => {
+                let scalar = hex_scalar(bytes.get(i..i + 2)?)?;
+                i += 2;
+                char::from_u32(scalar)?
+            }
+            b'u' if mode != Cooked::Bytes && bytes.get(i) == Some(&b'{') => {
+                let digits = i + 1;
+                let width = bytes
+                    .get(digits..)?
+                    .iter()
+                    .take(7)
+                    .position(|byte| *byte == b'}')?;
+                if width == 0 {
+                    return None;
+                }
+                let scalar = hex_scalar(bytes.get(digits..digits + width)?)?;
+                i = digits + width + 1;
+                char::from_u32(scalar)?
+            }
+            _ => return None,
+        };
+        value.push(decoded);
+        start = i;
+    }
+    value.push_str(&text[start..]);
+    Some(value)
+}
+
+fn multiline_string_value(token: &str) -> Option<String> {
+    let text = token.strip_prefix("\"\"\"")?.strip_suffix("\"\"\"")?;
+    let text = text
+        .strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix('\n'))?;
+    let (body, indent) = text.rsplit_once('\n').unwrap_or(("", text));
+    let blank = |line: &str| line.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
+    if !blank(indent) {
+        return None;
+    }
+    let mut result = String::with_capacity(body.len());
+    for (i, line) in body.split('\n').enumerate() {
+        if i != 0 {
+            result.push('\n');
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if blank(line) {
+            continue;
+        }
+        let line = line.strip_prefix(indent)?;
+        result.push_str(&cooked_string_value(line, Cooked::Multiline)?);
+    }
+    Some(result)
+}
+
+struct ConditionalBinding {
+    name: String,
+    temporary: String,
+    span: Span,
+}
+
+fn let_else_binders(pattern: &Pattern, binders: &mut Vec<Pattern>) {
+    match &pattern.kind {
+        PatternKind::Bind(_) => binders.push(pattern.clone()),
+        PatternKind::Tuple(children) => {
+            for child in children {
+                let_else_binders(child, binders);
+            }
+        }
+        PatternKind::Constructor { fields, .. } => {
+            for (_, child) in fields {
+                let_else_binders(child, binders);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3726,22 +4808,18 @@ pub(crate) fn contextual_item_names(
     names
 }
 
-/// The value of a value enum member's initializer built from non-negative
-/// integer literals, the enum's earlier non-negative members `Name::M`
-/// (`known`) and the operators `+ - * / % & | ^ << >>`, when every step
-/// stays within `0..=u64::MAX`. Range checks against the representation
-/// stay with the checker, which sees the folded literal.
-fn fold_member(
+/// A nonnegative integer expression whose operands and intermediate results
+/// fit the specified bound, with shifts within the specified width.
+fn fold_nonnegative_integer(
     e: &Expr,
-    name: &str,
-    known: &std::collections::BTreeMap<String, i128>,
+    maximum: u64,
+    width: u32,
+    name_value: &impl Fn(&str) -> Option<u64>,
 ) -> Option<u64> {
-    let fold = |e: &Expr| fold_member(e, name, known);
-    match &e.kind {
+    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, name_value);
+    let value = match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
-        ExprKind::Name(n) => known
-            .get(n.strip_prefix(name)?.strip_prefix("::")?)
-            .and_then(|v| u64::try_from(*v).ok()),
+        ExprKind::Name(n) => name_value(n),
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -3757,13 +4835,14 @@ fn fold_member(
                 "&" => Some(a & b),
                 "|" => Some(a | b),
                 "^" => Some(a ^ b),
-                "<<" if b < 64 && (a << b) >> b == a => Some(a << b),
-                ">>" if b < 64 => Some(a >> b),
+                "<<" if b < u64::from(width) && (a << b) >> b == a => Some(a << b),
+                ">>" if b < u64::from(width) => Some(a >> b),
                 _ => None,
             }
         }
         _ => None,
-    }
+    }?;
+    (value <= maximum).then_some(value)
 }
 
 /// The integer a constant initializer spells: a literal or a negated one.
@@ -3771,6 +4850,17 @@ fn int_value(e: &Expr) -> Option<i128> {
     match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => Some(*n),
         ExprKind::Unary(op, v) if op == "-" => int_value(v)?.checked_neg(),
+        ExprKind::Unary(op, v)
+            if let Some((vesper_core::numeric::Conversion::Widen, kind)) =
+                vesper_core::numeric::conversion(op)
+                && matches!(
+                    kind,
+                    vesper_core::numeric::IntegerKind::U8 | vesper_core::numeric::IntegerKind::U32
+                ) =>
+        {
+            let scalar = int_value(v)?;
+            kind.fits(scalar).then_some(scalar)
+        }
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -3779,13 +4869,21 @@ fn int_value(e: &Expr) -> Option<i128> {
     }
 }
 
-/// The literal value of a module constant's function, when its initializer
-/// is an integer (possibly negated) or `bool` literal: such a constant may
-/// be a match pattern. A literal past `i128::MAX` is kept as `WideInt`.
+/// The literal value of a module constant's function, for use in patterns.
+/// Includes checked nonnegative integer expressions on one-word kinds.
 pub fn const_literal(f: &Function) -> Option<Literal> {
     let body = f.body.as_ref()?;
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
+    }
+    if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(&f.result)
+        && !kind.wide()
+        && let Some(n) =
+            fold_nonnegative_integer(body, u64::try_from(kind.max()).ok()?, kind.bits(), &|_| {
+                None
+            })
+    {
+        return Some(Literal::Int(i128::from(n)));
     }
     match &body.kind {
         ExprKind::Block {
@@ -3855,6 +4953,7 @@ fn splat(value: Expr, n: usize, span: Span) -> ExprKind {
         statements: vec![Statement::Let {
             pat: Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Bind(ARRAY_SPLAT_BINDING.into()),
                 span: value.span.clone(),
             },

@@ -62,19 +62,11 @@ const X_CONTINUE: u8 = 19;
 const X_RETURN: u8 = 20;
 const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
-// `loop_breaks` results, in increasing order (constants do not cross
-// modules, so typecheck.ves reads the first two through functions).
-const LOOP_NEVER_BREAKS: u8 = 0;
-const LOOP_BREAKS: u8 = 1;
+// `loop_breaks` results, in increasing order.
+pub const LOOP_NEVER_BREAKS: u8 = 0;
+pub const LOOP_BREAKS: u8 = 1;
 const LOOP_BREAKS_VALUE: u8 = 2;
 
-pub fn loop_never_breaks() -> u8 {
-    LOOP_NEVER_BREAKS
-}
-
-pub fn loop_plain_breaks() -> u8 {
-    LOOP_BREAKS
-}
 // No expression (a missing row).
 const X_NONE: u8 = 255;
 
@@ -895,12 +887,21 @@ fn integer_fact(in fw: Fw, in a: Ast, id: u64) -> OptV {
         if !r.has {
             return no_v();
         }
-        let op = single_op(in fw, n32(e.a));
-        let out = fact_checked(in fw, k, op, l.v, r.v);
-        if out.st != R_OK {
-            return no_v();
+        let spelling = n32(e.a);
+        let wrap = wrapping_operator(in fw, spelling);
+        if wrap != 0 {
+            let out = wrapping_fact(k, wrap, l.v, r.v);
+            if !out.has {
+                return no_v();
+            }
+            out.v
+        } else {
+            let out = fact_checked(in fw, k, single_op(in fw, spelling), l.v, r.v);
+            if out.st != R_OK {
+                return no_v();
+            }
+            out.v
         }
-        out.v
     } else if e.kind == X_CALL {
         let callee = ex(in a, e.a);
         if callee.kind != X_NAME {
@@ -913,15 +914,10 @@ fn integer_fact(in fw: Fw, in a: Ast, id: u64) -> OptV {
         if e.x != I_WRAPPING || lookup(in fw, sym) != NONE64 || e.n != 2 {
             return no_v();
         }
-        let op = if spells(in fw, sym, "wrapping_add") {
-            43
-        } else if spells(in fw, sym, "wrapping_sub") {
-            45
-        } else if spells(in fw, sym, "wrapping_mul") {
-            42
-        } else {
+        let op = wrapping_operator(in fw, sym);
+        if op == 0 {
             return no_v();
-        };
+        }
         let l = integer_fact(in fw, in a, call_arg(in a, e, 0));
         if !l.has {
             return no_v();
@@ -1855,10 +1851,20 @@ fn conversion_target(in fw: Fw, sym: u32, in prefix_text: Str) -> K {
     kind_of_sym(in fw, target)
 }
 
+fn wrapping_operator(in fw: Fw, sym: u32) -> u8 {
+    if spells(in fw, sym, "wrapping_add") {
+        43
+    } else if spells(in fw, sym, "wrapping_sub") {
+        45
+    } else if spells(in fw, sym, "wrapping_mul") {
+        42
+    } else {
+        0
+    }
+}
+
 fn is_wrapping_intrinsic(in fw: Fw, sym: u32) -> bool {
-    spells(in fw, sym, "wrapping_add")
-        || spells(in fw, sym, "wrapping_sub")
-        || spells(in fw, sym, "wrapping_mul")
+    wrapping_operator(in fw, sym) != 0
 }
 
 // `world.constructor(name)`: a variant named by the path's last segment.
@@ -2197,10 +2203,8 @@ fn summary_value(
             if is_let {
                 let declared = kind_range(in fw, let_annotation(in fw, in a, pat));
                 let (simple, mutable) = match a.pts.try_get(pat) {
-                    Option::Some(p) => (
-                        p.kind == Pat::Bind,
-                        p.kind == Pat::Bind && p.b == PT_MUTABLE
-                    ),
+                    Option::Some(p) =>
+                        (p.kind == Pat::Bind, p.kind == Pat::Bind && p.b == PT_MUTABLE),
                     Option::None => (false, false),
                 };
                 let b = if simple && !mutable {
@@ -2674,6 +2678,8 @@ fn ev_kind(inout fw: Fw, in a: Ast, e: Ex) -> bool {
                     overflow_failure(inout fw, e);
                 }
             }
+        } else {
+            ev_narrow(inout fw, in a, e, n32(e.a), e.b);
         }
         return false;
     }
@@ -2754,6 +2760,23 @@ fn ev_index(inout fw: Fw, in a: Ast, e: Ex) {
     }
 }
 
+fn shift_assignment(in fw: Fw, op: u32) -> bool {
+    spells(in fw, op, "<<=") || spells(in fw, op, ">>=")
+}
+
+fn ev_shift_amount(inout fw: Fw, in a: Ast, e: Ex, value: u64, kind: K, checked: bool) {
+    fw.total_operands = wrapping_add(fw.total_operands, 1);
+    let _v = ev(inout fw, in a, value);
+    fw.total_operands = wrapping_sub(fw.total_operands, 1);
+    let amount = operand_bounds(in fw, in a, value);
+    if checked
+        && kind.bits != 0
+        && !(amount.has && !amount.lo.neg && !amount.hi.big && amount.hi.mag < w(kind.bits))
+    {
+        overflow_failure(inout fw, e);
+    }
+}
+
 fn ev_binary(inout fw: Fw, in a: Ast, e: Ex) {
     let op = n32(e.a);
     let l = ex(in a, e.b);
@@ -2765,21 +2788,14 @@ fn ev_binary(inout fw: Fw, in a: Ast, e: Ex) {
         let _r = ev(inout fw, in a, e.c);
         return;
     }
-    if spells(in fw, op, "<<") || spells(in fw, op, ">>") {
+    let checked_shift = spells(in fw, op, "<<") || spells(in fw, op, ">>");
+    if checked_shift || spells(in fw, op, "<<%") || spells(in fw, op, ">>%") {
         let _l = ev(inout fw, in a, e.b);
-        fw.total_operands = wrapping_add(fw.total_operands, 1);
-        let _r = ev(inout fw, in a, e.c);
-        fw.total_operands = wrapping_sub(fw.total_operands, 1);
-        let amount = operand_bounds(in fw, in a, e.c);
         let mut k = kind_of(in fw, e);
         if k.bits == 0 {
             k = kind_of(in fw, l);
         }
-        if k.bits != 0
-            && !(amount.has && !amount.lo.neg && !amount.hi.big && amount.hi.mag < w(k.bits))
-        {
-            overflow_failure(inout fw, e);
-        }
+        ev_shift_amount(inout fw, in a, e, e.c, k, checked_shift);
         return;
     }
     let _l = ev(inout fw, in a, e.b);
@@ -2842,9 +2858,13 @@ fn array_write(inout fw: Fw, in a: Ast, e: Ex, op: u32, index: u64, value: u64, 
     if !array_index_total(in fw, in a, index, n) {
         primitive_failure(inout fw, e);
     }
-    let _v = ev(inout fw, in a, value);
+    let k = kind_of_ty(in fw, elem);
+    if shift_assignment(in fw, op) {
+        ev_shift_amount(inout fw, in a, e, value, k, true);
+    } else {
+        let _v = ev(inout fw, in a, value);
+    }
     if !spells(in fw, op, "=") {
-        let k = kind_of_ty(in fw, elem);
         if k.bits != 0 && may_overflow(in fw, op, k) {
             overflow_failure(inout fw, e);
         }
@@ -2919,8 +2939,12 @@ fn ev_assign(inout fw: Fw, in a: Ast, e: Ex) {
     } else {
         no_bounds()
     };
-    let _v = ev(inout fw, in a, e.c);
     let k = kind_of(in fw, target);
+    if shift_assignment(in fw, op) {
+        ev_shift_amount(inout fw, in a, e, e.c, k, true);
+    } else {
+        let _v = ev(inout fw, in a, e.c);
+    }
     let assign = spells(in fw, op, "=");
     if k.bits != 0
         && (spells(in fw, op, "/=") || spells(in fw, op, "%="))
@@ -3178,25 +3202,28 @@ fn ev_call(inout fw: Fw, in a: Ast, e: Ex) {
         return;
     }
     if e.x & I_CONVERSION != 0 && e.n == 1 && lookup(in fw, sym) == NONE64 {
-        let to = narrow_target(in fw, sym);
-        if to.bits == 0 {
-            return;
-        }
-        let arg = call_arg(in a, e, 0);
-        let from_ty = ty_of(in fw, ex(in a, arg));
-        let kk = fw.world.k;
-        if is_named(in fw, from_ty, kk.f32_) || is_named(in fw, from_ty, kk.f64_) {
-            overflow_failure(inout fw, e);
-            return;
-        }
-        let from = kind_of_ty(in fw, from_ty);
-        if from.bits == 0 || widens_to(from, to) {
-            return;
-        }
-        let b = integer_bounds(in fw, in a, arg);
-        if !(b.has && fits(to, b.lo) && fits(to, b.hi)) {
-            overflow_failure(inout fw, e);
-        }
+        ev_narrow(inout fw, in a, e, sym, call_arg(in a, e, 0));
+    }
+}
+
+fn ev_narrow(inout fw: Fw, in a: Ast, e: Ex, sym: u32, arg: u64) {
+    let to = narrow_target(in fw, sym);
+    if to.bits == 0 {
+        return;
+    }
+    let from_ty = ty_of(in fw, ex(in a, arg));
+    let kk = fw.world.k;
+    if is_named(in fw, from_ty, kk.f32_) || is_named(in fw, from_ty, kk.f64_) {
+        overflow_failure(inout fw, e);
+        return;
+    }
+    let from = kind_of_ty(in fw, from_ty);
+    if from.bits == 0 || widens_to(from, to) {
+        return;
+    }
+    let b = integer_bounds(in fw, in a, arg);
+    if !(b.has && fits(to, b.lo) && fits(to, b.hi)) {
+        overflow_failure(inout fw, e);
     }
 }
 
@@ -3432,56 +3459,71 @@ fn sort_dedup(inout rows: ChunkSeq[SpanRow]) {
 
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
-// How much the failure-op walk may allocate before `compact_facts` frees
+// How much the failure-op walk may allocate before `keep_facts` frees
 // it (#2931).
 const FACTS_COMPACT_BYTES: u64 = 134217728;
 
-// The rows of the name and type tables, which grow only when the walk
-// interns: equal counts mean the tables have not moved.
-fn table_rows(in fw: Fw) -> u64 {
-    let names = wrapping_add(fw.names.len(), fw.names.text_len());
-    let types = wrapping_add(
-        wrapping_add(fw.types.nodes.len(), fw.types.items_len()),
-        wrapping_add(fw.types.rows.len(), fw.types.effs_len())
-    );
-    wrapping_add(names, types)
+// A copy of `fw` that shares no block with it: a compaction frees every
+// block above its mark, and a struct element, a struct field write and an
+// `inout` cell are each a block of their own, so only a deep copy outlives
+// it (#2931). The per-function tables restart at each function and are
+// left fresh.
+fn fw_kept(in fw: Fw) -> Fw {
+    Fw {
+        names: fw.names.deep_clone_in_heap(),
+        types: fw.types.deep_clone_in_heap(),
+        world: fw.world.deep_clone_in_heap(),
+        env: ChunkSeq::new[FB](),
+        marks: ChunkSeq::new[u64](),
+        frames: ChunkSeq::new[Fr](),
+        exits: ChunkSeq::new[FB](),
+        partial: copy_rows(in fw.partial),
+        overflow: copy_rows(in fw.overflow),
+        ranges: copy_ranges(in fw.ranges),
+        bounds: bounds_new(),
+        dead: fw.dead,
+        total_operands: fw.total_operands,
+        next_id: fw.next_id,
+        next_mutation: fw.next_mutation
+    }
 }
 
-// Frees what the walk allocated since `base`, keeping its facts: they are
-// copied to the top of the heap, the heap is reset to `base`, and they are
-// copied from there down to `base` (`keep_first_pass` in lib.ves). The
-// walk's other tables are emptied, since their rows are freed. The name,
-// type and world tables and `ranges` were allocated below `base` and are
-// only read or written in place since. Returns the new base; when the
-// copy would reach the first one, nothing is freed.
-fn compact_facts(inout fw: Fw, base: u64) -> u64 {
+// `fw` kept below `base` and everything the walk left above it freed, with
+// the kept bytes: copied to the heap's top, then, once that copy is known
+// to fit between `base` and the top, back down to `base`. A copy that does
+// not fit is kept where it is.
+fn keep_facts(in fw: Fw, base: u64) -> (Fw, u64) {
     let top = stage2_heap_mark();
-    let partial_t = copy_rows(in fw.partial);
-    let overflow_t = copy_rows(in fw.overflow);
+    let held = fw_kept(in fw);
     let need = wrapping_sub(stage2_heap_mark(), top);
     if top < base || need > wrapping_sub(top, base) {
-        fw.partial = partial_t;
-        fw.overflow = overflow_t;
-        let next_base = stage2_heap_mark();
-        return next_base;
+        return (held, need);
     }
     stage2_heap_reset(base);
-    fw.partial = copy_rows(in partial_t);
-    fw.overflow = copy_rows(in overflow_t);
-    fw.env = ChunkSeq::new[FB]();
-    fw.marks = ChunkSeq::new[u64]();
-    fw.frames = ChunkSeq::new[Fr]();
-    fw.exits = ChunkSeq::new[FB]();
-    fw.bounds = bounds_new();
-    let next_base = stage2_heap_mark();
-    next_base
+    (fw_kept(in held), need)
 }
 
 fn copy_rows(in rows: ChunkSeq[SpanRow]) -> ChunkSeq[SpanRow] {
     let mut out = ChunkSeq::with_capacity[SpanRow](rows.len());
     for i in 0..rows.len() {
         match rows.try_get(i) {
-            Option::Some(r) => out.push(r),
+            Option::Some(r) => out.push(SpanRow { start: r.start, end: r.end, ty: r.ty }),
+            Option::None => {},
+        }
+    }
+    out
+}
+
+fn copy_ranges(in ranges: ChunkSeq[RR]) -> ChunkSeq[RR] {
+    let mut out = ChunkSeq::with_capacity[RR](ranges.len());
+    for i in 0..ranges.len() {
+        match ranges.try_get(i) {
+            Option::Some(r) =>
+                out.push(RR {
+                    st: r.st,
+                    lo: V { neg: r.lo.neg, mag: r.lo.mag, big: r.lo.big },
+                    hi: V { neg: r.hi.neg, mag: r.hi.mag, big: r.hi.big }
+                }),
             Option::None => {},
         }
     }
@@ -3523,9 +3565,15 @@ pub fn record_failure_ops(
     // takes `fw` inout), and a compiler-sized program's walk allocates
     // more than the rest of the front end (#2931): between functions, once
     // the walk has allocated `FACTS_COMPACT_BYTES`, the facts found so far
-    // are kept and the rest is freed (`compact_facts`).
-    let mut base = stage2_heap_mark();
-    let mut tables = table_rows(in fw);
+    // are kept and the rest is freed (`keep_facts`).
+    // Each compaction resets to `floor`, so the last copy it kept is freed
+    // with the rest; `since` is where the walk's growth is measured from.
+    let floor = stage2_heap_mark();
+    let mut since = floor;
+    // What the walk may allocate before the next compaction: never less
+    // than what the last one kept, so the copies cost at most as much as
+    // the walk itself.
+    let mut budget = FACTS_COMPACT_BYTES;
     for fi in 0..a.fns.len() {
         let f = match a.fns.try_get(fi) {
             Option::Some(f) => f,
@@ -3534,15 +3582,12 @@ pub fn record_failure_ops(
         if !f.has_body || f.body == NONE64 {
             continue;
         }
-        if base != NO_HEAP_MARK && wrapping_sub(stage2_heap_mark(), base) > FACTS_COMPACT_BYTES {
-            let rows_now = table_rows(in fw);
-            if rows_now == tables {
-                base = compact_facts(inout fw, base);
-            } else {
-                // The walk grew a name or type table, which may have moved
-                // above `base`: nothing below here can be freed.
-                base = stage2_heap_mark();
-                tables = rows_now;
+        if floor != NO_HEAP_MARK && wrapping_sub(stage2_heap_mark(), since) > budget {
+            let (kept, need) = keep_facts(in fw, floor);
+            fw = kept;
+            since = stage2_heap_mark();
+            if need > budget {
+                budget = need;
             }
         }
         // Fresh tables, not cleared ones: a compaction frees their rows.

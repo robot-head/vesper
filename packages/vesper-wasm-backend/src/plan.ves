@@ -13,9 +13,9 @@ use @vesper/place-ir::codes::{Op, Pat, Term};
 use @vesper/check-data::util::{
     add, inc, n32, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at, u64_at, w
 };
-use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::names::{Names, names_sized};
 use @vesper/check-data::types::{
-    TyKind, TyMode, TyPass, Types, Vars, default_type, display, substitute, types_new, vars_new
+    TyKind, TyMode, TyPass, Types, Vars, default_type, display, substitute, types_sized, vars_new
 };
 use @vesper/check-data::world::{Adt, Known, Variant, World, set_by_symbol, world_new};
 use @vesper/check-data::input::{Ctx};
@@ -117,6 +117,9 @@ pub copy struct Syms {
     // `Ffi[EbpfSys]` (@vesper/ebpf-load, #2833): no functions on WASI
     // either, lowered as HybridCommands is
     ffi_ebpf_sys: u32,
+    // The hybrid driver's host (#2922): the Rust-free vesper replaces its
+    // module, so a reached call to it is refused like HybridCommands'.
+    ffi_hybrid_driver: u32,
     // `Ffi[Cranelift]` (packages/vesper-cranelift): component imports
     // (src/vcl_host.ves)
     ffi_cranelift: u32,
@@ -162,6 +165,7 @@ pub fn syms_new(inout n: Names) -> Syms {
         ffi_blake3: n.intern(in "Ffi$Blake3".as_bytes()),
         ffi_hybrid_commands: n.intern(in "Ffi$HybridCommands".as_bytes()),
         ffi_ebpf_sys: n.intern(in "Ffi$EbpfSys".as_bytes()),
+        ffi_hybrid_driver: n.intern(in "Ffi$HybridDriver".as_bytes()),
         ffi_cranelift: n.intern(in "Ffi$Cranelift".as_bytes()),
         eq: n.intern(in "=".as_bytes()),
         empty: n.intern(in "".as_bytes()),
@@ -761,20 +765,21 @@ impl Plan {
     pub fn inst(in self, i: u64) -> Inst {
         match self.insts.try_get(i) {
             Option::Some(x) => x,
-            Option::None => Inst {
-                key: 0,
-                base: 0,
-                fn_index: 0,
-                v0: 0,
-                vn: 0,
-                role: 0,
-                handler: 0,
-                op: 0,
-                c0: 0,
-                cn: 0,
-                l0: 0,
-                ln: 0
-            },
+            Option::None =>
+                Inst {
+                    key: 0,
+                    base: 0,
+                    fn_index: 0,
+                    v0: 0,
+                    vn: 0,
+                    role: 0,
+                    handler: 0,
+                    op: 0,
+                    c0: 0,
+                    cn: 0,
+                    l0: 0,
+                    ln: 0
+                },
         }
     }
 
@@ -945,6 +950,7 @@ fn capabilities(inout ctx: Cx, inout out: ChunkSeq[u8], entry: u32) eff [Fail[WE
             || effect.name == ctx.syms.ffi_blake3
             || effect.name == ctx.syms.ffi_hybrid_commands
             || effect.name == ctx.syms.ffi_ebpf_sys
+            || effect.name == ctx.syms.ffi_hybrid_driver
         {
             let code: u8 = if effect.name == ctx.syms.ffi_env {
                 HOST_ENV
@@ -1362,17 +1368,8 @@ pub fn plan(inout ctx: Cx) -> Plan eff [Fail[WErr]] {
         }
         let queued = match queue.try_get(head) {
             Option::Some(item) => item,
-            Option::None => Queued {
-                key: 0,
-                base: 0,
-                v0: 0,
-                vn: 0,
-                role: 0,
-                handler: 0,
-                op: 0,
-                l0: 0,
-                ln: 0
-            },
+            Option::None =>
+                Queued { key: 0, base: 0, v0: 0, vn: 0, role: 0, handler: 0, op: 0, l0: 0, ln: 0 },
         };
         head = inc(head);
         if u32_at(in seen, w(queued.key)) != 0 {
@@ -1682,9 +1679,15 @@ pub fn plan(inout ctx: Cx) -> Plan eff [Fail[WErr]] {
     }
 }
 
-fn dummy_cx(known: Known, syms: Syms) -> Cx {
-    let mut names = names_new();
-    let types = types_new(inout names);
+// Only the initial empty name, built-in names, two types and one row are
+// ever inserted. The placeholder is swapped out without being inspected.
+const DUMMY_NAME_SLOTS: u64 = 16;
+const DUMMY_TYPE_SLOTS: u64 = 8;
+const DUMMY_ROW_SLOTS: u64 = 4;
+
+pub fn dummy_cx(known: Known, syms: Syms) -> Cx {
+    let mut names = names_sized(DUMMY_NAME_SLOTS);
+    let types = types_sized(inout names, DUMMY_TYPE_SLOTS, DUMMY_ROW_SLOTS);
     let world = world_new(known);
     let facts = empty_facts(0, 1, 1, 1);
     let ir = ir_new(program_new());

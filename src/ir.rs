@@ -135,6 +135,26 @@ pub enum Terminator {
     },
     Unreachable,
 }
+
+impl Terminator {
+    /// Visit control-flow edges in emission order, including repeated targets.
+    pub(crate) fn for_each_target(&self, mut visit: impl FnMut(usize)) {
+        match self {
+            Self::Jump { block, .. } => visit(*block),
+            Self::Branch { yes, no, .. } => {
+                visit(*yes);
+                visit(*no);
+            }
+            Self::Match { arms, .. } => {
+                for (_, target) in arms {
+                    visit(*target);
+                }
+            }
+            Self::Return(_) | Self::Unreachable => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Block {
     pub entry_token: u32,
@@ -372,15 +392,9 @@ pub fn thread_tokens(program: &mut Program) {
         }
         let mut edges = vec![];
         for (id, b) in f.blocks.iter().enumerate() {
-            let targets = match &b.terminator {
-                Terminator::Jump { block, .. } => vec![*block],
-                Terminator::Branch { yes, no, .. } => vec![*yes, *no],
-                Terminator::Match { arms, .. } => arms.iter().map(|(_, b)| *b).collect(),
-                _ => vec![],
-            };
-            for target in targets {
+            b.terminator.for_each_target(|target| {
                 edges.push((target, id, b.outgoing_token));
-            }
+            });
         }
         for (target, source, token) in edges {
             f.blocks[target].incoming_tokens.push((source, token));
@@ -717,6 +731,7 @@ impl Lower<'_> {
         let mut p = p.clone();
         // Lower a checked constant to the same IR comparison as a literal.
         p.integer_kind = None;
+        p.float_kind = None;
         match &mut p.kind {
             PatternKind::Bind(n) => {
                 let source = n.clone();
@@ -945,7 +960,8 @@ impl Lower<'_> {
                 } else {
                     self.expr(b)
                 };
-                self.emit(Op::Binary(op.clone(), a, b), e, false)
+                let opcode = crate::numeric::wrapping_operator(op).unwrap_or(op);
+                self.emit(Op::Binary(opcode.into(), a, b), e, false)
             }
             ExprKind::Assign(op, p, v) => {
                 let value = self.expr(v);
@@ -1015,6 +1031,16 @@ impl Lower<'_> {
                             .cloned()
                             .unwrap_or(Type::Infer);
                         let method_name = format!("{}::{method}", t.name());
+                        if method == "to_bits"
+                            && let Some(kind) = crate::numeric::FloatKind::from_type(&t)
+                        {
+                            let value = self.expr(base);
+                            return self.emit(
+                                Op::Unary(kind.to_bits_intrinsic().into(), value),
+                                e,
+                                false,
+                            );
+                        }
                         if crate::tiled::is_seq_type(&t)
                             || self.world.functions.contains_key(&method_name)
                         {
@@ -1157,6 +1183,10 @@ impl Lower<'_> {
                                 .is_none_or(|op| op.arity() == 1);
                             if unary && args.len() == 1 {
                                 let a = self.expr(&args[0].expr);
+                                let name = match crate::numeric::float::bits_intrinsic(&name) {
+                                    Some((false, kind)) => kind.from_bits_intrinsic().into(),
+                                    _ => name,
+                                };
                                 return self.emit(Op::Unary(name, a), e, false);
                             }
                             if args.len() == 2 {

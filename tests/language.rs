@@ -186,6 +186,98 @@ fn linear_handler() {
     );
 }
 #[test]
+fn pattern_conditions_bind_only_on_success() {
+    let source = "fn choose(x: Option[u64], fallback: u64) -> u64 {
+    if let Option::Some(fallback) = x { fallback } else { fallback }
+}
+
+fn main() -> (u64, u64, u64) {
+    let mut next: Option[u64] = Option::Some(0);
+    let mut visits: u64 = 0;
+    while let Option::Some(i) = next {
+        visits = wrapping_add(visits, 1);
+        next = if i < 2 { Option::Some(wrapping_add(i, 1)) } else { Option::None };
+    }
+    let empty: Option[u64] = Option::None;
+    if let Option::Some(i) = empty { visits = i; }
+    (choose(Option::Some(4), 5), choose(empty, 6), visits)
+}";
+    assert_eq!(run(source), "(4, 6, 3)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(4, 6, 3)"
+    );
+}
+
+#[test]
+fn conditional_patterns_can_bind_mutable_locals() {
+    let source = "fn choose(value: Option[u64], fallback: u64) -> u64 {
+                      if let Some(mut n) = value { n = wrapping_add(n, 1); n } else { fallback }
+                  }
+                  fn main() -> (u64, u64, u64) {
+                      let n: u64 = 7;
+                      let mut state: Option[u64] = Some(39);
+                      let mut score: u64 = 0;
+                      while let Some(mut n) = state {
+                          n = wrapping_add(n, 3);
+                          score = n;
+                          state = None;
+                      }
+                      (choose(Some(41), 0), choose(None, n), score)
+                  }";
+    assert_eq!(run(source), "(42, 7, 42)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(42, 7, 42)"
+    );
+}
+
+#[test]
+fn core_while_rechecks_the_full_condition_after_continue() {
+    let source = "fn count(limit: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut count: u64 = 0;
+    while i < limit && count < 3 {
+        i = wrapping_add(i, 1);
+        if i == 2 { continue; }
+        count = wrapping_add(count, 1);
+    }
+    count
+}
+fn main() -> (u64, u64) { (count(0), count(10)) }";
+    assert_eq!(run(source), "(0, 3)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(0, 3)"
+    );
+    rejects("fn f() { while 1 { } }", "E0200");
+}
+
+#[test]
+fn handler_return_defaults_to_the_body_result() {
+    let source = "linear effect Ask { fn ask() -> i64; }
+fn main() -> (i64, i64, i64) {
+    let normal = handle Ask in { 42 } with { ask(k) => k(7), };
+    let resumed = handle Ask in { Ask::ask() } with { ask(k) => k(43), };
+    let stateful = handle Ask state s = 7 in { Ask::ask() } with { ask(s, k) => k(44, s), };
+    (normal, resumed, stateful)
+}";
+    assert_eq!(run(source), "(42, 43, 44)");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "(42, 43, 44)"
+    );
+    rejects(
+        "linear struct State {} effect E {} fn f() -> i64 { handle E state s = State {} in { 1 } with {} }",
+        "E0302",
+    );
+}
+
+#[test]
 fn stateful_handler() {
     assert_eq!(
         run(
@@ -737,10 +829,78 @@ fn equality_cannot_discard_linear_instances() {
 }
 
 #[test]
+fn named_pattern_rests_cover_omitted_fields() {
+    let source = "copy struct Inner { value: u64, ignored: u64 }
+                  copy struct Packet { header: Inner, body: u64 }
+                  fn main() -> u64 {
+                      let packet = Packet { header: Inner { value: 42, ignored: 1 }, body: 2 };
+                      let Packet { header: Inner { value, .. }, .. } = packet;
+                      match packet { Packet { .. } => value }
+                  }";
+    assert_eq!(run(source), "42");
+}
+
+#[test]
+fn named_pattern_rests_borrow_linear_fields_and_drop_affine_fields() {
+    let source = "linear struct Ticket { id: u64 }
+                  struct Packet { ticket: Ticket, note: String, value: u64 }
+                  fn read(in packet: Packet) -> u64 {
+                      match packet { Packet { value, .. } => value }
+                  }
+                  fn main() -> u64 {
+                      let packet = Packet { ticket: Ticket { id: 0 }, note: String::new(), value: 42 };
+                      let n = read(packet);
+                      let Packet { ticket, .. } = packet;
+                      let Ticket { id } = ticket;
+                      wrapping_add(n, id)
+                  }";
+    assert_eq!(run(source), "42");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "42"
+    );
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        vesper::native::object_for_target(&world, "main", Some(target)).unwrap();
+    }
+}
+
+#[test]
+fn named_pattern_rests_cannot_drop_linear_fields() {
+    rejects(
+        "linear struct Ticket { id: u64 }
+         struct Packet { ticket: Ticket, value: u64 }
+         fn main() -> u64 {
+             let packet = Packet { ticket: Ticket { id: 1 }, value: 42 };
+             match packet { Packet { value, .. } => value }
+         }",
+        "E0302",
+    );
+    rejects(
+        "struct Packet { linear id: u64, value: u64 }
+         fn main() -> u64 {
+             let packet = Packet { id: 1, value: 42 };
+             match packet { Packet { value, .. } => value }
+         }",
+        "E0302",
+    );
+}
+
+#[test]
+fn type_prefixed_call_supplies_the_owner_arguments() {
+    assert_eq!(
+        run(
+            "fn main() -> u64 { let mut s = ChunkSeq[u64]::with_capacity(1); s.push(42); s[?0] ?? 0 }"
+        ),
+        "42"
+    );
+}
+
+#[test]
 fn explicit_effect_row_argument() {
     assert_eq!(
         run(
-            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle Ask in { apply[Ask](|| eff [Ask] Ask::ask()) } with { return x => x, ask(k) => k(42), } }"
+            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle Ask in { apply[eff [Ask]](|| eff [Ask] Ask::ask()) } with { return x => x, ask(k) => k(42), } }"
         ),
         "42"
     );
@@ -749,7 +909,7 @@ fn explicit_effect_row_argument() {
 fn explicit_named_effect_row_argument() {
     assert_eq!(
         run(
-            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle outer: Ask in { handle inner: Ask in { apply[outer: Ask](|| eff [outer: Ask] outer.ask()) } with { return x => x, ask(k) => k(2), } } with { return x => x, ask(k) => k(42), } }"
+            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle outer: Ask in { handle inner: Ask in { apply[eff [outer: Ask]](|| eff [outer: Ask] outer.ask()) } with { return x => x, ask(k) => k(2), } } with { return x => x, ask(k) => k(42), } }"
         ),
         "42"
     );
@@ -757,7 +917,7 @@ fn explicit_named_effect_row_argument() {
 #[test]
 fn explicit_open_row_cannot_widen() {
     rejects(
-        "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn bad[r: eff]() -> i64 eff [r] { apply[r](|| eff [Ask] Ask::ask()) }",
+        "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn bad[r: eff]() -> i64 eff [r] { apply[eff r](|| eff [Ask] Ask::ask()) }",
         "E0406",
     );
 }

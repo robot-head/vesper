@@ -135,6 +135,12 @@ fn corpus_files() -> Vec<(&'static Case, String)> {
 fn small_sources_match_rust() {
     let sources = [
         "fn f(x: u32) -> u32 { x + 1 }",
+        "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
+        "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
+        "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",
+        "fn f(x: i64) -> u16 { x as% u8 :> u16 +% 3 as? u16 as| u16 }",
+        "fn f(x: u8) { match x { 255u8 => (), _ => () } } fn g(x: f32) { match x { -1.5f32 => (), _ => () } } fn h(in x: String) { match x { \"word\" => (), _ => () } }",
+        r#"fn f() -> u64 { let bytes = b"A\xFF\0"; bytes.len() }"#,
         "struct P { x: i64, y: i64 } fn g(p: P) -> i64 { p.x * p.y }",
         "enum E { A, B(u8) } fn h(e: E) -> u8 { match e { E::A => 0, E::B(v) => v } }",
         "effect Log { fn log(x: u64) -> u64; } fn k() -> u64 eff [Log] { Log::log(1) + 2 }",
@@ -142,7 +148,7 @@ fn small_sources_match_rust() {
         // A variant named like a builtin trait is no path call of it.
         "enum K { Hash, Lru } fn n(k: K) -> u64 { match k { K::Hash => 1, K::Lru => 2 } }",
         // An escape outside a string literal spells nothing.
-        "// a \\u0045q:: escape\nfn p() -> u64 { 1 }",
+        "// a \\u{45}q:: escape\nfn p() -> u64 { 1 }",
         // The Beacon prelude's declarations come first, at their own spans.
         "fn t() -> u64 eff [Trace] { let s = Trace::start_span(1, \"t\"); Trace::emit_ok(s, 0); 1 }",
         // A module declaring a prelude name keeps its own.
@@ -165,8 +171,8 @@ fn elaborated_sources_decline() {
     let sources = [
         "fn f(a: u64, b: u64) -> bool { Eq::eq(a, b) }",
         // An escape spells a path call's needle in a decoded literal.
-        "fn g() -> u64 { let s = \"\\u0045q::eq\"; 1 }",
-        "fn h() -> u64 { let s = \"\\u004frdering\"; 1 }",
+        "fn g() -> u64 { let s = \"\\u{45}q::eq\"; 1 }",
+        "fn h() -> u64 { let s = \"\\u{4f}rdering\"; 1 }",
         // The Beacon prelude's `Telemetrable` trait.
         "fn r(x: u64) -> u64 eff [Trace] { Telemetrable::attr(x); 1 }",
     ];

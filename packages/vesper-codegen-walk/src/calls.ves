@@ -27,7 +27,7 @@ use @vesper/check-data::types::{TyKind, Types, default_type, substitute};
 use @vesper/check-data::world::{World};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-layout::{L_PRODUCT, L_SCALAR, Layouts, layout_of, layouts_new};
-use @vesper/place-ir::{FnRow, Program, read_program};
+use @vesper/place-ir::{FnRow, Program, read_program_sized};
 use @vesper/place-ir::codes::{Op};
 use @vesper/codegen-calls::data::{Calls, ParamInfo, read_calls};
 use @vesper/codegen-calls::instances::{
@@ -51,6 +51,9 @@ pub const FAIL_CALL: u64 = 4294967296;
 pub const STATUS_CALL: u64 = 8589934592;
 pub const WORDS_CALL: u64 = 17179869184;
 pub const SRET_CALL: u64 = 34359738368;
+// `codegen_swap::body::ZEROED_CALL`: with `SRET_CALL`, a result that is not
+// plain data, whose fresh storage is zeroed (#2962).
+pub const ZEROED_CALL: u64 = 68719476736;
 // A task the Rust compile refuses before the walk (discovery or a
 // convention failed): no instances.
 pub const REFUSED: u64 = 18446744073709551615;
@@ -65,6 +68,8 @@ const ARG_WORDS: u64 = 4;
 // `Pass::Inout`'s word, and an argument's place root (a name + 1, or 0)
 // and path after its pass.
 const PASS_INOUT: u64 = 1;
+// `Pass::Sink`'s word.
+const PASS_SINK: u64 = 2;
 // A graph header's words (place-ir `header`): a parameter's projection
 // count follows its name and pass, and its fixed words (name, pass,
 // count, type, span start, span end) surround the projections; the
@@ -83,6 +88,9 @@ const PINNED_ADDRESS: Str = "Pinned::address";
 const MUL_WIDE: Str = "mul_wide";
 const PARALLEL_FOR: Str = "parallel_for";
 const TABLE_PREFIX: Str = "$table$";
+// The atomic prelude's methods (`atomics::OPS`): `Atomic::<op>`.
+const ATOMIC_PREFIX: Str = "Atomic::";
+const ATOMIC_OPS: u64 = 9;
 const SLICE_TYPE: Str = "Slice";
 const STRING_TYPE: Str = "String";
 const STR_TYPE: Str = "Str";
@@ -156,16 +164,57 @@ fn bit_builtin(in names: Names, k: Syms, sym: u32) -> bool {
 }
 
 // The callee names whose calls other lowerings intercept: the pinned
-// address, `mul_wide`, `parallel_for`, the bit builtins and the constant
-// tables (`arrays::table_function`). `atomics::intercepted` names
-// `Atomic::<op>` methods of the atomic prelude, which are generic, so the
-// generics check refuses them.
+// address, `mul_wide`, `parallel_for`, the bit builtins, the constant
+// tables (`arrays::table_function`) and the `Atomic::<op>` methods of the
+// atomic prelude (`atomics::intercepted`). The call words have no
+// prelude flag, so an `Atomic::<op>` of any world is refused, which leaves
+// it to the walk.
 fn intercepted(in names: Names, k: Syms, b: Builtins, sym: u32) -> bool {
     sym == b.pinned_address
         || sym == b.mul_wide
         || sym == b.parallel_for
         || bit_builtin(in names, k, sym)
         || names.has_prefix(sym, in TABLE_PREFIX.as_bytes())
+        || atomic_method(in names, sym)
+}
+
+// Whether `sym` is `Atomic::<op>` for an operation of `atomics::OPS`.
+fn atomic_method(in names: Names, sym: u32) -> bool {
+    if !names.has_prefix(sym, in ATOMIC_PREFIX.as_bytes()) {
+        return false;
+    }
+    for op in 0..ATOMIC_OPS {
+        let mut spelled: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        spelled.extend(in ATOMIC_PREFIX.as_bytes());
+        spelled.extend(in atomic_op_name(op).as_bytes());
+        if names.spells(sym, in spelled.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+// `atomics::OPS`' method names, by index.
+fn atomic_op_name(op: u64) -> Str {
+    if op == 0 {
+        "load"
+    } else if op == 1 {
+        "store"
+    } else if op == 2 {
+        "swap"
+    } else if op == 3 {
+        "compare_exchange"
+    } else if op == 4 {
+        "fetch_add"
+    } else if op == 5 {
+        "fetch_sub"
+    } else if op == 6 {
+        "fetch_and"
+    } else if op == 7 {
+        "fetch_or"
+    } else {
+        "fetch_xor"
+    }
 }
 
 // The state of one task: its instances, their conventions and ids.
@@ -242,6 +291,12 @@ fn handle_type(inout t: Types, k: Syms, ty: u32) -> bool {
     let ty = default_type(inout t, ty);
     let node = t.node(ty);
     node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq
+}
+
+// Whether `ty` is `String` (`strings::is_string_type`).
+fn string_type(in t: Types, b: Builtins, ty: u32) -> bool {
+    let node = t.node(ty);
+    node.kind == TyKind::Named && node.n == 0 && node.name == b.string
 }
 
 // A string or slice view (`strings::is_text`, `seq::is_slice_type`),
@@ -425,7 +480,10 @@ fn plain_call(
         let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
         let pass = p.op(at);
         let param = widen_u64(d.param(add(w(info.param_start), j)).pass);
-        if pass == PASS_IN && param == PASS_IN {
+        // A scalar handed on `sink` (#2962), such as a linear foreign
+        // handle, is passed as an `in` one is; the parameter check below
+        // keeps it to scalar types.
+        if (pass == PASS_IN && param == PASS_IN) || (pass == PASS_SINK && param == PASS_SINK) {
             continue;
         }
         let whole_local = pass == PASS_INOUT
@@ -449,7 +507,14 @@ fn plain_call(
             && is_local(in locals, p.op(add(at, ARG_ROOT)))
             && (whole_path || !slice_type(in t, b, param_ty))
             && lent_type(inout ls, inout t, inout names, in wd, k, b, param_ty);
-        if !whole_local && !lent_place {
+        // A `ChunkSeq` field of a local (#3104) is lent the address of its
+        // handle word, as a struct field is.
+        let lent_seq_field = pass == PASS_INOUT
+            && param == PASS_INOUT
+            && !whole_path
+            && is_local(in locals, p.op(add(at, ARG_ROOT)))
+            && handle_type(inout t, k, param_ty);
+        if !whole_local && !lent_place && !lent_seq_field {
             return NO_CALLEE;
         }
     }
@@ -477,9 +542,21 @@ fn plain_call(
     // (`aggregates::plain_data`).
     // A `fail_only` callee (#2873) takes the storage first and its failure
     // record last.
+    // A result that is not plain data (#2962) takes zeroed storage
+    // (`ZEROED_CALL`), as `call_function_into` allocates it.
     let sret_result = abi.result_words == 0
         && !contains_function(inout t, in wd, result_type)
-        && plain_aggregate(inout ls, inout t, inout names, in wd, result_type);
+        && aggregate_type(inout ls, inout t, inout names, in wd, result_type)
+        // A `String` result stays with the walk, which frees it as a
+    // string temporary.
+    && !string_type(in t, b, result_type);
+    let zeroed = if sret_result
+        && !plain_aggregate(inout ls, inout t, inout names, in wd, result_type)
+    {
+        ZEROED_CALL
+    } else {
+        0
+    };
     if specialized(inout t, in names, in wd, k, in f)
         || uses_caller_slot(in d, info)
         || function_value_instance(inout t, in names, in wd, in d, k, info)
@@ -501,6 +578,7 @@ fn plain_call(
                 && (handle_type(inout t, k, param.ty) || view_type(in t, b, param.ty)))
             && !(widen_u64(param.pass) == PASS_INOUT
                 && lent_type(inout ls, inout t, inout names, in wd, k, b, param.ty))
+            && !(widen_u64(param.pass) == PASS_INOUT && handle_type(inout t, k, param.ty))
         {
             return NO_CALLEE;
         }
@@ -518,11 +596,11 @@ fn plain_call(
     if words_result {
         id | WORDS_CALL
     } else if sret_result && !fails {
-        id | SRET_CALL
+        id | SRET_CALL | zeroed
     } else if sret_result && abi.status {
-        id | SRET_CALL | FAIL_CALL | STATUS_CALL
+        id | SRET_CALL | FAIL_CALL | STATUS_CALL | zeroed
     } else if sret_result {
-        id | SRET_CALL | FAIL_CALL
+        id | SRET_CALL | FAIL_CALL | zeroed
     } else if !fails {
         id
     } else if abi.status {
@@ -552,10 +630,13 @@ fn in_aggregate(
             && (node.name == k.chunk_seq || node.name == b.slice))
         || node.kind == TyKind::Fn
         || contains_function(inout t, in wd, param.ty)
+        || view_type(in t, b, param.ty)
     {
         return false;
     }
-    plain_aggregate(inout ls, inout t, inout names, in wd, param.ty)
+    // Plain data or not (#3104): the call lends the value's address, so a
+    // value holding a sequence, string or box is lent as a plain one is.
+    aggregate_type(inout ls, inout t, inout names, in wd, param.ty)
 }
 
 // Whether `ty`'s layout is an aggregate whose every word is plain data
@@ -572,6 +653,21 @@ fn plain_aggregate(
     let plain = l != NONE32 && ls.aggregate(l) && plain_words(in ls, in t, in wd, l);
     ls.reset(mark);
     plain
+}
+
+// Whether `ty` has an aggregate layout (`Layout::aggregate`).
+fn aggregate_type(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    ty: u32
+) -> bool {
+    let mark = ls.mark();
+    let l = layout_of(inout ls, inout t, inout names, in wd, ty);
+    let aggregate = l != NONE32 && ls.aggregate(l);
+    ls.reset(mark);
+    aggregate
 }
 
 // The walk of `plain_data` over layout `l`.
@@ -712,7 +808,7 @@ pub fn call_words_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
 pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> ChunkSeq[u64] {
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in bytes);
-    let p = read_program(inout r, in bytes, in c);
+    let p = read_program_sized(inout r, in bytes, in c);
     let d = read_calls(inout r, in bytes, in c);
     let k = syms_new(inout c.names);
     let b = builtins_new(inout c.names);

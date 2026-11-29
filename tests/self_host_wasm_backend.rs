@@ -324,6 +324,7 @@ pub struct Tally {
 /// Every case under every configuration: Rust `compile` against the port.
 pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
+    check_unused_wide_literal(&f);
     check_handlers(&f);
     check_clock(&f);
     check_stdout(&f);
@@ -456,6 +457,25 @@ fn port_matches_rust() {
         eprintln!("DIFF {d}");
     }
     assert!(t.diffs.is_empty(), "{} differences", t.diffs.len());
+}
+
+fn check_unused_wide_literal(port: &Entry) {
+    let parsed = vesper::parser::parse(
+        "fn unused() -> i64 { let wide = 18446744073709551616; 0 }
+         fn main() -> i64 { 42 }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    for options in configs() {
+        let rust = wasm_backend::compile(world, "main", &options).expect("Rust compiles main");
+        let ours = compile_with(world, "main", &options, |input| port.words(input))
+            .expect("Vesper compiles main");
+        assert_eq!(ours.core, rust.core);
+        assert_eq!(ours.wit, rust.wit);
+        assert_eq!(ours.component, rust.component);
+    }
 }
 
 fn check_handlers(port: &Entry) {
@@ -725,6 +745,106 @@ const LOOP_PROGRAMS: &[&str] = &[
      if n % 2 == 0 { n = n / 2; } else { n = wrapping_add(wrapping_mul(n, 3), 1); } k = wrapping_add(k, 1); } k } \
      fn main() -> i64 { let mut best: i64 = 0; for i in 1..300 { let c = collatz(i); if c > best { best = c; } } best }",
 ];
+
+#[test]
+fn saturating_casts_run_like_the_evaluator() {
+    let sources = [
+        "fn cast(x: i64) -> u8 { x as| u8 }
+         fn main() -> i64 { if cast(-1) == 0 && cast(300) == 255 { 1 } else { 0 } }",
+        "fn cast(x: f64) -> i64 { x as| i64 }
+         fn main() -> i64 { cast(0.0 / 0.0) }",
+        "fn cast(x: f32) -> i16 { x as| i16 }
+         fn main() -> i64 { if cast(-32769.0) == -32768 { 1 } else { 0 } }",
+        "fn signed(x: f64) -> i64 { saturating_i64(x) }
+         fn unsigned(x: f64) -> u64 { saturating_u64(x) }
+         fn small(x: f32) -> i16 { saturating_i16(x) }
+         fn main() -> i64 {
+             if signed(-9223372036854775808.0) == -9223372036854775808
+                 && unsigned(-1.0) == 0 && unsigned(18446744073709551616.0) == 18446744073709551615
+                 && small(-32769.0) == -32768 && signed(0.0 / 0.0) == 0
+             { 1 } else { 0 }
+         }",
+        "fn lo(x: i128) -> u128 { x as| u128 }
+         fn hi(x: u128) -> i128 { x as| i128 }
+         fn small(x: i128) -> i8 { x as| i8 }
+         fn main() -> i64 {
+             if lo(-1) == 0 && hi(340282366920938463463374607431768211455) == 170141183460469231731687303715884105727
+                 && small(-129) == -128 && small(128) == 127 { 1 } else { 0 }
+         }",
+    ];
+    port_runs_like_evaluator(&sources);
+}
+
+#[test]
+fn byte_strings_run_like_the_evaluator() {
+    port_runs_like_evaluator(&[r#"
+        fn len(in bytes: Slice[u8]) -> u64 { bytes.len() }
+        fn main() -> i64 {
+            let bytes = b"A\xFF\0";
+            let byte = match bytes.try_get(1) { Some(x) => x, None => 0u8 };
+            if byte == 255 && len(bytes) == 3 && len(b"") == 0 { 1 } else { 0 }
+        }
+    "#]);
+}
+
+#[test]
+fn checked_indexes_run_like_the_evaluator() {
+    port_runs_like_evaluator(&["
+        fn bump(inout writes: u64) -> u8 { writes = writes +% 1; 42 }
+        fn put(inout bytes: Slice[u8], i: u64, inout writes: u64) -> bool {
+            bytes[?i] = bump(inout writes)
+        }
+        fn main() -> i64 {
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.push(1);
+            let mut writes = 0u64;
+            let yes = put(inout bytes.as_slice_mut(), 0, inout writes);
+            let no = put(inout bytes.as_slice_mut(), 1, inout writes);
+            let first = bytes[?0] ?? 0u8;
+            let fallback = bytes[?1] ?? 7u8;
+            if yes && !no && writes == 1 && first == 42 && fallback == 7 { 1 } else { 0 }
+        }
+    "]);
+}
+
+#[test]
+fn implicit_sequence_views_run_like_the_evaluator() {
+    port_runs_like_evaluator(&["
+        fn len[T: copy](in b: Slice[T]) -> u64 { b.len() }
+        fn main() -> i64 {
+            let mut source = ChunkSeq::new[u8]();
+            source.push(7);
+            let mut destination = ChunkSeq::new[u8]();
+            destination.extend(source);
+            if len(destination) == 1 && (destination[?0] ?? 0u8) == 7 { 1 } else { 0 }
+        }
+    "]);
+}
+
+fn port_runs_like_evaluator(sources: &[&str]) {
+    let port = package().entry("wasm_backend_compile", false);
+    for &source in sources {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let expected = evaluate(&checked.world);
+        for options in configs() {
+            let program = backend_program(&checked.world, &options).expect("program");
+            let input = wasm_input(&checked.world, &program, "main", &options).expect("input");
+            let (core, wit) = match outcome(&port.words(&input)) {
+                Outcome::Module { core, wit, .. } => (core, wit),
+                result => panic!("port refused {source}: {result:?}"),
+            };
+            let component = wrap(core, &wit, options.world);
+            let got = run_main(&component, false);
+            assert!(
+                same_run(&got, &expected),
+                "wasm {got} vs evaluator {expected}\n{source}"
+            );
+        }
+    }
+}
 
 #[test]
 fn loops_run_like_the_evaluator() {

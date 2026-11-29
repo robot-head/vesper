@@ -327,6 +327,8 @@ pub struct CodegenHooks {
     pub interface_json: Option<InterfaceJsonHook>,
     pub freestanding: Option<FreestandingHook>,
     pub wasm: Option<WasmHook>,
+    /// Sandbox-only support for constructs the primary backend cannot lower.
+    pub script_wasm_fallback: Option<WasmHook>,
     pub component: Option<ComponentHook>,
     pub ebpf: Option<EbpfHook>,
     pub verifiers: Option<VerifierHook>,
@@ -360,6 +362,7 @@ impl CodegenHooks {
             || self.interface_json.is_some()
             || self.freestanding.is_some()
             || self.wasm.is_some()
+            || self.script_wasm_fallback.is_some()
             || self.component.is_some()
             || self.ebpf.is_some()
             || self.verifiers.is_some()
@@ -1376,6 +1379,11 @@ pub mod body {
     /// and the call's value is that storage. With [`FAIL_CALL`] (#2873) the
     /// failure record still follows the arguments.
     pub const SRET_CALL: u64 = 1 << 35;
+
+    /// With [`SRET_CALL`]: the result holds words that are not plain data
+    /// (a sequence, string, box, handle or `f32` half-word, #2962), so the
+    /// fresh storage the caller passes is zeroed (`Codegen::alloc`).
+    pub const ZEROED_CALL: u64 = 1 << 36;
 
     /// [`FUNCTION`]'s leading flags, `status` and `locations`: the words
     /// before the parameter count.
