@@ -361,6 +361,44 @@ fn failure_selects_its_own_instance() {
     differential("fn main() -> i64 { let xs = (20, 42, 3); let index = 1; xs[index] }");
 }
 
+#[test]
+fn result_try_returns_from_a_pure_function() {
+    differential(
+        "fn next(sink r: Result[u64, u64]) -> Result[bool, u64] {
+             let value = r?;
+             Ok(value == 17)
+         }
+         fn main() -> u64 {
+             let ok = match next(Ok(17)) { Ok(true) => 17, _ => 0 };
+             let err = match next(Err(25)) { Err(e) => e, _ => 0 };
+             wrapping_add(ok, err)
+         }",
+    );
+}
+
+#[test]
+fn option_fallbacks_are_lazy_in_wasm() {
+    differential(
+        "fn required(x: Option[u64]) -> Result[u64, u64] { Result::Ok(x !? 25) }
+         fn main() -> u64 {
+             let ok = match required(Option::Some(17)) { Result::Ok(v) => v, _ => 0 };
+             let err = match required(Option::None) { Result::Err(e) => e, _ => 0 };
+             wrapping_add(ok, Option::None ?? err)
+         }",
+    );
+}
+
+#[test]
+fn let_else_returns_when_the_pattern_does_not_match() {
+    differential(
+        "fn get(x: Option[u64]) -> u64 {
+             let Some(value) = x else { return 7; };
+             value
+         }
+         fn main() -> u64 { wrapping_add(get(Some(13)), get(None)) }",
+    );
+}
+
 // ---- aggregates ----------------------------------------------------------
 
 #[test]

@@ -550,6 +550,8 @@ pub enum Literal {
     /// `u128` holds it. Every other integer literal is an [`Literal::Int`]
     /// (`Literal::int` picks the variant).
     WideInt(u128),
+    /// A read-only slice of exact bytes held in static storage.
+    ByteString(Vec<u8>),
 }
 impl Literal {
     /// The literal for magnitude `n`: an [`Literal::Int`] up to `i128::MAX`,
@@ -560,6 +562,19 @@ impl Literal {
             Err(_) => Literal::WideInt(n),
         }
     }
+}
+
+/// Encode exact bytes for formats that intern UTF-8 symbols. Each byte is
+/// the scalar of the same value, so the representation is reversible.
+pub fn byte_string_symbol(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+pub fn bytes_from_symbol(symbol: &str) -> Option<Vec<u8>> {
+    symbol
+        .chars()
+        .map(|byte| u8::try_from(u32::from(byte)).ok())
+        .collect()
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Arg {
@@ -586,6 +601,11 @@ pub struct Clause {
     pub pats: Vec<Pattern>,
     pub body: Expr,
 }
+/// Unspellable method name used to elaborate checked sequence indexing.
+pub const CHECKED_INDEX: &str = "$checked_index";
+/// Mutable element loan used for the in-bounds branch of a checked write.
+pub const CHECKED_INDEX_MUT: &str = "$checked_index_mut";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ExprKind {
     Literal(Literal),
@@ -694,6 +714,15 @@ pub struct Pattern {
     /// Declared integer kind of a constant lowered to a literal pattern.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integer_kind: Option<crate::numeric::IntegerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_kind: Option<crate::numeric::FloatKind>,
+}
+impl Pattern {
+    pub fn literal_kind_name(&self) -> Option<&'static str> {
+        self.integer_kind
+            .map(crate::numeric::IntegerKind::name)
+            .or_else(|| self.float_kind.map(crate::numeric::FloatKind::name))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum PatternKind {

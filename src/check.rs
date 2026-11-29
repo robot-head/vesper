@@ -407,7 +407,7 @@ impl World {
         world.function_results.remove(&func_norm.name);
 
         let mut diagnostics;
-        let mut option_tries;
+        let mut early_tries;
         let mut types;
         let mut for_plans;
         let mut iteration = 0usize;
@@ -451,7 +451,7 @@ impl World {
                 control: vec![],
                 shadowed: vec![],
                 literals: Default::default(),
-                option_tries: BTreeSet::new(),
+                early_tries: BTreeMap::new(),
                 for_sequences: BTreeMap::new(),
                 loop_borrows: vec![],
                 view_sources: vec![],
@@ -466,12 +466,12 @@ impl World {
                 diagnostics: errors,
                 results,
                 handler_effects,
-                option_tries: tries,
+                early_tries: tries,
                 types: checked_types,
                 for_sequences: plans,
                 ..
             } = c;
-            option_tries = tries;
+            early_tries = tries;
             types = checked_types.into_map();
             for_plans = plans;
             let changed =
@@ -509,7 +509,7 @@ impl World {
             }
             return diagnostics;
         }
-        if !option_tries.is_empty() {
+        if !early_tries.is_empty() {
             let after = func_norm
                 .span
                 .end
@@ -519,7 +519,7 @@ impl World {
                 items: vec![Item::Function(Box::new(func_norm.clone()))],
                 ..Module::default()
             };
-            let desugared = try_option::desugar(&single, &option_tries, after);
+            let desugared = try_option::desugar(&single, &early_tries, after);
             if let Some(Item::Function(desugared_fn)) = desugared.items.into_iter().next() {
                 return self.check_isolated_item(&desugared_fn);
             }
@@ -828,7 +828,7 @@ pub(crate) fn check_core(
     let mut resolved;
     let mut diagnostics = vec![];
     let mut iteration = 0;
-    let mut option_tries: BTreeSet<(usize, usize)>;
+    let mut early_tries: BTreeMap<(usize, usize), try_option::EarlyTry>;
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
     let mut script_pipes;
     let mut os_view_args;
@@ -872,7 +872,7 @@ pub(crate) fn check_core(
             control: vec![],
             shadowed: vec![],
             literals: Default::default(),
-            option_tries: BTreeSet::new(),
+            early_tries: BTreeMap::new(),
             for_sequences: BTreeMap::new(),
             loop_borrows: vec![],
             view_sources: vec![],
@@ -899,7 +899,7 @@ pub(crate) fn check_core(
             lent_bodies,
             string_capacity,
             resolved: trait_calls,
-            option_tries: tries,
+            early_tries: tries,
             for_sequences: plans,
             script_pipes: pipes,
             os_view_args: borrowed,
@@ -907,7 +907,7 @@ pub(crate) fn check_core(
         } = c;
         script_pipes = pipes;
         os_view_args = borrowed;
-        option_tries = tries;
+        early_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
         let changed = world.function_results != results || world.handler_effects != handler_effects;
@@ -970,8 +970,8 @@ pub(crate) fn check_core(
             return check_core(&module, traits);
         }
     }
-    if !option_tries.is_empty() {
-        // Check the early exits `?` on `Option` means instead (`try_option`).
+    if !early_tries.is_empty() {
+        // Recheck the early-return branches with the ordinary ownership rules.
         let after = world
             .functions
             .values()
@@ -980,7 +980,7 @@ pub(crate) fn check_core(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core(&try_option::desugar(module, &option_tries, after), traits);
+        return check_core(&try_option::desugar(module, &early_tries, after), traits);
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1105,8 +1105,8 @@ struct Checker<'a> {
     shadowed: Vec<BTreeMap<String, Binding>>,
     /// Literal-initialized bindings typed from their uses.
     literals: literal_typing::LiteralTyping,
-    /// Spans of `?` on `Option` ([`try_option`]), rewritten after checking.
-    option_tries: BTreeSet<(usize, usize)>,
+    /// Typed early-return forms of postfix `?`, rewritten after checking.
+    early_tries: BTreeMap<(usize, usize), try_option::EarlyTry>,
     /// `for` loops over arrays and sequences by the span of their iterable
     /// ([`for_sequences`]), rewritten to index loops after checking.
     for_sequences: BTreeMap<(usize, usize), for_sequences::Plan>,
@@ -1665,7 +1665,7 @@ impl Checker<'_> {
             self.error("E0201", format!("unknown binding '{}'", p.root), span);
             return Type::Infer;
         };
-        if b.frozen && matches!(usage, Usage::Borrow(Pass::Inout)) {
+        if b.frozen && b.pass != Pass::In && matches!(usage, Usage::Borrow(Pass::Inout)) {
             self.error(
                 "E0313",
                 format!(
@@ -1827,12 +1827,17 @@ impl Checker<'_> {
                 }
             }
             Usage::Borrow(Pass::Inout) if b.pass == Pass::In => {
+                let (role, declaration) = if b.frozen {
+                    ("view", "shared view bound here")
+                } else {
+                    ("parameter", "shared parameter declared here")
+                };
                 self.error(
                     "E0307",
-                    format!("cannot mutate shared parameter '{}'", p.root),
+                    format!("cannot mutate shared {role} '{}'", p.root),
                     span,
                 );
-                self.related(b.span.clone(), "shared parameter declared here");
+                self.related(b.span.clone(), declaration);
             }
             _ => {}
         }
@@ -1859,6 +1864,17 @@ impl Checker<'_> {
         };
         let ty = match &e.kind {
             ExprKind::Literal(l) => {
+                if matches!(l, Literal::ByteString(_))
+                    && !matches!(usage, Usage::Borrow(Pass::In))
+                    && !(matches!(usage, Usage::Own)
+                        && self.slice_args.get(&(e.span.start, e.span.end)) == Some(&Pass::In))
+                {
+                    self.error(
+                        "E1531",
+                        "a byte string is a read-only slice; bind it with let or borrow it in",
+                        e.span.clone(),
+                    );
+                }
                 if let Literal::String(s) = l {
                     self.string_capacity = self.string_capacity.max(s.len());
                 }
@@ -2697,29 +2713,7 @@ impl Checker<'_> {
                 }
                 if let Type::Named(n, args) = t {
                     if n == "Result" && args.len() == 2 {
-                        self.require_effect(
-                            &Effect {
-                                label: None,
-                                name: "Fail".into(),
-                                args: vec![args[1].clone()],
-                            },
-                            env,
-                            e.span.clone(),
-                        );
-                        if args[0] == Type::Infer {
-                            // `Err(e)?` with nothing to infer its `Ok` type
-                            // from: the operand never succeeds, so its `Ok`
-                            // payload is `Unit` and every backend has a
-                            // layout for it (SH5 lane 6, #1329).
-                            let ok = Type::unit();
-                            self.constrain_literals(
-                                value,
-                                &Type::Named("Result".into(), vec![ok.clone(), args[1].clone()]),
-                            );
-                            ok
-                        } else {
-                            args[0].clone()
-                        }
+                        self.try_result(e, value, env, &args[0], &args[1])
                     } else {
                         self.error("E0200", TRY_OPERAND, e.span.clone());
                         Type::Infer
@@ -3139,6 +3133,22 @@ impl Checker<'_> {
                 // A literal or call receiver (`"a".concat(b)`).
                 t = self.receiver_type(base, env);
             }
+            if method == "to_bits"
+                && (crate::numeric::FloatKind::from_type(&t).is_some()
+                    || t == Type::Infer && Place::from_expr(base).is_none())
+            {
+                self.by_value_operands("to_bits", types, args, 0, &span);
+                let ty = self.expr(base, env, Usage::Own);
+                if let Some(kind) = crate::numeric::FloatKind::from_type(&ty) {
+                    return kind.bits_kind().ty();
+                }
+                self.error(
+                    "E0200",
+                    format!("'to_bits' requires a float, found {ty}"),
+                    span,
+                );
+                return Type::Infer;
+            }
             let name = format!("{}::{method}", t.name());
             if let Some(f) = self.world.functions.get(&name) {
                 return self.apply(f, types, args, Some(base), env, span, expected);
@@ -3369,6 +3379,12 @@ impl Checker<'_> {
                     .get(n)
                     .filter(|f| f.generics.is_empty())
                     .map(|f| f.result.clone())
+                    .or_else(|| {
+                        let (false, kind) = crate::numeric::float::bits_intrinsic(n)? else {
+                            return None;
+                        };
+                        Some(kind.ty())
+                    })
                     .unwrap_or(Type::Infer),
                 ExprKind::Field(base, method) => {
                     let base_ty = self.receiver_type(base, env);
@@ -4103,7 +4119,9 @@ impl Checker<'_> {
         }
     }
     fn peek_type(&self, e: &Expr, env: &Env) -> Type {
-        if let Some(p) = Place::from_expr(e) {
+        if let ExprKind::Literal(l @ Literal::ByteString(_)) = &e.kind {
+            literal_type(l)
+        } else if let Some(p) = Place::from_expr(e) {
             env.bindings
                 .get(&p.root)
                 .and_then(|b| self.world.field(&b.ty, &p.path))
@@ -4921,10 +4939,33 @@ impl Checker<'_> {
                 );
             }
             PatternKind::Literal(l) => {
+                if matches!(l, Literal::ByteString(_)) {
+                    self.error("E0210", "a byte string cannot be a pattern", p.span.clone());
+                    return;
+                }
                 if let Literal::String(s) = l {
                     self.string_capacity = self.string_capacity.max(s.len());
                 }
                 let lt = if let Some(kind) = p.integer_kind {
+                    let out_of_range = match l {
+                        Literal::Int(n) if !kind.fits(*n) => Some(n.to_string()),
+                        Literal::WideInt(n) if kind != crate::numeric::IntegerKind::U128 => {
+                            Some(n.to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = out_of_range {
+                        self.error(
+                            "E0209",
+                            format!(
+                                "integer literal {n} is outside the range of {}",
+                                kind.name()
+                            ),
+                            p.span.clone(),
+                        );
+                    }
+                    kind.ty()
+                } else if let Some(kind) = p.float_kind {
                     kind.ty()
                 } else if matches!(l, Literal::Float(_))
                     && crate::numeric::FloatKind::from_type(ty)
@@ -5493,6 +5534,7 @@ pub fn literal_type(l: &Literal) -> Type {
         Literal::Float(_) => Type::named("f64"),
         Literal::Bool(_) => Type::named("bool"),
         Literal::String(_) => Type::named("String"),
+        Literal::ByteString(_) => crate::seq::slice_of(Type::named("u8")),
     }
 }
 pub fn integer(t: &Type) -> bool {
@@ -5881,6 +5923,7 @@ fn matrix_covered(world: &World, rows: &[Vec<Pattern>], types: &[Type], depth: u
                     .iter()
                     .map(|_| Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Wild,
                         span: p.span.clone(),
                     })
