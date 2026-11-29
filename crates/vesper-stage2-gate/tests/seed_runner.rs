@@ -116,16 +116,28 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 .unwrap_or(&path)
                 .display()
                 .to_string();
-            let component = match build(&a, &dir, &format!("corpus-{tag}"), &src) {
+            let region_fixture = path
+                .parent()
+                .filter(|parent| *parent == region_dir)
+                .and_then(|_| path.file_name())
+                .and_then(|file| file.to_str());
+            let result = build(&a, &dir, &format!("corpus-{tag}"), &src);
+            if region_fixture == Some("reject_use_after_rewind.ves") {
+                match result {
+                    Err(error)
+                        if error.contains(
+                            "E0796: region box 'b' is used after a rewind discarded its allocation",
+                        ) => {}
+                    Err(error) => diffs.push(format!("{name}: expected E0796, got {error}")),
+                    Ok(_) => diffs.push(format!("{name}: Stage 2 accepted a discarded box")),
+                }
+                continue;
+            }
+            let component = match result {
                 Ok(component) => component,
                 Err(error) => {
                     refused += 1;
-                    if path.parent() == Some(region_dir.as_path())
-                        && path
-                            .file_name()
-                            .and_then(|file| file.to_str())
-                            .is_some_and(|file| REGION_FIXTURES.contains(&file))
-                    {
+                    if region_fixture.is_some_and(|file| REGION_FIXTURES.contains(&file)) {
                         diffs.push(format!("{name}: Stage 2 refused a region fixture: {error}"));
                     }
                     continue;
