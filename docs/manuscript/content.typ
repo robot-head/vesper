@@ -416,7 +416,8 @@ BaseType       ::= PrimType | '(' TypeList? ')' | ArrayType | Path TypeArgs?
 AssociatedType ::= '[' Type 'as' UpperIdent TypeArgs? ']' '::' UpperIdent ;
 ArrayType      ::= '[' Type ';' IntLit ']' ;            (* fixed-size array [T; N] *)
 TypeArgs       ::= '[' TypeArg ( ',' TypeArg )* ','? ']' ;
-TypeArg        ::= Type | EffRow | '@' RefineExpr ;
+TypeArg        ::= Type | EffRow | 'eff' ( LowerIdent | '[' EffRow? ']' )
+                 | '@' RefineExpr ;
 TypeList       ::= Type ( ',' Type )* ','? ;
 PrimType       ::= 'u8' | 'u16' | 'u32' | 'u64' | 'usize' | 'u128'
                  | 'i8' | 'i16' | 'i32' | 'i64' | 'isize' | 'i128'
@@ -617,6 +618,8 @@ With these rules every slot is chosen from at most two tokens after the head wor
 
 *Model selection scopes.* `with model ByX { ... }` selects `ByX` while type-checking its body. The expression has the body's result and effects, and subsequent statements use the surrounding model selection. A nested selection takes precedence within its body.
 
+*Type-prefixed calls and explicit effect arguments.* `ChunkSeq[u8]::with_capacity(n)` supplies the owner type arguments at the type name. Any arguments written after the member follow them, as in `Buffer[16]::make[u8](x)`. A generic call can mark a row argument explicitly with `f[eff r](x)` or `f[eff [Log | r]](x)`. Existing member-suffix and row-argument spellings remain accepted.
+
 *Script entry headers.* A standalone script file (`.ves`) may begin with a UTF-8 byte-order mark (`EF BB BF`), a single shebang at the start of the file or immediately after the mark, and a contiguous block of file-level `//!` inner doc comments. The block may contain one fenced `loom` manifest (#link(<ch-10-6>)[Section 11.6]).
 
 ```ebnf
@@ -643,13 +646,15 @@ A handler with a comma-separated head lists the effects it discharges in that sc
 
 Evaluate pattern constants before constructor resolution, with the same folding and overflow rules used for their declarations. Range endpoints must be compile-time values of an ordered scalar type, with `..` exclusive and `..=` inclusive. Guards run after a pattern matches and do not establish exhaustiveness. A failed guard continues to the next arm. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
 
-The shorthand lint rewrites `field: field` only when both spellings name the same local with the same mode and the edit preserves comments. A rest pattern `{ field, .. }` accounts for omitted fields under the existing borrow and discard rules. In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
+The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
+
+A rest pattern `{ field, .. }` accounts for omitted fields under the existing borrow and discard rules. In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
 
 ==== Names, generics, macros and FFI
 
 Put compile-time constants in a scoped item table. Resolve imports through the same visibility rules as other items, fold initializer dependencies with cycle detection, and share the resulting value between patterns, array lengths and ordinary expressions. The existing compiler can import public constants through its function-based representation in supported paths. The proposed table removes that representation from name resolution. A top-level `type Name[T] = Type;` is a transparent alias with explicit generic binders, and expansion reports alias cycles.
 
-Type arguments may attach to an upper-case path segment, as in `ChunkSeq[u8]::with_capacity(n)`. In call position, `[` followed by an upper-case type name, a primitive type, `eff` or `@` opens generic arguments. Use `eff r` for a row and `@n` for a value. A bracket beginning with a lower-case value name opens indexing. Parenthesize a constant index when a call follows, as in `handlers[(DEFAULT)](x)`. The parser makes this decision from syntax before name resolution. Resolve traits and models in their declaring modules and make `@derive(Eq, Ord, Hash)` request synthesized instances explicitly.
+The proposed value argument spelling is `f[@n](x)`. In call position, `[` followed by an upper-case type name, a primitive type, an explicit effect row or `@` opens generic arguments. A bracket beginning with a lower-case value name opens indexing. Parenthesize a constant index when a call follows, as in `handlers[(DEFAULT)](x)`. The parser makes this decision from syntax before name resolution. Resolve traits and models in their declaring modules and make `@derive(Eq, Ord, Hash)` request synthesized instances explicitly.
 
 Give hygienic `sugar` a call form for `name!(...)` and an explicit syntax-capture hole whose caller expression is evaluated at the template's use site. Keep ordinary expression holes evaluate-once. Type-check the expanded control flow, including each possible exit, and preserve call-site spans and the distinction between caller and expansion bindings. Migrate restricted expression macros to call sugar and recognize `@export(...)` and `@case(...)` as declaration attributes.
 
