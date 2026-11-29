@@ -723,6 +723,46 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_folds_constant_dependencies_across_modules() {
+    with_large_stack(|| {
+        let dir = fresh("constant-dependencies");
+        let compiler = stage_a(&dir);
+        let package = dir.join("wrap");
+        write_probe(
+            &package,
+            &manifest("constant-dependencies"),
+            r#"
+use self::numbers as numbers;
+const RESULT: u64 = numbers::BITS + 6;
+const WIDTH: u64 = numbers::N;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [20, 22];
+    let (a, b) = pair;
+    match a +% b { RESULT => RESULT, _ => 0 }
+}
+"#,
+        );
+        std::fs::write(
+            package.join("src/numbers.ves"),
+            "use self::raw::VALUE as seed;
+pub const BITS: u64 = (seed << 5) | 4;
+pub const N: u64 = seed +% 1;",
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("src/raw.ves"),
+            "pub const VALUE: u64 = INPUT; const INPUT: u64 = 1;",
+        )
+        .unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");

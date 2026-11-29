@@ -30,6 +30,8 @@ mod effect_aliases;
 mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
+mod constant_values;
+pub use constant_values::{constant_values, local_constant_values};
 mod recovery_driver;
 mod scope;
 mod sugar_decl;
@@ -4978,6 +4980,18 @@ fn fold_nonnegative_integer(
     let value = match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
         ExprKind::Name(n) => name_value(n),
+        ExprKind::Call {
+            callee,
+            types,
+            args,
+        } if types.is_empty()
+            && args.is_empty()
+            && callee.span.is_empty()
+            && let ExprKind::Name(name) = &callee.kind
+            && name.starts_with(CONST_PREFIX) =>
+        {
+            name_value(name)
+        }
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -4988,6 +5002,9 @@ fn fold_nonnegative_integer(
                 "+" => a.checked_add(b),
                 "-" => a.checked_sub(b),
                 "*" => a.checked_mul(b),
+                "+%" => Some(a.wrapping_add(b) & (u64::MAX >> (u64::BITS - width))),
+                "-%" => Some(a.wrapping_sub(b) & (u64::MAX >> (u64::BITS - width))),
+                "*%" => Some(a.wrapping_mul(b) & (u64::MAX >> (u64::BITS - width))),
                 "/" => a.checked_div(b),
                 "%" => a.checked_rem(b),
                 "&" => Some(a & b),
@@ -5030,6 +5047,10 @@ fn int_value(e: &Expr) -> Option<i128> {
 /// The literal value of a module constant's function, for use in patterns.
 /// Includes checked nonnegative integer expressions on one-word kinds.
 pub fn const_literal(f: &Function) -> Option<Literal> {
+    const_literal_with(f, &|_| None)
+}
+
+fn const_literal_with(f: &Function, lookup: &impl Fn(&str) -> Option<u64>) -> Option<Literal> {
     let body = f.body.as_ref()?;
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
@@ -5037,9 +5058,7 @@ pub fn const_literal(f: &Function) -> Option<Literal> {
     if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(&f.result)
         && !kind.wide()
         && let Some(n) =
-            fold_nonnegative_integer(body, u64::try_from(kind.max()).ok()?, kind.bits(), &|_| {
-                None
-            })
+            fold_nonnegative_integer(body, u64::try_from(kind.max()).ok()?, kind.bits(), lookup)
     {
         return Some(Literal::Int(i128::from(n)));
     }
@@ -5188,6 +5207,7 @@ fn splat(value: Expr, n: usize, span: Span) -> ExprKind {
 /// literal constant into its literal, before a package loader renames the
 /// module's items. Returns whether the module declares a constant.
 pub fn lower_const_uses(module: &mut Module) -> bool {
+    let known = local_constant_values(&module.items);
     let consts = module
         .items
         .iter()
@@ -5196,7 +5216,7 @@ pub fn lower_const_uses(module: &mut Module) -> bool {
                 f.name[CONST_PREFIX.len()..].to_owned(),
                 ConstUse {
                     function: f.name.clone(),
-                    literal: const_literal(f),
+                    literal: known.get(&f.name).cloned(),
                     untyped: f.result == Type::Infer,
                 },
             )),
@@ -5206,8 +5226,30 @@ pub fn lower_const_uses(module: &mut Module) -> bool {
     if consts.is_empty() {
         return false;
     }
+    for item in &mut module.items {
+        if let Item::Function(f) = item
+            && let Some(literal) = known.get(&f.name)
+        {
+            fold_constant_body(f, literal);
+        }
+    }
     lower_const_names(module, &consts);
     true
+}
+
+/// Use the checked scalar result as the initializer's tail expression.
+pub fn fold_constant_body(f: &mut Function, literal: &Literal) {
+    let Some(body) = &mut f.body else { return };
+    let ExprKind::Block {
+        statements,
+        tail: Some(tail),
+    } = &mut body.kind
+    else {
+        return;
+    };
+    if statements.is_empty() {
+        tail.kind = ExprKind::Literal(literal.clone());
+    }
 }
 
 /// One constant as [`lower_const_names`] rewrites its uses: its function,

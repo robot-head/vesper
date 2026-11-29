@@ -35,7 +35,7 @@ use self::{
 use self::text::{parse_float, parse_f32, decode_string};
 use self::effect_aliases::{expand_effect_aliases};
 use @vesper-std/arena::{idx_from_raw};
-use @vesper-std/intern::{symbol_from_id};
+use @vesper-std/intern::{Interner, symbol_from_id};
 use @vesper/front::{P};
 use @vesper/front::lex::{
     lex, max_diagnostics, max_source_bytes, max_tokens, token_end, token_sym, token_word,
@@ -135,6 +135,7 @@ pub struct L {
     // Names of the module's constants, and the literal (Lit index) of each
     // or NONE (`const_literal`).
     consts: ChunkSeq[u32],
+    const_functions: ChunkSeq[u32],
     const_lits: ChunkSeq[u32],
     // 1 for an untyped value enum member (`enum E: _`), whose uses are its
     // literal.
@@ -1770,7 +1771,7 @@ fn const_item(inout l: L, start: u64) -> u32 {
     push_name(inout l, name);
     let fname = intern_buf(inout l);
     l.consts.push(name);
-    let cl = const_pattern_lit(inout l, value, result);
+    let cl = const_lit(inout l, value);
     l.const_lits.push(cl);
     l.const_untyped.push(0);
     let vs = espan_start(in l, value);
@@ -1788,6 +1789,7 @@ fn const_item(inout l: L, start: u64) -> u32 {
         start: n32(start),
         end: n32(end)
     });
+    l.const_functions.push(f.raw());
     f.raw()
 }
 
@@ -1845,12 +1847,25 @@ fn const_lit(inout l: L, value: u32) -> u32 {
     none()
 }
 
-copy struct IntegerFoldBounds {
+pub copy struct IntegerFoldBounds {
     maximum: u64,
     width: u64
 }
 
-fn const_pattern_lit(inout l: L, value: u32, ty: u32) -> u32 {
+copy struct ConstantOperand {
+    name: u32,
+    kind: u32,
+    valid: bool,
+    value: u64
+}
+
+fn const_pattern_lit(
+    inout l: L,
+    value: u32,
+    ty: u32,
+    in ops: ChunkSeq[u32],
+    in known: ChunkSeq[ConstantOperand]
+) -> u32 {
     let literal = const_lit(inout l, value);
     if literal != none() {
         return literal;
@@ -1861,47 +1876,11 @@ fn const_pattern_lit(inout l: L, value: u32, ty: u32) -> u32 {
     }
     l.buf.clear();
     push_name(inout l, name);
-    let (width, unsigned): (u64, bool) = {
-        let text = l.buf.as_str();
-        if text == "u8" {
-            (8, true)
-        } else if text == "i8" {
-            (8, false)
-        } else if text == "u16" {
-            (16, true)
-        } else if text == "i16" {
-            (16, false)
-        } else if text == "u32" {
-            (32, true)
-        } else if text == "i32" {
-            (32, false)
-        } else if text == "u64" || text == "usize" {
-            (64, true)
-        } else if text == "i64" || text == "isize" {
-            (64, false)
-        } else {
-            return none();
-        }
+    let bounds = match integer_fold_bounds(in l.buf.as_str()) {
+        Option::Some(bounds) => bounds,
+        Option::None => return none(),
     };
-    let value_bits = if unsigned {
-        width
-    } else {
-        wrapping_sub(width, 1)
-    };
-    let bounds = IntegerFoldBounds {
-        maximum: wrapping_shr_u64(MAX_U64, wrapping_u32(wrapping_sub(64, value_bits))),
-        width: width
-    };
-    let ops = fold_operators(inout l);
-    let (ok, n) = fold_member(
-        in l,
-        value,
-        in ops,
-        in ChunkSeq::new[u32](),
-        in ChunkSeq::new[u8](),
-        in ChunkSeq::new[u64](),
-        bounds
-    );
+    let (ok, n) = fold_member(in l, value, in ops, in known, bounds, name);
     if ok {
         lit(inout l, 1, false, n)
     } else {
@@ -1909,32 +1888,70 @@ fn const_pattern_lit(inout l: L, value: u32, ty: u32) -> u32 {
     }
 }
 
-fn fold_operators(inout l: L) -> ChunkSeq[u32] {
+pub fn integer_fold_bounds(in name: Str) -> Option[IntegerFoldBounds] {
+    let (width, unsigned): (u64, bool) = if name == "u8" {
+        (8, true)
+    } else if name == "i8" {
+        (8, false)
+    } else if name == "u16" {
+        (16, true)
+    } else if name == "i16" {
+        (16, false)
+    } else if name == "u32" {
+        (32, true)
+    } else if name == "i32" {
+        (32, false)
+    } else if name == "u64" || name == "usize" {
+        (64, true)
+    } else if name == "i64" || name == "isize" {
+        (64, false)
+    } else {
+        return Option::None;
+    };
+    let value_bits = if unsigned {
+        width
+    } else {
+        wrapping_sub(width, 1)
+    };
+    Option::Some(IntegerFoldBounds {
+        maximum: wrapping_shr_u64(MAX_U64, wrapping_u32(wrapping_sub(64, value_bits))),
+        width: width
+    })
+}
+
+pub fn fold_operators(inout names: Interner) -> ChunkSeq[u32] {
     let mut ops = ChunkSeq::new[u32]();
-    ops.push(l.ast.names.intern(in "+").id());
-    ops.push(l.ast.names.intern(in "-").id());
-    ops.push(l.ast.names.intern(in "*").id());
-    ops.push(l.ast.names.intern(in "/").id());
-    ops.push(l.ast.names.intern(in "%").id());
-    ops.push(l.ast.names.intern(in "&").id());
-    ops.push(l.ast.names.intern(in "|").id());
-    ops.push(l.ast.names.intern(in "^").id());
-    ops.push(l.ast.names.intern(in "<<").id());
-    ops.push(l.ast.names.intern(in ">>").id());
+    ops.push(names.intern(in "+").id());
+    ops.push(names.intern(in "-").id());
+    ops.push(names.intern(in "*").id());
+    ops.push(names.intern(in "/").id());
+    ops.push(names.intern(in "%").id());
+    ops.push(names.intern(in "&").id());
+    ops.push(names.intern(in "|").id());
+    ops.push(names.intern(in "^").id());
+    ops.push(names.intern(in "<<").id());
+    ops.push(names.intern(in ">>").id());
+    ops.push(names.intern(in "+%").id());
+    ops.push(names.intern(in "-%").id());
+    ops.push(names.intern(in "*%").id());
     ops
 }
 
+const FOLD_WRAP_ADD: u64 = 10;
+const FOLD_WRAP_SUB: u64 = 11;
+const FOLD_WRAP_MUL: u64 = 12;
+pub const FOLD_UNKNOWN: u64 = 13;
+
 // `fold_nonnegative_integer`: non-negative literals, earlier members
-// (`names`/`negs`/`bits`, latest last) and `ops` (`+ - * / % & | ^ << >>`).
+// (`known`, latest last) and `ops` (`+ - * / % & | ^ << >>`).
 // A result is usable only if every step fits the given bound and width.
 fn fold_member(
     in l: L,
     e: u32,
     in ops: ChunkSeq[u32],
-    in names: ChunkSeq[u32],
-    in negs: ChunkSeq[u8],
-    in bits: ChunkSeq[u64],
-    bounds: IntegerFoldBounds
+    in known: ChunkSeq[ConstantOperand],
+    bounds: IntegerFoldBounds,
+    kind: u32
 ) -> (bool, u64) {
     let x = ex(in l, e);
     if x.kind == 1 {
@@ -1942,39 +1959,50 @@ fn fold_member(
         return (v.kind == 1 && !v.neg && v.hi == 0 && v.bits <= bounds.maximum, v.bits);
     }
     if x.kind == 2 {
-        let mut i = names.len();
-        loop {
-            if i == 0 {
-                return (false, 0);
-            }
+        let mut i = known.len();
+        while i != 0 {
             i = wrapping_sub(i, 1);
-            if u32_at(in names, i) == x.a {
-                let v = match bits.try_get(i) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
-                return (u8_at(in negs, i) == 0 && v <= bounds.maximum, v);
+            match known.try_get(i) {
+                Option::Some(entry) => {
+                    if entry.name == x.a {
+                        let same_kind = kind == none()
+                            || entry.kind == none()
+                            || entry.kind == kind;
+                        return (
+                            entry.valid && same_kind && entry.value <= bounds.maximum,
+                            entry.value
+                        );
+                    }
+                },
+                Option::None => {},
             }
         }
+        return (false, 0);
     }
     if x.kind == 5 && x.a == 0 && x.b != none() {
-        return fold_member(in l, x.b, in ops, in names, in negs, in bits, bounds);
+        return fold_member(in l, x.b, in ops, in known, bounds, kind);
     }
     if x.kind != 11 {
         return (false, 0);
     }
-    let (oka, a) = fold_member(in l, x.b, in ops, in names, in negs, in bits, bounds);
-    let (okb, b) = fold_member(in l, x.c, in ops, in names, in negs, in bits, bounds);
+    let (oka, a) = fold_member(in l, x.b, in ops, in known, bounds, kind);
+    let (okb, b) = fold_member(in l, x.c, in ops, in known, bounds, kind);
     if !oka || !okb {
         return (false, 0);
     }
-    let mut op: u64 = 10;
+    fold_integer_op(fold_operator(in ops, x.a), a, b, bounds)
+}
+
+pub fn fold_operator(in ops: ChunkSeq[u32], name: u32) -> u64 {
     for i in 0..ops.len() {
-        if u32_at(in ops, i) == x.a {
-            op = i;
-            break;
+        if u32_at(in ops, i) == name {
+            return i;
         }
     }
+    FOLD_UNKNOWN
+}
+
+pub fn fold_integer_op(op: u64, a: u64, b: u64, bounds: IntegerFoldBounds) -> (bool, u64) {
     let r = if op == 0 {
         checked_add_u64(a, b)
     } else if op == 1 {
@@ -2009,6 +2037,16 @@ fn fold_member(
         } else {
             None
         }
+    } else if op == FOLD_WRAP_ADD || op == FOLD_WRAP_SUB || op == FOLD_WRAP_MUL {
+        let value = if op == FOLD_WRAP_ADD {
+            wrapping_add(a, b)
+        } else if op == FOLD_WRAP_SUB {
+            wrapping_sub(a, b)
+        } else {
+            wrapping_mul(a, b)
+        };
+        let mask = wrapping_shr_u64(MAX_U64, wrapping_u32(wrapping_sub(64, bounds.width)));
+        Some(value & mask)
     } else {
         None
     };
@@ -2031,11 +2069,9 @@ fn value_enum(inout l: L, name: u32) -> u32 {
         ty(inout l)
     };
     expect(inout l, k_l_brace());
-    let ops = fold_operators(inout l);
+    let ops = fold_operators(inout l.ast.names);
     let bounds = IntegerFoldBounds { maximum: MAX_U64, width: 64 };
-    let mut names = ChunkSeq::new[u32]();
-    let mut negs = ChunkSeq::new[u8]();
-    let mut bits = ChunkSeq::new[u64]();
+    let mut earlier = ChunkSeq::new[ConstantOperand]();
     let mut first = none();
     let mut has_prev = false;
     let mut prev_name = none();
@@ -2079,7 +2115,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
                 mk(inout l, 11, start, end, plus, pn, on)
             }
         };
-        let (folds, v) = fold_member(in l, raw, in ops, in names, in negs, in bits, bounds);
+        let (folds, v) = fold_member(in l, raw, in ops, in earlier, bounds, none());
         let value = if folds {
             let li = lit(inout l, 1, false, v);
             let vs = espan_start(in l, raw);
@@ -2090,12 +2126,12 @@ fn value_enum(inout l: L, name: u32) -> u32 {
         };
         let (ok, neg, mag, mag_hi) = int_of(in l, value);
         if ok {
-            names.push(full);
-            // A member past `u64::MAX` never folds (`u64::try_from`), as a
-            // negative one does not.
-            let sign: u8 = if neg || mag_hi != 0 { 1 } else { 0 };
-            negs.push(sign);
-            bits.push(mag);
+            earlier.push(ConstantOperand {
+                name: full,
+                kind: none(),
+                valid: !neg && mag_hi == 0,
+                value: mag
+            });
         }
         has_prev = true;
         prev_name = full;
@@ -2128,6 +2164,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
             start: n32(start),
             end: n32(end)
         });
+        l.const_functions.push(f.raw());
         let it = item_node(inout l, 2, f.raw());
         if first == none() {
             first = it;
@@ -4643,12 +4680,83 @@ fn constructor_pattern(inout l: L, start: u64, name: u32) -> u32 {
 
 // ---------------------------------------------------------------- module
 
+// Resolve declaration literals before either names or patterns are rewritten.
+fn fold_local_constants(inout l: L) {
+    let ops = fold_operators(inout l.ast.names);
+    let mut known = ChunkSeq::new[ConstantOperand]();
+    for i in 0..l.consts.len() {
+        let symbol = u32_at(in l.consts, i);
+        let fn_id = u32_at(in l.const_functions, i);
+        let kind = match l.ast.fns.get(idx_from_raw[FnNode](fn_id)) {
+            Option::Some(f) => type_name(in l.ast, f.result),
+            Option::None => none(),
+        };
+        let literal = lit_at(in l.ast, u32_at(in l.const_lits, i));
+        known.push(ConstantOperand {
+            name: symbol,
+            kind: kind,
+            valid: literal.kind == LIT_INT && !literal.neg && literal.hi == 0,
+            value: literal.bits
+        });
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..l.consts.len() {
+            if u32_at(in l.const_lits, i) != none() {
+                continue;
+            }
+            let fn_id = u32_at(in l.const_functions, i);
+            match l.ast.fns.get(idx_from_raw[FnNode](fn_id)) {
+                Option::Some(f) => {
+                    let folded = const_pattern_lit(inout l, f.body, f.result, in ops, in known);
+                    if folded != none() {
+                        let literal = lit_at(in l.ast, folded);
+                        let _ = l.const_lits.try_set(i, folded);
+                        let _ = known.try_set(
+                            i,
+                            ConstantOperand {
+                                name: u32_at(in l.consts, i),
+                                kind: type_name(in l.ast, f.result),
+                                valid: literal.kind == LIT_INT && !literal.neg && literal.hi == 0,
+                                value: literal.bits
+                            }
+                        );
+                        changed = true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+// A constant function's empty body block keeps its span. Only its
+// initializer expression is replaced by the folded value.
+pub fn fold_constant_body(inout ast: Ast, body: u32, literal: u32) {
+    let block = expr_at(in ast, body);
+    if block.kind != 5 || list_len(in ast, block.a) != 0 || block.b == none() {
+        return;
+    }
+    let mut tail = expr_at(in ast, block.b);
+    tail.kind = 1;
+    tail.a = literal;
+    tail.b = none();
+    tail.c = none();
+    tail.d = none();
+    tail.e = none();
+    ast.exprs.set(idx_from_raw[ExprNode](block.b), tail);
+}
+
 // `lower_const_uses`: every use `NAME` of a constant this module declares
 // becomes a call of `const$NAME` (with an empty callee span).
 fn lower_const_uses(inout l: L) {
     if l.consts.len() == 0 {
         return;
     }
+    fold_local_constants(inout l);
     let mut is_const = ChunkSeq::new[u8]();
     is_const.resize(l.ast.names.len(), 0);
     // The literal (Lit index or NONE) of each constant name, and whether
@@ -4660,7 +4768,12 @@ fn lower_const_uses(inout l: L) {
     for i in 0..l.consts.len() {
         let c = widen_u64(u32_at(in l.consts, i));
         is_const.try_set(c, 1);
-        lit_of.try_set(c, u32_at(in l.const_lits, i));
+        let literal = u32_at(in l.const_lits, i);
+        lit_of.try_set(c, literal);
+        if literal != none() {
+            let f = fn_at(in l, u32_at(in l.const_functions, i));
+            fold_constant_body(inout l.ast, f.body, literal);
+        }
         untyped_of.try_set(c, u8_at(in l.const_untyped, i));
     }
     let n = l.ast.exprs.len();
@@ -4769,6 +4882,7 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
     let out_ast = ast_clone_in_heap(in raw.ast, inout tmp);
     let out_consts = copy_seq[u32](in raw.consts);
     let out_const_lits = copy_seq[u32](in raw.const_lits);
+    let out_const_functions = copy_seq[u32](in raw.const_functions);
     let out_const_untyped = copy_seq[u8](in raw.const_untyped);
     let out_s = Syms {
         widen_character: raw.s.widen_character,
@@ -4809,6 +4923,7 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
         consts: out_consts,
+        const_functions: out_const_functions,
         const_lits: out_const_lits,
         const_untyped: out_const_untyped,
         aliases: ChunkSeq::new[EffectAlias](),
@@ -4876,6 +4991,7 @@ fn lower_core_source(in source: Str, include_tests: bool) -> L {
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
         consts: ChunkSeq::new[u32](),
+        const_functions: ChunkSeq::new[u32](),
         const_lits: ChunkSeq::new[u32](),
         const_untyped: ChunkSeq::new[u8](),
         aliases: ChunkSeq::new[EffectAlias](),
@@ -4972,6 +5088,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
         consts: ChunkSeq::new[u32](),
+        const_functions: ChunkSeq::new[u32](),
         const_lits: ChunkSeq::new[u32](),
         const_untyped: ChunkSeq::new[u8](),
         aliases: ChunkSeq::new[EffectAlias](),
