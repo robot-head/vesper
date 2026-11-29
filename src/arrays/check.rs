@@ -1,7 +1,7 @@
 //! Static checking of fixed-size array writes and methods (§5, #1091):
 //! `a[i] op= v`, `a.set(i, v)` and `a.len()` on an array `[T; N]` (see
 //! `crate::arrays`). Reads `a[i]` are the tuple's dynamic index.
-use super::{Checker, Env, Place, Usage, integer, numeric};
+use super::{Checker, Env, Place, Usage, integer};
 use crate::arrays::{ARRAY_OPERATION, element};
 use crate::ast::*;
 
@@ -243,8 +243,15 @@ impl Checker<'_> {
         if !self.array_index_total(index, env, n) {
             self.primitive_failure(env, at.clone());
         }
-        let actual = self.expr_expected(value, env, Usage::Own, element_ty);
-        self.expect_type(element_ty, &actual, value.span.clone());
+        if let Some(base_op) = op
+            .strip_suffix('=')
+            .filter(|op| crate::numeric::is_shift(op))
+        {
+            self.check_shift_assignment_amount(base_op, element_ty, value, env, at.clone());
+        } else {
+            let actual = self.expr_expected(value, env, Usage::Own, element_ty);
+            self.expect_type(element_ty, &actual, value.span.clone());
+        }
         if self.holds_function(element_ty, 0) {
             self.error(
                 ARRAY_OPERATION,
@@ -260,13 +267,7 @@ impl Checker<'_> {
             );
         }
         if op != "=" {
-            if !numeric(element_ty) {
-                self.error(
-                    "E0200",
-                    "compound assignment requires numeric operands",
-                    at.clone(),
-                );
-            }
+            self.check_compound_operands(op, element_ty, at.clone());
             if let Some(kind) = crate::numeric::IntegerKind::from_type(element_ty)
                 && crate::numeric::may_overflow(op, kind)
             {

@@ -15,12 +15,14 @@ use self::kinds::{
     k_colon_colon, k_dot, k_question, k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq,
     k_star_eq, k_slash_eq, k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent,
     k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot,
-    k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq, kind_name
+    k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq,
+    kind_name, k_caret_eq, k_shl_eq, k_shr_eq
 };
 use self::words::{
     w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_wire, w_for, w_where,
     w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
-    w_underscore, w_load_tile_vec, w_col_set, w_super, w_const, w_TiledSeq, is_primitive_word
+    w_underscore, w_load_tile_vec, w_col_set, w_super, w_const, w_TiledSeq, is_primitive_word,
+    w_while
 };
 use self::util::{
     inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
@@ -28,7 +30,10 @@ use self::util::{
 };
 use self::tree::{Event, NodeKind};
 use self::diag::{diags_new, diag_push_limit, limit_message};
-use self::lex::{trivia_kind, max_diagnostics, token_end, token_word, token_sym, tokens_new};
+use self::lex::{
+    multiline_layout, multiline_line, triple_quote_at, trivia_kind, max_diagnostics, token_end,
+    token_word, token_sym, tokens_new
+};
 
 // ---------------------------------------------------------------- kinds
 
@@ -598,19 +603,16 @@ fn hex4(in src: Slice[u8], at: u64, end: u64) -> u64 {
     v
 }
 
-// Whether String token `i` is a JSON string (`serde_json::from_str`):
-// JSON escapes only, no raw control characters, surrogates in pairs.
-fn json_string(in p: P, i: u64) -> bool {
-    let s = tstart(in p, i);
-    let end = wrapping_sub(tend(in p, i), 1);
-    let src = p.src.as_slice();
-    let mut j = inc(s);
+// The cooked text uses JSON escapes and paired surrogates. Multiline
+// content also permits literal tabs after trimming indentation.
+fn cooked_text(in src: Slice[u8], start: u64, end: u64, multiline: bool) -> bool {
+    let mut j = start;
     loop {
         if j >= end {
             return true;
         }
         let c = byte(in src, j);
-        if c < 32 {
+        if c < 32 && !(multiline && c == 9) {
             return false;
         }
         if c == 92 {
@@ -649,6 +651,33 @@ fn json_string(in p: P, i: u64) -> bool {
         } else {
             j = inc(j);
         }
+    }
+}
+
+fn valid_multiline(in src: Slice[u8], start: u64, end: u64) -> bool {
+    let layout = match multiline_layout(in src, start, end) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let indent = src[layout.indent_start..layout.indent_end];
+    let mut at = layout.body_start;
+    loop {
+        if at >= layout.body_end {
+            return true;
+        }
+        let (line_start, line_end, next, _) = match multiline_line(
+            in src,
+            at,
+            layout.body_end,
+            in indent
+        ) {
+            Option::Some(line) => line,
+            Option::None => return false,
+        };
+        if !cooked_text(in src, line_start, line_end, true) {
+            return false;
+        }
+        at = next;
     }
 }
 
@@ -726,7 +755,22 @@ fn literal(inout p: P) -> (u8, u64) {
         (l_bool(), 0)
     } else if k == k_string() {
         let i = bump(inout p);
-        if !json_string(in p, i) {
+        let start = tstart(in p, i);
+        let end = tend(in p, i);
+        let (multiline, valid) = {
+            let src = p.src.as_slice();
+            let multiline = triple_quote_at(in src, start);
+            let valid = if multiline {
+                valid_multiline(in src, start, end)
+            } else {
+                byte(in src, start) == 114
+                    || cooked_text(in src, inc(start), wrapping_sub(end, 1), false)
+            };
+            (multiline, valid)
+        };
+        if !valid && multiline {
+            err(inout p, in "invalid multiline string indentation or escape");
+        } else if !valid {
             err(inout p, in "invalid string escape");
         }
         (l_string(), 0)
@@ -2185,6 +2229,7 @@ fn statement_anchor(in p: P) -> bool {
         || k == k_return()
         || k == k_if()
         || (k == k_handle() && handle_starts(in p))
+        || at_word(in p, 0, w_while())
 }
 
 // `Parser::recover_statement`: an ERROR_NODE over the tokens up to the
@@ -2284,6 +2329,8 @@ fn expr_inner(inout p: P) -> Ex {
         if_expr(inout p)
     } else if w == w_loop() && nth(in p, 1) == k_l_brace() {
         loop_expr(inout p)
+    } else if w == w_while() {
+        while_expr(inout p)
     } else if w == w_for() && for_header(in p, cur) {
         for_expr(inout p)
     } else if w == w_break() && !bound(in p, tsym(in p, cur)) {
@@ -2310,6 +2357,14 @@ fn loop_expr(inout p: P) -> Ex {
     bump(inout p);
     let body = block(inout p);
     ex(x_loop(), start, last_end(in p), body.h)
+}
+
+fn while_expr(inout p: P) -> Ex {
+    let start = cur_start(in p);
+    bump(inout p);
+    let (mark, _, condition) = condition_head(inout p);
+    let body = condition_block(inout p, mark);
+    ex(x_loop(), start, last_end(in p), hmax(condition.h, body.h))
 }
 
 fn for_header(in p: P, cur: u64) -> bool {
@@ -2370,6 +2425,24 @@ fn restricted(inout p: P) -> Ex {
     e
 }
 
+fn condition_head(inout p: P) -> (u64, bool, Ex) {
+    let mark = p.binds.len();
+    let has_pat = eat(inout p, k_let());
+    if has_pat {
+        pattern(inout p);
+        expect(inout p, k_eq());
+    }
+    (mark, has_pat, restricted(inout p))
+}
+
+fn condition_block(inout p: P, mark: u64) -> Ex {
+    let outer = p.vals_trail.len();
+    bind_values(inout p, mark);
+    let body = block(inout p);
+    vals_restore(inout p, outer);
+    body
+}
+
 fn if_expr(inout p: P) -> Ex {
     let previous = p.depth;
     if !enter(inout p) {
@@ -2377,8 +2450,8 @@ fn if_expr(inout p: P) -> Ex {
     }
     let start = cur_start(in p);
     expect(inout p, k_if());
-    let condition = restricted(inout p);
-    let then = block(inout p);
+    let (mark, has_pat, condition) = condition_head(inout p);
+    let then = condition_block(inout p, mark);
     let mut h = hmax(condition.h, then.h);
     if eat(inout p, k_else()) {
         let otherwise = if at(in p, k_if()) {
@@ -2388,7 +2461,7 @@ fn if_expr(inout p: P) -> Ex {
         };
         h = hmax(h, otherwise.h);
     }
-    let e = ex(x_if(), start, last_end(in p), h);
+    let e = ex(if has_pat { x_match() } else { x_if() }, start, last_end(in p), h);
     p.depth = previous;
     record(inout p, e)
 }
@@ -2507,16 +2580,17 @@ fn handle_expr(inout p: P) -> Ex {
     h = hmax(h, body.h);
     expect(inout p, k_with());
     expect(inout p, k_l_brace());
-    expect(inout p, k_return());
-    let mark = p.binds.len();
-    pattern(inout p);
-    expect(inout p, k_fat_arrow());
-    let outer = p.vals_trail.len();
-    bind_values(inout p, mark);
-    let ret = expr(inout p);
-    vals_restore(inout p, outer);
-    h = hmax(h, ret.h);
-    eat(inout p, k_comma());
+    if eat(inout p, k_return()) {
+        let mark = p.binds.len();
+        pattern(inout p);
+        expect(inout p, k_fat_arrow());
+        let outer = p.vals_trail.len();
+        bind_values(inout p, mark);
+        let ret = expr(inout p);
+        vals_restore(inout p, outer);
+        h = hmax(h, ret.h);
+        eat(inout p, k_comma());
+    }
     loop {
         if at(in p, k_r_brace()) || at(in p, k_eof()) {
             break;
@@ -2581,7 +2655,7 @@ fn binary_operand(inout p: P, min: u64, pipe: bool) -> Ex {
 const PRECEDENCE: [u64; 128] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 10, 10, 11, 11, 11, 4, 4, 5,
-    5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 8, 7, 9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 1, 1, 0, 0, 8, 7, 9, 9, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0,
 ];
@@ -3664,14 +3738,16 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
     } else if next == k_lt()
         || next == k_le()
         || next == k_shl()
+        || next == k_shl_eq()
         || next == k_gt()
         || next == k_ge()
         || next == k_shr()
+        || next == k_shr_eq()
     {
         10
     } else if next == k_pipe() || next == k_pipe_eq() || next == k_or() {
         12
-    } else if next == k_caret() {
+    } else if next == k_caret() || next == k_caret_eq() {
         14
     } else if next == k_amp() || next == k_amp_eq() || next == k_and() {
         16
@@ -3707,8 +3783,6 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
             || k == k_bang()
             || k == k_fat_arrow()
             || k == k_arrow()
-            || k == k_pipe_eq()
-            || k == k_amp_eq()
             || precedence(k) != 0;
         if !symbol || tend(in p, wrapping_sub(end, 1)) != tstart(in p, end) {
             break;
@@ -3909,6 +3983,7 @@ fn phrase_entry(in p: P, continuation: bool) -> bool {
     let cur = idx(in p, 0);
     if (at_word(in p, 0, w_for()) && for_header(in p, cur))
         || (at_word(in p, 0, w_loop()) && nth(in p, 1) == k_l_brace())
+        || at_word(in p, 0, w_while())
         || (at_word(in p, 0, w_region())
             && nth(in p, 1) == k_lower()
             && (nth(in p, 2) == k_l_paren() || nth(in p, 2) == k_l_brace()))
