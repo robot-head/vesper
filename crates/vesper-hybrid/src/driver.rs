@@ -313,8 +313,6 @@ pub struct Session {
     text: Vec<u8>,
     /// `WasmInput` handed the build to the Vesper driver (#1895).
     wasm_input: bool,
-    /// `EbpfInput` did.
-    ebpf_input: bool,
     /// Whether a Vesper native executable request is awaiting its result.
     native_exe_pending: bool,
 }
@@ -675,7 +673,6 @@ pub mod host {
             checking: Checking::default(),
             text: vec![],
             wasm_input: false,
-            ebpf_input: false,
             native_exe_pending: false,
         });
         SESSION.with(|cell| *cell.borrow_mut() = Some(s));
