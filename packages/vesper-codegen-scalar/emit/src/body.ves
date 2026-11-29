@@ -64,8 +64,9 @@ use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::bytes::{compare_bytes, find_bytes, seq_fill_elems};
 use @vesper/codegen-seq-emit::common::{
-    ElemDesc, NO_VALUE_WORD, runtime_call, seq_move, seq_set_len_if
+    ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if
 };
+use @vesper/codegen-seq-emit::drops::{emit_drop_tree_words};
 use super::wide::{emit_wide_binary, emit_wide_unary};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
@@ -315,6 +316,15 @@ const HANDLER_HOME: u64 = 131072;
 // A sequence drop slot (`fip::seq_drop_plan`, #2653): freed when it is
 // bound again and at each return.
 const DROP_SLOT: u64 = 262144;
+// With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
+const FIELDS_SLOT: u64 = 524288;
+// A struct slot's words in `Body::field_slots`: the local, its storage's
+// size, its tree's start and length in `field_trees`, its storage.
+const FIELD_SLOT_SIZE: u64 = 1;
+const FIELD_SLOT_TREE: u64 = 2;
+const FIELD_SLOT_TREE_LEN: u64 = 3;
+const FIELD_SLOT_STORAGE: u64 = 4;
+const FIELD_SLOT_WORDS: u64 = 5;
 // A read of a drop slot moved out (`seq_drop_moved`).
 const INST_READ_MOVED: u64 = 82;
 const INST_DROP_TEMP: u64 = 83;
@@ -1164,6 +1174,10 @@ pub struct Body {
     invariant: ChunkSeq[u32],
     // The sequence drop slots, by local index, in name order.
     drops: ChunkSeq[u64],
+    // The struct drop slots (#2909): (local, size, tree start, tree
+    // length, storage) each, the trees' words in `field_trees`.
+    field_slots: ChunkSeq[u64],
+    field_trees: ChunkSeq[u64],
     // The sequence runtime's argument words, empty when the request gave
     // none (`emit_body_words`).
     runtime: ChunkSeq[u64],
@@ -1211,6 +1225,21 @@ pub struct Body {
 }
 
 impl Body {
+    // The position in `field_slots` of struct slot `local`, or NO_LOCAL.
+    fn field_slot(in self, local: u64) -> u64 {
+        let mut at: u64 = 0;
+        loop {
+            if at >= self.field_slots.len() {
+                break;
+            }
+            if at64(in self.field_slots, at) == local {
+                return at;
+            }
+            at = wrapping_add(at, FIELD_SLOT_WORDS);
+        }
+        NO_LOCAL
+    }
+
     fn is_drop_slot(in self, local: u64) -> bool {
         for k in 0..self.drops.len() {
             if at64(in self.drops, k) == local {
@@ -1226,6 +1255,30 @@ impl Body {
     fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) eff [Ffi[Cranelift]] {
         self.ensure_runtime(inout b, inout m);
         let value = self.use_local(inout b, local);
+        let at = self.field_slot(local);
+        if at != NO_LOCAL {
+            // `DROP_FREE_GUARD` of a struct slot: its drop tree unless it
+            // is empty (0).
+            let start = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE));
+            let len = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE_LEN));
+            let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
+            let free = create_block(inout b);
+            let done = create_block(inout b);
+            ins_brif0(inout b, present, free, done);
+            switch_to_block(inout b, free);
+            let mut pos: u64 = 0;
+            emit_drop_tree_words(
+                in self.field_trees[start..wrapping_add(start, len)],
+                inout pos,
+                inout b,
+                inout m,
+                value
+            );
+            let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            ins_jump(inout b, done, in no_args.as_slice());
+            switch_to_block(inout b, done);
+            return;
+        }
         let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
         let free = create_block(inout b);
         let done = create_block(inout b);
@@ -3799,7 +3852,24 @@ impl Body {
             if local != NO_LOCAL && self.is_drop_slot(local) {
                 self.drop_free(inout b, inout m, local);
             }
-            if local != NO_LOCAL {
+            // A struct slot's value is copied into the slot's own storage,
+            // which the binding then names (`DROP_REBIND_COPY`).
+            let at = if local != NO_LOCAL {
+                self.field_slot(local)
+            } else {
+                NO_LOCAL
+            };
+            if at != NO_LOCAL {
+                let size = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_SIZE));
+                let storage = Value {
+                    id: wrapping_u32(at64(
+                        in self.field_slots,
+                        wrapping_add(at, FIELD_SLOT_STORAGE)
+                    ))
+                };
+                copy_bytes(inout b, x, storage, wrapping_u32(size));
+                self.def_local(inout b, local, storage);
+            } else if local != NO_LOCAL {
                 self.def_local(inout b, local, x);
             }
             ins_iconst(inout b, ty_i64(), 0)
@@ -5021,6 +5091,21 @@ impl Body {
                 let ok = self.params.try_set(i, p.id);
             }
         }
+        // `seq_drop_slots`, after the block parameters: each struct slot's
+        // own zeroed storage (`DROP_SLOTS_FIELDS`).
+        let mut at: u64 = 0;
+        loop {
+            if at >= self.field_slots.len() {
+                break;
+            }
+            let storage_at = wrapping_add(at, FIELD_SLOT_STORAGE);
+            if at64(in self.field_slots, storage_at) == widen_u64(invalid()) {
+                let size = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_SIZE));
+                let storage = alloc(inout b, in m, wrapping_u32(size));
+                let _ = self.field_slots.try_set(storage_at, widen_u64(storage.id));
+            }
+            at = wrapping_add(at, FIELD_SLOT_WORDS);
+        }
         // The lowering order.
         let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut seal: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -5965,6 +6050,8 @@ pub fn emit_body_words(
         entry_reads: ChunkSeq::new[u32](),
         invariant: ChunkSeq::new[u32](),
         drops: ChunkSeq::new[u64](),
+        field_slots: ChunkSeq::new[u64](),
+        field_trees: ChunkSeq::new[u64](),
         runtime: ChunkSeq::new[u64](),
         fused: ChunkSeq::new[u64](),
         views: ChunkSeq::new[u64](),
@@ -6015,6 +6102,17 @@ pub fn emit_body_words(
         s.kinds.push(kind_word & KIND_MASK);
         if (kind_word & DROP_SLOT) != 0 {
             s.drops.push(k);
+        }
+        if (kind_word & FIELDS_SLOT) != 0 {
+            s.field_slots.push(k);
+            s.field_slots.push(w.next());
+            let n = w.next();
+            s.field_slots.push(s.field_trees.len());
+            s.field_slots.push(n);
+            s.field_slots.push(widen_u64(invalid()));
+            for _ in 0..n {
+                s.field_trees.push(w.next());
+            }
         }
         let mut address = invalid();
         // A local a handler names keeps its slot on the optimize path too
