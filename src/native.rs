@@ -4421,11 +4421,11 @@ impl<M: Module> Codegen<'_, '_, M> {
             });
         // A struct or enum result written through the result pointer
         // (#2654): the caller passes storage that needs no zeroing on the
-        // optimize path when it is plain data (`aggregates::plain_data`),
-        // and zeroed storage when it owns a sequence, string or handle
-        // (#2909, `ZEROED_CALL`).
+        // optimize path (`aggregates::plain_data`).
         // A `fail_only` callee (#2873) takes the storage first and its
         // failure record last.
+        // A result that is not plain data (#2962) takes zeroed storage
+        // (`ZEROED_CALL`), as `call_function_into` allocates it.
         let sret_result = self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate());

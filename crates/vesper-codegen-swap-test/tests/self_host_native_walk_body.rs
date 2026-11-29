@@ -4203,6 +4203,95 @@ fn vesper_bodies_sharing_a_symbol_match() {
     });
 }
 
+/// @vesper-std/env's `arguments` (#2962): `function` returns an `Option`
+/// of a no-argument callback found through a shared `dlsym`-like symbol,
+/// and its callers match on it and call through the bound pointer, then
+/// hand the result to a plain call.
+const CALLBACK_CALLERS_VSYS: &str = r#"sys library Env (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "env", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    callback AddressFn() -> ForeignVal[u64];
+    fn env_find(handle: u64, nocapture in name: CStr) -> ForeignVal[u64];
+    #[link_name = "env_find"]
+    fn env_find_function(handle: u64, nocapture in name: CStr) -> ForeignVal[Option[AddressFn]];
+}
+"#;
+
+const CALLBACK_CALLERS_SOURCE: &str = "
+fn word(address: u64, size: u64) -> u64 {
+    if address == 0 {
+        return 0;
+    }
+    wrapping_add(address, size)
+}
+fn function(in name: Str) -> Option[AddressFn] eff [Ffi[Env]] {
+    match Env::env_find_function(0, in name.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => Option::None,
+    }
+}
+fn variable(in name: Str) -> u64 eff [Ffi[Env]] {
+    match Env::env_find(0, in name.as_bytes()) {
+        Result::Ok(a) => a,
+        Result::Err(_) => 0,
+    }
+}
+fn arguments() -> (u64, u64) eff [Ffi[Env]] {
+    match function(in \"argv\") {
+        Option::Some(argv) => {
+            let argc = match function(in \"argc\") {
+                Option::Some(f) => word(Env::AddressFn(f), 4),
+                Option::None => 0,
+            };
+            (argc, word(Env::AddressFn(argv), 8))
+        }
+        Option::None => {
+            let top = word(variable(in \"top\"), 8);
+            if top == 0 {
+                return (0, 0);
+            }
+            (word(top, 8), wrapping_add(top, 8))
+        }
+    }
+}
+fn environment() -> u64 eff [Ffi[Env]] {
+    match function(in \"environ\") {
+        Option::Some(f) => word(Env::AddressFn(f), 8),
+        Option::None => word(variable(in \"environ\"), 8),
+    }
+}
+fn main() -> u64 eff [Ffi[Env]] {
+    let (argc, argv) = arguments();
+    wrapping_add(wrapping_add(argc, argv), environment())
+}
+";
+
+/// `word`, `function`, `variable`, `arguments`, `environment` and `main`
+/// at both optimizer settings.
+const MIN_CALLBACK_CALLER_BODIES: u64 = 12;
+
+#[test]
+fn vesper_callback_callers_match() {
+    big_stack(|| {
+        let (total, emitted) = foreign_bodies(
+            CALLBACK_CALLERS_VSYS,
+            CALLBACK_CALLERS_SOURCE,
+            "callback_callers",
+        );
+        eprintln!(
+            "callback caller bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_CALLBACK_CALLER_BODIES,
+            "only {emitted} callback-caller bodies came from Vesper (expected >= {MIN_CALLBACK_CALLER_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// An entry for `fnptrs.ves` that reaches each of its functions.
 const FNPTRS_MAIN: &str = "
 fn main() -> u64 eff [Ffi[Ops]] {
@@ -6049,7 +6138,10 @@ fn vesper_inout_lends_match() {
 /// and a call whose result is the caller's own result (`home_pair`).
 /// A `ChunkSeq` local or parameter lent `inout` (`grow_on`, `grow_local`)
 /// is lent its handle word's address, as a scalar local is. A scalar
-/// handed on `sink` (`eat_on`) is passed as an `in` one is.
+/// handed on `sink` (`eat_on`) is passed as an `in` one is. A struct that
+/// holds a sequence (`make_bin`) is written to zeroed storage
+/// (`ZEROED_CALL`), its result home (`wrap_bin`) or its field home
+/// (`hold`).
 const INOUT_RESULTS: &str = "
 copy struct Pair {
     a: u64,
@@ -6146,8 +6238,35 @@ fn eat_on(n: u64) -> u64 {
     let w = eat(sink v, 2);
     wrapping_add(w, eat(sink n, 1))
 }
+struct Bin {
+    items: ChunkSeq[u64],
+    n: u64
+}
+struct Holder {
+    bin: Bin,
+    k: u64
+}
+fn make_bin(n: u64) -> Bin {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(n);
+    items.push(wrapping_add(n, 1));
+    Bin { items: items, n: n }
+}
+fn wrap_bin(n: u64) -> Bin {
+    make_bin(wrapping_mul(n, 2))
+}
+fn hold(n: u64) -> Holder {
+    Holder { bin: make_bin(n), k: 3 }
+}
+fn bin_sum(n: u64) -> u64 {
+    let b = make_bin(n);
+    let w = wrap_bin(n);
+    let h = hold(n);
+    wrapping_add(wrapping_add(b.n, b.items.len()), wrapping_add(w.n, wrapping_add(h.k, h.bin.n)))
+}
 fn main() -> u64 {
-    wrapping_add(wrapping_add(use_all(6), use_all(1)), wrapping_add(grow_local(3), eat_on(4)))
+    let s = wrapping_add(grow_local(3), wrapping_add(eat_on(4), bin_sum(5)));
+    wrapping_add(wrapping_add(use_all(6), use_all(1)), s)
 }
 ";
 
@@ -6175,12 +6294,98 @@ fn vesper_inout_result_calls_match() {
     });
 }
 
+/// A `Fail::raise` whose `Never` result stands in a struct-typed `if`
+/// (#2962, prism's `decoder_core_new`): one branch raises, the other
+/// builds the struct, which holds sequences and is returned through the
+/// result pointer.
+const RAISE_PRODUCT: &str = "
+copy enum Error {
+    InvalidLimits,
+    Other
+}
+copy struct Limits {
+    head: u64,
+    body: u64,
+    most: u64
+}
+struct Head {
+    method: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    length: u64,
+    close: bool
+}
+struct Core {
+    limits: Limits,
+    scan: u64,
+    ended: bool,
+    head: Head
+}
+fn empty_head() -> Head {
+    Head { method: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64](), length: 0, close: false }
+}
+fn core_new(limits: Limits) -> Core eff [Fail[Error]] {
+    let sum = wrapping_add(limits.head, limits.body);
+    if limits.head < 4 || sum < limits.head || sum > limits.most {
+        Fail::raise(Error::InvalidLimits)
+    } else {
+        Core { limits: limits, scan: 0, ended: false, head: empty_head() }
+    }
+}
+fn scan_of(limits: Limits) -> u64 eff [Fail[Error]] {
+    let c = core_new(limits);
+    wrapping_add(c.scan, c.head.length)
+}
+fn main() -> u64 {
+    let good = handle Fail[Error] in {
+        scan_of(Limits { head: 8, body: 8, most: 64 })
+    } with {
+        return v => v,
+        raise(_e, _) => 7,
+    };
+    let bad = handle Fail[Error] in {
+        scan_of(Limits { head: 1, body: 8, most: 64 })
+    } with {
+        return v => v,
+        raise(_e, _) => 7,
+    };
+    wrapping_add(good, bad)
+}
+";
+
+/// `core_new` and `empty_head` at both optimizer settings.
+const MIN_RAISE_PRODUCT_EMITTED: u64 = 4;
+
+#[test]
+fn vesper_raise_in_struct_results_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(RAISE_PRODUCT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("raise_product", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "raise_product: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_RAISE_PRODUCT_EMITTED,
+            "only {emitted} raise-in-struct functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The emissions from Vesper `INOUT_RESULTS` must reach over both builds:
-/// 48, against 34 with none of these calls planned. `use_all`,
+/// 58, against 34 with none of these calls planned (before `bin_sum`'s
+/// functions, which bring 54 without `ZEROED_CALL`). `use_all`,
 /// `home_pair` and `home_quad` plan their result calls, `grow_on` and
-/// `grow_local` lend their `ChunkSeq` locals, and `eat_on` hands its
-/// scalars on `sink`.
-const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 48;
+/// `grow_local` lend their `ChunkSeq` locals, `eat_on` hands its scalars
+/// on `sink`, and `wrap_bin`, `hold` and `bin_sum` call `make_bin`.
+const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 58;
 
 /// `push` on a `ChunkSeq` field of an `inout` struct (`self.body.push(n)`,
 /// as the checks module's `Checks::fields` pushes, #2653), and on one of
