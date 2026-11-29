@@ -1,5 +1,6 @@
 use self::proto_lexer::{tokenize, ProtoToken, ProtoTokenKind};
-use self::proto_numbers::{parse_field_number};
+use self::{PROTO_MAX_FIELD_NUMBER};
+use self::proto_numbers::{parse_field_number, parse_unsigned};
 
 // A narrow message syntax reader. Unrecognized declarations are rejected, not
 // skipped; the spans remain byte offsets into the caller's source buffer.
@@ -16,6 +17,12 @@ pub struct Message {
     pub name_start: u64,
     pub name_end: u64,
     pub fields: ChunkSeq[Field],
+    pub reserved_numbers: ChunkSeq[ReservedRange],
+}
+
+pub copy struct ReservedRange {
+    pub first: u64,
+    pub last: u64,
 }
 
 pub copy enum Syntax {
@@ -82,6 +89,73 @@ fn token_is(
     match at(in tokens, index) {
         Option::Some(token) => text_is(in source, token, in word),
         Option::None => false,
+    }
+}
+
+// Numeric reservations may include the implementation-reserved tag range;
+// unlike actual field numbers, range endpoints need only be in 1..=max.
+fn reserved_number(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken], pos: u64) -> Option[u64] {
+    let token = match at(in tokens, pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !is_number(token) {
+        return Option::None;
+    }
+    match parse_unsigned(in source[token.start..token.end]) {
+        Option::Some(value) => if value > 0 && value <= PROTO_MAX_FIELD_NUMBER {
+            Option::Some(value)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Parse `reserved 1, 4 to 7, 9 to max;`. Named reservations need string
+// escape resolution and remain rejected until that resolution is implemented.
+fn reserved_ranges(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    start: u64,
+    inout ranges: ChunkSeq[ReservedRange]
+) -> Option[u64] {
+    let mut pos = start;
+    loop {
+        let first = match reserved_number(in source, in tokens, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        pos = wrapping_add(pos, 1);
+        let mut last = first;
+        if token_is(in source, in tokens, pos, in "to".as_bytes()) {
+            pos = wrapping_add(pos, 1);
+            last = if token_is(in source, in tokens, pos, in "max".as_bytes()) {
+                PROTO_MAX_FIELD_NUMBER
+            } else {
+                match reserved_number(in source, in tokens, pos) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                }
+            };
+            pos = wrapping_add(pos, 1);
+        }
+        if first > last {
+            return Option::None;
+        }
+        for prior in ranges.as_slice() {
+            if first <= prior.last && prior.first <= last {
+                return Option::None;
+            }
+        }
+        ranges.push(ReservedRange { first: first, last: last });
+        if token_is(in source, in tokens, pos, in ";".as_bytes()) {
+            return Option::Some(wrapping_add(pos, 1));
+        }
+        if !token_is(in source, in tokens, pos, in ",".as_bytes()) {
+            return Option::None;
+        }
+        pos = wrapping_add(pos, 1);
     }
 }
 
@@ -189,6 +263,7 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
     let equals_text = "=";
     let semi_text = ";";
     let mut fields = ChunkSeq::new[Field]();
+    let mut reserved_numbers = ChunkSeq::new[ReservedRange]();
     let mut pos: u64 = wrapping_add(start, 3);
     loop {
         let first = match at(in tokens, pos) {
@@ -200,6 +275,18 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
                 return Option::None;
             }
             break;
+        }
+        if text_is(in source, first, in "reserved".as_bytes()) {
+            pos = match reserved_ranges(
+                in source,
+                in tokens,
+                wrapping_add(pos, 1),
+                inout reserved_numbers
+            ) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            continue;
         }
         let repeated = text_is(in source, first, in "repeated".as_bytes());
         let optional = text_is(in source, first, in "optional".as_bytes());
@@ -269,10 +356,50 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
         });
         pos = wrapping_add(pos, 5);
     }
-    Option::Some(Message { name_start: name.start, name_end: name.end, fields: fields })
+    for field in fields.as_slice() {
+        for range in reserved_numbers.as_slice() {
+            if field.number >= range.first && field.number <= range.last {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(Message {
+        name_start: name.start,
+        name_end: name.end,
+        fields: fields,
+        reserved_numbers: reserved_numbers
+    })
 }
 
 test {
+    fn test_reserved_numeric_ranges() -> bool {
+        let input = "message M { reserved 2, 4 to 7, 19000 to 19999, 20000 to max; bool a = 1; }";
+        let message = match parse_message(in input.as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let last = match message.reserved_numbers.try_get(3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        message.reserved_numbers.len() == 4
+            && last.first == 20000
+            && last.last == PROTO_MAX_FIELD_NUMBER
+    }
+
+    fn test_rejects_reserved_reuse_and_bad_ranges() -> bool {
+        let before = "message M { reserved 2 to 4; bool a = 3; }";
+        let after = "message M { bool a = 3; reserved 2 to 4; }";
+        let overlap = "message M { reserved 2 to 4; reserved 4 to 8; }";
+        let reverse = "message M { reserved 8 to 2; }";
+        let names = "message M { reserved \"old_name\"; }";
+        parse_message(in before.as_bytes()) == Option::None
+            && parse_message(in after.as_bytes()) == Option::None
+            && parse_message(in overlap.as_bytes()) == Option::None
+            && parse_message(in reverse.as_bytes()) == Option::None
+            && parse_message(in names.as_bytes()) == Option::None
+    }
+
     fn test_optional_labels_and_dialect_restrictions() -> bool {
         let proto2 = "syntax = \"proto2\"; message M { optional uint64 id = 1; repeated bool b = 2; }";
         let proto3 = "syntax = \"proto3\"; message M { optional uint64 id = 1; bool b = 2; }";
