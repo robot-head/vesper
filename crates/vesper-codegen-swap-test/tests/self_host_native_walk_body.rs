@@ -6925,6 +6925,23 @@ struct Input {
     q: Q,
     tag: u64,
 }
+struct Pair {
+    a: u64,
+    b: u32,
+}
+struct Rows {
+    rows: ChunkSeq[Pair],
+    n: u64,
+}
+fn rows_new(n: u64) -> Rows {
+    let mut rows: ChunkSeq[Pair] = ChunkSeq::new[Pair]();
+    rows.push(Pair { a: n, b: 1 });
+    Rows { rows: rows, n: n }
+}
+fn rows_n(n: u64) -> u64 {
+    let r = rows_new(n);
+    wrapping_add(r.n, r.rows.len())
+}
 fn q_new(class: u64) -> Q {
     let mut issues: ChunkSeq[u64] = ChunkSeq::new[u64]();
     issues.push(class);
@@ -6984,6 +7001,32 @@ fn early(n: u64) -> u64 {
     }
     q.class
 }
+enum Slot {
+    Empty,
+    Full(ChunkSeq[u64]),
+}
+struct Held {
+    slot: Slot,
+    n: u64,
+}
+fn held(n: u64) -> Held {
+    Held { slot: Slot::Empty, n: n }
+}
+fn held_n(n: u64) -> u64 {
+    let h = held(n);
+    h.n
+}
+fn moved(n: u64) -> Q {
+    let q = q_new(n);
+    q
+}
+fn eat(q: Q) -> u64 {
+    q.class
+}
+fn eaten(n: u64) -> u64 {
+    let q = q_new(n);
+    eat(q)
+}
 fn class_of(class: u64) -> u64 {
     let q = q_new(class);
     q.class
@@ -6994,7 +7037,10 @@ fn classify(class: u64) -> u64 {
 }
 fn main() -> i64 {
     let q = compare(2);
-    let c = wrapping_add(wrapping_add(classify(4), class_of(5)), wrapping_add(wrapping_add(grown(2), named(3)), wrapping_add(looped(4), wrapping_add(early(2), early(5)))));
+    let c0 = wrapping_add(wrapping_add(classify(4), class_of(5)), wrapping_add(grown(2), named(3)));
+    let c1 = wrapping_add(wrapping_add(looped(4), early(2)), wrapping_add(early(5), held_n(6)));
+    let c2 = wrapping_add(wrapping_add(eaten(2), moved(3).class), rows_n(4));
+    let c = wrapping_add(c0, wrapping_add(c1, c2));
     let i = input_new();
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     text.push(5);
@@ -7035,7 +7081,7 @@ fn vesper_owned_result_calls_match() {
 
 /// `OWNED_RESULT_CALLS`' functions emitted from Vesper, both settings,
 /// both comparisons of a JIT-running host.
-const MIN_OWNED_RESULT_EMITTED: u64 = 32;
+const MIN_OWNED_RESULT_EMITTED: u64 = 38;
 
 /// `ChunkSeq::clear` of one-word elements (#2653): of an `inout`
 /// parameter, as forge's `delimiters` clears its stack, and of a local.
