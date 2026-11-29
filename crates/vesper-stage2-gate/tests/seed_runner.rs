@@ -203,6 +203,11 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 "fn main() -> i64 { region r { 42 } }",
                 Some(42),
             ),
+            (
+                "region-named-capacity",
+                "fn main() -> i64 { region r(cap = 16) { 42 } }",
+                Some(42),
+            ),
         ]
         .into_iter()
         .enumerate()
