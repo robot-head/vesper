@@ -18,6 +18,18 @@ pub struct Message {
     pub fields: ChunkSeq[Field],
 }
 
+pub copy enum Syntax {
+    Fragment,
+    Proto2,
+    Proto3,
+    Editions,
+}
+
+copy struct Header {
+    start: u64,
+    syntax: Syntax,
+}
+
 fn text_is(in source: Slice[u8], token: ProtoToken, in expected: Slice[u8]) -> bool {
     source[token.start..token.end].eq(in expected)
 }
@@ -75,8 +87,9 @@ fn token_is(
 
 // Accept a supported edition or syntax directive, followed by an optional
 // dotted package. Unsupported directives must not be skipped.
-fn message_start(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken]) -> Option[u64] {
+fn message_start(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken]) -> Option[Header] {
     let mut pos: u64 = 0;
+    let mut dialect = Syntax::Fragment;
     let edition = token_is(in source, in tokens, pos, in "edition".as_bytes());
     let syntax = token_is(in source, in tokens, pos, in "syntax".as_bytes());
     if edition || syntax {
@@ -98,6 +111,15 @@ fn message_start(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken]) -> Optio
         if !valid_edition && !valid_syntax {
             return Option::None;
         }
+        dialect = if edition {
+            Syntax::Editions
+        } else if token_is(in source, in tokens, 2, in "\"proto2\"".as_bytes())
+            || token_is(in source, in tokens, 2, in "'proto2'".as_bytes())
+        {
+            Syntax::Proto2
+        } else {
+            Syntax::Proto3
+        };
         pos = 4;
     }
     if token_is(in source, in tokens, pos, in "package".as_bytes()) {
@@ -121,7 +143,7 @@ fn message_start(in source: Slice[u8], in tokens: ChunkSeq[ProtoToken]) -> Optio
             pos = wrapping_add(pos, 1);
         }
     }
-    Option::Some(pos)
+    Option::Some(Header { start: pos, syntax: dialect })
 }
 
 // Parses one complete message containing unqualified scalar fields. A
@@ -135,10 +157,11 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
     if tokens.len() < 4 {
         return Option::None;
     }
-    let start = match message_start(in source, in tokens) {
+    let header = match message_start(in source, in tokens) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    let start = header.start;
     let keyword = match at(in tokens, start) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -179,7 +202,19 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
             break;
         }
         let repeated = text_is(in source, first, in "repeated".as_bytes());
-        if repeated {
+        let optional = text_is(in source, first, in "optional".as_bytes());
+        match header.syntax {
+            Syntax::Proto2 => if !repeated && !optional {
+                return Option::None;
+            },
+            Syntax::Editions => if optional {
+                return Option::None;
+            },
+            _ => {},
+        }
+        // Required fields need additional initialization checks and are not
+        // accepted by this subset until those semantics are implemented.
+        if repeated || optional {
             pos = wrapping_add(pos, 1);
         }
         let field_type = match at(in tokens, pos) {
@@ -238,6 +273,27 @@ pub fn parse_message(in source: Slice[u8]) -> Option[Message] {
 }
 
 test {
+    fn test_optional_labels_and_dialect_restrictions() -> bool {
+        let proto2 = "syntax = \"proto2\"; message M { optional uint64 id = 1; repeated bool b = 2; }";
+        let proto3 = "syntax = \"proto3\"; message M { optional uint64 id = 1; bool b = 2; }";
+        let edition = "edition = \"2023\"; message M { optional uint64 id = 1; }";
+        let missing = "syntax = \"proto2\"; message M { uint64 id = 1; }";
+        let required = "syntax = \"proto2\"; message M { required uint64 id = 1; }";
+        let message = match parse_message(in proto2.as_bytes()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match message.fields.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        !field.repeated
+            && parse_message(in proto3.as_bytes()) != Option::None
+            && parse_message(in edition.as_bytes()) == Option::None
+            && parse_message(in missing.as_bytes()) == Option::None
+            && parse_message(in required.as_bytes()) == Option::None
+    }
+
     fn test_repeated_field_preserves_cardinality() -> bool {
         let source = "message M { repeated uint64 items = 1; bool ready = 2; }";
         match parse_message(in source.as_bytes()) {
