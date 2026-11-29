@@ -148,6 +148,7 @@ pub(crate) struct Lowerer<'a> {
     pub funcs: BTreeMap<String, u32>,
     pub heap: u32,
     pub abort: u32,
+    may_abort: bool,
     /// The suspension record a [`HandlerMode::Cps`] clause prefix leaves
     /// when it resumes (0 otherwise).
     pub cps: u32,
@@ -370,6 +371,13 @@ impl<'a> Lowerer<'a> {
         } else {
             None
         };
+        // Only aborting clauses and portable CPS dispatch can set the
+        // initially zero abort global to a nonzero frame address.
+        let may_abort = plan
+            .handlers
+            .iter()
+            .flat_map(|h| &h.ops)
+            .any(|clause| matches!(clause.mode, HandlerMode::Abort | HandlerMode::Cps));
         Ok(Self {
             world,
             program,
@@ -378,6 +386,7 @@ impl<'a> Lowerer<'a> {
             funcs: BTreeMap::new(),
             heap,
             abort,
+            may_abort,
             cps,
             tail_mark,
             env,
@@ -1388,7 +1397,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(text.as_bytes());
-        let at = self.b.data(&bytes);
+        let at = self.b.packed_data(&bytes);
         self.strings.insert(text.to_owned(), at);
         at
     }
@@ -2607,6 +2616,9 @@ impl<'l, 'a> Emit<'l, 'a> {
     }
     /// `if abort { return 0 }`.
     fn abort_check(&mut self) {
+        if !self.l.may_abort {
+            return;
+        }
         self.code.extend([
             I::GlobalGet(self.l.abort),
             I::I64Const(0),

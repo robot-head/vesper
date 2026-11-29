@@ -86,6 +86,9 @@ thread_local! {
     static EMITTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The names of the functions emitted from Vesper on this thread.
     static EMITTED_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The names of the functions emitted from Vesper on this thread's
+    /// optimize path.
+    static EMITTED_OPTIMIZED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Whether this thread's plans read the pool rows Stage 2 makes
     /// (`ir_words::program_input_made`) instead of the walk's.
     static MADE_POOLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -224,6 +227,9 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
             EMITTED.fetch_add(1, Ordering::Relaxed);
             EMITTED_HERE.with(|n| n.set(n.get() + 1));
             EMITTED_NAMES.with(|n| n.borrow_mut().push(function.to_string()));
+            if lent.optimize {
+                EMITTED_OPTIMIZED.with(|n| n.borrow_mut().push(function.to_string()));
+            }
             if instance.is_some() {
                 INSTANCES.fetch_add(1, Ordering::Relaxed);
             }
@@ -7089,6 +7095,116 @@ fn vesper_copy_within_matches() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_COPY_WITHIN_EMITTED: u64 = 8;
 
+/// Fixed-width writes (#2653): warp's `vi_put` (`try_write_u16_be` to
+/// `try_write_u64_be` into a slice lent `inout`, their fit unused) and
+/// `w_u64`, checked little- and big-endian writes raising
+/// `IndexOutOfBounds` when the width does not fit, a total write's fit
+/// used, a `ChunkSeq` receiver and a field receiver.
+const WIDE_WRITE: &str = "
+copy struct Frame {
+    data: ChunkSeq[u8],
+    n: u64,
+}
+
+fn vi_put(value: u64, len: u64, inout out: Slice[u8], at: u64) {
+    if len == 1 {
+        out.try_set(at, wrapping_u8(value));
+    } else if len == 2 {
+        out.try_write_u16_be(at, wrapping_u16(value | 16384));
+    } else if len == 4 {
+        out.try_write_u32_be(at, wrapping_u32(value | 2147483648));
+    } else {
+        out.try_write_u64_be(at, value | 13835058055282163712);
+    }
+}
+
+fn w_u64(inout out: Slice[u8], at: u64, v: u64) -> u64 {
+    let _w = out.try_write_u64_be(at, v);
+    wrapping_add(at, 8)
+}
+
+fn put_le(inout out: Slice[u8], at: u64, v: u32) eff [Fail[RuntimeError]] {
+    out.write_u32_le(at, v);
+    out.write_u16_be(wrapping_add(at, 4), wrapping_u16(v));
+}
+
+fn fits(inout out: Slice[u8], at: u64) -> bool {
+    out.try_write_u64_le(at, 77)
+}
+
+fn stamp(inout f: Frame, v: u64) eff [Fail[RuntimeError]] {
+    f.data.write_u64_be(0, v);
+    let _t = f.data.try_write_u16_le(8, wrapping_u16(v));
+}
+
+fn writes() -> u64 eff [Fail[RuntimeError]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(24, 0);
+    vi_put(5, 1, inout bytes.as_slice_mut(), 0);
+    vi_put(300, 2, inout bytes.as_slice_mut(), 1);
+    vi_put(70000, 4, inout bytes.as_slice_mut(), 3);
+    vi_put(1 << 40, 8, inout bytes.as_slice_mut(), 7);
+    let at = w_u64(inout bytes.as_slice_mut(), 15, 99);
+    put_le(inout bytes.as_slice_mut(), 2, 4096);
+    bytes.write_u16_le(0, 513);
+    let ok = fits(inout bytes.as_slice_mut(), 16);
+    let no = fits(inout bytes.as_slice_mut(), 20);
+    let mut f = Frame { data: bytes, n: 0 };
+    stamp(inout f, 1234567);
+    let mut t: u64 = 0;
+    if ok {
+        t = wrapping_add(t, 1);
+    }
+    if no {
+        t = wrapping_add(t, 2);
+    }
+    put_le(inout f.data.as_slice_mut(), 22, 1);
+    wrapping_add(wrapping_add(t, at), f.data.len())
+}
+
+fn main() -> i64 {
+    let s = handle Fail[RuntimeError] in { writes() } with { return v => v, raise(e, k) => 4141, };
+    wrapping_i64(s)
+}
+";
+
+#[test]
+fn vesper_wide_write_matches() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(WIDE_WRITE);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("wide_write", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "wide_write (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_WIDE_WRITE_EMITTED / 2
+            } else {
+                MIN_WIDE_WRITE_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} wide_write functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `WIDE_WRITE`'s functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_WIDE_WRITE_EMITTED: u64 = 20;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows
@@ -8261,6 +8377,94 @@ fn vesper_sequence_arguments_match() {
             assert!(
                 names.iter().any(|f| f == caller),
                 "`{caller}` was not emitted from Vesper: {names:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Loop preheader hoists (#3132): `bounds_hoist::header_hoists` reads a
+/// local slice or sequence and its header words once at the end of the
+/// block that enters the loop (`seq_hoist_header`), and the loop's
+/// accesses reuse the words. `scan` is diagnostics `check_name`'s shape,
+/// a byte loop over a local `as_bytes` view; `total` loops over a local
+/// sequence.
+const PREHEADER_HOISTS: &str = "
+fn byte(in t: Slice[u8], i: u64) -> u8 {
+    match t.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+fn scan(in name: Str) -> u64 {
+    let n = name.len();
+    let b = name.as_bytes();
+    let mut s: u64 = 0;
+    for i in 0..n {
+        let x = byte(in b, i);
+        if x < 32 {
+            s = wrapping_add(s, 1);
+        }
+    }
+    s
+}
+fn total(k: u64) -> u64 {
+    let mut v: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    v.push(k);
+    v.push(wrapping_add(k, 3));
+    let mut s: u64 = 0;
+    for i in 0..v.len() {
+        match v.try_get(i) {
+            Option::Some(x) => { s = wrapping_add(s, x); }
+            Option::None => {}
+        }
+    }
+    s
+}
+struct Pool {
+    items: ChunkSeq[u64],
+    hits: u64,
+}
+fn count_over(in p: Pool, k: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..p.items.len() {
+        match p.items.try_get(i) {
+            Option::Some(x) => {
+                if x > k {
+                    n = wrapping_add(n, 1);
+                }
+            }
+            Option::None => {}
+        }
+    }
+    n
+}
+fn main() -> u64 {
+    wrapping_add(wrapping_add(scan(\"a\\tb\"), total(4)), count_over(in Pool { items: ChunkSeq::new[u64](), hits: 0 }, 1))
+}
+";
+
+/// The `PREHEADER_HOISTS` functions that must come from Vesper on the
+/// optimize path, whose loops read their headers in a preheader.
+const PREHEADER_HOIST_FUNCTIONS: [&str; 3] = ["scan", "total", "count_over"];
+
+#[test]
+fn vesper_preheader_hoists_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PREHEADER_HOISTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let total = both("preheader_hoists", &checked.world, true);
+        let names = EMITTED_OPTIMIZED.with(|n| n.take());
+        eprintln!("preheader_hoists: {}; emitted {names:?}", total.summary());
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        for function in PREHEADER_HOIST_FUNCTIONS {
+            assert!(
+                names.iter().any(|f| f == function),
+                "`{function}` was not emitted from Vesper: {names:?}"
             );
         }
         assert!(total.is_clean(), "{}", total.summary());
