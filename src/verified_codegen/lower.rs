@@ -596,6 +596,7 @@ pub fn plan_with(
                             .cloned()
                             .collect();
                         inner.push(block_label);
+                        inner.push(format!("$cap{}", i.span.start));
                         enqueue(&body, Some(inner), &mut queue);
                         calls.push(body);
                         continue;
@@ -1722,15 +1723,14 @@ impl FnLower<'_> {
         self.call_opening(n, args, dst, catch, None)
     }
 
-    /// [`Self::call`], where `opening = (label, header)` is a region block
-    /// being opened: its capability resolves to `header`.
+    /// [`Self::call`], where both labels of an opening region resolve to its header.
     fn call_opening(
         &mut self,
         n: usize,
         args: &[(Slot, u32, Option<Slot>)],
         dst: Slot,
         catch: Option<(u64, Label)>,
-        opening: Option<(&str, Slot)>,
+        opening: Option<(&str, &str, Slot)>,
     ) -> Result<(), VerifiedError> {
         let caps = self.plan.functions[n].caps.clone();
         let cap_slots = self.cap_arguments(&caps, opening)?;
@@ -1994,16 +1994,16 @@ impl FnLower<'_> {
     // --- end Milestone 7 ---
 
     /// Pointer words of the region capabilities `caps` for a call, from this
-    /// function's capabilities (`own` names a header slot that `label`
-    /// resolves to first: the block being opened).
+    /// function's capabilities, including the source and static labels of a
+    /// region being opened.
     fn cap_arguments(
         &self,
         caps: &[String],
-        own: Option<(&str, Slot)>,
+        own: Option<(&str, &str, Slot)>,
     ) -> Result<Vec<Slot>, VerifiedError> {
         caps.iter()
             .map(|c| match own {
-                Some((label, slot)) if label == c => Ok(slot),
+                Some((source, identity, slot)) if source == c || identity == c => Ok(slot),
                 _ => self.caps.get(c).copied().ok_or_else(|| {
                     self.err(
                         Unsupported::Effect,
@@ -2129,7 +2129,8 @@ impl FnLower<'_> {
             return Err(VerifiedError::Invalid(format!("result shape of {body}")));
         }
         self.open_regions.push(header);
-        self.call_opening(n, &args, dst, None, Some((label, header)))?;
+        let identity = format!("$cap{}", i.span.start);
+        self.call_opening(n, &args, dst, None, Some((label, &identity, header)))?;
         self.open_regions.pop();
         self.region_close(header)
     }

@@ -2259,6 +2259,7 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, v) if op == "*" => self.region_deref(v, env, e.span.clone()),
             ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
                 self.conversion_expr(op, conversion, v, env, e.span.clone())
             }
