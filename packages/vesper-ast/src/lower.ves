@@ -59,10 +59,10 @@ use @vesper/front::kinds::{
     k_byte_string, k_coalesce, k_require_some
 };
 use @vesper/front::words::{
-    w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_trait, w_tiled, w_wire, w_for, w_where,
-    w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
-    w_underscore, w_super, w_const, is_primitive_word, w_while, w_from_bits, is_float_kind_word,
-    w_alias
+    w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
+    w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
+    w_continue, w_underscore, w_super, w_const, is_primitive_word, w_while, w_from_bits,
+    is_float_kind_word, w_alias, w_derive, derive_bit
 };
 
 // Symbols the lowering writes itself.
@@ -98,6 +98,13 @@ pub copy struct EffectAlias {
     end: u32
 }
 
+copy struct ConditionalBinding {
+    name: u32,
+    temporary: u32,
+    start: u64,
+    end: u64
+}
+
 // The lowering state.
 pub struct L {
     // The front end's parse: tokens, CST events, `halted`.
@@ -112,6 +119,8 @@ pub struct L {
     // End of the last consumed token (`Parser::end`).
     last: u64,
     no_struct: bool,
+    conditional_pattern: bool,
+    conditional_bindings: ChunkSeq[ConditionalBinding],
     // `bound_values`: a live count per AST symbol and an undo trail.
     vals: ChunkSeq[u32],
     vals_trail: ChunkSeq[u32],
@@ -1053,7 +1062,7 @@ fn fields(inout l: L) -> u32 {
 }
 
 // `Parser::attr_paren_args`: a balanced `(...)` after `@test` or
-// `@test_case`.
+// `@test_case` or `@case`.
 fn attr_paren_args(inout l: L) {
     expect(inout l, k_l_paren());
     let mut depth: u64 = 1;
@@ -1072,7 +1081,11 @@ fn attr_paren_args(inout l: L) {
 
 // `Parser::test_attr`.
 fn test_attr(inout l: L) -> bool {
-    if at(in l, k_at()) && (at_word(in l, 1, w_test()) || at_word(in l, 1, w_test_case())) {
+    if at(in l, k_at())
+        && (at_word(in l, 1, w_test())
+            || at_word(in l, 1, w_test_case())
+            || at_word(in l, 1, w_case()))
+    {
         bump(inout l);
         bump(inout l);
         if at(in l, k_l_paren()) {
@@ -1082,6 +1095,33 @@ fn test_attr(inout l: L) -> bool {
     } else {
         false
     }
+}
+
+fn derive_attr(inout l: L, inout requests: ChunkSeq[u32], seen: u8) -> u8 {
+    bump(inout l);
+    bump(inout l);
+    expect(inout l, k_l_paren());
+    let mut traits = seen;
+    loop {
+        if at(in l, k_r_paren()) || at(in l, k_eof()) || l.p.halted {
+            break;
+        }
+        let bit = derive_bit(tword(in l, idx(in l, 0)));
+        if bit != 0 && traits & bit == 0 {
+            let start = cur_start(in l);
+            let name = upper(inout l);
+            let end = l.last;
+            requests.push(trait_ref_node(inout l, none(), name, 0, start, end));
+            traits = traits | bit;
+        } else {
+            bump(inout l);
+        }
+        if !eat(inout l, k_comma()) {
+            break;
+        }
+    }
+    expect(inout l, k_r_paren());
+    traits
 }
 
 // `Parser::at_test_block`: `test { ... }`.
@@ -1121,7 +1161,9 @@ fn pub_item_follows(in l: L) -> bool {
         || (nth(in l, 1) == k_at()
             && (at_word(in l, 2, w_fip())
                 || at_word(in l, 2, w_test())
-                || at_word(in l, 2, w_test_case())))
+                || at_word(in l, 2, w_test_case())
+                || at_word(in l, 2, w_case())
+                || at_word(in l, 2, w_derive())))
 }
 
 fn fip_attr(inout l: L) -> bool {
@@ -1249,6 +1291,8 @@ fn declaration(inout l: L) -> u32 {
     }
     let mut fip = false;
     let mut has_test_attr = false;
+    let mut derive_requests = ChunkSeq::new[u32]();
+    let mut seen: u8 = 0;
     let mut public = false;
     loop {
         if fip_attr(inout l) {
@@ -1257,6 +1301,10 @@ fn declaration(inout l: L) -> u32 {
         }
         if test_attr(inout l) {
             has_test_attr = true;
+            continue;
+        }
+        if at(in l, k_at()) && at_word(in l, 1, w_derive()) {
+            seen = derive_attr(inout l, inout derive_requests, seen);
             continue;
         }
         if !public && at_word(in l, 0, w_pub()) && pub_item_follows(in l) {
@@ -1336,6 +1384,9 @@ fn declaration(inout l: L) -> u32 {
             start: n32(start),
             end: n32(end)
         });
+        if derive_requests.len() != 0 {
+            request_derivations(inout l, name, gs, in derive_requests);
+        }
         item_node(inout l, 1, a.raw())
     } else if k == k_enum() {
         bump(inout l);
@@ -1527,6 +1578,41 @@ fn trait_ref_node(inout l: L, package: u32, name: u32, args: u32, start: u64, en
         end: n32(end)
     });
     i.raw()
+}
+
+fn request_derivations(inout l: L, name: u32, generics: u32, in requests: ChunkSeq[u32]) {
+    let mark = mark(in l);
+    for i in 0..list_len(in l.ast, generics) {
+        let id = list_at(in l.ast, generics, i);
+        let generic = l.ast
+            .generics
+            .get_or(idx_from_raw[GenericNode](id), GenericNode { name: 0, bound: 0, row: false });
+        let arg = named(inout l, generic.name, 0);
+        push(inout l, arg);
+    }
+    let args = list_from(inout l, mark);
+    let self_ty = named(inout l, name, args);
+    for i in 0..requests.len() {
+        let id = u32_at(in requests, i);
+        let trait_ref = l.ast.trait_refs.get_or(
+            idx_from_raw[TraitRefNode](id),
+            TraitRefNode { package: none(), name: 0, args: 0, start: 0, end: 0 }
+        );
+        let conformance = l.ast.confs.alloc(ConfNode {
+            model: none(),
+            public: false,
+            generics,
+            trait_ref: id,
+            self_ty,
+            wheres: 0,
+            assoc: 0,
+            methods: 0,
+            start: trait_ref.start,
+            end: trait_ref.end
+        });
+        let item = item_node(inout l, 6, conformance.raw());
+        l.extra.push(item);
+    }
 }
 
 // `Parser::function_header` and `Parser::function`: a FnNode index.
@@ -3090,9 +3176,9 @@ fn while_expr(inout l: L) -> u32 {
     let start = cur_start(in l);
     bump(inout l);
     let keyword_end = l.last;
-    let pat = condition_pattern(inout l);
+    let (pat, binding_start) = condition_pattern(inout l);
     let condition = restricted(inout l);
-    let body = condition_block(inout l, pat);
+    let body = condition_block(inout l, pat, binding_start);
     let end = l.last;
     let exit = mk(inout l, 20, start, keyword_end, none(), none(), none());
     let guard_start = espan_start(in l, condition);
@@ -3185,9 +3271,9 @@ fn if_expr(inout l: L) -> u32 {
     let start = cur_start(in l);
     expect(inout l, k_if());
     let keyword_end = l.last;
-    let pat = condition_pattern(inout l);
+    let (pat, binding_start) = condition_pattern(inout l);
     let condition = restricted(inout l);
-    let then = condition_block(inout l, pat);
+    let then = condition_block(inout l, pat, binding_start);
     let otherwise = if eat(inout l, k_else()) {
         if at(in l, k_if()) {
             if_expr(inout l)
@@ -3201,23 +3287,57 @@ fn if_expr(inout l: L) -> u32 {
     conditional(inout l, pat, condition, then, otherwise, (start, keyword_end), start, end)
 }
 
-fn condition_pattern(inout l: L) -> u32 {
-    if eat(inout l, k_let()) {
+fn condition_pattern(inout l: L) -> (u32, u64) {
+    let binding_start = l.conditional_bindings.len();
+    let pat = if eat(inout l, k_let()) {
+        let previous = l.conditional_pattern;
+        l.conditional_pattern = true;
         let pat = pattern(inout l);
+        l.conditional_pattern = previous;
         expect(inout l, k_eq());
         pat
     } else {
         none()
-    }
+    };
+    (pat, binding_start)
 }
 
-fn condition_block(inout l: L, pat: u32) -> u32 {
+fn condition_block(inout l: L, pat: u32, binding_start: u64) -> u32 {
     let outer = vals_mark(in l);
     if pat != none() {
         bind_pattern(inout l, pat);
     }
+    let binding_end = l.conditional_bindings.len();
+    for i in binding_start..binding_end {
+        match l.conditional_bindings.try_get(i) {
+            Option::Some(binding) => val_insert(inout l, binding.name),
+            Option::None => (),
+        };
+    }
     let body = block(inout l);
     vals_restore(inout l, outer);
+    if binding_start != binding_end {
+        let mut node = ex(in l, body);
+        let stmts = mark(in l);
+        for i in binding_start..binding_end {
+            let binding = match l.conditional_bindings.try_get(i) {
+                Option::Some(binding) => binding,
+                Option::None => continue,
+            };
+            let p = mkp(inout l, 2, binding.start, binding.end, binding.name, none(), none());
+            let v = mk(inout l, 2, binding.start, binding.end, binding.temporary, none(), none());
+            let ty = infer(inout l);
+            let s = let_stmt(inout l, p, ty, v, true);
+            push(inout l, s);
+        }
+        for i in 0..list_len(in l.ast, node.a) {
+            let s = list_at(in l.ast, node.a, i);
+            push(inout l, s);
+        }
+        node.a = list_from(inout l, stmts);
+        l.ast.exprs.set(idx_from_raw[ExprNode](body), node);
+        l.conditional_bindings.truncate(binding_start);
+    }
     body
 }
 
@@ -4247,6 +4367,27 @@ fn pattern(inout l: L) -> u32 {
         return mkp(inout l, 1, start, end, none(), none(), none());
     }
     let negative = eat(inout l, k_minus());
+    if !negative
+        && l.conditional_pattern
+        && at_word(in l, 0, w_mut())
+        && (nth(in l, 1) == k_lower() || contextual_name(nth(in l, 1)))
+    {
+        bump(inout l);
+        let binding_start = cur_start(in l);
+        let binding = lower(inout l);
+        let end = l.last;
+        l.buf.clear();
+        l.buf.push_str(in "$mut_pat_");
+        push_decimal(inout l.buf, binding_start);
+        let temporary = intern_buf(inout l);
+        l.conditional_bindings.push(ConditionalBinding {
+            name: binding,
+            temporary: temporary,
+            start: binding_start,
+            end: end
+        });
+        return mkp(inout l, 2, start, end, temporary, none(), none());
+    }
     let token_kind = kind(in l);
     let li = literal(inout l);
     if li != none() {
@@ -4514,6 +4655,8 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
         pos: 0,
         last: 0,
         no_struct: false,
+        conditional_pattern: false,
+        conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
@@ -4579,6 +4722,8 @@ fn lower_core_source(in source: Str, include_tests: bool) -> L {
         pos: 0,
         last: 0,
         no_struct: false,
+        conditional_pattern: false,
+        conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
@@ -4673,6 +4818,8 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         pos: 0,
         last: 0,
         no_struct: false,
+        conditional_pattern: false,
+        conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
         vals_trail: ChunkSeq::new[u32](),
         stk: ChunkSeq::new[u32](),
