@@ -198,6 +198,8 @@ const CORPUS_STACK_BYTES: usize = 256 << 20;
 /// (190 of 237), so a new decline shows up as a failure rather than as
 /// quietly lost coverage.
 const MATCH_FLOOR: usize = 190;
+/// How many differing files the corpus differential prints before it fails.
+const MAX_DISPLAYED_DIFFERENCES: usize = 12;
 
 fn reason(code: u64) -> &'static str {
     REASONS
@@ -286,7 +288,7 @@ fn fip_differential() {
     for (code, count) in &declined {
         eprintln!("  declined {count}: {} ({code})", reason(*code));
     }
-    for d in differ.iter().take(12) {
+    for d in differ.iter().take(MAX_DISPLAYED_DIFFERENCES) {
         eprintln!("  {d}");
     }
     assert!(differ.is_empty());
