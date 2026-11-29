@@ -268,4 +268,13 @@ pub fn word(in s: Slice[u64], i: u64) -> u64 {
     }
 }",
     ),
+    // The empty sequence header before anything defined the sequence
+    // runtime (#2909): the body defines it there, as the walk's
+    // `seq_empty_header` does in a hosted object.
+    (
+        "empty_seqs",
+        "pub fn empty_words() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}",
+    ),
 ];
