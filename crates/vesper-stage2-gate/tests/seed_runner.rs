@@ -292,6 +292,22 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 "fn main() -> i64 { region r { r.box(1, 2); 0 } }",
                 "E0790: region operation 'box' expects 1 argument, found 2",
             ),
+            (
+                "region-out-of-scope",
+                "fn main() -> i64 { let x = region r { 1 }; region q { r.box(1); 0 } }",
+                "E0201: unknown binding 'r'",
+            ),
+            (
+                "region-unhandled-call",
+                "fn f() -> i64 eff [r: Region] { r.get(r.box(1)) } fn main() -> i64 { f() }",
+                "E0401: unhandled effect 'Region' at 'r'",
+            ),
+            (
+                "region-argument-identity",
+                "fn read(b: RegionBox[r, i64]) -> i64 eff [r: Region] { r.get(b) }
+                 fn main() -> i64 { region a { region r { let x = a.box(1); read(x) } } }",
+                "E0792: expected RegionBox",
+            ),
         ] {
             let error = build(&a, &dir, name, src).expect_err("Stage 2 rejects the region program");
             assert!(error.contains(expected), "{name}: {error}");

@@ -1272,11 +1272,23 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
         return Option::None;
     }
     let label = wrapping_add(n32(receiver.a), 1);
+    let method = n32(ce.b);
     let effect = match effect_with_label(in tc.types, tc.sugar_handler_row, label) {
         Option::Some(effect) => effect,
         Option::None => match effect_with_label(in tc.types, tc.sugar_ambient_row, label) {
             Option::Some(effect) => effect,
-            Option::None => return Option::None,
+            Option::None => {
+                if find_effect_method(in a, tc.world.k.region, method).is_some() {
+                    note_region_form(
+                        inout tc,
+                        RegionProblem::RegionUnboundReceiver,
+                        n32(receiver.a),
+                        ce
+                    );
+                    return Option::Some(tc.infer_ty);
+                }
+                return Option::None;
+            },
         },
     };
     if effect.name != tc.world.k.region {
@@ -1286,7 +1298,6 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
         Option::Some(alias) => alias.name,
         Option::None => return Option::None,
     };
-    let method = n32(ce.b);
     let op = match find_effect_method(in a, effect.name, method) {
         Option::Some((_, op)) => op,
         Option::None => {
@@ -1681,6 +1692,59 @@ fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
     op.result
 }
 
+fn check_region_call_row(inout tc: Tc, row_id: u32, call: Ex) {
+    if !tc.region_active {
+        return;
+    }
+    let row = tc.types.row(row_id);
+    for i in 0..w(row.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        if effect.name == tc.world.k.region
+            && effect.label != 0
+            && effect_with_label(in tc.types, tc.region_aliases, effect.label).is_none()
+        {
+            note_region_form(
+                inout tc,
+                RegionProblem::RegionUnhandledCall,
+                wrapping_sub(effect.label, 1),
+                call
+            );
+            return;
+        }
+    }
+}
+
+fn region_handle_label(in tc: Tc, ty: u32) -> u32 {
+    let boxed = box_label(in tc.types, tc.world.k, ty);
+    if boxed != 0 {
+        boxed
+    } else {
+        watermark_label(in tc.types, tc.world.k, ty)
+    }
+}
+
+fn check_region_call_argument(inout tc: Tc, expected: u32, actual: u32, argument: Ex) {
+    if !tc.region_active || !tc.region_fault.is_none() {
+        return;
+    }
+    let actual_label = region_handle_label(in tc, actual);
+    if actual_label == 0 {
+        return;
+    }
+    let expected = region_annotation(inout tc, expected);
+    let expected_label = region_handle_label(in tc, expected);
+    if expected_label != 0 && expected_label != actual_label {
+        tc.region_fault = Option::Some(RegionFault {
+            problem: RegionProblem::RegionCallArgumentMismatch(expected),
+            name: 0,
+            ty: actual,
+            mode: TyMode::Copy,
+            start: argument.s0,
+            stop: argument.s1,
+        });
+    }
+}
+
 fn check_fn_call(
     inout tc: Tc,
     in a: Ast,
@@ -1691,6 +1755,7 @@ fn check_fn_call(
     expected: u32
 ) -> u32 {
     observe_region_call(inout tc, f.effects, false);
+    check_region_call_row(inout tc, f.effects, e);
     check_sugar_call_access(
         inout tc,
         in a,
@@ -1714,7 +1779,8 @@ fn check_fn_call(
             } else {
                 tc.infer_ty
             };
-            let _at = check_expr(inout tc, in a, av, pt);
+            let at = check_expr(inout tc, in a, av, pt);
+            check_region_call_argument(inout tc, pt, at, a.ex(av));
             constrain_literals(inout tc, in a, av, pt);
         }
         record_span(inout tc, ce.s0, ce.s1, f.result);
@@ -1764,6 +1830,7 @@ fn check_fn_call(
                         infer(inout tc.types, tc.world.k, pm.ty, at, in gnames, inout vars);
                     }
                     let target = substitute(inout tc.types, pm.ty, in vars);
+                    check_region_call_argument(inout tc, target, at, a.ex(av));
                     constrain_literals(inout tc, in a, av, target);
                 },
                 Option::None => {
