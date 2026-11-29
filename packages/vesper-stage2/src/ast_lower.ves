@@ -3,9 +3,9 @@
 
 use @vesper/ast::{
     ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, Lit as SurfLit, ParamNode, PatNode,
-    StmtNode, list_at, list_len, none as ast_none
+    StmtNode, list_at, list_len, none as ast_none, LIT_BYTE_STRING
 };
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, CHECKED_INDEX, CHECKED_INDEX_MUT, PATTERN_REST};
 use @vesper/check-data::types::{EffNode, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, u32_at, w};
 use @vesper/check-data::world::{Generic, World, set_by_symbol};
@@ -24,10 +24,40 @@ use self::traits::{MonoPlan, Rename, TraitInfo, find_rename, inst_vars, thunk_at
 
 const NONE64: u64 = 18446744073709551615;
 const NONE32: u32 = 4294967295;
+const PATTERN_FIELD_WORDS: u64 = 2;
 
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
+
+pub fn contains_byte_strings(in ast: IrAst) -> bool {
+    for i in 0..ast.exs.len() {
+        let expr = ast.ex(i);
+        if expr.kind == X_LITERAL && expr.a == Lit::ByteString {
+            return true;
+        }
+    }
+    for i in 0..ast.pts.len() {
+        let pat = ast.pt(i);
+        if pat.kind == Pat::Literal && pat.a == Lit::ByteString {
+            return true;
+        }
+    }
+    false
+}
+pub fn contains_pattern_rests(in ast: IrAst, in names: Names) -> bool {
+    for i in 0..ast.pts.len() {
+        let p = ast.pt(i);
+        if p.kind == Pat::Constructor && p.n != 0 {
+            let field = wrapping_add(p.b, wrapping_mul(wrapping_sub(p.n, 1), PATTERN_FIELD_WORDS));
+            if names.spells(n32(ast.px(field)), in PATTERN_REST.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 const X_STRUCT: u8 = 4;
 const X_FIELD: u8 = 5;
 const X_INDEX: u8 = 6;
@@ -134,10 +164,12 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
             Lit::Bool
         } else if lit.kind == 4 {
             Lit::String
+        } else if lit.kind == LIT_BYTE_STRING {
+            Lit::ByteString
         } else {
             Lit::Int
         };
-        let lo = if lit.kind == 4 {
+        let lo = if lit.kind == 4 || lit.kind == LIT_BYTE_STRING {
             widen_u64(sym(inout lc, in ast, mod_idx, n32(lit.bits)))
         } else if lit.kind == 1 && lit.neg {
             wrapping_sub(0, lit.bits)
@@ -179,12 +211,13 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
     let n = list_len(in ast, p.b) / 2;
     let mut pairs = ChunkSeq::new[u64]();
     for i in 0..n {
-        let fnm = sym(inout lc, in ast, mod_idx, list_at(in ast, p.b, wrapping_mul(i, 2)));
+        let field = wrapping_mul(i, PATTERN_FIELD_WORDS);
+        let fnm = sym(inout lc, in ast, mod_idx, list_at(in ast, p.b, field));
         let sub = lower_pat(
             inout lc,
             in ast,
             mod_idx,
-            list_at(in ast, p.b, wrapping_add(wrapping_mul(i, 2), 1))
+            list_at(in ast, p.b, wrapping_add(field, 1))
         );
         pairs.push(widen_u64(fnm));
         pairs.push(sub);
@@ -307,7 +340,10 @@ fn intrinsic_class(in names: Names, sym: u32) -> u64 {
             || name_starts(in names, sym, in NEAREST_PREFIX)
             || name_starts(in names, sym, in "to_bits_")
             || name_starts(in names, sym, in "from_bits_"));
-    if float_conversion {
+    if float_conversion
+        || name_eq(in names, sym, in "f32::from_bits")
+        || name_eq(in names, sym, in "f64::from_bits")
+    {
         // `widen_<f>` is both a conversion and a float intrinsic: unary
         // either way.
         return I_FLOAT;
@@ -360,10 +396,12 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             Lit::Bool
         } else if lit.kind == 4 {
             Lit::String
+        } else if lit.kind == LIT_BYTE_STRING {
+            Lit::ByteString
         } else {
             Lit::Int
         };
-        let lo = if lit.kind == 4 {
+        let lo = if lit.kind == 4 || lit.kind == LIT_BYTE_STRING {
             widen_u64(sym(inout lc, in ast, mod_idx, n32(lit.bits)))
         } else if lit.kind == 1 && lit.neg {
             wrapping_sub(0, lit.bits)
@@ -652,7 +690,14 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
     }
     if e.kind == 7 {
         let base = lower_expr(inout lc, in ast, mod_idx, e.a);
-        let fnm = sym(inout lc, in ast, mod_idx, e.b);
+        let name = sym(inout lc, in ast, mod_idx, e.b);
+        let fnm = if lc.names.spells(name, in CHECKED_INDEX.as_bytes()) {
+            lc.names.intern(in "try_get".as_bytes())
+        } else if lc.names.spells(name, in CHECKED_INDEX_MUT.as_bytes()) {
+            lc.names.intern(in "try_get_mut".as_bytes())
+        } else {
+            name
+        };
         let idx = lc.ir.exs.len();
         lc.ir.exs.push(Ex {
             kind: X_FIELD,

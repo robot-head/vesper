@@ -540,6 +540,25 @@ fn once(
     }
     Ok((output, profile))
 }
+/// The info string of a script's embedded manifest fence (`//! ```loom`).
+const MANIFEST_FENCE: &str = "```loom";
+
+/// End of a script's header, kept byte for byte: the BOM, shebang and
+/// inner doc lines of a file with a shebang or an embedded manifest, or 0.
+/// The inner docs of any other module are formatted like its items, so the
+/// blank line after them stays (`lexer::script_header_end` alone would take
+/// every leading `//!` block as a header and drop it).
+fn script_header_end(source: &str) -> usize {
+    let (_, shebang) = lexer::script_prefix(source);
+    let end = lexer::script_header_end(source);
+    let manifest = source[..end].lines().any(|line| {
+        line.trim_start_matches(lexer::UTF8_BOM)
+            .strip_prefix(lexer::INNER_DOC_PREFIX)
+            .is_some_and(|doc| doc.trim() == MANIFEST_FENCE)
+    });
+    if shebang != 0 || manifest { end } else { 0 }
+}
+
 /// Width is a 100 Unicode-scalar ribbon with four-space nesting. Indivisible
 /// token/comment bytes are never wrapped, so those leaves may exceed the ribbon.
 pub fn format_source(source: &str, limits: Limits) -> Result<FormatResult, Error> {
@@ -548,7 +567,7 @@ pub fn format_source(source: &str, limits: Limits) -> Result<FormatResult, Error
     if source.len() > limits.max_input_bytes {
         return Err(Error::InputLimit);
     }
-    let header_end = lexer::script_header_end(source);
+    let header_end = script_header_end(source);
     if header_end != 0 {
         let body = &source[header_end..];
         if lexer::script_prefix(body) != (0, 0) {
@@ -851,7 +870,7 @@ const ARM_BODY_PRECEDENCE: u8 = 1;
 const OR_PATTERN_PRECEDENCE: u8 = 13;
 fn infix_precedence(kind: K) -> Option<u8> {
     Some(match kind {
-        K::Or => 2,
+        K::Or | K::Coalesce | K::RequireSome => 2,
         K::And => 3,
         K::EqEq | K::Ne => 4,
         K::Lt | K::Le | K::Gt | K::Ge => 5,
@@ -880,6 +899,11 @@ fn ends_operand(kind: K) -> bool {
             | K::Int
             | K::Float
             | K::String
+            | K::Character
+            | K::Byte
+            | K::ByteString
+            | K::SuffixedInt
+            | K::SuffixedFloat
             | K::True
             | K::False
             | K::SelfKw

@@ -127,3 +127,43 @@ Continuation-fission insertion: the supplied chapter is Chapter 6 in Part I, fol
 Chapter integration upstream check: pulled through `2e29cd2a`, reapplied the existing Box field-floor fix and regression without conflicts, and removed the task-owned stash after validation. All 11 FIP tests, 108 language tests, eight top CLI tests, and the Chrono package suite passed. The website build and checks also passed with the updated PDF.
 
 Saturating casts: Typst publication verification passed with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The cast syntax and clamping rules are flagged for manuscript owner review.
+
+Result propagation: seven propagation tests and 32 Wasm tests passed, including lexical failure selection, early returns in functions and closures, and rejection when an early return would drop a linear value. Typst publication verification passed with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The effect selection and early-return rules are flagged for manuscript owner review.
+
+Let-else bindings: 16 control-flow tests passed, including single evaluation, mutable success bindings, visibility of the old binding in the failure block, and rejection of a failure block that completes. Typst publication verification passed with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The grammar and scoping rules are flagged for manuscript owner review.
+
+Character and byte literals: evaluator, JIT and both native object targets agreed on Unicode scalar values, exact byte escapes and typed patterns. The rebuilt manuscript passed publication verification with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The literal grammar is flagged for manuscript owner review.
+
+Numeric suffixes: all 18 integer-width tests passed. The self-hosted parser, AST and checker comparisons covered explicit widths, signed minima, out-of-range patterns and single-rounding binary32 literals. TextMate reported zero mismatches across 1,703 files. The rebuilt manuscript passed publication verification with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The suffix grammar and rounding rules are flagged for manuscript owner review.
+
+The inherent floating-point bit methods preserved signaling NaN payloads and signed zero in the evaluator and JIT. Both native object targets compiled the same tests. The self-hosted frontend, checker and Place IR comparisons passed. The rebuilt manuscript passed publication verification with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The primitive path and method rules are flagged for manuscript owner review.
+
+Byte-string tests passed in the evaluator, JIT and Vesper Wasm backend. Both native object targets compiled the tests. The checker rejected attempts to mutate static views, and the self-hosted frontend and typing comparisons passed. TextMate reported zero mismatches across 1,703 files. The rebuilt manuscript passed publication verification with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The byte-string grammar and storage rules are flagged for manuscript owner review.
+
+Option fallback operators passed evaluator, JIT and Wasm checks for lazy branching, plus native checks for lexical failure dispatch. All eight propagation tests and the self-hosted frontend and AST comparisons passed. Typst publication verification passed with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The fallback grammar and propagation rules are flagged for manuscript owner review.
+
+Checked indexing passed all 11 element-borrow tests and the Vesper Wasm execution comparison. The self-hosted frontend, AST and checker agreed with Rust. The rebuilt manuscript passed publication verification with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The checked-index grammar and borrowing rules are flagged for manuscript owner review.
+
+Scoped package paths passed all 14 package-path tests and the self-hosted AST comparison. TextMate reported zero mismatches across 1,703 files. The rebuilt manuscript passed publication verification with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The package-root grammar and examples are flagged for manuscript owner review.
+
+The optimized Stage 2 driver matched the host checker on the element-view flag for a checked read of a copy value and for a checked write. The Stage 2 package also passed source checking.
+
+Module aliases passed the 14 package-path tests. The Rust and Vesper assemblers agreed on qualified calls, types, constructors and patterns, private access, and duplicate aliases. The rebuilt manuscript passed publication verification with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The module alias rules are flagged for manuscript owner review.
+
+Leading usage qualifiers passed all 68 backend tests, the bounded Stage 1 checker acceptance suite, and the frontend and AST comparisons. The checker rejected relaxing a linear function field to copy. The rebuilt manuscript passed publication verification with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The qualifier grammar is flagged for manuscript owner review.
+
+Implicit shared sequence views passed all eight slice tests, the Vesper typing and Wasm checks, and the OS-string view regression. Tests covered generic calls, sequence methods, overlapping loans, and mutation after the call returns. The rebuilt manuscript passed publication verification with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The call-view rules are flagged for manuscript owner review.
+
+Effect-row aliases passed the Rust syntax suite, both Vesper frontend comparisons, the AST comparison, and all nine propagation tests. The new runtime case exercised lexical dispatch in the evaluator, JIT, and native objects. The editor recovery case rebuilt a selected alias and its consuming function. The site passed its build and link checks, and the 274-page PDF passed publication verification. The effect-row grammar is flagged for manuscript owner review.
+
+Bracketed associated types and lexical model scopes passed all 24 source-trait tests, both frontend comparisons, and the AST differential. The traits example formatted, checked, and returned its expected value under the JIT. The site checks and the 274-page PDF publication verification passed. The grammar and example changes are flagged for manuscript owner review.
+
+Type-prefixed calls and explicit effect-row arguments passed all 112 language tests, both frontend comparisons, and the AST differential. The owner-argument example returned 42 under the JIT and emitted an AArch64 object. The rebuilt site and 274-page PDF passed publication checks. The call syntax changes are flagged for manuscript owner review.
+
+The field-shorthand lint passed all 32 CLI tests and all 12 editor-action tests. The Rust and Vesper lint policies agreed on the focused cases and the repository manifest corpus. The fix preserved comments and an effect alias without a source mapping, and the edited example returned 42. The rebuilt site and 274-page PDF passed publication checks. The lint documentation is flagged for manuscript owner review.
+
+Explicit value arguments passed all 10 tiled-sequence tests, 16 host vector tests, and 112 language tests. The bounded parser, both frontend comparisons, and the AST differential agreed on generic calls and ordinary indices. The standalone Stage 2 package passed source checking. The site and 274-page PDF passed publication checks. The generic-call rules are flagged for manuscript owner review.
+
+Named-field pattern rests passed all 115 language tests, the Rust syntax suite, both frontend comparisons, and the AST differential. The evaluator and JIT preserved the borrowed linear field, the owned case discarded the omitted affine field, and both native object targets compiled the ownership case. The checker rejected an owned pattern that omitted a linear field. The standalone Stage 2 package passed source checking with its explicit syntax restriction. The rebuilt site and 275-page PDF passed publication checks. The rest-pattern rules are flagged for manuscript owner review.
+
+Folded integer constant patterns passed all nine constant-item tests, all 15 value-enum tests, the AST differential, and the package-assembly comparison. The checks covered a constant imported from another package, an overflowing intermediate value, and a shift at the declared width. The rebuilt site and 275-page PDF passed publication checks. The constant pattern rules are flagged for manuscript owner review.

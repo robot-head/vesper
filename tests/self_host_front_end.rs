@@ -264,6 +264,26 @@ fn edge_cases_and_typed_errors() {
         let front_end = read_front_end();
         let cases: &[(&str, Expect)] = &[
             (
+                "effect alias PublicRow = [Leaf, Empty, label: E[u8]]; effect alias Empty = []; effect alias Leaf = [Fail[fn(u8) -> u8 eff [E]]]; fn example[r: eff](f: fn(u8) -> u8 eff [Leaf]) eff [PublicRow | r] {}",
+                Expect::Seed,
+            ),
+            (
+                "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
+                Expect::Seed,
+            ),
+            (
+                "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
+                Expect::Seed,
+            ),
+            (
+                "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[@16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); (x)[r](); }",
+                Expect::Seed,
+            ),
+            (
+                "fn f() { let A { item: B { n, .. }, .. } = source; match source { A { .. } => x } }",
+                Expect::Seed,
+            ),
+            (
                 "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
                 Expect::Seed,
             ),
@@ -279,6 +299,14 @@ fn edge_cases_and_typed_errors() {
                 "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
                 Expect::Seed,
             ),
+            (r"fn f() { 'λ'; b'\xFF'; '\u{1F642}'; b'\'' }", Expect::Seed),
+            ("fn f() { 'ab'; }", Expect::LexError(9)),
+            ("fn f() { b'λ'; }", Expect::LexError(9)),
+            (r"fn f() { b'\u{65}'; }", Expect::LexError(9)),
+            (
+                "fn f() { 0xff_u8; -128i8; 1u128; 3isize; 1f32; 1.5e-2f64; }",
+                Expect::Seed,
+            ),
             // Longest-match numbers: floats, exponents, radices and separators.
             ("fn f() -> f64 { 1.5e3 + 2e-4 + 3.25E+2 }", Expect::Seed),
             ("fn f() -> f64 { 1_000.5_00e-0_3 }", Expect::Seed),
@@ -291,13 +319,37 @@ fn edge_cases_and_typed_errors() {
                 Expect::Seed,
             ),
             ("fn f() -> u64 { region r(cap = 4096) { 1 } }", Expect::Seed),
+            (
+                "fn f(x: u64) -> u64 { f64::from_bits(x).to_bits() }",
+                Expect::Seed,
+            ),
+            (
+                r#"fn f() { let bytes = b"A\xFF\0"; bytes.len(); }"#,
+                Expect::Seed,
+            ),
+            (
+                "fn f(a: Option[u64], b: Option[u64]) { a ?? b ?? 1u64; a !? 7u8; }",
+                Expect::Seed,
+            ),
+            (
+                "fn f(inout s: Slice[u8], i: u64) -> (u8, bool) { (s[?i] ?? 0u8, s[?i +% 1] = 9u8) }",
+                Expect::Seed,
+            ),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
+            (
+                "copy struct S { copy f: copy fn() -> u64 } fn g[T: copy + Ord](x: T) -> T { x }",
+                Expect::Seed,
+            ),
             (
                 "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",
                 Expect::Seed,
             ),
             (
                 "fn f(x: Option[u64]) { while let Some(x) = x { sink_it(x); } }",
+                Expect::Seed,
+            ),
+            (
+                "fn f(x: Option[u64]) -> u64 { let mut Some(y): Option[u64] = x else { return 0; }; y }",
                 Expect::Seed,
             ),
             (
@@ -384,6 +436,8 @@ fn edge_cases_and_typed_errors() {
             (&deep_parens(20), Expect::Seed),
             // Lexical errors carry the offending offset.
             ("fn f() { ` }", Expect::LexError(9)),
+            (r#"fn f() { b"λ"; }"#, Expect::LexError(9)),
+            (r#"fn f() { b"\u{41}"; }"#, Expect::LexError(9)),
             ("fn f() { \"open }", Expect::LexError(9)),
             ("fn f() {} /* open", Expect::LexError(10)),
             ("fn f() { \"\\\n\" }", Expect::LexError(9)),

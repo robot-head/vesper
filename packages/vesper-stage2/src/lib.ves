@@ -25,7 +25,10 @@ use @vesper/wasm-backend::ir::{
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper-std/env::{arg, arg_count, var};
 use @vesper-std/fs::{IoError, write_path};
-use self::ast_lower::{build_ir_ast, build_ir_ast_for_entry, build_ir_ast_traits};
+use self::ast_lower::{
+    build_ir_ast, build_ir_ast_for_entry, build_ir_ast_traits, contains_byte_strings,
+    contains_pattern_rests
+};
 use self::collect::{collect_program, collect_program_traits};
 use self::traits::{
     DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mono_plan, mono_plan_new
@@ -48,6 +51,8 @@ use self::typecheck::{typecheck_ast, typecheck_ast_traits};
 use self::linear::{LinearCode, check_linear, write_linear_fault};
 
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
+const BYTE_STRING_CHECK: Str = "E1531 byte strings require the Rust source checker's read-only view checks";
+const PATTERN_REST_CHECK: Str = "E0211 named pattern rests require the checked field ownership pass";
 
 /// Check the sugar policy wire and explicit accesses in assembled modules.
 pub fn sugar_policy_access_valid(
@@ -525,6 +530,14 @@ pub fn stage2_lower_dir_with(
         in mods,
         inout foreign
     );
+    if contains_byte_strings(in ir_ast0) {
+        err.extend(in BYTE_STRING_CHECK.as_bytes());
+        return Option::None;
+    }
+    if contains_pattern_rests(in ir_ast0, in names_seed) {
+        err.extend(in PATTERN_REST_CHECK.as_bytes());
+        return Option::None;
+    }
     let mut names0 = names_seed;
     let mut ir_ast = ir_ast0;
     rename_foreign_calls(inout ir_ast, inout names0, in foreign);
@@ -817,6 +830,16 @@ pub fn stage2_lower_entry(
         in mods,
         in entry_name
     );
+    if contains_byte_strings(in ir_ast0) {
+        write_err_header(in out_wasm, in "typecheck", in BYTE_STRING_CHECK.as_bytes());
+        fault = (2, BYTE_STRING_CHECK.len());
+        return Option::None;
+    }
+    if contains_pattern_rests(in ir_ast0, in names_seed) {
+        write_err_header(in out_wasm, in "typecheck", in PATTERN_REST_CHECK.as_bytes());
+        fault = (2, PATTERN_REST_CHECK.len());
+        return Option::None;
+    }
     let mut names0_in = names_seed;
     let mut types0_in = types_seed;
     if !resolve_rows(inout sugar0, inout a, inout names0_in, inout types0_in) {
@@ -875,6 +898,16 @@ pub fn stage2_lower_entry(
         },
         Option::None => {},
     }
+    let mut ir_ast = ir_ast;
+    let (names, types, world) = record_failure_ops(in ir_ast, sink names, sink types, sink world);
+    let (names, types) = infer_handler_rows(
+        inout ir_ast,
+        sink names,
+        sink types,
+        in world,
+        in call_rows,
+        in call_pairs
+    );
     let mut c = Ctx {
         names: names,
         types: types,

@@ -26,6 +26,7 @@ pub const TYPE: SyntaxKind = SyntaxKind(204);
 pub const BLOCK: SyntaxKind = SyntaxKind(205);
 pub const ERROR_NODE: SyntaxKind = SyntaxKind(206);
 pub const INCOMPLETE: SyntaxKind = SyntaxKind(207);
+mod effect_aliases;
 mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
@@ -464,6 +465,7 @@ fn parse_module_profile(
         trait_bounds: vec![],
         uses: vec![],
         public_items: vec![],
+        effect_aliases: vec![],
         extra_items: vec![],
         pending_bounds: vec![],
         limits,
@@ -508,6 +510,13 @@ fn parse_module_profile(
     }
     if !surface {
         lower_const_uses(&mut module);
+        if !p.halted
+            && !p.effect_aliases.is_empty()
+            && let Err(diagnostic) =
+                effect_aliases::expand(&mut module, std::mem::take(&mut p.effect_aliases), p.limits)
+        {
+            p.diagnostic(diagnostic);
+        }
     }
     let green = p.builder.finish();
     if let Some(macros) = macros
@@ -530,6 +539,13 @@ fn parse_module_profile(
         diagnostics: p.diagnostics,
     })
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BracketType {
+    Shape,
+    Array,
+    Projection,
+}
+
 struct Parser<'a> {
     surface: bool,
     template_scopes: bool,
@@ -549,6 +565,7 @@ struct Parser<'a> {
     uses: Vec<UseDecl>,
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
+    effect_aliases: Vec<effect_aliases::Alias>,
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
@@ -831,6 +848,7 @@ impl<'a> Parser<'a> {
     fn placeholder_pattern(&self) -> Pattern {
         Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Wild,
             span: self.start()..self.start(),
         }
@@ -911,6 +929,11 @@ impl<'a> Parser<'a> {
             | K::Int
             | K::Float
             | K::String
+            | K::Character
+            | K::Byte
+            | K::ByteString
+            | K::SuffixedInt
+            | K::SuffixedFloat
             | K::True
             | K::False
             | K::LBrace
@@ -940,7 +963,7 @@ impl<'a> Parser<'a> {
     fn at_path_root(&self) -> bool {
         match self.kind() {
             K::SelfKw => self.nth(1) == K::ColonColon,
-            K::Lower => self.text(0) == "super" && self.nth(1) == K::ColonColon,
+            K::Lower => self.nth(1) == K::ColonColon,
             K::At => {
                 // The adjacent tokens of a package name, then `::`.
                 let mut end = self.tokens[self.index(0)].span.end;
@@ -996,6 +1019,9 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
+    fn at_mode(&self, offset: usize) -> bool {
+        matches!(self.nth(offset), K::Copy | K::Affine | K::Linear)
+    }
     /// A pass mode (`in`, `inout`, `sink`) in a function type, where one is
     /// always a mode.
     fn pass(&mut self) -> (Pass, bool) {
@@ -1035,8 +1061,8 @@ impl<'a> Parser<'a> {
                     // is recovered from use by `vesper::tensor_types`.
                     self.bump_token();
                 } else {
-                    // `T: Ord`, `T: mod copy`, or several joined by `+`
-                    // (`T: mod copy + Ord + Hash`).
+                    // Trait bounds and an optional usage bound share one list.
+                    let mut saw_mode = false;
                     loop {
                         if self.at(K::Upper) {
                             let start = self.start();
@@ -1048,7 +1074,13 @@ impl<'a> Parser<'a> {
                                 owner: String::new(),
                             });
                         } else {
-                            self.expect(K::Mod);
+                            if !self.at_mode(0) {
+                                self.expect(K::Mod);
+                            }
+                            if saw_mode {
+                                self.error("duplicate modal bound");
+                            }
+                            saw_mode = true;
                             bound = self.mode().unwrap_or_else(|| {
                                 self.error("expected modal bound");
                                 Mode::Linear
@@ -1078,17 +1110,23 @@ impl<'a> Parser<'a> {
             if self.at_word(0, "pub")
                 && ((self.nth(1) == K::Lower && self.nth(2) == K::Colon)
                     || ((self.at_word(1, "hot") || self.at_word(1, "cold"))
-                        && self.nth(2) == K::Lower
-                        && self.nth(3) == K::Colon))
+                        && (self.nth(2) == K::Lower && self.nth(3) == K::Colon || self.at_mode(2)))
+                    || self.at_mode(1))
             {
                 self.bump_token();
             }
-            let temperature = if self.at_word(0, "hot") && self.nth(1) == K::Lower {
-                self.bump_token();
-                Some(FieldTemperature::Hot)
-            } else if self.at_word(0, "cold") && self.nth(1) == K::Lower {
-                self.bump_token();
-                Some(FieldTemperature::Cold)
+            let temperature =
+                if self.at_word(0, "hot") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Hot)
+                } else if self.at_word(0, "cold") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Cold)
+                } else {
+                    None
+                };
+            let leading = if self.nth(1) != K::Colon {
+                self.mode()
             } else {
                 None
             };
@@ -1107,12 +1145,15 @@ impl<'a> Parser<'a> {
                 self.builder.finish_node();
             }
             let modality = if self.eat(K::AtAt) {
+                if leading.is_some() {
+                    self.error("duplicate field modality");
+                }
                 Some(self.mode().unwrap_or_else(|| {
                     self.error("expected field modality");
                     Mode::Linear
                 }))
             } else {
-                None
+                leading
             };
             out.push(Field {
                 name,
@@ -1344,6 +1385,23 @@ impl<'a> Parser<'a> {
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
             return Some((Item::Function(Box::new(self.const_item(start))), public));
+        }
+        if self.at(K::Effect) && self.at_word(1, "alias") {
+            if public {
+                self.error("effect-row aliases are local to their module");
+            }
+            self.bump_token();
+            self.bump_token();
+            let name = self.upper();
+            self.expect(K::Eq);
+            let row = self.effect_row();
+            self.expect(K::Semi);
+            self.effect_aliases.push(effect_aliases::Alias {
+                name,
+                row,
+                span: start..self.end(),
+            });
+            return None;
         }
         if self.at_word(0, "trait") {
             return Some((Item::Trait(self.trait_decl(start, public)), public));
@@ -1743,7 +1801,12 @@ impl<'a> Parser<'a> {
             };
             // A value built from literals and earlier members by operators
             // is folded to its literal, so every use is free and a pattern.
-            let value = match fold_member(&value, name, &known) {
+            let earlier_member = |n: &str| {
+                let member = n.strip_prefix(name)?.strip_prefix("::")?;
+                u64::try_from(*known.get(member)?).ok()
+            };
+            let value = match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, &earlier_member)
+            {
                 Some(n) => Expr {
                     kind: ExprKind::Literal(Literal::Int(i128::from(n))),
                     span: value.span.clone(),
@@ -1907,30 +1970,36 @@ impl<'a> Parser<'a> {
             mode,
         }
     }
-    /// Whether the `[` at the cursor opens an array type `[T; N]`: a `;`
-    /// at bracket depth one before the matching `]`. A tensor shape
-    /// `[M, N]` has none.
-    fn array_type_ahead(&self) -> bool {
+    /// Distinguish `[T; N]`, `[T as Trait]::Assoc` and a tensor shape.
+    fn bracket_type_ahead(&self) -> BracketType {
+        if !self.at(K::LBracket) {
+            return BracketType::Shape;
+        }
         let mut depth = 0usize;
-        for token in &self.tokens[self.pos..] {
+        let mut subject = false;
+        let mut after_as = false;
+        for token in self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia()) {
             let k = token.kind;
-            if k.trivia() {
-                continue;
+            if after_as && k == K::Upper {
+                return BracketType::Projection;
             }
+            after_as =
+                depth == 1 && subject && k == K::Lower && &self.source[token.span.clone()] == "as";
+            subject |= depth == 1;
             match k {
-                K::LBracket | K::LParen | K::LBrace => depth += 1,
-                K::RBracket | K::RParen | K::RBrace => {
+                K::LBracket | K::LParen | K::LBrace | K::Lt => depth += 1,
+                K::RBracket | K::RParen | K::RBrace | K::Gt => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return false;
+                        break;
                     }
                 }
-                K::Semi if depth == 1 => return true,
-                K::Eof => return false,
+                K::Semi if depth == 1 => return BracketType::Array,
+                K::Eof => break,
                 _ => {}
             }
         }
-        false
+        BracketType::Shape
     }
     /// The integer literal length `N` of `[T; N]` or `[x; N]`.
     fn array_length(&mut self) -> usize {
@@ -1953,11 +2022,20 @@ impl<'a> Parser<'a> {
     }
     fn ty_inner(&mut self) -> Type {
         self.builder.start_node(TYPE);
+        let brackets = self.bracket_type_ahead();
+        let leading = if self.at_mode(0) && self.nth(1) == K::Fn {
+            self.mode()
+        } else {
+            None
+        };
         let result = if self.eat(K::Fn) {
             let mode = if self.eat(K::At) {
+                if leading.is_some() {
+                    self.error("duplicate function type modality");
+                }
                 self.mode().unwrap_or(Mode::Affine)
             } else {
-                Mode::Affine
+                leading.unwrap_or(Mode::Affine)
             };
             self.function_signature(mode)
         } else if self.eat(K::LParen) {
@@ -1970,7 +2048,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(K::RParen);
             Type::Tuple(args)
-        } else if self.at(K::LBracket) && self.array_type_ahead() {
+        } else if brackets == BracketType::Array {
             // A fixed-size array `[T; N]` (§5): the homogeneous `N`-tuple.
             self.bump_token();
             let element = self.ty();
@@ -1984,6 +2062,22 @@ impl<'a> Parser<'a> {
                 n = 0;
             }
             Type::Tuple(vec![element; n])
+        } else if self.at(K::Lt) || brackets == BracketType::Projection {
+            let end = if self.at(K::Lt) { K::Gt } else { K::RBracket };
+            self.bump_token();
+            // `[T as Trait[args]]::Assoc`, with legacy angle brackets.
+            let self_ty = self.ty();
+            if self.at_word(0, "as") {
+                self.bump_token();
+            } else {
+                self.error("expected 'as' in a qualified projection");
+            }
+            let trait_name = self.upper();
+            let trait_args = self.type_args();
+            self.expect(end);
+            self.expect(K::ColonColon);
+            let assoc = self.upper();
+            projection_type(self_ty, Some((trait_name, trait_args)), assoc)
         } else if self.eat(K::LBracket) {
             // A tensor shape `[M, N * K, 128]` (§28.2), encoded as the
             // unspellable `[]` type over its dimensions (see SHAPE_TYPE).
@@ -1997,20 +2091,6 @@ impl<'a> Parser<'a> {
             }
             self.expect(K::RBracket);
             Type::Named(SHAPE_TYPE.into(), dims)
-        } else if self.eat(K::Lt) {
-            // `<T as Trait[args]>::Assoc`
-            let self_ty = self.ty();
-            if self.at_word(0, "as") {
-                self.bump_token();
-            } else {
-                self.error("expected 'as' in a qualified projection");
-            }
-            let trait_name = self.upper();
-            let trait_args = self.type_args();
-            self.expect(K::Gt);
-            self.expect(K::ColonColon);
-            let assoc = self.upper();
-            projection_type(self_ty, Some((trait_name, trait_args)), assoc)
         } else if self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper {
             // `dyn Trait[args]` (manuscript §5 `DynType`, §7.1).
             self.bump_token();
@@ -2063,13 +2143,28 @@ impl<'a> Parser<'a> {
             self.ty()
         }
     }
-    /// `@scope/name` at `@`: the adjacent tokens of a package name.
+    /// Adjacent tokens of `@scope::name` or the package ID `@scope/name`.
     fn package_name(&mut self) -> String {
         let mut package = self.bump();
-        while matches!(self.kind(), K::Lower | K::Minus | K::Slash | K::Int)
-            && self.tokens[self.index(0)].span.start == self.end()
-        {
-            package.push_str(&self.bump());
+        let mut separated = false;
+        while self.start() == self.end() {
+            match self.kind() {
+                K::Lower | K::Minus | K::Slash | K::Int => {
+                    separated |= self.at(K::Slash);
+                    package.push_str(&self.bump());
+                }
+                K::ColonColon
+                    if !separated
+                        && package.len() > 1
+                        && self.nth(1) == K::Lower
+                        && self.span().end == self.tokens[self.index(1)].span.start =>
+                {
+                    separated = true;
+                    self.bump_token();
+                    package.push('/');
+                }
+                _ => break,
+            }
         }
         package
     }
@@ -2387,7 +2482,18 @@ impl<'a> Parser<'a> {
         let mut args = vec![];
         if self.eat(K::LBracket) {
             while !self.at(K::RBracket) && !self.at(K::Eof) {
-                if self.at(K::Lower)
+                if self.at(K::Eff) && matches!(self.nth(1), K::Lower | K::LBracket) {
+                    self.bump_token();
+                    let row = if self.at(K::LBracket) {
+                        self.effect_row()
+                    } else {
+                        Effects {
+                            instances: vec![],
+                            tail: Some(self.lower()),
+                        }
+                    };
+                    args.push(Type::Row(row));
+                } else if self.at(K::Lower)
                     && !self.primitive()
                     && !self.at_path_root()
                     && !(self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper)
@@ -2415,10 +2521,11 @@ impl<'a> Parser<'a> {
                             tail: Some(label),
                         }));
                     }
-                } else if self.at(K::Int) {
+                } else if self.at(K::Int) || self.explicit_value_arg() {
                     // A decimal lane count, as in `Vec[u8, 16]` (§14.3). No
                     // identifier can spell an all-digit type name.
                     self.builder.start_node(TYPE);
+                    self.eat(K::At);
                     let digits = self.bump();
                     self.builder.finish_node();
                     args.push(Type::Named(digits, vec![]));
@@ -2455,10 +2562,19 @@ impl<'a> Parser<'a> {
         vesper_core::numeric::is_scalar_name(&self.source[self.span()])
             && !matches!(&self.source[self.span()], "Unit" | "Never")
     }
+    /// A sigilled value atom, distinct from a qualified package type.
+    fn explicit_value_arg(&self) -> bool {
+        self.at(K::At)
+            && matches!(self.nth(1), K::Int | K::Lower | K::Upper)
+            && matches!(self.nth(2), K::Comma | K::RBracket)
+    }
     fn effects(&mut self) -> Effects {
         if !self.eat(K::Eff) {
             return Effects::default();
         }
+        self.effect_row()
+    }
+    fn effect_row(&mut self) -> Effects {
         self.expect(K::LBracket);
         let mut out = Effects::default();
         while !self.at(K::RBracket) && !self.at(K::Eof) {
@@ -2495,7 +2611,7 @@ impl<'a> Parser<'a> {
     fn statement_anchor(&self) -> bool {
         matches!(self.kind(), K::Let | K::Match | K::Return | K::If)
             || (self.at(K::Handle) && self.handle_starts())
-            || self.at_word(0, "while")
+            || (self.at_word(0, "while") && self.core_while())
     }
     fn recover_statement(&mut self) {
         if self.at(K::Semi) {
@@ -2579,6 +2695,7 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
+            let let_keyword = self.span();
             if self.eat(K::Let) {
                 // `let mut` (manuscript `LetStmt`); `mut` is a contextual word.
                 let mutable = self.at_word(0, "mut") && self.nth(1) != K::Colon;
@@ -2593,12 +2710,19 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(K::Eq);
                 let value = self.expr();
+                let else_keyword = self.span();
+                let failure = self.eat(K::Else).then(|| self.block());
                 let missing_semi = self.editor && !self.at(K::Semi);
                 self.expect(K::Semi);
                 if missing_semi {
                     self.recover_statement();
                 }
                 pattern_bindings(&pat, &mut self.bound_values);
+                let (pat, ty, value) = if let Some(failure) = failure {
+                    self.let_else(pat, ty, value, failure, let_keyword, else_keyword)
+                } else {
+                    (pat, ty, value)
+                };
                 statements.push(Statement::Let {
                     pat,
                     ty,
@@ -2607,17 +2731,20 @@ impl<'a> Parser<'a> {
                 });
             } else {
                 let diagnostics_before = self.diagnostics.len();
+                let scoped_model = self.scoped_model_starts();
                 let e = self.expr();
                 if self.eat(K::Semi) {
                     statements.push(Statement::Expr(e));
-                } else if matches!(
-                    e.kind,
-                    ExprKind::Loop(_)
-                        | ExprKind::For { .. }
-                        | ExprKind::If { .. }
-                        | ExprKind::Match { .. }
-                        | ExprKind::Handle { .. }
-                ) && self.source[..e.span.end.min(self.source.len())].ends_with('}')
+                } else if (scoped_model
+                    || matches!(
+                        e.kind,
+                        ExprKind::Loop(_)
+                            | ExprKind::For { .. }
+                            | ExprKind::If { .. }
+                            | ExprKind::Match { .. }
+                            | ExprKind::Handle { .. }
+                    ))
+                    && self.source[..e.span.end.min(self.source.len())].ends_with('}')
                     && !matches!(self.kind(), K::RBrace | K::Eof)
                 {
                     // A block-like statement ending in `}` needs no `;` before
@@ -2657,6 +2784,110 @@ impl<'a> Parser<'a> {
             span,
         }
     }
+    /// Extract the successful bindings as a tuple. The enclosing let still
+    /// owns their lifetimes and handles shadowing exactly like any other let.
+    fn let_else(
+        &mut self,
+        pat: Pattern,
+        ty: Type,
+        value: Expr,
+        failure: Expr,
+        let_keyword: Span,
+        else_keyword: Span,
+    ) -> (Pattern, Type, Expr) {
+        let mut binders = vec![];
+        let_else_binders(&pat, &mut binders);
+        let success_values = binders
+            .iter()
+            .map(|p| {
+                let PatternKind::Bind(name) = &p.kind else {
+                    unreachable!()
+                };
+                Expr {
+                    kind: ExprKind::Name(name.clone()),
+                    span: p.span.clone(),
+                }
+            })
+            .collect();
+        let success = self.record_expr(Expr {
+            kind: ExprKind::Tuple(success_values),
+            span: let_keyword.clone(),
+        });
+        let outer_pat = Pattern {
+            integer_kind: None,
+            float_kind: None,
+            span: pat.span.clone(),
+            kind: PatternKind::Tuple(binders),
+        };
+
+        let value = if ty == Type::Infer {
+            value
+        } else {
+            let span = let_keyword.end..value.span.end;
+            let point = let_keyword.end..let_keyword.end;
+            let name = "$let_else_value".to_string();
+            self.record_expr(Expr {
+                kind: ExprKind::Block {
+                    statements: vec![Statement::Let {
+                        pat: Pattern {
+                            integer_kind: None,
+                            float_kind: None,
+                            span: point.clone(),
+                            kind: PatternKind::Bind(name.clone()),
+                        },
+                        ty,
+                        value,
+                        mutable: false,
+                    }],
+                    tail: Some(Box::new(Expr {
+                        kind: ExprKind::Name(name),
+                        span: point,
+                    })),
+                },
+                span,
+            })
+        };
+
+        let wildcard = Pattern {
+            integer_kind: None,
+            float_kind: None,
+            kind: PatternKind::Wild,
+            span: else_keyword.clone(),
+        };
+        let end = failure.span.end;
+        let point = end..end;
+        let name = "$let_else_never".to_string();
+        // Binding the failure to Never requires it to leave this branch.
+        let fallback = self.record_expr(Expr {
+            kind: ExprKind::Block {
+                statements: vec![Statement::Let {
+                    pat: Pattern {
+                        integer_kind: None,
+                        float_kind: None,
+                        span: point.clone(),
+                        kind: PatternKind::Bind(name.clone()),
+                    },
+                    ty: Type::named("Never"),
+                    value: failure,
+                    mutable: false,
+                }],
+                tail: Some(Box::new(Expr {
+                    kind: ExprKind::Name(name),
+                    span: point,
+                })),
+            },
+            span: else_keyword.start..end,
+        });
+        let desugared = self.record_expr(Expr {
+            kind: ExprKind::Match {
+                value: Box::new(value),
+                arms: vec![(pat, success), (wildcard, fallback)],
+            },
+            span: let_keyword.start..end,
+        });
+        (outer_pat, Type::Infer, desugared)
+    }
+
     fn expr(&mut self) -> Expr {
         let previous = self.depth;
         if !self.enter() {
@@ -2670,6 +2901,7 @@ impl<'a> Parser<'a> {
         self.builder.start_node(EXPR);
         let e = match self.kind() {
             K::Handle if self.handle_starts() => self.handle(),
+            K::With if self.scoped_model_starts() => self.scoped_model(),
             K::Lower
                 if self.at_word(0, "region")
                     && self.nth(1) == K::Lower
@@ -2680,7 +2912,7 @@ impl<'a> Parser<'a> {
             K::Match => self.match_expr(),
             K::If => self.if_expr(),
             K::Lower if self.at_word(0, "loop") && self.nth(1) == K::LBrace => self.loop_expr(),
-            K::Lower if self.at_word(0, "while") => self.while_expr(),
+            K::Lower if self.at_word(0, "while") && self.core_while() => self.while_expr(),
             K::Lower if self.at_word(0, "for") && self.for_header() => self.for_expr(),
             K::Lower if self.at_word(0, "break") && !self.bound_values.contains("break") => {
                 self.jump_expr(false)
@@ -2694,6 +2926,26 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
         e
     }
+    fn scoped_model_starts(&self) -> bool {
+        self.at(K::With) && self.at_word(1, "model")
+    }
+
+    fn scoped_model(&mut self) -> Expr {
+        let start = self.start();
+        self.bump_token();
+        self.bump_token();
+        let model = self.upper();
+        let body_start = self.start();
+        self.model_uses.push(ModelUse {
+            model,
+            span: start..self.end(),
+            scope: body_start..body_start,
+        });
+        let mut body = self.block();
+        body.span.start = start;
+        body
+    }
+
     /// `loop { body }` (manuscript `LoopExpr`).
     fn loop_expr(&mut self) -> Expr {
         let start = self.start();
@@ -2703,6 +2955,48 @@ impl<'a> Parser<'a> {
             kind: ExprKind::Loop(body),
             span: start..self.end(),
         }
+    }
+
+    /// Whether `while` starts a core `while` loop: its header runs to a `{`
+    /// with no head word after a complete operand. A word there continues a
+    /// clause sugar such as std/verify's
+    /// `while c invariant phi decreases d { ... }`, which parses as a phrase.
+    fn core_while(&self) -> bool {
+        let mut depth = 0usize;
+        let mut after_operand = false;
+        let header = self.tokens[self.pos..]
+            .iter()
+            .filter(|t| !t.kind.trivia())
+            .skip(1);
+        for token in header {
+            match token.kind {
+                K::Eof => return true,
+                K::LBrace if depth == 0 => return true,
+                K::LParen | K::LBracket | K::LBrace => depth += 1,
+                K::RParen | K::RBracket | K::RBrace => depth = depth.saturating_sub(1),
+                K::Lower if depth == 0 && after_operand => return false,
+                _ => {}
+            }
+            after_operand = matches!(
+                token.kind,
+                K::Lower
+                    | K::Upper
+                    | K::Int
+                    | K::Float
+                    | K::SuffixedInt
+                    | K::SuffixedFloat
+                    | K::String
+                    | K::ByteString
+                    | K::Character
+                    | K::Byte
+                    | K::True
+                    | K::False
+                    | K::SelfKw
+                    | K::RParen
+                    | K::RBracket
+            );
+        }
+        true
     }
 
     fn while_expr(&mut self) -> Expr {
@@ -2890,6 +3184,7 @@ impl<'a> Parser<'a> {
             });
             let wild = Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span: keyword,
             };
@@ -3074,17 +3369,20 @@ impl<'a> Parser<'a> {
         let at = body.span.end.saturating_sub(1)..body.span.end;
         let value = Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Bind(binder.clone()),
             span: at.clone(),
         };
         let pat = if stateful {
             let state = Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span: at.clone(),
             };
             Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Tuple(vec![value, state]),
                 span: at.clone(),
             }
@@ -3165,9 +3463,26 @@ impl<'a> Parser<'a> {
         let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde) {
             let start = self.start();
             let op = self.bump();
+            let suffixed_integer = self.at(K::SuffixedInt).then(|| self.span());
             let v = self.binary(24);
             let kind = if op == "-" {
                 match v.kind {
+                    ExprKind::Unary(conversion, mut literal)
+                        if suffixed_integer.as_ref() == Some(&v.span) =>
+                    {
+                        literal.kind = ExprKind::Literal(match literal.kind {
+                            ExprKind::Literal(Literal::Int(n)) => Literal::Int(-n),
+                            ExprKind::Literal(Literal::WideInt(n)) if n == WIDE_NEG_MIN => {
+                                Literal::Int(i128::MIN)
+                            }
+                            ExprKind::Literal(Literal::WideInt(_)) => {
+                                self.error("integer literal exceeds i128 range when negated");
+                                Literal::Int(0)
+                            }
+                            _ => unreachable!("a suffixed integer contains an integer literal"),
+                        });
+                        ExprKind::Unary(conversion, literal)
+                    }
                     // `i128::MIN` has no negation: `- -170..728` stays a
                     // unary minus (and overflows when checked).
                     ExprKind::Literal(Literal::Int(n)) if n != i128::MIN => {
@@ -3234,6 +3549,8 @@ impl<'a> Parser<'a> {
                 });
                 continue;
             }
+            let option_operator = matches!(self.kind(), K::Coalesce | K::RequireSome);
+            let operator_span = self.span();
             let op = if let Some((_, end)) = custom {
                 self.consume_sugar_operator(end)
             } else {
@@ -3241,12 +3558,16 @@ impl<'a> Parser<'a> {
             };
             let rhs = if right {
                 self.expr()
+            } else if option_operator {
+                self.binary_operand(prec, false)
             } else {
                 self.binary_operand(prec + 1, custom.is_some() && prec == 3)
             };
             let span = lhs.span.start..rhs.span.end;
             let kind = if right {
-                ExprKind::Assign(op, Box::new(lhs), Box::new(rhs))
+                self.assignment(op, lhs, rhs, operator_span)
+            } else if option_operator {
+                option_fallback(lhs, rhs, operator_span, op == "!?")
             } else {
                 ExprKind::Binary(op, Box::new(lhs), Box::new(rhs))
             };
@@ -3259,6 +3580,49 @@ impl<'a> Parser<'a> {
         }
         lhs
     }
+    fn assignment(&mut self, op: String, mut lhs: Expr, rhs: Expr, operator: Span) -> ExprKind {
+        let ExprKind::Call { callee, .. } = &mut lhs.kind else {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        };
+        let ExprKind::Field(_, method) = &mut callee.kind else {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        };
+        if method != CHECKED_INDEX || op != "=" {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        }
+        *method = CHECKED_INDEX_MUT.into();
+        let name = format!("$element{}", operator.start);
+        let at = operator.start..operator.start;
+        let (some, none) = option_patterns(&name, &at);
+        let target = Expr {
+            span: at.clone(),
+            kind: ExprKind::Name(name),
+        };
+        let assign = self.record_expr(Expr {
+            span: operator.start..rhs.span.end,
+            kind: ExprKind::Assign(op, Box::new(target), Box::new(rhs)),
+        });
+        let success = Expr {
+            span: operator.end..operator.end,
+            kind: ExprKind::Literal(Literal::Bool(true)),
+        };
+        let yes = self.record_expr(Expr {
+            span: operator.clone(),
+            kind: ExprKind::Block {
+                statements: vec![Statement::Expr(assign)],
+                tail: Some(Box::new(success)),
+            },
+        });
+        let no = Expr {
+            span: at,
+            kind: ExprKind::Literal(Literal::Bool(false)),
+        };
+        ExprKind::Match {
+            value: Box::new(lhs),
+            arms: vec![(some, yes), (none, no)],
+        }
+    }
+
     fn postfix(&mut self, pipeline_rhs: bool) -> Expr {
         let previous = self.depth;
         if !self.enter() {
@@ -3268,6 +3632,26 @@ impl<'a> Parser<'a> {
         self.depth = previous;
         self.record_expr(result)
     }
+    // An upper-case path may supply type arguments before its method name.
+    fn bracket_member_ahead(&self) -> bool {
+        let mut tokens = self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia());
+        let mut depth = 0usize;
+        while let Some(token) = tokens.next() {
+            match token.kind {
+                K::LBracket => depth += 1,
+                K::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return tokens.next().is_some_and(|t| t.kind == K::ColonColon);
+                    }
+                }
+                K::Eof => break,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn postfix_inner(&mut self, pipeline_rhs: bool) -> Expr {
         let checkpoint = self.builder.checkpoint();
         let mut e = self.primary();
@@ -3297,31 +3681,19 @@ impl<'a> Parser<'a> {
                     }
                 }
                 K::LBracket => {
+                    let typed_member = matches!(e.kind, ExprKind::Name(_))
+                        && self.pos != 0
+                        && self.tokens[self.pos - 1].kind == K::Upper
+                        && self.bracket_member_ahead();
                     let named_row = self.nth(1) == K::Lower && self.nth(2) == K::Colon;
-                    let tiled_col_arg = match &e.kind {
-                        ExprKind::Field(_, m) => {
-                            matches!(m.as_str(), "load_tile_vec" | "col_get" | "col_set")
-                        }
-                        ExprKind::Name(n) => matches!(
-                            n.as_str(),
-                            "TiledSeq::load_tile_vec" | "TiledSeq::col_get" | "TiledSeq::col_set"
-                        ),
-                        _ => false,
-                    } && self.nth(1) == K::Lower
-                        && self.nth(2) == K::RBracket
-                        && self.nth(3) == K::LParen;
-                    let scoped_row = {
-                        let i = self.index(1);
-                        let text = &self.source[self.tokens[i].span.clone()];
-                        self.row_names.contains(text)
-                            && !matches!(&e.kind,ExprKind::Name(n) if self.bound_values.contains(n))
-                    };
                     // `Tensor::reshape[[M, N]](x)`: no index expression starts with `[`.
-                    let generic = named_row
-                        || tiled_col_arg
-                        || scoped_row
+                    let generic = typed_member
+                        || (self.nth(1) == K::Eff
+                            && matches!(self.nth(2), K::Lower | K::LBracket))
+                        || named_row
                         || self.nth(1) == K::Upper
                         || self.nth(1) == K::LBracket
+                        || (self.at_mode(1) && self.nth(2) == K::Fn)
                         // `f[self::m::T](x)`, `f[@scope/name::T](x)`: a
                         // qualified type argument (ch 11.3).
                         || self.nth(1) == K::At
@@ -3337,7 +3709,17 @@ impl<'a> Parser<'a> {
                                     && !matches!(text, "Unit" | "Never"))
                         };
                     if generic {
-                        let types = self.type_args();
+                        let mut types = self.type_args();
+                        if typed_member {
+                            self.expect(K::ColonColon);
+                            let member = self.lower();
+                            if let ExprKind::Name(path) = &mut e.kind {
+                                path.push_str("::");
+                                path.push_str(&member);
+                            }
+                            e.span.end = self.end();
+                            types.extend(self.type_args());
+                        }
                         self.expect(K::LParen);
                         let args = self.args(pipeline_rhs);
                         self.expect(K::RParen);
@@ -3345,6 +3727,24 @@ impl<'a> Parser<'a> {
                             callee: Box::new(e),
                             types,
                             args,
+                        }
+                    } else if self.nth(1) == K::Question {
+                        self.bump_token();
+                        let marker = self.span();
+                        self.bump_token();
+                        let index = self.delimited_expr();
+                        self.expect(K::RBracket);
+                        ExprKind::Call {
+                            callee: Box::new(self.record_expr(Expr {
+                                span: marker,
+                                kind: ExprKind::Field(Box::new(e), CHECKED_INDEX.into()),
+                            })),
+                            types: vec![],
+                            args: vec![Arg {
+                                expr: index,
+                                pass: Pass::In,
+                                explicit: false,
+                            }],
                         }
                     } else {
                         self.bump_token();
@@ -3431,8 +3831,19 @@ impl<'a> Parser<'a> {
     }
     fn literal(&mut self) -> Option<Literal> {
         match self.kind() {
-            K::Int => {
-                let n = lexer::integer_magnitude(self.bump());
+            kind @ (K::Character | K::Byte) => {
+                let text = self.bump();
+                let scalar = character_scalar(&text, kind).unwrap_or(0);
+                Some(Literal::Int(i128::from(scalar)))
+            }
+            token_kind @ (K::Int | K::SuffixedInt) => {
+                let token = self.bump();
+                let digits = if token_kind == K::SuffixedInt {
+                    lexer::integer_suffix(&token).map_or(token.as_str(), |(digits, _)| digits)
+                } else {
+                    token.as_str()
+                };
+                let n = lexer::integer_magnitude(digits.to_owned());
                 Some(match n {
                     Ok(n) => Literal::int(n),
                     Err(_) => {
@@ -3441,10 +3852,19 @@ impl<'a> Parser<'a> {
                     }
                 })
             }
-            K::Float => {
-                let mut s = self.bump();
-                s.retain(|c| c != '_');
-                Some(Literal::Float(s.parse().unwrap_or(0.0)))
+            K::Float | K::SuffixedFloat => {
+                let token = self.bump();
+                let (digits, kind) = lexer::float_suffix(&token)
+                    .map_or((token.as_str(), None), |(digits, kind)| {
+                        (digits, Some(kind))
+                    });
+                let digits = digits.replace('_', "");
+                let value = if kind == Some(vesper_core::numeric::FloatKind::F32) {
+                    f64::from(digits.parse::<f32>().unwrap_or(0.0))
+                } else {
+                    digits.parse::<f64>().unwrap_or(0.0)
+                };
+                Some(Literal::Float(value))
             }
             K::True => {
                 self.bump_token();
@@ -3467,6 +3887,12 @@ impl<'a> Parser<'a> {
                     }),
                 ))
             }
+            K::ByteString => {
+                let token = self.bump();
+                Some(Literal::ByteString(
+                    byte_string_value(&token).unwrap_or_default(),
+                ))
+            }
             _ => None,
         }
     }
@@ -3481,8 +3907,36 @@ impl<'a> Parser<'a> {
     }
     fn primary_inner(&mut self) -> Expr {
         let start = self.start();
+        let conversion = character_kind(self.kind())
+            .or_else(|| {
+                if self.at(K::SuffixedInt) {
+                    lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+                } else {
+                    None
+                }
+            })
+            .map(|kind| vesper_core::numeric::Conversion::Widen.name(kind))
+            .or_else(|| {
+                if self.at(K::SuffixedFloat) {
+                    lexer::float_suffix(self.text(0)).map(|(_, kind)| {
+                        vesper_core::numeric::float::FloatConversion::Nearest.name(kind)
+                    })
+                } else {
+                    None
+                }
+            });
         let kind = if let Some(l) = self.literal() {
-            ExprKind::Literal(l)
+            if let Some(op) = conversion {
+                ExprKind::Unary(
+                    op,
+                    Box::new(Expr {
+                        kind: ExprKind::Literal(l),
+                        span: start..start,
+                    }),
+                )
+            } else {
+                ExprKind::Literal(l)
+            }
         } else {
             match self.kind() {
                 _ if self.surface && self.at_word(0, "_") => {
@@ -3493,6 +3947,13 @@ impl<'a> Parser<'a> {
                 }
                 K::Lower if self.surface && self.nth(1) == K::Bang => self.surface_macro_call(),
                 _ if self.at_tagged_literal() => self.tagged_literal(),
+                K::Lower
+                    if self.nth(1) == K::ColonColon
+                        && self.text(2) == "from_bits"
+                        && vesper_core::numeric::float::is_float_name(self.text(0)) =>
+                {
+                    ExprKind::Name(self.qualified_path())
+                }
                 _ if self.at_path_root() => {
                     // `self::m::f`, `super::m::T { .. }`, `@scope/name::m::E::V`.
                     let name = self.qualified_path();
@@ -3722,6 +4183,18 @@ impl<'a> Parser<'a> {
         self.builder.start_node(PATTERN);
         let start = self.start();
         let negative = self.eat(K::Minus);
+        let integer_kind = character_kind(self.kind()).or_else(|| {
+            if self.at(K::SuffixedInt) {
+                lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+            } else {
+                None
+            }
+        });
+        let float_kind = if self.at(K::SuffixedFloat) {
+            lexer::float_suffix(self.text(0)).map(|(_, kind)| kind)
+        } else {
+            None
+        };
         let kind = if !negative && self.surface && self.at_pattern_phrase() {
             self.pattern_phrase();
             PatternKind::Wild
@@ -3795,13 +4268,14 @@ impl<'a> Parser<'a> {
         };
         self.builder.finish_node();
         Pattern {
-            integer_kind: None,
+            integer_kind,
+            float_kind,
             kind,
             span: start..self.end(),
         }
     }
     /// The fields of a constructor pattern after its name: `(p, ..)`,
-    /// `{ f: p, f }` or none.
+    /// `{ f: p, f, .. }` or none.
     fn constructor_pattern(&mut self, name: String) -> PatternKind {
         let named = self.at(K::LBrace);
         let mut fields = vec![];
@@ -3813,12 +4287,26 @@ impl<'a> Parser<'a> {
         } else if self.eat(K::LBrace) {
             while !self.at(K::RBrace) && !self.at(K::Eof) {
                 let start = self.start();
+                if self.eat(K::DotDot) {
+                    fields.push((
+                        PATTERN_REST.into(),
+                        Pattern {
+                            integer_kind: None,
+                            float_kind: None,
+                            kind: PatternKind::Wild,
+                            span: start..self.end(),
+                        },
+                    ));
+                    self.eat(K::Comma);
+                    break;
+                }
                 let field = self.lower();
                 let p = if self.eat(K::Colon) {
                     self.pattern()
                 } else {
                     Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(field.clone()),
                         span: start..self.end(),
                     }
@@ -3838,6 +4326,103 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
+    let pattern = |kind| Pattern {
+        kind,
+        span: placeholder.clone(),
+        integer_kind: None,
+        float_kind: None,
+    };
+    let some = pattern(PatternKind::Constructor {
+        name: "Option::Some".into(),
+        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.into())))],
+        named: false,
+    });
+    let none = pattern(PatternKind::Constructor {
+        name: "Option::None".into(),
+        fields: vec![],
+        named: false,
+    });
+    (some, none)
+}
+
+fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -> ExprKind {
+    let bind = format!("$option{}", operator.start);
+    let placeholder = operator.start..operator.start;
+    let (some, none) = option_patterns(&bind, &placeholder);
+    let payload = Expr {
+        kind: ExprKind::Name(bind),
+        span: placeholder.clone(),
+    };
+    if !require {
+        return ExprKind::Match {
+            value: Box::new(value),
+            arms: vec![(some, payload), (none, fallback)],
+        };
+    }
+
+    // Construct the failure result only in the None arm. The ordinary
+    // propagation rules choose the enclosing effect or early return.
+    let result = |name: &str, expr, span| Expr {
+        kind: ExprKind::Call {
+            callee: Box::new(Expr {
+                kind: ExprKind::Name(name.into()),
+                span: placeholder.clone(),
+            }),
+            types: vec![],
+            args: vec![Arg {
+                expr,
+                pass: Pass::In,
+                explicit: false,
+            }],
+        },
+        span,
+    };
+    let missing = operator.start..fallback.span.end;
+    let present = operator.end..operator.end;
+    let match_span = value.span.start..operator.end;
+    ExprKind::Try(Box::new(Expr {
+        span: match_span,
+        kind: ExprKind::Match {
+            value: Box::new(value),
+            arms: vec![
+                (some, result("Result::Ok", payload, present)),
+                (none, result("Result::Err", fallback, missing)),
+            ],
+        },
+    }))
+}
+
+fn character_kind(kind: K) -> Option<vesper_core::numeric::IntegerKind> {
+    use vesper_core::numeric::IntegerKind as Int;
+    match kind {
+        K::Character => Some(Int::U32),
+        K::Byte => Some(Int::U8),
+        _ => None,
+    }
+}
+
+pub(crate) fn character_scalar(token: &str, kind: K) -> Option<u32> {
+    const MAX_ESCAPE_BYTES: usize = 10; // backslash, u, braces and up to six digits
+    let prefix = if kind == K::Byte { "b'" } else { "'" };
+    let contents = token.strip_prefix(prefix)?.strip_suffix('\'')?;
+    if contents.len() > MAX_ESCAPE_BYTES {
+        return None;
+    }
+    if kind == K::Byte && (!contents.is_ascii() || contents.starts_with("\\u")) {
+        return None;
+    }
+    let mode = if kind == K::Byte {
+        Cooked::Bytes
+    } else {
+        Cooked::Text
+    };
+    let decoded = cooked_string_value(contents, mode)?;
+    let mut scalars = decoded.chars();
+    let scalar = u32::from(scalars.next()?);
+    scalars.next().is_none().then_some(scalar)
+}
+
 /// Decode a complete string token from the Vesper lexer.
 pub fn string_literal_value(token: &str) -> Option<String> {
     if token.starts_with('r') {
@@ -3855,7 +4440,15 @@ pub fn string_literal_value(token: &str) -> Option<String> {
     if token.starts_with("\"\"\"") {
         return multiline_string_value(token);
     }
-    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, false)
+    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, Cooked::Text)
+}
+
+pub fn byte_string_value(token: &str) -> Option<Vec<u8>> {
+    let contents = token.strip_prefix("b\"")?.strip_suffix('"')?;
+    cooked_string_value(contents, Cooked::Bytes)?
+        .chars()
+        .map(|scalar| u8::try_from(u32::from(scalar)).ok())
+        .collect()
 }
 
 /// Size of one scalar when written inside a cooked source string.
@@ -3898,14 +4491,24 @@ fn hex_scalar(bytes: &[u8]) -> Option<u32> {
     })
 }
 
-fn cooked_string_value(text: &str, multiline: bool) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cooked {
+    Text,
+    Multiline,
+    Bytes,
+}
+
+fn cooked_string_value(text: &str, mode: Cooked) -> Option<String> {
+    if mode == Cooked::Bytes && !text.is_ascii() {
+        return None;
+    }
     let bytes = text.as_bytes();
     let mut value = String::with_capacity(bytes.len());
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        if c < 32 && !(multiline && c == b'\t') {
+        if c < 32 && !(mode == Cooked::Multiline && c == b'\t') {
             return None;
         }
         if c != b'\\' {
@@ -3926,7 +4529,7 @@ fn cooked_string_value(text: &str, multiline: bool) -> Option<String> {
                 i += 2;
                 char::from_u32(scalar)?
             }
-            b'u' if bytes.get(i) == Some(&b'{') => {
+            b'u' if mode != Cooked::Bytes && bytes.get(i) == Some(&b'{') => {
                 let digits = i + 1;
                 let width = bytes
                     .get(digits..)?
@@ -3969,9 +4572,26 @@ fn multiline_string_value(token: &str) -> Option<String> {
             continue;
         }
         let line = line.strip_prefix(indent)?;
-        result.push_str(&cooked_string_value(line, true)?);
+        result.push_str(&cooked_string_value(line, Cooked::Multiline)?);
     }
     Some(result)
+}
+
+fn let_else_binders(pattern: &Pattern, binders: &mut Vec<Pattern>) {
+    match &pattern.kind {
+        PatternKind::Bind(_) => binders.push(pattern.clone()),
+        PatternKind::Tuple(children) => {
+            for child in children {
+                let_else_binders(child, binders);
+            }
+        }
+        PatternKind::Constructor { fields, .. } => {
+            for (_, child) in fields {
+                let_else_binders(child, binders);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn pattern_bindings(p: &Pattern, names: &mut scope::ScopedNames) {
@@ -4037,22 +4657,18 @@ pub(crate) fn contextual_item_names(
     names
 }
 
-/// The value of a value enum member's initializer built from non-negative
-/// integer literals, the enum's earlier non-negative members `Name::M`
-/// (`known`) and the operators `+ - * / % & | ^ << >>`, when every step
-/// stays within `0..=u64::MAX`. Range checks against the representation
-/// stay with the checker, which sees the folded literal.
-fn fold_member(
+/// A nonnegative integer expression whose operands and intermediate results
+/// fit the specified bound, with shifts within the specified width.
+fn fold_nonnegative_integer(
     e: &Expr,
-    name: &str,
-    known: &std::collections::BTreeMap<String, i128>,
+    maximum: u64,
+    width: u32,
+    name_value: &impl Fn(&str) -> Option<u64>,
 ) -> Option<u64> {
-    let fold = |e: &Expr| fold_member(e, name, known);
-    match &e.kind {
+    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, name_value);
+    let value = match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
-        ExprKind::Name(n) => known
-            .get(n.strip_prefix(name)?.strip_prefix("::")?)
-            .and_then(|v| u64::try_from(*v).ok()),
+        ExprKind::Name(n) => name_value(n),
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -4068,13 +4684,14 @@ fn fold_member(
                 "&" => Some(a & b),
                 "|" => Some(a | b),
                 "^" => Some(a ^ b),
-                "<<" if b < 64 && (a << b) >> b == a => Some(a << b),
-                ">>" if b < 64 => Some(a >> b),
+                "<<" if b < u64::from(width) && (a << b) >> b == a => Some(a << b),
+                ">>" if b < u64::from(width) => Some(a >> b),
                 _ => None,
             }
         }
         _ => None,
-    }
+    }?;
+    (value <= maximum).then_some(value)
 }
 
 /// The integer a constant initializer spells: a literal or a negated one.
@@ -4082,6 +4699,17 @@ fn int_value(e: &Expr) -> Option<i128> {
     match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => Some(*n),
         ExprKind::Unary(op, v) if op == "-" => int_value(v)?.checked_neg(),
+        ExprKind::Unary(op, v)
+            if let Some((vesper_core::numeric::Conversion::Widen, kind)) =
+                vesper_core::numeric::conversion(op)
+                && matches!(
+                    kind,
+                    vesper_core::numeric::IntegerKind::U8 | vesper_core::numeric::IntegerKind::U32
+                ) =>
+        {
+            let scalar = int_value(v)?;
+            kind.fits(scalar).then_some(scalar)
+        }
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -4090,13 +4718,21 @@ fn int_value(e: &Expr) -> Option<i128> {
     }
 }
 
-/// The literal value of a module constant's function, when its initializer
-/// is an integer (possibly negated) or `bool` literal: such a constant may
-/// be a match pattern. A literal past `i128::MAX` is kept as `WideInt`.
+/// The literal value of a module constant's function, for use in patterns.
+/// Includes checked nonnegative integer expressions on one-word kinds.
 pub fn const_literal(f: &Function) -> Option<Literal> {
     let body = f.body.as_ref()?;
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
+    }
+    if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(&f.result)
+        && !kind.wide()
+        && let Some(n) =
+            fold_nonnegative_integer(body, u64::try_from(kind.max()).ok()?, kind.bits(), &|_| {
+                None
+            })
+    {
+        return Some(Literal::Int(i128::from(n)));
     }
     match &body.kind {
         ExprKind::Block {
@@ -4166,6 +4802,7 @@ fn splat(value: Expr, n: usize, span: Span) -> ExprKind {
         statements: vec![Statement::Let {
             pat: Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Bind(ARRAY_SPLAT_BINDING.into()),
                 span: value.span.clone(),
             },

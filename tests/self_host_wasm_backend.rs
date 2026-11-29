@@ -728,7 +728,6 @@ const LOOP_PROGRAMS: &[&str] = &[
 
 #[test]
 fn saturating_casts_run_like_the_evaluator() {
-    let port = package().entry("wasm_backend_compile", false);
     let sources = [
         "fn cast(x: i64) -> u8 { x as| u8 }
          fn main() -> i64 { if cast(-1) == 0 && cast(300) == 255 { 1 } else { 0 } }",
@@ -744,7 +743,58 @@ fn saturating_casts_run_like_the_evaluator() {
                  && small(-129) == -128 && small(128) == 127 { 1 } else { 0 }
          }",
     ];
-    for source in sources {
+    port_runs_like_evaluator(&sources);
+}
+
+#[test]
+fn byte_strings_run_like_the_evaluator() {
+    port_runs_like_evaluator(&[r#"
+        fn len(in bytes: Slice[u8]) -> u64 { bytes.len() }
+        fn main() -> i64 {
+            let bytes = b"A\xFF\0";
+            let byte = match bytes.try_get(1) { Some(x) => x, None => 0u8 };
+            if byte == 255 && len(bytes) == 3 && len(b"") == 0 { 1 } else { 0 }
+        }
+    "#]);
+}
+
+#[test]
+fn checked_indexes_run_like_the_evaluator() {
+    port_runs_like_evaluator(&["
+        fn bump(inout writes: u64) -> u8 { writes = writes +% 1; 42 }
+        fn put(inout bytes: Slice[u8], i: u64, inout writes: u64) -> bool {
+            bytes[?i] = bump(inout writes)
+        }
+        fn main() -> i64 {
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.push(1);
+            let mut writes = 0u64;
+            let yes = put(inout bytes.as_slice_mut(), 0, inout writes);
+            let no = put(inout bytes.as_slice_mut(), 1, inout writes);
+            let first = bytes[?0] ?? 0u8;
+            let fallback = bytes[?1] ?? 7u8;
+            if yes && !no && writes == 1 && first == 42 && fallback == 7 { 1 } else { 0 }
+        }
+    "]);
+}
+
+#[test]
+fn implicit_sequence_views_run_like_the_evaluator() {
+    port_runs_like_evaluator(&["
+        fn len[T: copy](in b: Slice[T]) -> u64 { b.len() }
+        fn main() -> i64 {
+            let mut source = ChunkSeq::new[u8]();
+            source.push(7);
+            let mut destination = ChunkSeq::new[u8]();
+            destination.extend(source);
+            if len(destination) == 1 && (destination[?0] ?? 0u8) == 7 { 1 } else { 0 }
+        }
+    "]);
+}
+
+fn port_runs_like_evaluator(sources: &[&str]) {
+    let port = package().entry("wasm_backend_compile", false);
+    for &source in sources {
         let parsed = vesper::parser::parse(source);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let checked = vesper::check::check(&parsed.module);

@@ -3777,6 +3777,64 @@ fn vesper_inout_arguments_to_fail_only_callees_match() {
 /// comparisons of a JIT-running host.
 const MIN_FAIL_SRET: u64 = 16;
 
+/// An `inout` sequence parameter lent on to a `fail_only` callee: `relay`'s
+/// `xs` keeps its home slot once. Its local entry carried `LOCAL_HOME`
+/// twice before, so the emitter read it as a product parameter with no
+/// address and lent the wrong word (serde's `index::container`, #3105).
+const SEQ_PARAM_FAIL_SOURCE: &str = "
+enum Oops {
+    Big,
+}
+fn push_checked(p: u64, inout xs: ChunkSeq[u64]) -> Unit eff [Fail[Oops]] {
+    if p > 100 {
+        Fail::raise(Oops::Big);
+    }
+    xs.push(p);
+}
+fn relay(p: u64, inout xs: ChunkSeq[u64]) -> Unit eff [Fail[Oops]] {
+    push_checked(p, inout xs);
+    push_checked(wrapping_add(p, 1), inout xs);
+}
+fn main() -> u64 {
+    let mut xs = ChunkSeq::new[u64]();
+    handle Fail[Oops] in {
+        relay(3, inout xs);
+        relay(200, inout xs);
+        wrapping_add(xs.len(), 100)
+    } with {
+        return value => value,
+        raise(error, resume) => 1000,
+    }
+}
+";
+
+#[test]
+fn vesper_inout_sequence_params_to_fail_only_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SEQ_PARAM_FAIL_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("seq_param_fail", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "seq_param_fail: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_SEQ_PARAM_FAIL_EMITTED,
+            "only {emitted} seq_param_fail functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `relay` at both optimizer settings, once per comparison.
+const MIN_SEQ_PARAM_FAIL_EMITTED: u64 = 2;
+
 /// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
 /// passive for the frame, and a foreign operation is a direct call of its
 /// import symbol.
@@ -4496,7 +4554,8 @@ fn vesper_chunk_seq_bodies_match() {
 /// comparisons of a JIT-running host.
 const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
 
-/// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls, freed
+/// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls or from
+/// an `if` or `match` that joins several (a block parameter, #2909), freed
 /// when bound again and at each return, left empty when moved out; and
 /// temporary sequences, freed after the call that borrows them or where
 /// they are discarded.
@@ -4556,10 +4615,25 @@ fn discarded(n: u64) -> u64 {
     fresh(n);
     wrapping_add(n, 1)
 }
+fn chosen(n: u64) -> u64 {
+    let s = if n > 3 { fresh(n) } else { ChunkSeq::new[u64]() };
+    s.len()
+}
+fn matched(n: u64) -> u64 {
+    let mut s = match n {
+        0 => ChunkSeq::new[u64](),
+        1 => fresh(1),
+        _ => fresh(wrapping_add(n, 4)),
+    };
+    let first = s.len();
+    s = if n > 2 { fresh(n) } else { fresh(wrapping_add(n, 9)) };
+    wrapping_add(first, s.len())
+}
 fn main() -> i64 {
     let h = handed(4);
     let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len()
-        ^ temp_len(2) ^ temp_pair(5) ^ discarded(6);
+        ^ temp_len(2) ^ temp_pair(5) ^ discarded(6) ^ chosen(2) ^ chosen(8) ^ matched(0)
+        ^ matched(1) ^ matched(6);
     handle Fail[RuntimeError] in {
         wrapping_i64(total ^ first_of(11))
     } with {
@@ -4600,7 +4674,7 @@ fn vesper_seq_drop_slots_match() {
 
 /// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
 /// settings, both comparisons of a JIT-running host.
-const MIN_SEQ_DROPS_EMITTED: u64 = 22;
+const MIN_SEQ_DROPS_EMITTED: u64 = 28;
 
 /// Early returns from a body with sequence drop slots (#2909, the hybrid
 /// codegen_control module's `build_vtable_data`): each `return` frees
@@ -6057,7 +6131,10 @@ fn vesper_inout_lends_match() {
 /// and a call whose result is the caller's own result (`home_pair`).
 /// A `ChunkSeq` local or parameter lent `inout` (`grow_on`, `grow_local`)
 /// is lent its handle word's address, as a scalar local is. A scalar
-/// handed on `sink` (`eat_on`) is passed as an `in` one is.
+/// handed on `sink` (`eat_on`) is passed as an `in` one is. A struct that
+/// holds a sequence (`make_bin`) is written to zeroed storage
+/// (`ZEROED_CALL`), its result home (`wrap_bin`) or its field home
+/// (`hold`).
 const INOUT_RESULTS: &str = "
 copy struct Pair {
     a: u64,
@@ -6154,8 +6231,35 @@ fn eat_on(n: u64) -> u64 {
     let w = eat(sink v, 2);
     wrapping_add(w, eat(sink n, 1))
 }
+struct Bin {
+    items: ChunkSeq[u64],
+    n: u64
+}
+struct Holder {
+    bin: Bin,
+    k: u64
+}
+fn make_bin(n: u64) -> Bin {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(n);
+    items.push(wrapping_add(n, 1));
+    Bin { items: items, n: n }
+}
+fn wrap_bin(n: u64) -> Bin {
+    make_bin(wrapping_mul(n, 2))
+}
+fn hold(n: u64) -> Holder {
+    Holder { bin: make_bin(n), k: 3 }
+}
+fn bin_sum(n: u64) -> u64 {
+    let b = make_bin(n);
+    let w = wrap_bin(n);
+    let h = hold(n);
+    wrapping_add(wrapping_add(b.n, b.items.len()), wrapping_add(w.n, wrapping_add(h.k, h.bin.n)))
+}
 fn main() -> u64 {
-    wrapping_add(wrapping_add(use_all(6), use_all(1)), wrapping_add(grow_local(3), eat_on(4)))
+    let s = wrapping_add(grow_local(3), wrapping_add(eat_on(4), bin_sum(5)));
+    wrapping_add(wrapping_add(use_all(6), use_all(1)), s)
 }
 ";
 
@@ -6183,12 +6287,98 @@ fn vesper_inout_result_calls_match() {
     });
 }
 
+/// A `Fail::raise` whose `Never` result stands in a struct-typed `if`
+/// (#2962, prism's `decoder_core_new`): one branch raises, the other
+/// builds the struct, which holds sequences and is returned through the
+/// result pointer.
+const RAISE_PRODUCT: &str = "
+copy enum Error {
+    InvalidLimits,
+    Other
+}
+copy struct Limits {
+    head: u64,
+    body: u64,
+    most: u64
+}
+struct Head {
+    method: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    length: u64,
+    close: bool
+}
+struct Core {
+    limits: Limits,
+    scan: u64,
+    ended: bool,
+    head: Head
+}
+fn empty_head() -> Head {
+    Head { method: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64](), length: 0, close: false }
+}
+fn core_new(limits: Limits) -> Core eff [Fail[Error]] {
+    let sum = wrapping_add(limits.head, limits.body);
+    if limits.head < 4 || sum < limits.head || sum > limits.most {
+        Fail::raise(Error::InvalidLimits)
+    } else {
+        Core { limits: limits, scan: 0, ended: false, head: empty_head() }
+    }
+}
+fn scan_of(limits: Limits) -> u64 eff [Fail[Error]] {
+    let c = core_new(limits);
+    wrapping_add(c.scan, c.head.length)
+}
+fn main() -> u64 {
+    let good = handle Fail[Error] in {
+        scan_of(Limits { head: 8, body: 8, most: 64 })
+    } with {
+        return v => v,
+        raise(_e, _) => 7,
+    };
+    let bad = handle Fail[Error] in {
+        scan_of(Limits { head: 1, body: 8, most: 64 })
+    } with {
+        return v => v,
+        raise(_e, _) => 7,
+    };
+    wrapping_add(good, bad)
+}
+";
+
+/// `core_new` and `empty_head` at both optimizer settings.
+const MIN_RAISE_PRODUCT_EMITTED: u64 = 4;
+
+#[test]
+fn vesper_raise_in_struct_results_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(RAISE_PRODUCT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("raise_product", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "raise_product: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_RAISE_PRODUCT_EMITTED,
+            "only {emitted} raise-in-struct functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The emissions from Vesper `INOUT_RESULTS` must reach over both builds:
-/// 48, against 34 with none of these calls planned. `use_all`,
+/// 58, against 34 with none of these calls planned (before `bin_sum`'s
+/// functions, which bring 54 without `ZEROED_CALL`). `use_all`,
 /// `home_pair` and `home_quad` plan their result calls, `grow_on` and
-/// `grow_local` lend their `ChunkSeq` locals, and `eat_on` hands its
-/// scalars on `sink`.
-const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 48;
+/// `grow_local` lend their `ChunkSeq` locals, `eat_on` hands its scalars
+/// on `sink`, and `wrap_bin`, `hold` and `bin_sum` call `make_bin`.
+const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 58;
 
 /// `push` on a `ChunkSeq` field of an `inout` struct (`self.body.push(n)`,
 /// as the checks module's `Checks::fields` pushes, #2653), and on one of
@@ -6605,6 +6795,167 @@ fn vesper_pop_clear_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_POP_CLEAR_EMITTED: u64 = 12;
 
+/// `push_str` of a `Str` onto a `String` (#2653): kit's `greet`, a string
+/// built from `String::with_capacity`, a literal and a parameter, and
+/// `push_str` on a `String` lent `inout` that grows past its capacity.
+const PUSH_STR: &str = "
+fn greet(in name: Str) -> String {
+    let mut s = String::with_capacity(8);
+    s.push_str(\"hello, \");
+    s.push_str(name);
+    s
+}
+
+fn shout(inout s: String, in tail: Str) {
+    s.push_str(tail);
+    s.push_str(\"!\");
+}
+
+fn main() -> i64 {
+    let mut g = greet(in \"vesper\");
+    for _ in 0..40 {
+        shout(inout g, in \"abc\");
+    }
+    wrapping_i64(g.len())
+}
+";
+
+#[test]
+fn vesper_push_str_matches() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(PUSH_STR);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("push_str", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "push_str (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_PUSH_STR_EMITTED / 2
+            } else {
+                MIN_PUSH_STR_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} push_str functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `PUSH_STR`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_PUSH_STR_EMITTED: u64 = 8;
+
+/// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
+/// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
+/// aegis's `sig_structure` (`try_copy_from` of a literal's bytes and of a
+/// parameter, its fit unused), a sub-slice source, and a `ChunkSeq`
+/// receiver.
+const COPY_FROM: &str = "
+fn p_copy(inout out: Slice[u32], in src: Slice[u32]) eff [Fail[RuntimeError]] {
+    out.copy_from(0, in src);
+}
+
+fn write_bstr(inout out: Slice[u8], at: u64, in data: Slice[u8]) -> u64 {
+    out.try_copy_from(at, in data);
+    wrapping_add(at, data.len())
+}
+
+fn sig(in pay: Slice[u8], inout out: Slice[u8]) -> u64 {
+    let context = \"Signature1\".as_bytes();
+    out.try_copy_from(2, in context);
+    let p = wrapping_add(2, context.len());
+    write_bstr(inout out, p, in pay)
+}
+
+fn fits(inout out: Slice[u8], in b: Slice[u8], off: u64, len: u64) -> bool {
+    out.try_copy_from(1, in b[off..wrapping_add(off, len)])
+}
+
+fn framed(in body: Slice[u8]) -> u64 eff [Fail[RuntimeError]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.resize(wrapping_add(body.len(), 4), 0);
+    buf.copy_from(4, in body);
+    buf.len()
+}
+
+fn copies() -> u64 eff [Fail[RuntimeError]] {
+    let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    out.resize(6, 1);
+    let mut src: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    src.push(5);
+    src.push(7);
+    p_copy(inout out.as_slice_mut(), in src.as_slice());
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.resize(40, 0);
+    let n = sig(in \"payload\".as_bytes(), inout bytes.as_slice_mut());
+    let ok = fits(inout bytes.as_slice_mut(), in \"abcdef\".as_bytes(), 1, 3);
+    let no = fits(inout bytes.as_slice_mut(), in \"abcdef\".as_bytes(), 2, 60);
+    let f = framed(in \"xyz\".as_bytes());
+    let mut t: u64 = 0;
+    if ok {
+        t = wrapping_add(t, 1);
+    }
+    if no {
+        t = wrapping_add(t, 2);
+    }
+    wrapping_add(wrapping_add(n, f), wrapping_add(t, out.len()))
+}
+
+fn main() -> i64 {
+    let s = handle Fail[RuntimeError] in { copies() } with { return v => v, raise(e, k) => 4141, };
+    wrapping_i64(s)
+}
+";
+
+#[test]
+fn vesper_copy_from_matches() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(COPY_FROM);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("copy_from", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "copy_from (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_COPY_FROM_EMITTED / 2
+            } else {
+                MIN_COPY_FROM_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} copy_from functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `COPY_FROM`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_COPY_FROM_EMITTED: u64 = 16;
+
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
 /// (`PoolKind::Hoisted`) and lowering's sequence rows
@@ -7016,6 +7367,239 @@ fn vesper_failing_sret_calls_match() {
 /// `FAILING_SRET_CALLS`' functions emitted from Vesper, both settings,
 /// both comparisons of a JIT-running host.
 const MIN_FAILING_SRET_EMITTED: u64 = 8;
+
+/// A sequence local lent `inout` to a call (#2909), as flux's `cdc_ingest`
+/// lends its cursor and stats to `cdc_decode`: the handle word goes through
+/// a slot and is read back after the call.
+const LENT_SEQ_CALLS: &str = "
+fn fill(inout out: ChunkSeq[u64], n: u64) {
+    for i in 0..n {
+        out.push(i);
+    }
+}
+fn ingest(inout next: ChunkSeq[u64], inout stats: ChunkSeq[i64], n: u64) {
+    fill(inout next, n);
+    stats.push(wrapping_i64(n));
+}
+fn total(n: u64) -> u64 {
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    fill(inout s, n);
+    s.len()
+}
+fn main() -> i64 {
+    let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut stats: ChunkSeq[i64] = ChunkSeq::new[i64]();
+    ingest(inout next, inout stats, 3);
+    wrapping_i64(wrapping_add(wrapping_add(next.len(), total(4)), stats.len()))
+}
+";
+
+#[test]
+fn vesper_lent_seq_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LENT_SEQ_CALLS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("lent seq calls", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "lent seq calls: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_LENT_SEQ_EMITTED / 2
+        } else {
+            MIN_LENT_SEQ_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} lent seq call functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `LENT_SEQ_CALLS`' functions emitted from Vesper, both settings, both
+/// comparisons of a JIT-running host.
+const MIN_LENT_SEQ_EMITTED: u64 = 10;
+
+/// Calls whose struct or sequence result owns a sequence (#2909), as
+/// semver's `compare`, aura's `audit_tree` and the hybrid modules'
+/// `*_input_new` hand on their helpers' results: written through the
+/// caller's own result pointer, a field of it, or zeroed fresh storage. A
+/// local bound to such a result (`class_of`, `classify`) needs its fields
+/// dropped, so those functions stay with the walk.
+const OWNED_RESULT_CALLS: &str = "
+struct Q {
+    class: u64,
+    issues: ChunkSeq[u64],
+    pool: ChunkSeq[u8],
+}
+struct Input {
+    q: Q,
+    tag: u64,
+}
+struct Pair {
+    a: u64,
+    b: u32,
+}
+struct Rows {
+    rows: ChunkSeq[Pair],
+    n: u64,
+}
+fn rows_new(n: u64) -> Rows {
+    let mut rows: ChunkSeq[Pair] = ChunkSeq::new[Pair]();
+    rows.push(Pair { a: n, b: 1 });
+    Rows { rows: rows, n: n }
+}
+fn rows_n(n: u64) -> u64 {
+    let r = rows_new(n);
+    wrapping_add(r.n, r.rows.len())
+}
+fn q_new(class: u64) -> Q {
+    let mut issues: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    issues.push(class);
+    Q { class: class, issues: issues, pool: ChunkSeq::new[u8]() }
+}
+fn compare(class: u64) -> Q {
+    q_new(class)
+}
+fn input_new() -> Input {
+    Input { q: q_new(3), tag: 7 }
+}
+fn bytes_of(in input: Slice[u8]) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    out.extend(in input);
+    out
+}
+fn interface_file(in input: Slice[u8]) -> ChunkSeq[u8] {
+    bytes_of(in input)
+}
+fn q_class(in q: Q) -> u64 {
+    wrapping_add(q.class, q.issues.len())
+}
+struct Tagged {
+    label: String,
+    n: u64,
+    inner: Q,
+}
+fn tagged(n: u64) -> Tagged {
+    let mut label = \"\";
+    label.reserve(n);
+    Tagged { label: label, n: n, inner: q_new(n) }
+}
+fn grow(inout q: Q) {
+    q.issues.push(9);
+}
+fn grown(n: u64) -> u64 {
+    let mut q = q_new(n);
+    grow(inout q);
+    q.issues.len()
+}
+fn named(n: u64) -> u64 {
+    let t = tagged(n);
+    wrapping_add(t.n, t.inner.class)
+}
+fn looped(n: u64) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..n {
+        let q = q_new(i);
+        s = wrapping_add(s, q.class);
+    }
+    s
+}
+fn early(n: u64) -> u64 {
+    let q = q_new(n);
+    if n > 3 {
+        return 1;
+    }
+    q.class
+}
+enum Slot {
+    Empty,
+    Full(ChunkSeq[u64]),
+}
+struct Held {
+    slot: Slot,
+    n: u64,
+}
+fn held(n: u64) -> Held {
+    Held { slot: Slot::Empty, n: n }
+}
+fn held_n(n: u64) -> u64 {
+    let h = held(n);
+    h.n
+}
+fn moved(n: u64) -> Q {
+    let q = q_new(n);
+    q
+}
+fn eat(q: Q) -> u64 {
+    q.class
+}
+fn eaten(n: u64) -> u64 {
+    let q = q_new(n);
+    eat(q)
+}
+fn class_of(class: u64) -> u64 {
+    let q = q_new(class);
+    q.class
+}
+fn classify(class: u64) -> u64 {
+    let q = q_new(class);
+    q_class(in q)
+}
+fn main() -> i64 {
+    let q = compare(2);
+    let c0 = wrapping_add(wrapping_add(classify(4), class_of(5)), wrapping_add(grown(2), named(3)));
+    let c1 = wrapping_add(wrapping_add(looped(4), early(2)), wrapping_add(early(5), held_n(6)));
+    let c2 = wrapping_add(wrapping_add(eaten(2), moved(3).class), rows_n(4));
+    let c = wrapping_add(c0, wrapping_add(c1, c2));
+    let i = input_new();
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.push(5);
+    text.push(6);
+    let f = interface_file(in text.as_slice());
+    wrapping_i64(wrapping_add(wrapping_add(q.class, i.tag), wrapping_add(i.q.class, wrapping_add(f.len(), c))))
+}
+";
+
+#[test]
+fn vesper_owned_result_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(OWNED_RESULT_CALLS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("owned result calls", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "owned result calls: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_OWNED_RESULT_EMITTED / 2
+        } else {
+            MIN_OWNED_RESULT_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} owned result call functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `OWNED_RESULT_CALLS`' functions emitted from Vesper, both settings,
+/// both comparisons of a JIT-running host.
+const MIN_OWNED_RESULT_EMITTED: u64 = 38;
 
 /// `ChunkSeq::clear` of one-word elements (#2653): of an `inout`
 /// parameter, as forge's `delimiters` clears its stack, and of a local.

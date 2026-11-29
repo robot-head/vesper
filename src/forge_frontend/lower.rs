@@ -719,6 +719,7 @@ impl<'a> Builder<'a> {
                             let name = name.clone();
                             let pat = Pattern {
                                 integer_kind: None,
+                                float_kind: None,
                                 kind: PatternKind::Bind(name),
                                 span: self.anchor(*binder, depth + 1)?,
                             };
@@ -950,6 +951,9 @@ impl Emitter<'_> {
                     self.emit(&text, token)?;
                 }
                 Literal::Float(_) => return Err(LowerError::Unsupported("float literal")),
+                Literal::ByteString(_) => {
+                    return Err(LowerError::Unsupported("byte string literal"));
+                }
             },
             ExprKind::Call {
                 callee,
