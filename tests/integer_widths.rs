@@ -108,7 +108,7 @@ fn tuple(items: &[String]) -> String {
 #[test]
 fn binary_operators_agree_on_every_kind_at_boundaries() {
     type Reference = fn(IntegerKind, i128, i128) -> Result<i128, ArithFailure>;
-    let operators: [(&str, Reference); 16] = [
+    let operators: [(&str, Reference); 19] = [
         ("a + b", |k, a, b| k.checked("+", a, b)),
         ("a - b", |k, a, b| k.checked("-", a, b)),
         ("a * b", |k, a, b| k.checked("*", a, b)),
@@ -123,6 +123,15 @@ fn binary_operators_agree_on_every_kind_at_boundaries() {
         ("a +% b", |k, a, b| Ok(k.wrapping("+", a, b))),
         ("a -% b", |k, a, b| Ok(k.wrapping("-", a, b))),
         ("a *% b", |k, a, b| Ok(k.wrapping("*", a, b))),
+        ("a +| b", |k, a, b| {
+            Ok(a.saturating_add(b).clamp(k.min(), k.max()))
+        }),
+        ("a -| b", |k, a, b| {
+            Ok(a.saturating_sub(b).clamp(k.min(), k.max()))
+        }),
+        ("a *| b", |k, a, b| {
+            Ok(a.saturating_mul(b).clamp(k.min(), k.max()))
+        }),
         ("if a < b { a } else { b }", |_, a, b| Ok(a.min(b))),
         ("if a == b { a } else { ~b }", |k, a, b| {
             Ok(if a == b { a } else { k.not(b) })
@@ -157,6 +166,22 @@ fn wrapping_infix_is_total_and_uses_arithmetic_precedence() {
     );
     rejects("fn f(a: f64, b: f64) -> f64 { a +% b }", "E0200");
     rejects("fn f(a: u8, b: u16) -> u8 { a *% b }", "E0200");
+}
+
+#[test]
+fn saturating_operators_keep_integer_bounds() {
+    agree(
+        "fn main() -> (u128, u128, i128, i128, u8) {
+             let top: u128 = 340282366920938463463374607431768211455;
+             let zero: u128 = 0;
+             let bottom: i128 = -170141183460469231731687303715884105728;
+             let small: u8 = 250 +| 3 *| 4;
+             (top +| 1, zero -| 1, bottom *| -1, bottom -| 1, small)
+         }",
+        "(340282366920938463463374607431768211455, 0, 170141183460469231731687303715884105727, -170141183460469231731687303715884105728, 255)",
+    );
+    rejects("fn f(a: u8, b: u16) -> u8 { a +| b }", "E0200");
+    rejects("fn f(a: f64, b: f64) -> f64 { a *| b }", "E0200");
 }
 
 #[test]
@@ -267,6 +292,88 @@ fn cast_operators_preserve_modes_and_precedence() {
     rejects("fn f(x: u64) -> u8 { x :> u8 }", "E0200");
     rejects("fn f(x: f64) -> u8 { x as% u8 }", "E0200");
     rejects("fn f(x: u64) -> u8 { x as? u8 }", "E0401");
+}
+
+#[test]
+fn saturating_casts_clamp_and_handle_floats() {
+    agree(
+        "fn neg(x: i128) -> u128 { x as| u128 }
+         fn to_signed(x: u128) -> i128 { x as| i128 }
+         fn to_small(x: i128) -> i8 { x as| i8 }
+         fn to_byte(x: i64) -> u8 { x as| u8 }
+         fn main() -> (u128, i128, i8, i8, u8, u8) {
+             (neg(-5), to_signed(340282366920938463463374607431768211455),
+              to_small(-129), to_small(99), to_byte(-1), to_byte(300))
+         }",
+        "(0, 170141183460469231731687303715884105727, -128, 99, 0, 255)",
+    );
+    agree(
+        "fn narrow(x: f64) -> u8 { x as| u8 }
+         fn signed(x: f32) -> i16 { x as| i16 }
+         fn main() -> (u8, u8, u8, u8, i16, i16) {
+             (narrow(12.9), narrow(1.0 / 0.0), narrow(-1.0 / 0.0),
+              narrow(0.0 / 0.0), signed(-10.9), signed(-32769.0))
+         }",
+        "(12, 255, 0, 0, -10, -32768)",
+    );
+    rejects("fn f(x: f64) -> u128 { x as| u128 }", "E0200");
+}
+
+#[test]
+fn scalar_literals_have_fixed_integer_types() {
+    agree(
+        r"const SEP: u8 = b':';
+          fn classify(x: u8) -> u32 {
+              match x { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' }
+          }
+          fn main() -> (u32, u32, u32, u8) {
+              (classify(b':'), classify(b'\xFF'), classify(b' '), b'\'')
+          }",
+        "(955, 128578, 0, 39)",
+    );
+    rejects("fn f() -> u8 { 'a' }", "E0200");
+    rejects("fn f() -> u32 { b'a' }", "E0200");
+}
+
+#[test]
+fn numeric_suffixes_fix_width_and_round_once() {
+    agree(
+        "fn classify(x: f32) -> bool { match x { -1.5f32 => true, _ => false } }
+         fn main() -> (u8, i8, u64, i128, u128, u32, bool) {
+            (0xff_u8, -128i8, 18446744073709551615u64,
+             -170141183460469231731687303715884105728i128,
+             340282366920938463463374607431768211455u128,
+             to_bits_f32(1.0000000596046447753906250000000001f32), classify(-1.5f32))
+         }",
+        "(255, -128, 18446744073709551615, -170141183460469231731687303715884105728, 340282366920938463463374607431768211455, 1065353217, true)",
+    );
+    rejects("fn f() -> i64 { 1u8 }", "E0200");
+    rejects("fn f() -> u8 { 256u8 }", "E0200");
+    rejects("fn f() -> i8 { -129i8 }", "E0200");
+    rejects("fn f(x: u8) { match x { 256u8 => (), _ => () } }", "E0209");
+    rejects("fn f(x: f32) { match x { 0f64 => (), _ => () } }", "E0200");
+}
+
+#[test]
+fn byte_strings_borrow_exact_static_bytes() {
+    agree(
+        r#"fn len(in s: Slice[u8]) -> u64 { s.len() }
+           fn main() -> (u8, u64, u64) {
+               let s = b"A\xFF\0";
+               let byte = match s.try_get(1) { Some(x) => x, None => 0u8 };
+               (byte, len(s), len(b""))
+           }"#,
+        "(255, 3, 0)",
+    );
+    rejects(r#"fn f() { let mut bytes = b"A"; }"#, "E1531");
+    rejects(
+        r#"fn f() { let bytes = b"A"; bytes.try_set(0, 1); }"#,
+        "E0307",
+    );
+    rejects(
+        r#"fn sink_bytes(inout s: Slice[u8]) {} fn f() { sink_bytes(inout b"A"); }"#,
+        "E0300",
+    );
 }
 
 #[test]

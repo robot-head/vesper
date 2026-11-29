@@ -463,7 +463,7 @@ pub fn ik_mask(scalar: u8) -> u64 {
     }
 }
 
-fn ik_min(scalar: u8) -> i64 {
+pub fn ik_min(scalar: u8) -> i64 {
     if scalar == SC_I8 {
         -128
     } else if scalar == SC_I16 {
@@ -475,7 +475,7 @@ fn ik_min(scalar: u8) -> i64 {
     }
 }
 
-fn ik_max(scalar: u8) -> i64 {
+pub fn ik_max(scalar: u8) -> i64 {
     if scalar == SC_I8 {
         127
     } else if scalar == SC_I16 {
@@ -1525,6 +1525,31 @@ impl L {
         at
     }
 
+    fn byte_string_literal(inout self, text: u32) -> u64 {
+        let limit = self.ctx.names.size(text);
+        let mut bytes = ChunkSeq::with_capacity[u8](limit);
+        let mut i: u64 = 0;
+        let ascii_limit: u8 = 128;
+        let continuation_mask: u8 = 63;
+        let byte_scalar_lead_mask: u8 = 3;
+        let tail_width: u32 = 6;
+        while i < limit {
+            let lead = self.ctx.names.byte(text, i);
+            i = inc(i);
+            if lead < ascii_limit {
+                bytes.push(lead);
+            } else {
+                let tail = self.ctx.names.byte(text, i);
+                bytes.push(
+                    ((lead & byte_scalar_lead_mask) <<% tail_width) | (tail & continuation_mask)
+                );
+                i = inc(i);
+            }
+        }
+        let address = self.builder.data(in bytes);
+        self.literal_view(address, bytes.len())
+    }
+
     // `$str_eq(a, b)`.
     fn str_eq(inout self) -> u32 {
         if self.h_str_eq != NONE32 {
@@ -2429,6 +2454,8 @@ impl L {
                 self.cur_fn.code.u64_const(lit_addr);
                 self.cur_fn.code.call(str_eq_idx);
                 self.cur_fn.code.op(OP_I32_WRAP_I64);
+            } else if lit_kind == Lit::ByteString {
+                Fail::raise(werr(K_UNSUPPORTED, U_GENERIC_OPERATION, lit_kind));
             } else if self.is_u128(ty) {
                 self.wide_lit_eq(val, lo, hi);
             } else {
@@ -2652,6 +2679,11 @@ impl L {
                 let dest = self.dest(dest_val);
                 self.cur_fn.code.u64_const(value);
                 self.cur_fn.code.set(dest);
+            } else if lit_kind == Lit::ByteString {
+                let value = self.byte_string_literal(n32(lo));
+                let dest = self.dest(dest_val);
+                self.cur_fn.code.u64_const(value);
+                self.cur_fn.code.set(dest);
             } else if self.is_u128(ty) {
                 self.wide_const(dest_val, lo, hi);
             } else {
@@ -2780,14 +2812,6 @@ impl L {
                 self.cur_fn.code.get(operand);
                 self.cur_fn.code.op(OP_I64_EQZ);
                 self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
-            } else if self.is_op(op_sym, "!") && is_int(scalar) {
-                self.cur_fn.code.get(operand);
-                if ik_unsigned(scalar) {
-                    self.cur_fn.code.u64_const(ik_mask(scalar));
-                } else {
-                    self.cur_fn.code.i64_const(-1);
-                }
-                self.cur_fn.code.op(OP_I64_XOR);
             } else if self.is_op(op_sym, "-") && scalar == SC_F64 {
                 self.cur_fn.code.get(operand);
                 self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
@@ -2816,6 +2840,17 @@ impl L {
             } else if self.float_unary(op_sym, operand, scalar, ty) {
                 // a float conversion or bit reinterpretation: the value on
                 // the stack.
+            } else if self.has_prefix(op_sym, "saturating$") {
+                let to = self.scalar_of(ty);
+                let (word, from) = if scalar == SC_F32 || scalar == SC_F64 {
+                    let word = self.local();
+                    self.float_trunc_sat(operand, scalar, ik_signed(to));
+                    self.cur_fn.code.set(word);
+                    (word, if ik_signed(to) { SC_I64 } else { SC_U64 })
+                } else {
+                    (operand, scalar)
+                };
+                self.clamp_integer_word(word, from, to);
             } else if self.conversion(op_sym, operand, scalar, ty) {
                 // `widen_k`, `narrow_k` or `wrapping_k`: the value on the
                 // stack.
@@ -3043,6 +3078,40 @@ impl L {
             self.set_value(dest_val, block);
         } else {
             Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 200));
+        }
+    }
+
+    // Push a clamped word. The signed lower comparison and the upper
+    // comparison both use the original value in its source representation.
+    fn clamp_integer_word(inout self, word: u32, from: u8, to: u8) {
+        self.cur_fn.code.get(word);
+        if ik_signed(from) && (ik_unsigned(to) || ik_bits(from) > ik_bits(to)) {
+            let min = if ik_signed(to) { ik_min(to) } else { 0 };
+            self.cur_fn.code.i64_const(min);
+            self.cur_fn.code.get(word);
+            self.cur_fn.code.i64_const(min);
+            self.cur_fn.code.op(OP_I64_GE_S);
+            self.cur_fn.code.op(OP_SELECT);
+        }
+        if ik_bits(from) > ik_bits(to)
+            || (ik_bits(from) == ik_bits(to) && ik_unsigned(from) && ik_signed(to))
+        {
+            let max = if ik_signed(to) {
+                wrapping_u64(ik_max(to))
+            } else {
+                ik_mask(to)
+            };
+            self.cur_fn.code.u64_const(max);
+            self.cur_fn.code.get(word);
+            self.cur_fn.code.u64_const(max);
+            self.cur_fn.code.op(
+                if ik_signed(from) {
+                    OP_I64_LE_S
+                } else {
+                    OP_I64_LE_U
+                }
+            );
+            self.cur_fn.code.op(OP_SELECT);
         }
     }
 
@@ -4435,6 +4504,32 @@ impl L {
         if !is_int(lhs_scalar) || !is_int(rhs_scalar) {
             Fail::raise(werr_syms(K_UNSUPPORTED, U_OPERATION, 252, self.cur_fn.inst.base, op_sym));
         }
+        if self.is_op(op_sym, "<<%") || self.is_op(op_sym, ">>%") {
+            let wasm_op = if self.is_op(op_sym, "<<%") {
+                OP_I64_SHL
+            } else if ik_unsigned(lhs_scalar) {
+                OP_I64_SHR_U
+            } else {
+                OP_I64_SHR_S
+            };
+            self.cur_fn.code.get(lhs);
+            self.cur_fn.code.get(rhs);
+            self.cur_fn.code.u64_const(wrapping_sub(ik_bits(lhs_scalar), 1));
+            self.cur_fn.code.op(OP_I64_AND);
+            self.cur_fn.code.op(wasm_op);
+            if ik_unsigned(lhs_scalar) {
+                self.cur_fn.code.u64_const(ik_mask(lhs_scalar));
+                self.cur_fn.code.op(OP_I64_AND);
+            } else if ik_bits(lhs_scalar) < 64 {
+                let shift = wrapping_sub(64, ik_bits(lhs_scalar));
+                self.cur_fn.code.u64_const(shift);
+                self.cur_fn.code.op(OP_I64_SHL);
+                self.cur_fn.code.u64_const(shift);
+                self.cur_fn.code.op(OP_I64_SHR_S);
+            }
+            self.cur_fn.code.set(result);
+            return result;
+        }
         let kind = if ik_unsigned(lhs_scalar) {
             lhs_scalar
         } else {
@@ -4480,6 +4575,41 @@ impl L {
                 self.cur_fn.code.u64_const(shift);
                 self.cur_fn.code.op(OP_I64_SHR_S);
             }
+        } else if self.is_op(op_sym, "+|") || self.is_op(op_sym, "-|") || self.is_op(op_sym, "*|") {
+            let wasm_op = if self.is_op(op_sym, "+|") {
+                OP_I64_ADD
+            } else if self.is_op(op_sym, "-|") {
+                OP_I64_SUB
+            } else {
+                OP_I64_MUL
+            };
+            self.arithmetic_overflow_flag(wasm_op, kind, lhs, rhs);
+            self.cur_fn.code.open_result(OP_IF, vt(VT_I64));
+            if signed {
+                self.cur_fn.code.i64_const(ik_min(kind));
+                self.cur_fn.code.i64_const(ik_max(kind));
+                self.cur_fn.code.get(lhs);
+                if wasm_op == OP_I64_MUL {
+                    self.cur_fn.code.get(rhs);
+                    self.cur_fn.code.op(OP_I64_XOR);
+                }
+                self.cur_fn.code.i64_const(0);
+                self.cur_fn.code.op(OP_I64_LT_S);
+                self.cur_fn.code.op(OP_SELECT);
+            } else {
+                self.cur_fn.code.u64_const(
+                    if wasm_op == OP_I64_SUB {
+                        0
+                    } else {
+                        ik_mask(kind)
+                    }
+                );
+            }
+            self.cur_fn.code.op(OP_ELSE);
+            self.cur_fn.code.get(lhs);
+            self.cur_fn.code.get(rhs);
+            self.cur_fn.code.op(wasm_op);
+            self.cur_fn.code.op(OP_END);
         } else if self.is_op(op_sym, "+") || self.is_op(op_sym, "-") || self.is_op(op_sym, "*") {
             self.overflow_check(op_sym, kind, lhs, rhs);
             let wasm_op = if self.is_op(op_sym, "+") {
@@ -4619,9 +4749,29 @@ impl L {
     }
 
     fn overflow_check(inout self, op_sym: u32, kind: u8, lhs: u32, rhs: u32) eff [Fail[WErr]] {
-        let add_ = self.is_op(op_sym, "+");
-        let sub_ = self.is_op(op_sym, "-");
-        let mul_ = self.is_op(op_sym, "*");
+        let wasm_op = if self.is_op(op_sym, "+") {
+            OP_I64_ADD
+        } else if self.is_op(op_sym, "-") {
+            OP_I64_SUB
+        } else {
+            OP_I64_MUL
+        };
+        self.arithmetic_overflow_flag(wasm_op, kind, lhs, rhs);
+        self.cur_fn.code.open(OP_IF);
+        self.raise_overflow();
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn arithmetic_overflow_flag(
+        inout self,
+        wasm_op: u8,
+        kind: u8,
+        lhs: u32,
+        rhs: u32
+    ) eff [Fail[WErr]] {
+        let add_ = wasm_op == OP_I64_ADD;
+        let sub_ = wasm_op == OP_I64_SUB;
+        let mul_ = wasm_op == OP_I64_MUL;
         if (add_ || mul_) && (kind == SC_U8 || kind == SC_U16 || kind == SC_U32) {
             self.cur_fn.code.get(lhs);
             self.cur_fn.code.get(rhs);
@@ -4718,9 +4868,6 @@ impl L {
         } else {
             Fail::raise(werr(K_INVALID, 0, 254));
         }
-        self.cur_fn.code.open(OP_IF);
-        self.raise_overflow();
-        self.cur_fn.code.op(OP_END);
     }
 
     // ----- sequences, slices and strings (#1506) ---------------------------

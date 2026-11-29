@@ -831,6 +831,7 @@ impl<'a> Parser<'a> {
     fn placeholder_pattern(&self) -> Pattern {
         Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Wild,
             span: self.start()..self.start(),
         }
@@ -911,6 +912,11 @@ impl<'a> Parser<'a> {
             | K::Int
             | K::Float
             | K::String
+            | K::Character
+            | K::Byte
+            | K::ByteString
+            | K::SuffixedInt
+            | K::SuffixedFloat
             | K::True
             | K::False
             | K::LBrace
@@ -2579,6 +2585,7 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
+            let let_keyword = self.span();
             if self.eat(K::Let) {
                 // `let mut` (manuscript `LetStmt`); `mut` is a contextual word.
                 let mutable = self.at_word(0, "mut") && self.nth(1) != K::Colon;
@@ -2593,12 +2600,19 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(K::Eq);
                 let value = self.expr();
+                let else_keyword = self.span();
+                let failure = self.eat(K::Else).then(|| self.block());
                 let missing_semi = self.editor && !self.at(K::Semi);
                 self.expect(K::Semi);
                 if missing_semi {
                     self.recover_statement();
                 }
                 pattern_bindings(&pat, &mut self.bound_values);
+                let (pat, ty, value) = if let Some(failure) = failure {
+                    self.let_else(pat, ty, value, failure, let_keyword, else_keyword)
+                } else {
+                    (pat, ty, value)
+                };
                 statements.push(Statement::Let {
                     pat,
                     ty,
@@ -2657,6 +2671,110 @@ impl<'a> Parser<'a> {
             span,
         }
     }
+    /// Extract the successful bindings as a tuple. The enclosing let still
+    /// owns their lifetimes and handles shadowing exactly like any other let.
+    fn let_else(
+        &mut self,
+        pat: Pattern,
+        ty: Type,
+        value: Expr,
+        failure: Expr,
+        let_keyword: Span,
+        else_keyword: Span,
+    ) -> (Pattern, Type, Expr) {
+        let mut binders = vec![];
+        let_else_binders(&pat, &mut binders);
+        let success_values = binders
+            .iter()
+            .map(|p| {
+                let PatternKind::Bind(name) = &p.kind else {
+                    unreachable!()
+                };
+                Expr {
+                    kind: ExprKind::Name(name.clone()),
+                    span: p.span.clone(),
+                }
+            })
+            .collect();
+        let success = self.record_expr(Expr {
+            kind: ExprKind::Tuple(success_values),
+            span: let_keyword.clone(),
+        });
+        let outer_pat = Pattern {
+            integer_kind: None,
+            float_kind: None,
+            span: pat.span.clone(),
+            kind: PatternKind::Tuple(binders),
+        };
+
+        let value = if ty == Type::Infer {
+            value
+        } else {
+            let span = let_keyword.end..value.span.end;
+            let point = let_keyword.end..let_keyword.end;
+            let name = "$let_else_value".to_string();
+            self.record_expr(Expr {
+                kind: ExprKind::Block {
+                    statements: vec![Statement::Let {
+                        pat: Pattern {
+                            integer_kind: None,
+                            float_kind: None,
+                            span: point.clone(),
+                            kind: PatternKind::Bind(name.clone()),
+                        },
+                        ty,
+                        value,
+                        mutable: false,
+                    }],
+                    tail: Some(Box::new(Expr {
+                        kind: ExprKind::Name(name),
+                        span: point,
+                    })),
+                },
+                span,
+            })
+        };
+
+        let wildcard = Pattern {
+            integer_kind: None,
+            float_kind: None,
+            kind: PatternKind::Wild,
+            span: else_keyword.clone(),
+        };
+        let end = failure.span.end;
+        let point = end..end;
+        let name = "$let_else_never".to_string();
+        // Binding the failure to Never requires it to leave this branch.
+        let fallback = self.record_expr(Expr {
+            kind: ExprKind::Block {
+                statements: vec![Statement::Let {
+                    pat: Pattern {
+                        integer_kind: None,
+                        float_kind: None,
+                        span: point.clone(),
+                        kind: PatternKind::Bind(name.clone()),
+                    },
+                    ty: Type::named("Never"),
+                    value: failure,
+                    mutable: false,
+                }],
+                tail: Some(Box::new(Expr {
+                    kind: ExprKind::Name(name),
+                    span: point,
+                })),
+            },
+            span: else_keyword.start..end,
+        });
+        let desugared = self.record_expr(Expr {
+            kind: ExprKind::Match {
+                value: Box::new(value),
+                arms: vec![(pat, success), (wildcard, fallback)],
+            },
+            span: let_keyword.start..end,
+        });
+        (outer_pat, Type::Infer, desugared)
+    }
+
     fn expr(&mut self) -> Expr {
         let previous = self.depth;
         if !self.enter() {
@@ -2890,6 +3008,7 @@ impl<'a> Parser<'a> {
             });
             let wild = Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span: keyword,
             };
@@ -3074,17 +3193,20 @@ impl<'a> Parser<'a> {
         let at = body.span.end.saturating_sub(1)..body.span.end;
         let value = Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Bind(binder.clone()),
             span: at.clone(),
         };
         let pat = if stateful {
             let state = Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span: at.clone(),
             };
             Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Tuple(vec![value, state]),
                 span: at.clone(),
             }
@@ -3165,9 +3287,26 @@ impl<'a> Parser<'a> {
         let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde) {
             let start = self.start();
             let op = self.bump();
+            let suffixed_integer = self.at(K::SuffixedInt).then(|| self.span());
             let v = self.binary(24);
             let kind = if op == "-" {
                 match v.kind {
+                    ExprKind::Unary(conversion, mut literal)
+                        if suffixed_integer.as_ref() == Some(&v.span) =>
+                    {
+                        literal.kind = ExprKind::Literal(match literal.kind {
+                            ExprKind::Literal(Literal::Int(n)) => Literal::Int(-n),
+                            ExprKind::Literal(Literal::WideInt(n)) if n == WIDE_NEG_MIN => {
+                                Literal::Int(i128::MIN)
+                            }
+                            ExprKind::Literal(Literal::WideInt(_)) => {
+                                self.error("integer literal exceeds i128 range when negated");
+                                Literal::Int(0)
+                            }
+                            _ => unreachable!("a suffixed integer contains an integer literal"),
+                        });
+                        ExprKind::Unary(conversion, literal)
+                    }
                     // `i128::MIN` has no negation: `- -170..728` stays a
                     // unary minus (and overflows when checked).
                     ExprKind::Literal(Literal::Int(n)) if n != i128::MIN => {
@@ -3194,6 +3333,7 @@ impl<'a> Parser<'a> {
                 K::CastWiden => Some(vesper_core::numeric::Conversion::Widen),
                 K::CastWrap => Some(vesper_core::numeric::Conversion::Wrapping),
                 K::CastCheck => Some(vesper_core::numeric::Conversion::Narrow),
+                K::CastSaturating => Some(vesper_core::numeric::Conversion::Saturating),
                 _ => None,
             };
             let custom = self.surface_operator();
@@ -3233,6 +3373,8 @@ impl<'a> Parser<'a> {
                 });
                 continue;
             }
+            let option_operator = matches!(self.kind(), K::Coalesce | K::RequireSome);
+            let operator_span = self.span();
             let op = if let Some((_, end)) = custom {
                 self.consume_sugar_operator(end)
             } else {
@@ -3240,12 +3382,16 @@ impl<'a> Parser<'a> {
             };
             let rhs = if right {
                 self.expr()
+            } else if option_operator {
+                self.binary_operand(prec, false)
             } else {
                 self.binary_operand(prec + 1, custom.is_some() && prec == 3)
             };
             let span = lhs.span.start..rhs.span.end;
             let kind = if right {
                 ExprKind::Assign(op, Box::new(lhs), Box::new(rhs))
+            } else if option_operator {
+                option_fallback(lhs, rhs, operator_span, op == "!?")
             } else {
                 ExprKind::Binary(op, Box::new(lhs), Box::new(rhs))
             };
@@ -3430,8 +3576,19 @@ impl<'a> Parser<'a> {
     }
     fn literal(&mut self) -> Option<Literal> {
         match self.kind() {
-            K::Int => {
-                let n = lexer::integer_magnitude(self.bump());
+            kind @ (K::Character | K::Byte) => {
+                let text = self.bump();
+                let scalar = character_scalar(&text, kind).unwrap_or(0);
+                Some(Literal::Int(i128::from(scalar)))
+            }
+            token_kind @ (K::Int | K::SuffixedInt) => {
+                let token = self.bump();
+                let digits = if token_kind == K::SuffixedInt {
+                    lexer::integer_suffix(&token).map_or(token.as_str(), |(digits, _)| digits)
+                } else {
+                    token.as_str()
+                };
+                let n = lexer::integer_magnitude(digits.to_owned());
                 Some(match n {
                     Ok(n) => Literal::int(n),
                     Err(_) => {
@@ -3440,10 +3597,19 @@ impl<'a> Parser<'a> {
                     }
                 })
             }
-            K::Float => {
-                let mut s = self.bump();
-                s.retain(|c| c != '_');
-                Some(Literal::Float(s.parse().unwrap_or(0.0)))
+            K::Float | K::SuffixedFloat => {
+                let token = self.bump();
+                let (digits, kind) = lexer::float_suffix(&token)
+                    .map_or((token.as_str(), None), |(digits, kind)| {
+                        (digits, Some(kind))
+                    });
+                let digits = digits.replace('_', "");
+                let value = if kind == Some(vesper_core::numeric::FloatKind::F32) {
+                    f64::from(digits.parse::<f32>().unwrap_or(0.0))
+                } else {
+                    digits.parse::<f64>().unwrap_or(0.0)
+                };
+                Some(Literal::Float(value))
             }
             K::True => {
                 self.bump_token();
@@ -3466,6 +3632,12 @@ impl<'a> Parser<'a> {
                     }),
                 ))
             }
+            K::ByteString => {
+                let token = self.bump();
+                Some(Literal::ByteString(
+                    byte_string_value(&token).unwrap_or_default(),
+                ))
+            }
             _ => None,
         }
     }
@@ -3480,8 +3652,36 @@ impl<'a> Parser<'a> {
     }
     fn primary_inner(&mut self) -> Expr {
         let start = self.start();
+        let conversion = character_kind(self.kind())
+            .or_else(|| {
+                if self.at(K::SuffixedInt) {
+                    lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+                } else {
+                    None
+                }
+            })
+            .map(|kind| vesper_core::numeric::Conversion::Widen.name(kind))
+            .or_else(|| {
+                if self.at(K::SuffixedFloat) {
+                    lexer::float_suffix(self.text(0)).map(|(_, kind)| {
+                        vesper_core::numeric::float::FloatConversion::Nearest.name(kind)
+                    })
+                } else {
+                    None
+                }
+            });
         let kind = if let Some(l) = self.literal() {
-            ExprKind::Literal(l)
+            if let Some(op) = conversion {
+                ExprKind::Unary(
+                    op,
+                    Box::new(Expr {
+                        kind: ExprKind::Literal(l),
+                        span: start..start,
+                    }),
+                )
+            } else {
+                ExprKind::Literal(l)
+            }
         } else {
             match self.kind() {
                 _ if self.surface && self.at_word(0, "_") => {
@@ -3492,6 +3692,13 @@ impl<'a> Parser<'a> {
                 }
                 K::Lower if self.surface && self.nth(1) == K::Bang => self.surface_macro_call(),
                 _ if self.at_tagged_literal() => self.tagged_literal(),
+                K::Lower
+                    if self.nth(1) == K::ColonColon
+                        && self.text(2) == "from_bits"
+                        && vesper_core::numeric::float::is_float_name(self.text(0)) =>
+                {
+                    ExprKind::Name(self.qualified_path())
+                }
                 _ if self.at_path_root() => {
                     // `self::m::f`, `super::m::T { .. }`, `@scope/name::m::E::V`.
                     let name = self.qualified_path();
@@ -3721,6 +3928,18 @@ impl<'a> Parser<'a> {
         self.builder.start_node(PATTERN);
         let start = self.start();
         let negative = self.eat(K::Minus);
+        let integer_kind = character_kind(self.kind()).or_else(|| {
+            if self.at(K::SuffixedInt) {
+                lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+            } else {
+                None
+            }
+        });
+        let float_kind = if self.at(K::SuffixedFloat) {
+            lexer::float_suffix(self.text(0)).map(|(_, kind)| kind)
+        } else {
+            None
+        };
         let kind = if !negative && self.surface && self.at_pattern_phrase() {
             self.pattern_phrase();
             PatternKind::Wild
@@ -3794,7 +4013,8 @@ impl<'a> Parser<'a> {
         };
         self.builder.finish_node();
         Pattern {
-            integer_kind: None,
+            integer_kind,
+            float_kind,
             kind,
             span: start..self.end(),
         }
@@ -3818,6 +4038,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(field.clone()),
                         span: start..self.end(),
                     }
@@ -3837,6 +4058,98 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -> ExprKind {
+    let bind = format!("$option{}", operator.start);
+    let placeholder = operator.start..operator.start;
+    let pattern = |kind| Pattern {
+        kind,
+        span: placeholder.clone(),
+        integer_kind: None,
+        float_kind: None,
+    };
+    let some = pattern(PatternKind::Constructor {
+        name: "Option::Some".into(),
+        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.clone())))],
+        named: false,
+    });
+    let none = pattern(PatternKind::Constructor {
+        name: "Option::None".into(),
+        fields: vec![],
+        named: false,
+    });
+    let payload = Expr {
+        kind: ExprKind::Name(bind),
+        span: placeholder.clone(),
+    };
+    if !require {
+        return ExprKind::Match {
+            value: Box::new(value),
+            arms: vec![(some, payload), (none, fallback)],
+        };
+    }
+
+    // Construct the failure result only in the None arm. The ordinary
+    // propagation rules choose the enclosing effect or early return.
+    let result = |name: &str, expr, span| Expr {
+        kind: ExprKind::Call {
+            callee: Box::new(Expr {
+                kind: ExprKind::Name(name.into()),
+                span: placeholder.clone(),
+            }),
+            types: vec![],
+            args: vec![Arg {
+                expr,
+                pass: Pass::In,
+                explicit: false,
+            }],
+        },
+        span,
+    };
+    let missing = operator.start..fallback.span.end;
+    let present = operator.end..operator.end;
+    let match_span = value.span.start..operator.end;
+    ExprKind::Try(Box::new(Expr {
+        span: match_span,
+        kind: ExprKind::Match {
+            value: Box::new(value),
+            arms: vec![
+                (some, result("Result::Ok", payload, present)),
+                (none, result("Result::Err", fallback, missing)),
+            ],
+        },
+    }))
+}
+
+fn character_kind(kind: K) -> Option<vesper_core::numeric::IntegerKind> {
+    use vesper_core::numeric::IntegerKind as Int;
+    match kind {
+        K::Character => Some(Int::U32),
+        K::Byte => Some(Int::U8),
+        _ => None,
+    }
+}
+
+pub(crate) fn character_scalar(token: &str, kind: K) -> Option<u32> {
+    const MAX_ESCAPE_BYTES: usize = 10; // backslash, u, braces and up to six digits
+    let prefix = if kind == K::Byte { "b'" } else { "'" };
+    let contents = token.strip_prefix(prefix)?.strip_suffix('\'')?;
+    if contents.len() > MAX_ESCAPE_BYTES {
+        return None;
+    }
+    if kind == K::Byte && (!contents.is_ascii() || contents.starts_with("\\u")) {
+        return None;
+    }
+    let mode = if kind == K::Byte {
+        Cooked::Bytes
+    } else {
+        Cooked::Text
+    };
+    let decoded = cooked_string_value(contents, mode)?;
+    let mut scalars = decoded.chars();
+    let scalar = u32::from(scalars.next()?);
+    scalars.next().is_none().then_some(scalar)
+}
+
 /// Decode a complete string token from the Vesper lexer.
 pub fn string_literal_value(token: &str) -> Option<String> {
     if token.starts_with('r') {
@@ -3854,7 +4167,15 @@ pub fn string_literal_value(token: &str) -> Option<String> {
     if token.starts_with("\"\"\"") {
         return multiline_string_value(token);
     }
-    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, false)
+    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, Cooked::Text)
+}
+
+pub fn byte_string_value(token: &str) -> Option<Vec<u8>> {
+    let contents = token.strip_prefix("b\"")?.strip_suffix('"')?;
+    cooked_string_value(contents, Cooked::Bytes)?
+        .chars()
+        .map(|scalar| u8::try_from(u32::from(scalar)).ok())
+        .collect()
 }
 
 /// Size of one scalar when written inside a cooked source string.
@@ -3897,14 +4218,24 @@ fn hex_scalar(bytes: &[u8]) -> Option<u32> {
     })
 }
 
-fn cooked_string_value(text: &str, multiline: bool) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cooked {
+    Text,
+    Multiline,
+    Bytes,
+}
+
+fn cooked_string_value(text: &str, mode: Cooked) -> Option<String> {
+    if mode == Cooked::Bytes && !text.is_ascii() {
+        return None;
+    }
     let bytes = text.as_bytes();
     let mut value = String::with_capacity(bytes.len());
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        if c < 32 && !(multiline && c == b'\t') {
+        if c < 32 && !(mode == Cooked::Multiline && c == b'\t') {
             return None;
         }
         if c != b'\\' {
@@ -3925,7 +4256,7 @@ fn cooked_string_value(text: &str, multiline: bool) -> Option<String> {
                 i += 2;
                 char::from_u32(scalar)?
             }
-            b'u' if bytes.get(i) == Some(&b'{') => {
+            b'u' if mode != Cooked::Bytes && bytes.get(i) == Some(&b'{') => {
                 let digits = i + 1;
                 let width = bytes
                     .get(digits..)?
@@ -3968,9 +4299,26 @@ fn multiline_string_value(token: &str) -> Option<String> {
             continue;
         }
         let line = line.strip_prefix(indent)?;
-        result.push_str(&cooked_string_value(line, true)?);
+        result.push_str(&cooked_string_value(line, Cooked::Multiline)?);
     }
     Some(result)
+}
+
+fn let_else_binders(pattern: &Pattern, binders: &mut Vec<Pattern>) {
+    match &pattern.kind {
+        PatternKind::Bind(_) => binders.push(pattern.clone()),
+        PatternKind::Tuple(children) => {
+            for child in children {
+                let_else_binders(child, binders);
+            }
+        }
+        PatternKind::Constructor { fields, .. } => {
+            for (_, child) in fields {
+                let_else_binders(child, binders);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn pattern_bindings(p: &Pattern, names: &mut scope::ScopedNames) {
@@ -4081,6 +4429,17 @@ fn int_value(e: &Expr) -> Option<i128> {
     match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => Some(*n),
         ExprKind::Unary(op, v) if op == "-" => int_value(v)?.checked_neg(),
+        ExprKind::Unary(op, v)
+            if let Some((vesper_core::numeric::Conversion::Widen, kind)) =
+                vesper_core::numeric::conversion(op)
+                && matches!(
+                    kind,
+                    vesper_core::numeric::IntegerKind::U8 | vesper_core::numeric::IntegerKind::U32
+                ) =>
+        {
+            let scalar = int_value(v)?;
+            kind.fits(scalar).then_some(scalar)
+        }
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -4165,6 +4524,7 @@ fn splat(value: Expr, n: usize, span: Span) -> ExprKind {
         statements: vec![Statement::Let {
             pat: Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Bind(ARRAY_SPLAT_BINDING.into()),
                 span: value.span.clone(),
             },
