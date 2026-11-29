@@ -2808,7 +2808,9 @@ const MIN_LOCAL_FIELD_BODIES: u64 = 32;
 /// `aggregates::split_locals`): scalar fields read and assigned, struct
 /// fields and whole structs assigned (loaded from a copy), a split local
 /// bound to another (`split_copy`), whole reads passed to a call (fresh
-/// storage) and narrow, `bool`, `f32` and `f64` words. A loop keeps each
+/// storage), split locals bound by a tuple pattern and a match arm,
+/// compound assignments of their words, and narrow, `bool`, `f32`, `f64`
+/// and `i128` words. A loop keeps each
 /// callee a call and makes splitting the cheaper choice.
 const SPLIT_SOURCE: &str = "
 copy struct Pair {
@@ -2819,6 +2821,10 @@ copy struct Box2 {
     a: Pair,
     b: Pair,
     k: u64,
+}
+copy struct Wide {
+    lo: u64,
+    big: i128,
 }
 copy struct Mix {
     tag: u8,
@@ -2922,13 +2928,98 @@ fn mixed(x: u8) -> u64 {
     }
     s
 }
+fn compound(b: Box2, x: u8) -> u64 {
+    let mut t = b;
+    let mut m = make_mix(x);
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.k %= 7;
+        t.b.hi %= 5;
+        t.a.hi /= 2;
+        m.tag /= 3;
+        m.w += 1.5;
+        m.w -= 0.25;
+        m.h *= 2.0;
+        i = wrapping_add(i, 1);
+    }
+    if m.w > 2.0 && m.h > 2.0 {
+        wrapping_add(t.k, wrapping_add(t.b.hi, widen_u64(m.tag)))
+    } else {
+        t.a.hi
+    }
+}
+fn wide_lo(w: Wide) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    w.lo
+}
+fn wide_words(x: u64) -> u64 {
+    let mut w = Wide { lo: x, big: 5 };
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        w.big = -7;
+        w.lo = wrapping_add(w.lo, i);
+        let u = w;
+        s = wrapping_add(s, wide_lo(u));
+        if w.big < 0 {
+            s = wrapping_add(s, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    s
+}
+fn maybe_pair(x: u64) -> Option[Pair] {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if x == 1 {
+        return Option::None;
+    }
+    Option::Some(make_pair(x))
+}
+fn destructure(x: u64) -> u64 {
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        let (p, q) = (make_pair(i), make_pair(x));
+        let r = match maybe_pair(i) {
+            Option::Some(v) => v,
+            Option::None => q,
+        };
+        s = wrapping_add(s, wrapping_add(p.lo, wrapping_add(q.hi, r.hi)));
+        i = wrapping_add(i, 1);
+    }
+    s
+}
 fn main() -> i64 {
     let x = Box2 { a: Pair { lo: 1, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 };
     let a = sum_fields(x);
     let b = copy_split(x);
     let c = whole_writes(x);
     let d = mixed(5);
-    wrapping_i64(a ^ b ^ c ^ d)
+    let e = destructure(7);
+    let f = compound(x, 9);
+    let g = wide_words(4);
+    wrapping_i64(a ^ b ^ c ^ d ^ e ^ f ^ g)
 }
 ";
 
@@ -2966,11 +3057,12 @@ fn vesper_split_struct_locals_match() {
 }
 
 /// `SPLIT_SOURCE`'s bodies from Vesper, each compiled for its object and
-/// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`
+/// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`,
+/// `maybe_pair`, `destructure` (whose tuple pattern binds a split local)
 /// and `main` (whose constructors build in their parents) at both
-/// optimizer settings, and `whole_writes` and `mixed` (which split their
-/// locals) optimized.
-const MIN_SPLIT_BODIES: u64 = 28;
+/// optimizer settings, and `whole_writes`, `mixed`, `compound` and
+/// `wide_words` (which split their locals) optimized.
+const MIN_SPLIT_BODIES: u64 = 40;
 
 /// Constructors built in a field of a later constructor (#2924,
 /// `aggregates::plan`'s `Home::Field`): in the result buffer, in a parent
@@ -3077,11 +3169,10 @@ fn vesper_nested_constructors_match() {
 }
 
 /// `NESTED_SOURCE`'s bodies from Vesper, each compiled for its object and
-/// its run: every function unoptimized, and all but `main` (whose `Some(p)`
-/// arm destructures into a split local) optimized, `make_pair` inlined
-/// into `nest` and `nest_local` through a block parameter built in its
-/// field.
-const MIN_NESTED_BODIES: u64 = 24;
+/// its run, at both optimizer settings: `make_pair` is inlined into `nest`
+/// and `nest_local` through a block parameter built in its field, and
+/// `main`'s `Some(p)` arm destructures into a split local.
+const MIN_NESTED_BODIES: u64 = 26;
 
 /// `inout` scalar parameters (#2563): each is loaded at entry, read through
 /// its address and stored through it at every definition, with a loop, a
@@ -4012,6 +4103,101 @@ fn vesper_bodies_of_the_fnptrs_port_match() {
         assert!(
             emitted >= MIN_FNPTRS_BODIES,
             "only {emitted} fnptrs bodies came from Vesper (expected >= {MIN_FNPTRS_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// One C symbol imported by operations of different forms with one C
+/// signature (#2909): @vesper-std/env's `dlsym` of a `u64` and of an
+/// `Option` of a callback, both `(i64, ptr) -> ptr` on a 64-bit target.
+/// Each is a direct call of the one declaration, so all come from Vesper.
+/// `probe_narrow` imports the symbol with another signature (an `i32`
+/// result), which the walk calls through the first one's address: its
+/// callers stay on the walk. `read_word` and `write_word` are `memcpy`
+/// with the runtime's word signature, each lending a `u64` through a
+/// pointer.
+const SHARED_SYMBOL_VSYS: &str = r#"sys library Shared (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "shared", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    callback Step(a: u64) -> ForeignVal[u64];
+    fn shared_find(handle: u64, nocapture in name: CStr) -> ForeignVal[u64];
+    #[link_name = "shared_find"]
+    fn shared_find_step(handle: u64, nocapture in name: CStr) -> ForeignVal[Option[Step]];
+    fn shared_other(x: u64) -> ForeignVal[u64];
+    #[link_name = "shared_other"]
+    fn shared_narrow(x: u64) -> ForeignVal[i32];
+    #[link_name = "memcpy"]
+    fn read_word(nocapture inout word: u64, address: u64, size: u64) -> ForeignVal[u64];
+    #[link_name = "memcpy"]
+    fn write_word(address: u64, nocapture inout word: u64, size: u64) -> ForeignVal[u64];
+}
+"#;
+
+const SHARED_SYMBOL_SOURCE: &str = "
+fn address(in name: Str) -> u64 eff [Ffi[Shared]] {
+    match Shared::shared_find(0, in name.as_bytes()) {
+        Result::Ok(a) => a,
+        Result::Err(_) => 0,
+    }
+}
+fn step(in name: Str) -> Option[Step] eff [Ffi[Shared]] {
+    match Shared::shared_find_step(0, in name.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => Option::None,
+    }
+}
+fn other(x: u64) -> u64 eff [Ffi[Shared]] {
+    Shared::shared_other(x)
+}
+fn narrow(x: u64) -> i32 eff [Ffi[Shared]] {
+    Shared::shared_narrow(x)
+}
+fn word(address: u64, size: u64) -> u64 eff [Ffi[Shared]] {
+    if address == 0 {
+        return 0;
+    }
+    let mut w: u64 = 0;
+    let _ = Shared::read_word(inout w, address, size);
+    w
+}
+fn put(address: u64, v: u64) -> u64 eff [Ffi[Shared]] {
+    let mut w = v;
+    let _ = Shared::write_word(address, inout w, 8);
+    w
+}
+fn main() -> u64 eff [Ffi[Shared]] {
+    let mut n = address(in \"a\");
+    n = wrapping_add(n, word(n, 8));
+    n = wrapping_add(n, put(n, 3));
+    match step(in \"b\") {
+        Option::Some(_) => n = wrapping_add(n, 1),
+        Option::None => {},
+    }
+    let _k = narrow(n);
+    wrapping_add(n, other(n))
+}
+";
+
+/// `address` and `step` (one signature for `shared_find`) and `word` and
+/// `put` (`memcpy`, which the runtime also imports, with a `u64` lent
+/// through a pointer) at both optimizer settings.
+const MIN_SHARED_SYMBOL_BODIES: u64 = 8;
+
+#[test]
+fn vesper_bodies_sharing_a_symbol_match() {
+    big_stack(|| {
+        let (total, emitted) =
+            foreign_bodies(SHARED_SYMBOL_VSYS, SHARED_SYMBOL_SOURCE, "shared_symbol");
+        eprintln!(
+            "shared symbol bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_SHARED_SYMBOL_BODIES,
+            "only {emitted} shared-symbol bodies came from Vesper (expected >= {MIN_SHARED_SYMBOL_BODIES})"
         );
         assert!(total.is_clean(), "{}", total.summary());
     });
@@ -5720,7 +5906,8 @@ const MIN_WIDE_READS_EMITTED: u64 = 16;
 /// folds away (`bag_wrap`, whose read of `b` is left dead), and lent
 /// beside a slice `in` argument (`bag_add_on`). An `inout` slice's
 /// element stores (`put_first`'s `set`, `put_at`'s and `put_both`'s
-/// `try_set`) through its view.
+/// `try_set`) through its view, and its other sequence operations
+/// (`peek`'s `len`, `set` and `get`).
 const INOUT_LENDS: &str = "
 copy struct Cursor {
     at: u64,
@@ -5759,6 +5946,12 @@ fn put_both(inout w: Slice[u8], v: u8) -> u64 {
     let b = if w.try_set(9, v) { 2 } else { 0 };
     wrapping_add(a, b)
 }
+fn peek(inout xs: Slice[u64]) -> u64 eff [Fail[RuntimeError]] {
+    let n = xs.len();
+    xs.set(0, n);
+    let f = xs.get(0);
+    wrapping_add(f, xs.len())
+}
 fn fill_on(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
     put_first(inout xs, v);
 }
@@ -5782,6 +5975,8 @@ fn lent(n: u64) -> u64 eff [Fail[RuntimeError]] {
     bytes.push(2);
     let put = put_both(inout bytes.as_slice_mut(), 7);
     v.push(put);
+    let pk = peek(inout v.as_slice_mut());
+    v.push(pk);
     sum_on(inout v.as_slice_mut())
 }
 struct Bag {
@@ -5836,9 +6031,9 @@ fn vesper_inout_lends_match() {
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
         // bump, bump_twice, outer_bump, local_bump, put_first, fill_on,
-        // sum_on, put_at, put_both, bag_count, bag_wrap, bag_add and
+        // sum_on, put_at, put_both, peek, bag_count, bag_wrap, bag_add and
         // bag_add_on, at least once in each build.
-        let min_emitted = if cross() { 13 } else { 26 };
+        let min_emitted = if cross() { 14 } else { 28 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} inout-lend functions came from Vesper (expected {min_emitted})"
@@ -5846,6 +6041,146 @@ fn vesper_inout_lends_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// Calls that lend `inout` places and return a struct, tuple or enum
+/// (#2962): a two-word struct and a tuple the callee returns in registers
+/// (`WORDS_CALL`), a four-word struct and an enum written through the
+/// result pointer (`SRET_CALL`), one beside a scalar local lent `inout`,
+/// and a call whose result is the caller's own result (`home_pair`).
+/// A `ChunkSeq` local or parameter lent `inout` (`grow_on`, `grow_local`)
+/// is lent its handle word's address, as a scalar local is. A scalar
+/// handed on `sink` (`eat_on`) is passed as an `in` one is.
+const INOUT_RESULTS: &str = "
+copy struct Pair {
+    a: u64,
+    b: u64
+}
+copy struct Quad {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64
+}
+copy enum Pick {
+    At {
+        x: u64,
+        y: u64,
+        z: u64
+    },
+    Miss(u64)
+}
+copy struct Counter {
+    n: u64,
+    total: u64
+}
+fn take_pair(inout c: Counter, k: u64) -> Pair {
+    c.n = wrapping_add(c.n, 1);
+    Pair { a: c.n, b: k }
+}
+fn take_quad(inout c: Counter, k: u64) -> Quad {
+    c.total = wrapping_add(c.total, k);
+    Quad { a: c.n, b: k, c: c.total, d: 7 }
+}
+fn take_tuple(inout c: Counter, k: u64) -> (u64, u64) {
+    c.n = wrapping_mul(c.n, 3);
+    (c.n, k)
+}
+fn pick(inout c: Counter, k: u64) -> Pick {
+    c.n = wrapping_add(c.n, k);
+    if k > c.total {
+        Pick::Miss(k)
+    } else {
+        Pick::At { x: c.n, y: k, z: c.total }
+    }
+}
+fn bump_pair(inout x: u64, by: u64) -> Pair {
+    x = wrapping_add(x, by);
+    Pair { a: x, b: by }
+}
+fn home_pair(inout c: Counter, k: u64) -> Pair {
+    take_pair(inout c, k)
+}
+fn home_quad(inout c: Counter, k: u64) -> Quad {
+    take_quad(inout c, k)
+}
+fn use_all(n: u64) -> u64 {
+    let mut c = Counter { n: n, total: 1 };
+    let p = take_pair(inout c, n);
+    let q = take_quad(inout c, 5);
+    let (i, j) = take_tuple(inout c, 2);
+    let mut x = n;
+    let r = bump_pair(inout x, 4);
+    let s = match pick(inout c, n) {
+        Pick::At { x, y, z } => wrapping_add(x, wrapping_add(y, z)),
+        Pick::Miss(v) => v,
+    };
+    let h = home_pair(inout c, 9);
+    let g = home_quad(inout c, 3);
+    let t = wrapping_add(wrapping_add(p.a, p.b), wrapping_add(q.c, q.d));
+    let u = wrapping_add(wrapping_add(i, j), wrapping_add(r.a, x));
+    let v = wrapping_add(wrapping_add(h.a, g.b), wrapping_add(c.n, c.total));
+    wrapping_add(wrapping_add(t, u), wrapping_add(s, v))
+}
+fn grow(inout xs: ChunkSeq[u64], v: u64) -> u64 {
+    xs.push(v);
+    xs.push(wrapping_add(v, 1));
+    xs.len()
+}
+fn grow_on(inout xs: ChunkSeq[u64], inout total: u64, v: u64) -> u64 {
+    let a = grow(inout xs, v);
+    total = wrapping_add(total, a);
+    let b = grow(inout xs, total);
+    wrapping_add(a, b)
+}
+fn grow_local(n: u64) -> u64 {
+    let mut xs = ChunkSeq::new[u64]();
+    let mut total: u64 = 1;
+    let a = grow_on(inout xs, inout total, n);
+    wrapping_add(wrapping_add(a, total), xs.len())
+}
+fn eat(sink v: u64, k: u64) -> u64 {
+    wrapping_add(wrapping_mul(v, 5), k)
+}
+fn eat_on(n: u64) -> u64 {
+    let v = wrapping_mul(n, 3);
+    let w = eat(sink v, 2);
+    wrapping_add(w, eat(sink n, 1))
+}
+fn main() -> u64 {
+    wrapping_add(wrapping_add(use_all(6), use_all(1)), wrapping_add(grow_local(3), eat_on(4)))
+}
+";
+
+#[test]
+fn vesper_inout_result_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INOUT_RESULTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("inout_results", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "inout_results: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_INOUT_RESULT_CALLS_EMITTED,
+            "only {emitted} inout result-call functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The emissions from Vesper `INOUT_RESULTS` must reach over both builds:
+/// 48, against 34 with none of these calls planned. `use_all`,
+/// `home_pair` and `home_quad` plan their result calls, `grow_on` and
+/// `grow_local` lend their `ChunkSeq` locals, and `eat_on` hands its
+/// scalars on `sink`.
+const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 48;
 
 /// `push` on a `ChunkSeq` field of an `inout` struct (`self.body.push(n)`,
 /// as the checks module's `Checks::fields` pushes, #2653), and on one of
@@ -6689,6 +7024,130 @@ fn vesper_clear_seqs_match() {
 /// both settings, both comparisons of a JIT-running host (7 locally,
 /// none before `SEQ_CLEAR`).
 const MIN_CLEAR_SEQS_EMITTED: u64 = 6;
+
+/// Product locals, narrow field reads and bound continuations in a
+/// handler's graphs (#2829): a struct local lent `inout` in the handled
+/// body (`bumped`), a struct error whose narrow field the `raise` clause
+/// reads (`kind_of`), narrow field reads of a parameter and a local
+/// (`kinded`, `local_kind`), and a `raise(error, resume)` clause taken at
+/// two raises (`resumed`). `probe` reads a narrow field of a call's
+/// struct result, which the plan leaves to the walk
+/// (`body_opaque_products`).
+const HANDLED_PRODUCTS: &str = "
+copy struct Status {
+    code: i32,
+    ok: bool
+}
+struct Out {
+    status: Status,
+    n: u64
+}
+copy struct Err {
+    kind: u8,
+    at: u64
+}
+struct Pair {
+    a: u64,
+    b: u64
+}
+fn run(x: u64) -> Out eff [Fail[ArithOverflow]] {
+    let y = x * 4611686018427387904;
+    Out { status: Status { code: -3, ok: x > 1 }, n: y }
+}
+fn probe(x: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        let out = run(x);
+        let c = out.status.code;
+        let k = if c == -3 { 5 } else { 6 };
+        if out.status.ok { wrapping_add(out.n, k) } else { k }
+    } with {
+        return v => v,
+        raise(_, _) => 9,
+    }
+}
+fn bump(inout p: Pair, by: u64) {
+    p.a = wrapping_add(p.a, by);
+    p.b = wrapping_add(p.b, 1);
+}
+fn grow(x: u64) -> u64 eff [Fail[ArithOverflow]] {
+    x * 4611686018427387904
+}
+fn bumped(x: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        let mut p = Pair { a: x, b: 0 };
+        bump(inout p, grow(x));
+        bump(inout p, 2);
+        wrapping_add(p.a, p.b)
+    } with {
+        return v => v,
+        raise(_, _) => 11,
+    }
+}
+fn resumed(x: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        wrapping_add(grow(x), grow(wrapping_add(x, 1)))
+    } with {
+        return v => v,
+        raise(error, resume) => 13,
+    }
+}
+fn check(x: u64) -> u64 eff [Fail[Err]] {
+    if x > 3 {
+        Fail::raise(Err { kind: 4, at: x });
+    }
+    wrapping_add(x, 1)
+}
+fn kind_of(x: u64) -> u64 {
+    handle Fail[Err] in {
+        check(x)
+    } with {
+        return v => v,
+        raise(e, _) => wrapping_add(1000, widen_u64(e.kind)),
+    }
+}
+struct Tag {
+    t: u8,
+    n: u64
+}
+fn local_kind(x: u8) -> u64 {
+    let g = Tag { t: x, n: 1 };
+    wrapping_add(g.n, widen_u64(g.t))
+}
+fn kinded(in e: Err) -> u64 {
+    wrapping_add(1000, widen_u64(e.kind))
+}
+fn main() -> u64 {
+    let e = Err { kind: 2, at: 3 };
+    kinded(in e) ^ local_kind(200) ^ resumed(0) ^ resumed(3) ^ probe(0) ^ probe(1) ^ probe(2) ^ bumped(0) ^ bumped(5) ^ kind_of(2) ^ kind_of(9)
+}
+";
+
+#[test]
+fn vesper_handled_products_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(HANDLED_PRODUCTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("handled_products", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "handled_products: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // bumped, kind_of, kinded, local_kind and resumed, at least once
+        // in each build.
+        let min_emitted = if cross() { 5 } else { 10 };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} handled-product functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
 
 /// `try_get` of struct elements fused with its `match` (#2653): the arm's
 /// bind copies the element, as prism connection's `chunk_at` reads, and a

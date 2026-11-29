@@ -1,7 +1,10 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
 #[path = "vector/check.rs"]
 mod vector_check;
 
@@ -27,6 +30,8 @@ mod layered;
 mod literal_typing;
 #[path = "loops/check.rs"]
 mod loop_rules;
+#[path = "check/script_ops.rs"]
+mod script_ops;
 #[path = "check/sugar.rs"]
 mod sugar;
 #[path = "loops/try_option.rs"]
@@ -90,14 +95,17 @@ impl World {
     pub fn collect(module: &Module) -> (Self, Vec<Diagnostic>) {
         let mut w = Self::default();
         let mut errors = vec![];
-        let mut builtins = crate::parser::parse(&format!("copy enum Option[T] {{ None, Some(T) }} copy enum Result[T, E] {{ Ok(T), Err(E) }} copy enum RuntimeError {{ DivisionByZero, IndexOutOfBounds }} {} effect Fail[E] {{ fn raise(sink error: E) -> Never; }}", crate::numeric::OVERFLOW_DECLARATION)).module;
-        if crate::regions::needs_prelude(module) {
-            builtins.items.extend(crate::regions::prelude());
-        }
-        if crate::fip::needs_prelude(module) {
-            builtins.items.extend(crate::fip::prelude());
-        }
-        let builtin_count = builtins.items.len();
+        static BUILTINS: LazyLock<Vec<Item>> = LazyLock::new(|| {
+            crate::parser::parse(&format!("copy enum Option[T] {{ None, Some(T) }} copy enum Result[T, E] {{ Ok(T), Err(E) }} copy enum RuntimeError {{ DivisionByZero, IndexOutOfBounds }} {} effect Fail[E] {{ fn raise(sink error: E) -> Never; }}", crate::numeric::OVERFLOW_DECLARATION)).module.items
+        });
+        let regions = crate::regions::needs_prelude(module).then(crate::regions::prelude);
+        let fip = crate::fip::needs_prelude(module).then(crate::fip::prelude);
+        let builtins = BUILTINS
+            .iter()
+            .chain(regions.iter().flat_map(|items| items.iter()))
+            .chain(fip.iter().flat_map(|items| items.iter()));
+        let builtin_count =
+            BUILTINS.len() + regions.map_or(0, <[Item]>::len) + fip.as_ref().map_or(0, Vec::len);
         // Built-in secret operations used by the module (§23.2).
         let secret_prelude = crate::capability_effects::secret_prelude(module);
         // Byte-order intrinsics used by the module (`vesper.arith.checked/1`).
@@ -153,8 +161,6 @@ impl World {
             })
             .collect();
         for (index, item) in builtins
-            .items
-            .iter()
             .chain(module.items.iter())
             .chain(secret_prelude.items.iter())
             .chain(width_prelude.items.iter())
@@ -307,11 +313,6 @@ impl World {
     pub fn mode_reference(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
         world_mode::reference(self, ty, bounds)
     }
-    /// Forgets the memoized modes. Call it after changing `adts` of a world
-    /// that has answered a `mode` query.
-    pub fn clear_mode_cache(&self) {
-        self.mode_cache.clear();
-    }
     /// How many ADT expansions the mode memo holds.
     #[doc(hidden)]
     pub fn mode_cache_len(&self) -> usize {
@@ -409,7 +410,6 @@ impl World {
 
         let mut diagnostics;
         let mut option_tries;
-        let mut integer_nots: BTreeSet<(usize, usize)>;
         let mut types;
         let mut for_plans;
         let mut iteration = 0usize;
@@ -459,7 +459,9 @@ impl World {
                 view_sources: vec![],
                 result_ranges: Default::default(),
                 total_operands: 0,
-                integer_nots: BTreeSet::new(),
+                script_pipes: None,
+                os_view_params: None,
+                os_view_args: BTreeSet::new(),
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
@@ -469,10 +471,8 @@ impl World {
                 option_tries: tries,
                 types: checked_types,
                 for_sequences: plans,
-                integer_nots: nots,
                 ..
             } = c;
-            integer_nots = nots;
             option_tries = tries;
             types = checked_types.into_map();
             for_plans = plans;
@@ -526,17 +526,6 @@ impl World {
                 return self.check_isolated_item(&desugared_fn);
             }
         }
-        if !integer_nots.is_empty() {
-            // Check the complements `!` on integers means instead.
-            let single = Module {
-                items: vec![Item::Function(Box::new(func_norm.clone()))],
-                ..Module::default()
-            };
-            let rewritten = integer_widths_rules::complement_nots(&single, &integer_nots);
-            if let Some(Item::Function(rewritten_fn)) = rewritten.items.into_iter().next() {
-                return self.check_isolated_item(&rewritten_fn);
-            }
-        }
         let after = func_norm
             .span
             .end
@@ -552,17 +541,6 @@ impl World {
         diagnostics
             .retain(|d| seen.insert((d.code.clone(), d.span.start, d.span.end, d.message.clone())));
         diagnostics
-    }
-
-    /// Convenience wrapper around [`Self::check_isolated_item`] returning `Ok(())`
-    /// when `func` produces zero diagnostics, or `Err(diagnostics)` otherwise.
-    pub fn check_isolated_module_fn(&self, func: &Function) -> Result<(), Vec<Diagnostic>> {
-        let diagnostics = self.check_isolated_item(func);
-        if diagnostics.is_empty() {
-            Ok(())
-        } else {
-            Err(diagnostics)
-        }
     }
 }
 
@@ -673,7 +651,7 @@ struct MoveCause {
 struct IntRange {
     lo: i128,
     hi: i128,
-    at: Arc<()>,
+    at: u64,
     /// The range of a `for` loop index (#1091), whose arithmetic may use
     /// its bounds to rule out overflow.
     looped: bool,
@@ -692,7 +670,7 @@ struct Binding {
     /// while `mutation` is the identity they were taken under.
     range: Option<IntRange>,
     // Identity changes on actual writes/invalidation, never on branch refinement.
-    mutation: Arc<()>,
+    mutation: u64,
     /// Bound by `let` without `mut`: assignment and `inout` borrows are
     /// rejected (E0313).
     frozen: bool,
@@ -728,10 +706,15 @@ struct HandlerFrame {
 struct Env {
     bindings: BTreeMap<String, Binding>,
 }
+// Forked environments share stamps until their bindings are reassigned.
+fn mutation_stamp() -> u64 {
+    static NEXT_STAMP: AtomicU64 = AtomicU64::new(0);
+    NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
+}
 impl Env {
     fn invalidate_borrowed_facts(&mut self) {
         for binding in self.bindings.values_mut().filter(|b| b.pass != Pass::Sink) {
-            binding.mutation = Arc::new(());
+            binding.mutation = mutation_stamp();
             binding.integer = None;
             binding.nonzero = false;
         }
@@ -781,6 +764,27 @@ pub fn check(module: &Module) -> Checked {
     checked
 }
 
+thread_local! {
+    // These declarations have ordinary Vesper signatures and a separately
+    // linked native definition. Source callers cannot opt into this scope.
+    static NATIVE_IMPORTS: std::cell::RefCell<BTreeSet<String>> = const {
+        std::cell::RefCell::new(BTreeSet::new())
+    };
+}
+
+pub(crate) fn with_native_imports<R>(names: BTreeSet<String>, check: impl FnOnce() -> R) -> R {
+    struct Restore(BTreeSet<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NATIVE_IMPORTS.with(|imports| {
+                imports.replace(std::mem::take(&mut self.0));
+            });
+        }
+    }
+    let _restore = Restore(NATIVE_IMPORTS.with(|imports| imports.replace(names)));
+    check()
+}
+
 /// Whether `t` is a builtin scalar (an integer, float, `bool` or `Unit`),
 /// which every backend passes as one word by value. Two-phase argument
 /// loans (§4.3) let such a value be read from a reserved `inout` place.
@@ -819,14 +823,17 @@ pub(crate) fn check_core(
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
     let module = with_consts.as_ref().unwrap_or(module);
+    let views = script_ops::prepare_views(module);
     let ceilings = sugar::Ceilings::new(&module.sugar_origins);
-    let (mut world, collection_errors) = World::collect(module);
+    let (mut world, collection_errors) =
+        World::collect(views.as_ref().map_or(module, |(view, _)| view));
     let mut resolved;
     let mut diagnostics = vec![];
     let mut iteration = 0;
     let mut option_tries: BTreeSet<(usize, usize)>;
-    let mut integer_nots: BTreeSet<(usize, usize)>;
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
+    let mut script_pipes;
+    let mut os_view_args;
     loop {
         iteration += 1;
         let mut c = Checker {
@@ -873,7 +880,9 @@ pub(crate) fn check_core(
             view_sources: vec![],
             result_ranges: Default::default(),
             total_operands: 0,
-            integer_nots: BTreeSet::new(),
+            script_pipes: Some(BTreeMap::new()),
+            os_view_params: views.as_ref().map(|(_, sites)| sites),
+            os_view_args: BTreeSet::new(),
         };
         c.declarations();
         for f in world.functions.values() {
@@ -894,10 +903,12 @@ pub(crate) fn check_core(
             resolved: trait_calls,
             option_tries: tries,
             for_sequences: plans,
-            integer_nots: nots,
+            script_pipes: pipes,
+            os_view_args: borrowed,
             ..
         } = c;
-        integer_nots = nots;
+        script_pipes = pipes;
+        os_view_args = borrowed;
         option_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
@@ -942,6 +953,25 @@ pub(crate) fn check_core(
             + 1;
         return check_core(&for_sequences::desugar(module, &for_plans, after), traits);
     }
+    if let Some(module) = script_pipes
+        .as_ref()
+        .and_then(|sites| script_ops::lower_pipes(module, sites))
+    {
+        return check_core(&module, traits);
+    }
+    if !os_view_args.is_empty() {
+        let after = world
+            .functions
+            .values()
+            .map(|f| f.span.end)
+            .chain(world.types.keys().map(|k| k.1))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        if let Some(module) = script_ops::lower_view_args(module, &os_view_args, after) {
+            return check_core(&module, traits);
+        }
+    }
     if !option_tries.is_empty() {
         // Check the early exits `?` on `Option` means instead (`try_option`).
         let after = world
@@ -953,13 +983,6 @@ pub(crate) fn check_core(
             .unwrap_or(0)
             + 1;
         return check_core(&try_option::desugar(module, &option_tries, after), traits);
-    }
-    if !integer_nots.is_empty() {
-        // Check the complements `!` on integers means instead.
-        return check_core(
-            &integer_widths_rules::complement_nots(module, &integer_nots),
-            traits,
-        );
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -976,30 +999,32 @@ pub(crate) fn check_core(
     {
         return check_core(&rewritten, traits);
     }
-    if diagnostics.is_empty() && traits.is_none() {
-        diagnostics.extend(crate::capability_effects::check_world(&world));
-        diagnostics.extend(crate::vector::check_world(&world));
-        diagnostics.extend(crate::tiled::check_world_adts(&world));
-    }
     if traits.is_none() {
-        // Slice placement is independent of every other judgment.
-        diagnostics.extend(crate::seq::check_world(&world));
-        diagnostics.extend(crate::strings::check_world(&world));
-        diagnostics.extend(crate::atomics::check_world(&world));
-    }
-    if diagnostics.is_empty() && traits.is_none() {
-        diagnostics.extend(crate::regions::check_world(&world));
-        diagnostics.extend(crate::fip::check_world(&world));
-    }
-    if traits.is_none() {
-        diagnostics.extend(crate::arrays::check_world(&world));
+        {
+            let _inputs = crate::swap_input::open(&world);
+            if diagnostics.is_empty() {
+                diagnostics.extend(crate::capability_effects::check_world(&world));
+                diagnostics.extend(crate::vector::check_world(&world));
+                diagnostics.extend(crate::tiled::check_world_adts(&world));
+            }
+            // Slice placement is independent of every other judgment.
+            diagnostics.extend(crate::seq::check_world(&world));
+            diagnostics.extend(crate::strings::check_world(&world));
+            diagnostics.extend(crate::atomics::check_world(&world));
+            if diagnostics.is_empty() {
+                diagnostics.extend(crate::regions::check_world(&world));
+                diagnostics.extend(crate::fip::check_world(&world));
+            }
+            diagnostics.extend(crate::arrays::check_world(&world));
+        }
         // Array writes and `len` in the forms Place IR carries (§5).
         crate::arrays::lower_world(&mut world);
-    }
-    if diagnostics.is_empty() && traits.is_none() {
-        let program = crate::ir::lower_world(&world);
-        diagnostics.extend(crate::ir_check::validate(&world, &program));
-        diagnostics.extend(crate::atomics::check_program(&world, &program));
+        if diagnostics.is_empty() {
+            let _inputs = crate::swap_input::open(&world);
+            let program = crate::ir::lower_world(&world);
+            diagnostics.extend(crate::ir_check::validate(&world, &program));
+            diagnostics.extend(crate::atomics::check_program(&world, &program));
+        }
     }
     (finish_check(world, diagnostics), resolved)
 }
@@ -1073,6 +1098,9 @@ struct Checker<'a> {
     traits: Option<&'a dyn TraitCalls>,
     current: String,
     resolved: BTreeMap<(usize, usize), String>,
+    script_pipes: Option<BTreeMap<(usize, usize), String>>,
+    os_view_params: Option<&'a BTreeSet<(usize, usize)>>,
+    os_view_args: BTreeSet<(usize, usize)>,
     /// Loop, function and handler boundaries for `break`/`return`.
     control: Vec<loop_rules::ControlFrame>,
     /// Bindings each enclosing block has shadowed, innermost last.
@@ -1099,9 +1127,6 @@ struct Checker<'a> {
     /// and `*` may be proven in range by range facts
     /// ([`crate::integer_widths`] check rules).
     total_operands: usize,
-    /// Spans of prefix `!` on an integer operand: the bitwise complement,
-    /// rewritten to `~` and checked again.
-    integer_nots: BTreeSet<(usize, usize)>,
 }
 impl Checker<'_> {
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
@@ -1537,7 +1562,7 @@ impl Checker<'_> {
                         moved: vec![],
                         move_causes: vec![],
                         span: p.span.clone(),
-                        mutation: Arc::new(()),
+                        mutation: mutation_stamp(),
                         frozen: false,
                         integer: None,
                         nonzero: false,
@@ -1567,7 +1592,7 @@ impl Checker<'_> {
                 env.bindings.keys().cloned().collect(),
                 body.span.clone(),
             );
-        } else {
+        } else if !NATIVE_IMPORTS.with(|imports| imports.borrow().contains(&f.name)) {
             self.error(
                 "E0103",
                 "a function outside an effect declaration requires a body",
@@ -2139,7 +2164,7 @@ impl Checker<'_> {
                                 binding.range = bounds.map(|(lo, hi)| IntRange {
                                     lo,
                                     hi,
-                                    at: Arc::clone(&binding.mutation),
+                                    at: binding.mutation,
                                     looped: false,
                                 });
                                 if bound_view {
@@ -2204,8 +2229,6 @@ impl Checker<'_> {
                 if op == "~" {
                     self.check_complement(&t, e.span.clone());
                     t
-                } else if op == "!" && self.integer_not(&t, e.span.clone()) {
-                    t
                 } else if op == "!" {
                     self.expect_type(&Type::named("bool"), &t, e.span.clone());
                     Type::named("bool")
@@ -2233,7 +2256,7 @@ impl Checker<'_> {
             ExprKind::Binary(op, l, r) if crate::numeric::is_shift(op) => {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
             }
-            ExprKind::Binary(op, l, r) => {
+            ExprKind::Binary(op, l, r) => 'binary: {
                 let bit = crate::numeric::is_bit_operator(op);
                 let arithmetic = bit || matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
                 let goal = if matches!(op.as_str(), "&&" | "||") {
@@ -2250,8 +2273,13 @@ impl Checker<'_> {
                 let left_bounds = self.integer_bounds(l, env);
                 let left_index = Self::loop_index(l, env);
                 let left_operand = self.total_operand_bounds(l, env);
+                let pipe = (op == script_ops::PIPE_OPERATOR && self.script_pipes.is_some())
+                    .then(|| script_ops::pipe_function(self.world, &a))
+                    .flatten();
                 let right_goal = if goal != Type::Infer {
                     goal
+                } else if let Some(pipe) = pipe {
+                    pipe.params[1].ty.clone()
                 } else if float_math_rules::float_literal_tree(l) {
                     // `2.0 * x`: the right operand decides the float kind.
                     Type::Infer
@@ -2282,6 +2310,12 @@ impl Checker<'_> {
                 } else {
                     self.expr_expected(r, env, Usage::Own, &right_goal)
                 };
+                if let (Some(pipe), Some(sites)) = (pipe, &mut self.script_pipes)
+                    && b == pipe.params[1].ty
+                {
+                    sites.insert((e.span.start, e.span.end), pipe.name.clone());
+                    break 'binary pipe.result.clone();
+                }
                 // A float literal left operand takes an f32 right operand's
                 // kind (`2.0 * x`).
                 let a = self.retype_float_literal(l, env, &a, &b);
@@ -2396,21 +2430,26 @@ impl Checker<'_> {
                     env.bindings
                         .get(&p.root)
                         .filter(|_| p.path.is_empty())
-                        .map(|b| Arc::clone(&b.mutation))
+                        .map(|b| b.mutation)
                 };
                 let state_before = target_state(env);
                 let bounds_before = state_before
                     .as_ref()
                     .and_then(|_| self.integer_bounds(l, env));
-                let goal = self.literal_assignment(&p, r, env, &expected);
-                let actual = self.expr_expected(r, env, Usage::Own, &goal);
-                self.expect_type(&expected, &actual, r.span.clone());
-                if bound_capabilities(&expected) != bound_capabilities(&actual) {
-                    self.error(
-                        "E0403",
-                        "assignment cannot change a place's lexical capability scope",
-                        r.span.clone(),
-                    );
+                let base_op = op.strip_suffix('=').unwrap_or(op);
+                if crate::numeric::is_shift(base_op) {
+                    self.check_shift_assignment_amount(base_op, &expected, r, env, e.span.clone());
+                } else {
+                    let goal = self.literal_assignment(&p, r, env, &expected);
+                    let actual = self.expr_expected(r, env, Usage::Own, &goal);
+                    self.expect_type(&expected, &actual, r.span.clone());
+                    if bound_capabilities(&expected) != bound_capabilities(&actual) {
+                        self.error(
+                            "E0403",
+                            "assignment cannot change a place's lexical capability scope",
+                            r.span.clone(),
+                        );
+                    }
                 }
                 if self.mode(&expected) == Mode::Linear {
                     self.error(
@@ -2419,13 +2458,7 @@ impl Checker<'_> {
                         l.span.clone(),
                     );
                 }
-                if op != "=" && !numeric(&expected) {
-                    self.error(
-                        "E0200",
-                        "compound assignment requires numeric operands",
-                        l.span.clone(),
-                    );
-                }
+                self.check_compound_operands(op, &expected, l.span.clone());
                 if matches!(op.as_str(), "/=" | "%=") && integer(&expected) && !self.nonzero(r, env)
                 {
                     self.primitive_failure(env, e.span.clone());
@@ -2435,15 +2468,15 @@ impl Checker<'_> {
                 let old = target_fact(env).filter(|_| target_fact(env) == before);
                 let value = self.integer_fact(r, env);
                 let value_bounds = self.integer_bounds(r, env);
-                let old_bounds = bounds_before.filter(|_| {
-                    matches!((&state_before, target_state(env)), (Some(a), Some(b)) if Arc::ptr_eq(a, &b))
-                });
+                let old_bounds = bounds_before.filter(
+                    |_| matches!((&state_before, target_state(env)), (Some(a), Some(b)) if *a == b),
+                );
                 let kind = crate::numeric::IntegerKind::from_type(&expected);
                 if let Some(kind) = kind
                     && op != "="
                     && crate::numeric::may_overflow(op, kind)
-                    && !self.in_range(&op[..1], kind, old, value)
-                    && !Self::quotient_in_range(&op[..1], kind, old_bounds, value_bounds)
+                    && !self.in_range(base_op, kind, old, value)
+                    && !Self::quotient_in_range(base_op, kind, old_bounds, value_bounds)
                 {
                     self.overflow_failure(env, e.span.clone());
                 }
@@ -2451,20 +2484,20 @@ impl Checker<'_> {
                     value
                 } else {
                     kind.zip(old).zip(value).and_then(|((k, a), b)| {
-                        integer_widths_rules::fact_checked(k, &op[..1], a, b).ok()
+                        integer_widths_rules::fact_checked(k, base_op, a, b).ok()
                     })
                 };
                 let nonzero = fact.is_some_and(|n| n != 0) || (op == "=" && self.nonzero(r, env));
                 // A write to a field never establishes a fact about its root.
                 let range = value_bounds.filter(|_| op == "=" && p.path.is_empty());
                 if let Some(binding) = env.bindings.get_mut(&p.root) {
-                    binding.mutation = Arc::new(());
+                    binding.mutation = mutation_stamp();
                     binding.integer = fact.filter(|_| p.path.is_empty());
                     binding.nonzero = nonzero && p.path.is_empty();
                     binding.range = range.map(|(lo, hi)| IntRange {
                         lo,
                         hi,
-                        at: Arc::clone(&binding.mutation),
+                        at: binding.mutation,
                         looped: false,
                     });
                 }
@@ -2510,8 +2543,8 @@ impl Checker<'_> {
                             && binding.span == before.span
                             && a.span == before.span
                             && b.span == before.span
-                            && Arc::ptr_eq(&before.mutation, &a.mutation)
-                            && Arc::ptr_eq(&before.mutation, &b.mutation)
+                            && before.mutation == a.mutation
+                            && before.mutation == b.mutation
                         {
                             binding.integer = before.integer;
                         }
@@ -3750,6 +3783,9 @@ impl Checker<'_> {
                 self.lent_closures.insert((expr.span.start, expr.span.end));
             }
             let captures_base = self.lent_captures.len();
+            let os_view = self
+                .os_view_params
+                .is_some_and(|sites| sites.contains(&(param.span.start, param.span.end)));
             let mut actual = if !param.projections.is_empty() {
                 if let Some(p) = &place {
                     for path in &param.projections {
@@ -3764,7 +3800,7 @@ impl Checker<'_> {
             } else {
                 if param.pass == Pass::Inout {
                     self.expr(expr, env, usage)
-                } else if crate::strings::is_str_type(&target) {
+                } else if os_view || crate::strings::is_str_type(&target) {
                     // A String argument is coerced to its view below.
                     self.expr(expr, env, usage)
                 } else {
@@ -3839,7 +3875,7 @@ impl Checker<'_> {
                 if let Some(place) = &place
                     && let Some(binding) = env.bindings.get_mut(&place.root)
                 {
-                    binding.mutation = Arc::new(());
+                    binding.mutation = mutation_stamp();
                     binding.integer = None;
                     binding.nonzero = false;
                 }
@@ -3860,6 +3896,10 @@ impl Checker<'_> {
                 && crate::strings::is_str_type(&target)
                 && crate::strings::is_string_type(&actual)
             {
+                actual = target.clone();
+            }
+            if os_view && crate::strings::is_text(&actual) {
+                self.os_view_args.insert((expr.span.start, expr.span.end));
                 actual = target.clone();
             }
             infer(&param.ty, &actual, &f.generics, vars);
@@ -4333,10 +4373,10 @@ impl Checker<'_> {
                         }
                     }
                 }
-                binding.mutation = if x.span == y.span && Arc::ptr_eq(&x.mutation, &y.mutation) {
-                    Arc::clone(&x.mutation)
+                binding.mutation = if x.span == y.span && x.mutation == y.mutation {
+                    x.mutation
                 } else {
-                    Arc::new(())
+                    mutation_stamp()
                 };
                 // Each branch's bounds hold where it ends, so their hull
                 // holds after the join, under the joined identity.
@@ -4347,14 +4387,14 @@ impl Checker<'_> {
                     .map(|((a, b), (c, d))| IntRange {
                         lo: a.min(c),
                         hi: b.max(d),
-                        at: Arc::clone(&binding.mutation),
+                        at: binding.mutation,
                         looped,
                     });
                 binding.integer = x.integer.filter(|n| Some(*n) == y.integer);
                 binding.nonzero = x.nonzero && y.nonzero;
             } else {
                 // A missing branch binding cannot certify an unchanged value.
-                binding.mutation = Arc::new(());
+                binding.mutation = mutation_stamp();
             }
         }
     }
@@ -4696,7 +4736,7 @@ impl Checker<'_> {
                 binding.range = Some(IntRange {
                     lo,
                     hi,
-                    at: Arc::clone(&binding.mutation),
+                    at: binding.mutation,
                     looped,
                 });
             }
@@ -4708,7 +4748,7 @@ impl Checker<'_> {
     fn loop_range(b: &Binding) -> bool {
         b.range
             .as_ref()
-            .is_some_and(|r| r.looped && Arc::ptr_eq(&r.at, &b.mutation))
+            .is_some_and(|r| r.looped && r.at == b.mutation)
     }
     /// Whether `e` names a `for` loop index in its range.
     fn loop_index(e: &Expr, env: &Env) -> bool {
@@ -4727,7 +4767,7 @@ impl Checker<'_> {
                 (k.min(), k.max())
             }
         };
-        if let Some(r) = b.range.as_ref().filter(|r| Arc::ptr_eq(&r.at, &b.mutation)) {
+        if let Some(r) = b.range.as_ref().filter(|r| r.at == b.mutation) {
             lo = lo.max(r.lo);
             hi = hi.min(r.hi);
         }
@@ -4831,7 +4871,7 @@ impl Checker<'_> {
                         moved: vec![],
                         move_causes: vec![],
                         span: p.span.clone(),
-                        mutation: Arc::new(()),
+                        mutation: mutation_stamp(),
                         frozen: false,
                         integer: None,
                         nonzero: false,
@@ -5046,7 +5086,7 @@ impl Checker<'_> {
                     moved: vec![],
                     move_causes: vec![],
                     span: p.span.clone(),
-                    mutation: Arc::new(()),
+                    mutation: mutation_stamp(),
                     frozen: false,
                     integer: None,
                     nonzero: false,
@@ -5244,7 +5284,7 @@ impl Checker<'_> {
                 if outer
                     .bindings
                     .get(n)
-                    .is_some_and(|o| !Arc::ptr_eq(&o.mutation, &b.mutation))
+                    .is_some_and(|o| o.mutation != b.mutation)
                 {
                     b.integer = None;
                     b.nonzero = false;
@@ -6391,11 +6431,11 @@ fn ok_tx() -> i64 {
             "expected E0301 with related span, got: {e0301_diags:?}"
         );
         assert!(
-            world.check_isolated_module_fn(&ok_fn).is_ok(),
+            world.check_isolated_item(&ok_fn).is_empty(),
             "expected ok_tx to pass isolated check"
         );
         assert!(
-            world.check_isolated_module_fn(&leak_fn).is_err(),
+            !world.check_isolated_item(&leak_fn).is_empty(),
             "expected leak_tx to fail isolated check"
         );
         // Parent world must remain unmodified.
