@@ -50,7 +50,7 @@ use self::includes::{IncludeText, expand_includes};
 use self::assemble::{HOLE, PLACE, SugarOrigins, graph_parse_errors, no_sugar_origins};
 // The sugar of a graph whose modules do not all parse (#2529).
 use @vesper/check-names-packages::{
-    Assembly, assembly_begin_bytes, assembly_failed_modules, assembly_parse_errors,
+    Assembly, assembly_begin_tests_bytes, assembly_failed_modules, assembly_parse_errors,
     resolve_sugar_imports_bytes
 };
 use @vesper/sugar::{sugar_expand_scoped_words};
@@ -94,6 +94,9 @@ fn no_target() -> u64 {
 // The state of one read. Every string is a range of `t`.
 struct Ld {
     wasi: bool,
+    // `--include-tests`: the root package's modules parse with their test
+    // blocks.
+    tests: bool,
     host: u64,
     max_src: u64,
     os: ChunkSeq[u8],
@@ -1948,6 +1951,16 @@ struct Sg {
     fits: bool,
 }
 
+// The root package, which `--include-tests` parses with its tests, and no
+// package (`u32::MAX`) for a load without them.
+const ROOT_PACKAGE: u64 = 0;
+const NO_TESTS_PACKAGE: u64 = 4294967295;
+
+// Whether module `m` parses with its test blocks.
+fn module_tests(in l: Ld, m: u64) -> bool {
+    l.tests && w(in l.mods.as_slice(), wrapping_mul(m, MODULE)) == ROOT_PACKAGE
+}
+
 fn file_of(in l: Ld, m: u64) -> u64 {
     w(in l.mods.as_slice(), wrapping_add(wrapping_mul(m, MODULE), MOD_FILE))
 }
@@ -2027,7 +2040,7 @@ fn discover_sugar(inout l: Ld, inout g: Sg, in failed: ChunkSeq[u32]) -> bool {
         let ts = file_field(in l, f, FILE_TEXT);
         let te = file_field(in l, f, FILE_TEXT_END);
         let source = tx(in l, ts, te);
-        let surface = match inspect_module_sugars(in source, false) {
+        let surface = match inspect_module_sugars(in source, module_tests(in l, m)) {
             Option::Some(v) => v,
             Option::None => return false,
         };
@@ -2496,7 +2509,12 @@ fn expand_module(inout l: Ld, inout g: Sg, r: u64) -> bool {
         Option::Some(v) => v,
         Option::None => return false,
     };
-    let words = sugar_expand_scoped_words(in text.as_str(), 0, 0);
+    let tests = if module_tests(in l, sm_field(in g, r, 0)) {
+        1
+    } else {
+        0
+    };
+    let words = sugar_expand_scoped_words(in text.as_str(), tests, 0);
     let ws = words.as_slice();
     let mut at: u64 = 0;
     if next_word(in ws, inout at) != EXPANDED {
@@ -2810,7 +2828,8 @@ pub fn read_graph(
     in input: Slice[u8],
     has_target: bool,
     in target: Slice[u8],
-    windows: bool
+    windows: bool,
+    include_tests: bool
 ) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let os_bytes = match source_os(has_target, in target) {
         Option::Some(v) => v,
@@ -2822,6 +2841,7 @@ pub fn read_graph(
     }
     let mut l = Ld {
         wasi: wasi,
+        tests: include_tests,
         host: host_vsys_target(),
         max_src: max_source_bytes(),
         os: os_bytes,
@@ -2853,11 +2873,16 @@ pub fn read_graph(
     if l.failed {
         return GraphRead::GraphHandedBack;
     }
+    let tests_package = if l.tests {
+        ROOT_PACKAGE
+    } else {
+        NO_TESTS_PACKAGE
+    };
     let graph = assembly_input(in l);
     if l.manifest_errors != 0 {
         // The loader reports a graph's parse errors after its manifest
         // errors; such a graph goes back to it.
-        if graph_parse_errors(in graph.as_slice()) != 0 {
+        if graph_parse_errors(in graph.as_slice(), tests_package) != 0 {
             return GraphRead::GraphHandedBack;
         }
         let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2865,14 +2890,14 @@ pub fn read_graph(
         json.extend(in l.manifest_json.as_slice());
         return GraphRead::GraphManifestErrors(l.manifest_errors, json, l.manifest_text);
     }
-    let mut assembly = assembly_begin_bytes(in graph.as_slice());
+    let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), tests_package);
     let mut input = graph;
     let mut origins = no_sugar_origins();
     if assembly_parse_errors(in assembly) != 0 {
         let failed = assembly_failed_modules(in assembly);
         match expand_graph_sugar(inout l, in failed) {
             Option::Some((expanded, regions)) => {
-                assembly = assembly_begin_bytes(in expanded.as_slice());
+                assembly = assembly_begin_tests_bytes(in expanded.as_slice(), tests_package);
                 if assembly_parse_errors(in assembly) != 0 {
                     return GraphRead::GraphHandedBack;
                 }
