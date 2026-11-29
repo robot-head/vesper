@@ -350,6 +350,9 @@ impl<'a> Ast<'a> {
             2 => Literal::Float(f64::from_bits(r[2])),
             3 => Literal::Bool(r[2] == 1),
             4 => Literal::String(self.name(r[2])),
+            6 => Literal::ByteString(
+                bytes_from_symbol(&self.name(r[2])).expect("byte string symbol"),
+            ),
             other => panic!("vesper-hybrid: literal kind {other}"),
         }
     }
@@ -431,15 +434,14 @@ impl<'a> Ast<'a> {
             },
             other => panic!("vesper-hybrid: pattern kind {other}"),
         };
+        let literal_kind = (r[0] == 3 && r[4] != u64::from(NONE)).then(|| self.name(r[4]));
         Pattern {
-            integer_kind: if r[0] == 3 && r[4] != u64::from(NONE) {
-                Some(
-                    vesper::numeric::IntegerKind::from_name(&self.name(r[4]))
-                        .expect("integer pattern type"),
-                )
-            } else {
-                None
-            },
+            integer_kind: literal_kind
+                .as_deref()
+                .and_then(vesper::numeric::IntegerKind::from_name),
+            float_kind: literal_kind
+                .as_deref()
+                .and_then(vesper::numeric::FloatKind::from_name),
             kind,
             span: span(r[1], r[2]),
         }
