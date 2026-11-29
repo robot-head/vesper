@@ -5261,3 +5261,65 @@ fn vesper_wide_reads_match() {
 /// `WIDE_READS`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
 const MIN_WIDE_READS_EMITTED: u64 = 16;
+
+/// `push` on a `ChunkSeq` field of an `inout` struct (`self.body.push(n)`,
+/// as the checks module's `Checks::fields` pushes, #2653): the grown
+/// header is written back to the field.
+const FIELD_PUSH: &str = "
+struct Acc {
+    tag: u64,
+    body: ChunkSeq[u64],
+}
+
+impl Acc {
+    fn add(inout self, n: u64) {
+        self.body.push(n);
+        self.body.push(wrapping_add(n, self.tag));
+    }
+}
+
+fn fill(inout acc: Acc, n: u64) {
+    for i in 0..n {
+        acc.add(i);
+    }
+}
+
+fn main() -> i64 {
+    let mut acc = Acc { tag: 3, body: ChunkSeq::new[u64]() };
+    fill(inout acc, 40);
+    wrapping_i64(acc.body.len())
+}
+";
+
+#[test]
+fn vesper_field_push_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FIELD_PUSH);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("field_push", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "field_push: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FIELD_PUSH_EMITTED / 2
+        } else {
+            MIN_FIELD_PUSH_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} field-push functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FIELD_PUSH`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_FIELD_PUSH_EMITTED: u64 = 2;
