@@ -3,14 +3,19 @@
 // borrowed parameters, E0307 writes to shared parameters, E0310 closure
 // captures and lent functions, E0300 and E0304 projections), which core
 // typing does not write: whether a checked body may hold one of them.
-// Every move of a value that is not `copy` may, as may every `inout`
-// write of a place another access of the same call or an enclosing match
-// borrows.
+// Every move of a value that is neither `copy` nor linear may, as may
+// every `inout` write of a place another access of the same call or an
+// enclosing match borrows. A function that holds a linear value must pass
+// `linear_proof` (linear.ves), which also follows its moves.
 
 use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, fn_index};
 use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{u32_at, u64_at, u8_at};
-use @vesper/check-data::world::{bounds_new, constructor, mode_of};
+use @vesper/check-data::util::{u32_at, u64_at};
+use @vesper/check-data::world::{constructor};
+use self::linear::{
+    builtin_receiver, ex_type, linear_function, linear_proof, marked, mode_free, names_inside,
+    names_method, place_root, row_spans
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -32,9 +37,6 @@ const P_IN: u8 = 0;
 const P_INOUT: u8 = 1;
 const P_SINK: u8 = 2;
 
-const METHOD_SEPARATOR: Str = "::";
-const COLON: u8 = 58;
-
 // The reasons `maybe_ownership_error` declines for.
 const OWNERSHIP_PARAMETER: Str = "ownership-parameter";
 const OWNERSHIP_LINEAR: Str = "ownership-linear";
@@ -46,11 +48,6 @@ const OWNERSHIP_MATCH: Str = "ownership-match";
 
 // Core typing's `F start end` rows.
 const ROW_FUNCTION: u8 = 70;
-const SPACE: u8 = 32;
-const NEWLINE: u8 = 10;
-const DIGIT_ZERO: u8 = 48;
-const DIGIT_NINE: u8 = 57;
-const DECIMAL: u64 = 10;
 
 // An `inout` write of the place rooted at `root`, at `start..end`.
 copy struct Write {
@@ -59,82 +56,11 @@ copy struct Write {
     end: u64
 }
 
-fn ex_type(in ck: Ck, e: u32) -> u32 {
-    if widen_u64(e) >= ck.ex_types.len() {
-        return NONE32;
-    }
-    u32_at(in ck.ex_types, widen_u64(e))
-}
-
-// `World::mode` with no generic bounds: a generic is linear.
-fn mode_free(inout ck: Ck, ty: u32) -> u8 {
-    if ty == NONE32 {
-        return TyMode::Copy;
-    }
-    let bounds = bounds_new();
-    mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in bounds)
-}
-
-// Whether a name is a generic of the world or of a signature.
-fn generic_name(in ck: Ck, name: u32) -> bool {
-    for i in 0..ck.generics.len() {
-        match ck.generics.try_get(i) {
-            Option::Some(g) => {
-                if g.name == name {
-                    return true;
-                }
-            },
-            Option::None => {},
-        }
-    }
-    for i in 0..ck.ctx.world.generics.len() {
-        if ck.ctx.world.generic(i).name == name {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether a value of `ty` is linear: `mode_free`, except for a name that
-// is neither an ADT, a region box nor a generic (`Never`, a range), which
-// names no value a binding holds.
-fn linear_value(inout ck: Ck, ty: u32) -> bool {
-    if mode_free(inout ck, ty) != TyMode::Linear {
-        return false;
-    }
-    let node = ck.ctx.types.node(ty);
-    if node.kind != TyKind::Named {
-        return true;
-    }
-    ck.ctx.world.lookup(node.name) != NONE32
-        || node.name == ck.ctx.world.k.region_box
-        || generic_name(in ck, node.name)
-}
-
 fn arg_at(in ck: Ck, i: u64) -> Arg {
     match ck.args.try_get(i) {
         Option::Some(arg) => arg,
         Option::None => Arg { pass: P_SINK, explicit: false, expr: NONE32 },
     }
-}
-
-// The binding a place expression starts from (`x` of `x.f[i]`), or NONE32.
-fn place_root(in ck: Ck, e: u32) -> u32 {
-    let mut at = e;
-    for guard in 0..ck.exs.len() {
-        if widen_u64(at) >= ck.exs.len() {
-            return NONE32;
-        }
-        let ex = ck.ex(at);
-        if ex.kind == E_NAME {
-            return ex.x;
-        }
-        if ex.kind != E_FIELD && ex.kind != E_INDEX {
-            return NONE32;
-        }
-        at = ex.x;
-    }
-    NONE32
 }
 
 // The pass of parameter `i` of the function `f` (a `fns` index): Sink for
@@ -148,25 +74,6 @@ fn param_pass(in ck: Ck, f: u32, i: u64) -> u8 {
         return P_SINK;
     }
     ck.param(wrapping_add(widen_u64(sig.param_start), i)).pass
-}
-
-// Whether the symbol `name` is `<type>::method`.
-fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
-    let mut full = ChunkSeq::new[u8]();
-    ck.ctx.names.write(name, inout full);
-    let mut tail = ChunkSeq::new[u8]();
-    tail.extend(in METHOD_SEPARATOR.as_bytes());
-    ck.ctx.names.write(method, inout tail);
-    if tail.len() > full.len() {
-        return false;
-    }
-    let from = wrapping_sub(full.len(), tail.len());
-    for i in 0..tail.len() {
-        if u8_at(in full, wrapping_add(from, i)) != u8_at(in tail, i) {
-            return false;
-        }
-    }
-    from == 0 || u8_at(in full, wrapping_sub(from, 1)) != COLON
 }
 
 // The pass of parameter `i` of every method named `method`: Sink when one
@@ -189,22 +96,6 @@ fn method_pass(inout ck: Ck, method: u32, i: u64) -> u8 {
         }
     }
     if found { pass } else { P_SINK }
-}
-
-// Whether `ty` is a builtin text or sequence type, whose methods core
-// typing checks itself.
-fn builtin_receiver(inout ck: Ck, ty: u32) -> bool {
-    if ty == NONE32 {
-        return false;
-    }
-    let node = ck.ctx.types.node(ty);
-    let k = ck.ctx.world.k;
-    node.kind == TyKind::Named
-        && (node.name == k.string
-            || node.name == k.str_
-            || node.name == k.chunk_seq
-            || node.name == k.slice
-            || node.name == k.tiled_seq)
 }
 
 // The pass of argument `i` of the call `ex`.
@@ -231,17 +122,6 @@ fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
         return P_SINK;
     }
     ck.ctx.types.param_pass(ty, i)
-}
-
-// Whether an expression inside `start..end` names the binding `root`.
-fn names_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.kind == E_NAME && ex.x == root && ex.start >= start && ex.end <= end {
-            return true;
-        }
-    }
-    false
 }
 
 // Whether `name` is an `in` parameter (or an `inout` one, when `lent`) of
@@ -280,10 +160,6 @@ fn borrowed_param(
 
 fn mark(inout seen: ChunkSeq[u8], e: u32) {
     let ok = seen.try_set(widen_u64(e), 1);
-}
-
-fn marked(in seen: ChunkSeq[u8], e: u32) -> bool {
-    widen_u64(e) < seen.len() && u8_at(in seen, widen_u64(e)) != 0
 }
 
 // Whether a call may break a loan: an `inout` argument whose binding
@@ -363,48 +239,6 @@ fn call_conflicts(
         }
     }
     false
-}
-
-// The spans of the checked functions (core typing's `F start end` rows),
-// as start, end pairs.
-fn function_spans(in ck: Ck) -> ChunkSeq[u64] {
-    let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut line_start = true;
-    let mut at: u64 = 0;
-    let len = ck.out.len();
-    for guard in 0..len {
-        if at >= len {
-            break;
-        }
-        let c = u8_at(in ck.out, at);
-        if line_start && c == ROW_FUNCTION && u8_at(in ck.out, wrapping_add(at, 1)) == SPACE {
-            at = wrapping_add(at, 2);
-            for part in 0..2 {
-                let mut value: u64 = 0;
-                for step in 0..len {
-                    if at >= len {
-                        break;
-                    }
-                    let d = u8_at(in ck.out, at);
-                    if d < DIGIT_ZERO || d > DIGIT_NINE {
-                        break;
-                    }
-                    value = wrapping_add(
-                        wrapping_mul(value, DECIMAL),
-                        wrapping_sub(widen_u64(d), widen_u64(DIGIT_ZERO))
-                    );
-                    at = wrapping_add(at, 1);
-                }
-                out.push(value);
-                at = wrapping_add(at, 1);
-            }
-            line_start = true;
-            continue;
-        }
-        line_start = c == NEWLINE;
-        at = wrapping_add(at, 1);
-    }
-    out
 }
 
 // The span of the checked function around `at`, or of the whole source.
@@ -504,29 +338,33 @@ pub fn maybe_ownership_error(inout ck: Ck, in user: ChunkSeq[u8]) -> Str {
         borrowed.push(0);
         callees.push(0);
     }
-    // Projections and linear values (E0302, E0309, E0402) of parameters.
+    // Projections of parameters (E0300, E0304).
     for i in 0..ck.params.len() {
-        if !marked(in user, wrapping_u32(i)) {
-            continue;
-        }
-        let p = ck.param(i);
-        // Only an owned linear parameter must be consumed (`exhaust`).
-        if p.projections != 0 || (p.pass == P_SINK && linear_value(inout ck, p.ty)) {
+        if marked(in user, wrapping_u32(i)) && ck.param(i).projections != 0 {
             return OWNERSHIP_PARAMETER;
         }
     }
-    // A linear value other than a binding's (whose moves are below): a
-    // temporary or a new binding's initializer.
+    let spans = row_spans(in ck, ROW_FUNCTION);
+    // Linear values (E0302, E0309, E0402): every checked function that
+    // holds one must prove it consumes each exactly once.
+    for k in 0..spans.len() >> 1 {
+        let lo = u64_at(in spans, wrapping_mul(k, 2));
+        let hi = u64_at(in spans, wrapping_add(wrapping_mul(k, 2), 1));
+        if linear_function(inout ck, lo, hi) && !linear_proof(inout ck, in user, lo, hi) {
+            return OWNERSHIP_LINEAR;
+        }
+    }
+    // A linear value outside every checked function.
     for i in 0..count {
-        let kind = ck.ex(wrapping_u32(i)).kind;
-        if kind != E_NAME
-            && kind != E_FIELD
-            && linear_value(inout ck, ex_type(in ck, wrapping_u32(i)))
+        let ex = ck.ex(wrapping_u32(i));
+        let (lo, hi) = function_at(in spans, ex.start);
+        if lo == 0
+            && hi == NONE64
+            && mode_free(inout ck, ex_type(in ck, wrapping_u32(i))) == TyMode::Linear
         {
             return OWNERSHIP_LINEAR;
         }
     }
-    let spans = function_spans(in ck);
     let mut writes: ChunkSeq[Write] = ChunkSeq::new[Write]();
     for i in 0..count {
         let ex = ck.ex(wrapping_u32(i));
@@ -588,15 +426,9 @@ pub fn maybe_ownership_error(inout ck: Ck, in user: ChunkSeq[u8]) -> Str {
         }
         let matched = marked(in scrutinees, e);
         let root = place_root(in ck, e);
-        // A moved linear binding, or a match on an owned one.
-        if linear_value(inout ck, ex_type(in ck, e)) {
-            if !matched
-                || !borrowed_param(inout ck, in user, in spans, ex.start, root, true, false)
-            {
-                return OWNERSHIP_LINEAR;
-            }
-        }
-        if move_conflicts(inout ck, in user, in spans, e, root, matched) {
+        // A linear value's moves are the proof's above.
+        let linear = mode_free(inout ck, ex_type(in ck, e)) == TyMode::Linear;
+        if !linear && move_conflicts(inout ck, in user, in spans, e, root, matched) {
             return OWNERSHIP_MOVE;
         }
         if !matched {

@@ -45,6 +45,7 @@ use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
 use @vesper/check-world::{typing_input_words};
 use @vesper-std/arena::{idx_from_raw};
 use self::effects::{maybe_invalid_rows};
+use self::linear::{op_index, wrapping_intrinsic};
 use self::ownership::{maybe_ownership_error};
 use self::scopes::{unscoped_generic};
 
@@ -762,11 +763,31 @@ fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     let callee = ck.ex(ex.x);
     let method = callee.kind == E_FIELD;
-    let f = if callee.kind == E_NAME {
+    let mut f = if callee.kind == E_NAME {
         fn_index(in ck, callee.x)
     } else {
         NONE32
     };
+    // A function value's parameters, when the callee has a function type.
+    let mut fn_ty = NONE32;
+    if callee.kind == E_NAME && f == NONE32 {
+        // An effect operation's parameters.
+        f = op_index(in ck, callee.x);
+        if f == NONE32 && wrapping_intrinsic(inout ck, callee.x) {
+            // Its operands are values.
+            return false;
+        }
+        if f == NONE32 {
+            let ty = if widen_u64(ex.x) < ck.ex_types.len() {
+                u32_at(in ck.ex_types, widen_u64(ex.x))
+            } else {
+                NONE32
+            };
+            if ty != NONE32 && ck.ctx.types.node(ty).kind == TyKind::Fn {
+                fn_ty = ty;
+            }
+        }
+    }
     if method && contains32(in frozen, place_root(in ck, callee.x)) {
         if method_param_inout(inout ck, callee.y, 0) {
             return true;
@@ -782,6 +803,12 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
         }
         if method {
             if method_param_inout(inout ck, callee.y, wrapping_add(i, 1)) {
+                return true;
+            }
+        } else if fn_ty != NONE32 {
+            if i >= widen_u64(ck.ctx.types.node(fn_ty).n)
+                || ck.ctx.types.param_pass(fn_ty, i) == PASS_INOUT
+            {
                 return true;
             }
         } else if param_inout(in ck, f, i) {
