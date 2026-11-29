@@ -125,6 +125,29 @@ fn differential(name: &str, source: &str, expected: u64) {
 }
 
 #[test]
+fn array_type_lengths_resolve_local_constants_before_checking() {
+    differential(
+        "symbolic-array-length",
+        "const WIDTH: u64 = 1 + 1;
+         fn main() -> u64 {
+             let rows: [[u64; WIDTH]; 1] = ([20, 22],);
+             let (row,) = rows;
+             let (a, b) = row;
+             a +% b
+         }",
+        42,
+    );
+    for source in [
+        "fn f(in xs: [u8; MISSING]) {}",
+        "const BAD: bool = true; fn f(in xs: [u8; BAD]) {}",
+        "const BAD: i64 = -1; fn f(in xs: [u8; BAD]) {}",
+        "const LONG: u64 = 40000; fn f(in xs: [[u8; LONG]; 2]) {}",
+    ] {
+        rejects(source, "E0221");
+    }
+}
+
+#[test]
 fn array_types_and_literals_are_homogeneous_tuples() {
     let p = parser::parse(
         "fn f(in a: [u64; 3], b: [[u8; 2]; 2]) -> [i64; 2] { let s = [g(); 2]; [1, 2] } fn g() -> i64 { 1 }",
