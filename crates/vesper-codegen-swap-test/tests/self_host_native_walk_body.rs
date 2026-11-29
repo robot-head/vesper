@@ -5263,3 +5263,98 @@ fn vesper_checked_shifts_match() {
 /// `CHECKED_SHIFTS`' functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
 const MIN_CHECKED_SHIFTS_EMITTED: u64 = 16;
+
+/// Calls of `fail_only` callees with a struct or enum result written
+/// through the result pointer (#2873), as bench's `analyze_pairs`: the
+/// storage first, the failure record last, the failure raised again.
+const FAILING_SRET_CALLS: &str = "
+enum Oops {
+    Empty,
+    Big,
+}
+struct Stats {
+    total: u64,
+    count: u64,
+    top: u64,
+}
+fn do_stats(in xs: Slice[u64], cap: u64) -> Stats eff [Fail[Oops]] {
+    if xs.len() == 0 {
+        Fail::raise(Oops::Empty);
+    }
+    let mut total: u64 = 0;
+    let mut top: u64 = 0;
+    for x in xs {
+        if x > cap {
+            Fail::raise(Oops::Big);
+        }
+        total = wrapping_add(total, x);
+        if x > top {
+            top = x;
+        }
+    }
+    Stats { total: total, count: xs.len(), top: top }
+}
+fn stats(in xs: Slice[u64], cap: u64) -> Stats eff [Fail[Oops]] {
+    do_stats(in xs, cap)
+}
+fn top_of(in xs: Slice[u64]) -> u64 eff [Fail[Oops]] {
+    let s = stats(in xs, 100);
+    s.top
+}
+fn spread(in xs: Slice[u64]) -> u64 eff [Fail[Oops]] {
+    let s = stats(in xs, 100);
+    wrapping_sub(wrapping_add(s.top, s.total), s.count)
+}
+fn main() -> i64 {
+    let mut v: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    v.push(3);
+    v.push(9);
+    v.push(4);
+    let mut big: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    big.push(500);
+    let empty: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    handle Fail[Oops] in {
+        wrapping_i64(spread(in v.as_slice())) ^ wrapping_i64(spread(in big.as_slice()))
+            ^ wrapping_i64(spread(in empty.as_slice())) ^ wrapping_i64(top_of(in v.as_slice()))
+    } with {
+        return value => value,
+        raise(error, resume) => match error {
+            Oops::Empty => 1000,
+            Oops::Big => 2000,
+        },
+    }
+}
+";
+
+#[test]
+fn vesper_failing_sret_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FAILING_SRET_CALLS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("failing sret calls", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "failing sret calls: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FAILING_SRET_EMITTED / 2
+        } else {
+            MIN_FAILING_SRET_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} failing sret call functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FAILING_SRET_CALLS`' functions emitted from Vesper, both settings,
+/// both comparisons of a JIT-running host.
+const MIN_FAILING_SRET_EMITTED: u64 = 8;
