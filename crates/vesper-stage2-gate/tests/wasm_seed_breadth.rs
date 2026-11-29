@@ -155,8 +155,8 @@ const SEED_ANSWERS: &[&str] = &[
     "847805072790551",
 ];
 /// Programs of [`SEED_PROGRAMS`] Stage 2 does not build or run like the
-/// evaluator yet: `Atomic` operations (#2913).
-const SEED_GAPS: &[(usize, u32)] = &[(12, 2913), (15, 2913)];
+/// evaluator yet, with their issues: none now.
+const SEED_GAPS: &[(usize, u32)] = &[];
 
 #[test]
 fn sequences_and_strings_run_like_the_evaluator() {
