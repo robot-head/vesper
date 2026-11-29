@@ -402,6 +402,27 @@ fn row_caps(world: &World, f: &FunctionIr) -> Vec<String> {
         .collect()
 }
 
+/// Each region entry has a source label and the identity used in checked types.
+fn row_cap_aliases(world: &World, f: &FunctionIr) -> BTreeMap<String, String> {
+    let source = f
+        .name
+        .split_once('<')
+        .map_or(f.name.as_str(), |(base, _)| base);
+    if !world.functions.contains_key(source) {
+        return BTreeMap::new();
+    }
+    f.effects
+        .instances
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| is_region_capability(world, e))
+        .filter_map(|(index, e)| {
+            let label = e.label.clone()?;
+            Some((label, crate::check::function_capability(source, index)))
+        })
+        .collect()
+}
+
 /// The region block an instruction opens: its label, capacity in bytes and
 /// the name of its body's nested function in the instance `parent`.
 pub(super) fn region_block(
@@ -577,6 +598,11 @@ pub fn plan_with(
                 })
                 .collect::<Result<Vec<_>, VerifiedError>>()?;
             let result = shape(world, &f.result, &name)?;
+            let visible_caps = caps
+                .iter()
+                .cloned()
+                .chain(row_cap_aliases(world, f).into_values())
+                .collect::<Vec<_>>();
             let mut calls = vec![];
             let mut handles = vec![];
             let mut enqueue = |callee: &str, caps: Option<Vec<String>>, queue: &mut VecDeque<_>| {
@@ -590,7 +616,7 @@ pub fn plan_with(
                         // The body sees the enclosing capabilities and its own
                         // (which shadows an outer one of the same label). Its
                         // failures pass through the block.
-                        let mut inner: Vec<String> = caps
+                        let mut inner: Vec<String> = visible_caps
                             .iter()
                             .filter(|c| **c != block_label)
                             .cloned()
@@ -616,7 +642,7 @@ pub fn plan_with(
                         } => {
                             let h = fail::handler(program, &name, *state_value, expr)?;
                             for g in [&h.body, &h.ret, &h.raise] {
-                                enqueue(g, None, &mut queue);
+                                enqueue(g, Some(visible_caps.clone()), &mut queue);
                             }
                             let k = h.error.to_string();
                             handled.insert(k.clone(), h.error.clone());
@@ -2483,9 +2509,13 @@ impl FnLower<'_> {
             };
             index += words;
         }
+        let row_aliases = row_cap_aliases(self.world, self.f);
         for label in self.me.caps.clone() {
             let slot = self.alloc(1)?;
             self.push(Lir::LoadIn { dst: slot, index })?;
+            if let Some(identity) = row_aliases.get(&label) {
+                self.caps.insert(identity.clone(), slot);
+            }
             self.caps.insert(label, slot);
             index += 1;
         }

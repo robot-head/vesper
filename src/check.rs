@@ -6235,7 +6235,7 @@ pub fn clause_free_names(c: &Clause) -> BTreeSet<String> {
     free
 }
 
-fn function_capability(name: &str, index: usize) -> String {
+pub(crate) fn function_capability(name: &str, index: usize) -> String {
     format!("$fncap:{name}:{index}")
 }
 fn required_label(label: &Option<String>) -> Option<String> {
