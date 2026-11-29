@@ -11,7 +11,9 @@
 //     status, n, n value indexes
 //
 // where status is `HOMES_LISTED` (the walk asks the hook with these
-// homes), `HOMES_ELSEWHERE` (a home other than the result) or
+// homes, and the planner finds the fields of constructors itself in
+// `split_plan_words`), `HOMES_ELSEWHERE` (a home inside the destination
+// of a write) or
 // `HOMES_UNPLANNED` (an `@fip` graph, which the plain gate keeps from the
 // hook).
 
@@ -21,8 +23,8 @@ use @vesper/check-data::types::{default_type};
 use @vesper/place-ir::{Program, read_program};
 use @vesper/place-ir::codes::{Op, Pat};
 use super::{
-    END, Env, FN_FIP, H_NONE, H_RESULT, NONE32, graph_of, leaves_new, plan, read_env,
-    scalar_enum_words, split_locals, split_words, starts_with, syms_new
+    END, Env, FN_FIP, H_FIELD, H_PLACE, H_RESULT, NONE32, graph_of, in_place, leaves_new, plan,
+    read_env, scalar_enum_words, split_locals, split_words, starts_with, syms_new
 };
 
 pub const HOMES_LISTED: u64 = 0;
@@ -62,7 +64,7 @@ pub fn result_home_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
             if home.kind == H_RESULT && listed {
                 out.push(index);
                 count = inc(count);
-            } else if home.kind != H_NONE {
+            } else if home.kind == H_PLACE || (home.kind == H_FIELD && in_place(in g, home)) {
                 let ok = out.try_set(status_at, HOMES_ELSEWHERE);
             }
             if listed {
@@ -76,9 +78,11 @@ pub fn result_home_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 // The words before a split local's leaves (symbol, leaf count) and before
-// a leaf's path (live, path length) in `split_plan_words`.
+// a leaf's path (live, path length) in `split_plan_words`, and the words
+// of a field home (value, parent, offset, parent type).
 pub const SPLIT_LOCAL_WORDS: u64 = 2;
 pub const SPLIT_LEAF_WORDS: u64 = 2;
+pub const FIELD_HOME_WORDS: u64 = 4;
 
 // A pattern's words before its body: kind, span start, span end.
 const PATTERN_BODY: u64 = 3;
@@ -89,14 +93,18 @@ const PATTERN_BODY: u64 = 3;
 //
 //     n, n locals: symbol, m, m leaves: live, k, k path symbols
 //     s, s source values (`aggregates::split_sources`)
+//     h, h field homes: value, parent, offset, parent type
 //
 // A leaf is live when some use reads it (`SplitLeaf::live`); a source is a
 // read whose one use is the next instruction's binding of a split local.
+// A field home is a value `aggregates::plan` builds in a field of the
+// later constructor `parent` (`Home::Field`).
 pub fn split_plan_words(inout e: Env, inout c: Ctx, in p: Program) -> ChunkSeq[u64] {
     let mut syms = syms_new();
     let mut out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for fi in 0..p.fn_count() {
         if (e.fn_bits(p.function(fi).name) & FN_FIP) != 0 {
+            out.push(0);
             out.push(0);
             out.push(0);
             continue;
@@ -165,6 +173,21 @@ pub fn split_plan_words(inout e: Env, inout c: Ctx, in p: Program) -> ChunkSeq[u
             }
         }
         let ok = out.try_set(sources_at, sources);
+        plan(inout e, inout c, in p, inout g, in syms);
+        let fields_at = out.len();
+        out.push(0);
+        let mut fields: u64 = 0;
+        for v in 0..g.nv {
+            let home = g.home(n32(v));
+            if home.kind == H_FIELD {
+                out.push(v);
+                out.push(home.a);
+                out.push(home.b);
+                out.push(home.c);
+                fields = inc(fields);
+            }
+        }
+        let ok = out.try_set(fields_at, fields);
         syms.reset();
     }
     out

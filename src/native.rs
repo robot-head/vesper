@@ -4454,9 +4454,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         args.extend(calls);
         // The result pointer, and the values `aggregates::plan` builds in it
         // (by their index in the graph's values), around the graph's split
-        // locals (#2924), which the hook's planner splits alike. Any other
-        // home (a field of a parent, a written place) leaves the body to
-        // the walk.
+        // locals (#2924), which the hook's planner splits alike. The planner
+        // finds the values built in a field of a later constructor itself;
+        // a home inside a written place leaves the body to the walk.
         let mut result_homes = vec![];
         if self.operands_only {
             // The graph `ir_graph_at` lowers: small enums kept as words
@@ -4467,6 +4467,11 @@ impl<M: Module> Codegen<'_, '_, M> {
             let split = aggregates::split_locals(self.world, graph, &self.generic_vars);
             let homes = aggregates::plan(self.world, graph, &self.generic_vars, false, &split);
             for (id, home) in &homes {
+                if matches!(home, aggregates::Home::Field { .. })
+                    && !aggregates::in_place(&homes, home)
+                {
+                    continue;
+                }
                 if *home != aggregates::Home::Result || sret.is_none() {
                     return Ok(false);
                 }

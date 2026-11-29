@@ -2637,10 +2637,9 @@ const MIN_FIELD_BODIES: u64 = 20;
 /// Struct fields of locals (#2895): fields of struct locals read by value
 /// and assigned, scalar, nested and whole-struct. On the optimize path
 /// `split_sum`, `kept` and `swap_halves` build a constructor in its
-/// parent's storage, which keeps their graphs on the walk, so those emit
-/// from Vesper only unoptimized (`SPLIT_SOURCE` covers split locals);
-/// `wide`'s local is too wide to split and stays in memory at both
-/// settings. A loop keeps each callee a call.
+/// parent's storage (`NESTED_SOURCE` covers those homes, `SPLIT_SOURCE`
+/// split locals); `wide`'s local is too wide to split and stays in memory
+/// at both settings. A loop keeps each callee a call.
 const LOCAL_FIELDS_SOURCE: &str = "
 copy struct Pair {
     lo: u64,
@@ -2793,10 +2792,9 @@ fn vesper_struct_local_fields_match() {
     });
 }
 
-/// `LOCAL_FIELDS_SOURCE`'s `total`, `s_touch`, `make_wide` and `wide` at
-/// both optimizer settings and `split_sum`, `kept`, `swap_halves` and
-/// `main` unoptimized, each compiled for its object and its run.
-const MIN_LOCAL_FIELD_BODIES: u64 = 24;
+/// `LOCAL_FIELDS_SOURCE`'s eight functions at both optimizer settings,
+/// each compiled for its object and its run.
+const MIN_LOCAL_FIELD_BODIES: u64 = 32;
 
 /// Struct locals the optimize path splits into word variables (#2924,
 /// `aggregates::split_locals`): scalar fields read and assigned, struct
@@ -2961,10 +2959,121 @@ fn vesper_split_struct_locals_match() {
 
 /// `SPLIT_SOURCE`'s bodies from Vesper, each compiled for its object and
 /// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`
-/// at both optimizer settings, `whole_writes` and `mixed` (which split
-/// their locals) optimized, and `main` unoptimized (its constructors build
-/// in their parents, which the hook leaves to the walk).
-const MIN_SPLIT_BODIES: u64 = 26;
+/// and `main` (whose constructors build in their parents) at both
+/// optimizer settings, and `whole_writes` and `mixed` (which split their
+/// locals) optimized.
+const MIN_SPLIT_BODIES: u64 = 28;
+
+/// Constructors built in a field of a later constructor (#2924,
+/// `aggregates::plan`'s `Home::Field`): in the result buffer, in a parent
+/// bound to a local (whose storage is a stack slot made when its first
+/// field resolves), a call's result written straight into a field, an
+/// enum payload past its tag and an `f32` field's word zeroed.
+const NESTED_SOURCE: &str = "
+copy struct Pair {
+    lo: u64,
+    hi: u64,
+}
+copy struct Box2 {
+    a: Pair,
+    b: Pair,
+    k: u64,
+}
+copy struct Mix {
+    h: f32,
+    n: u64,
+}
+copy struct Wrap {
+    m: Mix,
+    p: Pair,
+}
+fn make_pair(x: u64) -> Pair {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    Pair { lo: x, hi: wrapping_add(x, 1) }
+}
+fn total(t: Box2) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(t.a.lo, wrapping_add(t.b.hi, t.k))
+}
+fn nest(x: u64) -> Box2 {
+    Box2 { a: Pair { lo: x, hi: 2 }, b: make_pair(x), k: 7 }
+}
+fn nest_local(x: u64) -> u64 {
+    let t = Box2 { a: make_pair(x), b: Pair { lo: 3, hi: x }, k: 1 };
+    wrapping_add(total(t), t.k)
+}
+fn wrap(x: u64) -> Wrap {
+    Wrap { m: Mix { h: 1.5, n: x }, p: Pair { lo: x, hi: x } }
+}
+fn some_pair(x: u64) -> Option[Pair] {
+    if x > 3 {
+        return Option::None;
+    }
+    Option::Some(Pair { lo: x, hi: 9 })
+}
+fn main() -> i64 {
+    let a = total(nest(4));
+    let b = nest_local(5);
+    let w = wrap(6);
+    let c = match some_pair(2) {
+        Option::Some(p) => wrapping_add(p.lo, p.hi),
+        Option::None => 0,
+    };
+    let d = total(Box2 { a: Pair { lo: 1, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 });
+    wrapping_i64(a ^ b ^ c ^ d ^ w.p.hi ^ w.m.n)
+}
+";
+
+#[test]
+fn vesper_nested_constructors_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(NESTED_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the nested constructors program does not build: {e}");
+        }
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("nested_constructors", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "nested constructors: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_NESTED_BODIES / 2
+        } else {
+            MIN_NESTED_BODIES
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} nested constructor bodies came from Vesper (expected >= {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `NESTED_SOURCE`'s bodies from Vesper, each compiled for its object and
+/// its run: every function unoptimized, and all but `main` (whose `Some(p)`
+/// arm destructures into a split local) optimized, `make_pair` inlined
+/// into `nest` and `nest_local` through a block parameter built in its
+/// field.
+const MIN_NESTED_BODIES: u64 = 24;
 
 /// `inout` scalar parameters (#2563): each is loaded at entry, read through
 /// its address and stored through it at every definition, with a loop, a
