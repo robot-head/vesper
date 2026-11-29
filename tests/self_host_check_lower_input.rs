@@ -34,7 +34,7 @@ use vesper::ir::Program;
 const PRODUCED: u64 = 1;
 
 /// The decline reasons of lib.ves, by code.
-const REASONS: [&str; 7] = [
+const REASONS: [&str; 9] = [
     "check-world declines",
     "",
     "built-in Region (normalized signatures)",
@@ -42,6 +42,8 @@ const REASONS: [&str; 7] = [
     "core typing skipped or reported",
     "a closure or handler",
     "an unknown type or a wide span",
+    "check-collect reports a diagnostic",
+    "an integer literal type past 64 bits",
 ];
 
 fn input_package() -> &'static Package {
@@ -148,7 +150,7 @@ fn lowering_over_vesper_input_matches_rust() {
     }
     assert!(differ.is_empty());
     // A coverage floor: more files lowered from the Vesper input than
-    // declined (131 of 236 on the whole corpus).
+    // declined (131 of 237 on the whole corpus).
     assert!(matched > total, "{matched} match, {total} declined");
 }
 
@@ -170,4 +172,21 @@ fn ir_check_difference(
     };
     let found = check_words::decode_diagnostics(&check.words(&input));
     (found != expected).then(|| format!("IR check: rust {expected:?}, vesper {found:?}"))
+}
+
+/// The decline code of a world check-collect reports a diagnostic for
+/// (lib.ves `DECLINED_COLLECT`).
+const DECLINED_COLLECT: u64 = 7;
+/// The decline code of a context holding an integer literal type past 64
+/// bits (lib.ves `DECLINED_WIDE_LITERAL`).
+const DECLINED_WIDE_LITERAL: u64 = 8;
+
+#[test]
+fn rejected_and_wide_literal_sources_are_declined() {
+    let input = input_package().entry("lower_input_words", true);
+    let duplicate = "fn f() -> i64 { 1 }\nfn f() -> i64 { 2 }\nfn main() -> i64 { f() }\n";
+    let wide = "fn main() -> i128 { let x = 18446744073709551616; x }\n";
+    for (source, code) in [(duplicate, DECLINED_COLLECT), (wide, DECLINED_WIDE_LITERAL)] {
+        assert_eq!(vesper_input(&input, source).err(), Some(code), "{source}");
+    }
 }

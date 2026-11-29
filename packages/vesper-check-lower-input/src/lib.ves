@@ -23,6 +23,7 @@
 use @vesper/check-collect::{collected, region_active};
 use @vesper/check-core-typing::exprs::{check_exprs, ck_new};
 use @vesper/check-data::input::{Reader, put_world, read_ctx};
+use @vesper/check-data::types::{Types, TyKind};
 use @vesper/check-data::util::{copy_seq};
 use @vesper/check-world::{typing_input_words};
 use @vesper/place-ir::{put_names, put_types};
@@ -47,6 +48,12 @@ const DECLINED_TYPING: u64 = 4;
 const DECLINED_FOREIGN: u64 = 5;
 // A recorded type no type id spells, or a span past 32 bits.
 const DECLINED_ROWS: u64 = 6;
+// check-collect reported a diagnostic (a world Rust rejects, such as a
+// duplicate function, E0100).
+const DECLINED_COLLECT: u64 = 7;
+// An integer literal type past 64 bits in magnitude: `put_types` writes
+// one word (Rust's `ir_words::encodable` refuses it too).
+const DECLINED_WIDE_LITERAL: u64 = 8;
 
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
@@ -79,6 +86,18 @@ fn le_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
     out
 }
 
+// Whether a type of `types` is an integer literal whose magnitude has a
+// high word (`Types::wide_literal` keeps it in `r` and `r2`).
+fn has_wide_literal(in types: Types) -> bool {
+    for id in 0..types.nodes.len() {
+        let node = types.node(wrapping_u32(id));
+        if node.kind == TyKind::Lit && (node.r != 0 || node.r2 != 0) {
+            return true;
+        }
+    }
+    false
+}
+
 // The lowering input of `source` after `PRODUCED`, or a decline code.
 pub fn lower_input_words(in source: Str) -> ChunkSeq[u64] {
     let typing = typing_input_words(in source);
@@ -86,6 +105,9 @@ pub fn lower_input_words(in source: Str) -> ChunkSeq[u64] {
         return status(DECLINED_WORLD);
     }
     let w = collected(in source);
+    if w.c.diags.len() != 0 {
+        return status(DECLINED_COLLECT);
+    }
     if region_active(in w.c, in w.s) {
         return status(DECLINED_REGION);
     }
@@ -110,6 +132,9 @@ pub fn lower_input_words(in source: Str) -> ChunkSeq[u64] {
     }
     if section.bodies != rows.checked {
         return status(DECLINED_UNCHECKED);
+    }
+    if has_wide_literal(in ck.ctx.types) {
+        return status(DECLINED_WIDE_LITERAL);
     }
     let mut out = status(PRODUCED);
     put_names(inout out, in ck.ctx.names);
