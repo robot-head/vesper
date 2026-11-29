@@ -283,7 +283,7 @@ fn main() -> u64 {
     let end = { let bytes = 42u64; bytes };
     if bytes.len() == 3 && first(in bytes) == b'A'
         && (bytes.try_get(1) ?? 0u8) == 255u8 && (bytes.try_get(2) ?? 1u8) == 0u8
-        && b"".len() == 0 && first(in b"A") == b'A' { end } else { 0 }
+        && b"".len() == 0 && first(in b"A") == b'A' && first(bytes) == b'A' { end } else { 0 }
 }"#;
         let component = build(&compiler, &dir, "byte-reads", source).unwrap();
         assert_eq!(
@@ -321,6 +321,16 @@ fn main() -> u64 {
                 "mutation-in-callee",
                 r#"fn write(in b: Slice[u8]) { b.try_set(0, 1u8); }
                    fn main() -> u64 { write(in b"A"); 0 }"#,
+            ),
+            (
+                "mutating-trait-method",
+                r#"trait Counter { fn len(inout self) -> u64; }
+                   impl Counter for Slice[u8] {
+                       fn len(inout self) -> u64 {
+                           if self.try_set(0, 42u8) { 99 } else { 0 }
+                       }
+                   }
+                   fn main() -> u64 { let b = b"A"; b.len() }"#,
             ),
         ] {
             let error = build(&compiler, &dir, label, source).unwrap_err();
