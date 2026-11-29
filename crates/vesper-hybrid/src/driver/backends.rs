@@ -12,24 +12,13 @@ use super::*;
 /// `EbpfInput` left the count and length-prefixed diagnostic fields in text.
 const EBPF_SOURCE_DIAGNOSTICS: i64 = 2;
 
+/// `WasmInput` found no function with the requested name.
+const WASM_MISSING_ENTRY: i64 = 2;
+
 impl Session {
     pub(super) fn backends_step(&mut self, step: Step, arg: &[u8]) -> Result<i64, String> {
         let o = &self.o;
         match step {
-            Step::EbpfBuild => {
-                if self.ebpf_input {
-                    crate::vesper_hybrid::DRIVER_EBPF_FALLBACKS.fetch_add(1, Relaxed);
-                }
-                // Compiler eBPF target (§27): verified BPF ELF object with BTF.
-                let summary = vesper::ebpf_backend::build_command(
-                    o.input(),
-                    &self.original,
-                    o.entry(),
-                    o.output().as_deref(),
-                )?;
-                print!("{summary}");
-                Ok(0)
-            }
             Step::WasmBuild => {
                 if self.wasm_input {
                     crate::vesper_hybrid::DRIVER_WASM_FALLBACKS.fetch_add(1, Relaxed);
@@ -78,13 +67,14 @@ impl Session {
                     ..Default::default()
                 };
                 match crate::vesper_hybrid::wasm_build_input(world, o.entry(), &options) {
-                    Some(input) => {
+                    crate::vesper_hybrid::WasmBuildInput::Ready(input) => {
                         self.text = input;
                         self.wasm_input = true;
                         crate::vesper_hybrid::DRIVER_WASM_INPUTS.fetch_add(1, Relaxed);
                         Ok(1)
                     }
-                    None => Ok(0),
+                    crate::vesper_hybrid::WasmBuildInput::MissingEntry => Ok(WASM_MISSING_ENTRY),
+                    crate::vesper_hybrid::WasmBuildInput::Declined => Ok(0),
                 }
             }
             Step::VerifiedInput => {
@@ -114,16 +104,14 @@ impl Session {
             }
             Step::EbpfInput => {
                 // The Vesper driver compiles, verifies and writes the
-                // object itself from the `ebpf` swap's input; 0 leaves the
-                // build to `EbpfBuild`.
+                // object itself from the encoded checked world.
                 match crate::vesper_hybrid::ebpf_build_input(o.input(), &self.original, o.entry()) {
                     Ok(Some(input)) => {
                         self.text = input;
-                        self.ebpf_input = true;
                         crate::vesper_hybrid::DRIVER_EBPF_INPUTS.fetch_add(1, Relaxed);
                         Ok(1)
                     }
-                    Ok(None) => Ok(0),
+                    Ok(None) => Err("driver: cannot encode checked eBPF input".into()),
                     Err(diagnostics) => {
                         let mut text = (diagnostics.len() as u64).to_le_bytes().to_vec();
                         for d in diagnostics {

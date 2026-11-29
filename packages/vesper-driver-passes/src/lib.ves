@@ -13,8 +13,8 @@ use @vesper/driver-front::host::{HostSession, dh_close, dh_commands_answered};
 use @vesper/driver-front::{
     FrontEnd, Opened, delegate, drive_front, error, error_word, io_error_text, is_failure,
     open_compile, pass, pass_failed, pass_with, print, stderr_stream, stdout_stream, step,
-    step_with, text, value, world_decls, step_ebpf_build, step_ebpf_input, step_lib_build,
-    step_optimize, step_jit, step_run, step_wasm_build, step_wasm_input, step_windows_link
+    step_with, text, value, world_decls, step_ebpf_input, step_lib_build, step_optimize, step_jit,
+    step_run, step_wasm_build, step_wasm_input, step_windows_link
 };
 use @vesper/driver::{
     Options, cmd_run, cmd_jit, cmd_build, slot_input, slot_output, slot_entry, slot_target,
@@ -30,10 +30,10 @@ use @vesper-std/process::{
 };
 use @vesper-std/fs::{IoError, write_path, replace_path, remove_file};
 // `vesper build --target wasm32-wasip2` in Vesper (#1895).
-use @vesper/wasm-backend::{wasm_backend_module};
+use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_module};
 use @vesper/wit-component::{wit_component_command};
 // `vesper build --target bpf` in Vesper (#1895).
-use @vesper/ebpf-backend::{ebpf_backend_build};
+use @vesper/ebpf-backend::{ebpf_backend_build, ebpf_object_diagnostic};
 use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
 // SH5 lane 13 (#1336): the layers of the commands off the compile path.
 use @vesper/driver-commands::{measure_tee, run as run_command};
@@ -496,6 +496,34 @@ fn link_object(
 // encode, a backend error or construct not ported yet, a WIT the wrapper
 // declines and a failed write all go to the Rust pass, so its messages and
 // its fallbacks stay Rust's.
+const WASM_MISSING_ENTRY: i64 = 2;
+
+fn wasm_missing_entry(in o: Options) -> i64 eff [Ffi[HybridDriver]] {
+    let entry = value(in o, slot_entry());
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "wasm32-wasip2: entry: unknown entry function '".as_bytes());
+    message.extend(in entry.as_slice());
+    message.extend(in "'".as_bytes());
+    error(in message.as_slice())
+}
+
+fn wasm_invalid_host_capability(
+    in name: Slice[u8],
+    in signature: Str
+) -> i64 eff [Ffi[HybridDriver]] {
+    let message = fmt{
+        new;
+        write_str(in "wasm32-wasip2: entry: host capability "),
+        write_bytes(in name),
+        write_str(in " must be declared as `linear effect "),
+        write_bytes(in name),
+        write_str(in "` with "),
+        write_str(in signature),
+        write_str(in " and used without a label")
+    };
+    error(in message.as_slice())
+}
+
 fn wasm_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let r = step(inout s, step_wasm_input());
     if is_failure(r) {
@@ -504,14 +532,44 @@ fn wasm_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[H
     if r == 0 {
         return pass(inout s, step_wasm_build());
     }
+    if r == WASM_MISSING_ENTRY {
+        return wasm_missing_entry(in o);
+    }
     let input = text(in s);
     let mut core: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut wit: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !wasm_backend_module(in input.as_slice(), inout core, inout wit) {
-        // The swap would decline it too: the Rust pass skips it.
-        let mut declined: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        declined.push(1);
-        return pass_with(inout s, step_wasm_build(), in declined.as_slice());
+    match wasm_backend_module(in input.as_slice(), inout core, inout wit) {
+        WasmModuleResult::WasmModule => (),
+        WasmModuleResult::WasmMissingEntry => return wasm_missing_entry(in o),
+        WasmModuleResult::WasmGenericEntry => {
+            return error(in "wasm32-wasip2: entry: the entry must not be generic".as_bytes());
+        },
+        WasmModuleResult::WasmInoutEntry => {
+            return error(in "wasm32-wasip2: entry: entry parameters cannot be inout".as_bytes());
+        },
+        WasmModuleResult::WasmOpenEntryRow => {
+            return error(
+                in "wasm32-wasip2: entry: the entry must have a closed effect row".as_bytes()
+            );
+        },
+        WasmModuleResult::WasmInvalidHostCapability(name, signature) => {
+            return wasm_invalid_host_capability(in name.as_slice(), in signature.as_str());
+        },
+        WasmModuleResult::WasmUnhandledEntryEffect(name) => {
+            let message = fmt{
+                new;
+                write_str(in "wasm32-wasip2: entry: the entry must handle effect "),
+                write_bytes(in name.as_slice()),
+                write_str(in ": the host provides only Stdout, Clock and Trace")
+            };
+            return error(in message.as_slice());
+        },
+        WasmModuleResult::WasmDeclined => {
+            // The swap would decline it too: the Rust pass skips it.
+            let mut declined: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            declined.push(1);
+            return pass_with(inout s, step_wasm_build(), in declined.as_slice());
+        },
     }
     let mut component: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if wit_component_command(in wit.as_slice(), in core.as_slice(), inout component, !o.optimize)
@@ -577,9 +635,6 @@ fn ebpf_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[H
     if is_failure(r) {
         return pass_failed(in s, r);
     }
-    if r == 0 {
-        return pass(inout s, step_ebpf_build());
-    }
     let input = text(in s);
     if r == EBPF_SOURCE_DIAGNOSTICS {
         let source = value(in o, slot_input());
@@ -587,12 +642,16 @@ fn ebpf_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[H
     }
     let mut object: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut tail: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if ebpf_backend_build(in input.as_slice(), inout object, inout tail) != 0 {
+    let status = ebpf_backend_build(in input.as_slice(), inout object, inout tail);
+    if status != 0 {
         if tail.len() != 0 {
+            if ebpf_object_diagnostic(status) {
+                return error(in tail.as_slice());
+            }
             let source = value(in o, slot_input());
             return ebpf_path_error(in source.as_slice(), in tail.as_slice());
         }
-        return pass(inout s, step_ebpf_build());
+        return error(in "driver: eBPF backend returned no diagnostic".as_bytes());
     }
     let path = if has(in o, slot_output()) {
         value(in o, slot_output())

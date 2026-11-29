@@ -64,6 +64,7 @@ pub fn main() -> c_int {
             // Passes catch their panics; the Vesper code does not unwind.
             .unwrap_or(PANIC_EXIT)
     };
+    COMPLETED.store(code == 0, std::sync::atomic::Ordering::Relaxed);
     if code == binding::delegate() {
         // Dispatch through `cli` directly and return `c_int` rather than
         // calling `crate::main()` / `std::process::exit`: on Windows MSVC,
@@ -91,6 +92,10 @@ pub fn main() -> c_int {
 
 /// Passes the Vesper driver ran (`VESPER_HYBRID_STATS=1` reports it).
 pub static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the Vesper driver finished successfully, for its exit statistics.
+pub(crate) static COMPLETED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The exit status of a Rust panic.
 const PANIC_EXIT: i64 = 101;
@@ -308,8 +313,6 @@ pub struct Session {
     text: Vec<u8>,
     /// `WasmInput` handed the build to the Vesper driver (#1895).
     wasm_input: bool,
-    /// `EbpfInput` did.
-    ebpf_input: bool,
     /// Whether a Vesper native executable request is awaiting its result.
     native_exe_pending: bool,
 }
@@ -342,10 +345,10 @@ enum Step {
     // name of an interface export) to the Vesper driver's manifest read
     // (#1893), and 15 (`VerifiedBuild`) into the Vesper driver's verified
     // build (#1895), and 5 (`EmitCst`) and 6 (`ReportSyntax`) to the
-    // Vesper driver's own parse and syntax report (#1893); numbers are not
+    // Vesper driver's own parse and syntax report (#1893), and 3
+    // (`EbpfBuild`) to the Vesper eBPF driver (#1895); numbers are not
     // reused.
     Load = 2,
-    EbpfBuild = 3,
     /// A standalone source the Vesper driver declines: one whose sugar
     /// expansion declares Forge `macro`s.
     Parse = 4,
@@ -387,9 +390,8 @@ enum Step {
     WorldBegin = 81,
 }
 
-const STEPS: [Step; 31] = [
+const STEPS: [Step; 30] = [
     Step::Load,
-    Step::EbpfBuild,
     Step::Parse,
     Step::PackageVsys,
     Step::VsysRun,
@@ -542,11 +544,9 @@ impl Session {
             | Step::WindowsLink
             | Step::Run
             | Step::Jit => self.native_step(step, arg),
-            Step::WasmBuild
-            | Step::EbpfBuild
-            | Step::WasmInput
-            | Step::EbpfInput
-            | Step::VerifiedInput => self.backends_step(step, arg),
+            Step::WasmBuild | Step::WasmInput | Step::EbpfInput | Step::VerifiedInput => {
+                self.backends_step(step, arg)
+            }
             Step::LoadBegin | Step::Graph => self.load_step(step, arg),
             Step::WorldDecls | Step::WorldBegin => self.world_step(step, arg),
         }
@@ -670,7 +670,6 @@ pub mod host {
             checking: Checking::default(),
             text: vec![],
             wasm_input: false,
-            ebpf_input: false,
             native_exe_pending: false,
         });
         SESSION.with(|cell| *cell.borrow_mut() = Some(s));

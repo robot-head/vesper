@@ -454,6 +454,18 @@ fn structural_equality() {
         "fn main() -> (bool, bool, bool) { let a: Option[i64] = Some(1); let b: Option[i64] = None; (a == a, a == b, b == None) }",
     );
     differential("fn main() -> bool { (1, true) == (1, true) }");
+    differential(
+        r#"fn select(word: String) -> i64 {
+              match word { "é" => 42, _ => 0, }
+           }
+           fn main() -> (i64, i64, bool, bool) {
+              let a: Option[(String, f64)] = Some(("é", -0.0));
+              let b: Option[(String, f64)] = Some(("é", 0.0));
+              let c: Option[(String, f64)] = Some(("è", 0.0));
+              let d: Option[(String, f64)] = Some(("é", 0.0));
+              (select("é"), select("è"), a == b, d != c)
+           }"#,
+    );
 }
 
 // ---- calls, mutation, loops ----------------------------------------------
@@ -548,7 +560,24 @@ fn call_polls_require_a_reachable_aborting_handler() {
                         handle Stop in { wrapping_add(stop(), 99) }
                         with { return x => x, stop(k) => 42, }
                     }";
-    for (source, expects_poll) in [(pure, false), (aborting, true)] {
+    let mixed = "effect Stop { fn stop() -> Never; }
+                 fn stop() -> i64 eff [Stop] { Stop::stop(); 0 }
+                 fn leaf() -> i64 { 99 }
+                 fn relay() -> i64 { let value = leaf(); value }
+                 fn main() -> i64 {
+                     handle Stop in { wrapping_add(relay(), stop()) }
+                     with { return x => x, stop(k) => 42, }
+                 }";
+    let relay_abort = "effect Stop { fn stop() -> Never; }
+                       fn stop() -> i64 eff [Stop] { Stop::stop(); 0 }
+                       fn relay() -> i64 eff [Stop] {
+                           let (value, _) = (stop(), 99); value
+                       }
+                       fn main() -> i64 {
+                           handle Stop in { wrapping_add(relay(), 99) }
+                           with { return x => x, stop(k) => 42, }
+                       }";
+    let polls = |source: &str| {
         let w = world(source);
         let artifact = compile(
             &w,
@@ -558,12 +587,18 @@ fn call_polls_require_a_reachable_aborting_handler() {
             },
         )
         .unwrap();
-        assert_eq!(
-            artifact.core.windows(poll.len()).any(|w| w == poll),
-            expects_poll
-        );
         assert_eq!(run(&w, &artifact).unwrap(), "42");
-    }
+        artifact
+            .core
+            .windows(poll.len())
+            .filter(|w| *w == poll)
+            .count()
+    };
+    assert_eq!(polls(pure), 0);
+    let aborting_polls = polls(aborting);
+    assert!(aborting_polls > 0);
+    assert_eq!(polls(mixed), aborting_polls);
+    assert!(polls(relay_abort) > aborting_polls);
 }
 
 #[test]

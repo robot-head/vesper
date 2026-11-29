@@ -35,6 +35,10 @@ use swaps::{Swap, on, open, pass};
 #[path = "../../../tests/common/check_words.rs"]
 mod check_words;
 
+// The module as the AST section of the parse_words stream.
+#[path = "../../../tests/common/ast_words.rs"]
+mod ast_words;
+
 // Place IR words both ways (#1240), shared with tests/self_host_place_ir*.rs.
 #[path = "../../../tests/common/ir_words.rs"]
 pub(crate) mod ir_words;
@@ -187,10 +191,11 @@ fn lend_codegen_op(
     } else {
         vesper_cranelift_sys::ModuleKind::Object
     };
-    let (answer, crossing) = vesper_cranelift_sys::lend_as(
+    let (answer, crossing) = vesper_cranelift_sys::lend_with_readonly_data(
         kind,
         lent.builder,
         &mut *lent.module,
+        lent.readonly_data,
         lent.op,
         lent.args,
         entry,
@@ -261,6 +266,7 @@ pub(crate) use codegen_walk::{
     DRIVER_NATIVE_FALLBACKS, DRIVER_NATIVE_REQUESTS, driver_exe_request,
 };
 
+pub(crate) use optimize::driver_optimize_module;
 /// The Vesper driver's `run` (#2053) evaluates through the run swap.
 pub(crate) use run::driver_run;
 
@@ -270,8 +276,10 @@ pub(crate) use world::{driver_world, driver_world_begin};
 
 // The Vesper driver's wasm and eBPF builds (#1895) take those swaps' input
 // words.
-pub(crate) use ebpf_backend::{DRIVER_EBPF_FALLBACKS, DRIVER_EBPF_INPUTS, ebpf_build_input};
-pub(crate) use wasm_backend::{DRIVER_WASM_FALLBACKS, DRIVER_WASM_INPUTS, wasm_build_input};
+pub(crate) use ebpf_backend::{DRIVER_EBPF_INPUTS, ebpf_build_input};
+pub(crate) use wasm_backend::{
+    DRIVER_WASM_FALLBACKS, DRIVER_WASM_INPUTS, WasmBuildInput, wasm_build_input,
+};
 // And its verified builds (#1886).
 pub(crate) use verified_codegen::verified_build_input;
 

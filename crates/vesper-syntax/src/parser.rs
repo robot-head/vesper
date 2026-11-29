@@ -3,7 +3,7 @@ use crate::{
     ast::*,
     lexer::{self, Token, TokenKind as K},
 };
-use rowan::{GreenNode, GreenNodeBuilder, Language, SyntaxKind};
+use rowan::{Checkpoint, GreenNode, GreenNodeBuilder, Language, SyntaxKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VesperLanguage {}
@@ -153,7 +153,15 @@ pub fn parse_surface_cst(
     limits: ParseLimits,
     include_tests: bool,
 ) -> Result<Parse, lexer::LexLimit> {
-    parse_module_profile(source, limits, include_tests, true, None, false)
+    parse_module_profile(
+        source,
+        limits,
+        include_tests,
+        true,
+        None,
+        false,
+        SyntaxMode::Lossless,
+    )
 }
 
 /// Parse a surface module with a separate resource budget for validating
@@ -325,21 +333,31 @@ fn parse_table() -> &'static ParseTable {
 
 /// [`parse`] by the Rust parser, whatever table is installed.
 pub fn rust_parse(source: &str) -> Parse {
-    parse_module(source, false)
+    parse_module(source, false, SyntaxMode::Lossless)
 }
 
 /// Parse a module with its test-only declarations enabled.
 pub fn parse_for_tests(source: &str) -> Parse {
-    parse_module(source, true)
+    parse_module(source, true, SyntaxMode::Lossless)
 }
 
-fn parse_module(source: &str, include_tests: bool) -> Parse {
-    match parse_module_with_limits(source, ParseLimits::default(), include_tests, None) {
+/// Parse for a consumer that only reads the module and diagnostics. The Rust
+/// parser supplies an empty CST. Installed parsers keep their usual entry point.
+pub fn parse_for_compilation(source: &str, include_tests: bool) -> Parse {
+    if !include_tests && let Some(table) = PARSE_TABLE.get() {
+        return (table.parse)(source);
+    }
+    parse_module(source, include_tests, SyntaxMode::Compilation)
+}
+
+fn parse_module(source: &str, include_tests: bool, syntax: SyntaxMode) -> Parse {
+    let limits = ParseLimits::default();
+    match parse_module_profile(source, limits, include_tests, false, None, false, syntax) {
         Ok(parsed) => parsed,
         Err(mut limit) => {
             let retained = lexer::prefix_boundary(source, ParseLimits::default().max_source_bytes);
             limit.retained_bytes = retained;
-            let mut builder = GreenNodeBuilder::new();
+            let mut builder = SyntaxBuilder::new(syntax);
             builder.start_node(MODULE);
             if retained != 0 {
                 builder.token(SyntaxKind(K::Error as u16), &source[..retained]);
@@ -373,19 +391,36 @@ fn parse_module_with_limits(
         macros.is_some(),
         macros,
         false,
+        SyntaxMode::Lossless,
     )
 }
 
 /// A typed sugar hole is detached from its macro declarations. Check its
 /// grammar here; the whole-module surface pass owns macro identity and arity.
 pub(crate) fn parse_sugar_fragment(source: &str) -> Result<Parse, lexer::LexLimit> {
-    parse_module_profile(source, ParseLimits::default(), false, true, None, false)
+    parse_module_profile(
+        source,
+        ParseLimits::default(),
+        false,
+        true,
+        None,
+        false,
+        SyntaxMode::Lossless,
+    )
 }
 
 /// Preserve nested phrase operands and block bodies for template binding analysis.
 /// This private representation never reaches type checking or execution.
 pub(crate) fn parse_template_scopes(source: &str) -> Result<Parse, lexer::LexLimit> {
-    parse_module_profile(source, ParseLimits::default(), true, true, None, true)
+    parse_module_profile(
+        source,
+        ParseLimits::default(),
+        true,
+        true,
+        None,
+        true,
+        SyntaxMode::Lossless,
+    )
 }
 
 /// [`parse_template_scopes`], the parse of sugar template scopes, for
@@ -403,6 +438,7 @@ fn parse_module_profile(
     surface: bool,
     macros: Option<crate::macro_source::Limits>,
     template_scopes: bool,
+    syntax: SyntaxMode,
 ) -> Result<Parse, lexer::LexLimit> {
     let lex_limits = lexer::LexLimits {
         max_source_bytes: limits.max_source_bytes,
@@ -428,7 +464,7 @@ fn parse_module_profile(
         lexer::lex_with_limits(source, lex_limits)?
     };
     if limit.is_some() {
-        let mut builder = GreenNodeBuilder::new();
+        let mut builder = SyntaxBuilder::new(syntax);
         builder.start_node(MODULE);
         for token in &tokens {
             if token.kind != K::Eof {
@@ -456,7 +492,7 @@ fn parse_module_profile(
         source,
         tokens,
         pos: 0,
-        builder: GreenNodeBuilder::new(),
+        builder: SyntaxBuilder::new(syntax),
         diagnostics,
         no_struct: false,
         row_names: Default::default(),
@@ -466,6 +502,7 @@ fn parse_module_profile(
         uses: vec![],
         public_items: vec![],
         type_aliases: vec![],
+        symbolic_array_lengths: false,
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
@@ -508,6 +545,7 @@ fn parse_module_profile(
     module.uses = std::mem::take(&mut p.uses);
     module.public_items = std::mem::take(&mut p.public_items);
     module.type_aliases = std::mem::take(&mut p.type_aliases);
+    module.symbolic_array_lengths = p.symbolic_array_lengths;
     if p.halted {
         module = Module::default();
     }
@@ -549,6 +587,55 @@ enum BracketType {
     Projection,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyntaxMode {
+    Lossless,
+    Compilation,
+}
+
+struct SyntaxBuilder(Option<GreenNodeBuilder<'static>>);
+
+impl SyntaxBuilder {
+    fn new(mode: SyntaxMode) -> Self {
+        Self((mode == SyntaxMode::Lossless).then(GreenNodeBuilder::new))
+    }
+
+    fn start_node(&mut self, kind: SyntaxKind) {
+        if let Some(builder) = &mut self.0 {
+            builder.start_node(kind);
+        }
+    }
+
+    fn finish_node(&mut self) {
+        if let Some(builder) = &mut self.0 {
+            builder.finish_node();
+        }
+    }
+
+    fn token(&mut self, kind: SyntaxKind, text: &str) {
+        if let Some(builder) = &mut self.0 {
+            builder.token(kind, text);
+        }
+    }
+
+    fn checkpoint(&self) -> Option<Checkpoint> {
+        self.0.as_ref().map(GreenNodeBuilder::checkpoint)
+    }
+
+    fn start_node_at(&mut self, checkpoint: Option<Checkpoint>, kind: SyntaxKind) {
+        if let (Some(builder), Some(checkpoint)) = (&mut self.0, checkpoint) {
+            builder.start_node_at(checkpoint, kind);
+        }
+    }
+
+    fn finish(self) -> GreenNode {
+        static EMPTY: std::sync::LazyLock<GreenNode> =
+            std::sync::LazyLock::new(|| GreenNode::new(MODULE, std::iter::empty()));
+        self.0
+            .map_or_else(|| EMPTY.clone(), GreenNodeBuilder::finish)
+    }
+}
+
 struct Parser<'a> {
     surface: bool,
     template_scopes: bool,
@@ -557,7 +644,7 @@ struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
     pos: usize,
-    builder: GreenNodeBuilder<'static>,
+    builder: SyntaxBuilder,
     diagnostics: Vec<Diagnostic>,
     no_struct: bool,
     row_names: std::collections::BTreeSet<String>,
@@ -569,6 +656,7 @@ struct Parser<'a> {
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
     type_aliases: Vec<TypeAlias>,
+    symbolic_array_lengths: bool,
     effect_aliases: Vec<effect_aliases::Alias>,
     conditional_bindings: Option<Vec<ConditionalBinding>>,
     /// Further items of the latest declaration: the member constants of a
@@ -2181,8 +2269,25 @@ impl<'a> Parser<'a> {
             self.bump_token();
             let element = self.ty();
             self.expect(K::Semi);
+            if self.at_path_root() || matches!(self.kind(), K::Lower | K::Upper) {
+                let length = self.qualified_path();
+                self.expect(K::RBracket);
+                self.symbolic_array_lengths = true;
+                self.builder.finish_node();
+                return Type::Named(
+                    ARRAY_LENGTH_MARKER.into(),
+                    vec![element, Type::named(&length)],
+                );
+            }
             let mut n = self.array_length();
             self.expect(K::RBracket);
+            if has_symbolic_array(&element) && n != 0 {
+                self.builder.finish_node();
+                return Type::Named(
+                    ARRAY_LENGTH_MARKER.into(),
+                    vec![element, Type::IntLiteral(n as i128)],
+                );
+            }
             if type_leaves(&element).saturating_mul(n) > MAX_ARRAY_LENGTH {
                 self.error(format!(
                     "a nested array type holds more than {MAX_ARRAY_LENGTH} elements in all"
@@ -4935,13 +5040,70 @@ pub fn const_literal(f: &Function) -> Option<Literal> {
 
 /// The function name prefix of a module constant `const NAME: T = e;`.
 pub const CONST_PREFIX: &str = "const$";
+/// A symbolic array length, resolved before a type reaches the checker.
+pub const ARRAY_LENGTH_MARKER: &str = "$array_length";
 /// The largest `N` of an array type `[T; N]` or literal `[x; N]`.
 pub const MAX_ARRAY_LENGTH: usize = 1 << 16;
+/// Maximum number of type nodes materialized by symbolic arrays in a module.
+pub const ARRAY_EXPANSION_LIMIT: usize = 1 << 20;
 /// The binding a repeated array operand `[f(); N]` is evaluated into.
 pub const ARRAY_SPLAT_BINDING: &str = "$splat";
 
 /// The scalar elements of a value of type `t`, through nested tuples.
-fn type_leaves(t: &Type) -> usize {
+fn has_symbolic_array(ty: &Type) -> bool {
+    match ty {
+        Type::Named(name, args) => {
+            name == ARRAY_LENGTH_MARKER || args.iter().any(has_symbolic_array)
+        }
+        Type::Tuple(items) => items.iter().any(has_symbolic_array),
+        Type::Function {
+            params,
+            result,
+            effects,
+            ..
+        } => {
+            params.iter().any(|(_, ty)| has_symbolic_array(ty))
+                || has_symbolic_array(result)
+                || effects
+                    .instances
+                    .iter()
+                    .flat_map(|e| &e.args)
+                    .any(has_symbolic_array)
+        }
+        Type::Row(effects) => effects
+            .instances
+            .iter()
+            .flat_map(|e| &e.args)
+            .any(has_symbolic_array),
+        Type::Infer | Type::IntLiteral(_) => false,
+    }
+}
+
+pub fn type_expansion_nodes(t: &Type) -> usize {
+    fn count<'a>(types: impl IntoIterator<Item = &'a Type>) -> usize {
+        types.into_iter().fold(0, |total, ty| {
+            total.saturating_add(type_expansion_nodes(ty))
+        })
+    }
+    let children = match t {
+        Type::Named(_, args) | Type::Tuple(args) => count(args),
+        Type::Function {
+            params,
+            result,
+            effects,
+            ..
+        } => count(params.iter().map(|(_, ty)| ty))
+            .saturating_add(type_expansion_nodes(result))
+            .saturating_add(count(
+                effects.instances.iter().flat_map(|effect| &effect.args),
+            )),
+        Type::Row(effects) => count(effects.instances.iter().flat_map(|effect| &effect.args)),
+        Type::IntLiteral(_) | Type::Infer => 0,
+    };
+    1usize.saturating_add(children)
+}
+
+pub fn type_leaves(t: &Type) -> usize {
     match t {
         Type::Tuple(ts) => ts
             .iter()

@@ -53,6 +53,8 @@ pub mod machine;
 /// Cranelift SIMD lowering of `Op::Vector` (lane 28).
 #[path = "native_vector.rs"]
 mod native_vector;
+#[path = "native_parallel.rs"]
+mod parallel;
 pub(crate) use native_vector::registers as vector_registers;
 /// Source Strata region blocks lowered to `vesper_region_*` runtime calls.
 #[path = "regions/native.rs"]
@@ -1800,6 +1802,7 @@ fn define_instances_observed_with_trace<M: Module>(
     abi: &NativeAbi,
     frames: Option<&BTreeMap<String, FramePlan>>,
 ) -> Result<String, String> {
+    let _readonly_data = crate::codegen_swap::readonly_data_scope();
     let _module_kind = crate::codegen_swap::module_kind_scope(
         std::any::type_name::<M>().ends_with("JITModule"),
         abi.optimize,
@@ -1810,6 +1813,7 @@ fn define_instances_observed_with_trace<M: Module>(
         matches!(linkage, DefinitionLinkage::Object) && observer.is_none() && instrument.is_none();
     let mut deferred_defs = Vec::new();
     let mut fbctx = FunctionBuilderContext::new();
+    let mut ctx = m.make_context();
     for (key, (name, generic_vars)) in instances {
         let f = concrete(world, name, generic_vars)?;
         let entry_name = trace_entry.map(|(e, _)| e).unwrap_or("");
@@ -1821,7 +1825,6 @@ fn define_instances_observed_with_trace<M: Module>(
         } else {
             ids[key]
         };
-        let mut ctx = m.make_context();
         let own_abi = abi.of(key);
         ctx.func.signature = signature_with_abi(m, world, &f, pass_trace, own_abi)?;
         // A plan from the `entry_plans` hook stands in for the Rust one
@@ -2003,12 +2006,12 @@ fn define_instances_observed_with_trace<M: Module>(
                     .contains(&crate::capability_effects::Capability::ConstTime);
             deferred_defs.push((
                 define_id,
-                key.clone(),
-                name.clone(),
-                generic_vars.clone(),
+                key,
+                name,
+                generic_vars,
                 is_const_time,
-                ctx,
-                frame,
+                std::mem::replace(&mut ctx.func, ir::Function::new()),
+                observer.is_some().then_some(frame),
                 body_gate,
             ));
             continue;
@@ -2062,11 +2065,23 @@ fn define_instances_observed_with_trace<M: Module>(
             .map_err(|e| format!("native codegen '{name}': {e}"))?;
         m.clear_context(&mut ctx);
     }
-    for (define_id, key, name, generic_vars, is_const_time, mut ctx, frame, body_gate) in
+    // Lowering can declare runtime helpers. Outline only after it has done
+    // so for every instance, keeping function IDs in declaration order.
+    let mut parallel = if try_machine
+        && !machine::has_encoder()
+        && trace_entry.is_none()
+        && m.isa().triple().operating_system == target_lexicon::OperatingSystem::Linux
+    {
+        parallel::Batch::new(deferred_defs.len())
+    } else {
+        None
+    };
+    for (define_id, key, name, generic_vars, is_const_time, function, frame, body_gate) in
         deferred_defs
     {
+        ctx.func = function;
         let cold_helpers = if !is_const_time {
-            crate::native_cold_outline::outline(m, &key, &mut ctx.func)?
+            crate::native_cold_outline::outline(m, key, &mut ctx.func)?
         } else {
             Vec::new()
         };
@@ -2112,7 +2127,7 @@ fn define_instances_observed_with_trace<M: Module>(
                 vars: generic_vars.clone(),
                 optimized: operands_only,
                 inlined: Default::default(),
-                frame: Some(frame.clone()),
+                frame,
                 body_gate: Some(body_gate),
             });
             for (cold_id, cold_key, cold_func) in &cold_helpers {
@@ -2136,16 +2151,30 @@ fn define_instances_observed_with_trace<M: Module>(
                 });
             }
         }
+        if let Some(batch) = &mut parallel {
+            batch.push(
+                m,
+                define_id,
+                name.as_str(),
+                std::mem::replace(&mut ctx.func, ir::Function::new()),
+            )?;
+            for (cold_id, cold_key, cold_func) in cold_helpers {
+                batch.push(m, cold_id, cold_key, cold_func)?;
+            }
+            continue;
+        }
         machine::define(m, define_id, &mut ctx, try_machine)
             .map_err(|e| format!("native codegen '{name}': {e}"))?;
         m.clear_context(&mut ctx);
         for (cold_id, cold_key, cold_func) in cold_helpers {
-            let mut cold_ctx = m.make_context();
-            cold_ctx.func = cold_func;
-            machine::define(m, cold_id, &mut cold_ctx, try_machine)
+            ctx.func = cold_func;
+            machine::define(m, cold_id, &mut ctx, try_machine)
                 .map_err(|e| format!("native codegen '{cold_key}': {e}"))?;
-            m.clear_context(&mut cold_ctx);
+            m.clear_context(&mut ctx);
         }
+    }
+    if let Some(batch) = &mut parallel {
+        batch.flush(m)?;
     }
     if let Some((entry_name, internal_id)) = trace_entry {
         let f = world.functions.get(entry_name).ok_or("unknown entry")?;

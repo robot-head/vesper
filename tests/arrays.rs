@@ -125,6 +125,66 @@ fn differential(name: &str, source: &str, expected: u64) {
 }
 
 #[test]
+fn array_type_lengths_resolve_local_constants_before_checking() {
+    differential(
+        "symbolic-array-length",
+        "const WIDTH: u64 = 1 + 1;
+         fn main() -> u64 {
+             let rows: [[u64; WIDTH]; 1] = ([20, 22],);
+             let (row,) = rows;
+             let (a, b) = row;
+             a +% b
+         }",
+        42,
+    );
+    for source in [
+        "fn f(in xs: [u8; MISSING]) {}",
+        "const BAD: bool = true; fn f(in xs: [u8; BAD]) {}",
+        "const BAD: i64 = -1; fn f(in xs: [u8; BAD]) {}",
+        "const LONG: u64 = 40000; fn f(in xs: [[u8; LONG]; 2]) {}",
+    ] {
+        rejects(source, "E0221");
+    }
+}
+
+#[test]
+fn package_array_types_resolve_local_value_enum_members() {
+    let temp = Temp::new();
+    fs::write(
+        temp.0.join("Loom.toml"),
+        "[package]\nname = \"@test/array-bounds\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = []\n",
+    )
+    .unwrap();
+    fs::create_dir(temp.0.join("src")).unwrap();
+    fs::write(
+        temp.0.join("src/main.ves"),
+        "enum Size: u64 { Width = 2 }
+         fn main() -> u64 {
+             let row: [u64; Size::Width] = [20, 22];
+             let (a, b) = row;
+             a +% b
+         }",
+    )
+    .unwrap();
+    let loaded = vesper::packages::load(&temp.0).unwrap();
+    assert!(
+        loaded.manifest_errors.is_empty(),
+        "{:?}",
+        loaded.manifest_errors
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let checked = check::check(&loaded.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert_eq!(
+        Runtime::new(&checked.world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn array_types_and_literals_are_homogeneous_tuples() {
     let p = parser::parse(
         "fn f(in a: [u64; 3], b: [[u8; 2]; 2]) -> [i64; 2] { let s = [g(); 2]; [1, 2] } fn g() -> i64 { 1 }",
@@ -174,9 +234,9 @@ fn array_types_and_literals_are_homogeneous_tuples() {
 }
 
 #[test]
-fn array_lengths_must_be_integer_literals() {
+fn repeated_values_require_literals_and_type_lengths_are_bounded() {
+    rejects("fn f(in n: u64, in a: [u64; n]) -> u64 { 0 }", "E0221");
     for source in [
-        "fn f(in a: [u64; n]) -> u64 { 0 }",
         "fn f() -> u64 { let a = [0; n]; 0 }",
         "fn f(in a: [u64; 99999999]) -> u64 { 0 }",
     ] {
@@ -229,6 +289,35 @@ fn main() -> u64 {
 }",
         1 + 100 + 2 + 50,
     );
+}
+
+#[test]
+fn native_constant_tables_share_storage_and_keep_mutable_copies() {
+    use object::{Object, ObjectSection};
+
+    let source = "
+const FIRST: [u64; 3] = [4321, 5678, 9012];
+const SECOND: [u64; 3] = [4321, 5678, 9012];
+fn updated() -> u64 {
+    let mut table = FIRST;
+    table[0] = 20;
+    table[0]
+}
+fn main() -> u64 { wrapping_add(updated(), wrapping_sub(SECOND[0], 4299)) }
+";
+    differential("constant_table_copies", source, 42);
+    let checked = accepted(source);
+    let (bytes, _) =
+        native::object_for_target(&checked.world, "main", Some("x86_64-unknown-linux-gnu"))
+            .unwrap();
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    let section = object.section_by_name(".rodata").unwrap();
+    let payload: Vec<_> = [4321u64, 5678, 9012]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    assert_eq!(section.data().unwrap(), payload);
+    assert_eq!(section.align(), u64::BITS as u64 / u8::BITS as u64);
 }
 
 #[test]

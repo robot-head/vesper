@@ -880,7 +880,7 @@ fn wasm_build_matches_the_rust_pass() {
     for dir in ["bootstrap/corpus", "examples", "tests/fixtures"] {
         ves_files(&root.join(dir), &mut files);
     }
-    let files: Vec<PathBuf> = files
+    let mut files: Vec<PathBuf> = files
         .into_iter()
         .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("fn main")))
         .step_by(stride)
@@ -888,13 +888,34 @@ fn wasm_build_matches_the_rust_pass() {
     let scratch = std::env::temp_dir().join(format!("vesper-hybrid-wasm-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
+    for (name, source) in [
+        ("missing-entry.ves", "fn other() -> i64 { 42 }"),
+        ("generic-entry.ves", "fn main[T](in x: T) -> i64 { 42 }"),
+        ("inout-entry.ves", "fn main(inout x: i64) -> i64 { x }"),
+        (
+            "open-entry-row.ves",
+            "fn main[r: eff]() -> i64 eff [r] { 42 }",
+        ),
+        (
+            "unhandled-entry-effect.ves",
+            "effect Ping { fn ping(); } fn main() eff [Ping] { Ping::ping(); }",
+        ),
+        (
+            "invalid-host-capability.ves",
+            "effect Clock { fn now_ns() -> u64; } fn main() -> u64 eff [Clock] { Clock::now_ns() }",
+        ),
+    ] {
+        let path = scratch.join(name);
+        std::fs::write(&path, source).unwrap();
+        files.push(path);
+    }
     let (mut runs, mut built, mut in_vesper, mut extensions, mut ties) = (0, 0, 0, 0, 0);
     let (mut rust_time, mut vesper_time) = (Duration::ZERO, Duration::ZERO);
     let mut mismatches = vec![];
     for (i, input) in files.iter().enumerate() {
         let relative = input
             .strip_prefix(&root)
-            .unwrap()
+            .unwrap_or(input)
             .to_string_lossy()
             .replace('\\', "/");
         for no_opt in [false, true] {
@@ -1015,7 +1036,6 @@ fn ebpf_run(
     let mut c = Command::new(compiler);
     c.current_dir(scratch)
         .env_remove("VESPER_HYBRID_STATS")
-        .env_remove("VESPER_HYBRID_DRIVER_EBPF")
         .args(["build", "--target", "bpf", "--entry", entry]);
     if !name.is_empty() {
         c.arg("-o").arg(&out);
@@ -1043,9 +1063,8 @@ fn ebpf_run(
 /// driver. Over the eBPF fixtures with every function as the entry (and
 /// the default output path), truncated fixtures and every corpus program
 /// with a `main` (every `VESPER_EBPF_STRIDE`th under Bazel), the hybrid
-/// agrees byte for byte with the default compiler and with itself on the
-/// Rust pass (`VESPER_HYBRID_DRIVER_EBPF=0`): exit status, stdout, stderr
-/// and the object.
+/// agrees byte for byte with the standalone Rust compiler on exit status,
+/// stdout, stderr, and object bytes.
 #[test]
 fn ebpf_build_matches_the_rust_pass() {
     let root = repository();
@@ -1068,6 +1087,19 @@ fn ebpf_build_matches_the_rust_pass() {
         let copy = scratch.join(format!("fixture{i}.ves"));
         std::fs::write(&copy, &text).unwrap();
         cases.push((copy.clone(), "main".into(), true));
+        if f.file_name().is_some_and(|name| name == "firewall.ves") {
+            let out_of_range_line = scratch.join("btf-line-column.ves");
+            let mut source = String::new();
+            for line in text.lines() {
+                if line.contains("Packet::load_u8") {
+                    source.push_str(&" ".repeat(1100));
+                }
+                source.push_str(line);
+                source.push('\n');
+            }
+            std::fs::write(&out_of_range_line, source).unwrap();
+            cases.push((out_of_range_line, "main".into(), false));
+        }
         for line in text.lines() {
             let Some(rest) = line.trim_start().strip_prefix("fn ") else {
                 continue;
@@ -1098,6 +1130,15 @@ fn ebpf_build_matches_the_rust_pass() {
     )
     .unwrap();
     cases.push((unbounded, "main".into(), false));
+    let wide = scratch.join("unused-wide-literal.ves");
+    std::fs::write(
+        &wide,
+        "copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect }
+         fn unused() -> i64 { let wide = 18446744073709551616; 0 }
+         fn main() -> XdpAction { XdpAction::Pass }",
+    )
+    .unwrap();
+    cases.push((wide, "main".into(), false));
     let mut corpus = vec![];
     for dir in ["bootstrap/corpus", "examples", "tests/fixtures"] {
         ves_files(&root.join(dir), &mut corpus);
@@ -1122,17 +1163,7 @@ fn ebpf_build_matches_the_rust_pass() {
             }
         };
         let tag = format!("{} --entry {entry}", input.display());
-        let d = ebpf_run(&default, &scratch, &name("d"), input, entry, &[]);
-        let rust_pass = || {
-            ebpf_run(
-                &hybrid,
-                &scratch,
-                &name("r"),
-                input,
-                entry,
-                &[("VESPER_HYBRID_DRIVER_EBPF", "0")],
-            )
-        };
+        let rust_pass = || ebpf_run(&default, &scratch, &name("r"), input, entry, &[]);
         let driver = || {
             ebpf_run(
                 &hybrid,
@@ -1143,7 +1174,7 @@ fn ebpf_build_matches_the_rust_pass() {
                 &[("VESPER_HYBRID_STATS", "1")],
             )
         };
-        // ABBA: alternate which hybrid run goes first.
+        // ABBA: alternate which compiler runs first.
         let (r, v) = if i % 2 == 0 {
             let r = rust_pass();
             (r, driver())
@@ -1164,18 +1195,16 @@ fn ebpf_build_matches_the_rust_pass() {
             output: Output { stderr, ..v.output },
             ..v
         };
-        for (what, other) in [("Rust pass", &r), ("default compiler", &d)] {
-            let diff = wasm_diff(other, &v);
-            if !diff.is_empty() {
-                mismatches.push(format!(
-                    "{tag}: driver vs {what}: {} ({what} {:?} {:?}, driver {:?} {:?})",
-                    diff.join(", "),
-                    String::from_utf8_lossy(&other.output.stdout),
-                    String::from_utf8_lossy(&other.output.stderr),
-                    String::from_utf8_lossy(&v.output.stdout),
-                    String::from_utf8_lossy(&v.output.stderr),
-                ));
-            }
+        let diff = wasm_diff(&r, &v);
+        if !diff.is_empty() {
+            mismatches.push(format!(
+                "{tag}: driver vs Rust: {} (Rust {:?} {:?}, driver {:?} {:?})",
+                diff.join(", "),
+                String::from_utf8_lossy(&r.output.stdout),
+                String::from_utf8_lossy(&r.output.stderr),
+                String::from_utf8_lossy(&v.output.stdout),
+                String::from_utf8_lossy(&v.output.stderr),
+            ));
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
@@ -1195,4 +1224,5 @@ fn ebpf_build_matches_the_rust_pass() {
         mismatches.join("\n")
     );
     assert!(in_vesper > 0, "no eBPF build ran in the Vesper driver");
+    assert_eq!(in_vesper, objects, "every object must be written by Vesper");
 }
