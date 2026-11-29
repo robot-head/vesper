@@ -181,6 +181,34 @@ pub enum TokenKind {
     /// Leading UTF-8 byte order mark and interpreter line, respectively.
     Bom,
     Shebang,
+    #[token("+%")]
+    WrapAdd,
+    #[token("-%")]
+    WrapSub,
+    #[token("*%")]
+    WrapMul,
+    #[token("<<%")]
+    WrapShl,
+    #[token(">>%")]
+    WrapShr,
+    #[token(":>")]
+    CastWiden,
+    #[token("as%")]
+    CastWrap,
+    #[token("as?")]
+    CastCheck,
+    #[token("+|")]
+    SatAdd,
+    #[token("-|")]
+    SatSub,
+    #[token("*|")]
+    SatMul,
+    #[token("as|")]
+    CastSaturating,
+    #[regex(r"'([^\\'\r\n]|\\[^\r\n])*'")]
+    Character,
+    #[regex(r"b'([^\\'\r\n]|\\[^\r\n])*'")]
+    Byte,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {
@@ -425,6 +453,11 @@ fn lex_profile(source: &str, limits: LexLimits, sugar: bool) -> Result<Lexed, Le
         );
     for (kind, span) in stream {
         let kind = match kind {
+            Ok(kind @ (TokenKind::Character | TokenKind::Byte))
+                if crate::parser::character_scalar(&source[span.clone()], kind).is_none() =>
+            {
+                TokenKind::Error
+            }
             Ok(kind) => kind,
             Err(()) if sugar && &source[span.clone()] == "`" => TokenKind::Backtick,
             Err(()) => TokenKind::Error,
