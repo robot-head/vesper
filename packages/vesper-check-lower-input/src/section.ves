@@ -108,6 +108,24 @@ const T_INFER: u8 = 5;
 // @vesper/ast statement kind of a `let`.
 const AST_LET: u8 = 1;
 
+// @vesper/ast lists of fixed-width records: a function type's parameters
+// (pass, type), a struct expression's fields (name, value), a constructor
+// pattern's fields (name, pattern) and a match's arms (pattern, body).
+const FN_TYPE_PARAM_WIDTH: u64 = 2;
+const FN_TYPE_PARAM_PASS: u64 = 0;
+const FN_TYPE_PARAM_TYPE: u64 = 1;
+const STRUCT_FIELD_WIDTH: u64 = 2;
+const STRUCT_FIELD_NAME: u64 = 0;
+const STRUCT_FIELD_VALUE: u64 = 1;
+const CTOR_FIELD_WIDTH: u64 = 2;
+const CTOR_FIELD_NAME: u64 = 0;
+const CTOR_FIELD_PATTERN: u64 = 1;
+const ARM_WIDTH: u64 = 2;
+const ARM_PATTERN: u64 = 0;
+const ARM_BODY: u64 = 1;
+// A labeled effect instance of the section: (label, effect name).
+const CAP_WIDTH: u64 = 2;
+
 // World table sources (`Entry.src` of check-collect).
 const SRC_BASE: u8 = 0;
 const SRC_MODULE: u8 = 1;
@@ -214,6 +232,11 @@ fn stmt_node(in a: Ast, i: u32) -> StmtNode {
     )
 }
 
+// Word `field` of record `i` of a list of `width`-word records.
+fn record_at(in a: Ast, list: u32, i: u64, width: u64, field: u64) -> u32 {
+    list_at(in a, list, wrapping_add(wrapping_mul(i, width), field))
+}
+
 fn arg_node(in a: Ast, i: u32) -> ArgNode {
     a.args.get_or(idx_from_raw[ArgNode](i), ArgNode { pass: 0, explicit: false, expr: none() })
 }
@@ -289,12 +312,22 @@ fn ty(inout ctx: Ctx, in a: Ast, t: u32) -> u32 {
         }
         ctx.types.tuple(in args)
     } else if n.kind == T_FN {
-        let pairs = list_len(in a, n.a) / 2;
+        let pairs = list_len(in a, n.a) / FN_TYPE_PARAM_WIDTH;
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
         for i in 0..pairs {
-            passes.push(wrapping_u8(list_at(in a, n.a, wrapping_mul(i, 2))));
-            args.push(ty(inout ctx, in a, list_at(in a, n.a, wrapping_add(wrapping_mul(i, 2), 1))));
+            passes.push(wrapping_u8(record_at(
+                in a,
+                n.a,
+                i,
+                FN_TYPE_PARAM_WIDTH,
+                FN_TYPE_PARAM_PASS
+            )));
+            args.push(ty(
+                inout ctx,
+                in a,
+                record_at(in a, n.a, i, FN_TYPE_PARAM_WIDTH, FN_TYPE_PARAM_TYPE)
+            ));
         }
         let result = ty(inout ctx, in a, n.b);
         let row = row_of(inout ctx, in a, n.c);
@@ -378,17 +411,21 @@ fn pattern(inout lw: Lw, inout ctx: Ctx, in a: Ast, p: u32, shift: u32) -> u64 {
         w.push(k);
         w.extend(in kids.as_slice());
     } else {
-        let k = list_len(in a, n.b) / 2;
+        let k = list_len(in a, n.b) / CTOR_FIELD_WIDTH;
         let mut kids = ChunkSeq::new[u64]();
         for i in 0..k {
             let c = pattern(
                 inout lw,
                 inout ctx,
                 in a,
-                list_at(in a, n.b, wrapping_add(wrapping_mul(i, 2), 1)),
+                record_at(in a, n.b, i, CTOR_FIELD_WIDTH, CTOR_FIELD_PATTERN),
                 shift
             );
-            kids.push(name(inout ctx, in a, list_at(in a, n.b, wrapping_mul(i, 2))));
+            kids.push(name(
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, CTOR_FIELD_WIDTH, CTOR_FIELD_NAME)
+            ));
             kids.push(c);
         }
         w.push(P_CTOR);
@@ -431,17 +468,21 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         }
         kind = X_TUPLE;
     } else if n.kind == A_STRUCT {
-        let k = list_len(in a, n.b) / 2;
+        let k = list_len(in a, n.b) / STRUCT_FIELD_WIDTH;
         let mut kids = ChunkSeq::new[u64]();
         for i in 0..k {
             let c = expr(
                 inout lw,
                 inout ctx,
                 in a,
-                list_at(in a, n.b, wrapping_add(wrapping_mul(i, 2), 1)),
+                record_at(in a, n.b, i, STRUCT_FIELD_WIDTH, STRUCT_FIELD_VALUE),
                 shift
             );
-            kids.push(name(inout ctx, in a, list_at(in a, n.b, wrapping_mul(i, 2))));
+            kids.push(name(
+                inout ctx,
+                in a,
+                record_at(in a, n.b, i, STRUCT_FIELD_WIDTH, STRUCT_FIELD_NAME)
+            ));
             kids.push(c);
         }
         w.push(name(inout ctx, in a, n.a));
@@ -538,21 +579,21 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         kind = X_IF;
     } else if n.kind == A_MATCH {
         let v = expr(inout lw, inout ctx, in a, n.a, shift);
-        let k = list_len(in a, n.b) / 2;
+        let k = list_len(in a, n.b) / ARM_WIDTH;
         let mut kids = ChunkSeq::new[u64]();
         for i in 0..k {
             let p = pattern(
                 inout lw,
                 inout ctx,
                 in a,
-                list_at(in a, n.b, wrapping_mul(i, 2)),
+                record_at(in a, n.b, i, ARM_WIDTH, ARM_PATTERN),
                 shift
             );
             let b = expr(
                 inout lw,
                 inout ctx,
                 in a,
-                list_at(in a, n.b, wrapping_add(wrapping_mul(i, 2), 1)),
+                record_at(in a, n.b, i, ARM_WIDTH, ARM_BODY),
                 shift
             );
             kids.push(p);
@@ -702,7 +743,7 @@ fn fn_words(
             }
         }
     }
-    out.push(caps.len() / 2);
+    out.push(caps.len() / CAP_WIDTH);
     out.extend(in caps.as_slice());
 }
 
