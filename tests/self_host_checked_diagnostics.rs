@@ -49,6 +49,19 @@ const LINE_HELP: &str = "  help ";
 const FIELDS_TAG: u8 = b'F';
 const DECLINED_TAG: u8 = b'X';
 
+/// The fewest inputs whose every diagnostic matches Rust's, over the whole
+/// corpus (failing files and mutants).
+const MIN_MATCHED: usize = 112;
+
+/// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floor
+/// counts the whole corpus.
+fn sampled() -> bool {
+    std::env::var("CHECK_HARNESS_STRIDE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n > 1)
+}
+
 /// Sources past this size are left out, as the harness corpus does.
 const MAX_SOURCE_BYTES: usize = 1 << 20;
 
@@ -366,5 +379,12 @@ fn diagnostics_match_rust() {
     mutants.report("clean files with an erroneous function");
     let differ = fixtures.differ.len() + corpus.differ.len() + mutants.differ.len();
     assert_eq!(differ, 0);
-    assert!(fixtures.matched + mutants.matched > 0);
+    let matched = fixtures.matched + mutants.matched;
+    assert!(matched > 0);
+    if !sampled() {
+        assert!(
+            matched >= MIN_MATCHED,
+            "{matched} match, fewer than {MIN_MATCHED}"
+        );
+    }
 }
