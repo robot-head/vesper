@@ -28,17 +28,18 @@ use self::relations::{
     compatible, infer, item, join_types, lit_of, mk_lit, refine_annotation, unresolved
 };
 use self::patterns::{Pats, arms_cover, irrefutable, pats_new};
-use self::floats::{float_call, retype_float_literal};
+use self::floats::{float_call, float_widen_expr, retype_float_literal, to_bits_method};
 use self::methods::{
     inherent_index, is_qualified, is_str, is_string, peek_type, receiver_type, seq_method, seq_new,
     view_place, index_expr, string_comparison, string_literal, string_method, text_operand,
-    conversion_call, conversion_of, is_conversion, element_view_scrutinee, seq_finish,
-    is_seq_or_slice, seq_elem
+    byte_string_type, conversion_call, conversion_expr, conversion_of, is_conversion,
+    element_view_scrutinee, seq_finish, is_seq_or_slice, seq_elem
 };
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
 use self::report::{bound_error, ctor_word, error, fail, literal_range, mismatch};
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
+use self::moves::{Moves, closure_moves, moves_clear, moves_new};
 use self::opfacts::{
     OpFacts, begin_run, facts_new, finish_run, note_body, note_pattern, op_fails, write_ops
 };
@@ -210,8 +211,11 @@ const LIT_BOOL: u8 = 2;
 const LIT_WIDE_INT: u8 = 3;
 // An integer literal past u64::MAX in magnitude: sign, low and high words.
 const E_WIDE_INT: u8 = 26;
+pub const E_BYTE_STRING: u8 = 27;
 const LIT_TYPED_INT: u8 = 4;
 const LIT_STRING: u8 = 5;
+const LIT_TYPED_FLOAT: u8 = 6;
+const LIT_BYTE_STRING: u8 = 7;
 // An extra type row (`Ck::extra_rows`): start, end, type.
 const EXTRA_ROW_START: u64 = 0;
 const EXTRA_ROW_END: u64 = 1;
@@ -222,6 +226,7 @@ const EXTRA_ROW_WIDTH: u64 = 3;
 const U_NOT: u32 = 1;
 const U_NEG: u32 = 2;
 const U_COMPLEMENT: u32 = 3;
+const U_CONVERT: u32 = 4;
 
 // Binary operator codes.
 const B_ADD: u32 = 1;
@@ -242,6 +247,12 @@ const B_BIT_OR: u32 = 15;
 const B_BIT_XOR: u32 = 16;
 const B_SHL: u32 = 17;
 const B_SHR: u32 = 18;
+const B_WRAP_ADD: u32 = 19;
+const B_WRAP_MUL: u32 = 21;
+const B_WRAP_SHL: u32 = 22;
+const B_WRAP_SHR: u32 = 23;
+const B_SAT_ADD: u32 = 24;
+const B_SAT_MUL: u32 = 26;
 
 // One expression. Lists index the checker's tables (`kids`, `field_names`,
 // `stmts`, `targs`, `args`, `arms`), by kind:
@@ -470,6 +481,8 @@ pub struct Ck {
     next_used: ChunkSeq[u32],
     // The names closure bodies may capture.
     closure_free: ChunkSeq[u32],
+    // `world.moves` of closures and handlers (moves.ves).
+    pub moves: Moves,
     // The start of the closure argument being lent (§4.2), or NONE64.
     lent_closure: u64,
     // The pass of the element view `match` whose scrutinee is being
@@ -587,6 +600,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         next_types: ChunkSeq::new[u32](),
         next_used: ChunkSeq::new[u32](),
         closure_free: ChunkSeq::new[u32](),
+        moves: moves_new(),
         lent_closure: NONE64,
         element_view: NO_ELEMENT_VIEW,
         out: ChunkSeq::new[u8](),
@@ -636,37 +650,39 @@ impl Ck {
     pub fn ex(in self, i: u32) -> Ex {
         match self.exs.try_get(w(i)) {
             Option::Some(x) => x,
-            Option::None => Ex {
-                kind: E_OTHER,
-                start: 0,
-                end: 0,
-                a: 0,
-                n: 0,
-                b: 0,
-                m: 0,
-                x: NONE32,
-                y: 0,
-                z: NONE32,
-                neg: false,
-                mag: 0,
-                hi: 0
-            },
+            Option::None =>
+                Ex {
+                    kind: E_OTHER,
+                    start: 0,
+                    end: 0,
+                    a: 0,
+                    n: 0,
+                    b: 0,
+                    m: 0,
+                    x: NONE32,
+                    y: 0,
+                    z: NONE32,
+                    neg: false,
+                    mag: 0,
+                    hi: 0
+                },
         }
     }
 
     fn patx(in self, pat_id: u32) -> PatX {
         match self.pat_extras.try_get(w(pat_id)) {
             Option::Some(x) => x,
-            Option::None => PatX {
-                start: 0,
-                end: 0,
-                name: 0,
-                qualifier: 0,
-                lit_kind: 0,
-                neg: false,
-                mag: 0,
-                hi: 0
-            },
+            Option::None =>
+                PatX {
+                    start: 0,
+                    end: 0,
+                    name: 0,
+                    qualifier: 0,
+                    lit_kind: 0,
+                    neg: false,
+                    mag: 0,
+                    hi: 0
+                },
         }
     }
 
@@ -694,20 +710,21 @@ impl Ck {
     pub fn fsig(in self, i: u32) -> FnSig {
         match self.fns.try_get(w(i)) {
             Option::Some(x) => x,
-            Option::None => FnSig {
-                name: 0,
-                generic_start: 0,
-                generic_count: 0,
-                param_start: 0,
-                param_count: 0,
-                result: 0,
-                effectful: true,
-                inferred: 0,
-                inst_start: 0,
-                inst_count: 0,
-                effect: NONE32,
-                row_tail: 0
-            },
+            Option::None =>
+                FnSig {
+                    name: 0,
+                    generic_start: 0,
+                    generic_count: 0,
+                    param_start: 0,
+                    param_count: 0,
+                    result: 0,
+                    effectful: true,
+                    inferred: 0,
+                    inst_start: 0,
+                    inst_count: 0,
+                    effect: NONE32,
+                    row_tail: 0
+                },
         }
     }
 
@@ -791,8 +808,13 @@ fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
                 extra.lit_kind = LIT_INT;
                 extra.hi = reader.word(in bytes);
             }
-        } else if extra.lit_kind == LIT_TYPED_INT {
+        } else if extra.lit_kind == LIT_TYPED_INT || extra.lit_kind == LIT_TYPED_FLOAT {
             extra.name = sym(in ck.ctx, reader.word(in bytes));
+            if extra.lit_kind == LIT_TYPED_INT {
+                extra.neg = reader.word(in bytes) != 0;
+                extra.mag = reader.word(in bytes);
+                extra.hi = reader.word(in bytes);
+            }
         }
     } else if kind == P_TUPLE {
         let kid_count = reader.word(in bytes);
@@ -965,6 +987,9 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         ex.x = read_expr(inout reader, in bytes, inout ck);
     } else if kind == E_UNARY {
         ex.y = n32(reader.word(in bytes));
+        if ex.y == U_CONVERT {
+            ex.z = sym(in ck.ctx, reader.word(in bytes));
+        }
         ex.x = read_expr(inout reader, in bytes, inout ck);
     } else if kind == E_BINARY {
         ex.y = n32(reader.word(in bytes));
@@ -1497,6 +1522,8 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
         match_expr(inout ck, ex, expected)
     } else if ex.kind == E_STRING {
         string_literal(inout ck, expected)
+    } else if ex.kind == E_BYTE_STRING {
+        byte_string_type(inout ck)
     } else if ex.kind == E_INDEX {
         index_expr(inout ck, ex)
     } else if ex.kind == E_RETURN {
@@ -2504,7 +2531,20 @@ fn block_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                     pat_extra.end
                 );
             }
-            bind_mode(inout ck, stmt.pat, let_ty, P_SINK);
+            let pass = if value_ex.kind == E_BYTE_STRING {
+                if stmt.mutable || ck.pats.pat(stmt.pat).kind != P_BIND {
+                    error(
+                        inout ck,
+                        "E1531 a byte string is a read-only slice; bind it with let or borrow it in",
+                        value_ex.start,
+                        value_ex.end
+                    );
+                }
+                P_IN
+            } else {
+                P_SINK
+            };
+            bind_mode(inout ck, stmt.pat, let_ty, pass);
         } else {
             let stmt_ty = expr(inout ck, stmt.value);
             if ck.skip {
@@ -2734,7 +2774,17 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
         return;
     }
     if pat.kind == P_TRUE || pat.kind == P_FALSE || pat.kind == P_LIT {
+        if pat.kind == P_LIT && extra.lit_kind == LIT_BYTE_STRING {
+            error(inout ck, "E0210 a byte string cannot be a pattern", extra.start, extra.end);
+            return;
+        }
         let lit_ty = if pat.kind == P_LIT && extra.lit_kind == LIT_TYPED_INT {
+            let value = Lit { neg: extra.neg, mag: extra.mag, hi: extra.hi };
+            if !fits(known, extra.name, value) {
+                literal_range(inout ck, value, extra.name, extra.start, extra.end);
+            }
+            named(inout ck, extra.name)
+        } else if pat.kind == P_LIT && extra.lit_kind == LIT_TYPED_FLOAT {
             named(inout ck, extra.name)
         } else if pat.kind == P_LIT && extra.lit_kind == LIT_INT {
             let value = Lit { neg: extra.neg, mag: extra.mag, hi: extra.hi };
@@ -2856,6 +2906,14 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
 }
 
 fn unary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+    if ex.y == U_CONVERT {
+        let conv = conversion_of(in ck, ex.z);
+        return if is_conversion(conv) {
+            conversion_expr(inout ck, ex, conv, ex.z, ex.x)
+        } else {
+            float_widen_expr(inout ck, ex.z, ex.x)
+        };
+    }
     let raw_ty = expr_expected(inout ck, ex.x, expected);
     let operand_ty = default_type(inout ck.ctx.types, raw_ty);
     let known = ck.ctx.world.k;
@@ -2872,10 +2930,6 @@ fn unary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 ex.end
             );
         }
-        return operand_ty;
-    }
-    if ex.y == U_NOT && integer_named(in ck, operand_ty) {
-        // `integer_not`: `!` on an integer is its complement.
         return operand_ty;
     }
     if ex.y == U_NOT {
@@ -2958,16 +3012,19 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if ck.skip {
         return hole;
     }
-    if op == B_SHL || op == B_SHR {
+    if op == B_SHL || op == B_SHR || op == B_WRAP_SHL || op == B_WRAP_SHR {
         return shift_expr(inout ck, ex, expected);
     }
-    // `&`, `|` and `^` type as arithmetic (shifts are not ported yet).
-    let bit = op >= B_BIT_AND && op <= B_BIT_XOR;
-    let arithmetic = bit || (op >= B_ADD && op <= B_REM);
+    let total_arithmetic = (op >= B_WRAP_ADD && op <= B_WRAP_MUL)
+        || (op >= B_SAT_ADD && op <= B_SAT_MUL);
+    let integer_only = total_arithmetic || (op >= B_BIT_AND && op <= B_BIT_XOR);
+    let arithmetic = integer_only || (op >= B_ADD && op <= B_REM);
     let logic = op == B_AND || op == B_OR;
     let goal = if logic {
         named(inout ck, known.bool_)
-    } else if arithmetic && numeric(in ck, expected) && expected != hole {
+    } else if total_arithmetic && integer_named(in ck, expected) {
+        expected
+    } else if !total_arithmetic && arithmetic && numeric(in ck, expected) && expected != hole {
         expected
     } else {
         hole
@@ -3017,8 +3074,8 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         record(inout ck, ex.z, common);
     }
     let ordered = op == B_LT || op == B_LE || op == B_GT || op == B_GE;
-    if bit {
-        // `check_bit_operands`: both operands are one integer kind.
+    if integer_only {
+        // Both operands are one integer kind.
         let common_node = ck.ctx.types.node(common);
         let integer_kind = common_node.kind == TyKind::Named && known.is_integer(common_node.name);
         if !integer_kind && common != hole {
@@ -3211,6 +3268,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     };
     // The captured values' modes (a lent closure's captures are borrows).
     let lent = ck.lent_closure == ex.start;
+    closure_moves(inout ck, ex, lent);
     ck.lent_closure = NONE64;
     let mut inferred_mode = TyMode::Copy;
     if !lent {
@@ -3646,10 +3704,8 @@ fn latent_label(inout ck: Ck, in origin: ChunkSeq[u8], effect: u32) -> u32 {
     inc32w(ck.ctx.names.intern(in text.as_slice()))
 }
 
-// `e?` (`ExprKind::Try`): on `Result[T, E]` it is `T` (it performs
-// `Fail[E]`, whose capability this checker does not resolve), `Unit` when
-// nothing gives `T`; on `Option[T]` it is `T` in a function returning
-// `Option` (`try_option`).
+// `e?` unwraps `Result[T, E]`, dispatching the error through a compatible
+// `Fail[E]` capability or an early return. `Option[T]` uses `try_option`.
 fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let result_sym = ck.ctx.names.intern(in RESULT_NAME.as_bytes());
@@ -3679,12 +3735,55 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         );
         return hole;
     }
-    if ck.frames.len() != 0 || handler_observing(in ck) {
-        let mut fail_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        fail_args.push(ck.ctx.types.arg(ty, 1));
-        require_named(inout ck, FAIL_NAME, in fail_args);
-    }
+    let error_ty = ck.ctx.types.arg(ty, 1);
     let ok = ck.ctx.types.arg(ty, 0);
+    let ret_ty = ck.fn_result;
+    let ret = ck.ctx.types.node(ret_ty);
+    let ret_err = if ret.kind == TyKind::Named && ret.name == result_sym && ret.n == 2 {
+        ck.ctx.types.arg(ret_ty, 1)
+    } else {
+        NONE32
+    };
+    let request_at = n32(ck.inst_args.len());
+    ck.inst_args.push(error_ty);
+    let fail = Inst {
+        name: ck.ctx.names.intern(in FAIL_NAME.as_bytes()),
+        label: 0,
+        arg_start: request_at,
+        arg_count: 1
+    };
+    let capability_index = active_cap(inout ck, fail);
+    let known = ck.ctx.world.k;
+    let provides_fail = if capability_index == NONE64 {
+        false
+    } else {
+        let cap = cap_at(in ck, capability_index);
+        cap.arg_count == 1
+            && compatible(
+                in ck.ctx.types,
+                known,
+                u32_at(in ck.inst_args, w(cap.arg_start)),
+                error_ty
+            )
+    };
+    let returns_error = !provides_fail
+        && ret_err != NONE32
+        && compatible(in ck.ctx.types, known, ret_err, error_ty);
+    if returns_error {
+        if ck.no_return != 0 {
+            ck.skip = true;
+            return hole;
+        }
+        if error_ty == hole && ret_err != hole {
+            let mut args = ChunkSeq::new[u32]();
+            args.push(if ok == hole { ck.ctx.types.unit } else { ok });
+            args.push(ret_err);
+            let resolved = ck.ctx.types.named(result_sym, in args);
+            constrain_literals(inout ck, ex.x, resolved);
+        }
+    } else if ck.frames.len() != 0 || handler_observing(in ck) {
+        require_effect(inout ck, fail);
+    }
     if ok != hole {
         return ok;
     }
@@ -3692,7 +3791,13 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let unit = ck.ctx.types.unit;
     let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
     targs.push(unit);
-    targs.push(ck.ctx.types.arg(ty, 1));
+    targs.push(
+        if returns_error && error_ty == hole {
+            ret_err
+        } else {
+            error_ty
+        }
+    );
     let constrained = ck.ctx.types.named(result_sym, in targs);
     constrain_literals(inout ck, ex.x, constrained);
     unit
@@ -3961,13 +4066,8 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
     ck.env.truncate(mark);
     let frame = match ck.loops.pop() {
         Option::Some(f) => f,
-        Option::None => LoopF {
-            value: value,
-            expected: expected,
-            result: NONE32,
-            exits: 0,
-            values_mark: 0
-        },
+        Option::None =>
+            LoopF { value: value, expected: expected, result: NONE32, exits: 0, values_mark: 0 },
     };
     if ck.skip {
         return hole;
@@ -4093,13 +4193,14 @@ fn extra_row(inout ck: Ck, start: u64, end: u64, ty: u32) {
 fn loop_frame(in ck: Ck, index: u64) -> LoopF {
     match ck.loops.try_get(index) {
         Option::Some(f) => f,
-        Option::None => LoopF {
-            value: false,
-            expected: ck.ctx.types.infer,
-            result: NONE32,
-            exits: 0,
-            values_mark: 0
-        },
+        Option::None =>
+            LoopF {
+                value: false,
+                expected: ck.ctx.types.infer,
+                result: NONE32,
+                exits: 0,
+                values_mark: 0
+            },
     }
 }
 
@@ -4151,6 +4252,16 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     named(inout ck, known.never)
 }
 
+fn check_compound_operands(inout ck: Ck, op: u32, ty: u32, start: u64, end: u64) {
+    if op >= B_BIT_AND && op <= B_SHR {
+        if !integer(in ck, ty) {
+            error(inout ck, "E0200 bitwise assignment requires integer operands", start, end);
+        }
+    } else if op != 0 && !numeric(in ck, ty) {
+        error(inout ck, "E0200 compound assignment requires numeric operands", start, end);
+    }
+}
+
 // `Checker::expr_expected`'s assignment arm for a binding or field place:
 // the place's type is recorded for the target, and the value is checked
 // against it. Array and sequence element writes, other places and
@@ -4177,13 +4288,20 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     record(inout ck, ex.x, expected);
-    let goal = literal_assignment(inout ck, bind_index, path.len() == 0, ex.z, expected);
-    let actual = expr_expected(inout ck, ex.z, goal);
+    if ex.y == B_SHL || ex.y == B_SHR {
+        shift_amount(inout ck, ex.z, ex.y, NONE32);
+    } else {
+        let goal = literal_assignment(inout ck, bind_index, path.len() == 0, ex.z, expected);
+        let actual = expr_expected(inout ck, ex.z, goal);
+        if ck.skip {
+            return hole;
+        }
+        let value_ex = ck.ex(ex.z);
+        expect_type(inout ck, expected, actual, value_ex.start, value_ex.end);
+    }
     if ck.skip {
         return hole;
     }
-    let value_ex = ck.ex(ex.z);
-    expect_type(inout ck, expected, actual, value_ex.start, value_ex.end);
     let target_ex = ck.ex(ex.x);
     if mode(inout ck, expected) == TyMode::Linear {
         error(
@@ -4193,14 +4311,7 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
             target_ex.end
         );
     }
-    if ex.y != 0 && !numeric(in ck, expected) {
-        error(
-            inout ck,
-            "E0200 compound assignment requires numeric operands",
-            target_ex.start,
-            target_ex.end
-        );
-    }
+    check_compound_operands(inout ck, ex.y, expected, target_ex.start, target_ex.end);
     ck.ctx.types.unit
 }
 
@@ -4259,12 +4370,21 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
         }
         t
     };
-    let actual = expr_expected(inout ck, value, element);
+    let value_ex = ck.ex(value);
+    let value_ty = if ex.y == B_SHL || ex.y == B_SHR {
+        shift_amount(inout ck, value, ex.y, NONE32);
+        u32_at(in ck.ex_types, w(value))
+    } else {
+        let actual = expr_expected(inout ck, value, element);
+        if ck.skip {
+            return hole;
+        }
+        expect_type(inout ck, element, actual, value_ex.start, value_ex.end);
+        element
+    };
     if ck.skip {
         return hole;
     }
-    let value_ex = ck.ex(value);
-    expect_type(inout ck, element, actual, value_ex.start, value_ex.end);
     if mode(inout ck, element) != TyMode::Copy {
         error(
             inout ck,
@@ -4273,9 +4393,7 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
             value_ex.end
         );
     }
-    if ex.y != 0 && !numeric(in ck, element) {
-        error(inout ck, "E0200 compound assignment requires numeric operands", ex.start, ex.end);
-    }
+    check_compound_operands(inout ck, ex.y, element, ex.start, ex.end);
     let recorded_index = u32_at(in ck.ex_types, w(index));
     let pair_index = if recorded_index == NONE32 {
         named(inout ck, known.u64_)
@@ -4284,7 +4402,7 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
     };
     let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
     parts.push(pair_index);
-    parts.push(element);
+    parts.push(value_ty);
     let pair = ck.ctx.types.tuple(in parts);
     record(inout ck, ex.z, pair);
     ck.ctx.types.unit
@@ -4741,6 +4859,15 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
     } else {
         declared
     };
+    let known = ck.ctx.world.k;
+    if !ck.skip
+        && ck.ctx.names.spells(callee.y, in "to_bits".as_bytes())
+        && (is_named(in ck, receiver_ty, known.f32_)
+            || is_named(in ck, receiver_ty, known.f64_)
+            || (receiver_ty == hole && root == NONE32))
+    {
+        return to_bits_method(inout ck, ex, callee);
+    }
     if ck.skip
         || receiver_ty == hole
         || foreign(in ck, receiver_ty)
@@ -5476,6 +5603,7 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
         ck.next_spans.truncate(0);
         ck.next_types.truncate(0);
         ck.next_used.truncate(0);
+        moves_clear(inout ck.moves);
         let mut updates: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for i in 0..fn_count {
             let name = u32_at(in names, i);

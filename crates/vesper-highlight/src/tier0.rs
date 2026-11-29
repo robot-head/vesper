@@ -17,7 +17,7 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 /// Every lexer token kind, in discriminant order (the CST stores tokens as
 /// `SyntaxKind(TokenKind as u16)`).
-const TOKEN_KINDS: [K; 81] = [
+const TOKEN_KINDS: [K; 106] = [
     K::Whitespace,
     K::Comment,
     K::BlockComment,
@@ -99,6 +99,31 @@ const TOKEN_KINDS: [K; 81] = [
     K::Caret,
     K::Shl,
     K::Shr,
+    K::Backtick,
+    K::CaretEq,
+    K::ShlEq,
+    K::ShrEq,
+    K::Bom,
+    K::Shebang,
+    K::WrapAdd,
+    K::WrapSub,
+    K::WrapMul,
+    K::WrapShl,
+    K::WrapShr,
+    K::CastWiden,
+    K::CastWrap,
+    K::CastCheck,
+    K::SatAdd,
+    K::SatSub,
+    K::SatMul,
+    K::CastSaturating,
+    K::Character,
+    K::Byte,
+    K::SuffixedInt,
+    K::SuffixedFloat,
+    K::ByteString,
+    K::Coalesce,
+    K::RequireSome,
 ];
 
 fn token_kind(raw: SyntaxKind) -> K {
@@ -414,8 +439,8 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
             t.kind
         };
         let class = match kind {
-            K::Whitespace => C::Whitespace,
-            K::Comment | K::BlockComment => C::CommentTrivia,
+            K::Whitespace | K::Bom => C::Whitespace,
+            K::Comment | K::BlockComment | K::Shebang => C::CommentTrivia,
             K::Struct
             | K::Enum
             | K::Effect
@@ -440,7 +465,14 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
                 C::PassModeInOut
             }
             K::Sink => C::PassModeSink,
-            K::True | K::False | K::Int | K::Float | K::String => C::LiteralScalar,
+            K::True
+            | K::False
+            | K::Int
+            | K::Float
+            | K::String
+            | K::Character
+            | K::Byte
+            | K::ByteString => C::LiteralScalar,
             K::Upper => match effects.iter().find(|(n, _)| *n == text(t)) {
                 Some((_, true)) => C::EffectLinear,
                 Some((_, false)) => C::EffectAbortable,
@@ -533,7 +565,9 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
             | K::Le
             | K::Ge
             | K::And
-            | K::Or => {
+            | K::Or
+            | K::Coalesce
+            | K::RequireSome => {
                 flag |= flags::LIGATURE;
                 C::PunctLigature
             }
@@ -560,13 +594,21 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
     spans
 }
 
-/// `loop`, `for`, `break`, `continue` and `let mut` are contextual words (they stay valid
+/// `loop`, `while`, `for`, `break`, `continue` and `let mut` are contextual words (they stay valid
 /// names elsewhere), classified as keywords where the parser reads them so.
 fn is_loop_keyword(word: &str, before: Option<K>, after: Option<K>) -> bool {
     let statement_start =
         before.is_none_or(|b| matches!(b, K::LBrace | K::RBrace | K::Semi | K::FatArrow | K::Eq));
     match word {
         "loop" => after == Some(K::LBrace),
+        "while" => {
+            (statement_start
+                || matches!(before, Some(K::LParen | K::LBracket | K::Comma | K::Return)))
+                && !matches!(
+                    after,
+                    None | Some(K::Eq | K::Colon | K::Comma | K::Semi | K::RBrace)
+                )
+        }
         "for" => statement_start && matches!(after, Some(K::Lower | K::LParen)),
         "break" => {
             statement_start

@@ -717,6 +717,7 @@ impl Lower<'_> {
         let mut p = p.clone();
         // Lower a checked constant to the same IR comparison as a literal.
         p.integer_kind = None;
+        p.float_kind = None;
         match &mut p.kind {
             PatternKind::Bind(n) => {
                 let source = n.clone();
@@ -945,7 +946,8 @@ impl Lower<'_> {
                 } else {
                     self.expr(b)
                 };
-                self.emit(Op::Binary(op.clone(), a, b), e, false)
+                let opcode = crate::numeric::wrapping_operator(op).unwrap_or(op);
+                self.emit(Op::Binary(opcode.into(), a, b), e, false)
             }
             ExprKind::Assign(op, p, v) => {
                 let value = self.expr(v);
@@ -1015,6 +1017,16 @@ impl Lower<'_> {
                             .cloned()
                             .unwrap_or(Type::Infer);
                         let method_name = format!("{}::{method}", t.name());
+                        if method == "to_bits"
+                            && let Some(kind) = crate::numeric::FloatKind::from_type(&t)
+                        {
+                            let value = self.expr(base);
+                            return self.emit(
+                                Op::Unary(kind.to_bits_intrinsic().into(), value),
+                                e,
+                                false,
+                            );
+                        }
                         if crate::tiled::is_seq_type(&t)
                             || self.world.functions.contains_key(&method_name)
                         {
@@ -1157,6 +1169,10 @@ impl Lower<'_> {
                                 .is_none_or(|op| op.arity() == 1);
                             if unary && args.len() == 1 {
                                 let a = self.expr(&args[0].expr);
+                                let name = match crate::numeric::float::bits_intrinsic(&name) {
+                                    Some((false, kind)) => kind.from_bits_intrinsic().into(),
+                                    _ => name,
+                                };
                                 return self.emit(Op::Unary(name, a), e, false);
                             }
                             if args.len() == 2 {

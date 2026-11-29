@@ -21,7 +21,7 @@
 use @vesper/ast::{
     AdtNode, ArgNode, Ast, ClauseNode, EffectDeclNode, EffectNode, EffectsNode, ExprNode, FieldNode,
     FnNode, GenericNode, ImplNode, Lit, ParamNode, StmtNode, VariantNode, expr_at, list_at,
-    list_len, lit_at, none, pat_at, type_at
+    list_len, lit_at, none, pat_at, type_at, LIT_BYTE_STRING as AST_BYTE_STRING
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-collect::{
@@ -30,6 +30,7 @@ use @vesper/check-collect::{
 };
 use @vesper/check-data::util::{put_text_words};
 use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
 use self::closures::{closure_free};
 
@@ -62,6 +63,7 @@ const E_HANDLE: u64 = 22;
 const E_TRY: u64 = 23;
 const E_CLOSURE: u64 = 24;
 const E_WIDE_INT: u64 = 26;
+const E_BYTE_STRING: u64 = 27;
 const E_INDEX: u64 = 40;
 
 // Statement kinds of the stream.
@@ -84,6 +86,8 @@ const LIT_BOOL: u64 = 2;
 const LIT_WIDE_INT: u64 = 3;
 const LIT_TYPED_INT: u64 = 4;
 const LIT_STRING: u64 = 5;
+const LIT_TYPED_FLOAT: u64 = 6;
+const LIT_BYTE_STRING: u64 = 7;
 
 // Type kinds of the stream (`Enc::ty`).
 const TY_NAMED: u64 = 1;
@@ -169,6 +173,7 @@ const OP_NONE: u64 = 0;
 const OP_NOT: u64 = 1;
 const OP_NEGATE: u64 = 2;
 const OP_COMPLEMENT: u64 = 3;
+const OP_CONVERT: u64 = 4;
 const OP_ADD: u64 = 1;
 const OP_SUB: u64 = 2;
 const OP_MUL: u64 = 3;
@@ -187,6 +192,14 @@ const OP_BIT_OR: u64 = 15;
 const OP_BIT_XOR: u64 = 16;
 const OP_SHL: u64 = 17;
 const OP_SHR: u64 = 18;
+const OP_WRAP_ADD: u64 = 19;
+const OP_WRAP_SUB: u64 = 20;
+const OP_WRAP_MUL: u64 = 21;
+const OP_WRAP_SHL: u64 = 22;
+const OP_WRAP_SHR: u64 = 23;
+const OP_SAT_ADD: u64 = 24;
+const OP_SAT_SUB: u64 = 25;
+const OP_SAT_MUL: u64 = 26;
 
 // Bytes of names.
 const OPEN_BRACKET: u8 = 91;
@@ -194,22 +207,32 @@ const CLOSE_BRACKET: u8 = 93;
 const WRITE_PREFIX_LEN: u64 = 2;
 const COLON: u8 = 58;
 const DIGIT_ZERO: u64 = 48;
-const KEY_SEPARATOR: u32 = 44;
 const DECIMAL: u64 = 10;
 
 // ---------------------------------------------------------------- the encoder
 
 // The harness encoder (`Enc` of tests/common/check_harness.rs): names and
 // types interned as they are first written, a type after its parts.
+copy struct TypeRow {
+    offset: u64,
+    len: u64,
+    next: u64
+}
+
 struct Enc {
     names: Interner,
-    // A type's words as decimal text -> its index.
-    types: Interner,
+    type_heads: FlatTable[u64, u64],
+    type_rows: ChunkSeq[TypeRow],
     type_words: ChunkSeq[u64]
 }
 
 fn enc_new() -> Enc {
-    Enc { names: interner_new(), types: interner_new(), type_words: ChunkSeq::new[u64]() }
+    Enc {
+        names: interner_new(),
+        type_heads: flat_table_new[u64, u64](),
+        type_rows: ChunkSeq::new[TypeRow](),
+        type_words: ChunkSeq::new[u64]()
+    }
 }
 
 fn name_of(inout e: Enc, in s: Str) -> u64 {
@@ -238,21 +261,44 @@ fn push_decimal(inout key: String, v: u64) {
 
 // The index of the type whose words are `words` (its parts already
 // interned, so the words identify it).
+// Fold the type words into a hash, then check the original words on a
+// hit. The row number is still its first-insertion index in the wire format.
+const TYPE_HASH_BASIS: u64 = 0xcbf29ce484222325;
+const TYPE_HASH_PRIME: u64 = 0x100000001b3;
+
+fn same_type(in pool: ChunkSeq[u64], row: TypeRow, in words: ChunkSeq[u64]) -> bool {
+    if row.len != words.len() {
+        return false;
+    }
+    for i in 0..row.len {
+        if pool.try_get(wrapping_add(row.offset, i)).unwrap_or(0) != words.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
 fn intern_type(inout e: Enc, in words: ChunkSeq[u64]) -> u64 {
-    let mut key = String::new();
+    let mut hash = TYPE_HASH_BASIS;
     for i in 0..words.len() {
-        let v = match words.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
+        hash = wrapping_mul(hash ^ words.try_get(i).unwrap_or(0), TYPE_HASH_PRIME);
+    }
+    let head = e.type_heads.get(hash).unwrap_or(NONE64);
+    let mut id = head;
+    loop {
+        let row = match e.type_rows.try_get(id) {
+            Option::Some(row) => row,
+            Option::None => break,
         };
-        push_decimal(inout key, v);
-        let ok = key.push_char(KEY_SEPARATOR);
+        if same_type(in e.type_words, row, in words) {
+            return id;
+        }
+        id = row.next;
     }
-    let before = e.types.len();
-    let id = widen_u64(e.types.intern(in key.as_str()).id());
-    if id == before {
-        e.type_words.extend(in words.as_slice());
-    }
+    let id = e.type_rows.len();
+    e.type_rows.push(TypeRow { offset: e.type_words.len(), len: words.len(), next: head });
+    e.type_words.extend(in words.as_slice());
+    let _ = e.type_heads.insert(hash, id);
     id
 }
 
@@ -926,8 +972,15 @@ fn pattern(inout e: Enc, in a: Ast, p: u32, shift: u32, inout out: ChunkSeq[u64]
         out.push(s);
         out.push(t);
         if n.b != none() {
-            out.push(LIT_TYPED_INT);
-            out.push(ast_name(inout e, in a, n.b));
+            let kind = ast_name(inout e, in a, n.b);
+            if l.kind == L_FLOAT {
+                out.push(LIT_TYPED_FLOAT);
+                out.push(kind);
+            } else {
+                out.push(LIT_TYPED_INT);
+                out.push(kind);
+                wide_words(l, inout out);
+            }
             return;
         }
         if l.kind == L_INT && fits(l) {
@@ -938,6 +991,8 @@ fn pattern(inout e: Enc, in a: Ast, p: u32, shift: u32, inout out: ChunkSeq[u64]
             out.push(LIT_FLOAT);
         } else if l.kind == L_STRING {
             out.push(LIT_STRING);
+        } else if l.kind == AST_BYTE_STRING {
+            out.push(LIT_BYTE_STRING);
         } else {
             out.push(LIT_WIDE_INT);
             if is_wide(l) {
@@ -973,6 +1028,19 @@ fn pattern(inout e: Enc, in a: Ast, p: u32, shift: u32, inout out: ChunkSeq[u64]
     }
 }
 
+fn has_name_prefix(in name: Slice[u8], in prefix: Str) -> bool {
+    let bytes = prefix.as_bytes();
+    if name.len() <= bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if name.try_get(i).unwrap_or(0) != bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
 fn unary_code(in a: Ast, op: u32) -> u64 {
     if name_is(in a, op, "!") {
         OP_NOT
@@ -981,7 +1049,17 @@ fn unary_code(in a: Ast, op: u32) -> u64 {
     } else if name_is(in a, op, "~") {
         OP_COMPLEMENT
     } else {
-        OP_NONE
+        let name = name_text(in a, op);
+        let bytes = name.as_bytes();
+        if has_name_prefix(in bytes, in "widen_")
+            || has_name_prefix(in bytes, in "wrapping_")
+            || has_name_prefix(in bytes, in "narrow_")
+            || has_name_prefix(in bytes, in "saturating$")
+        {
+            OP_CONVERT
+        } else {
+            OP_NONE
+        }
     }
 }
 
@@ -1023,6 +1101,22 @@ fn binary_code(in a: Ast, op: u32) -> u64 {
         OP_SHL
     } else if t == ">>" {
         OP_SHR
+    } else if t == "+%" {
+        OP_WRAP_ADD
+    } else if t == "-%" {
+        OP_WRAP_SUB
+    } else if t == "*%" {
+        OP_WRAP_MUL
+    } else if t == "<<%" {
+        OP_WRAP_SHL
+    } else if t == ">>%" {
+        OP_WRAP_SHR
+    } else if t == "+|" {
+        OP_SAT_ADD
+    } else if t == "-|" {
+        OP_SAT_SUB
+    } else if t == "*|" {
+        OP_SAT_MUL
     } else {
         OP_NONE
     }
@@ -1098,6 +1192,8 @@ fn expr(inout e: Enc, in a: Ast, x: u32, shift: u32, fip: bool, inout out: Chunk
             out.push(flag(l.bits != 0));
         } else if l.kind == L_STRING {
             head(E_STRING, s, t, inout out);
+        } else if l.kind == AST_BYTE_STRING {
+            head(E_BYTE_STRING, s, t, inout out);
         } else if is_wide(l) {
             head(E_WIDE_INT, s, t, inout out);
             wide_words(l, inout out);
@@ -1175,7 +1271,11 @@ fn expr(inout e: Enc, in a: Ast, x: u32, shift: u32, fip: bool, inout out: Chunk
         expr(inout e, in a, n.a, shift, fip, inout out);
     } else if n.kind == X_UNARY && unary_code(in a, n.a) != OP_NONE {
         head(E_UNARY, s, t, inout out);
-        out.push(unary_code(in a, n.a));
+        let op = unary_code(in a, n.a);
+        out.push(op);
+        if op == OP_CONVERT {
+            out.push(ast_name(inout e, in a, n.a));
+        }
         expr(inout e, in a, n.b, shift, fip, inout out);
     } else if n.kind == X_BINARY && binary_code(in a, n.a) != OP_NONE {
         head(E_BINARY, s, t, inout out);
@@ -1476,7 +1576,7 @@ fn finish(in e: Enc, in world: ChunkSeq[u64], in tail: ChunkSeq[u64], inout out:
         let ok = e.names.resolve_into(symbol_from_id(wrapping_u32(i)), inout t);
         put_text_words(inout out, in t.as_bytes());
     }
-    out.push(e.types.len());
+    out.push(e.type_rows.len());
     out.extend(in e.type_words.as_slice());
     out.extend(in world.as_slice());
     out.extend(in tail.as_slice());

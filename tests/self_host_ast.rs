@@ -88,6 +88,9 @@ fn lit(l: &Literal) -> String {
         Literal::Float(f) => format!("float {:#018x}", f.to_bits()),
         Literal::Bool(v) => format!("bool {v}"),
         Literal::String(s) => format!("str {}", q(s)),
+        Literal::ByteString(bytes) => {
+            format!("bytes {}", q(&vesper::ast::byte_string_symbol(bytes)))
+        }
     }
 }
 
@@ -159,8 +162,8 @@ impl Dump {
             PatternKind::Bind(n) => self.line(d, &format!("P bind {}{s}", q(n))),
             PatternKind::Literal(l) => {
                 let ty = p
-                    .integer_kind
-                    .map(|k| format!(" type={}", q(k.name())))
+                    .literal_kind_name()
+                    .map(|k| format!(" type={}", q(k)))
                     .unwrap_or_default();
                 self.line(d, &format!("P lit {}{ty}{s}", lit(l)))
             }
@@ -980,7 +983,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         // Open intervals copy their base with synthetic spans.
         "fn f(s: S) { s[..]; s[a..]; s[..b]; s.a.b[..]; s.a.b[c..]; (s)[1..]; f()[..]; s[..][..]; s[1 + 2..]; s[a..b] }",
         // Regions are handlers of `Region`.
-        "fn f() { region r { 1 } region r(16) { x } region r(0) { } region r(1073741825) {} region r(x) {} region r() {} }",
+        "fn f() { region r { 1 } region r(16) { x } region r(cap = 17) { x } region r(cap = 0) { } region r(0) { } region r(1073741825) {} region r(x) {} region r() {} }",
         // Projections, dyn and shapes.
         "fn f(x: <T as Tr[u8]>::A, y: T::B, z: dyn Show[u8], w: dyn FnMut(in u8) -> u8 eff [e], v: [M, N * K * 2, 128], u: A[u8, 16]) {}",
         "fn f(a: fn(in i64, inout u8, sink S) -> i64 eff [Io], b: fn @copy () -> (), c: fn @ () -> u8, d: fn @linear (u8)) {}",
@@ -998,6 +1001,16 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "use @a/b-c::m::{x, Y as Z}; use self::m; use super::super::m::{a, b,}; pub use self::m::f; use model M; use x::y;",
         "fn f(in self, inout a: u8, sink b: S, c, d.e.{f, g.h}: T, i.{j.{k, l}, m}) {}",
         // Expressions.
+        "fn f(x: u8) { match x { 0xff_u8 => -128i8, _ => 127i8, }; 7_f64; 1.0000000596046447753906250000000001f32; 340282366920938463463374607431768211455u128 }",
+        "fn f(x: f32) { match x { -1.5f32 => 1e99f32, 0f32 => 0f32, _ => 1f32 } }",
+        r"const SEP: u8 = b':'; fn f(c: u8) -> u32 { match c { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' } }",
+        r#"fn f() { let bytes = b"A\xFF\0"; bytes.len(); b""; }"#,
+        "fn f(a: Option[u64], b: Option[u64]) { a ?? b ?? 1u64; a !? 7u8; }",
+        "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
+        "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
+        "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",
+        "fn f(x: i64) -> u16 { -x as% u8 :> u16 +% 3 as? u16 as| u16 }",
+        "fn f(x: u64, y: f32) -> (u64, u32) { (f64::from_bits(x).to_bits(), y.to_bits()) }",
         "fn f() { -1; - -1; -x; !x; ~x; -1.5; - 0; a = b = c; a += 1; a.b.c?.d(); S { x, y: 1 }; if S {} {}; (1,); (); (1, 2); ((1)) }",
         "fn f() { 1 + 2 * 3 - 4 / 5 % 6 << 7 >> 8 & 9 ^ 10 | 11 == 12 != 13 < 14 <= 15 > 16 >= 17 && 18 || 19 }",
         "fn f() { f[u8](1); g[T, U](in x, inout y, sink z); Box::new[dyn Show](x); h[e: E[u8] | r, x, T | e](y); TiledSeq::col_get[c](t) }",
@@ -1012,7 +1025,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "fn f() { if a {} b; loop {} c; for x in 0..n {} d; match x {} e; (if a {} else {}) f; if a { 1 } else if b { 2 } else { 3 } }",
         "fn f() -> self::m::T[u8] eff [self::E, a: super::F, @a/b::G[u8] | r] { g[self::T](x); self::m::f(); super::P { a: 1 }; @a/b::E::V }",
         // Literal values.
-        "fn f() { 0x1f; 1_000; 18446744073709551615; 18446744073709551616; 0x_; \"a\\n\\t\\\"\\\\\\/\\b\\f\\r\"; \"\\u00e9\\uD834\\uDD1E\"; \"\\uD800\"; \"\\q\"; \"é\" }",
+        "fn f() { 0x1f; 1_000; 18446744073709551615; 18446744073709551616; 0x_; \"a\\n\\t\\\"\\\\/\\u{8}\\u{c}\\r\"; \"\\u{e9}\\u{1D11E}\"; \"\\uD800\"; \"\\q\"; \"é\" }",
         "fn f() { 1.5; 0.1; 1e10; 1E-5; 2.5e+3; 1e400; 1e-400; 4.9e-324; 2.4e-324; 2.5e-324; 1.7976931348623157e308; 1.7976931348623159e308; 0.000; 00.5e-3 }",
         // Or-patterns (#1163): one arm per alternative sharing the body.
         "fn f(x: E) -> u8 { match x { E::A | E::B => 1, E::C(n) | E::D(n) => n, _ => { let y = 2; y } } }",
@@ -1115,6 +1128,10 @@ fn float_literals_match_rust_parse() {
         "0.1",
         "0.2",
         "0.3",
+        "1_000.5",
+        "1.000_000",
+        "1_000.5_00e-0_3",
+        "9_007_199_254_740_993e+0_0",
         "1e308",
         "1e309",
         "2e308",
@@ -1168,6 +1185,81 @@ fn float_literals_match_rust_parse() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn pattern_conditions_match_rust_parse() {
+    for source in [
+        "fn f() { if let Some(x) = a { x } else if let Some(y) = b { y } else { 1 } }",
+        "fn f() { if let Some(x) = a { x; } while let Some(x) = next() { use_x(x); } }",
+        "fn f(a: Option[u64]) -> u64 { let mut Some(x): Option[u64] = a else { return 0; }; x }",
+        "fn f(a: Option[u64]) -> u64 { let Some(x): _ = a else { return 0; }; x }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
+fn core_while_matches_rust_parse() {
+    assert_eq!(
+        compare("fn f(x: u64, limit: u64) { while x < limit && x != 0 { x -= 1; } }"),
+        None
+    );
+}
+
+#[test]
+fn default_handler_return_matches_rust_parse() {
+    for source in [
+        "fn f() { handle Ask in { 1 } with { ask(k) => k(2), } }",
+        "fn f() { handle Ask state s = 0 in { 1 } with { ask(s, k) => k(2, s), } }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
+fn bitwise_compound_assignments_match_rust_parse() {
+    assert_eq!(
+        compare("fn f(inout x: u64) { x |= 1 & 3; x &= 7; x ^= 2; x <<= 1; x >>= 3 + 1; }"),
+        None
+    );
+}
+
+#[test]
+fn raw_strings_match_rust_parse() {
+    let source = r###"fn f() { (r"\n", r##"λ\n"#
+// raw string content"##) }"###;
+    assert_eq!(compare(source), None);
+}
+
+#[test]
+fn multiline_strings_match_rust_parse() {
+    for source in [
+        "fn f() { \"\"\"\r\n\t\"first\"\\n\r\n\t\tsecond\r\n  \r\n\t\"\"\" }",
+        "fn f() { \"\"\"\n  \"\"\" }",
+        "fn f() { \"\"\"\nindented incorrectly\n  \"\"\" }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
+fn cooked_escapes_match_rust_parse() {
+    for source in [
+        r#"fn f() { "\0\xE9\u{1F642}\'" }"#,
+        r#"fn f() { "\u{1F642}\u{10FFFF}" }"#,
+        "fn f() { \"\"\"\n  \\0\\x41\\u{1F642}\n  \"\"\" }",
+        r#"fn f() { "\u{D800}" }"#,
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
+fn prefixed_integer_literals_match_rust_parse() {
+    let wide = format!("0B1{}", "0".repeat(127));
+    let source = format!("fn f(x: [u8; 0b10]) {{ 0o7_7; 0B10_11; 0O10; [0b1; 0o2]; {wide} }}");
+    assert_eq!(compare(&source), None);
 }
 
 /// Fragments the fuzzer inserts (those of tests/self_host_front_v2.rs plus
@@ -1282,7 +1374,7 @@ const FRAGMENTS: &[&str] = &[
     "\"s\"",
     "\"\\q\"",
     "\"\\uD800\"",
-    "\"\\u00e9\"",
+    "\"\\u{e9}\"",
     "\"",
     "\\",
     "/*",
@@ -1484,6 +1576,7 @@ fn built_modules_cross_into_vesper_as_words() {
                     kind: PatternKind::Literal(Literal::Int(-7)),
                     span: span.clone(),
                     integer_kind: vesper::numeric::IntegerKind::from_name("i16"),
+                    float_kind: None,
                 },
                 ty: Type::IntLiteral(-(1i128 << 100)),
                 value: int(i128::MIN),
@@ -1659,7 +1752,7 @@ const SMALL: &[&str] = &[
     "trait T[A: Tr] { type X: mod copy; fn f(in self); } model M: T for X { type X = i64; fn f(in self) {} }",
     "fn f() { match x { -1 => 0, S { a, b: _ } => 1, (c, D(e)) => 2 } handle E state s = 0 in { op() } with { return v => v, op(k) => k(1) } }",
     "fn f() { for i in 0..n { if a { continue; } else { break; } } loop {} region r(16) { x[a..b]; s[..]; f[u8](1); |y| y + 1 } }",
-    "fn f() { 1.5; 2e-3; \"a\\u00e9\\n\"; -1; [f(); 2] }",
+    "fn f() { 1.5; 2e-3; \"a\\u{e9}\\n\"; -1; [f(); 2] }",
 ];
 
 /// The JIT without optimization, the evaluator and an executable agree

@@ -13,17 +13,29 @@ fn parse_statements(
     } else {
         let l = parse_eat(p, 13);
         if parse_ate(p, l) {
-            let q = parse_pattern(l);
+            let binding = if parse_at_word(l, 0, mut_word()) && parse_nth(l, 1).kind != 40 {
+                parse_bump(l)
+            } else {
+                l
+            };
+            let q = parse_pattern(binding);
             let c = parse_eat(q, 40);
             let q = if parse_ate(q, c) { parse_ty(c) } else { q };
             let values = q.value_head;
             let q = syntax_heads(q, q.row_head, p.value_head);
-            let q = parse_expect(parse_expr(parse_expect(q, 48)), 39);
-            parse_statements(syntax_heads(q, q.row_head, values))
+            let value = parse_expr(parse_expect(q, 48));
+            let otherwise = parse_eat(value, 29);
+            let done = if parse_ate(value, otherwise) {
+                parse_block(otherwise)
+            } else {
+                value
+            };
+            let done = parse_expect(done, 39);
+            parse_statements(syntax_heads(done, done.row_head, values))
         } else {
             let q = parse_expr(p);
             let s = parse_eat(q, 39);
-            if parse_ate(q, s) {
+            if parse_ate(q, s) || parse_at_word(p, 0, while_word()) {
                 parse_statements(s)
             } else {
                 q
@@ -50,6 +62,15 @@ fn parse_expr_inner(
         parse_match_expr(p)
     } else if k == 28 {
         parse_if_expr(p)
+    } else if k == return_kind() {
+        let next = parse_bump(p);
+        if jump_value_ends(parse_kind(next)) {
+            next
+        } else {
+            parse_expr(next)
+        }
+    } else if parse_at_word(p, 0, while_word()) {
+        parse_condition_block(parse_bump(p))
     } else if k == 68 || k == 66 {
         parse_closure(p)
     } else {
@@ -77,10 +98,25 @@ fn parse_if_expr(
     parse_leave(parse_if_inner(parse_enter(p)), p)
 }
 
+fn parse_condition_block(
+    p: ParseCursor
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let l = parse_eat(p, 13);
+    let q = if parse_ate(p, l) {
+        parse_expect(parse_pattern(l), 48)
+    } else {
+        p
+    };
+    let bindings = q.value_head;
+    let parsed = parse_restricted(syntax_heads(q, q.row_head, p.value_head));
+    let body = parse_block(syntax_heads(parsed, parsed.row_head, bindings));
+    syntax_heads(body, body.row_head, p.value_head)
+}
+
 fn parse_if_inner(
     p: ParseCursor
 ) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
-    let q = parse_block(parse_restricted(parse_expect(p, 28)));
+    let q = parse_condition_block(parse_expect(p, 28));
     let e = parse_eat(q, 29);
     if parse_ate(q, e) {
         if parse_at(e, 28) {
@@ -153,9 +189,14 @@ fn parse_handle_expr(
         q
     };
     let q = parse_expect(parse_expect(parse_block(parse_expect(q, 19)), 25), 34);
-    let q = parse_expr(parse_expect(parse_pattern(parse_expect(q, 26)), 47));
-    let q = syntax_heads(q, q.row_head, p.value_head);
-    parse_expect(parse_clauses(parse_eat(q, 38)), 35)
+    let ret = parse_eat(q, 26);
+    let q = if parse_ate(q, ret) {
+        let ret = parse_expr(parse_expect(parse_pattern(ret), 47));
+        parse_eat(syntax_heads(ret, ret.row_head, p.value_head), 38)
+    } else {
+        q
+    };
+    parse_expect(parse_clauses(q), 35)
 }
 
 fn parse_clauses(
@@ -177,6 +218,11 @@ fn parse_region_expr(
     let q = parse_lower(parse_bump(p));
     let l = parse_eat(q, 32);
     if parse_ate(q, l) {
+        let l = if parse_at_word(l, 0, region_cap_word()) {
+            parse_expect(parse_bump(l), 48)
+        } else {
+            l
+        };
         let t = l.cur;
         let q = if t.kind == 6 {
             let q = parse_literal(l);
@@ -213,13 +259,23 @@ fn parse_binary_rest(
     p: ParseCursor,
     min: i64
 ) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
-    let prec = precedence(parse_kind(p));
+    let k = parse_kind(p);
+    let prec = precedence(k);
     if prec == 0 || prec < min {
         p
+    } else if numeric_cast(k) {
+        let q = parse_bump(parse_enter(p));
+        if cast_target(q.cur, k) {
+            parse_binary_rest(parse_bump(q), min)
+        } else {
+            syntax_issue(q, cast_target_message())
+        }
     } else {
         let q = parse_bump(parse_enter(p));
         let r = if prec == 1 {
             parse_expr(q)
+        } else if option_operator(k) {
+            parse_binary(q, prec)
         } else {
             parse_binary(q, prec + 1)
         };
@@ -296,6 +352,8 @@ fn parse_primary_inner(
     let k = parse_kind(p);
     if parse_at_literal(p) {
         parse_literal(p)
+    } else if k == 4 && float_bits_path(parse_nth(p, 0), parse_nth(p, 1), parse_nth(p, 2)) {
+        parse_bump(parse_bump(parse_bump(p)))
     } else if k == 4 || k == 22 {
         parse_bump(p)
     } else if k == 3 {
@@ -371,7 +429,14 @@ fn parse_pattern_inner(
     };
     let k = parse_kind(n);
     if parse_at_literal(n) {
-        if negative && k != 5 && k != 6 {
+        if negative
+            && k != 5
+            && k != 6
+            && k != character_kind()
+            && k != byte_kind()
+            && k != suffixed_integer_kind()
+            && k != suffixed_float_kind()
+        {
             syntax_issue(parse_literal(n), 9)
         } else {
             parse_literal(n)
