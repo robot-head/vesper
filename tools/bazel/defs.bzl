@@ -102,8 +102,11 @@ def _sanitize(crate_data):
     return data
 
 def _without_dev_only(aliases, crate_data):
-    # Drops the aliases of dependencies that only the tests, examples and
-    # benches link (Cargo [dev-dependencies]).
+    # Drops the aliases that only rename a dev-dependency (Cargo
+    # [dev-dependencies]) to its own crate name, which change nothing. Aliases
+    # that rename one (`lean-seed = { package = ... }`) stay: the library's
+    # doc tests inherit the library's aliases and need them to tell a seed
+    # from the library itself.
     shipped = {}
     for kind in ["deps", "build_deps"]:
         for d in crate_data.get(kind, []):
@@ -119,7 +122,17 @@ def _without_dev_only(aliases, crate_data):
         for d in deps:
             if d not in shipped:
                 dev_only[d] = True
-    return {k: v for k, v in aliases.items() if k not in dev_only}
+    return {
+        k: v
+        for k, v in aliases.items()
+        if k not in dev_only or v != _target_name(k).replace("-", "_")
+    }
+
+def _target_name(label):
+    # "//crates/vesper-nexus" names the target vesper-nexus.
+    if ":" in label:
+        return label.rpartition(":")[2]
+    return label.rpartition("/")[2]
 
 def _features(crate_data):
     by_platform = crate_data.get("crate_features_by_platform", {})
@@ -310,9 +323,9 @@ def vesper_crate(
         version = version,
     )
 
-    # The library and binaries take only the aliases of their own
-    # dependencies. `aliases` is keyed by label, so a dev-dependency's alias
-    # would make it a dependency of the library: a port-backed
+    # The library and binaries drop the dev-dependencies that keep their crate
+    # name from `aliases`. It is keyed by label, so such an alias would make a
+    # dev-dependency a dependency of the library: a port-backed
     # dev-dependency of the root package (vesper-nexus links the simpulse
     # port) would then need `//:bin/vesper` to build `//:vesper`, a cycle.
     shipped = dict(common, aliases = _without_dev_only(aliases, crate_data))
