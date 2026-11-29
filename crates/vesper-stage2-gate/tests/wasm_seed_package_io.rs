@@ -149,8 +149,11 @@ fn meta(in name: Str, follow: bool) -> u64 eff [Ffi[StdFs]] {
     let mut m = FsMeta { size: 0, mtime_s: 0, mtime_ns: 0, kind: 0 };
     let s = StdFs::vstd_fs_metadata(in p.as_slice(), follow, inout m, inout err);
     let recent: u64 = if m.mtime_s > 1700000000 { 1 } else { 0 };
-    mix(mix(mix(mix(widen_u64(s), err), m.size), widen_u64(m.kind)), recent)
+    // A directory's size depends on the file system, so it is left out.
+    let size: u64 = if m.kind == meta_kind_dir() { 0 } else { m.size };
+    mix(mix(mix(mix(widen_u64(s), err), size), widen_u64(m.kind)), recent)
 }
+fn meta_kind_dir() -> u32 { 2 }
 fn list(in name: Str, cap: u64) -> u64 eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
     let p = path(name);
@@ -173,6 +176,8 @@ fn list(in name: Str, cap: u64) -> u64 eff [Ffi[StdFs]] {
                 }
                 count = wrapping_add(count, 1);
                 total = wrapping_add(total, wrapping_mul(sum(buf.as_slice(), len), widen_u64(kind)));
+                // Back to the asked size, so `short` does not depend on entry order.
+                buf = zeros(cap);
             }
             StdFs::vstd_fs_dir_close(d);
             mix(mix(mix(mix(count, total), short), err), 5)
@@ -227,7 +232,7 @@ pub fn main() -> u64 eff [Ffi[StdFs]] {
 ];
 
 /// The native host's answers to [`FS_PROGRAMS`].
-const FS_ANSWERS: [u64; 2] = [17797870900085804813, 13424013991556351303];
+const FS_ANSWERS: [u64; 2] = [17797870900085804813, 16407065768080495943];
 
 #[test]
 fn file_system_runs_like_the_native_host() {
