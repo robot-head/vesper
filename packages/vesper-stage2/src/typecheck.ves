@@ -64,6 +64,7 @@ const X_RANGE: u8 = 17;
 const X_BREAK: u8 = 18;
 const X_CONTINUE: u8 = 19;
 const X_RETURN: u8 = 20;
+const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 
 copy struct Binding {
@@ -116,6 +117,9 @@ struct Tc {
     region_active: bool,
     // Internal row mapping source labels to the symbols of their capability identities.
     region_aliases: u32,
+    region_closure: bool,
+    region_in_closure_body: bool,
+    region_observed: u32,
     region_fault: Option[RegionFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
@@ -179,6 +183,9 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         sugar_handler_row: empty_row,
         region_active: false,
         region_aliases: empty_row,
+        region_closure: false,
+        region_in_closure_body: false,
+        region_observed: empty_row,
         region_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
@@ -1011,6 +1018,138 @@ fn region_annotation(inout tc: Tc, ty: u32) -> u32 {
     normalize(inout tc.types, tc.world.k, ty, in labels)
 }
 
+// Closure signature words appended by the Stage 2 AST builder.
+const CLOSURE_EFFECTS: u64 = 1;
+const CLOSURE_MODE_FLAGS: u64 = 2;
+const CLOSURE_INFER_EFFECTS: u64 = 256;
+const CLOSURE_MODE_MASK: u64 = 255;
+const CLOSURE_INFER_MODE: u8 = 3;
+
+fn observed_region_row(inout tc: Tc, add_label: u32, remove_label: u32) -> u32 {
+    let row = tc.types.row(tc.region_observed);
+    let mut effects = ChunkSeq::new[EffNode]();
+    for i in 0..w(row.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        if effect.label == add_label {
+            return tc.region_observed;
+        }
+        if effect.label != remove_label {
+            effects.push(effect);
+        }
+    }
+    if add_label != 0 {
+        effects.push(EffNode { label: add_label, name: tc.world.k.region, a: 0, n: 0 });
+    }
+    let args = ChunkSeq::new[u32]();
+    tc.types.mk_row(in effects, in args, 0)
+}
+
+fn declared_closure_regions(inout tc: Tc, row_id: u32) -> u32 {
+    let row = tc.types.row(row_id);
+    let mut effects = ChunkSeq::new[EffNode]();
+    for i in 0..w(row.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(row.a), i));
+        if effect.name == tc.world.k.region && effect.label != 0 {
+            match effect_with_label(in tc.types, tc.region_aliases, effect.label) {
+                Option::Some(alias) => effects.push(EffNode {
+                    label: wrapping_add(alias.name, 1),
+                    name: effect.name,
+                    a: 0,
+                    n: 0,
+                }),
+                Option::None => {},
+            }
+        }
+    }
+    let args = ChunkSeq::new[u32]();
+    tc.types.mk_row(in effects, in args, 0)
+}
+
+fn observe_region_call(inout tc: Tc, row_id: u32, resolved: bool) {
+    if !tc.region_closure {
+        return;
+    }
+    let row = if resolved {
+        row_id
+    } else {
+        declared_closure_regions(inout tc, row_id)
+    };
+    let effects = tc.types.row(row);
+    for i in 0..w(effects.n) {
+        let effect = tc.types.effect_at(wrapping_add(w(effects.a), i));
+        if effect.name == tc.world.k.region && effect.label != 0 {
+            tc.region_observed = observed_region_row(inout tc, effect.label, 0);
+        }
+    }
+}
+
+fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
+    let outer_closure = tc.region_closure;
+    let outer_region_in_body = tc.region_in_closure_body;
+    let outer_observed = tc.region_observed;
+    let outer_ret = tc.ret_ty;
+    tc.region_closure = true;
+    tc.region_in_closure_body = false;
+    tc.region_observed = tc.types.empty_row;
+    push_scope(inout tc);
+    let mut params = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    for i in 0..e.n {
+        let pm = a.param(wrapping_add(e.b, i));
+        let ty = if pm.ty == 0
+            && tc.types.kind(expected) == TyKind::Fn
+            && i < tc.types.arity(expected)
+        {
+            tc.types.arg(expected, i)
+        } else {
+            region_annotation(inout tc, pm.ty)
+        };
+        params.push(ty);
+        passes.push(pm.pass);
+        tc.env.push(Binding { name: pm.name, ty: ty, pass: pm.pass, open: NONE64 });
+    }
+    let result = region_annotation(inout tc, n32(a.x(e.x)));
+    tc.ret_ty = result;
+    let body = check_owned_expr(inout tc, in a, e.c, result);
+    let result = if tc.types.kind(result) == TyKind::Infer {
+        default_type(inout tc.types, body)
+    } else {
+        refine_annotation(inout tc.types, result, body)
+    };
+    let flags = a.x(wrapping_add(e.x, CLOSURE_MODE_FLAGS));
+    let observed = if (flags & CLOSURE_INFER_EFFECTS) != 0 {
+        tc.region_observed
+    } else {
+        declared_closure_regions(inout tc, n32(a.x(wrapping_add(e.x, CLOSURE_EFFECTS))))
+    };
+    let handles_region = tc.region_in_closure_body;
+    pop_scope(inout tc);
+    tc.ret_ty = outer_ret;
+    tc.region_closure = outer_closure;
+    tc.region_in_closure_body = outer_region_in_body;
+    tc.region_observed = outer_observed;
+    // Preserve the established codegen type for closures without a Region
+    // row or a Region handle in their signature.
+    let mut branded = handles_region
+        || tc.types.row(observed).n != 0
+        || has_region(in tc.types, tc.world.k, result);
+    for i in 0..params.len() {
+        if has_region(in tc.types, tc.world.k, u32_at(in params, i)) {
+            branded = true;
+        }
+    }
+    if !branded {
+        return expected;
+    }
+    let declared_mode = wrapping_u8(flags & CLOSURE_MODE_MASK);
+    let mode = if declared_mode == CLOSURE_INFER_MODE {
+        TyMode::Copy
+    } else {
+        declared_mode
+    };
+    tc.types.mk_with(TyKind::Fn, mode, 0, in params, in passes, result, observed, 0)
+}
+
 // The checker defaults integer literals as it records codegen types. The
 // region result diagnostic prints bare integer literals in a tuple or block
 // tail the way the source checker prints the uncoerced body type.
@@ -1111,6 +1250,9 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
     };
     if e.n != op.param_count {
         return Option::None;
+    }
+    if tc.region_closure {
+        tc.region_observed = observed_region_row(inout tc, wrapping_add(cap, 1), 0);
     }
     let box_name = tc.world.k.region_box;
     let ty = if is_op(in tc, method, in "box") {
@@ -1418,6 +1560,7 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
 
 fn check_sugar_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, ce: Ex) -> u32 {
     let signature = tc.types.node(callable);
+    observe_region_call(inout tc, signature.r2, true);
     check_sugar_call_row(inout tc, e, signature.r2);
     let site = sugar_operation_span(inout tc, e);
     for i in 0..e.n {
@@ -1493,6 +1636,7 @@ fn check_fn_call(
     ce: Ex,
     expected: u32
 ) -> u32 {
+    observe_region_call(inout tc, f.effects, false);
     check_sugar_call_access(
         inout tc,
         in a,
@@ -2783,6 +2927,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         tc.never_ty
     } else if e.kind == X_CONTINUE {
         tc.never_ty
+    } else if e.kind == X_CLOSURE && tc.region_active {
+        type_region_closure(inout tc, in a, e, expected)
     } else if e.kind == X_HANDLE {
         match a.hds.try_get(e.a) {
             Option::Some(h) => {
@@ -2797,6 +2943,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                     && h.eff_name == tc.world.k.region
                     && h.label != 0
                 {
+                    if tc.region_closure {
+                        tc.region_in_closure_body = true;
+                    }
                     region_handler_alias(inout tc, h.label, e.s0)
                 } else {
                     NONE32
@@ -2806,6 +2955,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                 let bt = check_owned_expr(inout tc, in a, h.body, tc.infer_ty);
                 tc.sugar_handler_row = outer_handler_row;
                 tc.region_aliases = outer_region_aliases;
+                if region != NONE32 && tc.region_closure {
+                    tc.region_observed = observed_region_row(inout tc, 0, wrapping_add(region, 1));
+                }
                 if region != NONE32
                     && tc.region_fault.is_none()
                     && region_block(in tc.names, in a, h, a.clause(h.return_clause))
@@ -2879,6 +3031,12 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             && sugar_applies(inout tc, e)
                         {
                             certify_sugar_call(inout tc, eid);
+                            return check_sugar_value_call(inout tc, in a, callable, e, ce);
+                        }
+                    }
+                    if tc.region_active {
+                        let callable = lookup_var(in tc, cname);
+                        if callable != NONE32 && tc.types.kind(callable) == TyKind::Fn {
                             return check_sugar_value_call(inout tc, in a, callable, e, ce);
                         }
                     }
@@ -3575,6 +3733,9 @@ fn dummy_tc(k: Known) -> Tc {
         sugar_handler_row: empty_row,
         region_active: false,
         region_aliases: empty_row,
+        region_closure: false,
+        region_in_closure_body: false,
+        region_observed: empty_row,
         region_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
@@ -3630,6 +3791,9 @@ fn rebuild_tc(
         sugar_handler_row: tc_sugar_handler_row,
         region_active: tc_region_active,
         region_aliases: tc_region_aliases,
+        region_closure: tc_region_closure,
+        region_in_closure_body: tc_region_in_closure_body,
+        region_observed: tc_region_observed,
         region_fault: tc_region_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
@@ -3728,6 +3892,9 @@ fn rebuild_tc(
         sugar_handler_row: tc_sugar_handler_row,
         region_active: tc_region_active,
         region_aliases: tc_region_aliases,
+        region_closure: tc_region_closure,
+        region_in_closure_body: tc_region_in_closure_body,
+        region_observed: tc_region_observed,
         region_fault: tc_region_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,

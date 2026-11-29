@@ -37,6 +37,7 @@ const MIN_COMPARED: usize = 50;
 /// mandatory even though the runner differential skips other Stage 2 refusals.
 const REGION_FIXTURES: &[&str] = &[
     "accounting.ves",
+    "closures.ves",
     "aggregates.ves",
     "commit_reclaim.ves",
     "fault_bound.ves",
@@ -123,6 +124,9 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 .and_then(|file| file.to_str());
             let result = build(&a, &dir, &format!("corpus-{tag}"), &src);
             let region_error = match region_fixture {
+                Some("reject_escape_closure.ves") => {
+                    Some("E0791: a reference into region 'r' escapes its block as fn() -> i64")
+                }
                 Some("reject_cross_region.ves") => Some("E0792: this box belongs to region@"),
                 Some("reject_escape_struct.ves") => {
                     Some("E0791: a reference into region 'r' escapes its block as")
