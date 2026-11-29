@@ -37,7 +37,6 @@ const MIN_COMPARED: usize = 50;
 /// mandatory even though the runner differential skips other Stage 2 refusals.
 const REGION_FIXTURES: &[&str] = &[
     "accounting.ves",
-    "closures.ves",
     "aggregates.ves",
     "commit_reclaim.ves",
     "fault_bound.ves",
@@ -46,6 +45,25 @@ const REGION_FIXTURES: &[&str] = &[
     "nested_functions.ves",
     "recursion.ves",
 ];
+
+// Keep this fixture local to the gate. Adding it to the shared corpus
+// changes the programs selected by other tests' positional sampling.
+const REGION_CLOSURES: &str = r#"
+// A closure can use a region from inside its scope, or open its own region.
+fn main() -> i64 {
+    let read = region outside {
+        || region inner {
+            let p = inner.box(20);
+            inner.get(p)
+        }
+    };
+    region r {
+        let p = r.box(22);
+        let local = || r.get(p);
+        wrapping_add(read(), local())
+    }
+}
+"#;
 
 /// A package named `@vesper-test/<stem>` with no dependencies.
 fn manifest(stem: &str) -> String {
@@ -178,6 +196,31 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 diffs.push(format!("{name}: wasmtime {expected:?}, vwasm {got:?}"));
             }
         }
+        for (tag, (name, src, scalar)) in [
+            ("region-closures", REGION_CLOSURES, None),
+            (
+                "region-scalar",
+                "fn main() -> i64 { region r { 42 } }",
+                Some(42),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let component = build(&a, &dir, name, src).expect("Stage 2 compiles lexical regions");
+            let core = vwasm::first_core_module(&component).expect("region core module");
+            let expected = vwasm::wasmtime_run(&engine, core, &export, FUEL)
+                .expect("region program completes within fuel limit");
+            let got = vwasm_run(&runner, &dir, &component, &export, usize::MAX - tag);
+            assert_eq!(got, expected, "{name} execution");
+            if let Some(value) = scalar {
+                assert!(
+                    matches!(got, Outcome::Ok { results, .. } if results == [value]),
+                    "{name} returns {value}"
+                );
+            }
+        }
+
         // A diagnostic found in a callee must survive until the result is
         // rendered, even when the checker normally rewinds its scratch heap.
         let wrong_capability = "
