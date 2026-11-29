@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, ops::Range};
 
+mod spans;
+pub use spans::VisitSpans;
+
 pub type Span = Range<usize>;
 pub type TypeMap = std::collections::BTreeMap<(usize, usize), Type>;
 /// A supplied secondary source label. Its range and causal meaning are
@@ -452,6 +455,9 @@ pub const PROJECTION_TYPE: &str = "$projection";
 /// (`vesper::dyn_trait`) admits it only as an `in`, `inout` or `sink`
 /// parameter type.
 pub const DYN_TYPE: &str = "dyn";
+
+/// A shared OS-byte parameter that accepts a text view by coercion.
+pub const OS_STR_VIEW_TYPE: &str = "OsStrView";
 /// Placeholder trait of a shorthand projection whose trait is inferred.
 pub const PROJECTION_ANY_TRAIT: &str = "$any";
 
