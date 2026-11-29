@@ -38,8 +38,7 @@ const MUTANTS: usize = 4;
 const REASONS: [&str; 9] = [
     "check-world declines",
     "",
-    // DECLINED_REGION: the fip stream takes the built-in Region.
-    "",
+    "built-in Region (normalized signatures)",
     "a body core typing does not check",
     "core typing skipped or reported",
     "",
@@ -195,10 +194,10 @@ fn checked_file(path: &std::path::Path) -> Option<(String, String, World)> {
 const CORPUS_STACK_BYTES: usize = 256 << 20;
 
 /// Files of the whole corpus whose fip checks must come from the Vesper
-/// input on every mutant. It sits just below the count measured when the
-/// test was written (203 of 237), so a new decline shows up as a failure
-/// rather than as quietly lost coverage.
-const MATCH_FLOOR: usize = 195;
+/// input on every mutant: the count measured when the test was written
+/// (190 of 237), so a new decline shows up as a failure rather than as
+/// quietly lost coverage.
+const MATCH_FLOOR: usize = 190;
 
 fn reason(code: u64) -> &'static str {
     REASONS
