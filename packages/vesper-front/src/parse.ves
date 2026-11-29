@@ -25,8 +25,8 @@ use self::util::{integer_suffix_start};
 use self::words::{
     w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_wire, w_for, w_where,
     w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
-    w_underscore, w_load_tile_vec, w_col_set, w_super, w_const, w_TiledSeq, is_primitive_word,
-    is_cast_target_word, w_while, w_from_bits, is_float_kind_word, w_alias
+    w_underscore, w_super, w_const, is_primitive_word, is_cast_target_word, w_while, w_from_bits,
+    is_float_kind_word, w_alias
 };
 use self::util::{
     inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
@@ -404,18 +404,7 @@ fn enter(inout p: P) -> bool {
 
 fn placeholder(in p: P) -> Ex {
     let s = narrow(cur_start(in p));
-    Ex {
-        k: x_tuple(),
-        start: s,
-        end: s,
-        h: 1,
-        sym: 0,
-        tiled: false,
-        path: 0,
-        leaves: 1,
-        pure: false,
-        rcv: 0
-    }
+    Ex { k: x_tuple(), start: s, end: s, h: 1, sym: 0, path: 0, leaves: 1, pure: false, rcv: 0 }
 }
 
 // `Parser::record_expr`.
@@ -437,7 +426,6 @@ fn ex(k: u8, start: u64, end: u64, children: u32) -> Ex {
         end: narrow(end),
         h: wrapping_add(children, 1),
         sym: 0,
-        tiled: false,
         path: 0,
         leaves: 1,
         pure: false,
@@ -1603,10 +1591,14 @@ fn ty(inout p: P) -> u8 {
     shape
 }
 
+// The kinds of `[...]` type (`Parser::bracket_type_ahead`). The variants
+// carry `Bracket` because enum variants share one namespace with every
+// package a program links: a bare `Array` collides with vesper-serde's
+// `Kind::Array` in the hybrid driver (E0113).
 pub copy enum BracketType {
-    Shape,
-    Array,
-    Projection
+    ShapeBracket,
+    ArrayBracket,
+    ProjectionBracket
 }
 
 // The token that separates the parts of a bracketed type at the outer depth.
@@ -1615,15 +1607,18 @@ pub fn bracket_type_at(in t: Tokens, start: u64, end: u64) -> BracketType {
     let mut subject = false;
     let mut after_as = false;
     for i in start..end {
-        let k = t.kind.try_get(i) ?? k_eof();
+        let k = match t.kind.try_get(i) {
+            Option::Some(kind) => kind,
+            Option::None => k_eof(),
+        };
         if i == start && k != k_l_bracket() {
-            return BracketType::Shape;
+            return BracketType::ShapeBracket;
         }
         if trivia_kind(k) {
             continue;
         }
         if after_as && k == k_upper() {
-            return BracketType::Projection;
+            return BracketType::ProjectionBracket;
         }
         after_as = depth == 1 && subject && k == k_lower() && token_word(in t, i) == w_as();
         subject = subject || depth == 1;
@@ -1637,12 +1632,12 @@ pub fn bracket_type_at(in t: Tokens, start: u64, end: u64) -> BracketType {
                 break;
             }
         } else if k == k_semi() && depth == 1 {
-            return BracketType::Array;
+            return BracketType::ArrayBracket;
         } else if k == k_eof() {
             break;
         }
     }
-    BracketType::Shape
+    BracketType::ShapeBracket
 }
 
 fn max_array_length() -> u64 {
@@ -1747,7 +1742,7 @@ fn ty_inner(inout p: P) -> u8 {
         expect(inout p, k_r_paren());
         leaves = max64(sum, 1);
         t_tuple()
-    } else if brackets == BracketType::Array {
+    } else if brackets == BracketType::ArrayBracket {
         // A fixed-size array `[T; N]`: the homogeneous `N`-tuple.
         bump(inout p);
         ty(inout p);
@@ -1761,7 +1756,7 @@ fn ty_inner(inout p: P) -> u8 {
         }
         leaves = max64(wrapping_mul(element, n), 1);
         t_tuple()
-    } else if at(in p, k_lt()) || brackets == BracketType::Projection {
+    } else if at(in p, k_lt()) || brackets == BracketType::ProjectionBracket {
         let end = if at(in p, k_lt()) {
             k_gt()
         } else {
@@ -2107,8 +2102,9 @@ fn type_args_inner(inout p: P) {
                     lower(inout p);
                 }
             }
-        } else if at(in p, k_int()) {
+        } else if at(in p, k_int()) || value_type_arg(kind(in p), nth(in p, 1), nth(in p, 2)) {
             start_node(inout p, NodeKind::TypeNode);
+            eat(inout p, k_at());
             bump(inout p);
             finish_node(inout p);
         } else {
@@ -2125,6 +2121,12 @@ fn type_args_inner(inout p: P) {
         }
     }
     expect(inout p, k_r_bracket());
+}
+
+pub fn value_type_arg(first: u8, atom: u8, end: u8) -> bool {
+    first == k_at()
+        && (atom == k_int() || atom == k_lower() || atom == k_upper())
+        && (end == k_comma() || end == k_r_bracket())
 }
 
 fn effects(inout p: P) {
@@ -2918,7 +2920,10 @@ pub fn bracket_member_at(in t: Tokens, start: u64, end: u64) -> bool {
     let mut depth: u64 = 0;
     let mut closed = false;
     for i in start..end {
-        let k = t.kind.try_get(i) ?? k_eof();
+        let k = match t.kind.try_get(i) {
+            Option::Some(kind) => kind,
+            Option::None => k_eof(),
+        };
         if trivia_kind(k) {
             continue;
         }
@@ -2937,18 +2942,12 @@ pub fn bracket_member_at(in t: Tokens, start: u64, end: u64) -> bool {
     false
 }
 
-fn generic_call(in p: P, e: Ex) -> bool {
+fn generic_call(in p: P) -> bool {
     let n1 = nth(in p, 1);
     if n1 == k_lower() && nth(in p, 2) == k_colon() {
         return true;
     }
-    if e.tiled && n1 == k_lower() && nth(in p, 2) == k_r_bracket() && nth(in p, 3) == k_l_paren() {
-        return true;
-    }
     let t1 = idx(in p, 1);
-    if scope_has(in p.rows, tsym(in p, t1)) && !(e.k == x_name() && bound(in p, e.sym)) {
-        return true;
-    }
     if n1 == k_upper()
         || n1 == k_l_bracket()
         || n1 == k_fn()
@@ -2999,7 +2998,7 @@ fn postfix_inner(inout p: P, pipe: bool) -> Ex {
                 && p.pos != 0
                 && tk(in p, wrapping_sub(p.pos, 1)) == k_upper()
                 && bracket_member_at(in p.t, idx(in p, 0), p.ntok);
-            if typed_member || generic_call(in p, e) {
+            if typed_member || generic_call(in p) {
                 type_args(inout p);
                 if typed_member {
                     expect(inout p, k_colon_colon());
@@ -3060,14 +3059,8 @@ fn postfix_inner(inout p: P, pipe: bool) -> Ex {
                 e = record(inout p, f);
                 continue;
             }
-            let m = lower(inout p);
-            let w = if tk(in p, m) == k_lower() {
-                tword(in p, m)
-            } else {
-                0
-            };
+            lower(inout p);
             let mut f = ex(x_field(), start, last_end(in p), e.h);
-            f.tiled = w >= w_load_tile_vec() && w <= w_col_set();
             if e.path != 0 {
                 f.path = wrapping_add(e.path, 1);
             }
@@ -3226,21 +3219,17 @@ fn primary_inner(inout p: P) -> Ex {
     if k == k_upper() {
         let first = bump(inout p);
         let mut segments: u64 = 1;
-        let mut second: u8 = 0;
         loop {
             if !eat(inout p, k_colon_colon()) {
                 break;
             }
             // `E::eff()`: contextual names are path segments too.
-            let j = if at_contextual_name(in p) {
-                bump(inout p)
+            if at_contextual_name(in p) {
+                bump(inout p);
             } else {
-                ident(inout p)
-            };
-            segments = inc(segments);
-            if segments == 2 && tk(in p, j) == k_lower() {
-                second = tword(in p, j);
+                ident(inout p);
             }
+            segments = inc(segments);
         }
         if at(in p, k_l_brace()) && !p.no_struct {
             return struct_literal(inout p, start);
@@ -3251,10 +3240,6 @@ fn primary_inner(inout p: P) -> Ex {
         if segments == 1 {
             e.sym = tsym(in p, first);
         }
-        e.tiled = segments == 2
-            && tword(in p, first) == w_TiledSeq()
-            && second >= w_load_tile_vec()
-            && second <= w_col_set();
         return e;
     }
     if k == k_l_paren() {
@@ -3488,6 +3473,10 @@ fn constructor_pattern(inout p: P) {
     } else if eat(inout p, k_l_brace()) {
         loop {
             if at(in p, k_r_brace()) || at(in p, k_eof()) {
+                break;
+            }
+            if eat(inout p, k_dot_dot()) {
+                eat(inout p, k_comma());
                 break;
             }
             let field = lower(inout p);

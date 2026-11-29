@@ -35,7 +35,7 @@ fn parse_statements(
         } else {
             let q = parse_expr(p);
             let s = parse_eat(q, 39);
-            if parse_ate(q, s) || parse_at_word(p, 0, while_word()) || parse_scoped_model_head(p) {
+            if parse_ate(q, s) || parse_block_like(p) {
                 parse_statements(s)
             } else {
                 q
@@ -73,11 +73,40 @@ fn parse_expr_inner(
         }
     } else if parse_at_word(p, 0, while_word()) {
         parse_condition_block(parse_bump(p))
+    } else if parse_at_loop(p) {
+        parse_block(parse_bump(p))
+    } else if parse_at_word(p, 0, break_word()) {
+        let next = parse_bump(p);
+        if jump_value_ends(parse_kind(next)) {
+            next
+        } else {
+            parse_expr(next)
+        }
+    } else if parse_at_word(p, 0, continue_word()) && jump_value_ends(parse_nth(p, 1).kind) {
+        parse_bump(p)
     } else if k == 68 || k == 66 {
         parse_closure(p)
     } else {
         parse_binary(p, 0)
     }
+}
+
+// A statement that starts a block-like expression (`if`, `match`, `handle`,
+// `while`, `loop` or a scoped model) needs no `;` before the next one
+// (manuscript `Stmt`).
+
+fn parse_block_like(p: ParseCursor) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let k = parse_kind(p);
+    k == 28
+        || k == 27
+        || k == 23
+        || parse_at_word(p, 0, while_word())
+        || parse_at_loop(p)
+        || parse_scoped_model_head(p)
+}
+
+fn parse_at_loop(p: ParseCursor) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    parse_at_word(p, 0, loop_word()) && parse_nth(p, 1).kind == 34
 }
 
 fn parse_scoped_model_head(
@@ -148,7 +177,7 @@ fn parse_arms(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail
     if parse_at_end(p, 35) {
         p
     } else {
-        let q = parse_expr(parse_expect(parse_pattern(p), 47));
+        let q = parse_expr(parse_expect(parse_alternatives(parse_pattern(p)), 47));
         let q = syntax_heads(q, q.row_head, p.value_head);
         let r = parse_eat(q, 38);
         if parse_ate(q, r) {
@@ -158,6 +187,19 @@ fn parse_arms(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail
         } else {
             syntax_issue(q, 14)
         }
+    }
+}
+
+// `p | q => e`: alternatives share one arm body.
+
+fn parse_alternatives(
+    p: ParseCursor
+) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    let q = parse_eat(p, 68);
+    if parse_ate(p, q) {
+        parse_alternatives(parse_pattern(q))
+    } else {
+        p
     }
 }
 
@@ -258,7 +300,7 @@ fn parse_binary(
     let lhs = if k == 55 || k == 67 {
         parse_binary(parse_bump(q), 12)
     } else {
-        parse_leave(parse_postfix(parse_primary(parse_enter(q)), syntax_callee(q)), q)
+        parse_leave(parse_postfix(parse_primary(parse_enter(q))), q)
     };
     parse_leave(parse_binary_rest(lhs, min), p)
 }
@@ -294,12 +336,11 @@ fn parse_binary_rest(
 // The operator loop of a postfix expression; each operator deepens it.
 
 fn parse_postfix(
-    p: ParseCursor,
-    head: Tok
+    p: ParseCursor
 ) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     let k = parse_kind(p);
     if k == 32 || k == 36 || k == 42 || k == 43 {
-        parse_postfix_op(parse_enter(p), k, head)
+        parse_postfix_op(parse_enter(p), k)
     } else {
         p
     }
@@ -310,22 +351,19 @@ fn parse_postfix(
 
 fn parse_postfix_op(
     p: ParseCursor,
-    k: i64,
-    head: Tok
+    k: i64
 ) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     if k == 32 {
-        parse_postfix(parse_expect(parse_args(parse_bump(p)), 33), tok(70, 0, 0))
+        parse_postfix(parse_expect(parse_args(parse_bump(p)), 33))
     } else if k == 36 {
         let one = parse_nth(p, 1);
         let named_row = one.kind == 4 && parse_nth(p, 2).kind == 40;
-        let bound = (head.kind == 4 || head.kind == 22) && syntax_contains(p.value_head, head);
-        let scoped_row = syntax_contains(p.row_head, one) && !bound;
         let mode_type = mode_token(one.kind) && parse_nth(p, 2).kind == 12;
         let generic = named_row
-            || scoped_row
             || mode_type
             || starts_type_args(one)
             || explicit_row_start(one, parse_nth(p, 2))
+            || explicit_value_start(one, parse_nth(p, 2), parse_nth(p, 3))
             || bracket_member(p.cur.end);
         if generic {
             let q = parse_type_args(p);
@@ -334,16 +372,16 @@ fn parse_postfix_op(
             } else {
                 q
             };
-            parse_postfix(parse_expect(parse_args(parse_expect(q, 32)), 33), tok(70, 0, 0))
+            parse_postfix(parse_expect(parse_args(parse_expect(q, 32)), 33))
         } else if one.kind == 43 {
-            parse_postfix(parse_expect(parse_expr(parse_bump(parse_bump(p))), 37), tok(70, 0, 0))
+            parse_postfix(parse_expect(parse_expr(parse_bump(parse_bump(p))), 37))
         } else {
-            parse_postfix(parse_expect(parse_expr(parse_bump(p)), 37), tok(70, 0, 0))
+            parse_postfix(parse_expect(parse_expr(parse_bump(p)), 37))
         }
     } else if k == 42 {
-        parse_postfix(parse_lower(parse_bump(p)), tok(70, 0, 0))
+        parse_postfix(parse_lower(parse_bump(p)))
     } else if k == 43 {
-        parse_postfix(parse_bump(p), tok(70, 0, 0))
+        parse_postfix(parse_bump(p))
     } else {
         p
     }
@@ -511,6 +549,8 @@ fn parse_field_patterns(
 ) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     if parse_at_end(p, 35) {
         p
+    } else if parse_at(p, dot_dot_kind()) {
+        parse_eat(parse_bump(p), 38)
     } else {
         let q = parse_lower(p);
         let c = parse_eat(q, 40);
@@ -525,48 +565,5 @@ fn parse_field_patterns(
         } else {
             r
         }
-    }
-}
-
-// The seed erases grouping parentheses around a single expression. A bare
-// bound callee therefore stays a value in `(xs)[row]` and `((xs))[row]`.
-
-fn syntax_callee(p: ParseCursor) -> Tok eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
-    if p.cur.kind == 4 || p.cur.kind == 22 {
-        p.cur
-    } else if p.cur.kind == 32 {
-        syntax_grouped_name(syntax_sig(p.index + 1), 1)
-    } else {
-        tok(70, 0, 0)
-    }
-}
-
-fn syntax_grouped_name(
-    index: i64,
-    depth: i64
-) -> Tok eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
-    let t = syntax_tok(index);
-    if depth >= parse_max_depth() {
-        fail_tok(Diag::Limit(t.start))
-    } else if t.kind == 32 {
-        syntax_grouped_name(syntax_sig(index + 1), depth + 1)
-    } else if t.kind == 4 || t.kind == 22 {
-        syntax_grouped_close(syntax_sig(index + 1), depth, t)
-    } else {
-        tok(70, 0, 0)
-    }
-}
-
-fn syntax_grouped_close(
-    index: i64,
-    depth: i64,
-    name: Tok
-) -> Tok eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
-    if depth == 0 {
-        name
-    } else if syntax_tok(index).kind == 33 {
-        syntax_grouped_close(syntax_sig(index + 1), depth - 1, name)
-    } else {
-        tok(70, 0, 0)
     }
 }

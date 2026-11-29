@@ -1801,7 +1801,12 @@ impl<'a> Parser<'a> {
             };
             // A value built from literals and earlier members by operators
             // is folded to its literal, so every use is free and a pattern.
-            let value = match fold_member(&value, name, &known) {
+            let earlier_member = |n: &str| {
+                let member = n.strip_prefix(name)?.strip_prefix("::")?;
+                u64::try_from(*known.get(member)?).ok()
+            };
+            let value = match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, &earlier_member)
+            {
                 Some(n) => Expr {
                     kind: ExprKind::Literal(Literal::Int(i128::from(n))),
                     span: value.span.clone(),
@@ -2516,10 +2521,11 @@ impl<'a> Parser<'a> {
                             tail: Some(label),
                         }));
                     }
-                } else if self.at(K::Int) {
+                } else if self.at(K::Int) || self.explicit_value_arg() {
                     // A decimal lane count, as in `Vec[u8, 16]` (§14.3). No
                     // identifier can spell an all-digit type name.
                     self.builder.start_node(TYPE);
+                    self.eat(K::At);
                     let digits = self.bump();
                     self.builder.finish_node();
                     args.push(Type::Named(digits, vec![]));
@@ -2555,6 +2561,12 @@ impl<'a> Parser<'a> {
     fn primitive(&self) -> bool {
         vesper_core::numeric::is_scalar_name(&self.source[self.span()])
             && !matches!(&self.source[self.span()], "Unit" | "Never")
+    }
+    /// A sigilled value atom, distinct from a qualified package type.
+    fn explicit_value_arg(&self) -> bool {
+        self.at(K::At)
+            && matches!(self.nth(1), K::Int | K::Lower | K::Upper)
+            && matches!(self.nth(2), K::Comma | K::RBracket)
     }
     fn effects(&mut self) -> Effects {
         if !self.eat(K::Eff) {
@@ -3674,31 +3686,11 @@ impl<'a> Parser<'a> {
                         && self.tokens[self.pos - 1].kind == K::Upper
                         && self.bracket_member_ahead();
                     let named_row = self.nth(1) == K::Lower && self.nth(2) == K::Colon;
-                    let tiled_col_arg = match &e.kind {
-                        ExprKind::Field(_, m) => {
-                            matches!(m.as_str(), "load_tile_vec" | "col_get" | "col_set")
-                        }
-                        ExprKind::Name(n) => matches!(
-                            n.as_str(),
-                            "TiledSeq::load_tile_vec" | "TiledSeq::col_get" | "TiledSeq::col_set"
-                        ),
-                        _ => false,
-                    } && self.nth(1) == K::Lower
-                        && self.nth(2) == K::RBracket
-                        && self.nth(3) == K::LParen;
-                    let scoped_row = {
-                        let i = self.index(1);
-                        let text = &self.source[self.tokens[i].span.clone()];
-                        self.row_names.contains(text)
-                            && !matches!(&e.kind,ExprKind::Name(n) if self.bound_values.contains(n))
-                    };
                     // `Tensor::reshape[[M, N]](x)`: no index expression starts with `[`.
                     let generic = typed_member
                         || (self.nth(1) == K::Eff
                             && matches!(self.nth(2), K::Lower | K::LBracket))
                         || named_row
-                        || tiled_col_arg
-                        || scoped_row
                         || self.nth(1) == K::Upper
                         || self.nth(1) == K::LBracket
                         || (self.at_mode(1) && self.nth(2) == K::Fn)
@@ -4283,7 +4275,7 @@ impl<'a> Parser<'a> {
         }
     }
     /// The fields of a constructor pattern after its name: `(p, ..)`,
-    /// `{ f: p, f }` or none.
+    /// `{ f: p, f, .. }` or none.
     fn constructor_pattern(&mut self, name: String) -> PatternKind {
         let named = self.at(K::LBrace);
         let mut fields = vec![];
@@ -4295,6 +4287,19 @@ impl<'a> Parser<'a> {
         } else if self.eat(K::LBrace) {
             while !self.at(K::RBrace) && !self.at(K::Eof) {
                 let start = self.start();
+                if self.eat(K::DotDot) {
+                    fields.push((
+                        PATTERN_REST.into(),
+                        Pattern {
+                            integer_kind: None,
+                            float_kind: None,
+                            kind: PatternKind::Wild,
+                            span: start..self.end(),
+                        },
+                    ));
+                    self.eat(K::Comma);
+                    break;
+                }
                 let field = self.lower();
                 let p = if self.eat(K::Colon) {
                     self.pattern()
@@ -4652,22 +4657,18 @@ pub(crate) fn contextual_item_names(
     names
 }
 
-/// The value of a value enum member's initializer built from non-negative
-/// integer literals, the enum's earlier non-negative members `Name::M`
-/// (`known`) and the operators `+ - * / % & | ^ << >>`, when every step
-/// stays within `0..=u64::MAX`. Range checks against the representation
-/// stay with the checker, which sees the folded literal.
-fn fold_member(
+/// A nonnegative integer expression whose operands and intermediate results
+/// fit the specified bound, with shifts within the specified width.
+fn fold_nonnegative_integer(
     e: &Expr,
-    name: &str,
-    known: &std::collections::BTreeMap<String, i128>,
+    maximum: u64,
+    width: u32,
+    name_value: &impl Fn(&str) -> Option<u64>,
 ) -> Option<u64> {
-    let fold = |e: &Expr| fold_member(e, name, known);
-    match &e.kind {
+    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, name_value);
+    let value = match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
-        ExprKind::Name(n) => known
-            .get(n.strip_prefix(name)?.strip_prefix("::")?)
-            .and_then(|v| u64::try_from(*v).ok()),
+        ExprKind::Name(n) => name_value(n),
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -4683,13 +4684,14 @@ fn fold_member(
                 "&" => Some(a & b),
                 "|" => Some(a | b),
                 "^" => Some(a ^ b),
-                "<<" if b < 64 && (a << b) >> b == a => Some(a << b),
-                ">>" if b < 64 => Some(a >> b),
+                "<<" if b < u64::from(width) && (a << b) >> b == a => Some(a << b),
+                ">>" if b < u64::from(width) => Some(a >> b),
                 _ => None,
             }
         }
         _ => None,
-    }
+    }?;
+    (value <= maximum).then_some(value)
 }
 
 /// The integer a constant initializer spells: a literal or a negated one.
@@ -4716,13 +4718,21 @@ fn int_value(e: &Expr) -> Option<i128> {
     }
 }
 
-/// The literal value of a module constant's function, when its initializer
-/// is an integer (possibly negated) or `bool` literal: such a constant may
-/// be a match pattern. A literal past `i128::MAX` is kept as `WideInt`.
+/// The literal value of a module constant's function, for use in patterns.
+/// Includes checked nonnegative integer expressions on one-word kinds.
 pub fn const_literal(f: &Function) -> Option<Literal> {
     let body = f.body.as_ref()?;
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
+    }
+    if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(&f.result)
+        && !kind.wide()
+        && let Some(n) =
+            fold_nonnegative_integer(body, u64::try_from(kind.max()).ok()?, kind.bits(), &|_| {
+                None
+            })
+    {
+        return Some(Literal::Int(i128::from(n)));
     }
     match &body.kind {
         ExprKind::Block {
