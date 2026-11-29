@@ -1,12 +1,13 @@
 // Serialize the AST word schema as the pretty JSON emitted by Rust's HIR
 // command. The containers follow serde_json's two-space indentation.
-use self::{Ast, EffectNode, EffectsNode, list_at, list_len, lit_at, none, type_at};
+use self::{Ast, EffectNode, EffectsNode, list_at, list_len, lit_at, none, pat_at, type_at};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 
 struct Json {
     out: ChunkSeq[u8],
-    populated: ChunkSeq[u8]
+    populated: ChunkSeq[u8],
+    complete: bool
 }
 
 fn newline(inout j: Json) {
@@ -215,7 +216,165 @@ fn ty(inout j: Json, in a: Ast, id: u32) {
 }
 
 pub fn type_json(in a: Ast, id: u32) -> ChunkSeq[u8] {
-    let mut j = Json { out: ChunkSeq::new[u8](), populated: ChunkSeq::new[u8]() };
+    let mut j = Json { out: ChunkSeq::new[u8](), populated: ChunkSeq::new[u8](), complete: true };
     ty(inout j, in a, id);
     j.out
+}
+
+fn span(inout j: Json, start: u32, finish: u32) {
+    begin(inout j, 123);
+    key(inout j, in "start");
+    decimal(inout j, widen_u128(start));
+    key(inout j, in "end");
+    decimal(inout j, widen_u128(finish));
+    end(inout j, 125);
+}
+
+fn boolean(inout j: Json, value: bool) {
+    if value {
+        j.out.extend(in "true".as_bytes());
+    } else {
+        j.out.extend(in "false".as_bytes());
+    }
+}
+
+fn byte_string(inout j: Json, in a: Ast, id: u32) {
+    // The AST interns each original byte as a Unicode scalar of the same
+    // value, so UTF-8 uses at most two bytes per scalar here.
+    let (start, finish) = a.names.span(symbol_from_id(id));
+    begin(inout j, 91);
+    let mut at = start;
+    while at < finish {
+        let first = a.names.text_byte(at).unwrap_or(0);
+        at = wrapping_add(at, 1);
+        let value = if first < 128 {
+            first
+        } else {
+            let second = a.names.text_byte(at).unwrap_or(0);
+            at = wrapping_add(at, 1);
+            ((first & 3) << 6) | (second & 63)
+        };
+        next(inout j);
+        decimal(inout j, widen_u128(value));
+    }
+    end(inout j, 93);
+}
+
+fn literal(inout j: Json, in a: Ast, id: u32) {
+    let v = lit_at(in a, id);
+    begin(inout j, 123);
+    match v.kind {
+        1 | 5 => {
+            if v.kind == 1 {
+                key(inout j, in "Int");
+            } else {
+                key(inout j, in "WideInt");
+            }
+            if v.neg {
+                j.out.push(45);
+            }
+            decimal(inout j, (widen_u128(v.hi) << 64) | widen_u128(v.bits));
+        },
+        2 => {
+            // Float text requires the shortest round-trip decimal encoding.
+            // Do not return a partial document to the caller.
+            j.complete = false;
+        },
+        3 => {
+            key(inout j, in "Bool");
+            boolean(inout j, v.bits == 1);
+        },
+        6 => {
+            key(inout j, in "ByteString");
+            byte_string(inout j, in a, wrapping_u32(v.bits));
+        },
+        _ => {
+            key(inout j, in "String");
+            name(inout j, in a, wrapping_u32(v.bits));
+        },
+    };
+    end(inout j, 125);
+}
+
+fn pattern(inout j: Json, in a: Ast, id: u32) {
+    let n = pat_at(in a, id);
+    begin(inout j, 123);
+    key(inout j, in "kind");
+    if n.kind == 1 {
+        tag(inout j, in "Wild");
+    } else {
+        begin(inout j, 123);
+        match n.kind {
+            2 => {
+                key(inout j, in "Bind");
+                name(inout j, in a, n.a);
+            },
+            3 => {
+                key(inout j, in "Literal");
+                literal(inout j, in a, n.a);
+            },
+            4 => {
+                key(inout j, in "Tuple");
+                patterns(inout j, in a, n.a);
+            },
+            _ => {
+                key(inout j, in "Constructor");
+                begin(inout j, 123);
+                key(inout j, in "name");
+                name(inout j, in a, n.a);
+                key(inout j, in "fields");
+                begin(inout j, 91);
+                for i in 0..(list_len(in a, n.b) / 2) {
+                    let at = wrapping_mul(i, 2);
+                    next(inout j);
+                    begin(inout j, 91);
+                    next(inout j);
+                    name(inout j, in a, list_at(in a, n.b, at));
+                    next(inout j);
+                    pattern(inout j, in a, list_at(in a, n.b, wrapping_add(at, 1)));
+                    end(inout j, 93);
+                }
+                end(inout j, 93);
+                key(inout j, in "named");
+                boolean(inout j, n.c == 1);
+                end(inout j, 125);
+            },
+        };
+        end(inout j, 125);
+    }
+    key(inout j, in "span");
+    span(inout j, n.start, n.end);
+    if n.kind == 3 && n.b != none() {
+        let sym = symbol_from_id(n.b);
+        if a.names.symbol_eq(sym, in "f32") {
+            key(inout j, in "float_kind");
+            tag(inout j, in "F32");
+        } else if a.names.symbol_eq(sym, in "f64") {
+            key(inout j, in "float_kind");
+            tag(inout j, in "F64");
+        } else {
+            key(inout j, in "integer_kind");
+            name(inout j, in a, n.b);
+        }
+    }
+    end(inout j, 125);
+}
+
+fn patterns(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        pattern(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+pub fn pattern_json(in a: Ast, id: u32) -> Option[ChunkSeq[u8]] {
+    let mut j = Json { out: ChunkSeq::new[u8](), populated: ChunkSeq::new[u8](), complete: true };
+    pattern(inout j, in a, id);
+    if j.complete {
+        Option::Some(j.out)
+    } else {
+        Option::None
+    }
 }
