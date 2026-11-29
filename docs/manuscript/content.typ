@@ -417,7 +417,7 @@ AssociatedType ::= '[' Type 'as' UpperIdent TypeArgs? ']' '::' UpperIdent ;
 ArrayType      ::= '[' Type ';' IntLit ']' ;            (* fixed-size array [T; N] *)
 TypeArgs       ::= '[' TypeArg ( ',' TypeArg )* ','? ']' ;
 TypeArg        ::= Type | EffRow | 'eff' ( LowerIdent | '[' EffRow? ']' )
-                 | '@' RefineExpr ;
+                 | '@' ( IntLit | LowerIdent | UpperIdent ) ;
 TypeList       ::= Type ( ',' Type )* ','? ;
 PrimType       ::= 'u8' | 'u16' | 'u32' | 'u64' | 'usize' | 'u128'
                  | 'i8' | 'i16' | 'i32' | 'i64' | 'isize' | 'i128'
@@ -516,7 +516,8 @@ PatternSugar   ::= LowerIdent ( PatternHead+ SugarGroup? | SugarGroup ) ;
 PatternHead    ::= LowerIdent | Literal | '(' PatList? ')' | Path
                  ( '(' PatList? ')' | '{' FieldPatList? '}' )? ;
 PatList        ::= Pat ( ',' Pat )* ','? ;
-FieldPatList   ::= ( LowerIdent ( ':' Pat )? ) ( ',' FieldPatList )? ;
+FieldPatList   ::= '..' ','?
+                 | LowerIdent ( ':' Pat )? ( ',' FieldPatList? )? ;
 
 UpperIdent     ::= /[A-Z][A-Za-z0-9_]*/ ;
 LowerIdent     ::= /[a-z_][A-Za-z0-9_]*/ ;
@@ -618,7 +619,9 @@ With these rules every slot is chosen from at most two tokens after the head wor
 
 *Model selection scopes.* `with model ByX { ... }` selects `ByX` while type-checking its body. The expression has the body's result and effects, and subsequent statements use the surrounding model selection. A nested selection takes precedence within its body.
 
-*Type-prefixed calls and explicit effect arguments.* `ChunkSeq[u8]::with_capacity(n)` supplies the owner type arguments at the type name. Any arguments written after the member follow them, as in `Buffer[16]::make[u8](x)`. A generic call can mark a row argument explicitly with `f[eff r](x)` or `f[eff [Log | r]](x)`. Existing member-suffix and row-argument spellings remain accepted.
+*Type-prefixed calls and explicit effect arguments.* `ChunkSeq[u8]::with_capacity(n)` supplies the owner type arguments at the type name. Any arguments written after the member follow them, as in `Buffer[16]::make[u8](x)`. A generic call can mark a row argument explicitly with `f[eff r](x)` or `f[eff [Log | r]](x)`. A value argument uses `@` with an integer or a symbolic name, for example `Vec[u8, @16]` or `tiles.col_get[@weight](i)`. Existing member-suffix type arguments and labeled effect rows remain accepted. A bare lowercase index is always an index even when an effect row has that name. Use `eff r` to pass the effect row.
+
+*Named-field pattern rests.* `Packet { header, .. }` binds `header` and supplies a wildcard for each omitted field. Use `Packet { .. }` to test the constructor without naming any fields. For an owned match, a wildcard may discard a copy or affine value and is rejected for a linear field. In a borrowed match, omitted fields remain with the original value. The standalone Stage 2 driver currently requires its field ownership checks before accepting the rest form.
 
 *Script entry headers.* A standalone script file (`.ves`) may begin with a UTF-8 byte-order mark (`EF BB BF`), a single shebang at the start of the file or immediately after the mark, and a contiguous block of file-level `//!` inner doc comments. The block may contain one fenced `loom` manifest (#link(<ch-10-6>)[Section 11.6]).
 
@@ -648,13 +651,13 @@ Evaluate pattern constants before constructor resolution, with the same folding 
 
 The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
 
-A rest pattern `{ field, .. }` accounts for omitted fields under the existing borrow and discard rules. In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
+In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
 
 ==== Names, generics, macros and FFI
 
 Put compile-time constants in a scoped item table. Resolve imports through the same visibility rules as other items, fold initializer dependencies with cycle detection, and share the resulting value between patterns, array lengths and ordinary expressions. The existing compiler can import public constants through its function-based representation in supported paths. The proposed table removes that representation from name resolution. A top-level `type Name[T] = Type;` is a transparent alias with explicit generic binders, and expansion reports alias cycles.
 
-The proposed value argument spelling is `f[@n](x)`. In call position, `[` followed by an upper-case type name, a primitive type, an explicit effect row or `@` opens generic arguments. A bracket beginning with a lower-case value name opens indexing. Parenthesize a constant index when a call follows, as in `handlers[(DEFAULT)](x)`. The parser makes this decision from syntax before name resolution. Resolve traits and models in their declaring modules and make `@derive(Eq, Ord, Hash)` request synthesized instances explicitly.
+Parenthesize an uppercase constant index before a call, as in `handlers[(DEFAULT)](x)`. Resolve traits and models in their declaring modules and make `@derive(Eq, Ord, Hash)` request synthesized instances explicitly.
 
 Give hygienic `sugar` a call form for `name!(...)` and an explicit syntax-capture hole whose caller expression is evaluated at the template's use site. Keep ordinary expression holes evaluate-once. Type-check the expanded control flow, including each possible exit, and preserve call-site spans and the distinction between caller and expansion bindings. Migrate restricted expression macros to call sugar and recognize `@export(...)` and `@case(...)` as declaration attributes.
 
