@@ -970,8 +970,15 @@ fn desugarings_and_limits_match_the_rust_ast() {
     let mut cases: Vec<String> = [
         "",
         "fn",
+        "effect alias PublicRow = [Leaf, Empty, label: E[u8]]; effect alias Empty = []; effect alias Leaf = [Fail[fn(u8) -> u8 eff [E]]]; fn example[r: eff](f: fn(u8) -> u8 eff [Leaf]) eff [PublicRow | r] {}",
+        "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
+        "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
+        "fn f(x: [[X as Convert[bool]]::Output; 2], y: [N, M * K]) -> [[X as A]::Item as B]::Output { x }",
+        "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[@16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); (x)[r](); }",
+        "fn f() { let A { item: B { n, .. }, .. } = source; match source { A { .. } => x } }",
         // Constants: every use becomes a call of `const$NAME`.
         "const A: u8 = 1; const B: [u8; 2] = [A; 2]; fn f() -> u8 { A + B.0 + g(A) } fn g(x: u8) -> u8 { let A = 1; x }",
+        "const OP: u8 = (1 << 4) | (2 + 1); const BAD: u8 = (255 + 1) - 255; const SHIFT: u8 = 1 << 8; fn f(x: u8) -> u8 { match x { OP => 1, BAD => 2, SHIFT => 3, _ => 0 } }",
         "pub const N: u64 = 0x10; impl S { fn f() -> u64 { N } } trait T { fn g(); } model M: T for S { fn g() { N; } }",
         "pub enum C: u8 { A, B = 4, D, E = C::D | 1, F = C::E << 2, G = C::F - 100, H = C::G + 1, } enum N: i32 { M = -2, O, P, Q = N::O + 1 } enum Z: u8 {} enum B: bool { T = true }",
         "enum E: u64 { A = 18446744073709551615, B, C = 1 << 64, D = 2 / 0, E = (1), F = { 3 } } fn f(x: u8) -> u8 { match (x, 1) { (E::A, C::B) | (LIMIT, _) => 1, (C::B(y), N::M) => y, _ => 2 } } const LIMIT: u8 = 3;",
@@ -987,6 +994,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         // Projections, dyn and shapes.
         "fn f(x: <T as Tr[u8]>::A, y: T::B, z: dyn Show[u8], w: dyn FnMut(in u8) -> u8 eff [e], v: [M, N * K * 2, 128], u: A[u8, 16]) {}",
         "fn f(a: fn(in i64, inout u8, sink S) -> i64 eff [Io], b: fn @copy () -> (), c: fn @ () -> u8, d: fn @linear (u8)) {}",
+        "copy struct Callback { pub hot copy f: copy fn() -> u64, copy: u64 } fn id[T: copy + Ord](x: T) -> T { x } fn call() { f[linear fn()](x); }",
         // Trait bounds and their owners.
         "fn f[T: Ord + Hash, U: mod copy + Show, N: dim, e: eff](x: T) where T: Eq, (U, T): Show[u8] {}",
         "struct S[T: Ord] { x: T } enum E[T: Hash, U: Eq] { A(T), B { u: U } } effect F[T: Ord] { fn op(x: T); } trait Tr[A: Show] {}",
@@ -999,6 +1007,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "tiled(16) struct A { x: u32 } tiled(8_) struct B {} tiled(4294967296) struct C {} wire struct D { a: u8 } tiled(8) enum E {}",
         "enum E { A, B(i64, (u8, u8)), C { x: i64, y: [u8; 2] }, D(), } struct S { } struct T { x: u8, }",
         "use @a/b-c::m::{x, Y as Z}; use self::m; use super::super::m::{a, b,}; pub use self::m::f; use model M; use x::y;",
+        "use @a-b::c-d::m::{x, Y as Z}; fn path(x: @a-b::c-d::m::T) { @a-b::c-d::m::f(x); }",
         "fn f(in self, inout a: u8, sink b: S, c, d.e.{f, g.h}: T, i.{j.{k, l}, m}) {}",
         // Expressions.
         "fn f(x: u8) { match x { 0xff_u8 => -128i8, _ => 127i8, }; 7_f64; 1.0000000596046447753906250000000001f32; 340282366920938463463374607431768211455u128 }",
@@ -1006,6 +1015,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         r"const SEP: u8 = b':'; fn f(c: u8) -> u32 { match c { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' } }",
         r#"fn f() { let bytes = b"A\xFF\0"; bytes.len(); b""; }"#,
         "fn f(a: Option[u64], b: Option[u64]) { a ?? b ?? 1u64; a !? 7u8; }",
+        "fn f(inout s: Slice[u8], i: u64) -> (u8, bool) { (s[?i] ?? 0u8, s[?i +% 1] = 9u8) }",
         "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
         "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
         "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",
@@ -1013,7 +1023,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "fn f(x: u64, y: f32) -> (u64, u32) { (f64::from_bits(x).to_bits(), y.to_bits()) }",
         "fn f() { -1; - -1; -x; !x; ~x; -1.5; - 0; a = b = c; a += 1; a.b.c?.d(); S { x, y: 1 }; if S {} {}; (1,); (); (1, 2); ((1)) }",
         "fn f() { 1 + 2 * 3 - 4 / 5 % 6 << 7 >> 8 & 9 ^ 10 | 11 == 12 != 13 < 14 <= 15 > 16 >= 17 && 18 || 19 }",
-        "fn f() { f[u8](1); g[T, U](in x, inout y, sink z); Box::new[dyn Show](x); h[e: E[u8] | r, x, T | e](y); TiledSeq::col_get[c](t) }",
+        "fn f() { f[u8](1); g[T, U](in x, inout y, sink z); Box::new[dyn Show](x); h[e: E[u8] | r, x, T | e](y); TiledSeq::col_get[@c](t) }",
         "fn f[e: eff](xs: (i64, i64), e: i64) -> i64 { xs[e] } fn g[e: eff](xs: (i64, i64)) -> i64 { xs[e] } fn h[r: eff]() { x[r](1) }",
         "fn f() { |x: i64, y| x + y; || 1; |x| @copy -> i64 eff [] x; |a| @ a; |in a, inout b| eff [e] a }",
         "fn f() { handle E state s = 0 in { op() } with { return x => x, op(a, k) => k(a), } handle l: E[i64] in {} with { return _ => 0 } }",

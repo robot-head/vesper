@@ -804,10 +804,78 @@ fn equality_cannot_discard_linear_instances() {
 }
 
 #[test]
+fn named_pattern_rests_cover_omitted_fields() {
+    let source = "copy struct Inner { value: u64, ignored: u64 }
+                  copy struct Packet { header: Inner, body: u64 }
+                  fn main() -> u64 {
+                      let packet = Packet { header: Inner { value: 42, ignored: 1 }, body: 2 };
+                      let Packet { header: Inner { value, .. }, .. } = packet;
+                      match packet { Packet { .. } => value }
+                  }";
+    assert_eq!(run(source), "42");
+}
+
+#[test]
+fn named_pattern_rests_borrow_linear_fields_and_drop_affine_fields() {
+    let source = "linear struct Ticket { id: u64 }
+                  struct Packet { ticket: Ticket, note: String, value: u64 }
+                  fn read(in packet: Packet) -> u64 {
+                      match packet { Packet { value, .. } => value }
+                  }
+                  fn main() -> u64 {
+                      let packet = Packet { ticket: Ticket { id: 0 }, note: String::new(), value: 42 };
+                      let n = read(packet);
+                      let Packet { ticket, .. } = packet;
+                      let Ticket { id } = ticket;
+                      wrapping_add(n, id)
+                  }";
+    assert_eq!(run(source), "42");
+    let world = checked(source);
+    assert_eq!(
+        vesper::native::jit(&world, "main").unwrap().to_string(),
+        "42"
+    );
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        vesper::native::object_for_target(&world, "main", Some(target)).unwrap();
+    }
+}
+
+#[test]
+fn named_pattern_rests_cannot_drop_linear_fields() {
+    rejects(
+        "linear struct Ticket { id: u64 }
+         struct Packet { ticket: Ticket, value: u64 }
+         fn main() -> u64 {
+             let packet = Packet { ticket: Ticket { id: 1 }, value: 42 };
+             match packet { Packet { value, .. } => value }
+         }",
+        "E0302",
+    );
+    rejects(
+        "struct Packet { linear id: u64, value: u64 }
+         fn main() -> u64 {
+             let packet = Packet { id: 1, value: 42 };
+             match packet { Packet { value, .. } => value }
+         }",
+        "E0302",
+    );
+}
+
+#[test]
+fn type_prefixed_call_supplies_the_owner_arguments() {
+    assert_eq!(
+        run(
+            "fn main() -> u64 { let mut s = ChunkSeq[u64]::with_capacity(1); s.push(42); s[?0] ?? 0 }"
+        ),
+        "42"
+    );
+}
+
+#[test]
 fn explicit_effect_row_argument() {
     assert_eq!(
         run(
-            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle Ask in { apply[Ask](|| eff [Ask] Ask::ask()) } with { return x => x, ask(k) => k(42), } }"
+            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle Ask in { apply[eff [Ask]](|| eff [Ask] Ask::ask()) } with { return x => x, ask(k) => k(42), } }"
         ),
         "42"
     );
@@ -816,7 +884,7 @@ fn explicit_effect_row_argument() {
 fn explicit_named_effect_row_argument() {
     assert_eq!(
         run(
-            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle outer: Ask in { handle inner: Ask in { apply[outer: Ask](|| eff [outer: Ask] outer.ask()) } with { return x => x, ask(k) => k(2), } } with { return x => x, ask(k) => k(42), } }"
+            "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn main() -> i64 { handle outer: Ask in { handle inner: Ask in { apply[eff [outer: Ask]](|| eff [outer: Ask] outer.ask()) } with { return x => x, ask(k) => k(2), } } with { return x => x, ask(k) => k(42), } }"
         ),
         "42"
     );
@@ -824,7 +892,7 @@ fn explicit_named_effect_row_argument() {
 #[test]
 fn explicit_open_row_cannot_widen() {
     rejects(
-        "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn bad[r: eff]() -> i64 eff [r] { apply[r](|| eff [Ask] Ask::ask()) }",
+        "linear effect Ask { fn ask() -> i64; } fn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() } fn bad[r: eff]() -> i64 eff [r] { apply[eff r](|| eff [Ask] Ask::ask()) }",
         "E0406",
     );
 }

@@ -264,6 +264,26 @@ fn edge_cases_and_typed_errors() {
         let front_end = read_front_end();
         let cases: &[(&str, Expect)] = &[
             (
+                "effect alias PublicRow = [Leaf, Empty, label: E[u8]]; effect alias Empty = []; effect alias Leaf = [Fail[fn(u8) -> u8 eff [E]]]; fn example[r: eff](f: fn(u8) -> u8 eff [Leaf]) eff [PublicRow | r] {}",
+                Expect::Seed,
+            ),
+            (
+                "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
+                Expect::Seed,
+            ),
+            (
+                "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
+                Expect::Seed,
+            ),
+            (
+                "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[@16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); (x)[r](); }",
+                Expect::Seed,
+            ),
+            (
+                "fn f() { let A { item: B { n, .. }, .. } = source; match source { A { .. } => x } }",
+                Expect::Seed,
+            ),
+            (
                 "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
                 Expect::Seed,
             ),
@@ -311,7 +331,15 @@ fn edge_cases_and_typed_errors() {
                 "fn f(a: Option[u64], b: Option[u64]) { a ?? b ?? 1u64; a !? 7u8; }",
                 Expect::Seed,
             ),
+            (
+                "fn f(inout s: Slice[u8], i: u64) -> (u8, bool) { (s[?i] ?? 0u8, s[?i +% 1] = 9u8) }",
+                Expect::Seed,
+            ),
             ("fn f(x: u64) { while x != 0 { x -= 1; } () }", Expect::Seed),
+            (
+                "copy struct S { copy f: copy fn() -> u64 } fn g[T: copy + Ord](x: T) -> T { x }",
+                Expect::Seed,
+            ),
             (
                 "fn f(x: Option[u64]) { if let Some(x) = x { x } else { 0 } }",
                 Expect::Seed,

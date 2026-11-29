@@ -587,6 +587,21 @@ fn parser_test_corpus_matches_the_rust_parser() {
 #[test]
 fn edge_cases_and_limits_match_the_rust_parser() {
     let mut cases: Vec<String> = [
+        "effect alias PublicRow = [Leaf, Empty, label: E[u8]]; effect alias Empty = []; effect alias Leaf = [Fail[fn(u8) -> u8 eff [E]]]; fn example[r: eff](f: fn(u8) -> u8 eff [Leaf]) eff [PublicRow | r] {}",
+        "pub effect alias Private = [];",
+        // Alias errors (`effect_aliases::expand`): name order, arguments,
+        // erased array elements and handlers.
+        "effect alias A = [F[[fn() eff [A]; 0]]]; effect alias B = []; fn f() eff [B[]] {}",
+        "effect alias Z = [Y]; effect alias Y = [Z]; effect alias A = [l: B]; effect alias B = [];",
+        "effect alias A = []; fn f(x: fn() eff [A[u8]]) {}",
+        "effect alias A = []; pub fn f() eff [l: A] {} fn g(y: u8) -> fn() eff [A[u8]] {}",
+        "effect alias A = []; fn f() { handle l: A in {} with {} }",
+        "effect alias A = [| r]; effect alias A = [];",
+        "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
+        "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
+        "fn f(x: [[X as Convert[bool]]::Output; 2], y: [N, M * K]) -> [[X as A]::Item as B]::Output { x }",
+        "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[@16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); (x)[r](); }",
+        "fn f() { let A { item: B { n, .. }, .. } = source; match source { A { .. } => x } }",
         // Qualified paths, `pub use`, `super` and open intervals (#1106).
         "use super::super::m::{a, B as C, state as linear};",
         "pub use self::m::f; pub use @a/b-c::m::T; pub use super::x; pub use x::y; pub use;",
@@ -635,7 +650,7 @@ fn edge_cases_and_limits_match_the_rust_parser() {
         "fn f() { if a {} b; loop {} c; for x in 0..n {} d; match x {} e; (if a {} else {}) f }",
         "fn break() {} fn f() { break; continue; for(1); loop {} } fn continue() {} fn g(for: i64) { for }",
         "fn f[e: eff](xs: (i64, i64), e: i64) -> i64 { xs[e] } fn g[e: eff](xs: (i64, i64)) -> i64 { xs[e] }",
-        "fn f() { TiledSeq::load_tile_vec[c](x); t.col_get[c](x); t.col_set[c](); t.other[c](x) }",
+        "fn f() { TiledSeq::load_tile_vec[@c](x); t.col_get[@c](x); t.col_set[@c](); t.other[c](x) }",
         "fn f() { Box::new[dyn Show](x); f[fn() -> i64](g); f[u8](1); f[Unit](1); x[y]; x[a..b]; x[A](); x[[M]](y) }",
         // Function objects `dyn Fn(..)` (#1084) and their recovery (#1155).
         "fn f(w: dyn FnMut(in u8) -> u8 eff [e], v: dyn Fn(), u: dyn FnOnce(sink S, inout T), t: dyn Fnx(u8), s: dyn Fn[u8], r: dyn FnMut(u8 -> ) {}",
@@ -696,6 +711,8 @@ fn edge_cases_and_limits_match_the_rust_parser() {
         "fn f() { handle E in { 0 } with { return x => x } let y = 1; region r { 1 } y }",
         "fn copy(copy: u64) -> u64 { copy } fn affine() {} struct S { copy: u64, affine: u8 } fn f() { let copy = copy(1); let s = S { copy, affine: 2 }; s.copy(); copy[0]; match copy { copy => copy } g(sink copy, inout affine, sink with); for copy in 0..2 {} }",
         "copy struct P { x: u64 } pub affine enum E { A } struct H { p: P @@ copy } fn id[T: mod copy + Ord](x: fn @copy (u64) -> u64) {} fn c() { |x| @affine x; }",
+        "copy struct Callbacks { pub hot copy get: copy fn() -> u64, copy: u64 } fn check[T: copy + Ord](x: T) -> T { x } fn call() { f[linear fn()](x); }",
+        "struct F { copy x: u64 @@ copy } fn g[T: copy + mod linear](x: T, h: copy fn @affine()) {}",
         "fn f() { let in = 1; let fn = 2; let (a, mod) = (1, 2); } fn g(match: u64, struct: u8) {} fn h() { let x = s.impl; }",
     ]
     .iter()
@@ -1417,6 +1434,8 @@ fn editor_mode_matches_parse_recovery_on_edge_cases() {
     let mut cases: Vec<String> = [
         "",
         "   // only trivia\n",
+        "effect alias Local = [Fail[u64]]; fn f() eff [Local] {}",
+        "effect alias Broken = [Fail[u64]; fn f() {}",
         "fn f() { x. }",
         "fn f() { a.b.c. }",
         "fn f() { (a).b. ; self.x. ; state.y. }",

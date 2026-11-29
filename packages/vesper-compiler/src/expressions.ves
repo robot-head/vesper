@@ -31,7 +31,7 @@ fn statements(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
         } else {
             let q = expr(p);
             let s = eat(q, 39);
-            if ate(q, s) || at_word(p, 0, while_word()) {
+            if ate(q, s) || block_like(p) {
                 statements(s)
             } else {
                 q
@@ -53,6 +53,8 @@ fn expr_inner(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let k = kind(p);
     if k == 23 {
         handle_expr(p)
+    } else if k == with_kind() && scoped_model_head(nth(p, 1)) {
+        fail_p(Diag::Unsupported(3, p.cur.start))
     } else if at_region(p) {
         region_expr(p)
     } else if k == 27 {
@@ -68,11 +70,22 @@ fn expr_inner(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
         }
     } else if at_word(p, 0, while_word()) {
         condition_block(bump(p))
+    } else if at_word(p, 0, loop_word()) && nth(p, 1).kind == 34 {
+        block(bump(p))
     } else if k == 68 || k == 66 {
         closure(p)
     } else {
         binary(p, 0)
     }
+}
+
+fn with_kind() -> i64 {
+    25
+}
+
+fn scoped_model_head(token: Tok) -> bool eff [Fail[ArithOverflow]] {
+    let model_word = 0x6d6f64656c;
+    text_is(token, model_word)
 }
 
 fn return_kind() -> i64 {
@@ -85,6 +98,29 @@ fn jump_value_ends(k: i64) -> bool {
 
 fn while_word() -> i64 {
     0x7768696c65
+}
+
+fn break_word() -> i64 {
+    0x627265616b
+}
+
+fn continue_word() -> i64 {
+    0x636f6e74696e7565
+}
+
+fn loop_word() -> i64 {
+    0x6c6f6f70
+}
+
+// A statement that starts a block-like expression (`if`, `match`, `handle`,
+// `while`, `loop`) needs no `;` before the next one (manuscript `Stmt`).
+fn block_like(p: P) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
+    let k = kind(p);
+    k == 28
+        || k == 27
+        || k == 23
+        || at_word(p, 0, while_word())
+        || (at_word(p, 0, loop_word()) && nth(p, 1).kind == 34)
 }
 
 fn condition_block(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
@@ -127,7 +163,7 @@ fn arms(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if at_end(p, 35) {
         p
     } else {
-        let q = expr(expect(pattern(p), 47));
+        let q = expr(expect(alternatives(pattern(p)), 47));
         let r = eat(q, 38);
         if ate(q, r) {
             arms(r)
@@ -136,6 +172,16 @@ fn arms(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
         } else {
             fail_p(Diag::Expected(38, nth(q, 0).start))
         }
+    }
+}
+
+// `p | q => e`: alternatives share one arm body.
+fn alternatives(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
+    let q = eat(p, 68);
+    if ate(p, q) {
+        alternatives(pattern(q))
+    } else {
+        p
     }
 }
 
@@ -256,8 +302,14 @@ fn precedence(k: i64) -> i64 {
         4
     } else if k == 61 || k == 62 || k == 63 || k == 64 {
         5
-    } else if k == wrap_shl_kind() || k == wrap_shr_kind() {
+    } else if k == 68 {
         6
+    } else if k == caret_kind() {
+        7
+    } else if k == amp_kind() {
+        8
+    } else if k == shl_kind() || k == shr_kind() || k == wrap_shl_kind() || k == wrap_shr_kind() {
+        9
     } else if k == 54
         || k == 55
         || k == wrap_add_kind()
@@ -265,11 +317,11 @@ fn precedence(k: i64) -> i64 {
         || k == sat_add_kind()
         || k == sat_sub_kind()
     {
-        7
-    } else if k == 56 || k == 57 || k == 58 || k == wrap_mul_kind() || k == sat_mul_kind() {
-        8
-    } else if numeric_cast(k) {
         10
+    } else if k == 56 || k == 57 || k == 58 || k == wrap_mul_kind() || k == sat_mul_kind() {
+        11
+    } else if numeric_cast(k) {
+        13
     } else {
         0
     }
@@ -332,17 +384,59 @@ fn starts_type_args(t: Tok) -> bool eff [Fail[ArithOverflow]] {
     }
 }
 
+fn explicit_value_start(first: Tok, atom: Tok, delimiter: Tok) -> bool {
+    let at_kind = 44;
+    first.kind == at_kind
+        && (atom.kind == 3 || atom.kind == 4 || atom.kind == 6)
+        && (delimiter.kind == 37 || delimiter.kind == 38)
+}
+
+fn explicit_row_start(first: Tok, second: Tok) -> bool {
+    first.kind == effect_keyword() && (second.kind == 4 || second.kind == 36)
+}
+
+fn bracket_member(after_open: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
+    let mut depth = 1;
+    let mut pos = after_open;
+    loop {
+        let t = next_sig(pos);
+        if t.kind == 36 {
+            depth = depth + 1;
+        } else if t.kind == 37 {
+            depth = depth - 1;
+            if depth == 0 {
+                return next_sig(t.end).kind == 41;
+            }
+        } else if t.kind == 70 {
+            return false;
+        }
+        pos = t.end;
+    }
+}
+
 fn postfix_op(p: P, k: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if k == 32 {
         postfix(expect(args(bump(p)), 33))
     } else if k == 36 {
         let one = nth(p, 1);
         let named_row = one.kind == 4 && nth(p, 2).kind == 40;
-        let generic = named_row || starts_type_args(one);
+        let mode_type = mode_token(one.kind) && nth(p, 2).kind == 12;
+        let generic = named_row
+            || mode_type
+            || starts_type_args(one)
+            || explicit_row_start(one, nth(p, 2))
+            || explicit_value_start(one, nth(p, 2), nth(p, 3))
+            || bracket_member(p.cur.end);
         if generic {
-            postfix(expect(args(expect(type_args(p), 32)), 33))
-        } else if p.rows && one.kind == 4 {
-            fail_p(Diag::Unsupported(6, one.start))
+            let q = type_args(p);
+            let q = if at(q, 41) {
+                type_args(lower(bump(q)))
+            } else {
+                q
+            };
+            postfix(expect(args(expect(q, 32)), 33))
+        } else if one.kind == 43 {
+            postfix(expect(expr(bump(bump(p))), 37))
         } else {
             postfix(expect(expr(bump(p)), 37))
         }
@@ -478,6 +572,8 @@ fn pattern_list(p: P, end: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
 fn field_patterns(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if at_end(p, 35) {
         p
+    } else if at(p, dot_dot_kind()) {
+        eat(bump(p), 38)
     } else {
         let q = lower(p);
         let c = eat(q, 40);
