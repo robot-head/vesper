@@ -52,10 +52,12 @@ use super::{
 use super::blocks::{layout};
 use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT,
-    WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TERMINATOR,
-    WHY_TRAILER, WHY_VALUE_LANE, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER,
-    SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT,
-    SEQ_WHY_RECEIVER_SHIFT, seq_label_code
+    WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TEMPORARIES,
+    WHY_TERMINATOR, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS, DROP_SINK_PARAM, DROP_FAILS,
+    DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS, DROP_ARM_PATTERN,
+    TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK,
+    SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT,
+    SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -490,6 +492,10 @@ const MAX_PATTERN_DEPTH: u64 = 512;
 // `INST_INOUT_CALL`'s argument tags.
 pub const ARG_IN: u64 = 0;
 pub const ARG_INOUT: u64 = 1;
+// A struct or slice place lent `inout` (#2829): the local, the size of a
+// slice header copied for it (0 for a struct), and its path's field
+// offsets, whose address the callee takes.
+pub const ARG_PLACE: u64 = 2;
 
 // A `Bind` of the wildcard pattern binds no local.
 pub const NO_LOCAL: u64 = 18446744073709551615;
@@ -2963,6 +2969,7 @@ impl Gen {
                         if pass == PASS_INOUT
                             && !self.body_foreign_lends(widen_u64(i.dest))
                             && !self.body_seq_lends(widen_u64(i.dest))
+                            && !self.body_call_lends(widen_u64(i.dest))
                         {
                             return false;
                         }
@@ -3014,7 +3021,12 @@ impl Gen {
                 // #2751).
                 let place = res_lane == LANE_PRODUCT && self.array_field_place(i);
                 let field_pass = self.program.op(add(i.a, 2));
-                let lent_field = res_lane == LANE_PRODUCT && !place && field_pass == PASS_IN;
+                // A struct field lent `inout` to a direct call is its address
+                // too (#2829).
+                let lent_field = res_lane == LANE_PRODUCT
+                    && !place
+                    && (field_pass == PASS_IN
+                        || (field_pass == PASS_INOUT && self.body_call_lends(widen_u64(i.dest))));
                 // A struct field read by value is copied out of its place
                 // (#2811, fnptrs `pick`).
                 let copied_field = res_lane == LANE_PRODUCT && !place && field_pass == PASS_SINK;
@@ -3254,6 +3266,9 @@ impl Gen {
                         // A `fail_only` callee also takes a failure record,
                         // whose failure is raised again (#2614).
                         let fails = kind == INST_FAIL_CALL;
+                        if kind == INST_WORDS_CALL || self.body_lane(i.ty) == LANE_PRODUCT {
+                            return false;
+                        }
                         kind = INST_INOUT_CALL;
                         if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                             return false;
@@ -3352,6 +3367,7 @@ impl Gen {
                 && kind != INST_BIND_FIELDS
                 && kind != INST_BIND_FUSED
                 && kind != INST_CALL
+                && kind != INST_INOUT_CALL
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
                 && kind != INST_WRITE_FIELD
@@ -3715,6 +3731,50 @@ impl Gen {
             | (seq_label_code(in self.ctx.names, label) << SEQ_WHY_LABEL_SHIFT)
             | (n << SEQ_WHY_COUNT_SHIFT)
             | (receiver << SEQ_WHY_RECEIVER_SHIFT)
+    }
+
+    // Whether value `v` is an argument a direct call of a program function
+    // borrows `inout` (#2829): a struct or slice place, lent its address.
+    // A value nothing uses is lent to no one: the inliner substitutes the
+    // callee's `inout` parameter with the place and leaves its read dead.
+    fn body_call_lends(in self, v: u64) -> bool {
+        if self.body_value_dead(v) {
+            return true;
+        }
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
+                    continue;
+                }
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                    if self.program.op(at) == PASS_INOUT && self.program.op(inc(at)) == v {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Whether no instruction or terminator of the function uses value `v`.
+    fn body_value_dead(in self, v: u64) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            if self.array_term_uses(add(f.b0, bi), v) {
+                return false;
+            }
+            for ii in 0..row.ic {
+                if self.array_uses(add(row.i0, ii), v) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     // Whether value `v` is the receiver a string operation borrows
@@ -4188,14 +4248,14 @@ impl Gen {
             let seq = default_type(inout self.ctx.types, t);
             let elem = self.ctx.types.arg(seq, 0);
             if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
-                return false;
+                return self.drop_refused(DROP_ELEMENTS);
             }
             let mut param = false;
             for j in 0..h.params.len() {
                 if u64_at(in h.params, j) == name {
                     param = true;
                     if u64_at(in h.ppass, j) == PASS_SINK {
-                        return false;
+                        return self.drop_refused(DROP_SINK_PARAM);
                     }
                 }
             }
@@ -4207,7 +4267,7 @@ impl Gen {
             return true;
         }
         if h.fails.len() != 0 {
-            return false;
+            return self.drop_refused(DROP_FAILS);
         }
         // value id -> its defining instruction + 1
         let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -4227,34 +4287,34 @@ impl Gen {
                     || i.op == Op::Handle
                     || i.op == Op::Exit
                 {
-                    return false;
+                    return self.drop_refused(DROP_INST);
                 }
                 for k in 0..slots.len() {
                     let name = u64_at(in slots, k);
                     if i.op == Op::Write
                         && widen_u64(self.body_place_root(n32(self.program.op(i.a)))) == name
                     {
-                        return false;
+                        return self.drop_refused(DROP_WRITE);
                     }
                     if i.op == Op::Read
                         && self.program.op(i.a) == name
                         && self.program.path(self.program.op(inc(i.a))).n != 0
                     {
-                        return false;
+                        return self.drop_refused(DROP_READ_PATH);
                     }
                     if i.op == Op::Bind && self.body_binds(inc(i.a), name, 0) {
                         // A plain `let` of an owned value.
                         let value = self.program.op(i.a);
                         let def = at(in defs, value);
                         if self.program.op(inc(i.a)) != Pat::Bind || def == 0 {
-                            return false;
+                            return self.drop_refused(DROP_BIND);
                         }
                         let d = self.program.inst(wrapping_sub(def, 1));
                         if d.op == Op::Read && self.program.op(add(d.a, 2)) != PASS_SINK {
-                            return false;
+                            return self.drop_refused(DROP_BIND);
                         }
                         if self.body_scrutinee(f, value) {
-                            return false;
+                            return self.drop_refused(DROP_BIND);
                         }
                     }
                 }
@@ -4265,12 +4325,12 @@ impl Gen {
                 for a in 0..narms {
                     for k in 0..slots.len() {
                         if self.body_binds(p, u64_at(in slots, k), 0) {
-                            return false;
+                            return self.drop_refused(DROP_ARM_BINDS);
                         }
                     }
                     let end = self.body_pattern_end(p, NONE64, 0);
                     if end == NONE64 {
-                        return false;
+                        return self.drop_refused(DROP_ARM_PATTERN);
                     }
                     // the arm's target block
                     p = inc(end);
@@ -4278,6 +4338,18 @@ impl Gen {
             }
         }
         true
+    }
+
+    // Refuses the drop slots for `detail` (a `DROP_*` reason): false.
+    fn drop_refused(inout self, detail: u64) -> bool {
+        self.why = why_of(WHY_DROP_SLOTS, detail);
+        false
+    }
+
+    // Refuses the temporaries for `detail` (a `TEMP_*` reason): false.
+    fn temp_refused(inout self, detail: u64) -> bool {
+        self.why = why_of(WHY_TEMPORARIES, detail);
+        false
     }
 
     // The temporaries function `fi` drops (`fip::temporary_drops` of its
@@ -4296,18 +4368,21 @@ impl Gen {
             let (bi, ii, v) = self.enums.temporary(fi, k);
             let index = self.body_value(in h, v);
             if index == NONE64 {
-                return false;
+                return self.temp_refused(TEMP_NO_VALUE);
             }
             let t = n32(u64_at(in h.vty, index));
             if !type_needs_drop(inout self.ctx, t) {
                 continue;
             }
-            if ii == AT_ENTRY || !self.body_seq_type(t) {
-                return false;
+            if ii == AT_ENTRY {
+                return self.temp_refused(TEMP_AT_ENTRY);
+            }
+            if !self.body_seq_type(t) {
+                return self.temp_refused(TEMP_NOT_SEQ);
             }
             let seq = default_type(inout self.ctx.types, t);
             if !self.body_register(self.ctx.types.arg(seq, 0)) {
-                return false;
+                return self.temp_refused(TEMP_ELEMENTS);
             }
             let row = self.program.block(add(f.b0, bi));
             if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
@@ -4760,15 +4835,47 @@ impl Gen {
             } else if pass == PASS_INOUT {
                 let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
                 let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
-                if root == 0 || path.n != 0 {
+                if root == 0 {
                     return false;
                 }
                 let l = self.body_local(in h, wrapping_sub(root, 1));
                 if l == NONE64 {
                     return false;
                 }
-                let lane = self.body_lane(self.body_local_type(in h, l));
-                if lane == 0 || lane == LANE_PRODUCT {
+                let local_ty = self.body_local_type(in h, l);
+                let lane = self.body_lane(local_ty);
+                if lane == LANE_PRODUCT {
+                    // A struct or slice place lent its address (#2829):
+                    // `Codegen::address` of the place again.
+                    let path_id = self.program.op(add(at, CALL_ARG_PATH_OFFSET));
+                    let mut fields: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    for s in 0..path.n {
+                        fields.push(widen_u64(self.program.path_name(path_id, s)));
+                    }
+                    let mut offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    if path.n != 0
+                        && self.body_field_offsets(local_ty, in fields, inout offs) == NONE32
+                    {
+                        return false;
+                    }
+                    // A slice view passes a fresh copy of its header
+                    // (`call_function_into`'s `expr` of the local).
+                    let copied = if self.body_is_slice(local_ty) {
+                        self.body_product_size(local_ty)
+                    } else {
+                        0
+                    };
+                    if self.body_is_slice(local_ty) && (path.n != 0 || copied % WORD_BYTES != 0) {
+                        return false;
+                    }
+                    extra.push(ARG_PLACE);
+                    extra.push(l);
+                    extra.push(copied);
+                    extra.push(offs.len());
+                    extra.extend(in offs.as_slice());
+                    continue;
+                }
+                if path.n != 0 || lane == 0 {
                     return false;
                 }
                 extra.push(ARG_INOUT);
@@ -5019,7 +5126,6 @@ impl Gen {
         let mut graph_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if !self.body_drop_slots(f, in h, inout slots) {
-            self.why = why_of(WHY_DROP_SLOTS, 0);
             return;
         }
         self.drops = slots;
