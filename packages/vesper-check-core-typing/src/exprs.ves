@@ -28,12 +28,12 @@ use self::relations::{
     compatible, infer, item, join_types, lit_of, mk_lit, refine_annotation, unresolved
 };
 use self::patterns::{Pats, arms_cover, irrefutable, pats_new};
-use self::floats::{float_call, retype_float_literal};
+use self::floats::{float_call, float_widen_expr, retype_float_literal};
 use self::methods::{
     inherent_index, is_qualified, is_str, is_string, peek_type, receiver_type, seq_method, seq_new,
     view_place, index_expr, string_comparison, string_literal, string_method, text_operand,
-    conversion_call, conversion_of, is_conversion, element_view_scrutinee, seq_finish,
-    is_seq_or_slice, seq_elem
+    conversion_call, conversion_expr, conversion_of, is_conversion, element_view_scrutinee,
+    seq_finish, is_seq_or_slice, seq_elem
 };
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
@@ -223,6 +223,7 @@ const EXTRA_ROW_WIDTH: u64 = 3;
 const U_NOT: u32 = 1;
 const U_NEG: u32 = 2;
 const U_COMPLEMENT: u32 = 3;
+const U_CONVERT: u32 = 4;
 
 // Binary operator codes.
 const B_ADD: u32 = 1;
@@ -247,6 +248,8 @@ const B_WRAP_ADD: u32 = 19;
 const B_WRAP_MUL: u32 = 21;
 const B_WRAP_SHL: u32 = 22;
 const B_WRAP_SHR: u32 = 23;
+const B_SAT_ADD: u32 = 24;
+const B_SAT_MUL: u32 = 26;
 
 // One expression. Lists index the checker's tables (`kids`, `field_names`,
 // `stmts`, `targs`, `args`, `arms`), by kind:
@@ -976,6 +979,9 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         ex.x = read_expr(inout reader, in bytes, inout ck);
     } else if kind == E_UNARY {
         ex.y = n32(reader.word(in bytes));
+        if ex.y == U_CONVERT {
+            ex.z = sym(in ck.ctx, reader.word(in bytes));
+        }
         ex.x = read_expr(inout reader, in bytes, inout ck);
     } else if kind == E_BINARY {
         ex.y = n32(reader.word(in bytes));
@@ -2867,6 +2873,14 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
 }
 
 fn unary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+    if ex.y == U_CONVERT {
+        let conv = conversion_of(in ck, ex.z);
+        return if is_conversion(conv) {
+            conversion_expr(inout ck, ex, conv, ex.z, ex.x)
+        } else {
+            float_widen_expr(inout ck, ex.z, ex.x)
+        };
+    }
     let raw_ty = expr_expected(inout ck, ex.x, expected);
     let operand_ty = default_type(inout ck.ctx.types, raw_ty);
     let known = ck.ctx.world.k;
@@ -2968,15 +2982,16 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if op == B_SHL || op == B_SHR || op == B_WRAP_SHL || op == B_WRAP_SHR {
         return shift_expr(inout ck, ex, expected);
     }
-    let wrapping = op >= B_WRAP_ADD && op <= B_WRAP_MUL;
-    let integer_only = wrapping || (op >= B_BIT_AND && op <= B_BIT_XOR);
+    let total_arithmetic = (op >= B_WRAP_ADD && op <= B_WRAP_MUL)
+        || (op >= B_SAT_ADD && op <= B_SAT_MUL);
+    let integer_only = total_arithmetic || (op >= B_BIT_AND && op <= B_BIT_XOR);
     let arithmetic = integer_only || (op >= B_ADD && op <= B_REM);
     let logic = op == B_AND || op == B_OR;
     let goal = if logic {
         named(inout ck, known.bool_)
-    } else if wrapping && integer_named(in ck, expected) {
+    } else if total_arithmetic && integer_named(in ck, expected) {
         expected
-    } else if !wrapping && arithmetic && numeric(in ck, expected) && expected != hole {
+    } else if !total_arithmetic && arithmetic && numeric(in ck, expected) && expected != hole {
         expected
     } else {
         hole
@@ -3656,10 +3671,8 @@ fn latent_label(inout ck: Ck, in origin: ChunkSeq[u8], effect: u32) -> u32 {
     inc32w(ck.ctx.names.intern(in text.as_slice()))
 }
 
-// `e?` (`ExprKind::Try`): on `Result[T, E]` it is `T` (it performs
-// `Fail[E]`, whose capability this checker does not resolve), `Unit` when
-// nothing gives `T`; on `Option[T]` it is `T` in a function returning
-// `Option` (`try_option`).
+// `e?` unwraps `Result[T, E]`, dispatching the error through a compatible
+// `Fail[E]` capability or an early return. `Option[T]` uses `try_option`.
 fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let result_sym = ck.ctx.names.intern(in RESULT_NAME.as_bytes());
@@ -3689,12 +3702,55 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         );
         return hole;
     }
-    if ck.frames.len() != 0 || handler_observing(in ck) {
-        let mut fail_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        fail_args.push(ck.ctx.types.arg(ty, 1));
-        require_named(inout ck, FAIL_NAME, in fail_args);
-    }
+    let error_ty = ck.ctx.types.arg(ty, 1);
     let ok = ck.ctx.types.arg(ty, 0);
+    let ret_ty = ck.fn_result;
+    let ret = ck.ctx.types.node(ret_ty);
+    let ret_err = if ret.kind == TyKind::Named && ret.name == result_sym && ret.n == 2 {
+        ck.ctx.types.arg(ret_ty, 1)
+    } else {
+        NONE32
+    };
+    let request_at = n32(ck.inst_args.len());
+    ck.inst_args.push(error_ty);
+    let fail = Inst {
+        name: ck.ctx.names.intern(in FAIL_NAME.as_bytes()),
+        label: 0,
+        arg_start: request_at,
+        arg_count: 1
+    };
+    let capability_index = active_cap(inout ck, fail);
+    let known = ck.ctx.world.k;
+    let provides_fail = if capability_index == NONE64 {
+        false
+    } else {
+        let cap = cap_at(in ck, capability_index);
+        cap.arg_count == 1
+            && compatible(
+                in ck.ctx.types,
+                known,
+                u32_at(in ck.inst_args, w(cap.arg_start)),
+                error_ty
+            )
+    };
+    let returns_error = !provides_fail
+        && ret_err != NONE32
+        && compatible(in ck.ctx.types, known, ret_err, error_ty);
+    if returns_error {
+        if ck.no_return != 0 {
+            ck.skip = true;
+            return hole;
+        }
+        if error_ty == hole && ret_err != hole {
+            let mut args = ChunkSeq::new[u32]();
+            args.push(if ok == hole { ck.ctx.types.unit } else { ok });
+            args.push(ret_err);
+            let resolved = ck.ctx.types.named(result_sym, in args);
+            constrain_literals(inout ck, ex.x, resolved);
+        }
+    } else if ck.frames.len() != 0 || handler_observing(in ck) {
+        require_effect(inout ck, fail);
+    }
     if ok != hole {
         return ok;
     }
@@ -3702,7 +3758,13 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let unit = ck.ctx.types.unit;
     let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
     targs.push(unit);
-    targs.push(ck.ctx.types.arg(ty, 1));
+    targs.push(
+        if returns_error && error_ty == hole {
+            ret_err
+        } else {
+            error_ty
+        }
+    );
     let constrained = ck.ctx.types.named(result_sym, in targs);
     constrain_literals(inout ck, ex.x, constrained);
     unit

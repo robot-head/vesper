@@ -1298,6 +1298,7 @@ const CONV_NONE: u8 = 0;
 const CONV_WIDEN: u8 = 1;
 const CONV_NARROW: u8 = 2;
 const CONV_WRAPPING: u8 = 3;
+const CONV_SATURATING: u8 = 4;
 
 // A conversion intrinsic: its family (CONV_NONE for none) and target kind symbol.
 pub copy struct Conv {
@@ -1310,6 +1311,8 @@ fn conv_prefix(family: u8) -> Str {
         "widen_"
     } else if family == CONV_NARROW {
         "narrow_"
+    } else if family == CONV_SATURATING {
+        "saturating$"
     } else {
         "wrapping_"
     }
@@ -1340,7 +1343,11 @@ pub fn conversion_of(in ck: Ck, name: u32) -> Conv {
     if narrow.family != CONV_NONE {
         return narrow;
     }
-    conv_in(in ck, name, CONV_WRAPPING, in kinds)
+    let wrapping = conv_in(in ck, name, CONV_WRAPPING, in kinds);
+    if wrapping.family != CONV_NONE {
+        return wrapping;
+    }
+    conv_in(in ck, name, CONV_SATURATING, in kinds)
 }
 
 fn conv_in(in ck: Ck, name: u32, family: u8, in kinds: ChunkSeq[u32]) -> Conv {
@@ -1376,9 +1383,6 @@ fn widens_to(in ck: Ck, from: u32, to: u32) -> bool {
 // `Checker::conversion_call`: one integer operand converted to `conv.to`.
 // A float operand is `float_to_integer`'s.
 pub fn conversion_call(inout ck: Ck, ex: Ex, conv: Conv) -> u32 {
-    let hole = ck.ctx.types.infer;
-    let known = ck.ctx.world.k;
-    let to_ty = named(inout ck, conv.to);
     // `by_value_operands`.
     if ex.m != 0 || ex.n != 1 {
         fail(
@@ -1407,11 +1411,17 @@ pub fn conversion_call(inout ck: Ck, ex: Ex, conv: Conv) -> u32 {
         }
     }
     if ex.n == 0 {
-        return to_ty;
+        return named(inout ck, conv.to);
     }
-    let arg = actual_arg(in ck, ex, 0);
-    let arg_ex = ck.ex(arg.expr);
-    let raw = expr(inout ck, arg.expr);
+    conversion_expr(inout ck, ex, conv, ck.ex(ex.x).x, actual_arg(in ck, ex, 0).expr)
+}
+
+pub fn conversion_expr(inout ck: Ck, ex: Ex, conv: Conv, name: u32, operand: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let known = ck.ctx.world.k;
+    let to_ty = named(inout ck, conv.to);
+    let arg_ex = ck.ex(operand);
+    let raw = expr(inout ck, operand);
     if ck.skip {
         return hole;
     }
@@ -1423,25 +1433,32 @@ pub fn conversion_call(inout ck: Ck, ex: Ex, conv: Conv) -> u32 {
             default_of(known, value)
         };
         let settled_ty = named(inout ck, settled);
-        record(inout ck, arg.expr, settled_ty);
+        record(inout ck, operand, settled_ty);
         settled_ty
     } else {
         raw
     };
     // A conversion accepts any kind: it does not type an open literal
     // binding.
-    literal_unconstrained(inout ck, arg.expr);
+    literal_unconstrained(inout ck, operand);
     let node = ck.ctx.types.node(ty);
     if node.kind == TyKind::Named && (node.name == known.f64_ || node.name == known.f32_) {
-        float_to_integer(inout ck, ex, conv.family == CONV_NARROW, conv.to, arg.expr);
+        float_to_integer(
+            inout ck,
+            ex,
+            conv.family == CONV_NARROW,
+            conv.family == CONV_SATURATING,
+            conv.to,
+            operand
+        );
         return to_ty;
     }
     if node.kind != TyKind::Named || !known.is_integer(node.name) {
         if ty != hole {
             fail(
                 inout ck,
-                "E0200 '$e' requires an integer operand, found $t",
-                w(ex.x),
+                "E0200 '$n' requires an integer operand, found $t",
+                w(name),
                 w(ty),
                 0,
                 arg_ex.start,

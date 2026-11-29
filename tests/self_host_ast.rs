@@ -998,8 +998,11 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "use @a/b-c::m::{x, Y as Z}; use self::m; use super::super::m::{a, b,}; pub use self::m::f; use model M; use x::y;",
         "fn f(in self, inout a: u8, sink b: S, c, d.e.{f, g.h}: T, i.{j.{k, l}, m}) {}",
         // Expressions.
+        r"const SEP: u8 = b':'; fn f(c: u8) -> u32 { match c { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' } }",
         "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
+        "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
         "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",
+        "fn f(x: i64) -> u16 { -x as% u8 :> u16 +% 3 as? u16 as| u16 }",
         "fn f() { -1; - -1; -x; !x; ~x; -1.5; - 0; a = b = c; a += 1; a.b.c?.d(); S { x, y: 1 }; if S {} {}; (1,); (); (1, 2); ((1)) }",
         "fn f() { 1 + 2 * 3 - 4 / 5 % 6 << 7 >> 8 & 9 ^ 10 | 11 == 12 != 13 < 14 <= 15 > 16 >= 17 && 18 || 19 }",
         "fn f() { f[u8](1); g[T, U](in x, inout y, sink z); Box::new[dyn Show](x); h[e: E[u8] | r, x, T | e](y); TiledSeq::col_get[c](t) }",
@@ -1181,6 +1184,8 @@ fn pattern_conditions_match_rust_parse() {
     for source in [
         "fn f() { if let Some(x) = a { x } else if let Some(y) = b { y } else { 1 } }",
         "fn f() { if let Some(x) = a { x; } while let Some(x) = next() { use_x(x); } }",
+        "fn f(a: Option[u64]) -> u64 { let mut Some(x): Option[u64] = a else { return 0; }; x }",
+        "fn f(a: Option[u64]) -> u64 { let Some(x): _ = a else { return 0; }; x }",
     ] {
         assert_eq!(compare(source), None);
     }
