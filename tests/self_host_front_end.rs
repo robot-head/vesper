@@ -276,7 +276,11 @@ fn edge_cases_and_typed_errors() {
                 Expect::Seed,
             ),
             (
-                "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); }",
+                "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[@16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); (x)[r](); }",
+                Expect::Seed,
+            ),
+            (
+                "fn f() { let A { item: B { n, .. }, .. } = source; match source { A { .. } => x } }",
                 Expect::Seed,
             ),
             (
