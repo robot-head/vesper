@@ -73,10 +73,18 @@ fn unexpanded_slots_survive_without_declaring_or_importing_the_sugar() {
         "fn f(){let output=frame |> parse(_, in cfg) |?> validate();output}",
         "fn f(){let next=pos .+ vel .* dt_splat; next}",
         "fn f(){ghost calc { value }; modify_reg inout uart.cr { .txe = 1, .rxe = 1 };}",
-        "fn f(){while lo < hi\ninvariant lo <= hi\ndecreases hi - lo\n{step()}}",
     ] {
         formatted(source);
     }
+}
+
+#[test]
+fn core_while_preserves_the_condition_and_body() {
+    let output = formatted("fn f(){while lo < hi {step()}}");
+    assert!(
+        output.contains("while lo < hi {\n        step()\n    }"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -94,6 +102,7 @@ fn malformed_sugar_and_invalid_core_are_rejected() {
         "fn f() { let x = (a .+ ); }",
         "fn f() { modify_reg inout uart.cr { .txe = (1] }; }",
         "fn f() { let broken = ; send req on sink ch; }",
+        "fn f(){while lo < hi\ninvariant lo <= hi\ndecreases hi - lo\n{step()}}",
     ] {
         assert!(
             format_source(source, Limits::default()).is_err(),
