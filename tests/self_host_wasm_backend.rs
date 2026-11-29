@@ -324,7 +324,7 @@ pub struct Tally {
 /// Every case under every configuration: Rust `compile` against the port.
 pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
-    check_default_handlers(&f);
+    check_handlers(&f);
     check_clock(&f);
     check_stdout(&f);
     check_trace(&f);
@@ -458,7 +458,7 @@ fn port_matches_rust() {
     assert!(t.diffs.is_empty(), "{} differences", t.diffs.len());
 }
 
-fn check_default_handlers(port: &Entry) {
+fn check_handlers(port: &Entry) {
     const ABORT: &str = "
         effect Stop { fn stop() -> Never; }
         fn main() -> i64 {
@@ -466,12 +466,21 @@ fn check_default_handlers(port: &Entry) {
             with { return value => value, stop(resume) => 7, }
         }
     ";
-    let options = WasmOptions::default();
-    for (src, stack_switching) in [
-        (ABORT, false),
-        (include_str!("../examples/counter.ves"), false),
-        (include_str!("../examples/resumptions.ves"), true),
+    const RESUMPTIONS: &str = include_str!("../examples/resumptions.ves");
+    for (src, effects, stack_switching) in [
+        (ABORT, EffectLowering::StackSwitching, false),
+        (
+            include_str!("../examples/counter.ves"),
+            EffectLowering::StackSwitching,
+            false,
+        ),
+        (RESUMPTIONS, EffectLowering::StackSwitching, true),
+        (RESUMPTIONS, EffectLowering::Portable, false),
     ] {
+        let options = WasmOptions {
+            effects,
+            ..WasmOptions::default()
+        };
         let parsed = vesper::parser::parse(src);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let checked = vesper::check::check(&parsed.module);

@@ -6,7 +6,7 @@ use @vesper/check-data::types::{TyKind};
 use self::enc::{Code, ValTy, code_new, vt, vt_ref};
 use self::err::{WErr, werr};
 use self::ir::{pattern_end};
-use self::lower::{L, body_each, i64s};
+use self::lower::{HFns, L, body_each, i64s};
 use self::module::{Builder};
 use self::plan::{HClause, Plan};
 
@@ -23,6 +23,13 @@ const NONE64: u64 = 18446744073709551615;
 const K_INVALID: u8 = 3;
 const M_ABORT: u8 = 0;
 const M_STACK_SWITCHING: u8 = 2;
+const M_CPS: u8 = 3;
+const OP_I32_EQZ: u8 = 69;
+const OP_I64_EQZ: u8 = 80;
+const CPS_HIDDEN_PARAMS: u64 = 3;
+const CPS_ABORT_RESULT: i64 = -1;
+const RECORD_NEXT: u64 = 0;
+const RECORD_OP: u64 = 16;
 const OP_BLOCK: u8 = 2;
 const OP_LOOP: u8 = 3;
 const OP_I64_NE: u8 = 82;
@@ -325,6 +332,8 @@ impl L {
                 code.global_set(self.abort);
                 code.i64_const(0);
                 code.op(OP_RETURN);
+            } else if clause.mode == M_CPS {
+                self.dispatch_cps(inout code, inout locals, nparams, i, clause);
             } else if clause.mode == M_STACK_SWITCHING {
                 self.save_env(inout code, env_save);
                 code.get(frame);
@@ -359,6 +368,19 @@ impl L {
         let nparams: u32 = 1;
         let mut locals = i64s(self.arity);
         let mut code = code_new();
+        if handler_row.cps {
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(F_ABORT_OP);
+            code.i64_const(CPS_ABORT_RESULT);
+            code.op(OP_I64_EQ);
+            code.open(OP_IF);
+            code.get(frame);
+            code.op(OP_I32_WRAP_I64);
+            code.load(F_ARGS);
+            code.op(OP_RETURN);
+            code.op(OP_END);
+        }
         for j in 0..self.arity {
             code.get(frame);
             code.op(OP_I32_WRAP_I64);
@@ -538,4 +560,152 @@ impl L {
         code.op(OP_END);
         self.builder.define(self.hfn(id).fx_op, in body_each(in locals, in code));
     }
+    fn dispatch_cps(
+        inout self,
+        inout code: Code,
+        inout locals: ChunkSeq[ValTy],
+        nparams: u32,
+        id: u64,
+        clause: HClause
+    ) eff [Fail[WErr]] {
+        let frame: u32 = 0;
+        let result = wrapping_add(nparams, wrapping_u32(locals.len()));
+        let record = wrapping_add(result, 1);
+        let zero = wrapping_add(record, 1);
+        for _ in 0..CPS_HIDDEN_PARAMS {
+            locals.push(vt(VT_I64));
+        }
+        self.save_env(inout code, nparams);
+        self.restore_env_frame(inout code, frame, id);
+        let mut hidden = ChunkSeq::new[u32]();
+        hidden.push(frame);
+        hidden.push(zero);
+        hidden.push(zero);
+        self.call_clause(
+            inout code,
+            inout locals,
+            nparams,
+            id,
+            clause,
+            frame,
+            wrapping_u32(DISPATCH_HEAD),
+            in hidden
+        );
+        code.set(result);
+        self.restore_env_locals(inout code, nparams);
+
+        let pending = self.hfn(id).pending_offset;
+        code.global_get(self.cps);
+        code.op(OP_I64_EQZ);
+        code.op(OP_I32_EQZ);
+        code.open(OP_IF);
+        code.global_get(self.cps);
+        code.set(record);
+        code.i64_const(0);
+        code.global_set(self.cps);
+        code.get(record);
+        code.op(OP_I32_WRAP_I64);
+        code.get(frame);
+        code.op(OP_I32_WRAP_I64);
+        code.load(pending);
+        code.store(RECORD_NEXT);
+        code.get(frame);
+        code.op(OP_I32_WRAP_I64);
+        code.get(record);
+        code.store(pending);
+        code.get(result);
+        code.op(OP_RETURN);
+        code.op(OP_END);
+
+        code.global_get(self.abort);
+        code.op(OP_I64_EQZ);
+        code.op(OP_I32_EQZ);
+        code.open(OP_IF);
+        code.i64_const(0);
+        code.op(OP_RETURN);
+        code.op(OP_END);
+
+        code.get(frame);
+        code.op(OP_I32_WRAP_I64);
+        code.i64_const(CPS_ABORT_RESULT);
+        code.store(F_ABORT_OP);
+        code.get(frame);
+        code.op(OP_I32_WRAP_I64);
+        code.get(result);
+        code.store(F_ARGS);
+        code.get(frame);
+        code.global_set(self.abort);
+        code.i64_const(0);
+        code.op(OP_RETURN);
+    }
+
+    pub fn define_cps_resume(inout self, id: u64) {
+        let handler = self.plan.handler(id);
+        let frame: u32 = 0;
+        let record: u32 = 1;
+        let result: u32 = 2;
+        let mut code = code_new();
+        for j in 0..handler.clause_count {
+            let clause = self.plan.clause(add(handler.clause_start, j));
+            if clause.mode != M_CPS {
+                continue;
+            }
+            code.get(record);
+            code.op(OP_I32_WRAP_I64);
+            code.load(RECORD_OP);
+            code.u64_const(clause.op);
+            code.op(OP_I64_EQ);
+            code.open(OP_IF);
+            let params = self.signature(self.inst_of(clause.function));
+            for _ in CPS_HIDDEN_PARAMS..params {
+                code.i64_const(0);
+            }
+            code.get(frame);
+            code.get(record);
+            code.get(result);
+            code.call(self.func_of(clause.function));
+            code.op(OP_RETURN);
+            code.op(OP_END);
+        }
+        code.op(OP_UNREACHABLE);
+        code.op(OP_END);
+        self.builder.define(self.hfn(id).cps_resume, in body_each(in i64s(0), in code));
+    }
+}
+
+// Run the pending suffixes from the innermost suspension outward.
+pub fn emit_pending_resumes(
+    inout code: Code,
+    abort: u32,
+    frame: u32,
+    result: u32,
+    record: u32,
+    fns: HFns
+) {
+    code.open(OP_BLOCK);
+    code.open(OP_LOOP);
+    code.global_get(abort);
+    code.op(OP_I64_EQZ);
+    code.op(OP_I32_EQZ);
+    code.br_if(1);
+    code.get(frame);
+    code.op(OP_I32_WRAP_I64);
+    code.load(fns.pending_offset);
+    code.tee(record);
+    code.op(OP_I64_EQZ);
+    code.br_if(1);
+    code.get(frame);
+    code.op(OP_I32_WRAP_I64);
+    code.get(record);
+    code.op(OP_I32_WRAP_I64);
+    code.load(RECORD_NEXT);
+    code.store(fns.pending_offset);
+    code.get(frame);
+    code.get(record);
+    code.get(result);
+    code.call(fns.cps_resume);
+    code.set(result);
+    code.br(0);
+    code.op(OP_END);
+    code.op(OP_END);
 }

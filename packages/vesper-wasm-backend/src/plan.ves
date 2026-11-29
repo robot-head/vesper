@@ -65,11 +65,12 @@ pub const SC_I8: u8 = 11;
 // An `f32`: its binary32 bits in the low half of a word (src/floats.ves).
 pub const SC_F32: u8 = 12;
 
-// Clause modes (`analysis::HandlerMode`). Non-tail resumptions use WasmFX;
-// the portable backend still needs CPS lowering.
+// Clause modes (`analysis::HandlerMode`). Non-tail resumptions use WasmFX
+// or portable continuation-passing style (CPS).
 pub const M_ABORT: u8 = 0;
 pub const M_TAIL: u8 = 1;
 pub const M_STACK_SWITCHING: u8 = 2;
+pub const M_CPS: u8 = 3;
 
 // Roles (`analysis::Role`).
 pub const R_ORDINARY: u8 = 0;
@@ -1761,6 +1762,7 @@ pub copy struct HClause {
 // One `handle` expression (`analysis::Handler`).
 pub copy struct Handler {
     stack_switching: bool,
+    cps: bool,
     // the instance containing it and the instruction's value
     site: u32,
     dest: u64,
@@ -1808,6 +1810,7 @@ fn clause0() -> HClause {
 fn handler0() -> Handler {
     Handler {
         stack_switching: false,
+        cps: false,
         site: 0,
         dest: 0,
         label: NONE32,
@@ -1990,6 +1993,7 @@ fn handler(
     let outer_vars = vars.vars();
     let mut hop_pos = fact.hop_start;
     let mut stack_switching = false;
+    let mut cps = false;
     let label_word = hop(in ctx, hop_pos);
     let label = if label_word == 0 {
         NONE32
@@ -2107,7 +2111,7 @@ fn handler(
         }
         let caps = captures_h(in ctx, free_at, clause_nfree, aliases_at, n_aliases, outer);
         check_prefix(in ctx, wrapping_sub(clause_found, 1), in caps);
-        let mode = clause_mode(in ctx, wrapping_sub(clause_found, 1), resume);
+        let mut mode = clause_mode(in ctx, wrapping_sub(clause_found, 1), resume);
         // An `inout` operation argument is a cell copied back when the
         // operation returns: only a clause that resumes in tail position
         // makes all its writes before that.
@@ -2126,10 +2130,12 @@ fn handler(
             }
         }
         if mode == M_STACK_SWITCHING {
-            if !ctx.facts.stack_switching {
-                Fail::raise(werr(K_NOT_PORTED, 0, 54));
+            if ctx.facts.stack_switching {
+                stack_switching = true;
+            } else {
+                cps = true;
+                mode = M_CPS;
             }
-            stack_switching = true;
         }
         let cap_start = p_hw.len();
         for i in 0..caps.len() {
@@ -2176,6 +2182,7 @@ fn handler(
     let ret = instance_name(inout ctx, ret_fn, in vars);
     Handler {
         stack_switching: stack_switching,
+        cps: cps,
         site: site,
         dest: dest,
         label: label,
@@ -2250,7 +2257,7 @@ pub fn inst_operands(in ctx: Cx, op: u8, args_at: u64) -> ChunkSeq[u64] {
     out
 }
 
-fn contains64(in set: ChunkSeq[u64], value: u64) -> bool {
+pub fn contains64(in set: ChunkSeq[u64], value: u64) -> bool {
     for i in 0..set.len() {
         if u64_at(in set, i) == value {
             return true;

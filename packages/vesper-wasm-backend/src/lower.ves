@@ -9,7 +9,8 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{Code, ValTy, code_new, function_bytes, vt};
-use self::handlers::{FxTypes, fx_types};
+use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
+use self::handlers::{FxTypes, emit_pending_resumes, fx_types};
 use self::err::{WErr, werr, werr_syms};
 use self::ir::{FnInfo, pattern_end};
 use self::module::{Builder, builder_new};
@@ -123,6 +124,7 @@ const K_UNSUPPORTED: u8 = 0;
 const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
 const K_INVALID: u8 = 3;
+const K_NOT_PORTED: u8 = 5;
 const U_FUNCTION_VALUE: u8 = 0;
 const U_STRING: u8 = 1;
 const U_INDEX: u8 = 3;
@@ -159,6 +161,8 @@ const R_OP_CLAUSE: u8 = 3;
 // clause modes (plan.ves)
 const M_TAIL: u8 = 1;
 const M_STACK_SWITCHING: u8 = 2;
+const M_CPS: u8 = 3;
+const CPS_HIDDEN_PARAMS: u64 = 3;
 // `Op::Seq` operations `seq_code` knows (#1506): the index of the
 // operation's `Debug` text in `L::seq_code`, from 1; Wide variants from
 // SQ_WIDE (see `wide_bytes`).
@@ -264,6 +268,7 @@ pub struct Em {
     clause_handler: u64,
     frame: u32,
     continuation: u32,
+    cps: CpsEmit,
 }
 
 // The functions and frame layout of one handler (`HandlerFns`).
@@ -275,6 +280,7 @@ pub copy struct HFns {
     body_entry: u32,
     run: u32,
     fx_op: u32,
+    cps_resume: u32,
     frame_size: u64,
     pending_offset: u64,
     env_offset: u64,
@@ -313,6 +319,7 @@ fn em_new(inst: Inst, info: FnInfo) -> Em {
         resume_reads: ChunkSeq::new[u64](),
         clause_handler: NONE64,
         continuation: NONE32,
+        cps: cps_emit_new(),
         frame: NONE32,
     }
 }
@@ -353,6 +360,7 @@ pub struct L {
     alloc: u32,
     dispatch_ty: u32,
     fx: FxTypes,
+    cps_points: ChunkSeq[CpsPoint],
     // type display -> `$eq` function + 1
     eq: ChunkSeq[u32],
     eq_pending: ChunkSeq[Pending],
@@ -487,6 +495,8 @@ fn lo_mask(n: u64) -> u64 {
 }
 
 pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L eff [Fail[WErr]] {
+    let mut ctx = ctx;
+    let cps_points = prepare_cps(inout ctx.ir, in plan);
     let mut builder = builder_new();
     // Imports precede every declared function.
     let host = host_new(inout builder, in plan.host);
@@ -525,6 +535,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         alloc: alloc,
         dispatch_ty: dispatch_ty,
         fx: fx,
+        cps_points: cps_points,
         eq: ChunkSeq::new[u32](),
         eq_pending: ChunkSeq::new[Pending](),
         trampolines: ChunkSeq::new[u32](),
@@ -827,7 +838,7 @@ impl L {
         self.ctx.ir.info(wrapping_sub(fn_ref, 1))
     }
 
-    fn inst_of(in self, key: u32) -> Inst {
+    pub fn inst_of(in self, key: u32) -> Inst {
         let found = self.plan.find(key);
         self.plan.inst(wrapping_sub(found, 1))
     }
@@ -900,6 +911,11 @@ impl L {
             let ret = self.builder.declare(in i64s(2), in i64s(1));
             let abort = self.builder.declare(in i64s(1), in i64s(1));
             let (body_entry, run, fx_op) = self.declare_fx(handler_row.stack_switching);
+            let cps_resume = if handler_row.cps {
+                self.builder.declare(in i64s(CPS_HIDDEN_PARAMS), in i64s(1))
+            } else {
+                NONE32
+            };
             let pending_offset = add(F_ARGS, wrapping_mul(8, self.arity));
             let env_offset = add(pending_offset, 8);
             let mut offset = add(env_offset, wrapping_mul(8, self.env_globals.len()));
@@ -966,6 +982,7 @@ impl L {
                 body_entry: body_entry,
                 run: run,
                 fx_op: fx_op,
+                cps_resume: cps_resume,
                 frame_size: offset,
                 pending_offset: pending_offset,
                 env_offset: env_offset,
@@ -989,6 +1006,9 @@ impl L {
             if self.plan.handler(i).stack_switching {
                 self.define_fx(i);
             }
+            if self.plan.handler(i).cps {
+                self.define_cps_resume(i);
+            }
         }
         self.flush_helpers();
     }
@@ -1004,9 +1024,8 @@ impl L {
         self.define_finish();
     }
 
-    // `signature`: the Wasm parameter count of an instance under its role
-    // An operation clause replaces the source continuation with a frame
-    // for tail resumptions, or a frame and typed continuation for WasmFX.
+    // The Wasm parameter count for this instance's role. Clauses replace
+    // the source continuation with hidden arguments for their lowering.
     pub fn signature(in self, inst: Inst) -> u64 {
         let info = self.ctx.ir.info(inst.fn_index);
         if inst.role != R_OP_CLAUSE {
@@ -1021,6 +1040,9 @@ impl L {
         }
         if clause.mode == M_STACK_SWITCHING {
             return add(n, 2);
+        }
+        if clause.mode == M_CPS {
+            return add(n, CPS_HIDDEN_PARAMS);
         }
         if clause.mode == M_TAIL {
             n = inc(n);
@@ -1039,6 +1061,7 @@ impl L {
                 body_entry: 0,
                 run: 0,
                 fx_op: 0,
+                cps_resume: NONE32,
                 frame_size: 0,
                 pending_offset: 0,
                 env_offset: 0,
@@ -1616,13 +1639,20 @@ impl L {
             self.cur_fn.names.push(NameSlot { name: param.name, local: index, cell: cell });
             index = wrapping_add(index, 1);
         }
-        if mode == M_TAIL || mode == M_STACK_SWITCHING {
+        if mode == M_TAIL || mode == M_STACK_SWITCHING || mode == M_CPS {
             self.cur_fn.frame = index;
             index = wrapping_add(index, 1);
         }
         if mode == M_STACK_SWITCHING {
             self.cur_fn.continuation = index;
             index = wrapping_add(index, 1);
+        }
+        if mode == M_CPS {
+            self.cur_fn.cps.active = true;
+            self.cur_fn.cps.op = inst.op;
+            self.cur_fn.cps.record = index;
+            self.cur_fn.cps.value = wrapping_add(index, 1);
+            index = wrapping_add(index, 2);
         }
         self.cur_fn.param_count = index;
         if self.reclaiming(inst.key) {
@@ -1638,6 +1668,9 @@ impl L {
             self.cur_fn.code.global_set(self.tail_mark);
             self.cur_fn.heap_mark = mark;
         }
+        if mode == M_CPS {
+            self.cur_fn.cps.once = self.local();
+        }
         for i in 0..info.local_count {
             let name = self.ctx.ir.local(add(info.local_start, i)).name;
             if self.slot_index(name) == NONE64 && name != self.cur_fn.resume {
@@ -1646,6 +1679,16 @@ impl L {
             }
         }
         self.body();
+        if mode == M_CPS {
+            self.cur_fn.cps.finish(
+                inout self.cur_fn.code,
+                self.cur_fn.frame,
+                self.cur_fn.param_count,
+                self.cur_fn.locals.len(),
+                self.alloc,
+                self.cps
+            );
+        }
         self.instructions = add(self.instructions, self.cur_fn.code.len());
         if self.instructions > self.max_instructions {
             Fail::raise(werr(K_LIMIT, 0, 140));
@@ -1893,6 +1936,9 @@ impl L {
         self.scan_heap_moves(fn_index);
         let (order, acyclic) = topological(in self, fn_index);
         if loops || !acyclic {
+            if self.cur_fn.cps.active {
+                Fail::raise(werr(K_NOT_PORTED, 0, 54));
+            }
             for block_index in 0..row.bc {
                 let (param_at, param_count) = self.ctx.ir.block_params(fn_index, block_index);
                 for k in 0..param_count {
@@ -1922,6 +1968,12 @@ impl L {
         }
         for k in 1..order.len() {
             self.cur_fn.code.open(OP_BLOCK);
+        }
+        if self.cur_fn.cps.active {
+            self.cur_fn.cps.prologue_at = self.cur_fn.code.bytes.len();
+            for block_index in 0..position.len() {
+                self.cur_fn.cps.position.push(u64_at(in position, block_index));
+            }
         }
         for pos in 0..order.len() {
             if pos > 0 {
@@ -4107,6 +4159,10 @@ impl L {
         self.cur_fn.code.call(hfns.ret);
         self.cur_fn.code.op(OP_END);
         self.cur_fn.code.set(out);
+        if handler_row.cps {
+            let record = self.local();
+            emit_pending_resumes(inout self.cur_fn.code, self.abort, frame, out, record, hfns);
+        }
         self.abort_check();
         out
     }
@@ -4147,6 +4203,13 @@ impl L {
             }
             let state = self.value(self.ctx.ir.word(add(args_at, 6)));
             self.store(frame, F_STATE, state);
+        }
+        if self.cur_fn.cps.active {
+            let dest = self.dest(dest_val);
+            let record = self.local();
+            let suffix = self.cps_suffix(self.cur_fn.inst.fn_index, dest_val);
+            self.cur_fn.cps.emit_suspend(inout self.cur_fn.code, resumed, record, dest, suffix);
+            return;
         }
         let continuation = self.cur_fn.continuation;
         if continuation == NONE32 {

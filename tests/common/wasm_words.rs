@@ -394,7 +394,7 @@ pub enum Outcome {
 }
 
 /// One handler the port lowered: its site instance, its effect and each
-/// clause's operation index and mode (0 Abort, 1 Tail, 2 StackSwitching).
+/// clause's operation index and mode (0 Abort, 1 Tail, 2 StackSwitching, 3 CPS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortHandler {
     pub site: String,
@@ -663,6 +663,7 @@ pub fn wrap(mut core: Vec<u8>, wit: &str, world: WasmWorld) -> Vec<u8> {
 }
 
 const STACK_SWITCHING_CLAUSE: u64 = 2;
+const CPS_CLAUSE: u64 = 3;
 
 pub fn uses_stack_switching(handlers: &[PortHandler]) -> bool {
     handlers.iter().any(|handler| {
@@ -691,6 +692,7 @@ pub fn handler_lowerings(w: &World, handlers: &[PortHandler]) -> Vec<HandlerLowe
                             0 => HandlerMode::Abort,
                             1 => HandlerMode::Tail,
                             STACK_SWITCHING_CLAUSE => HandlerMode::StackSwitching,
+                            CPS_CLAUSE => HandlerMode::Cps,
                             _ => unreachable!("invalid handler mode {mode}"),
                         },
                     )
