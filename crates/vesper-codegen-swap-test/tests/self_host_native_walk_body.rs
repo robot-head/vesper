@@ -4203,6 +4203,95 @@ fn vesper_bodies_sharing_a_symbol_match() {
     });
 }
 
+/// @vesper-std/env's `arguments` (#2962): `function` returns an `Option`
+/// of a no-argument callback found through a shared `dlsym`-like symbol,
+/// and its callers match on it and call through the bound pointer, then
+/// hand the result to a plain call.
+const CALLBACK_CALLERS_VSYS: &str = r#"sys library Env (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "env", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    callback AddressFn() -> ForeignVal[u64];
+    fn env_find(handle: u64, nocapture in name: CStr) -> ForeignVal[u64];
+    #[link_name = "env_find"]
+    fn env_find_function(handle: u64, nocapture in name: CStr) -> ForeignVal[Option[AddressFn]];
+}
+"#;
+
+const CALLBACK_CALLERS_SOURCE: &str = "
+fn word(address: u64, size: u64) -> u64 {
+    if address == 0 {
+        return 0;
+    }
+    wrapping_add(address, size)
+}
+fn function(in name: Str) -> Option[AddressFn] eff [Ffi[Env]] {
+    match Env::env_find_function(0, in name.as_bytes()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => Option::None,
+    }
+}
+fn variable(in name: Str) -> u64 eff [Ffi[Env]] {
+    match Env::env_find(0, in name.as_bytes()) {
+        Result::Ok(a) => a,
+        Result::Err(_) => 0,
+    }
+}
+fn arguments() -> (u64, u64) eff [Ffi[Env]] {
+    match function(in \"argv\") {
+        Option::Some(argv) => {
+            let argc = match function(in \"argc\") {
+                Option::Some(f) => word(Env::AddressFn(f), 4),
+                Option::None => 0,
+            };
+            (argc, word(Env::AddressFn(argv), 8))
+        }
+        Option::None => {
+            let top = word(variable(in \"top\"), 8);
+            if top == 0 {
+                return (0, 0);
+            }
+            (word(top, 8), wrapping_add(top, 8))
+        }
+    }
+}
+fn environment() -> u64 eff [Ffi[Env]] {
+    match function(in \"environ\") {
+        Option::Some(f) => word(Env::AddressFn(f), 8),
+        Option::None => word(variable(in \"environ\"), 8),
+    }
+}
+fn main() -> u64 eff [Ffi[Env]] {
+    let (argc, argv) = arguments();
+    wrapping_add(wrapping_add(argc, argv), environment())
+}
+";
+
+/// `word`, `function`, `variable`, `arguments`, `environment` and `main`
+/// at both optimizer settings.
+const MIN_CALLBACK_CALLER_BODIES: u64 = 12;
+
+#[test]
+fn vesper_callback_callers_match() {
+    big_stack(|| {
+        let (total, emitted) = foreign_bodies(
+            CALLBACK_CALLERS_VSYS,
+            CALLBACK_CALLERS_SOURCE,
+            "callback_callers",
+        );
+        eprintln!(
+            "callback caller bodies: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_CALLBACK_CALLER_BODIES,
+            "only {emitted} callback-caller bodies came from Vesper (expected >= {MIN_CALLBACK_CALLER_BODIES})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// An entry for `fnptrs.ves` that reaches each of its functions.
 const FNPTRS_MAIN: &str = "
 fn main() -> u64 eff [Ffi[Ops]] {
