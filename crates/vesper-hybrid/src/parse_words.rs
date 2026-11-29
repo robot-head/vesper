@@ -17,6 +17,12 @@ pub const FORMAT: u64 = 1;
 
 const NONE: u32 = u32::MAX;
 const TYPE_ALIAS_ARENA: u64 = u64::MAX;
+const TYPE_ALIAS_WORDS: usize = 5;
+const ALIAS_NAME: usize = 0;
+const ALIAS_PARAMS: usize = 1;
+const ALIAS_TARGET: usize = 2;
+const ALIAS_START: usize = 3;
+const ALIAS_END: usize = 4;
 const TAG_SHIFT: u32 = 62;
 const TAG_TOKEN: u64 = 0;
 const TAG_START: u64 = 1;
@@ -274,11 +280,11 @@ impl<'a> Ast<'a> {
         let lists = r.arena(2);
         let type_aliases = if r.w.get(r.at) == Some(&TYPE_ALIAS_ARENA) {
             r.next();
-            r.arena(5)
+            r.arena(TYPE_ALIAS_WORDS)
         } else {
             Arena {
                 rows: &[],
-                width: 5,
+                width: TYPE_ALIAS_WORDS,
             }
         };
         let mut seq = || {
@@ -790,16 +796,16 @@ impl<'a> Ast<'a> {
             type_aliases: self
                 .type_aliases
                 .rows
-                .chunks_exact(self.type_aliases.width)
+                .chunks_exact(TYPE_ALIAS_WORDS)
                 .map(|r| TypeAlias {
-                    name: self.name(r[0]),
+                    name: self.name(r[ALIAS_NAME]),
                     params: self
-                        .list(r[1])
+                        .list(r[ALIAS_PARAMS])
                         .iter()
                         .map(|&name| self.name(name))
                         .collect(),
-                    ty: self.ty(r[2]),
-                    span: span(r[3], r[4]),
+                    ty: self.ty(r[ALIAS_TARGET]),
+                    span: span(r[ALIAS_START], r[ALIAS_END]),
                 })
                 .collect(),
             model_uses: self

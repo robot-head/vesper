@@ -232,10 +232,15 @@ fn stage2_expands_transparent_type_aliases() {
 use self::types::Counts;
 type Answer = Counts[u64];
 fn identity[Answer: copy](in n: Answer) -> Answer { n }
+copy struct Point { value: u64 }
+type PointAlias = Point;
+trait Score { fn score(in self) -> u64; }
+impl Score for PointAlias { fn score(in self) -> u64 { self.value } }
 fn main() -> u64 {
     let pair: Answer = (20, 22);
     let (a, b) = pair;
-    identity(a) +% b
+    let point = Point { value: identity(a) +% b };
+    point.score()
 }"#;
         let package = dir.join("wrap");
         write_probe(&package, &manifest("type-aliases"), source);

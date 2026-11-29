@@ -836,6 +836,16 @@ pub(crate) struct TraitCall<'a> {
     pub span: Span,
 }
 
+pub(crate) fn nominal_type_arity(world: &World, name: &str, generic: bool) -> Option<usize> {
+    world.adts.get(name).map(|a| a.generics.len()).or_else(|| {
+        (generic
+            || crate::numeric::is_scalar_name(name)
+            || name == crate::strings::STRING_TYPE
+            || name == crate::strings::STR_TYPE)
+            .then_some(0)
+    })
+}
+
 /// The core checker. With `traits`, unresolved trait calls are resolved
 /// through it and recorded by call span; the Place-IR validation is then
 /// skipped because the module still contains surface trait calls.
@@ -1391,22 +1401,8 @@ impl Checker<'_> {
                 }
             }
             Type::Named(n, args) => {
-                let expected = self
-                    .world
-                    .adts
-                    .get(n)
-                    .map(|a| a.generics.len())
-                    .or_else(|| {
-                        if crate::numeric::is_scalar_name(n)
-                            || n == "String"
-                            || n == crate::strings::STR_TYPE
-                            || g.iter().any(|p| &p.name == n && !p.row)
-                        {
-                            Some(0)
-                        } else {
-                            None
-                        }
-                    });
+                let generic = g.iter().any(|p| &p.name == n && !p.row);
+                let expected = nominal_type_arity(self.world, n, generic);
                 if let Some(arity) = expected {
                     if args.len() != arity {
                         self.error(

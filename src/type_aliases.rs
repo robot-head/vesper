@@ -3,6 +3,7 @@
 //! at the use site.
 
 use crate::ast::{Diagnostic, Effects, Function, Generic, Item, Module, Span, Type, TypeAlias};
+use crate::check::{World, nominal_type_arity};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DEPTH: usize = 256;
@@ -15,6 +16,7 @@ type Bindings<'a> = BTreeMap<&'a str, Option<&'a Type>>;
 
 struct Expander<'a> {
     aliases: BTreeMap<&'a str, &'a TypeAlias>,
+    world: &'a World,
     active: BTreeSet<&'a str>,
     remaining: usize,
 }
@@ -91,6 +93,107 @@ impl Expander<'_> {
         Ok(())
     }
 
+    // Type arguments are part of an alias application even when alias
+    // substitution erases them. Check their names and arities in the source
+    // scope before expanding the application.
+    fn validate_argument(
+        &self,
+        ty: &Type,
+        bound: &Bindings<'_>,
+        span: &Span,
+        depth: usize,
+    ) -> Result<(), Diagnostic> {
+        Self::check_depth(depth, span)?;
+        let next = |child: &Type| self.validate_argument(child, bound, span, depth + 1);
+        if let Some(projection) = crate::ast::as_projection(ty) {
+            next(projection.self_ty)?;
+            return projection.trait_args.iter().try_for_each(next);
+        }
+        if crate::vector::is_vector_spelling(ty) {
+            return crate::vector::type_error(ty).map_or(Ok(()), |message| {
+                Err(Diagnostic::new(ERROR, message, span.clone()))
+            });
+        }
+        match ty {
+            Type::Named(name, args) => {
+                // These source shapes use type nodes for labels, trait
+                // references or dimensions as well as ordinary types.
+                if name == crate::ast::DYN_TYPE {
+                    if let [Type::Named(_, args)] = args.as_slice() {
+                        return args.iter().try_for_each(next);
+                    }
+                } else if let Some(errors) = crate::regions::validate_type(ty, span.clone()) {
+                    if let Some(error) = errors.into_iter().next() {
+                        return Err(error);
+                    }
+                    if name == crate::tiled::TILED_SEQ_TYPE {
+                        return args.first().map_or(Ok(()), next);
+                    }
+                    return args.iter().skip(1).try_for_each(next);
+                } else if crate::tensor_types::RESERVED.contains(&name.as_str()) {
+                    return Ok(());
+                }
+                let expected = if bound.contains_key(name.as_str()) {
+                    Some(0)
+                } else if let Some(alias) = self.aliases.get(name.as_str()) {
+                    Some(alias.params.len())
+                } else {
+                    match name.as_str() {
+                        crate::seq::CHUNK_SEQ_TYPE
+                        | crate::seq::SLICE_TYPE
+                        | crate::fip::BOX_TYPE
+                        | crate::atomics::ATOMIC_TYPE
+                        | crate::tiled::TILED_SEQ_TYPE => Some(1),
+                        _ => nominal_type_arity(self.world, name, false),
+                    }
+                };
+                match expected {
+                    None => Err(Diagnostic::new(
+                        ERROR,
+                        format!("unknown type '{name}' in type alias argument"),
+                        span.clone(),
+                    )),
+                    Some(arity) if arity != args.len() => Err(Diagnostic::new(
+                        ERROR,
+                        format!(
+                            "{name} expects {arity} type arguments, found {}",
+                            args.len()
+                        ),
+                        span.clone(),
+                    )),
+                    Some(_) => args.iter().try_for_each(next),
+                }
+            }
+            Type::Tuple(items) => items.iter().try_for_each(next),
+            Type::Function {
+                params,
+                result,
+                effects,
+                ..
+            } => {
+                for (_, param) in params {
+                    next(param)?;
+                }
+                next(result)?;
+                Self::validate_effect_arguments(effects, next)
+            }
+            Type::Row(effects) => Self::validate_effect_arguments(effects, next),
+            Type::Infer | Type::IntLiteral(_) => Ok(()),
+        }
+    }
+
+    fn validate_effect_arguments(
+        effects: &Effects,
+        mut validate: impl FnMut(&Type) -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
+        for effect in &effects.instances {
+            if !crate::capability_effects::is_capability_effect(&effect.name) {
+                effect.args.iter().try_for_each(&mut validate)?;
+            }
+        }
+        Ok(())
+    }
+
     fn resolve(
         &mut self,
         ty: &Type,
@@ -102,7 +205,6 @@ impl Expander<'_> {
         if !self.active.is_empty() {
             self.charge(span)?;
         }
-        let mut next = |ty: &Type| self.resolve(ty, bound, span, depth + 1);
         match ty {
             Type::Named(name, args) => {
                 if let Some(argument) = bound.get(name.as_str()) {
@@ -112,11 +214,23 @@ impl Expander<'_> {
                         self.copy_argument(argument, span, depth)?;
                         return Ok((*argument).clone());
                     }
-                    let args = args.iter().map(next).collect::<Result<Vec<_>, _>>()?;
+                    let args = args
+                        .iter()
+                        .map(|ty| self.resolve(ty, bound, span, depth + 1))
+                        .collect::<Result<Vec<_>, _>>()?;
                     return Ok(Type::Named(name.clone(), args));
                 }
-                let args = args.iter().map(next).collect::<Result<Vec<_>, _>>()?;
-                let Some(alias) = self.aliases.get(name.as_str()).copied() else {
+                let alias = self.aliases.get(name.as_str()).copied();
+                if alias.is_some() {
+                    for arg in args {
+                        self.validate_argument(arg, bound, span, depth + 1)?;
+                    }
+                }
+                let args = args
+                    .iter()
+                    .map(|ty| self.resolve(ty, bound, span, depth + 1))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let Some(alias) = alias else {
                     return Ok(Type::Named(name.clone(), args));
                 };
                 if alias.params.len() != args.len() {
@@ -151,7 +265,10 @@ impl Expander<'_> {
                 result
             }
             Type::Tuple(items) => Ok(Type::Tuple(
-                items.iter().map(next).collect::<Result<_, _>>()?,
+                items
+                    .iter()
+                    .map(|ty| self.resolve(ty, bound, span, depth + 1))
+                    .collect::<Result<_, _>>()?,
             )),
             Type::Function {
                 params,
@@ -161,9 +278,9 @@ impl Expander<'_> {
             } => {
                 let params = params
                     .iter()
-                    .map(|(pass, ty)| Ok((*pass, next(ty)?)))
+                    .map(|(pass, ty)| Ok((*pass, self.resolve(ty, bound, span, depth + 1)?)))
                     .collect::<Result<_, Diagnostic>>()?;
-                let result = Box::new(next(result)?);
+                let result = Box::new(self.resolve(result, bound, span, depth + 1)?);
                 let mut effects = effects.clone();
                 self.effects(&mut effects, bound, span, depth + 1)?;
                 Ok(Type::Function {
@@ -313,8 +430,10 @@ pub(crate) fn expand(module: &Module) -> Result<Module, Diagnostic> {
             ));
         }
     }
+    let (world, _) = World::collect(module);
     let mut expander = Expander {
         aliases,
+        world: &world,
         active: BTreeSet::new(),
         remaining: MAX_EXPANDED_NODES,
     };

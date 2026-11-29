@@ -1549,6 +1549,30 @@ fn main() -> Pair[Count] { (1, 2) }
     assert_eq!(compare_crossed(&parsed.module), None);
 }
 
+#[test]
+fn transparent_aliases_check_unused_arguments() {
+    for (argument, expected) in [("Missing", "unknown type"), ("u64[u8]", "expects 0")] {
+        let source = format!("type Ignore[T] = u64; fn main() -> Ignore[{argument}] {{ 42 }}");
+        let parsed = parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = check::check(&parsed.module);
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(expected)),
+            "{:?}",
+            checked.diagnostics
+        );
+    }
+    let valid = parser::parse(
+        "type Ignore[T] = u64; fn value[T: copy]() -> Ignore[T] { 42 } fn main() -> u64 { value[u8]() }",
+    );
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    let checked = check::check(&valid.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+}
+
 /// Every repository source's module crosses into `@vesper/ast` unchanged,
 /// and so do the modules the checker's rewrites build from it (module
 /// constants, untyped value-enum members, the Beacon prelude), which no
