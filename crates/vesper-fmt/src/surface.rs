@@ -43,18 +43,24 @@ fn parse_limits() -> parser::ParseLimits {
 
 fn macro_tokens_in_groups(syntax: &SyntaxNode) -> bool {
     let mut previous = None;
-    for token in syntax
+    let mut tokens = syntax
         .descendants_with_tokens()
         .filter_map(|e| e.into_token())
-    {
+        .filter(|t| {
+            ![K::Whitespace, K::Comment, K::BlockComment]
+                .iter()
+                .any(|k| *k as u16 == t.kind().0)
+        })
+        .peekable();
+    while let Some(token) = tokens.next() {
         let kind = token.kind().0;
-        if [K::Whitespace, K::Comment, K::BlockComment]
-            .iter()
-            .any(|k| *k as u16 == kind)
-        {
-            continue;
-        }
-        let opaque = matches!(token.text(), "quote" | "quasiquote" | "syntax_quote")
+        let opaque = (super::opaque_word(token.text())
+            && token
+                .parent()
+                .is_none_or(|node| node.kind() != parser::EXPR)
+            && tokens
+                .peek()
+                .is_some_and(|t| t.kind().0 == K::LBrace as u16))
             || (kind == K::Bang as u16
                 && matches!(previous, Some(p) if p == K::Upper as u16 || p == K::Lower as u16));
         if opaque
@@ -133,13 +139,13 @@ pub(super) fn syntax(
     {
         macro_source::charge_profile(tokens, macros, work)?;
     }
-    let has_sugar = syntax
+    let has_surface_extensions = syntax
         .descendants()
-        .any(|n| parser::is_sugar_node(n.kind()));
+        .any(|n| parser::is_sugar_node(n.kind()) || n.kind() == parser::SCRIPT_CLI_ATTRIBUTE);
     if let Some(d) = surface.diagnostics.first() {
         // The batch macro parser skips test-only items. A mixed-module error
         // there must not be accepted through its recovery CST.
-        if opaque && !has_sugar && !test_block {
+        if opaque && !has_surface_extensions && !test_block {
             return Ok((macro_source::syntax(source, tokens, limits, work)?, profile));
         }
         return Err(core_error.unwrap_or(Error::Syntax {
@@ -160,6 +166,8 @@ pub(super) fn syntax(
                     parser::SURFACE_MACRO_DECL
                         | parser::SURFACE_MACRO_CALL
                         | parser::SURFACE_MACRO_ARG
+                        | parser::SCRIPT_CLI_ATTRIBUTE
+                        | parser::SCRIPT_CLI_RANGE
                 )
         })
         .map(|n| {
@@ -171,13 +179,11 @@ pub(super) fn syntax(
             )
         })
         .collect();
-    if opaque {
-        if !has_sugar {
-            return Ok((macro_source::syntax(source, tokens, limits, work)?, profile));
-        }
-        if !macro_tokens_in_groups(&syntax) {
-            return Err(Error::OpaqueMacro);
-        }
+    if opaque && !has_surface_extensions {
+        return Ok((macro_source::syntax(source, tokens, limits, work)?, profile));
+    }
+    if !macro_tokens_in_groups(&syntax) {
+        return Err(Error::OpaqueMacro);
     }
     if nodes.is_empty()
         && let Some(error) = core_error

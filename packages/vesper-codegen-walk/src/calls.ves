@@ -51,7 +51,8 @@ pub const FAIL_CALL: u64 = 4294967296;
 pub const STATUS_CALL: u64 = 8589934592;
 pub const WORDS_CALL: u64 = 17179869184;
 pub const SRET_CALL: u64 = 34359738368;
-// `codegen_swap::body::ZEROED_CALL`.
+// `codegen_swap::body::ZEROED_CALL`: with `SRET_CALL`, a result that is not
+// plain data, whose fresh storage is zeroed (#2962).
 pub const ZEROED_CALL: u64 = 68719476736;
 // A task the Rust compile refuses before the walk (discovery or a
 // convention failed): no instances.
@@ -67,6 +68,8 @@ const ARG_WORDS: u64 = 4;
 // `Pass::Inout`'s word, and an argument's place root (a name + 1, or 0)
 // and path after its pass.
 const PASS_INOUT: u64 = 1;
+// `Pass::Sink`'s word.
+const PASS_SINK: u64 = 2;
 // A graph header's words (place-ir `header`): a parameter's projection
 // count follows its name and pass, and its fixed words (name, pass,
 // count, type, span start, span end) surround the projections; the
@@ -244,6 +247,12 @@ fn handle_type(inout t: Types, k: Syms, ty: u32) -> bool {
     let ty = default_type(inout t, ty);
     let node = t.node(ty);
     node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq
+}
+
+// Whether `ty` is `String` (`strings::is_string_type`).
+fn string_type(in t: Types, b: Builtins, ty: u32) -> bool {
+    let node = t.node(ty);
+    node.kind == TyKind::Named && node.n == 0 && node.name == b.string
 }
 
 // A string or slice view (`strings::is_text`, `seq::is_slice_type`),
@@ -427,7 +436,10 @@ fn plain_call(
         let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
         let pass = p.op(at);
         let param = widen_u64(d.param(add(w(info.param_start), j)).pass);
-        if pass == PASS_IN && param == PASS_IN {
+        // A scalar handed on `sink` (#2962), such as a linear foreign
+        // handle, is passed as an `in` one is; the parameter check below
+        // keeps it to scalar types.
+        if (pass == PASS_IN && param == PASS_IN) || (pass == PASS_SINK && param == PASS_SINK) {
             continue;
         }
         let whole_local = pass == PASS_INOUT
@@ -476,13 +488,17 @@ fn plain_call(
         || (abi.result_words != 0 && shape_words == w(abi.result_words));
     // A struct or enum result written through the result pointer (#2654):
     // the caller passes storage that needs no zeroing on the optimize path
-    // when it is plain data (`aggregates::plain_data`), and zeroed storage
-    // when it owns a sequence, string or handle (#2909, `ZEROED_CALL`).
+    // (`aggregates::plain_data`).
     // A `fail_only` callee (#2873) takes the storage first and its failure
     // record last.
+    // A result that is not plain data (#2962) takes zeroed storage
+    // (`ZEROED_CALL`), as `call_function_into` allocates it.
     let sret_result = abi.result_words == 0
         && !contains_function(inout t, in wd, result_type)
-        && aggregate_type(inout ls, inout t, inout names, in wd, result_type);
+        && aggregate_type(inout ls, inout t, inout names, in wd, result_type)
+        // A `String` result stays with the walk, which frees it as a
+    // string temporary.
+    && !string_type(in t, b, result_type);
     let zeroed = if sret_result
         && !plain_aggregate(inout ls, inout t, inout names, in wd, result_type)
     {
@@ -503,8 +519,6 @@ fn plain_call(
     {
         return NO_CALLEE;
     }
-    // A sequence local lent `inout` (#2909) is its handle word, lent as a
-    // scalar local is.
     for j in 0..f.params.len() {
         let param = f.param(j);
         if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
@@ -571,21 +585,6 @@ fn in_aggregate(
     plain_aggregate(inout ls, inout t, inout names, in wd, param.ty)
 }
 
-// Whether `ty`'s layout is an aggregate, plain data or not.
-fn aggregate_type(
-    inout ls: Layouts,
-    inout t: Types,
-    inout names: Names,
-    in wd: World,
-    ty: u32
-) -> bool {
-    let mark = ls.mark();
-    let l = layout_of(inout ls, inout t, inout names, in wd, ty);
-    let aggregate = l != NONE32 && ls.aggregate(l);
-    ls.reset(mark);
-    aggregate
-}
-
 // Whether `ty`'s layout is an aggregate whose every word is plain data
 // (`native_aggregates::plain_data`): no string, handle or `f32` half-word.
 fn plain_aggregate(
@@ -600,6 +599,21 @@ fn plain_aggregate(
     let plain = l != NONE32 && ls.aggregate(l) && plain_words(in ls, in t, in wd, l);
     ls.reset(mark);
     plain
+}
+
+// Whether `ty` has an aggregate layout (`Layout::aggregate`).
+fn aggregate_type(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    ty: u32
+) -> bool {
+    let mark = ls.mark();
+    let l = layout_of(inout ls, inout t, inout names, in wd, ty);
+    let aggregate = l != NONE32 && ls.aggregate(l);
+    ls.reset(mark);
+    aggregate
 }
 
 // The walk of `plain_data` over layout `l`.

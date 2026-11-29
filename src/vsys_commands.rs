@@ -99,7 +99,10 @@ pub fn run(c: Command<'_>) -> Result<(), String> {
             Ok(())
         }
         "build" if wasm => build_wasm(&c, &checked),
-        "build" => build(&c, &checked, &imports),
+        "build" => {
+            println!("built {}", build(&c, &checked, &imports)?.display());
+            Ok(())
+        }
         "run" => {
             // The evaluator reaches the same host functions as `jit`.
             let host = eval_host_in(
@@ -135,7 +138,7 @@ pub(crate) fn eval_host_in(
 /// The host functions for `imports`: every function of a library from the
 /// shared library its link name names ([`host_libraries`]), looked for in
 /// `search` first.
-fn host_symbols(
+pub(crate) fn host_symbols(
     imports: &Imports,
     command: &str,
     search: &[PathBuf],
@@ -192,7 +195,7 @@ fn build_wasm(c: &Command<'_>, checked: &ffi_lowering::ForeignChecked) -> Result
     let artifact = vesper::wasm_backend::compile(checked.world(), c.entry, &options)
         .map_err(|e| e.to_string())?;
     let path = c.output.clone().unwrap_or_else(|| PathBuf::from("a.wasm"));
-    vesper::atomic_file::atomic_write(&path, &artifact.component)?;
+    artifact.write_component(&path, c.optimize)?;
     println!(
         "built {} ({} component)",
         path.display(),
@@ -380,11 +383,11 @@ mod host_libraries {
     }
 }
 
-fn build(
+pub(crate) fn build(
     c: &Command<'_>,
     checked: &ffi_lowering::ForeignChecked,
     imports: &Imports,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     if c.entry != "main" {
         return Err("build currently requires entry 'main'".into());
     }
@@ -400,7 +403,6 @@ fn build(
         return Err("executable main must take no arguments and return an integer or Unit".into());
     }
     let path = c.output.clone().unwrap_or_else(|| PathBuf::from("a.out"));
-    let object = path.with_extension("vesper.o");
     // `native_code` runs the verifiers that capability effects
     // (`ConstTime`, `Realtime`, `DetFloat`) imply, as for any executable.
     let (bytes, _) = checked
@@ -409,14 +411,27 @@ fn build(
                 world,
                 "main",
                 c.target,
-                c.optimize,
+                (c.optimize, crate::NativeArtifact::Executable),
                 &Default::default(),
                 None,
                 (&c.package.package, ""),
             )
         })
         .map_err(|e| e.to_string())?;
-    fs::write(&object, bytes).map_err(|e| e.to_string())?;
+    link_objects(c, checked, imports, &path, &bytes, None)
+}
+
+pub(crate) fn link_objects(
+    c: &Command<'_>,
+    checked: &ffi_lowering::ForeignChecked,
+    imports: &Imports,
+    path: &std::path::Path,
+    caller: &[u8],
+    dependencies: Option<&[u8]>,
+) -> Result<PathBuf, String> {
+    let scratch = LinkScratch::new(path)?;
+    let object = scratch.0.join("vesper.o");
+    fs::write(&object, caller).map_err(|e| e.to_string())?;
     // A package's objects provide its static libraries
     // (manuscript §16.3): they link in place of `lib<name>.a`.
     // A package's objects link only when the executable calls one of the
@@ -432,24 +447,48 @@ fn build(
             _ => true,
         },
     );
-    let mut temporary = vec![object.clone()];
-    let objects = package_objects(c, &path, &used, &mut temporary);
-    let result = objects.and_then(|objects| link_executable(c, &object, &objects, &path, &names));
-    for file in temporary {
-        let _ = fs::remove_file(file);
+    let mut objects = package_objects(c, &scratch.0, &used)?;
+    if let Some(bytes) = dependencies {
+        let dependency_object = scratch.0.join("vesper-dependencies.o");
+        fs::write(&dependency_object, bytes).map_err(|e| e.to_string())?;
+        objects.push(dependency_object);
     }
-    println!("built {}", result?.display());
-    Ok(())
+    link_executable(c, &object, &objects, path, &names)
+}
+
+/// A private staging directory beside the output for source compilation and
+/// link inputs. Its lifetime covers errors from either step.
+struct LinkScratch(PathBuf);
+
+impl LinkScratch {
+    fn new(output: &std::path::Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = output.with_file_name(format!(".vesper-link-{}-{serial}", process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+    }
+}
+
+impl Drop for LinkScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The `[package] objects` of each package in `used` for the build target:
-/// a prebuilt object as it is, and a C or assembly source compiled beside
-/// `output` (each such file is added to `temporary`).
+/// a prebuilt object as it is, or a C or assembly source compiled in the
+/// private link directory.
 fn package_objects(
     c: &Command<'_>,
-    output: &std::path::Path,
+    scratch: &std::path::Path,
     used: &std::collections::BTreeSet<String>,
-    temporary: &mut Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, String> {
     let windows = vesper::native::windows::is_windows_target(c.target);
     let mut out = vec![];
@@ -465,11 +504,10 @@ fn package_objects(
             out.push(file.to_path_buf());
             continue;
         }
-        let assembled = output.with_extension(format!(
+        let assembled = scratch.join(format!(
             "vesper-asm{i}.{}",
             if windows { "obj" } else { "o" }
         ));
-        temporary.push(assembled.clone());
         if windows {
             vesper::native::windows::assemble(file, &assembled)
                 .map_err(|e| format!("{}: {e}", o.display))?;
@@ -520,8 +558,11 @@ fn link_executable(
         // Windows executable, with each library's import or static `.lib`.
         return link_windows(c, object, objects, path, names);
     }
-    let mut link = process::Command::new(c.linker);
+    let mut link = crate::host_linker(c.linker);
     link.arg(object).args(objects).arg("-o").arg(path);
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && c.target.is_none() {
+        link.arg("-Wl,-adhoc_codesign");
+    }
     for dir in c.link_search {
         link.arg("-L").arg(dir);
     }

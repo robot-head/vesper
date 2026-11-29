@@ -55,7 +55,9 @@ impl<M: Module> Codegen<'_, '_, M> {
             .map_err(|e| e.to_string())?;
         let mut data = DataDescription::new();
         data.define(text.as_bytes().to_vec().into_boxed_slice());
-        data.set_align(8);
+        /// The alignment of a native string literal's bytes.
+        const STRING_ALIGNMENT: u64 = 8;
+        data.set_align(STRING_ALIGNMENT);
         self.m.define_data(id, &data).map_err(|e| e.to_string())?;
         let global = self.m.declare_data_in_func(id, self.b.func);
         let pointer = self.m.target_config().pointer_type();
