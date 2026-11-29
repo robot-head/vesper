@@ -1,9 +1,42 @@
 use self::proto_message::{parse_message, Message, Field};
+use self::proto_lexer::{tokenize};
 
 // Conservative compatibility check for the currently supported single flat
 // message subset. It is not a complete descriptor or source SemVer audit:
-// package identities, nested declarations, services and Editions features
-// still require resolution by a complete schema compiler.
+// nested declarations, services and Editions features still require resolution
+// by a complete schema compiler.
+fn same_package(in old: Slice[u8], in a: Message, in new: Slice[u8], in b: Message) -> bool {
+    let old_tokens = match tokenize(in old[a.package_start..a.package_end]) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let new_tokens = match tokenize(in new[b.package_start..b.package_end]) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if old_tokens.len() != new_tokens.len() {
+        return false;
+    }
+    for index in 0..old_tokens.len() {
+        let left = match old_tokens.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let right = match new_tokens.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let left_start = wrapping_add(a.package_start, left.start);
+        let left_end = wrapping_add(a.package_start, left.end);
+        let right_start = wrapping_add(b.package_start, right.start);
+        let right_end = wrapping_add(b.package_start, right.end);
+        if !old[left_start..left_end].eq(in new[right_start..right_end]) {
+            return false;
+        }
+    }
+    true
+}
+
 fn same_name(in old: Slice[u8], a: Field, in new: Slice[u8], b: Field) -> bool {
     old[a.name_start..a.name_end].eq(in new[b.name_start..b.name_end])
 }
@@ -78,6 +111,7 @@ pub fn compatible(
         || old.reserved_names.len() > max_items
         || new.reserved_names.len() > max_items
         || !old_source[old.name_start..old.name_end].eq(in new_source[new.name_start..new.name_end])
+        || !same_package(in old_source, in old, in new_source, in new)
     {
         return false;
     }
@@ -126,6 +160,16 @@ pub fn compatible(
 }
 
 test {
+    fn test_package_identity_and_trivia() -> bool {
+        let old = "package acme.v1; message M { bool a = 1; }";
+        let same = "package acme /* note */ . v1; message M { bool a = 1; }";
+        let different = "package acme.v2; message M { bool a = 1; }";
+        let unqualified = "message M { bool a = 1; }";
+        compatible(in old.as_bytes(), in same.as_bytes(), 128, 2)
+            && !compatible(in old.as_bytes(), in different.as_bytes(), 128, 2)
+            && !compatible(in old.as_bytes(), in unqualified.as_bytes(), 128, 2)
+    }
+
     fn test_compatible_addition_and_reserved_removal() -> bool {
         let old = "message M { bool old = 1; uint64 kept = 2; }";
         let new = "message M { reserved 1; reserved \"old\"; uint64 kept = 2; string added = 3; }";
