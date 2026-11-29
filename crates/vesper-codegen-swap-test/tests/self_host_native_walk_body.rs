@@ -7406,7 +7406,8 @@ const MIN_SUB_SLICES_EMITTED: u64 = 12;
 /// `emit_equal`): simpulse's `Ev` match bindings compared, tcp's
 /// fieldless `State`, an enum with payloads (each variant's fields
 /// compared after the tags), a struct nesting a struct and a `bool`, and
-/// text, which compares by its bytes on the walk.
+/// text, alone or in an enum's payload, which compares by its bytes on the
+/// walk.
 const AGG_EQUAL: &str = "
 copy struct Ev {
     kind: u64,
@@ -7475,6 +7476,13 @@ fn differ(x: Tagged, y: Tagged) -> bool {
 fn same_text(in a: Str, in b: Str) -> bool {
     a == b
 }
+enum Tok {
+    Word(String),
+    Num(u64)
+}
+fn same_tok(sink x: Tok, sink y: Tok) -> bool {
+    x == y
+}
 fn main() -> u64 {
     let mut xs: ChunkSeq[Ev] = ChunkSeq::new[Ev]();
     xs.push(ev(1, 2));
@@ -7491,6 +7499,7 @@ fn main() -> u64 {
     let u = Tagged { p: Pt { x: -1, y: 2 }, w: true, n: 4 };
     if differ(t, u) { n = wrapping_add(n, 100000); }
     if same_text(in \"ab\", in \"ab\") { n = wrapping_add(n, 1000000); }
+    if same_tok(Tok::Word(\"ab\"), Tok::Word(\"ab\")) { n = wrapping_add(n, 10000000); }
     n
 }
 ";
