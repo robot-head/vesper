@@ -23,16 +23,21 @@ use self::kinds::{
 };
 use self::util::{integer_suffix_start};
 use self::words::{
-    w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_wire, w_for, w_where,
-    w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
-    w_underscore, w_super, w_const, is_primitive_word, is_cast_target_word, w_while, w_from_bits,
-    is_float_kind_word, w_alias
+    w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_case, w_wire, w_for,
+    w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
+    w_continue, w_underscore, w_super, w_const, is_primitive_word, is_cast_target_word, w_while,
+    w_from_bits, is_float_kind_word, w_alias, w_derive, derive_bit, w_export
 };
 use self::util::{
     inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
     integer_radix, hex_value, text_escape
 };
 use self::tree::{Event, NodeKind};
+use self::aliases::{
+    ALIAS_DEFINITION, ALIAS_EFFECT, ALIAS_USE, ALIAS_HANDLE, ALIAS_NO_SYM, ALIAS_END_WORD,
+    alias_record, alias_next_id, alias_define, alias_patch, alias_uses_span, check_aliases,
+    has_aliases
+};
 use self::diag::{diags_new, diag_push_limit, limit_message};
 use self::lex::{
     multiline_layout, multiline_line, triple_quote_at, trivia_kind, max_diagnostics, token_end,
@@ -1081,7 +1086,7 @@ fn fip_attr(inout p: P) -> bool {
 }
 
 // `Parser::attr_paren_args`: a balanced `(...)` list for `@test(...)` or
-// `@test_case(...)`.
+// `@test_case(...)` or `@case(...)`.
 fn attr_paren_args(inout p: P) {
     expect(inout p, k_l_paren());
     let mut depth: u64 = 1;
@@ -1102,7 +1107,7 @@ fn attr_paren_args(inout p: P) {
     }
 }
 
-// `Parser::test_attr`: `@test`, `@test(...)` or `@test_case(...)`.
+// `Parser::test_attr`: a function test attribute.
 fn test_attr(inout p: P) -> bool {
     if at(in p, k_at()) && at_word(in p, 1, w_test()) {
         bump(inout p);
@@ -1120,9 +1125,46 @@ fn test_attr(inout p: P) -> bool {
             err(inout p, in "@test_case requires an argument list in parentheses");
         }
         true
+    } else if at(in p, k_at()) && at_word(in p, 1, w_case()) {
+        bump(inout p);
+        bump(inout p);
+        if at(in p, k_l_paren()) {
+            attr_paren_args(inout p);
+        } else {
+            err(inout p, in "@case requires a named invocation in parentheses");
+        }
+        true
     } else {
         false
     }
+}
+
+fn derive_attr(inout p: P, seen: u8) -> u8 {
+    bump(inout p);
+    bump(inout p);
+    expect(inout p, k_l_paren());
+    if at(in p, k_r_paren()) {
+        err(inout p, in "@derive requires at least one trait");
+    }
+    let mut traits = seen;
+    loop {
+        if at(in p, k_r_paren()) || at(in p, k_eof()) || p.halted {
+            break;
+        }
+        let bit = derive_bit(tword(in p, idx(in p, 0)));
+        if bit == 0 {
+            err(inout p, in "expected Eq, Ord or Hash in @derive");
+        } else if traits & bit != 0 {
+            err(inout p, in "duplicate trait in @derive");
+        }
+        traits = traits | bit;
+        bump(inout p);
+        if !eat(inout p, k_comma()) {
+            break;
+        }
+    }
+    expect(inout p, k_r_paren());
+    traits
 }
 
 fn is_mode_kind(k: u8) -> bool {
@@ -1144,6 +1186,7 @@ fn import_root(in p: P, n: u64) -> bool {
 fn pub_item_follows(in p: P) -> bool {
     at_word(in p, 1, w_trait())
         || (at_word(in p, 1, w_const()) && nth(in p, 2) == k_upper())
+        || (at_word(in p, 1, w_type()) && nth(in p, 2) == k_upper())
         || at_word(in p, 1, w_model())
         || nth(in p, 1) == k_fn()
         || is_type_decl_kind(nth(in p, 1))
@@ -1151,7 +1194,9 @@ fn pub_item_follows(in p: P) -> bool {
         || (nth(in p, 1) == k_at()
             && (at_word(in p, 2, w_fip())
                 || at_word(in p, 2, w_test())
-                || at_word(in p, 2, w_test_case())))
+                || at_word(in p, 2, w_test_case())
+                || at_word(in p, 2, w_case())
+                || at_word(in p, 2, w_derive())))
 }
 
 // Keep inactive test declarations as lossless tokens in the ordinary CST.
@@ -1182,6 +1227,17 @@ fn declaration(inout p: P) -> bool {
     }
     if at_word(in p, 0, w_test()) && nth(in p, 1) == k_l_brace() {
         skip_test_block(inout p);
+        return false;
+    }
+    if at(in p, k_at()) && at_word(in p, 1, w_export()) {
+        bump(inout p);
+        bump(inout p);
+        if at(in p, k_l_paren()) {
+            attr_paren_args(inout p);
+            eat(inout p, k_semi());
+        } else {
+            err(inout p, in "@export requires an argument list in parentheses");
+        }
         return false;
     }
     if p.surface && at_item_phrase(in p) {
@@ -1219,6 +1275,7 @@ fn declaration(inout p: P) -> bool {
     p.item_start = cur_start(in p);
     let mut fip = false;
     let mut has_test_attr = false;
+    let mut derive_requests: u8 = 0;
     let mut public = false;
     loop {
         if fip_attr(inout p) {
@@ -1227,6 +1284,10 @@ fn declaration(inout p: P) -> bool {
         }
         if test_attr(inout p) {
             has_test_attr = true;
+            continue;
+        }
+        if at(in p, k_at()) && at_word(in p, 1, w_derive()) {
+            derive_requests = derive_attr(inout p, derive_requests);
             continue;
         }
         if !public && at_word(in p, 0, w_pub()) && pub_item_follows(in p) {
@@ -1240,22 +1301,40 @@ fn declaration(inout p: P) -> bool {
         err(inout p, in "@fip may only annotate a fn declaration");
     }
     if has_test_attr && !at(in p, k_fn()) {
-        err(inout p, in "@test and @test_case may only annotate a fn declaration");
+        err(inout p, in "@test, @test_case and @case may only annotate a fn declaration");
+    }
+    if derive_requests != 0
+        && !(at(in p, k_struct())
+            || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_struct())
+            || (at_word(in p, 0, w_wire()) && nth(in p, 1) == k_struct())
+            || at_word(in p, 0, w_tiled()))
+    {
+        err(inout p, in "@derive may only annotate a struct declaration");
     }
     if at_word(in p, 0, w_const()) && nth(in p, 1) == k_upper() {
         const_item(inout p);
         return true;
     }
+    if at_word(in p, 0, w_type()) {
+        type_alias(inout p);
+        return false;
+    }
     if at(in p, k_effect()) && at_word(in p, 1, w_alias()) {
         if public {
             err(inout p, in "effect-row aliases are local to their module");
         }
+        // The definition owns the uses its row records.
+        p.alias_owner = alias_next_id(in p);
+        let at = alias_record(inout p, ALIAS_DEFINITION, false, 0, p.item_start, 0);
         bump(inout p);
         bump(inout p);
-        upper(inout p);
+        let name = upper(inout p);
         expect(inout p, k_eq());
         effect_row(inout p);
         expect(inout p, k_semi());
+        p.alias_owner = 0;
+        let end = last_end(in p);
+        alias_define(inout p, at, widen_u64(tsym(in p, name)), end);
         return false;
     }
     if at_word(in p, 0, w_trait()) {
@@ -1362,7 +1441,8 @@ fn declaration(inout p: P) -> bool {
         true
     } else if k == k_effect() {
         bump(inout p);
-        upper(inout p);
+        let name = upper(inout p);
+        alias_record(inout p, ALIAS_EFFECT, false, widen_u64(tsym(in p, name)), 0, 0);
         let mark = p.binds.len();
         generics(inout p);
         p.binds.truncate(mark);
@@ -1485,6 +1565,26 @@ fn const_item(inout p: P) {
     expect(inout p, k_semi());
 }
 
+fn type_alias(inout p: P) {
+    bump(inout p);
+    upper(inout p);
+    if eat(inout p, k_l_bracket()) {
+        loop {
+            if at(in p, k_r_bracket()) || at(in p, k_eof()) {
+                break;
+            }
+            upper(inout p);
+            if !eat(inout p, k_comma()) {
+                break;
+            }
+        }
+        expect(inout p, k_r_bracket());
+    }
+    expect(inout p, k_eq());
+    ty(inout p);
+    expect(inout p, k_semi());
+}
+
 fn function(inout p: P, op: bool) {
     let diags = p.d.code.len();
     let rows = p.rows_trail.len();
@@ -1530,6 +1630,7 @@ fn params(inout p: P, end: u8) {
             return;
         }
         let start = cur_start(in p);
+        let uses = p.aliases.len();
         pass_in(inout p, true);
         let name = lower(inout p);
         let sym = tsym(in p, name);
@@ -1541,6 +1642,8 @@ fn params(inout p: P, end: u8) {
         if eat(inout p, k_colon()) {
             ty(inout p);
         }
+        // A parameter's alias errors point at the parameter.
+        alias_uses_span(inout p, uses, start, last_end(in p));
         if p.notes && end == k_r_paren() {
             p.param_notes.push(start);
             p.param_notes.push(last_end(in p));
@@ -1745,6 +1848,7 @@ fn ty_inner(inout p: P) -> u8 {
     } else if brackets == BracketType::ArrayBracket {
         // A fixed-size array `[T; N]`: the homogeneous `N`-tuple.
         bump(inout p);
+        let uses = p.aliases.len();
         ty(inout p);
         let element = p.leaves;
         expect(inout p, k_semi());
@@ -1753,6 +1857,10 @@ fn ty_inner(inout p: P) -> u8 {
         if wrapping_mul(element, n) > max_array_length() {
             err(inout p, in "a nested array type holds more than 65536 elements in all");
             n = 0;
+        }
+        // `[T; 0]` is the empty tuple: `T`'s alias uses are gone.
+        if n == 0 {
+            p.aliases.truncate(uses);
         }
         leaves = max64(wrapping_mul(element, n), 1);
         t_tuple()
@@ -2137,6 +2245,7 @@ fn effects(inout p: P) {
 }
 
 fn effect_row(inout p: P) {
+    let mut tail = false;
     expect(inout p, k_l_bracket());
     loop {
         if at(in p, k_r_bracket()) || at(in p, k_eof()) {
@@ -2144,29 +2253,39 @@ fn effect_row(inout p: P) {
         }
         if eat(inout p, k_pipe()) {
             lower(inout p);
+            tail = true;
             break;
         }
         let root = at_path_root(in p);
         if at(in p, k_lower()) && nth(in p, 1) != k_colon() && !root {
             lower(inout p);
+            tail = true;
             break;
         }
+        let mut labeled = false;
         if at(in p, k_lower()) && !root {
             lower(inout p);
             expect(inout p, k_colon());
+            labeled = true;
         }
         // `eff [self::m::E]`: a qualified effect name.
+        let mut name = ALIAS_NO_SYM;
         if at_path_root(in p) {
             qualified_path(inout p);
         } else {
-            upper(inout p);
+            let token = upper(inout p);
+            name = widen_u64(tsym(in p, token));
         }
+        // `A[]` has no type arguments.
+        let flag = labeled || at(in p, k_l_bracket()) && nth(in p, 1) != k_r_bracket();
+        alias_record(inout p, ALIAS_USE, flag, name, 0, 0);
         type_args(inout p);
         if !eat(inout p, k_comma()) && !at(in p, k_pipe()) {
             break;
         }
     }
     expect(inout p, k_r_bracket());
+    p.row_tail = tail;
 }
 
 // ---------------------------------------------------------------- blocks
@@ -2555,7 +2674,10 @@ fn condition_head(inout p: P) -> (u64, bool, Ex) {
     let mark = p.binds.len();
     let has_pat = eat(inout p, k_let());
     if has_pat {
+        let previous = p.conditional_pattern;
+        p.conditional_pattern = true;
         pattern(inout p);
+        p.conditional_pattern = previous;
         expect(inout p, k_eq());
     }
     (mark, has_pat, restricted(inout p))
@@ -2683,11 +2805,14 @@ fn handle_expr(inout p: P) -> Ex {
         lower(inout p);
         expect(inout p, k_colon());
     }
+    let mut name = ALIAS_NO_SYM;
     if at_path_root(in p) {
         qualified_path(inout p);
     } else {
-        upper(inout p);
+        let token = upper(inout p);
+        name = widen_u64(tsym(in p, token));
     }
+    let handler = alias_record(inout p, ALIAS_HANDLE, false, name, start, 0);
     type_args(inout p);
     let mut h: u32 = 0;
     if eat(inout p, k_state()) {
@@ -2735,6 +2860,7 @@ fn handle_expr(inout p: P) -> Ex {
         eat(inout p, k_comma());
     }
     expect(inout p, k_r_brace());
+    alias_patch(inout p, handler, ALIAS_END_WORD, last_end(in p));
     ex(x_handle(), start, last_end(in p), h)
 }
 
@@ -3405,6 +3531,20 @@ fn pattern(inout p: P) {
 fn pattern_inner(inout p: P) {
     start_node(inout p, NodeKind::Pattern);
     let negative = eat(inout p, k_minus());
+    if !negative
+        && p.conditional_pattern
+        && at_word(in p, 0, w_mut())
+        && (nth(in p, 1) == k_lower() || contextual_name(nth(in p, 1)))
+    {
+        bump(inout p);
+        if at_word(in p, 0, w_underscore()) {
+            err(inout p, in "expected pattern");
+        }
+        let name = lower(inout p);
+        p.binds.push(tsym(in p, name));
+        finish_node(inout p);
+        return;
+    }
     if !negative && p.surface && at_pattern_phrase(in p) {
         pattern_phrase(inout p);
         finish_node(inout p);
@@ -3554,7 +3694,18 @@ fn parse_core_tokens(
     }
     trivia(inout p);
     finish_node(inout p);
+    if !p.halted && has_aliases(in p) {
+        report_alias_error(inout p);
+    }
     p
+}
+
+// The first effect-row alias error (`effect_aliases::expand`).
+fn report_alias_error(inout p: P) {
+    let c = check_aliases(in p);
+    if c.failed && diag_open(inout p, c.start, c.end) {
+        p.d.text.extend(in c.text.as_slice());
+    }
 }
 
 // `Parser::at_test_block`: `test { ... }`.
@@ -3600,6 +3751,7 @@ fn parse_tokens_new(
         pos: 0,
         ev: ChunkSeq::with_capacity[u32](add(ntok, ntok >> 1)),
         no_struct: false,
+        conditional_pattern: false,
         rows: ChunkSeq::new[u32](),
         rows_trail: ChunkSeq::new[u32](),
         vals: ChunkSeq::new[u32](),
@@ -3626,7 +3778,10 @@ fn parse_tokens_new(
         group_end: ChunkSeq::new[u32](),
         notes: false,
         param_notes: ChunkSeq::new[u64](),
-        bounds: 0
+        bounds: 0,
+        aliases: ChunkSeq::new[u64](),
+        alias_owner: 0,
+        row_tail: false
     };
     p.src.extend(in source);
     p.rows.resize(nsyms, 0);
@@ -4208,6 +4363,7 @@ fn at_item_phrase(in p: P) -> bool {
         at_text(in p, 0, in "pub")
             || at_text(in p, 0, in "use")
             || at_text(in p, 0, in "const")
+            || at_text(in p, 0, in "type")
             || at_text(in p, 0, in "tiled")
             || at_text(in p, 0, in "wire")
             || at_text(in p, 0, in "macro")
@@ -4824,9 +4980,12 @@ fn parse_profile_tokens(
 // `Parser::push_item`.
 fn push_item(inout p: P) {
     let before = p.pos;
+    let uses = p.aliases.len();
+    let start = cur_start(in p);
     start_node(inout p, NodeKind::Item);
     declaration(inout p);
     finish_node(inout p);
+    alias_uses_span(inout p, uses, start, last_end(in p));
     if p.pos == before {
         err(inout p, in "expected a declaration");
         bump(inout p);

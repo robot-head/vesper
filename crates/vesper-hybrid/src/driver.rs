@@ -310,6 +310,8 @@ pub struct Session {
     wasm_input: bool,
     /// `EbpfInput` did.
     ebpf_input: bool,
+    /// Whether a Vesper native executable request is awaiting its result.
+    native_exe_pending: bool,
 }
 
 /// What `check::check` keeps between the parts the Vesper driver
@@ -627,10 +629,11 @@ pub mod host {
         crate::commands::ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The CLI's help (`--help` among a compile command's options).
+    /// The CLI's help (`--help` among a compile command's options), as
+    /// src/main.rs prints it: `HELP`, then `SCRIPT_HELP` (#3073).
     #[unsafe(no_mangle)]
     pub extern "C" fn hd_help() {
-        print!("{}", crate::HELP);
+        print!("{}{}", crate::HELP, crate::SCRIPT_HELP);
     }
 
     /// Open the session over `@vesper/driver`'s record: 1, or 0 when the
@@ -668,6 +671,7 @@ pub mod host {
             text: vec![],
             wasm_input: false,
             ebpf_input: false,
+            native_exe_pending: false,
         });
         SESSION.with(|cell| *cell.borrow_mut() = Some(s));
         1

@@ -3118,6 +3118,10 @@ struct EntryView {
     /// The byte offset of each field on the way from the parameter to the
     /// sequence field (none for the parameter itself).
     offsets: Vec<u64>,
+    /// For a receiver read in a loop's preheader instead (#3132): the
+    /// preheader's block and whether the receiver is a slice. `param` is
+    /// then its root's index among the graph's locals.
+    preheader: Option<(usize, bool)>,
 }
 #[derive(Clone)]
 struct Handler {
@@ -4336,7 +4340,8 @@ impl<M: Module> Codegen<'_, '_, M> {
         // #2614) and loaded back after the call.
         // A struct or slice parameter borrowed `inout` (#2829) is lent the
         // address of the caller's place: a local, or a struct field of one
-        // (`Codegen::address`); a slice only as a whole local.
+        // (`Codegen::address`); a slice as a whole local, or as a view with
+        // no place (#2653).
         let lent_type = |t: &Type| {
             crate::seq::is_slice_type(t)
                 || (!crate::seq::is_seq_type(t)
@@ -4356,6 +4361,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                 locals.contains_key(&place.root)
                     && (place.path.is_empty() || !crate::seq::is_slice_type(&p.ty))
             });
+            // A slice view with no place (`s[lo..hi]`, #2653) passes a
+            // fresh copy of its header, as `call_function_into` does.
+            let lent_view = a.place.is_none() && crate::seq::is_slice_type(&p.ty);
             match (a.pass, p.pass) {
                 (Pass::In, Pass::In) => {}
                 // A scalar handed on `sink` (#2962), such as a linear
@@ -4364,6 +4372,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                 (Pass::Sink, Pass::Sink) => {}
                 (Pass::Inout, Pass::Inout) if whole_local => {}
                 (Pass::Inout, Pass::Inout) if lent_place && lent_type(&p.ty) => {}
+                (Pass::Inout, Pass::Inout) if lent_view => {}
+                // A `ChunkSeq` field of a local (#3104) is lent the
+                // address of its handle word (`Codegen::address`), as a
+                // struct field is.
+                (Pass::Inout, Pass::Inout)
+                    if lent_place
+                        && a.place.as_ref().is_some_and(|place| !place.path.is_empty())
+                        && crate::seq::is_seq_type(&p.ty) => {}
                 _ => return None,
             }
         }
@@ -4434,14 +4450,15 @@ impl<M: Module> Codegen<'_, '_, M> {
         // A struct or enum passed `in` by value (#2841, such as the
         // `Option[T]` that `Option::unwrap_or` hands on to the free
         // `unwrap_or` when the inliner keeps the call): the call passes the
-        // address of the argument's value (`call_function_into`).
+        // address of the argument's value (`call_function_into`), plain
+        // data or not (#3104).
         let in_aggregate = |p: &Param| {
             p.pass == Pass::In
                 && !crate::seq::is_seq_type(&p.ty)
                 && !crate::seq::is_slice_type(&p.ty)
                 && !contains_function(self.world, &p.ty)
+                && !crate::strings::is_text(&p.ty)
                 && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
-                && aggregates::plain_data(self.world, &p.ty)
         };
         if specialized_function(self.world, &f)
             || fail_only(self.world, &f) != fails
@@ -4697,19 +4714,36 @@ impl<M: Module> Codegen<'_, '_, M> {
         // The slice parameters read once at entry (#2653), and the sequence
         // fields of struct parameters (#2873): each one's parameter index
         // (with its field count above `VIEW_STEPS_SHIFT`), the reads that
-        // take its receiver and its fields' offsets.
+        // take its receiver and its fields' offsets. A local read in a
+        // loop's preheader (#3132) is flagged `PREHEADER_VIEW`, with its
+        // preheader block after its reads.
         let views = self
             .entry_views(body)
             .ok_or("a header hoist the body hook refused")?;
         args.push(views.len() as u64);
         for view in views {
+            let flags = match view.preheader {
+                Some((_, slice)) => {
+                    crate::codegen_swap::body::PREHEADER_VIEW
+                        | if slice {
+                            crate::codegen_swap::body::PREHEADER_SLICE
+                        } else {
+                            0
+                        }
+                }
+                None => 0,
+            };
             args.push(
                 view.param as u64
-                    | (view.offsets.len() as u64) << crate::codegen_swap::body::VIEW_STEPS_SHIFT,
+                    | (view.offsets.len() as u64) << crate::codegen_swap::body::VIEW_STEPS_SHIFT
+                    | flags,
             );
             args.push(view.reads.len() as u64);
             args.extend(view.reads);
             args.extend(view.offsets);
+            if let Some((block, _)) = view.preheader {
+                args.push(block as u64);
+            }
         }
         // The sequence runtime's argument words (#2653): the first free of
         // a drop slot in an object defines the runtime there, as
@@ -4861,37 +4895,61 @@ impl<M: Module> Codegen<'_, '_, M> {
         let mut views = vec![];
         for hoist in crate::bounds_hoist::header_hoists(graph) {
             let seq = crate::seq::is_seq_type(&hoist.ty);
-            if !hoist.entry
-                || !(crate::seq::is_slice_type(&hoist.ty) || seq)
-                || (!hoist.place.path.is_empty() && (!seq || !self.generic_vars.is_empty()))
-            {
+            let slice = crate::seq::is_slice_type(&hoist.ty);
+            if !(slice || seq) {
                 return None;
-            }
-            let param = graph
-                .params
-                .iter()
-                .position(|p| p.name == hoist.place.root)?;
-            // A field's handle is loaded from its offset in the struct the
-            // parameter points to (`Codegen::expr` of the field place).
-            let mut offsets = vec![];
-            let mut ty = crate::numeric::default_type(&graph.params[param].ty);
-            for field in &hoist.place.path {
-                let layout = Layout::of(self.world, &ty).ok()?;
-                let f = layout.field(field)?;
-                offsets.push(f.offset as i64 as u64);
-                ty = crate::numeric::default_type(&f.ty);
             }
             let mut reads = vec![];
             for read in &hoist.reads {
                 reads.push(graph.values.keys().position(|v| v == read)? as u64);
             }
+            // A loop's preheader reads a whole local or parameter
+            // (`seq_hoist_header`): its index among the graph's locals,
+            // which the plan lists in the same order.
+            if !hoist.place.path.is_empty() && (!seq || !self.generic_vars.is_empty()) {
+                return None;
+            }
+            if !hoist.entry {
+                let (local, root) = graph
+                    .locals
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (l, _))| **l == hoist.place.root)
+                    .map(|(k, (_, ty))| (k, ty))?;
+                views.push(EntryView {
+                    param: local,
+                    reads,
+                    offsets: self.field_offsets(root, &hoist.place.path)?,
+                    preheader: Some((hoist.preheader, slice)),
+                });
+                continue;
+            }
+            let param = graph
+                .params
+                .iter()
+                .position(|p| p.name == hoist.place.root)?;
             views.push(EntryView {
                 param,
                 reads,
-                offsets,
+                offsets: self.field_offsets(&graph.params[param].ty, &hoist.place.path)?,
+                preheader: None,
             });
         }
         Some(views)
+    }
+    /// The byte offset of each field of `path` from a value of type `ty`:
+    /// a sequence field's handle is loaded from its offset in the struct
+    /// its root points to (`Codegen::expr` of the field place).
+    fn field_offsets(&self, ty: &Type, path: &[String]) -> Option<Vec<u64>> {
+        let mut offsets = vec![];
+        let mut ty = crate::numeric::default_type(ty);
+        for field in path {
+            let layout = Layout::of(self.world, &ty).ok()?;
+            let f = layout.field(field)?;
+            offsets.push(f.offset as i64 as u64);
+            ty = crate::numeric::default_type(&f.ty);
+        }
+        Some(offsets)
     }
     /// The enum shape a top-level graph `f` returns as words: the
     /// function's own register-result ABI when its result is a small enum

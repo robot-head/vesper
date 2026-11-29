@@ -20,16 +20,17 @@ use @vesper/wit-component::comp::encode as wit_encode;
 use @vesper/wit-component::wit::parse as parse_wit;
 use @vesper/wasm-backend::err::{WErr, format_werr, werr};
 use @vesper/wasm-backend::ir::{
-    CallRow, Pair, add_eff_decl, add_fn_sig, empty_facts, push_hop, set_expr_handler
+    CallRow, Pair, add_eff_decl, add_fn_sig, empty_facts, push_hop, set_expr_closure,
+    set_expr_handler
 };
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper-std/env::{arg, arg_count, var};
 use @vesper-std/fs::{IoError, write_path};
 use self::ast_lower::{
-    build_ir_ast, build_ir_ast_for_entry, build_ir_ast_traits, contains_byte_strings,
-    contains_pattern_rests
+    build_ir_ast, build_ir_ast_traits, contains_byte_strings, contains_pattern_rests
 };
 use self::collect::{collect_program, collect_program_traits};
+use self::byte_views::{byte_views_valid};
 use self::traits::{
     DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mono_plan, mono_plan_new
 };
@@ -48,11 +49,16 @@ use self::sugar_policy::{
     explicit_access_valid, has_failure, policy_inputs, resolve_rows
 };
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
-use self::linear::{LinearCode, check_linear, write_linear_fault};
+use self::linear::{LinearCode, check_linear, check_region_linear, write_linear_fault};
+use self::region_flow::{check_region_rewinds};
+use self::region_signatures::{check_region_signatures};
 
+const X_CLOSURE: u8 = 21;
+const INVALID_TYPE_ALIAS: Str = "E0221 invalid, cyclic, or incorrectly applied type alias";
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
 const BYTE_STRING_CHECK: Str = "E1531 byte strings require the Rust source checker's read-only view checks";
-const PATTERN_REST_CHECK: Str = "E0211 named pattern rests require the checked field ownership pass";
+const BYTE_STRING_VIEW_CHECK: Str = "E1531 a Stage 2 byte string must stay a read-only view";
+const PATTERN_REST_CHECK: Str = "E0211 Stage 2 requires valid named fields and copy types for omitted fields in a rest pattern";
 
 /// Check the sugar policy wire and explicit accesses in assembled modules.
 pub fn sugar_policy_access_valid(
@@ -81,14 +87,16 @@ pub fn sugar_policy_exports_valid(
     if !resolve_rows(inout sugar, inout assembly, inout names, inout types) {
         return false;
     }
+    let mut region_errors = ChunkSeq::new[u8]();
     let (_, _, _, _, _, violation) = typecheck_ast(
         in ast,
         sink names,
         sink types,
         sink world,
-        sink sugar
+        sink sugar,
+        inout region_errors
     );
-    !has_failure(violation)
+    !has_failure(violation) && region_errors.len() == 0
 }
 
 const OUTPUT_WRITE_FAILED: u64 = 4;
@@ -526,10 +534,15 @@ pub fn stage2_lower_dir_with(
             return Option::None;
         },
     };
-    let (ir_ast0, names_seed, types_seed, world0, dyn_out) = front_with_traits(
+    let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match front_with_traits(
         in mods,
-        inout foreign
-    );
+        inout foreign,
+        in "",
+        inout err
+    ) {
+        Option::Some(front) => front,
+        Option::None => return Option::None,
+    };
     if contains_byte_strings(in ir_ast0) {
         err.extend(in BYTE_STRING_CHECK.as_bytes());
         return Option::None;
@@ -567,8 +580,12 @@ pub fn stage2_lower_dir_with(
         sink names0,
         sink types0,
         sink world0,
-        sink sugar
+        sink sugar,
+        inout err
     );
+    if err.len() != 0 {
+        return Option::None;
+    }
     match bad_sugar {
         Option::Some(problem) => {
             write_policy_diagnostic(problem, inout err);
@@ -597,15 +614,24 @@ pub fn stage2_lower_dir_with(
     lower_table_reads(inout ir_ast, inout names, in types, in world);
     // `recv.eq(arg)` on a sequence is the method, not `==`.
     restore_seq_eq(inout ir_ast, in types, in world);
-    let c = Ctx {
+    let mut c = Ctx {
         names: names,
         types: types,
         world: world,
         tmap: ChunkSeq::new[u32](),
         nmap: ChunkSeq::new[u32]()
     };
+    let linear_fault = check_region_linear(in ir_ast, inout c);
+    if linear_fault.code != LinearCode::None {
+        write_linear_fault(in c.names, linear_fault, inout err);
+        return Option::None;
+    }
     let top_fns = ir_ast.fns.len();
     let mut low = l_new(sink c, sink ir_ast);
+    check_region_rewinds(inout low, inout err);
+    if err.len() != 0 {
+        return Option::None;
+    }
     lower_all(inout low);
     rows_of_nested(inout low, top_fns);
     Option::Some(Lowered {
@@ -641,27 +667,53 @@ fn rows_of_nested(inout low: L, top_fns: u64) {
 // `check_lowered_package` checks pass 1 and then the elaborated module.
 fn front_with_traits(
     in mods: ChunkSeq[AssembledModule],
-    inout foreign: Foreign
-) -> (IrAst, Names, Types, World, DynOut) {
+    inout foreign: Foreign,
+    in entry_name: Str,
+    inout err: ChunkSeq[u8]
+) -> Option[(IrAst, Names, Types, World, DynOut)] {
     // The heap mark before the first pass (0 without Stage 2's heap).
     let scratch = stage2_heap_mark();
     let mut names0 = names_new();
     let types0 = types_new(inout names0);
     let mut first = collect_program_traits(in mods, sink names0, sink types0, sink mono_plan_new());
+    check_region_signatures(inout first, inout err);
+    if err.len() != 0 {
+        return Option::None;
+    }
     if first.tr.traits.len() == 0 && first.tr.confs.len() == 0 {
         add_foreign_decls(inout first, inout foreign);
-        let (ir, n, t, wd) = build_ir_ast_for_entry(sink first, in mods, in "");
-        return (ir, n, t, wd, dyn_out_new());
+        let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
+            sink first,
+            in mods,
+            in entry_name
+        );
+        if invalid_alias {
+            err.extend(in INVALID_TYPE_ALIAS.as_bytes());
+            return Option::None;
+        }
+        return Option::Some((ir, n, t, wd, dyn_out_new()));
     }
-    let (ir1, names1, types1, world1, tr1) = build_ir_ast_traits(sink first, in mods, in "");
+    let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
+        sink first,
+        in mods,
+        in ""
+    );
+    if invalid_alias {
+        err.extend(in INVALID_TYPE_ALIAS.as_bytes());
+        return Option::None;
+    }
     let (names2, types2, _world2, _rows, _pairs, _bad, calls, tr2) = typecheck_ast_traits(
         in ir1,
         sink names1,
         sink types1,
         sink world1,
         sink empty_inputs(),
-        sink tr1
+        sink tr1,
+        inout err
     );
+    if err.len() != 0 {
+        return Option::None;
+    }
     let mut names = names2;
     let mut types = types2;
     let plan = mono_plan(in ir1, in tr2, in calls, inout names, inout types);
@@ -675,8 +727,16 @@ fn front_with_traits(
     );
     let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
     add_foreign_decls(inout second, inout foreign);
-    let (ir, n, t, wd) = build_ir_ast_for_entry(sink second, in mods, in "");
-    (ir, n, t, wd, dyn_k)
+    let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
+        sink second,
+        in mods,
+        in entry_name
+    );
+    if invalid_alias {
+        err.extend(in INVALID_TYPE_ALIAS.as_bytes());
+        return Option::None;
+    }
+    Option::Some((ir, n, t, wd, dyn_k))
 }
 
 // What the first pass hands the second (its names, types, plan and `dyn`
@@ -771,8 +831,36 @@ pub fn stage2_lower_entry(
     inout pairs: ChunkSeq[Pair],
     inout fault: (u64, u64)
 ) -> Option[L] eff [Ffi[StdFs]] {
+    stage2_lower_entry_impl(
+        in root_dir,
+        in out_wasm,
+        in entry_name,
+        want_syms,
+        inout stage_log,
+        inout front_perm_buf,
+        inout entry,
+        inout calls,
+        inout pairs,
+        false,
+        inout fault
+    )
+}
+
+fn stage2_lower_entry_impl(
+    in root_dir: Str,
+    in out_wasm: Str,
+    in entry_name: Str,
+    want_syms: bool,
+    inout stage_log: ChunkSeq[u8],
+    inout front_perm_buf: ChunkSeq[u8],
+    inout entry: u32,
+    inout calls: ChunkSeq[CallRow],
+    inout pairs: ChunkSeq[Pair],
+    allow_byte_views: bool,
+    inout fault: (u64, u64)
+) -> Option[L] eff [Ffi[StdFs]] {
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
-    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), false) {
+    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), true) {
         Option::Some(b) => b,
         Option::None => {
             let mut d = ChunkSeq::new[u8]();
@@ -823,17 +911,38 @@ pub fn stage2_lower_entry(
         },
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
-    let collected = collect_program(in mods);
-    write_stage(want_syms, in out_wasm, in "build_ir_ast", inout stage_log);
-    let (ir_ast0, names_seed, types_seed, world0_in) = build_ir_ast_for_entry(
-        sink collected,
+    let mut detail = ChunkSeq::new[u8]();
+    let mut foreign = foreign_none();
+    let (ir_ast0, names_seed, types_seed, world0_in, objects) = match front_with_traits(
         in mods,
-        in entry_name
-    );
-    if contains_byte_strings(in ir_ast0) {
-        write_err_header(in out_wasm, in "typecheck", in BYTE_STRING_CHECK.as_bytes());
-        fault = (2, BYTE_STRING_CHECK.len());
+        inout foreign,
+        in entry_name,
+        inout detail
+    ) {
+        Option::Some(front) => front,
+        Option::None => {
+            write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+            fault = (2, detail.len());
+            return Option::None;
+        },
+    };
+    if objects.vtabs.len() != 0 || objects.stubs.len() != 0 {
+        let message = "boxed trait objects require a backend with vtable support";
+        write_err_header(in out_wasm, in "typecheck", in message.as_bytes());
+        fault = (2, message.len());
         return Option::None;
+    }
+    if contains_byte_strings(in ir_ast0) {
+        if !allow_byte_views || !byte_views_valid(in ir_ast0, in names_seed, in types_seed) {
+            let message = if allow_byte_views {
+                BYTE_STRING_VIEW_CHECK
+            } else {
+                BYTE_STRING_CHECK
+            };
+            write_err_header(in out_wasm, in "typecheck", in message.as_bytes());
+            fault = (2, message.len());
+            return Option::None;
+        }
     }
     if contains_pattern_rests(in ir_ast0, in names_seed) {
         write_err_header(in out_wasm, in "typecheck", in PATTERN_REST_CHECK.as_bytes());
@@ -881,13 +990,20 @@ pub fn stage2_lower_entry(
     } else {
         write_stage(want_syms, in out_wasm, in "typecheck_ast", inout stage_log);
     }
+    let mut region_errors = ChunkSeq::new[u8]();
     let (names, types, world, call_rows, call_pairs, bad_sugar) = typecheck_ast(
         in ir_ast,
         sink names0,
         sink types0,
         sink world0,
-        sink sugar
+        sink sugar,
+        inout region_errors
     );
+    if region_errors.len() != 0 {
+        write_err_header(in out_wasm, in "typecheck", in region_errors.as_slice());
+        fault = (2, region_errors.len());
+        return Option::None;
+    }
     match bad_sugar {
         Option::Some(problem) => {
             let mut detail = ChunkSeq::new[u8]();
@@ -930,6 +1046,13 @@ pub fn stage2_lower_entry(
     write_stage(want_syms, in out_wasm, in "lower_all", inout stage_log);
     let top_fns = ir_ast.fns.len();
     let mut low = l_new(sink c, sink ir_ast);
+    let mut detail = ChunkSeq::new[u8]();
+    check_region_rewinds(inout low, inout detail);
+    if detail.len() != 0 {
+        write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+        fault = (2, detail.len());
+        return Option::None;
+    }
     lower_all(inout low);
     rows_of_nested(inout low, top_fns);
     Option::Some(low)
@@ -950,7 +1073,7 @@ fn stage2_compile_dir_impl(
     let mut call_rows = ChunkSeq::new[CallRow]();
     let mut call_pairs = ChunkSeq::new[Pair]();
     let mut fault: (u64, u64) = (0, 0);
-    let mut low = match stage2_lower_entry(
+    let mut low = match stage2_lower_entry_impl(
         in root_dir,
         in out_wasm,
         in entry_name,
@@ -960,6 +1083,7 @@ fn stage2_compile_dir_impl(
         inout entry_sym,
         inout call_rows,
         inout call_pairs,
+        true,
         inout fault
     ) {
         Option::Some(low) => low,
@@ -1075,6 +1199,25 @@ fn stage2_compile_dir_impl(
             Option::Some(row) => set_by_symbol(inout fn_by_sym, row.name, n32(inc(fi))),
             Option::None => {},
         }
+    }
+    for xi in 0..low.ast.exs.len() {
+        let expr = low.ast.ex(xi);
+        if expr.kind != X_CLOSURE {
+            continue;
+        }
+        let body = low.ast.ex(expr.c);
+        let closure = nested_sym(inout c2, in "$closure_", body.s0, body.s1);
+        if u32_at(in fn_by_sym, w(closure)) == 0 {
+            continue;
+        }
+        let params = prog_fn_params(in prog, in fn_by_sym, closure);
+        let mut free = ChunkSeq::new[u32]();
+        if params.len() >= expr.n {
+            for i in 0..wrapping_sub(params.len(), expr.n) {
+                free.push(u32_at(in params, i));
+            }
+        }
+        set_expr_closure(inout facts, expr.a, closure, in free);
     }
     for hi in 0..low.ast.hds.len() {
         match low.ast.hds.try_get(hi) {

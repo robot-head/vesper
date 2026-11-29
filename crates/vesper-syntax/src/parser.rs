@@ -465,7 +465,9 @@ fn parse_module_profile(
         trait_bounds: vec![],
         uses: vec![],
         public_items: vec![],
+        type_aliases: vec![],
         effect_aliases: vec![],
+        conditional_bindings: None,
         extra_items: vec![],
         pending_bounds: vec![],
         limits,
@@ -505,6 +507,7 @@ fn parse_module_profile(
     module.trait_bounds = std::mem::take(&mut p.trait_bounds);
     module.uses = std::mem::take(&mut p.uses);
     module.public_items = std::mem::take(&mut p.public_items);
+    module.type_aliases = std::mem::take(&mut p.type_aliases);
     if p.halted {
         module = Module::default();
     }
@@ -565,7 +568,9 @@ struct Parser<'a> {
     uses: Vec<UseDecl>,
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
+    type_aliases: Vec<TypeAlias>,
     effect_aliases: Vec<effect_aliases::Alias>,
+    conditional_bindings: Option<Vec<ConditionalBinding>>,
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
@@ -1177,7 +1182,7 @@ impl<'a> Parser<'a> {
             false
         }
     }
-    /// Consumes a balanced `(...)` argument list for `@test(...)` or `@test_case(...)`.
+    /// Consumes a balanced parenthesized attribute argument list.
     fn attr_paren_args(&mut self) {
         self.expect(K::LParen);
         let mut depth: usize = 1;
@@ -1217,9 +1222,50 @@ impl<'a> Parser<'a> {
                 self.error("@test_case requires an argument list in parentheses");
             }
             true
+        } else if self.at(K::At) && self.at_word(1, "case") {
+            self.bump_token();
+            self.bump_token();
+            if self.at(K::LParen) {
+                self.attr_paren_args();
+            } else {
+                self.error("@case requires a named invocation in parentheses");
+            }
+            true
         } else {
             false
         }
+    }
+    fn derive_attr(&mut self, requests: &mut Vec<TraitRef>) {
+        self.bump_token();
+        self.bump_token();
+        self.expect(K::LParen);
+        if self.at(K::RParen) {
+            self.error("@derive requires at least one trait");
+        }
+        while !self.at(K::RParen) && !self.at(K::Eof) {
+            let span = self.span();
+            if self.at(K::Upper) && matches!(self.text(0), "Eq" | "Ord" | "Hash") {
+                if requests.iter().any(|request| request.name == self.text(0)) {
+                    self.error("duplicate trait in @derive");
+                    self.bump_token();
+                } else {
+                    let name = self.bump();
+                    requests.push(TraitRef {
+                        package: None,
+                        name,
+                        args: vec![],
+                        span,
+                    });
+                }
+            } else {
+                self.error("expected Eq, Ord or Hash in @derive");
+                self.bump_token();
+            }
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.expect(K::RParen);
     }
     fn at_test_block(&self) -> bool {
         self.at_word(0, "test") && self.nth(1) == K::LBrace
@@ -1273,11 +1319,22 @@ impl<'a> Parser<'a> {
             self.skip_test_block();
             return None;
         }
+        if self.at(K::At) && self.at_word(1, "export") {
+            self.bump_token();
+            self.bump_token();
+            if self.at(K::LParen) {
+                self.attr_paren_args();
+                self.eat(K::Semi);
+            } else {
+                self.error("@export requires an argument list in parentheses");
+            }
+            return None;
+        }
         if self.surface
             && self.at_sugar_phrase()
             && !matches!(
                 self.text(0),
-                "pub" | "use" | "const" | "tiled" | "wire" | "macro" | "trait" | "model"
+                "pub" | "use" | "const" | "type" | "tiled" | "wire" | "macro" | "trait" | "model"
             )
         {
             self.sugar_phrase(SUGAR_ITEM);
@@ -1341,6 +1398,7 @@ impl<'a> Parser<'a> {
         }
         let mut fip = false;
         let mut has_test_attr = false;
+        let mut derive_requests = vec![];
         let mut public = false;
         loop {
             if self.fip_attr() {
@@ -1351,10 +1409,15 @@ impl<'a> Parser<'a> {
                 has_test_attr = true;
                 continue;
             }
+            if self.at(K::At) && self.at_word(1, "derive") {
+                self.derive_attr(&mut derive_requests);
+                continue;
+            }
             if !public
                 && self.at_word(0, "pub")
                 && (self.at_word(1, "trait")
                     || (self.at_word(1, "const") && self.nth(2) == K::Upper)
+                    || (self.at_word(1, "type") && self.nth(2) == K::Upper)
                     || self.at_word(1, "model")
                     || matches!(self.nth(1), K::Fn | K::Struct | K::Enum | K::Effect)
                     || (matches!(self.nth(1), K::Copy | K::Affine | K::Linear)
@@ -1362,7 +1425,9 @@ impl<'a> Parser<'a> {
                     || (self.nth(1) == K::At
                         && (self.at_word(2, "fip")
                             || self.at_word(2, "test")
-                            || self.at_word(2, "test_case"))))
+                            || self.at_word(2, "test_case")
+                            || self.at_word(2, "case")
+                            || self.at_word(2, "derive"))))
             {
                 self.bump_token();
                 public = true;
@@ -1374,7 +1439,16 @@ impl<'a> Parser<'a> {
             self.error("@fip may only annotate a fn declaration");
         }
         if has_test_attr && !self.at(K::Fn) {
-            self.error("@test and @test_case may only annotate a fn declaration");
+            self.error("@test, @test_case and @case may only annotate a fn declaration");
+        }
+        if !derive_requests.is_empty()
+            && !(self.at(K::Struct)
+                || (matches!(self.kind(), K::Copy | K::Affine | K::Linear)
+                    && self.nth(1) == K::Struct)
+                || (self.at_word(0, "wire") && self.nth(1) == K::Struct)
+                || self.at_word(0, "tiled"))
+        {
+            self.error("@derive may only annotate a struct declaration");
         }
         if cli
             && !(self.at(K::Struct)
@@ -1385,6 +1459,14 @@ impl<'a> Parser<'a> {
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
             return Some((Item::Function(Box::new(self.const_item(start))), public));
+        }
+        if self.at_word(0, "type") {
+            let alias = self.type_alias(start);
+            if public {
+                self.public_items.push(alias.name.clone());
+            }
+            self.type_aliases.push(alias);
+            return None;
         }
         if self.at(K::Effect) && self.at_word(1, "alias") {
             if public {
@@ -1448,6 +1530,28 @@ impl<'a> Parser<'a> {
                 }
                 self.own_type_bounds(&name);
                 let fields = self.fields(cli);
+                if !derive_requests.is_empty() {
+                    let self_ty = Type::Named(
+                        name.clone(),
+                        generics
+                            .iter()
+                            .map(|g| Type::Named(g.name.clone(), vec![]))
+                            .collect(),
+                    );
+                    self.extra_items
+                        .extend(derive_requests.into_iter().map(|trait_ref| {
+                            Item::Conformance(Conformance {
+                                kind: ConformanceKind::Canonical,
+                                generics: generics.clone(),
+                                self_ty: self_ty.clone(),
+                                span: trait_ref.span.clone(),
+                                trait_ref,
+                                where_clauses: vec![],
+                                assoc: vec![],
+                                methods: vec![],
+                            })
+                        }));
+                }
                 Some(Item::Adt(Adt {
                     name: name.clone(),
                     mode,
@@ -1683,6 +1787,30 @@ impl<'a> Parser<'a> {
             span: start..self.start(),
         }
     }
+
+    fn type_alias(&mut self, start: usize) -> TypeAlias {
+        self.bump_token();
+        let name = self.upper();
+        let mut params = vec![];
+        if self.eat(K::LBracket) {
+            while !self.at(K::RBracket) && !self.at(K::Eof) {
+                params.push(self.upper());
+                if !self.eat(K::Comma) {
+                    break;
+                }
+            }
+            self.expect(K::RBracket);
+        }
+        self.expect(K::Eq);
+        let ty = self.ty();
+        self.expect(K::Semi);
+        TypeAlias {
+            name,
+            params,
+            ty,
+            span: start..self.end(),
+        }
+    }
     fn at_method(&self) -> bool {
         self.at(K::Fn)
             || (self.at_word(0, "pub")
@@ -1801,7 +1929,12 @@ impl<'a> Parser<'a> {
             };
             // A value built from literals and earlier members by operators
             // is folded to its literal, so every use is free and a pattern.
-            let value = match fold_member(&value, name, &known) {
+            let earlier_member = |n: &str| {
+                let member = n.strip_prefix(name)?.strip_prefix("::")?;
+                u64::try_from(*known.get(member)?).ok()
+            };
+            let value = match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, &earlier_member)
+            {
                 Some(n) => Expr {
                     kind: ExprKind::Literal(Literal::Int(i128::from(n))),
                     span: value.span.clone(),
@@ -2998,9 +3131,9 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.bump_token();
         let keyword = start..self.end();
-        let pattern = self.condition_pattern();
+        let (pattern, mutable) = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = self.condition_block(pattern.as_ref());
+        let then = self.condition_block(pattern.as_ref(), mutable);
         let end = self.end();
         let span = condition.span.start..end;
         let exit = Box::new(Expr {
@@ -3122,9 +3255,9 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.expect(K::If);
         let keyword = start..self.end();
-        let pattern = self.condition_pattern();
+        let (pattern, mutable) = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = self.condition_block(pattern.as_ref());
+        let then = self.condition_block(pattern.as_ref(), mutable);
         let otherwise = if self.eat(K::Else) {
             Some(Box::new(if self.at(K::If) {
                 self.if_expr()
@@ -3144,24 +3277,56 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn condition_pattern(&mut self) -> Option<Pattern> {
+    fn condition_pattern(&mut self) -> (Option<Pattern>, Vec<ConditionalBinding>) {
         if self.eat(K::Let) {
+            let previous = self.conditional_bindings.replace(vec![]);
             let pattern = self.pattern();
+            let bindings =
+                std::mem::replace(&mut self.conditional_bindings, previous).unwrap_or_default();
             self.expect(K::Eq);
-            Some(pattern)
+            (Some(pattern), bindings)
         } else {
-            None
+            (None, vec![])
         }
     }
 
-    fn condition_block(&mut self, pattern: Option<&Pattern>) -> Box<Expr> {
+    fn condition_block(
+        &mut self,
+        pattern: Option<&Pattern>,
+        mutable: Vec<ConditionalBinding>,
+    ) -> Box<Expr> {
         let outer = self.bound_values.mark();
         if let Some(pattern) = pattern {
             pattern_bindings(pattern, &mut self.bound_values);
         }
-        let block = Box::new(self.block());
+        for binding in &mutable {
+            self.bound_values.insert(binding.name.clone());
+        }
+        let mut block = self.block();
         self.bound_values.restore(outer);
-        block
+        if let ExprKind::Block { statements, .. } = &mut block.kind
+            && !mutable.is_empty()
+        {
+            statements.splice(
+                0..0,
+                mutable.into_iter().map(|binding| Statement::Let {
+                    pat: Pattern {
+                        kind: PatternKind::Bind(binding.name),
+                        integer_kind: None,
+                        float_kind: None,
+                        span: binding.span.clone(),
+                    },
+                    ty: Type::Infer,
+                    value: Expr {
+                        kind: ExprKind::Name(binding.temporary),
+                        span: binding.span,
+                    },
+                    mutable: true,
+                }),
+            );
+            block = self.record_expr(block);
+        }
+        Box::new(block)
     }
 
     fn conditional(
@@ -4190,7 +4355,28 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let kind = if !negative && self.surface && self.at_pattern_phrase() {
+        let kind = if !negative
+            && self.conditional_bindings.is_some()
+            && self.at_word(0, "mut")
+            && (self.nth(1) == K::Lower || contextual_kind(self.nth(1)))
+        {
+            self.bump_token();
+            let span = self.span();
+            if self.at_word(0, "_") {
+                self.error("expected pattern");
+            }
+            let name = self.lower();
+            let temporary = format!("$mut_pat_{}", span.start);
+            self.conditional_bindings
+                .as_mut()
+                .expect("conditional pattern bindings are active")
+                .push(ConditionalBinding {
+                    name,
+                    temporary: temporary.clone(),
+                    span,
+                });
+            PatternKind::Bind(temporary)
+        } else if !negative && self.surface && self.at_pattern_phrase() {
             self.pattern_phrase();
             PatternKind::Wild
         } else if let Some(l) = self.literal() {
@@ -4572,6 +4758,12 @@ fn multiline_string_value(token: &str) -> Option<String> {
     Some(result)
 }
 
+struct ConditionalBinding {
+    name: String,
+    temporary: String,
+    span: Span,
+}
+
 fn let_else_binders(pattern: &Pattern, binders: &mut Vec<Pattern>) {
     match &pattern.kind {
         PatternKind::Bind(_) => binders.push(pattern.clone()),
@@ -4652,22 +4844,18 @@ pub(crate) fn contextual_item_names(
     names
 }
 
-/// The value of a value enum member's initializer built from non-negative
-/// integer literals, the enum's earlier non-negative members `Name::M`
-/// (`known`) and the operators `+ - * / % & | ^ << >>`, when every step
-/// stays within `0..=u64::MAX`. Range checks against the representation
-/// stay with the checker, which sees the folded literal.
-fn fold_member(
+/// A nonnegative integer expression whose operands and intermediate results
+/// fit the specified bound, with shifts within the specified width.
+fn fold_nonnegative_integer(
     e: &Expr,
-    name: &str,
-    known: &std::collections::BTreeMap<String, i128>,
+    maximum: u64,
+    width: u32,
+    name_value: &impl Fn(&str) -> Option<u64>,
 ) -> Option<u64> {
-    let fold = |e: &Expr| fold_member(e, name, known);
-    match &e.kind {
+    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, name_value);
+    let value = match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
-        ExprKind::Name(n) => known
-            .get(n.strip_prefix(name)?.strip_prefix("::")?)
-            .and_then(|v| u64::try_from(*v).ok()),
+        ExprKind::Name(n) => name_value(n),
         ExprKind::Block {
             statements,
             tail: Some(t),
@@ -4683,13 +4871,14 @@ fn fold_member(
                 "&" => Some(a & b),
                 "|" => Some(a | b),
                 "^" => Some(a ^ b),
-                "<<" if b < 64 && (a << b) >> b == a => Some(a << b),
-                ">>" if b < 64 => Some(a >> b),
+                "<<" if b < u64::from(width) && (a << b) >> b == a => Some(a << b),
+                ">>" if b < u64::from(width) => Some(a >> b),
                 _ => None,
             }
         }
         _ => None,
-    }
+    }?;
+    (value <= maximum).then_some(value)
 }
 
 /// The integer a constant initializer spells: a literal or a negated one.
@@ -4716,13 +4905,21 @@ fn int_value(e: &Expr) -> Option<i128> {
     }
 }
 
-/// The literal value of a module constant's function, when its initializer
-/// is an integer (possibly negated) or `bool` literal: such a constant may
-/// be a match pattern. A literal past `i128::MAX` is kept as `WideInt`.
+/// The literal value of a module constant's function, for use in patterns.
+/// Includes checked nonnegative integer expressions on one-word kinds.
 pub fn const_literal(f: &Function) -> Option<Literal> {
     let body = f.body.as_ref()?;
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
+    }
+    if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(&f.result)
+        && !kind.wide()
+        && let Some(n) =
+            fold_nonnegative_integer(body, u64::try_from(kind.max()).ok()?, kind.bits(), &|_| {
+                None
+            })
+    {
+        return Some(Literal::Int(i128::from(n)));
     }
     match &body.kind {
         ExprKind::Block {

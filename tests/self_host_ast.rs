@@ -582,6 +582,16 @@ fn dump_module(m: &Module) -> String {
     for item in &m.items {
         d.item(item, 1);
     }
+    for alias in &m.type_aliases {
+        d.line(
+            1,
+            &format!("type_alias {}{}", q(&alias.name), sp(&alias.span)),
+        );
+        for param in &alias.params {
+            d.line(2, &format!("param {}", q(param)));
+        }
+        d.ty(&alias.ty, 2);
+    }
     for u in &m.model_uses {
         d.line(
             1,
@@ -976,8 +986,10 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "fn f(x: [[X as Convert[bool]]::Output; 2], y: [N, M * K]) -> [[X as A]::Item as B]::Output { x }",
         "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[@16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); (x)[r](); }",
         "fn f() { let A { item: B { n, .. }, .. } = source; match source { A { .. } => x } }",
+        "fn f() { if let Some(mut x) = option { x = 42; x } else { 0 }; while let A { field: Some(mut x), .. } = value { x = 42; } }",
         // Constants: every use becomes a call of `const$NAME`.
         "const A: u8 = 1; const B: [u8; 2] = [A; 2]; fn f() -> u8 { A + B.0 + g(A) } fn g(x: u8) -> u8 { let A = 1; x }",
+        "const OP: u8 = (1 << 4) | (2 + 1); const BAD: u8 = (255 + 1) - 255; const SHIFT: u8 = 1 << 8; fn f(x: u8) -> u8 { match x { OP => 1, BAD => 2, SHIFT => 3, _ => 0 } }",
         "pub const N: u64 = 0x10; impl S { fn f() -> u64 { N } } trait T { fn g(); } model M: T for S { fn g() { N; } }",
         "pub enum C: u8 { A, B = 4, D, E = C::D | 1, F = C::E << 2, G = C::F - 100, H = C::G + 1, } enum N: i32 { M = -2, O, P, Q = N::O + 1 } enum Z: u8 {} enum B: bool { T = true }",
         "enum E: u64 { A = 18446744073709551615, B, C = 1 << 64, D = 2 / 0, E = (1), F = { 3 } } fn f(x: u8) -> u8 { match (x, 1) { (E::A, C::B) | (LIMIT, _) => 1, (C::B(y), N::M) => y, _ => 2 } } const LIMIT: u8 = 3;",
@@ -1043,6 +1055,10 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "test { fn helper() {} @test fn t() {} } fn break() {} test { fn loop() {} } fn g() { loop }",
         "@test fn a() {} @test(should_fail) pub fn b() {} pub @test_case(1, (2, 3)) fn c(x: u8) {} @fip @test pub fn d() {}",
         "@test struct S {} @test_case fn e() {} test fn h() {}",
+        "pub @case(edge((2 + 3))) fn c(x: u8) {} @case fn e() {} @case(one()) struct S {}",
+        "pub @derive(Eq, Hash,) @derive(Ord) copy struct Key[T: copy + Eq] { value: T }",
+        "@derive() struct Empty {} @derive(Eq, Eq, Other) enum Wrong { A }",
+        "@export(abi 3 options); @export(instance pair[(u8, u16)]) pub fn take() {}",
         // A tile width equal to u32::MAX is still present.
         "tiled(4294967295) struct S {} tiled(4294967294) struct T {} tiled(4294967296) struct U {} tiled() struct V {}",
         // Recovery.
@@ -1518,6 +1534,43 @@ fn compare_crossed(m: &Module) -> Option<String> {
     let rust = dump_module(m);
     let vesper = crossed_dump(m);
     (rust != vesper).then(|| first_difference(&rust, &vesper))
+}
+
+#[test]
+fn transparent_type_aliases_cross_into_vesper() {
+    let source = "
+pub type Pair[T] = (T, T);
+type Count = u64;
+fn main() -> Pair[Count] { (1, 2) }
+";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(compare(source), None);
+    assert_eq!(compare_crossed(&parsed.module), None);
+}
+
+#[test]
+fn transparent_aliases_check_unused_arguments() {
+    for (argument, expected) in [("Missing", "unknown type"), ("u64[u8]", "expects 0")] {
+        let source = format!("type Ignore[T] = u64; fn main() -> Ignore[{argument}] {{ 42 }}");
+        let parsed = parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = check::check(&parsed.module);
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(expected)),
+            "{:?}",
+            checked.diagnostics
+        );
+    }
+    let valid = parser::parse(
+        "type Ignore[T] = u64; fn value[T: copy]() -> Ignore[T] { 42 } fn main() -> u64 { value[u8]() }",
+    );
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    let checked = check::check(&valid.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
 }
 
 /// Every repository source's module crosses into `@vesper/ast` unchanged,

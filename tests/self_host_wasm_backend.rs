@@ -324,6 +324,7 @@ pub struct Tally {
 /// Every case under every configuration: Rust `compile` against the port.
 pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
+    check_unused_wide_literal(&f);
     check_handlers(&f);
     check_clock(&f);
     check_stdout(&f);
@@ -456,6 +457,25 @@ fn port_matches_rust() {
         eprintln!("DIFF {d}");
     }
     assert!(t.diffs.is_empty(), "{} differences", t.diffs.len());
+}
+
+fn check_unused_wide_literal(port: &Entry) {
+    let parsed = vesper::parser::parse(
+        "fn unused() -> i64 { let wide = 18446744073709551616; 0 }
+         fn main() -> i64 { 42 }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    for options in configs() {
+        let rust = wasm_backend::compile(world, "main", &options).expect("Rust compiles main");
+        let ours = compile_with(world, "main", &options, |input| port.words(input))
+            .expect("Vesper compiles main");
+        assert_eq!(ours.core, rust.core);
+        assert_eq!(ours.wit, rust.wit);
+        assert_eq!(ours.component, rust.component);
+    }
 }
 
 fn check_handlers(port: &Entry) {
@@ -735,6 +755,15 @@ fn saturating_casts_run_like_the_evaluator() {
          fn main() -> i64 { cast(0.0 / 0.0) }",
         "fn cast(x: f32) -> i16 { x as| i16 }
          fn main() -> i64 { if cast(-32769.0) == -32768 { 1 } else { 0 } }",
+        "fn signed(x: f64) -> i64 { saturating_i64(x) }
+         fn unsigned(x: f64) -> u64 { saturating_u64(x) }
+         fn small(x: f32) -> i16 { saturating_i16(x) }
+         fn main() -> i64 {
+             if signed(-9223372036854775808.0) == -9223372036854775808
+                 && unsigned(-1.0) == 0 && unsigned(18446744073709551616.0) == 18446744073709551615
+                 && small(-32769.0) == -32768 && signed(0.0 / 0.0) == 0
+             { 1 } else { 0 }
+         }",
         "fn lo(x: i128) -> u128 { x as| u128 }
          fn hi(x: u128) -> i128 { x as| i128 }
          fn small(x: i128) -> i8 { x as| i8 }

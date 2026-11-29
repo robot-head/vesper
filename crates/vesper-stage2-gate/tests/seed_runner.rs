@@ -33,6 +33,37 @@ const CORPUS_DIRS: [&str; 2] = ["tests/fixtures", "examples"];
 const MAX_CORPUS_BYTES: u64 = 1 << 20;
 /// The fewest corpus programs that must be compared.
 const MIN_COMPARED: usize = 50;
+/// Region fixtures accepted by the Rust Wasm backend. Keep their compilation
+/// mandatory even though the runner differential skips other Stage 2 refusals.
+const REGION_FIXTURES: &[&str] = &[
+    "accounting.ves",
+    "aggregates.ves",
+    "commit_reclaim.ves",
+    "fault_bound.ves",
+    "fault_stale.ves",
+    "linear_take.ves",
+    "nested_functions.ves",
+    "recursion.ves",
+];
+
+// Keep this fixture local to the gate. Adding it to the shared corpus
+// changes the programs selected by other tests' positional sampling.
+const REGION_CLOSURES: &str = r#"
+// A closure can use a region from inside its scope, or open its own region.
+fn main() -> i64 {
+    let read = region outside {
+        || region inner {
+            let p = inner.box(20);
+            inner.get(p)
+        }
+    };
+    region r {
+        let p = r.box(22);
+        let local = || r.get(p);
+        wrapping_add(read(), local())
+    }
+}
+"#;
 
 /// A package named `@vesper-test/<stem>` with no dependencies.
 fn manifest(stem: &str) -> String {
@@ -78,6 +109,237 @@ fn eligible(src: &str) -> bool {
 }
 
 #[test]
+fn named_pattern_rests_discard_only_known_copy_fields() {
+    with_large_stack(|| {
+        let dir = fresh("named-pattern-rests");
+        let compiler = stage_a(&dir);
+        let copy_fields = "
+copy struct Cell[T] { value: T }
+copy enum Packet { Data { answer: u64, spare: Cell[u64] }, Empty }
+pub fn main() -> u64 {
+    let packet = Packet::Data { answer: 42, spare: Cell { value: 0u64 } };
+    match packet { Packet::Data { answer, .. } => answer, Packet::Empty => 0 }
+}";
+        let component = build(&compiler, &dir, "copy-rest", copy_fields).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        for (label, source) in [
+            (
+                "linear-field",
+                "linear struct Pair { answer: u64, linear token: u64 }
+                 pub fn main() -> u64 {
+                     let Pair { answer, .. } = Pair { answer: 42, token: 0 };
+                     answer
+                 }",
+            ),
+            (
+                "unknown-field",
+                "copy struct Pair { answer: u64, spare: u64 }
+                 pub fn main() -> u64 {
+                     let Pair { missing, .. } = Pair { answer: 42, spare: 0 };
+                     missing
+                 }",
+            ),
+            (
+                "concealed-linear-field",
+                "linear struct Token { bits: u64 }
+                 copy struct Payload { copy token: Token }
+                 copy struct Pair { answer: u64, payload: Payload }
+                 pub fn main() -> u64 {
+                     let Pair { answer, .. } = Pair {
+                         answer: 42, payload: Payload { token: Token { bits: 0 } }
+                     };
+                     answer
+                 }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E0211"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_wasm_resolves_scoped_models_and_derives() {
+    with_large_stack(|| {
+        let dir = fresh("wasm-trait-evidence");
+        let compiler = stage_a(&dir);
+        let source = r#"
+@derive(Eq)
+copy struct Point { n: u64 }
+trait Score { fn score(in self) -> u64; }
+impl Score for Point { fn score(in self) -> u64 { self.n } }
+model Twice: Score for Point { fn score(in self) -> u64 { self.n *% 2u64 } }
+fn invoke[T: Score](in point: T) -> u64 { point.score() }
+fn main() -> u64 {
+    let point = Point { n: 21 };
+    let other = Point { n: 20 };
+    let selected = with model Twice { invoke(point) };
+    if invoke(point) == 21 && point.eq(point) && !point.eq(other) { selected } else { 0 }
+}"#;
+        let component = build(&compiler, &dir, "scoped-model-and-derive", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
+fn stage2_wasm_uses_the_projected_integer_width() {
+    with_large_stack(|| {
+        let dir = fresh("wasm-associated-type-width");
+        let compiler = stage_a(&dir);
+        let source = r#"
+copy struct Point { n: u8 }
+trait Score { type Out: mod copy; fn score(in self) -> Self::Out; }
+impl Score for Point { type Out = u8; fn score(in self) -> Self::Out { self.n } }
+model Wide: Score for Point {
+    type Out = u64;
+    fn score(in self) -> [Self as Score]::Out {
+        let value: Self::Out = 255 +% 3;
+        value
+    }
+}
+fn answer() -> [Point as Score]::Out { 255 +% 3 }
+fn main() -> u64 {
+    let narrow: Point::Out = answer();
+    let wide = with model Wide {
+        let v: [Point as Score]::Out = 255 +% 3;
+        v
+    };
+    let point = Point { n: 42 };
+    let method = with model Wide { point.score() };
+    if wide == 258 && method == 258 && narrow == 2 { point.score() :> u64 } else { method }
+}"#;
+        let component = build(&compiler, &dir, "associated-type-width", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
+fn stage2_expands_transparent_type_aliases() {
+    with_large_stack(|| {
+        let dir = fresh("transparent-type-aliases");
+        let compiler = stage_a(&dir);
+        let source = r#"
+use self::types::Counts;
+type Answer = Counts[u64];
+fn identity[Answer: copy](in n: Answer) -> Answer { n }
+copy struct Point { value: u64 }
+type PointAlias = Point;
+trait Score { fn score(in self) -> u64; }
+impl Score for PointAlias { fn score(in self) -> u64 { self.value } }
+fn main() -> u64 {
+    let pair: Answer = (20, 22);
+    let (a, b) = pair;
+    let point = Point { value: identity(a) +% b };
+    point.score()
+}"#;
+        let package = dir.join("wrap");
+        write_probe(&package, &manifest("type-aliases"), source);
+        std::fs::write(
+            package.join("src/types.ves"),
+            "type Word = u64; pub type Counts[T] = (T, Word);",
+        )
+        .unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        for (label, source) in [
+            ("cycle", "type A = B; type B = A; fn main() -> u64 { 42 }"),
+            ("wrong-arity", "type A[T] = T; fn main() -> A { 42 }"),
+            (
+                "duplicate-parameter",
+                "type A[T, T] = T; fn main() -> u64 { 42 }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E0221"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_byte_strings_are_read_only() {
+    with_large_stack(|| {
+        let dir = fresh("wasm-byte-strings");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn first(in bytes: Slice[u8]) -> u8 {
+    bytes[?0] ?? 0u8
+}
+fn main() -> u64 {
+    let bytes: Slice[u8] = b"A\xFF\0";
+    let end = { let bytes = 42u64; bytes };
+    if bytes.len() == 3 && first(in bytes) == b'A'
+        && (bytes.try_get(1) ?? 0u8) == 255u8 && (bytes.try_get(2) ?? 1u8) == 0u8
+        && b"".len() == 0 && first(in b"A") == b'A' && first(bytes) == b'A' { end } else { 0 }
+}"#;
+        let component = build(&compiler, &dir, "byte-reads", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        for (label, source) in [
+            (
+                "mutable-binding",
+                r#"fn main() -> u64 { let mut b = b"A"; b.len() }"#,
+            ),
+            (
+                "mutating-method",
+                r#"fn main() -> u64 { let b = b"A"; b.try_set(0, 1u8); 0 }"#,
+            ),
+            (
+                "checked-write",
+                r#"fn main() -> bool { let b = b"A"; b[?0] = 1u8 }"#,
+            ),
+            ("return-view", r#"fn main() -> Slice[u8] { b"A" }"#),
+            (
+                "move-view",
+                r#"fn main() -> u64 { let b = b"A"; let c = b; c.len() }"#,
+            ),
+            (
+                "capture-view",
+                r#"fn main() -> u64 { let b = b"A"; let f = || b.len(); f() }"#,
+            ),
+            (
+                "wrong-element",
+                r#"fn main() -> u64 { let b: Slice[u64] = b"A"; b.len() }"#,
+            ),
+            (
+                "mutation-in-callee",
+                r#"fn write(in b: Slice[u8]) { b.try_set(0, 1u8); }
+                   fn main() -> u64 { write(in b"A"); 0 }"#,
+            ),
+            (
+                "mutating-trait-method",
+                r#"trait Counter { fn len(inout self) -> u64; }
+                   impl Counter for Slice[u8] {
+                       fn len(inout self) -> u64 {
+                           if self.try_set(0, 42u8) { 99 } else { 0 }
+                       }
+                   }
+                   fn main() -> u64 { let b = b"A"; b.len() }"#,
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E1531"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
@@ -85,6 +347,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
         let a = stage_a(&dir);
         let engine = vwasm::core_engine();
         let export = entry_export();
+        let region_dir = repo().join("tests/fixtures/regions");
         let (mut compared, mut traps, mut fuel_skips, mut refused, mut imports) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut diffs = vec![];
@@ -103,9 +366,45 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 .unwrap_or(&path)
                 .display()
                 .to_string();
-            let Ok(component) = build(&a, &dir, &format!("corpus-{tag}"), &src) else {
-                refused += 1;
+            let region_fixture = path
+                .parent()
+                .filter(|parent| *parent == region_dir)
+                .and_then(|_| path.file_name())
+                .and_then(|file| file.to_str());
+            let result = build(&a, &dir, &format!("corpus-{tag}"), &src);
+            let region_error = match region_fixture {
+                Some("reject_escape_closure.ves") => {
+                    Some("E0791: a reference into region 'r' escapes its block as fn() -> i64")
+                }
+                Some("reject_cross_region.ves") => Some("E0792: this box belongs to region@"),
+                Some("reject_escape_struct.ves") => {
+                    Some("E0791: a reference into region 'r' escapes its block as")
+                }
+                Some("reject_signature.ves") => Some(
+                    "E0797: the first argument of RegionBox must name a region capability in scope, found r",
+                ),
+                Some("reject_use_after_rewind.ves") => {
+                    Some("E0796: region box 'b' is used after a rewind discarded its allocation")
+                }
+                _ => None,
+            };
+            if let Some(expected) = region_error {
+                match result {
+                    Err(error) if error.contains(expected) => {}
+                    Err(error) => diffs.push(format!("{name}: expected {expected}, got {error}")),
+                    Ok(_) => diffs.push(format!("{name}: Stage 2 compiled a rejected fixture")),
+                }
                 continue;
+            }
+            let component = match result {
+                Ok(component) => component,
+                Err(error) => {
+                    refused += 1;
+                    if region_fixture.is_some_and(|file| REGION_FIXTURES.contains(&file)) {
+                        diffs.push(format!("{name}: Stage 2 refused a region fixture: {error}"));
+                    }
+                    continue;
+                }
             };
             let Some(core) = vwasm::first_core_module(&component) else {
                 diffs.push(format!("{name}: the component holds no core module"));
@@ -127,6 +426,149 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
             if got != expected {
                 diffs.push(format!("{name}: wasmtime {expected:?}, vwasm {got:?}"));
             }
+        }
+        for (tag, (name, src, scalar)) in [
+            ("region-closures", REGION_CLOSURES, None),
+            (
+                "region-scalar",
+                "fn main() -> i64 { region r { 42 } }",
+                Some(42),
+            ),
+            (
+                "region-named-capacity",
+                "fn main() -> i64 { region r(cap = 16) { 42 } }",
+                Some(42),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let component = build(&a, &dir, name, src).expect("Stage 2 compiles lexical regions");
+            let core = vwasm::first_core_module(&component).expect("region core module");
+            let expected = vwasm::wasmtime_run(&engine, core, &export, FUEL)
+                .expect("region program completes within fuel limit");
+            let got = vwasm_run(&runner, &dir, &component, &export, usize::MAX - tag);
+            assert_eq!(got, expected, "{name} execution");
+            if let Some(value) = scalar {
+                assert!(
+                    matches!(got, Outcome::Ok { results, .. } if results == [value]),
+                    "{name} returns {value}"
+                );
+            }
+        }
+
+        // A diagnostic found in a callee must survive until the result is
+        // rendered, even when the checker normally rewinds its scratch heap.
+        let wrong_capability = "
+            fn get(in box: RegionBox[a, i64]) -> i64 eff [a: Region, b: Region] {
+                b.get(box)
+            }
+            fn main() -> i64 {
+                region a {
+                    region b {
+                        get(a.box(1))
+                    }
+                }
+            }
+        ";
+        let linear_get = "
+            linear struct T { v: i64 }
+            fn main() -> i64 {
+                region r {
+                    let b = r.box(T { v: 1 });
+                    let T { v } = r.get(b);
+                    v
+                }
+            }
+        ";
+        let copy_take = "fn main() -> i64 { region r { let b = r.box(1); r.take(b) } }";
+        for (name, src, expected) in [
+            (
+                "region-brands",
+                wrong_capability,
+                "E0792: this box belongs to region of get",
+            ),
+            (
+                "region-linear-get",
+                linear_get,
+                "E0793: 'get' needs a copy payload, but T is Linear",
+            ),
+            (
+                "region-copy-take",
+                copy_take,
+                "E0794: 'take' moves out of a unique box, but i64 is copy and its box may be aliased",
+            ),
+            (
+                "region-record-field",
+                "struct Holder { b: RegionBox[r, i64] } fn main() -> i64 { 0 }",
+                "E0797: the first argument of RegionBox must name a region capability in scope, found r",
+            ),
+            (
+                "region-reserved",
+                "effect Region { fn x(); } fn main() -> i64 { region r { 0 } }",
+                "E0797: 'Region' is the built-in Strata region effect",
+            ),
+            (
+                "region-manual-handler",
+                "fn main() -> i64 { handle r: Region in { 1 } with { return x => x, } }",
+                "E0797: the built-in Region effect cannot be handled by hand",
+            ),
+            (
+                "region-direct-operation",
+                "fn main() -> i64 { region r { Region::box(1); 0 } }",
+                "E0790: region operations are called through their capability, as in `r.box(value)`",
+            ),
+            (
+                "region-unknown-operation",
+                "fn main() -> i64 { region r { r.frob(1); 0 } }",
+                "E0790: unknown region operation 'frob'",
+            ),
+            (
+                "region-operation-arity",
+                "fn main() -> i64 { region r { r.box(1, 2); 0 } }",
+                "E0790: region operation 'box' expects 1 argument, found 2",
+            ),
+            (
+                "region-out-of-scope",
+                "fn main() -> i64 { let x = region r { 1 }; region q { r.box(1); 0 } }",
+                "E0201: unknown binding 'r'",
+            ),
+            (
+                "region-unhandled-call",
+                "fn f() -> i64 eff [r: Region] { r.get(r.box(1)) } fn main() -> i64 { f() }",
+                "E0401: unhandled effect 'Region' at 'r'",
+            ),
+            (
+                "region-argument-identity",
+                "fn read(b: RegionBox[r, i64]) -> i64 eff [r: Region] { r.get(b) }
+                 fn main() -> i64 { region a { region r { let x = a.box(1); read(x) } } }",
+                "E0792: expected RegionBox",
+            ),
+            (
+                "region-affine-move",
+                "affine struct A { v: i64 }
+                 fn main() -> i64 { region r {
+                     let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(b); v
+                 } }",
+                "E0303: use of moved place 'b'",
+            ),
+            (
+                "region-linear-rewind",
+                "linear struct T { v: i64 }
+                 fn main() -> i64 { region r {
+                     let b = r.box(T { v: 1 }); let m = r.checkpoint();
+                     r.rewind(m); let T { v } = r.take(b); v
+                 } }",
+                "E0795: cannot rewind while the linear region payload 'b' is live",
+            ),
+            (
+                "region-watermark-leak",
+                "fn main() -> i64 { region r { let m = r.checkpoint(); 1 } }",
+                "E0302: linear value 'm' must be consumed exactly once",
+            ),
+        ] {
+            let error = build(&a, &dir, name, src).expect_err("Stage 2 rejects the region program");
+            assert!(error.contains(expected), "{name}: {error}");
         }
         eprintln!(
             "vwasm differential: {compared} runs compared ({traps} traps), {fuel_skips} over the fuel limit, {imports} with other imports, {refused} not built by stage A, {} differ",
@@ -216,26 +658,6 @@ fn source_module(bytes: &[u8]) -> String {
     out
 }
 
-/// driver.ves's `parse_main` without its `region parser_arena` block,
-/// which stage A refuses (#2867); the parser allocates nothing, so the
-/// region only bounds itself and the digest is the same. Call `parse_main`
-/// once #2867 lands.
-const PARSE_ENTRY: &str = "
-fn gate_parse_main() -> i64 {
-    handle Fail[ArithOverflow] in {
-        handle Fail[Diag] in {
-            parse_digest()
-        } with {
-            return value => value,
-            raise(d, resume) => diag_code(d),
-        }
-    } with {
-        return value => value,
-        raise(overflow, resume) => -1 - 3 * 4294967296,
-    }
-}
-";
-
 /// `(name, result)` of every program in bootstrap/stage1.lock.
 fn stage1_results() -> Vec<(String, i64)> {
     let lock = std::fs::read_to_string(repo().join("bootstrap/stage1.lock")).unwrap();
@@ -283,8 +705,8 @@ fn stage1_front_end_runs_under_vwasm() {
                 let source =
                     std::fs::read(root.join(format!("bootstrap/corpus/{name}.ves"))).unwrap();
                 (
-                    format!("{frontend}{}{PARSE_ENTRY}", source_module(&source)),
-                    "gate_parse_main",
+                    format!("{frontend}{}", source_module(&source)),
+                    "parse_main",
                 )
             };
             let text = format!("{body}\npub fn main() -> u64 {{ wrapping_u64({entry}()) }}\n");

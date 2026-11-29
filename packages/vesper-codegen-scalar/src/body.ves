@@ -54,7 +54,7 @@ use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
-    DROP_SINK_PARAM, DROP_FAILS, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
+    DROP_SINK_PARAM, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
     DROP_BIND_SCRUTINEE, DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, TEMP_NO_VALUE,
     TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE,
     SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT,
@@ -185,6 +185,22 @@ pub const INST_EXIT_WORDS: u64 = 125;
 // target): the word count, then each field word's offset after the tag
 // (`Codegen::enum_words`).
 pub const INST_EXIT_MEMORY: u64 = 126;
+// `==` or `!=` of two structs or enums kept in memory (#3033,
+// `emit_equal`): `EQ_NEGATED` for `!=` (else 0), the operands' size,
+// then the type's shape (`body_equal_shape`).
+pub const INST_AGG_EQ: u64 = 127;
+pub const EQ_NEGATED: u64 = 1;
+// `body_equal_shape`'s nodes: a scalar compared by `icmp` in a word
+// (`SHAPE_WORD`) or an `i128` (`SHAPE_WIDE`) or by `fcmp` (`SHAPE_F32`,
+// `SHAPE_F64`); a product, its field count and per field its offset and
+// shape; an enum, its variant count and per variant its field count and
+// fields.
+pub const SHAPE_WORD: u64 = 0;
+pub const SHAPE_WIDE: u64 = 1;
+pub const SHAPE_F32: u64 = 2;
+pub const SHAPE_F64: u64 = 3;
+pub const SHAPE_PRODUCT: u64 = 4;
+pub const SHAPE_ENUM: u64 = 5;
 // `INST_SEQ`'s forms: a header word loaded at an offset (`Str::len`,
 // `Slice::len`); the operand itself (`as_str`); a byte view of a string
 // (`as_bytes`); a checked byte (`byte_at`); a checked slice element
@@ -274,6 +290,13 @@ const SEQ_HOISTED: u64 = 100;
 // `ChunkSeq`, the width in bytes, whether big-endian and whether total,
 // then the `Option` words (`body_option`) or the raise of a checked read.
 const SEQ_WIDE: u64 = 46;
+// A fixed-width integer write (`write_u64_be` and kin, warp's frame
+// encoders, #2653): `SEQ_WIDE`'s words with the stored value as the third
+// operand, then the raise of a checked write, or none when total (its
+// result is whether it fit).
+const SEQ_WIDE_WRITE: u64 = 56;
+// A fixed-width write's operands: the receiver, the index and the value.
+const WIDE_WRITE_OPERANDS: u64 = 3;
 // `find_byte` or `find_either` of a byte slice or sequence (`byte_scan_op`,
 // #2653): the form, whether the receiver is a `ChunkSeq`, whether
 // `find_either`, then the `Option` words of its index.
@@ -300,6 +323,18 @@ const PUSH_STR_LABEL: Str = "Str(PushStr)";
 const SEQ_COPY_FROM: u64 = 54;
 const COPY_FROM_LABEL: Str = "CopyFrom { total: false }";
 const TRY_COPY_FROM_LABEL: Str = "CopyFrom { total: true }";
+// `copy_from`'s operands: the receiver, the index and the source.
+const COPY_FROM_OPERANDS: u64 = 3;
+const COPY_FROM_SOURCE: u64 = 2;
+// `copy_within` and `try_copy_within` of a slice or sequence (#2653, h3's
+// `drain_front`): the form, whether the receiver is a `ChunkSeq`, the
+// element stride, whether total, then a raise of `IndexOutOfBounds` when
+// not total.
+const SEQ_COPY_WITHIN: u64 = 55;
+const COPY_WITHIN_LABEL: Str = "CopyWithin { total: false }";
+const TRY_COPY_WITHIN_LABEL: Str = "CopyWithin { total: true }";
+// `copy_within`'s operands: the receiver, `lo`, `hi` and the destination.
+const COPY_WITHIN_OPERANDS: u64 = 4;
 // `eq`, `eq_ignore_ascii_case` or `cmp` of two byte slices or sequences
 // (`byte_scan_op`, #2653): the form, whether the receiver and the source
 // are `ChunkSeq`s, whether folding case, whether `cmp`.
@@ -639,6 +674,11 @@ pub const ARG_INOUT: u64 = 1;
 // slice header copied for it (0 for a struct), and its path's field
 // offsets, whose address the callee takes.
 pub const ARG_PLACE: u64 = 2;
+// A slice view with no place (`s[lo..hi]`, tensor's `attend`) lent
+// `inout` (#2653): its value joins `ops` as an `in` argument's does, then
+// the size of its header, copied into fresh storage (`expr` of its
+// `ir_temp`).
+pub const ARG_VIEW: u64 = 3;
 
 // A `Bind` of the wildcard pattern binds no local.
 pub const NO_LOCAL: u64 = 18446744073709551615;
@@ -1879,6 +1919,9 @@ impl Gen {
         }
         if l0 != l1 {
             return false;
+        }
+        if l0 == LANE_PRODUCT {
+            return self.body_equal(t0, t1, op, inout kind, inout extra);
         }
         if planned != NONE64 && l0 == LANE_I64 {
             kind = INST_PLANNED;
@@ -3770,7 +3813,12 @@ impl Gen {
             && kind != INST_EXIT_WORDS
             && kind != INST_EXIT_MEMORY
         {
+            // A unit made after a `return` or `raise` statement ends a block
+            // takes the block's type, a product when the block's value is
+            // (`begin`'s `None => return None`): it is the walk's zero, or
+            // its plan's own request, whatever the lane.
             if self.body_lane(i.ty) == LANE_PRODUCT
+                && !(unit && (kind == INST_ICONST || kind == INST_PLANNED))
                 && kind != INST_READ
                 && kind != INST_READ_COPY
                 && kind != INST_READ_COPY_MOVED
@@ -3805,6 +3853,7 @@ impl Gen {
                 && kind != INST_PAIR
                 && kind != INST_SPLIT_LOAD
                 && kind != INST_ICONST
+                && kind != INST_AGG_EQ
             {
                 for k in 0..ops.len() {
                     if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) == LANE_PRODUCT {
@@ -3926,7 +3975,8 @@ impl Gen {
         let ops_s = self.ops;
         let wide = self.ctx.names.has_prefix(label, in WIDE_PREFIX.as_bytes())
             || self.ctx.names.has_prefix(label, in HOISTED_WIDE_PREFIX.as_bytes());
-        if wide && n == 2 && (slice || chunk) {
+        if wide && (n == 2 || n == WIDE_WRITE_OPERANDS) && (slice || chunk) {
+            let write = n == WIDE_WRITE_OPERANDS;
             for bits in 0..WIDE_FORMS {
                 let width = if bits < WIDE_FLAGS {
                     WIDE_HALF
@@ -3940,7 +3990,7 @@ impl Gen {
                 let total = (flags & WIDE_TOTAL) != 0;
                 for hoisted_read in 0..2 {
                     let hoisted = hoisted_read == 1;
-                    if self.body_wide_label(label, width, big, total, hoisted) {
+                    if self.body_wide_label(label, width, big, write, total, hoisted) {
                         return self.body_seq_wide(
                             in h,
                             i,
@@ -3948,6 +3998,7 @@ impl Gen {
                             chunk,
                             width,
                             big,
+                            write,
                             total,
                             hoisted,
                             inout extra
@@ -3960,7 +4011,7 @@ impl Gen {
             && (slice || chunk)
             && self.ctx.names.spells(label, in SUB_SLICE_LABEL.as_bytes())
         {
-            if kept != 0 || self.body_any_call_lends(widen_u64(i.dest)) {
+            if kept != 0 || self.body_foreign_call_lends(widen_u64(i.dest)) {
                 return false;
             }
             extra.push(SEQ_SUB_SLICE);
@@ -4117,9 +4168,40 @@ impl Gen {
             extra.push(SEQ_STR_RESERVE);
             return true;
         }
+        let within_total = self.ctx.names.spells(label, in TRY_COPY_WITHIN_LABEL.as_bytes());
+        if (slice || chunk)
+            && n == COPY_WITHIN_OPERANDS
+            && (within_total || self.ctx.names.spells(label, in COPY_WITHIN_LABEL.as_bytes()))
+        {
+            let (word_stride, _) = self.body_elem(receiver);
+            let mut stride = word_stride;
+            if stride == 0 {
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                stride = self.body_product_size(elem);
+            }
+            if stride == 0 {
+                return false;
+            }
+            extra.push(SEQ_COPY_WITHIN);
+            extra.push(if chunk { 1 } else { 0 });
+            extra.push(stride);
+            extra.push(if within_total { 1 } else { 0 });
+            if within_total {
+                return true;
+            }
+            return self.body_raise(
+                in h,
+                ops_s.runtime_error,
+                ops_s.index_out_of_bounds,
+                inout extra
+            );
+        }
         let copy_total = self.ctx.names.spells(label, in TRY_COPY_FROM_LABEL.as_bytes());
         if (slice || chunk)
-            && n == 3
+            && n == COPY_FROM_OPERANDS
             && (copy_total || self.ctx.names.spells(label, in COPY_FROM_LABEL.as_bytes()))
         {
             let (word_stride, _) = self.body_elem(receiver);
@@ -4135,7 +4217,7 @@ impl Gen {
             }
             let source = default_type(
                 inout self.ctx.types,
-                n32(u64_at(in h.vty, u64_at(in ops, 2)))
+                n32(u64_at(in h.vty, u64_at(in ops, COPY_FROM_SOURCE)))
             );
             let sn = self.ctx.types.node(source);
             let from_seq = sn.kind == TyKind::Named && sn.n == 1 && sn.name == k.chunk_seq;
@@ -4370,13 +4452,14 @@ impl Gen {
         false
     }
 
-    // Whether `label` spells the read `Wide(Wide { bytes: width, big,
-    // write: false, total })`, inside `Hoisted(..)` when `hoisted`.
+    // Whether `label` spells the access `Wide(Wide { bytes: width, big,
+    // write, total })`, inside `Hoisted(..)` when `hoisted`.
     fn body_wide_label(
         in self,
         label: u32,
         width: u64,
         big: bool,
+        write: bool,
         total: bool,
         hoisted: bool
     ) -> bool {
@@ -4397,10 +4480,15 @@ impl Gen {
         } else {
             text.extend(in ", big: false".as_bytes());
         }
-        if total {
-            text.extend(in ", write: false, total: true })".as_bytes());
+        if write {
+            text.extend(in ", write: true".as_bytes());
         } else {
-            text.extend(in ", write: false, total: false })".as_bytes());
+            text.extend(in ", write: false".as_bytes());
+        }
+        if total {
+            text.extend(in ", total: true })".as_bytes());
+        } else {
+            text.extend(in ", total: false })".as_bytes());
         }
         if hoisted {
             text.extend(in ")".as_bytes());
@@ -4408,10 +4496,10 @@ impl Gen {
         self.ctx.names.spells(label, in text.as_slice())
     }
 
-    // `byte_seq_op`'s fixed-width read (#2653): `SEQ_WIDE` (plus
-    // `SEQ_HOISTED` when its bounds are proved), its receiver kind, width,
-    // byte order and totality, then a total read's `Option` words or a
-    // checked read's raise.
+    // `byte_seq_op`'s fixed-width read or write (#2653): `SEQ_WIDE` or
+    // `SEQ_WIDE_WRITE` (plus `SEQ_HOISTED` when a read's bounds are proved),
+    // its receiver kind, width, byte order and totality, then a total
+    // read's `Option` words or a checked access's raise.
     fn body_seq_wide(
         inout self,
         in h: Header,
@@ -4420,19 +4508,29 @@ impl Gen {
         chunk: bool,
         width: u64,
         big: bool,
+        write: bool,
         total: bool,
         hoisted: bool,
         inout extra: ChunkSeq[u64]
     ) -> bool {
-        if !total && kept != 0 {
+        if (write || !total) && kept != 0 {
             return false;
         }
-        extra.push(add(if hoisted { SEQ_HOISTED } else { 0 }, SEQ_WIDE));
+        // A hoisted write (no bounds check) waits for a fixture that
+        // `bounds_hoist` proves.
+        if write && hoisted {
+            return false;
+        }
+        let form = if write { SEQ_WIDE_WRITE } else { SEQ_WIDE };
+        extra.push(add(if hoisted { SEQ_HOISTED } else { 0 }, form));
         extra.push(if chunk { 1 } else { 0 });
         extra.push(width);
         extra.push(if big { 1 } else { 0 });
         extra.push(if total { 1 } else { 0 });
         let k = self.ctx.world.k;
+        if write && total {
+            return true;
+        }
         if total {
             let int = if width == WIDE_HALF {
                 k.u16_
@@ -4563,16 +4661,17 @@ impl Gen {
         true
     }
 
-    // Whether any call of the function, foreign or not, takes value `v`
-    // `inout`: a `s[lo..hi]` view lent so is lowered from its place
-    // expression by the Rust walk, which the plan does not follow.
-    fn body_any_call_lends(in self, v: u64) -> bool {
+    // Whether a foreign call of the function takes value `v` `inout`: a
+    // `s[lo..hi]` view lent so is lowered from its place expression by the
+    // Rust walk, which the plan does not follow. A direct call takes the
+    // view's value (`ARG_VIEW`).
+    fn body_foreign_call_lends(in self, v: u64) -> bool {
         let f = self.program.function(self.fi);
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
-                if i.op != Op::Call {
+                if i.op != Op::Call || self.foreign.row(n32(self.program.op(i.a))) == NONE64 {
                     continue;
                 }
                 for k in 0..self.program.op(inc(i.a)) {
@@ -5141,9 +5240,6 @@ impl Gen {
         if slots.len() == 0 {
             return true;
         }
-        if h.fails.len() != 0 {
-            return self.drop_refused(DROP_FAILS);
-        }
         // value id -> its defining instruction + 1
         let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for bi in 0..f.bc {
@@ -5158,11 +5254,11 @@ impl Gen {
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
                 // An early `return` frees every slot first (`exit_to`'s
-                // `seq_drop_exit`, #2909); one of a small enum's words
+                // `seq_drop_exit`, #2909), and so does a failure leaving
+                // the function (`fail_exit`); one of a small enum's words
                 // stays with the walk, whose frees declare their
                 // signatures in another order.
-                if i.fallible != 0
-                    || i.op == Op::Closure
+                if i.op == Op::Closure
                     || i.op == Op::Handle
                     || (i.op == Op::Exit && self.enums.returns(self.fi) != 0)
                 {
@@ -5497,6 +5593,130 @@ impl Gen {
             }
         }
         uses
+    }
+
+    // `==` or `!=` of operands of types `t0` and `t1` kept in memory
+    // (`ExprKind::Binary` of an aggregate, #3033): each operand copied
+    // (`expr` of a name), then `emit_equal_inline` over the type's layout.
+    // False for any other operator, two types, or a layout holding a
+    // field `emit_equal` does not compare as a scalar or by its fields.
+    fn body_equal(
+        inout self,
+        t0: u32,
+        t1: u32,
+        op: u32,
+        inout kind: u64,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let ops_s = self.ops;
+        if op != ops_s.eq && op != ops_s.ne {
+            return false;
+        }
+        let d0 = default_type(inout self.ctx.types, t0);
+        let d1 = default_type(inout self.ctx.types, t1);
+        // Text compares by its bytes (`str_compare`), not by its words.
+        if d0 != d1 || self.is_text(d0) {
+            return false;
+        }
+        let size = self.body_product_size(d0);
+        if size == 0 || size % WORD_BYTES != 0 {
+            return false;
+        }
+        kind = INST_AGG_EQ;
+        extra.push(if op == ops_s.ne { EQ_NEGATED } else { 0 });
+        extra.push(size);
+        let mark = self.layouts.mark();
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d0
+        );
+        let ok = l != NONE32 && self.body_equal_shape(l, inout extra);
+        self.layouts.reset(mark);
+        ok
+    }
+
+    // The shape `emit_equal_inline` walks for layout `l` (`SHAPE_*`).
+    fn body_equal_shape(inout self, l: u32, inout extra: ChunkSeq[u64]) -> bool {
+        let node = self.layouts.node(l);
+        if node.kind == L_PRODUCT {
+            extra.push(SHAPE_PRODUCT);
+            extra.push(widen_u64(node.n));
+            return self.body_equal_fields(widen_u64(node.a), widen_u64(node.n), inout extra);
+        }
+        if node.kind != L_ENUM {
+            return false;
+        }
+        extra.push(SHAPE_ENUM);
+        extra.push(widen_u64(node.n));
+        for k in 0..widen_u64(node.n) {
+            let v = self.layouts.lvariant(add(widen_u64(node.a), k));
+            extra.push(widen_u64(v.fc));
+            if !self.body_equal_fields(widen_u64(v.fa), widen_u64(v.fc), inout extra) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // `emit_equal_fields` of the `n` layout fields from `a`: each one's
+    // offset and shape.
+    fn body_equal_fields(inout self, a: u64, n: u64, inout extra: ChunkSeq[u64]) -> bool {
+        for j in 0..n {
+            let field = self.layouts.lfield(add(a, j));
+            if field.offset < 0 {
+                return false;
+            }
+            extra.push(wrapping_u64(widen_i64(field.offset)));
+            // A text field compares by its bytes (`emit_equal_inline`'s
+            // `str_compare`), not by its header words.
+            let fd = default_type(inout self.ctx.types, field.ty);
+            if self.is_text(fd) {
+                return false;
+            }
+            if self.layouts.aggregate(field.layout) {
+                if !self.body_equal_shape(field.layout, inout extra) {
+                    return false;
+                }
+            } else {
+                let shape = self.body_equal_scalar(field.ty);
+                if shape == NONE64 {
+                    return false;
+                }
+                extra.push(shape);
+            }
+        }
+        true
+    }
+
+    // The shape of scalar field type `t`: an integer, `bool` or `Unit` in
+    // a word or an `i128`, or a float; NONE64 for any other (a string,
+    // which `emit_equal` compares by its bytes, a sequence handle, a
+    // function value).
+    fn body_equal_scalar(inout self, t: u32) -> u64 {
+        let d = default_type(inout self.ctx.types, t);
+        let n = self.ctx.types.node(d);
+        let k = self.ctx.world.k;
+        if n.kind != TyKind::Named {
+            return NONE64;
+        }
+        if n.name == k.f32_ {
+            SHAPE_F32
+        } else if n.name == k.f64_ {
+            SHAPE_F64
+        } else if k.is_integer(n.name) {
+            if kind_wide(self.kind_of(d)) {
+                SHAPE_WIDE
+            } else {
+                SHAPE_WORD
+            }
+        } else if n.name == k.bool_ || n.name == k.unit {
+            SHAPE_WORD
+        } else {
+            NONE64
+        }
     }
 
     // `seq_elem_desc` of one-word element `elem` of `stride` bytes on
@@ -5845,7 +6065,18 @@ impl Gen {
                 let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
                 let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
                 if root == 0 {
-                    return false;
+                    if !self.body_operand(in h, inc(at), inout ops) {
+                        return false;
+                    }
+                    let view = n32(u64_at(in h.vty, u64_at(in ops, wrapping_sub(ops.len(), 1))));
+                    let view_ty = default_type(inout self.ctx.types, view);
+                    let copied = self.body_product_size(view_ty);
+                    if !self.body_is_slice(view_ty) || copied == 0 || copied % WORD_BYTES != 0 {
+                        return false;
+                    }
+                    extra.push(ARG_VIEW);
+                    extra.push(copied);
+                    continue;
                 }
                 let l = self.body_local(in h, wrapping_sub(root, 1));
                 if l == NONE64 {

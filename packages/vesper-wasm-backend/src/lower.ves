@@ -353,6 +353,7 @@ pub struct L {
     funcs: ChunkSeq[u32],
     heap: u32,
     abort: u32,
+    may_abort: bool,
     cps: u32,
     tail_mark: u32,
     // the evidence globals, in key order (`env`)
@@ -525,6 +526,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
             seqs = true;
         }
     }
+    let may_abort = plan.may_abort();
     L {
         ctx: ctx,
         plan: plan,
@@ -532,6 +534,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         funcs: ChunkSeq::new[u32](),
         heap: heap,
         abort: abort,
+        may_abort: may_abort,
         cps: cps,
         tail_mark: tail_mark,
         env_keys: env_keys,
@@ -1520,7 +1523,7 @@ impl L {
             bytes.push(wrapping_u8(wrapping_shr_u64(n, wrapping_u32(wrapping_mul(k, 8))) & 255));
         }
         self.ctx.write_name(text, inout bytes);
-        let at = self.builder.data(in bytes);
+        let at = self.builder.packed_data(in bytes);
         set64(inout self.strings, text, inc(at));
         at
     }
@@ -1551,7 +1554,7 @@ impl L {
                 i = inc(i);
             }
         }
-        let address = self.builder.data(in bytes);
+        let address = self.builder.packed_data(in bytes);
         self.literal_view(address, bytes.len())
     }
 
@@ -1843,6 +1846,9 @@ impl L {
     }
 
     fn abort_check(inout self) {
+        if !self.may_abort {
+            return;
+        }
         self.cur_fn.code.global_get(self.abort);
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.op(OP_I64_NE);
@@ -2812,6 +2818,7 @@ impl L {
                 return;
             }
             let scalar = self.scalar_of(operand_ty);
+            let from_float = scalar == SC_F32 || scalar == SC_F64;
             let dest = self.dest(dest_val);
             if self.is_op(op_sym, "!") && scalar == SC_BOOL {
                 self.cur_fn.code.get(operand);
@@ -2845,9 +2852,13 @@ impl L {
             } else if self.float_unary(op_sym, operand, scalar, ty) {
                 // a float conversion or bit reinterpretation: the value on
                 // the stack.
-            } else if self.has_prefix(op_sym, "saturating$") {
+            } else if self.has_prefix(op_sym, "saturating$")
+                || (from_float
+                    && self.has_prefix(op_sym, "saturating_")
+                    && is_int(self.scalar_of(ty)))
+            {
                 let to = self.scalar_of(ty);
-                let (word, from) = if scalar == SC_F32 || scalar == SC_F64 {
+                let (word, from) = if from_float {
                     let word = self.local();
                     self.float_trunc_sat(operand, scalar, ik_signed(to));
                     self.cur_fn.code.set(word);
