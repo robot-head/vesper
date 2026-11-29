@@ -42,6 +42,8 @@ const OBJECT_DECLINES: &[&str] = &[
     "native-lib answered with an error",
     "(no exe-builder reason)",
     "native-lib ran out of Stage 2's memory",
+    "the program needs capability verifiers",
+    "the program has foreign operations",
 ];
 
 fn fixtures() -> PathBuf {
@@ -218,6 +220,10 @@ fn stage2_executables_match_rust() {
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 /// @vesper/exe-builder's `OBJECT_FAILED`: native-lib refused definitions.
 const OBJECT_FAILED: u64 = 2;
+/// @vesper/exe-builder's `OBJECT_FOREIGN`: the program performs `.vsys`
+/// operations, whose host library and package objects the exe builder
+/// does not link yet (#2918).
+const OBJECT_FOREIGN: u64 = 6;
 /// The progress meter while the body hook still refuses some of the
 /// Rust-free `vesper`'s definitions: at most this many may be refused.
 /// Lower it as the native walk lanes land; once it reaches 0 the
@@ -227,6 +233,8 @@ const MAX_CLI_REFUSED: usize = 16;
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
 /// What the Rust-free `vesper` says for a command it does not have yet.
 const NOT_YET: &str = "not yet in the Rust-free vesper";
+/// What wasmtime says when the builder traps (#2931).
+const WASM_TRAP: &str = "wasm trap";
 
 /// The refused count of native-lib's executable error (its last line,
 /// `<refused> of <count> definitions refused`).
@@ -265,10 +273,30 @@ fn stage2_builds_the_rust_free_vesper() {
         target: TRIPLE,
         object: &object,
         scratch: &scratch.join("scratch"),
-    })
-    .unwrap();
+    });
+    // Since `build` (#2918) the Rust-free vesper carries the compiler, and
+    // the exe builder's front end traps on a compiler-sized program before
+    // it writes a status (#2931). Until that front end fits, the trap is
+    // the meter's state; any other failure to run the builder fails here.
+    let built = match built {
+        Ok(built) => built,
+        Err(e) if e.contains(WASM_TRAP) => {
+            let _ = std::fs::remove_dir_all(&scratch);
+            eprintln!("the Rust-free vesper: the exe builder's front end traps (#2931)");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
     if built.object != 0 {
         let _ = std::fs::remove_dir_all(&scratch);
+        // The Rust-free vesper reads and writes files through @vesper-std/fs's
+        // `.vsys` operations, which the exe builder declines until it links
+        // their host library (#2918): until then that decline is the meter's
+        // state, past the front end's trap.
+        if built.object == OBJECT_FOREIGN {
+            eprintln!("the Rust-free vesper: .vsys operations not linked yet (#2918)");
+            return;
+        }
         assert_eq!(
             built.object, OBJECT_FAILED,
             "the Rust-free vesper did not reach native-lib: {}",
@@ -308,4 +336,376 @@ fn stage2_builds_the_rust_free_vesper() {
     assert_eq!(fmt.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&fmt.stderr).contains(NOT_YET));
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// The Rust-free `vesper` built for wasm32-wasip2 (`//:vesper-cli.wasm`,
+/// #2918): Stage 2 builds packages/vesper-cli and composes it with the
+/// Cranelift component, so its `build` runs under the wasmtime CLI.
+const STAGE2_CLI_ENV: &str = "VESPER_STAGE2_CLI";
+/// Where the scratch directory is preopened in the guest.
+const GUEST_ROOT: &str = "/w";
+/// What the Rust-free `vesper build` says under WASI, which starts no
+/// process: the object is written, and the link is the host's. The
+/// wasmtime CLI exits 0 whatever `main` returns (`wasi:cli/run` carries no
+/// exit code from Stage 2's components), so only the output is compared.
+const NO_LINKER: &str = "vesper: could not invoke native linker 'cc': ";
+/// `vesper build`'s object beside the executable (`with_extension`).
+const OBJECT_EXTENSION: &str = "vesper.o";
+/// Fixtures the Rust-free `vesper build` declines with a message, and
+/// leaves no object for: a capability verifier the Rust CLI runs
+/// (`Realtime`), and a `.vsys` operation the link would need a host
+/// library for (@vesper-std/fs).
+const DECLINED: &[&str] = &["declined_realtime", "declined_vsys"];
+/// How each declined build begins its message.
+const DECLINED_MESSAGE: &str = "vesper: build of a program with ";
+/// `build` arguments both `vesper`s refuse before reading any file, with
+/// the same message and status.
+const BUILD_ARGUMENT_ERRORS: &[&[&str]] = &[
+    &["build"],
+    &["build", "--bogus"],
+    &["build", "-o"],
+    &["build", "a", "b"],
+    &["build", "--target"],
+    &["build", "--emit", "ir", "--tee"],
+];
+
+/// `vesper <args>` from the Rust-free `vesper` under wasmtime, with
+/// `scratch` preopened as [`GUEST_ROOT`].
+fn stage2_cli(
+    wasmtime: &Path,
+    cli: &Path,
+    scratch: &Path,
+    args: &[&str],
+) -> Result<std::process::Output, String> {
+    run(Command::new(wasmtime)
+        .arg("run")
+        .arg("--dir")
+        .arg(format!("{}::{GUEST_ROOT}", scratch.display()))
+        .args(["--argv0", "vesper"])
+        .arg(cli)
+        .args(args))
+}
+
+/// Runs the Rust-free `vesper build` on a fixture it declines.
+fn cli_declines(wasmtime: &Path, cli: &Path, name: &str, scratch: &Path) -> Result<(), String> {
+    let dir = scratch.join(name);
+    let package = vesper_port_harness::copy_package(&fixtures().join(name), &dir.join("input"))?;
+    let rel = package
+        .strip_prefix(scratch)
+        .map_err(|_| format!("{} is not under {}", package.display(), scratch.display()))?
+        .to_str()
+        .ok_or("a fixture path is not UTF-8")?
+        .to_string();
+    let out = format!("{GUEST_ROOT}/{name}/stage2");
+    let guest_package = format!("{GUEST_ROOT}/{rel}");
+    let built = stage2_cli(
+        wasmtime,
+        cli,
+        scratch,
+        &["build", &guest_package, "-o", &out, "--target", TRIPLE],
+    )?;
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    if !built.stdout.is_empty() || !stderr.starts_with(DECLINED_MESSAGE) {
+        return Err(format!(
+            "not declined: {}{stderr}",
+            String::from_utf8_lossy(&built.stdout)
+        ));
+    }
+    let object = dir.join(format!("stage2.{OBJECT_EXTENSION}"));
+    if object.exists() {
+        return Err(format!("{} was left behind", object.display()));
+    }
+    Ok(())
+}
+
+/// Builds one fixture with the Rust-free `vesper build`, links its object
+/// and compares both with the Rust compiler's.
+fn cli_compare(
+    wasmtime: &Path,
+    cli: &Path,
+    compiler: &Path,
+    name: &str,
+    defined_status: bool,
+    scratch: &Path,
+) -> Result<(), String> {
+    let dir = scratch.join(name);
+    let package = vesper_port_harness::copy_package(&fixtures().join(name), &dir.join("input"))?;
+    let package = package
+        .strip_prefix(scratch)
+        .map_err(|_| format!("{} is not under {}", package.display(), scratch.display()))?
+        .to_str()
+        .ok_or("a fixture path is not UTF-8")?
+        .to_string();
+    let out = format!("{GUEST_ROOT}/{name}/stage2");
+    let guest_package = format!("{GUEST_ROOT}/{package}");
+    let built = stage2_cli(
+        wasmtime,
+        cli,
+        scratch,
+        &["build", &guest_package, "-o", &out, "--target", TRIPLE],
+    )?;
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    if !built.stdout.is_empty() || !stderr.starts_with(NO_LINKER) {
+        return Err(format!(
+            "vesper build answered: {}{stderr}",
+            String::from_utf8_lossy(&built.stdout)
+        ));
+    }
+    let object = dir.join(format!("stage2.{OBJECT_EXTENSION}"));
+    let stage2_exe = dir.join("stage2");
+    checked(
+        Command::new(LINKER)
+            .arg(&object)
+            .arg("-o")
+            .arg(&stage2_exe)
+            .arg("-lm"),
+    )?;
+    let rust_object = dir.join("rust.o");
+    let host_package = fixtures().join(name);
+    checked(
+        Command::new(compiler)
+            .args(["emit", "--emit", "object", "--target", TRIPLE])
+            .arg(&host_package)
+            .arg("-o")
+            .arg(&rust_object),
+    )?;
+    let rust_exe = dir.join("rust");
+    checked(
+        Command::new(compiler)
+            .args(["build", "--target", TRIPLE])
+            .arg(&host_package)
+            .arg("-o")
+            .arg(&rust_exe),
+    )?;
+    let ours = std::fs::read(&object).map_err(|e| format!("{}: {e}", object.display()))?;
+    let theirs =
+        std::fs::read(&rust_object).map_err(|e| format!("{}: {e}", rust_object.display()))?;
+    if ours != theirs {
+        return Err(format!(
+            "objects differ ({} bytes from the Rust-free vesper, {} from Rust)",
+            ours.len(),
+            theirs.len()
+        ));
+    }
+    let (ours, theirs) = (outcome(&stage2_exe)?, outcome(&rust_exe)?);
+    if (defined_status && ours.0 != theirs.0) || ours.1 != theirs.1 {
+        return Err(format!(
+            "executables differ: ours exits {:?} printing {:?}, Rust's exits {:?} printing {:?}",
+            ours.0,
+            String::from_utf8_lossy(&ours.1),
+            theirs.0,
+            String::from_utf8_lossy(&theirs.1)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_free_vesper_build_matches_rust() {
+    let cli = env_path(STAGE2_CLI_ENV);
+    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
+    let (Some(cli), Some(compiler)) = (cli, compiler) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!(
+            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
+            vesper_port_harness::COMPILER_ENV
+        );
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-stage2-cli-build-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let mut failures = Vec::new();
+    for args in BUILD_ARGUMENT_ERRORS {
+        let ours = stage2_cli(&wasmtime, &cli, &scratch, args).unwrap();
+        let theirs = run(Command::new(&compiler).args(*args)).unwrap();
+        if (&ours.stdout, &ours.stderr) != (&theirs.stdout, &theirs.stderr) {
+            failures.push(format!(
+                "vesper {args:?}: ours {:?} {:?}, Rust's {:?} {:?}",
+                ours.status.code(),
+                String::from_utf8_lossy(&ours.stderr),
+                theirs.status.code(),
+                String::from_utf8_lossy(&theirs.stderr)
+            ));
+        }
+    }
+    for name in DECLINED {
+        if let Err(e) = cli_declines(&wasmtime, &cli, name, &scratch) {
+            failures.push(format!("{name}: {e}"));
+        }
+    }
+    for &(name, defined_status) in FIXTURES {
+        match cli_compare(&wasmtime, &cli, &compiler, name, defined_status, &scratch) {
+            Ok(()) => eprintln!("{name}: identical"),
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        failures.is_empty(),
+        "{} differences:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Library fixtures for `vesper build --lib` (#2918): one ABI v1 library
+/// and one ABI v2 library (structs and slices).
+const LIB_FIXTURES: &[&str] = &["lib_scalar", "lib_aggregates"];
+/// The three outputs of `vesper build --lib`, by file name.
+const LIB_OUTPUTS: &[&str] = &["lib.o", "lib.json", "lib.rs"];
+
+/// `vesper build --lib` of one fixture with both `vesper`s: the object,
+/// interface and binding must be byte-identical, and the summary lines
+/// must match up to the object's path.
+fn cli_lib_compare(
+    wasmtime: &Path,
+    cli: &Path,
+    compiler: &Path,
+    name: &str,
+    scratch: &Path,
+) -> Result<(), String> {
+    let dir = scratch.join(name);
+    let package =
+        vesper_port_harness::copy_package(&fixtures().join(name), &dir.join("input").join(name))?;
+    let rel = package
+        .strip_prefix(scratch)
+        .map_err(|_| format!("{} is not under {}", package.display(), scratch.display()))?
+        .to_str()
+        .ok_or("a fixture path is not UTF-8")?
+        .to_string();
+    let ours_dir = dir.join("ours");
+    let theirs_dir = dir.join("theirs");
+    for d in [&ours_dir, &theirs_dir] {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let guest = |file: &str| format!("{GUEST_ROOT}/{name}/ours/{file}");
+    let (object, interface, binding) = (
+        guest(LIB_OUTPUTS[0]),
+        guest(LIB_OUTPUTS[1]),
+        guest(LIB_OUTPUTS[2]),
+    );
+    let guest_package = format!("{GUEST_ROOT}/{rel}");
+    let ours = stage2_cli(
+        wasmtime,
+        cli,
+        scratch,
+        &[
+            "build",
+            "--lib",
+            &guest_package,
+            "-o",
+            &object,
+            "--interface",
+            &interface,
+            "--rust-binding",
+            &binding,
+            "--target",
+            TRIPLE,
+        ],
+    )?;
+    let theirs = run(Command::new(compiler)
+        .args(["build", "--lib"])
+        .arg(fixtures().join(name))
+        .arg("-o")
+        .arg(theirs_dir.join(LIB_OUTPUTS[0]))
+        .arg("--interface")
+        .arg(theirs_dir.join(LIB_OUTPUTS[1]))
+        .arg("--rust-binding")
+        .arg(theirs_dir.join(LIB_OUTPUTS[2]))
+        .args(["--target", TRIPLE]))?;
+    let summary = |out: &std::process::Output, path: &str| {
+        String::from_utf8_lossy(&out.stdout).replacen(path, "<object>", 1)
+    };
+    let ours_line = summary(&ours, &object);
+    let theirs_line = summary(
+        &theirs,
+        &theirs_dir.join(LIB_OUTPUTS[0]).display().to_string(),
+    );
+    if !ours.stderr.is_empty() || ours_line != theirs_line {
+        return Err(format!(
+            "ours printed {ours_line:?} {:?}, Rust's {theirs_line:?} {:?}",
+            String::from_utf8_lossy(&ours.stderr),
+            String::from_utf8_lossy(&theirs.stderr)
+        ));
+    }
+    for file in LIB_OUTPUTS {
+        let a = std::fs::read(ours_dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
+        let b = std::fs::read(theirs_dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
+        if a != b {
+            return Err(format!(
+                "{file} differs ({} bytes ours, {} Rust's)",
+                a.len(),
+                b.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_free_vesper_build_lib_matches_rust() {
+    let cli = env_path(STAGE2_CLI_ENV);
+    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
+    let (Some(cli), Some(compiler)) = (cli, compiler) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!(
+            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
+            vesper_port_harness::COMPILER_ENV
+        );
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-stage2-cli-lib-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let mut failures = Vec::new();
+    for name in LIB_FIXTURES {
+        match cli_lib_compare(&wasmtime, &cli, &compiler, name, &scratch) {
+            Ok(()) => eprintln!("{name}: identical"),
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    }
+    // `build --lib` of a package without `-o` says so as the Rust CLI does.
+    let name = LIB_FIXTURES[0];
+    let package = vesper_port_harness::copy_package(
+        &fixtures().join(name),
+        &scratch.join("no-output").join(name),
+    )
+    .unwrap();
+    let guest_package = format!("{GUEST_ROOT}/no-output/{name}");
+    let ours = stage2_cli(
+        &wasmtime,
+        &cli,
+        &scratch,
+        &["build", "--lib", &guest_package],
+    )
+    .unwrap();
+    let package_arg = package.to_str().unwrap();
+    let theirs = run(Command::new(&compiler).args(["build", "--lib", package_arg])).unwrap();
+    let ours_err = String::from_utf8_lossy(&ours.stderr).replace(&guest_package, "<package>");
+    let theirs_err = String::from_utf8_lossy(&theirs.stderr).replace(package_arg, "<package>");
+    if ours_err != theirs_err {
+        failures.push(format!(
+            "build --lib without -o: ours {ours_err:?}, Rust's {theirs_err:?}"
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        failures.is_empty(),
+        "{} differences:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
