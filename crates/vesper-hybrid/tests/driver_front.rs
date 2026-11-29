@@ -75,6 +75,16 @@ fn default_compiler() -> PathBuf {
 /// sugar) and source sugar (the session's expansion).
 const PROGRAMS: &[(&str, &str)] = &[
     (
+        "forge_tests.ves",
+        r#"sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }
+macro answer()->expr{quote{42}}
+test {
+    fn extra() -> i64 { answer!() }
+}
+fn main() -> i64 { 1 .+ answer!() }
+"#,
+    ),
+    (
         "tests_block.ves",
         "fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\ntest {\n    @test\n    fn adds() {\n        assert(add(1, 2) == 3);\n    }\n}\nfn main() -> i64 {\n    add(1, 2)\n}\n",
     ),

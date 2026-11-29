@@ -72,6 +72,12 @@ pub(super) fn register(_r: &mut Registry) {
         must(vesper_syntax::sugar_expand::install_sugar_expand(
             VESPER_SUGAR,
         ));
+        must(vesper::forge_frontend::install_macro_test_input(
+            |source, include_tests| {
+                let bytes = sugar_binding::macro_test_input(source, u64::from(include_tests));
+                String::from_utf8(bytes).expect("Forge preprocessing preserves UTF-8")
+            },
+        ));
     }
 }
 
