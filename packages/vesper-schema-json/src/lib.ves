@@ -10,6 +10,14 @@ const DIGIT_ONE: u8 = 49;
 const DECIMAL_BASE: u64 = 10;
 const U64_DECIMAL_LIMIT: u64 = 1844674407370955161;
 const U64_LAST_DIGIT: u64 = 5;
+const HASH: u8 = 35;
+const PERCENT: u8 = 37;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const HEX_LETTER_START: u8 = 10;
+const HEX_BASE: u8 = 16;
 
 pub copy struct SourceRange {
     pub start: u64,
@@ -116,8 +124,67 @@ fn array_index(in text: Slice[u8]) -> Option[u64] {
     Option::Some(value)
 }
 
-// Resolve a plain RFC 6901 JSON Pointer in a validated document. URI fragment
-// decoding, external references, dynamic anchors, and schema semantics are
+fn hex_value(byte: u8) -> Option[u8] {
+    if byte >= DIGIT_ZERO && byte <= DIGIT_NINE {
+        Option::Some(wrapping_sub(byte, DIGIT_ZERO))
+    } else if byte >= UPPER_A && byte <= UPPER_F {
+        Option::Some(wrapping_add(wrapping_sub(byte, UPPER_A), HEX_LETTER_START))
+    } else if byte >= LOWER_A && byte <= LOWER_F {
+        Option::Some(wrapping_add(wrapping_sub(byte, LOWER_A), HEX_LETTER_START))
+    } else {
+        Option::None
+    }
+}
+
+// Decode a local URI fragment before applying JSON Pointer escapes. External
+// references, anchors, and URI normalization are not handled by this API.
+pub fn resolve_fragment(
+    in input: Slice[u8],
+    in fragment: Slice[u8],
+    budget: JsonBudget,
+    max_fragment_bytes: u64,
+    max_steps: u64
+) -> Option[SourceRange] {
+    if fragment.len() > max_fragment_bytes || fragment.try_get(0) != Option::Some(HASH) {
+        return Option::None;
+    }
+    let mut decoded = ChunkSeq::new[u8]();
+    let mut pos: u64 = 1;
+    loop {
+        if pos == fragment.len() {
+            break;
+        }
+        let byte = match fragment.try_get(pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        pos = wrapping_add(pos, 1);
+        if byte == PERCENT {
+            let high = match fragment.try_get(pos) {
+                Option::Some(value) => match hex_value(value) {
+                    Option::Some(digit) => digit,
+                    Option::None => return Option::None,
+                },
+                Option::None => return Option::None,
+            };
+            let low = match fragment.try_get(wrapping_add(pos, 1)) {
+                Option::Some(value) => match hex_value(value) {
+                    Option::Some(digit) => digit,
+                    Option::None => return Option::None,
+                },
+                Option::None => return Option::None,
+            };
+            decoded.push(wrapping_add(wrapping_mul(high, HEX_BASE), low));
+            pos = wrapping_add(pos, 2);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    resolve_pointer(in input, in decoded.as_slice(), budget, max_fragment_bytes, max_steps)
+}
+
+// Resolve a plain RFC 6901 JSON Pointer in a validated document. External
+// references, dynamic anchors, and schema semantics are
 // not handled here. The returned range addresses the original JSON bytes.
 pub fn resolve_pointer(
     in input: Slice[u8],
@@ -331,6 +398,37 @@ test {
             Option::None => return false,
         };
         range_equals(in json.as_bytes(), range, in "42".as_bytes())
+    }
+
+    fn test_local_fragment_decoding() -> bool {
+        let json = "{\"a/b\":{\"x y\":42}}";
+        let fragment = "#%2Fa~1b/x%20y";
+        let range = match resolve_fragment(
+            in json.as_bytes(),
+            in fragment.as_bytes(),
+            budget(),
+            64,
+            4
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        range_equals(in json.as_bytes(), range, in "42".as_bytes())
+    }
+
+    fn test_fragment_rejects_bad_escapes_and_external_references() -> bool {
+        let json = "{\"x\":1}";
+        let invalid = "#/x%2";
+        let invalid_hex = "#/x%zz";
+        let non_utf8 = "#/%ff";
+        let external = "other.json#/x";
+        resolve_fragment(in json.as_bytes(), in invalid.as_bytes(), budget(), 64, 4) == Option::None
+            && resolve_fragment(in json.as_bytes(), in invalid_hex.as_bytes(), budget(), 64, 4)
+                == Option::None
+            && resolve_fragment(in json.as_bytes(), in non_utf8.as_bytes(), budget(), 64, 4)
+                == Option::None
+            && resolve_fragment(in json.as_bytes(), in external.as_bytes(), budget(), 64, 4)
+                == Option::None
     }
 
     fn test_pointer_rejects_invalid_and_over_budget() -> bool {
