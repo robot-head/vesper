@@ -15,6 +15,7 @@
 // mismatch.
 
 import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -39,19 +40,29 @@ const KEYWORDS = new Map(
     match: "control", if: "control", else: "control", true: "bool", false: "bool",
   }),
 );
+const CONTEXTUAL_FUNCTION_NAMES = new Set([
+  "copy", "affine", "linear", "with", "state", "eff", "effect", "handle", "sink", "inout",
+]);
 const RULES = [
   ["ws", /[ \t\r\n\x0C]+/y],
+  ["string", /b?'(?:[^\\'\r\n]|\\[^\r\n])*'/uy],
+  ["string", /b"(?:[^"\\\r\n]|\\[^\r\n])*"/uy],
   ["comment", /\/\/[^\n]*/y],
   ["upper", /[A-Z][A-Za-z0-9_]*/y],
   ["lower", /[a-z_][A-Za-z0-9_]*/y],
-  ["number", /[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+/y],
-  ["number", /0[xX][0-9a-fA-F_]+|[0-9][0-9_]*/y],
+  ["number", /(?:0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*)(?:[iu](?:128|64|32|16|8|size))/y],
+  ["number", /[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?f(?:32|64)/y],
+  ["number", /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/y],
+  ["number", /0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*/y],
+  ["string", /r(#*)"[\s\S]*?"\1/y],
+  ["string", /"""(?:\\[\s\S]|(?!""")[^\\])*"""/y],
   ["string", /"(?:[^"\\]|\\[\s\S])*"/y],
 ];
 
 function lex(src) {
   const toks = [];
   let i = 0;
+  let previous = "";
   while (i < src.length) {
     if (src.startsWith("/*", i)) {
       let depth = 1;
@@ -74,13 +85,19 @@ function lex(src) {
     }
     if (!best) {
       toks.push({ kind: "punct", start: i, end: i + 1 });
+      previous = src[i];
       i++;
       continue;
     }
     let kind = best.kind;
     const text = src.slice(i, i + best.len);
-    if (kind === "lower" && KEYWORDS.has(text)) kind = "kw:" + KEYWORDS.get(text);
+    if (kind === "lower" && KEYWORDS.has(text)) {
+      kind = previous === "fn" && CONTEXTUAL_FUNCTION_NAMES.has(text)
+        ? "function-name"
+        : "kw:" + KEYWORDS.get(text);
+    }
     toks.push({ kind, start: i, end: i + best.len });
+    if (kind !== "ws" && kind !== "comment") previous = text;
     i += best.len;
   }
   return toks;
@@ -92,6 +109,7 @@ const want = {
   comment: (s) => s.some((x) => x.startsWith("comment.")),
   string: (s) => s.some((x) => x.startsWith("string.")),
   number: (s) => s.some((x) => x.startsWith("constant.numeric.")),
+  "function-name": (s) => s.some((x) => x === "entity.name.function.vesper"),
   "kw:decl": (s) => s.some((x) => x.startsWith("storage.type")),
   "kw:modal": (s) => s.some((x) => x.startsWith("storage.modifier")),
   "kw:mode": (s) => s.some((x) => x.startsWith("storage.modifier")),
@@ -131,6 +149,58 @@ function scopes(src) {
     base += line.length + 1;
   }
   return out;
+}
+
+const literalProbe = '0b10_10 0O7_7 1_000.5_00e-0_3 "\\u0041\\x41\\u{41}\\0\\q"';
+const probeScopes = scopes(literalProbe);
+const rawProbe = 'r"\\n" r##"\\n"#\n// still text"## let x = 0';
+const rawScopes = scopes(rawProbe);
+const afterRaw = rawProbe.indexOf(" let");
+for (let i = 0; i < afterRaw; i++) {
+  if (i === rawProbe.indexOf(" r") || rawProbe[i] === "\n") continue;
+  assert(rawScopes[i].includes("string.quoted.raw.vesper"), `raw string at ${i}`);
+  assert(!rawScopes[i].some((scope) => scope.includes("escape")), `raw escape at ${i}`);
+}
+assert(want["kw:decl"](rawScopes[afterRaw + 1]), "declaration after the raw string");
+const tripleProbe = '"""\n  // string "text"\\n\n  """ let x = 0';
+const tripleScopes = scopes(tripleProbe);
+for (let i = 0; i < tripleProbe.indexOf(" let"); i++) {
+  if (tripleProbe[i] !== "\n") assert(tripleScopes[i].includes("string.quoted.triple.vesper"));
+}
+assert(want["kw:decl"](tripleScopes[tripleProbe.indexOf("let")]), "declaration after the multiline string");
+for (const text of ["0b10_10", "0O7_7", "1_000.5_00e-0_3"]) {
+  const start = literalProbe.indexOf(text);
+  assert(probeScopes.slice(start, start + text.length).every(want.number), text);
+}
+for (const escape of ["\\x41", "\\u{41}", "\\0"]) {
+  assert(probeScopes[literalProbe.indexOf(escape)].includes("constant.character.escape.vesper"), escape);
+}
+assert(probeScopes[literalProbe.indexOf("\\q")].includes("invalid.illegal.escape.vesper"));
+assert(probeScopes[literalProbe.indexOf("\\u0041")].includes("invalid.illegal.escape.vesper"));
+const suffixProbe = "0xff_u8 -128i8 1_000u64 1.0f32 2e-3f64";
+const suffixScopes = scopes(suffixProbe);
+for (const literal of ["0xff_u8", "128i8", "1_000u64", "1.0f32", "2e-3f64"]) {
+  const at = suffixProbe.indexOf(literal);
+  assert(suffixScopes.slice(at, at + literal.length).every(want.number), literal);
+}
+const characterProbe = "'λ' b'\\xFF' '\\u{1F642}' b'\\u{65}'";
+const characterScopes = scopes(characterProbe);
+assert(characterScopes[characterProbe.indexOf("λ")].includes("string.quoted.single.vesper"));
+assert(characterScopes[characterProbe.indexOf("b'")].includes("string.quoted.byte.vesper"));
+assert(characterScopes[characterProbe.indexOf("\\xFF")].includes("constant.character.escape.vesper"));
+assert(characterScopes[characterProbe.indexOf("\\u{65}")].includes("invalid.illegal.escape.vesper"));
+const byteStringProbe = 'b"\\xFF\\0" b"\\u{65}" b"λ"';
+const byteStringScopes = scopes(byteStringProbe);
+assert(byteStringScopes[0].includes("string.quoted.double.byte.vesper"));
+assert(byteStringScopes[byteStringProbe.indexOf("\\xFF")].includes("constant.character.escape.vesper"));
+assert(byteStringScopes[byteStringProbe.indexOf("\\u{65}")].includes("invalid.illegal.escape.vesper"));
+assert(byteStringScopes[byteStringProbe.indexOf("λ")].includes("invalid.illegal.character.vesper"));
+const castProbe = "value as% u8 :> u64 as? u32 as| u16";
+const castScopes = scopes(castProbe);
+for (const operator of ["as%", ":>", "as?", "as|"]) {
+  const start = castProbe.indexOf(operator);
+  assert(castScopes.slice(start, start + operator.length)
+    .every((stack) => stack.includes("keyword.operator.cast.vesper")), operator);
 }
 
 // ---- run ----

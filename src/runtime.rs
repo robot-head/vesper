@@ -1217,6 +1217,7 @@ impl<'a> Runtime<'a> {
                 Literal::Float(n) => Value::Float(n),
                 Literal::Bool(b) => Value::Bool(b),
                 Literal::String(s) => Value::String(s),
+                Literal::ByteString(bytes) => seq::byte_string(&bytes),
             },
             Op::Unit => Value::Tuple(vec![]),
             Op::Read { root, path, .. } => {
@@ -1293,7 +1294,7 @@ impl<'a> Runtime<'a> {
                     let value = if assign == "=" {
                         value
                     } else {
-                        match binary_at(flush, &assign[..1], old, value) {
+                        match binary_at(flush, assign.trim_end_matches('='), old, value) {
                             Err(Fault::Raise(failure)) => {
                                 return self.primitive_failure(
                                     state,
@@ -1311,7 +1312,7 @@ impl<'a> Runtime<'a> {
                     let value = if op == "=" {
                         value
                     } else {
-                        match binary_at(flush, &op[..1], slot.get()?, value) {
+                        match binary_at(flush, op.trim_end_matches('='), slot.get()?, value) {
                             Err(Fault::Raise(failure)) => {
                                 return self.primitive_failure(
                                     state,
@@ -1694,6 +1695,7 @@ impl<'a> Runtime<'a> {
                             Literal::Float(n) => Value::Float(n),
                             Literal::Bool(b) => Value::Bool(b),
                             Literal::String(s) => Value::String(s),
+                            Literal::ByteString(bytes) => seq::byte_string(&bytes),
                         }),
                         ExprKind::Name(n) => {
                             let value = if let Some(slot) = env.get(&n) {
@@ -1899,6 +1901,23 @@ impl<'a> Runtime<'a> {
                         }
                         ExprKind::Call { callee, args, .. } => {
                             if let ExprKind::Field(base, method) = &callee.kind
+                                && method == "to_bits"
+                                && let Some(kind) = self
+                                    .world
+                                    .types
+                                    .get(&(base.span.start, base.span.end))
+                                    .and_then(crate::numeric::FloatKind::from_type)
+                            {
+                                let flush = self.float_mode(&operation_site);
+                                self.stack.push(Frame::Unary(
+                                    kind.to_bits_intrinsic().into(),
+                                    flush,
+                                    evidence_environment(&env),
+                                ));
+                                control = Control::Eval(*base.clone(), env);
+                                continue;
+                            }
+                            if let ExprKind::Field(base, method) = &callee.kind
                                 && let Ok(slot) = place_slot(base, &env)
                                 && let Value::Data { ty, .. } = slot.get()?
                             {
@@ -2062,7 +2081,7 @@ impl<'a> Runtime<'a> {
                             let value = if op == "=" {
                                 Ok(value)
                             } else {
-                                binary_at(flush, &op[..1], slot.get()?, value)
+                                binary_at(flush, op.trim_end_matches('='), slot.get()?, value)
                             };
                             match value {
                                 Err(Fault::Raise(failure)) => {
@@ -3284,14 +3303,21 @@ fn float_unary(op: &str, v: &Value) -> Option<Result<Value, Fault>> {
                 .ok_or_else(|| Fault::from("invalid from_bits operand"))
         });
     }
-    if let Some((crate::numeric::Conversion::Narrow, k)) = crate::numeric::conversion(op)
+    if let Some((conversion, kind)) = crate::numeric::conversion(op)
         && let Some(f) = float_of(v)
     {
-        return Some(
-            float_to_integer_checked(k, f)
-                .map(|n| integer_value(k, n))
-                .map_err(arith_fault),
-        );
+        return match conversion {
+            crate::numeric::Conversion::Narrow => Some(
+                float_to_integer_checked(kind, f)
+                    .map(|n| integer_value(kind, n))
+                    .map_err(arith_fault),
+            ),
+            crate::numeric::Conversion::Saturating => Some(Ok(integer_value(
+                kind,
+                float_to_integer_saturating(kind, f),
+            ))),
+            _ => None,
+        };
     }
     None
 }
@@ -3299,13 +3325,6 @@ fn unary(op: &str, v: Value) -> Result<Value, Fault> {
     if let Some(result) = float_unary(op, &v) {
         return result;
     }
-    // Prefix `!` on an integer is its complement (the checker rewrites it
-    // to `~`; a world evaluated unchecked may still spell it `!`).
-    let op = if op == "!" && !matches!(v, Value::Bool(_)) {
-        "~"
-    } else {
-        op
-    };
     Ok(match (op, v) {
         ("-", Value::Float(n)) => Value::Float(-n),
         ("-", Value::Float32(n)) => Value::Float32(-n),
@@ -3367,12 +3386,13 @@ fn unary(op: &str, v: Value) -> Result<Value, Fault> {
 /// Binary operators under `vesper.arith.checked/1`. Integer operands share a
 /// kind; an untyped `Int` operand adopts its unsigned partner's kind.
 fn binary(op: &str, a: Value, b: Value) -> Result<Value, Fault> {
+    let op = crate::numeric::wrapping_operator(op).unwrap_or(op);
     if wide_kind(&a).is_some() || wide_kind(&b).is_some() {
         return wide_binary(op, &a, &b);
     }
     if let (Some((ak, x)), Some((bk, y))) = (value_kind(&a), value_kind(&b)) {
         // The amount of a shift or rotation keeps its own kind.
-        if crate::numeric::is_shift(op) {
+        if crate::numeric::is_shift(op) || crate::numeric::wrapping_shift(op).is_some() {
             return Ok(integer_value(ak, ak.shift(op, x, y).map_err(arith_fault)?));
         }
         if let Some(left) = crate::numeric::rotate_intrinsic(op) {
@@ -3389,6 +3409,11 @@ fn binary(op: &str, a: Value, b: Value) -> Result<Value, Fault> {
                 kind,
                 kind.checked(op, x, y)
                     .map_err(|f| Fault::Raise(Failure::Arith(f)))?,
+            ),
+            _ if let Some(base) = crate::numeric::saturating_operator(op) => integer_value(
+                kind,
+                kind.saturating(base, x, y)
+                    .ok_or("invalid saturating operator")?,
             ),
             _ if crate::numeric::wrapping_intrinsic(op).is_some() => integer_value(
                 kind,
@@ -3478,6 +3503,20 @@ fn wide_binary(op: &str, a: &Value, b: &Value) -> Result<Value, Fault> {
         (Some(x), Some(y)) => (x, y),
         _ => return Err("invalid 128-bit operands".into()),
     };
+    if crate::numeric::wrapping_shift(op).is_some() {
+        // The low bits determine the residue for every supported width.
+        let amount = (be.pattern % u128::from(ak.bits())) as i128;
+        return Ok(match wide_kind(a) {
+            Some((k, p)) => wide_value(
+                k,
+                k.shift(op, p as i128, amount).map_err(arith_fault)? as u128,
+            ),
+            None => {
+                let (k, n) = value_kind(a).ok_or("invalid shift operand")?;
+                integer_value(k, k.shift(op, n, amount).map_err(arith_fault)?)
+            }
+        });
+    }
     if crate::numeric::is_shift(op) || crate::numeric::rotate_intrinsic(op).is_some() {
         // A rotation reads its amount modulo the width, which divides 128,
         // so the pattern's remainder mod 128 is exact for every kind (and
@@ -3516,6 +3555,11 @@ fn wide_binary(op: &str, a: &Value, b: &Value) -> Result<Value, Fault> {
         "+" | "-" | "*" | "/" | "%" => {
             wide_value(kind, wide::checked(kind, op, x, y).map_err(arith_fault)?)
         }
+        _ if let Some(base) = crate::numeric::saturating_operator(op) => wide_value(
+            kind,
+            kind.saturating(base, x as i128, y as i128)
+                .ok_or("invalid saturating operator")? as u128,
+        ),
         _ if crate::numeric::wrapping_intrinsic(op).is_some() => wide_value(
             kind,
             wide::wrapping(crate::numeric::wrapping_intrinsic(op).unwrap(), x, y),

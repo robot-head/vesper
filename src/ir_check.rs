@@ -16,19 +16,67 @@ struct SlotState {
     // join, and a deep copy of each type was most of that work.
     ty: Rc<Type>,
     pass: Pass,
-    moved: BTreeSet<Vec<String>>,
+    // Snapshots share the path contents; moving or restoring a place only
+    // changes membership in the current snapshot.
+    moved: BTreeSet<MovedPath>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MovedPath {
+    Root,
+    Fields(Rc<[String]>),
+}
+
+impl MovedPath {
+    fn new(path: &[String]) -> Self {
+        if path.is_empty() {
+            Self::Root
+        } else {
+            Self::Fields(Rc::from(path))
+        }
+    }
+
+    fn fields(&self) -> &[String] {
+        match self {
+            Self::Root => &[],
+            Self::Fields(fields) => fields,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ValueState {
     ty: Rc<Type>,
     owned: bool,
     consumed: bool,
-    loan: Option<(Vec<Place>, Pass)>,
 }
+type Loan = (Rc<[Place]>, Pass);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct State {
-    slots: BTreeMap<String, SlotState>,
+struct State<'f> {
+    slots: BTreeMap<&'f str, SlotState>,
     values: BTreeMap<ValueId, ValueState>,
+    // Only unconsumed borrows. Key order preserves overlap diagnostic order.
+    loans: BTreeMap<ValueId, Loan>,
+}
+impl State<'_> {
+    fn define(&mut self, id: ValueId, value: ValueState, loan: Option<Loan>) {
+        let replaced = self.values.insert(id, value).is_some();
+        if let Some(loan) = loan {
+            self.loans.insert(id, loan);
+        } else if replaced {
+            self.loans.remove(&id);
+        }
+    }
+
+    /// Releases a borrow without recording an owned-consumption witness.
+    fn release(&mut self, id: ValueId) -> bool {
+        let Some(value) = self.values.get_mut(&id) else {
+            return false;
+        };
+        value.consumed = true;
+        self.loans.remove(&id);
+        true
+    }
 }
 // Diagnostic-only evidence. Never part of State equality, transfer, joins or
 // IR serialization. If indexing cannot be completed within these limits, omit
@@ -43,15 +91,15 @@ struct SlotOrigin {
     parameter: bool,
 }
 #[derive(Default)]
-struct Origins {
+struct Origins<'f> {
     values: BTreeMap<ValueId, Option<Span>>,
-    slots: BTreeMap<String, Option<SlotOrigin>>,
+    slots: BTreeMap<&'f str, Option<SlotOrigin>>,
 }
-impl Origins {
-    fn build(f: &FunctionIr) -> Self {
+impl<'f> Origins<'f> {
+    fn build(f: &'f FunctionIr) -> Self {
         Self::try_build(f).unwrap_or_default()
     }
-    fn try_build(f: &FunctionIr) -> Option<Self> {
+    fn try_build(f: &'f FunctionIr) -> Option<Self> {
         let mut out = Self::default();
         let mut work = MAX_CAUSE_WORK;
         let mut text = MAX_CAUSE_TEXT_BYTES;
@@ -59,9 +107,9 @@ impl Origins {
             *work = work.checked_sub(1)?;
             Some(())
         }
-        fn slot(
-            out: &mut Origins,
-            name: &str,
+        fn slot<'f>(
+            out: &mut Origins<'f>,
+            name: &'f str,
             span: &Span,
             parameter: bool,
             text: &mut usize,
@@ -70,7 +118,7 @@ impl Origins {
                 return None;
             }
             *text = text.checked_sub(name.len())?;
-            match out.slots.entry(name.to_owned()) {
+            match out.slots.entry(name) {
                 std::collections::btree_map::Entry::Vacant(e) => {
                     e.insert((span.start < span.end).then(|| SlotOrigin {
                         span: span.clone(),
@@ -83,7 +131,7 @@ impl Origins {
             }
             Some(())
         }
-        fn value(out: &mut Origins, id: ValueId, span: Option<&Span>) {
+        fn value(out: &mut Origins<'_>, id: ValueId, span: Option<&Span>) {
             match out.values.entry(id) {
                 std::collections::btree_map::Entry::Vacant(e) => {
                     e.insert(span.filter(|s| s.start < s.end).cloned());
@@ -190,8 +238,8 @@ pub fn rust_validate(world: &World, program: &ir::Program) -> Vec<Diagnostic> {
     for f in program.functions.values() {
         let mut checker = Flow {
             world,
-            bounds: f.bounds.clone(),
-            external_captures: f.external_captures.clone(),
+            bounds: &f.bounds,
+            external_captures: &f.external_captures,
             graph: PlaceGraph::default(),
             diagnostics: vec![],
             origins: Origins::build(f),
@@ -310,11 +358,11 @@ pub fn evidence(program: &ir::Program) -> Vec<Diagnostic> {
 }
 struct Flow<'a> {
     world: &'a World,
-    bounds: BTreeMap<String, Mode>,
-    external_captures: BTreeSet<String>,
+    bounds: &'a BTreeMap<String, Mode>,
+    external_captures: &'a BTreeSet<String>,
     graph: PlaceGraph,
     diagnostics: Vec<Diagnostic>,
-    origins: Origins,
+    origins: Origins<'a>,
     // A witness is local to one straight-line block visit, never propagated
     // through a join or guessed from the last static assignment/consumption.
     local_consumes: BTreeMap<ValueId, Span>,
@@ -400,9 +448,9 @@ fn reservable(f: &FunctionIr) -> BTreeSet<ValueId> {
     }
     out
 }
-impl Flow<'_> {
+impl<'a> Flow<'a> {
     fn mode(&self, t: &Type) -> Mode {
-        self.world.mode(t, &self.bounds)
+        self.world.mode(t, self.bounds)
     }
     fn error(&mut self, message: impl Into<String>, span: Span) {
         self.diagnostics
@@ -441,7 +489,7 @@ impl Flow<'_> {
                 .or_insert_with(|| span.clone());
         }
     }
-    fn consume(&mut self, s: &mut State, id: ValueId, span: &Span) {
+    fn consume(&mut self, s: &mut State<'_>, id: ValueId, span: &Span) {
         let Some(v) = s.values.get_mut(&id) else {
             self.error(format!("IR uses undefined value %{id}"), span.clone());
             return;
@@ -474,11 +522,11 @@ impl Flow<'_> {
             self.note_consume(id, span);
         }
         v.consumed = true;
-        v.loan = None;
+        s.loans.remove(&id);
     }
-    fn access(&mut self, s: &mut State, p: &Place, pass: Pass, span: &Span) {
+    fn access(&mut self, s: &mut State<'_>, p: &Place, pass: Pass, span: &Span) {
         self.graph.insert(p);
-        let Some(slot) = s.slots.get(&p.root).cloned() else {
+        let Some(slot) = s.slots.get(p.root.as_str()) else {
             self.error(
                 format!("IR uses undefined place '{}'", p.display()),
                 span.clone(),
@@ -488,7 +536,7 @@ impl Flow<'_> {
         if slot
             .moved
             .iter()
-            .any(|q| q.starts_with(&p.path) || p.path.starts_with(q))
+            .any(|q| q.fields().starts_with(&p.path) || p.path.starts_with(q.fields()))
         {
             self.caused(
                 format!("IR uses moved place '{}'", p.display()),
@@ -497,17 +545,22 @@ impl Flow<'_> {
                 "A moved place cannot be used again until ownership is re-established.",
             );
         }
-        let ty = self.world.field(&slot.ty, &p.path).unwrap_or(Type::Infer);
-        let exclusive = pass == Pass::Inout || (pass == Pass::Sink && self.mode(&ty) != Mode::Copy);
+        let moves = pass == Pass::Sink
+            && if p.path.is_empty() {
+                self.mode(&slot.ty) != Mode::Copy
+            } else {
+                self.world
+                    .field(&slot.ty, &p.path)
+                    .is_some_and(|ty| self.mode(&ty) != Mode::Copy)
+            };
+        let exclusive = pass == Pass::Inout || moves;
         // Two-phase borrows (§4.3): an `inout` argument loan is only
         // reserved until the call that consumes it activates it
         // ([`Flow::activate`]), so while the call's arguments are evaluated
         // it admits shared reads of its place and conflicts only with
         // writes, moves and `inout` loans.
-        for (id, value) in &s.values {
-            if let Some((loan, mode)) = &value.loan
-                && !value.consumed
-                && loan.iter().any(|loan| self.graph.overlaps(p, loan))
+        for (id, (loan, mode)) in &s.loans {
+            if loan.iter().any(|loan| self.graph.overlaps(p, loan))
                 && (exclusive || (*mode == Pass::Inout && !self.reservable.contains(id)))
             {
                 self.caused(
@@ -533,7 +586,7 @@ impl Flow<'_> {
                 "Shared parameters do not grant mutation permission.",
             );
         }
-        if pass == Pass::Sink && self.mode(&ty) != Mode::Copy {
+        if moves {
             if slot.pass != Pass::Sink {
                 self.caused(
                     "IR moves from a borrowed parameter",
@@ -551,10 +604,10 @@ impl Flow<'_> {
                 );
             }
             s.slots
-                .get_mut(&p.root)
+                .get_mut(p.root.as_str())
                 .unwrap()
                 .moved
-                .insert(p.path.clone());
+                .insert(MovedPath::new(&p.path));
         }
     }
     /// Activates the reserved `inout` loans among a call's `args`. A shared
@@ -563,31 +616,20 @@ impl Flow<'_> {
     /// as in `s.extend(in s[..])`: such a loan is still live when the callee
     /// runs, so it may not overlap an activated `inout` loan. (An `inout`
     /// loan taken after another is refused when it is taken, in `access`.)
-    fn activate(&mut self, s: &State, args: &[ir::Argument], span: &Span) {
+    fn activate(&mut self, s: &State<'_>, args: &[ir::Argument], span: &Span) {
         for a in args {
-            let Some(ValueState {
-                loan: Some((places, Pass::Inout)),
-                consumed: false,
-                ..
-            }) = s.values.get(&a.value)
-            else {
+            let Some((places, Pass::Inout)) = s.loans.get(&a.value) else {
                 continue;
             };
             for b in args {
-                let Some(ValueState {
-                    ty,
-                    loan: Some((loans, Pass::In)),
-                    consumed: false,
-                    ..
-                }) = s.values.get(&b.value)
-                else {
+                let Some((loans, Pass::In)) = s.loans.get(&b.value) else {
                     continue;
                 };
                 // A scalar is read into its parameter's word before the call
                 // runs (two-phase argument loans, §4.3), so it does not alias
                 // the activated `inout` place. Copy aggregates may be lent by
                 // address and stay refused.
-                if b.pass != Pass::Inout && crate::check::is_scalar_type(ty) {
+                if b.pass != Pass::Inout && crate::check::is_scalar_type(&s.values[&b.value].ty) {
                     continue;
                 }
                 if let Some(q) = loans
@@ -614,11 +656,18 @@ impl Flow<'_> {
             }
         }
     }
-    fn bind(&mut self, s: &mut State, p: &Pattern, t: Rc<Type>, origin: ValueId, pass: Pass) {
+    fn bind(
+        &mut self,
+        s: &mut State<'a>,
+        p: &'a Pattern,
+        t: Rc<Type>,
+        origin: ValueId,
+        pass: Pass,
+    ) {
         match &p.kind {
             PatternKind::Bind(n) => {
                 s.slots.insert(
-                    n.clone(),
+                    n,
                     SlotState {
                         ty: t,
                         pass,
@@ -666,7 +715,7 @@ impl Flow<'_> {
             _ => {}
         }
     }
-    fn frame(&mut self, s: &State, span: &Span) {
+    fn frame(&mut self, s: &State<'_>, span: &Span) {
         for (n, v) in &s.slots {
             // A handler body's external captures live in the enclosing
             // frame. An abort that escapes the handler is checked there at
@@ -674,8 +723,8 @@ impl Flow<'_> {
             // in place (the checker requires the body not to consume them).
             if v.pass == Pass::Sink
                 && self.mode(&v.ty) == Mode::Linear
-                && !v.moved.contains(&vec![])
-                && !self.external_captures.contains(n)
+                && !v.moved.contains(&MovedPath::Root)
+                && !self.external_captures.contains(*n)
             {
                 self.caused(
                     format!("abortable effect may abandon linear place '{n}'"),
@@ -698,12 +747,12 @@ impl Flow<'_> {
             // §4.3 `PostCall_abort`): the loaned place stays in this frame.
         }
     }
-    fn end(&mut self, s: &State, span: &Span) {
+    fn end(&mut self, s: &State<'_>, span: &Span) {
         for (n, v) in &s.slots {
             if v.pass == Pass::Sink
                 && self.mode(&v.ty) == Mode::Linear
-                && !v.moved.contains(&vec![])
-                && !self.external_captures.contains(n)
+                && !v.moved.contains(&MovedPath::Root)
+                && !self.external_captures.contains(*n)
             {
                 self.caused(
                     format!("linear place '{n}' remains live at IR return"),
@@ -727,7 +776,7 @@ impl Flow<'_> {
     fn element_view(&self, value: ValueId) -> Option<Pass> {
         self.views.get(&value).copied()
     }
-    fn instruction(&mut self, s: &mut State, i: &Instruction) {
+    fn instruction(&mut self, s: &mut State<'a>, i: &'a Instruction) {
         let mut owned = true;
         let mut loan = None;
         match &i.op {
@@ -741,8 +790,8 @@ impl Flow<'_> {
                     root: root.clone(),
                     path: path.clone(),
                 };
-                let places = if projections.is_empty() {
-                    vec![p]
+                let places: Rc<[Place]> = if projections.is_empty() {
+                    Rc::from([p])
                 } else {
                     projections
                         .iter()
@@ -751,14 +800,14 @@ impl Flow<'_> {
                             p.path.extend(fields.clone());
                             p
                         })
-                        .collect::<Vec<_>>()
+                        .collect()
                 };
                 let read_pass = pass;
                 let mut pass = *pass;
                 if pass == Pass::Sink
                     && self.scrutinees.contains(&i.dest)
                     && s.slots
-                        .get(root)
+                        .get(root.as_str())
                         .is_some_and(|slot| slot.pass != Pass::Sink)
                     && self.mode(&i.ty) != Mode::Copy
                 {
@@ -768,14 +817,14 @@ impl Flow<'_> {
                     && path.is_empty()
                     && self.callees.contains(&i.dest)
                     && s.slots
-                        .get(root)
+                        .get(root.as_str())
                         .is_some_and(|slot| slot.pass != Pass::Sink)
                     && matches!(&i.ty, Type::Function { mode, .. } if *mode != Mode::Copy)
                 {
                     pass = Pass::In;
                 }
-                if s.slots.contains_key(root) || !self.world.functions.contains_key(root) {
-                    for p in &places {
+                if s.slots.contains_key(root.as_str()) || !self.world.functions.contains_key(root) {
+                    for p in places.iter() {
                         self.access(s, p, pass, &i.span);
                     }
                 }
@@ -820,12 +869,12 @@ impl Flow<'_> {
                 // was moved out (the drop of an overwritten `.vsys` handle
                 // moves it into its drop import first, §16.3).
                 if op == "="
-                    && let Some(slot) = s.slots.get_mut(&p.root)
+                    && let Some(slot) = s.slots.get_mut(p.root.as_str())
                 {
-                    slot.moved.retain(|q| !q.starts_with(&p.path));
+                    slot.moved.retain(|q| !q.fields().starts_with(&p.path));
                 }
                 self.access(s, &p, Pass::Inout, &i.span);
-                if let Some(slot) = s.slots.get(&p.root) {
+                if let Some(slot) = s.slots.get(p.root.as_str()) {
                     let t = self.world.field(&slot.ty, &p.path).unwrap_or(Type::Infer);
                     if self.mode(&t) == Mode::Linear {
                         self.caused(
@@ -844,12 +893,11 @@ impl Flow<'_> {
                     // A string comparison borrows its operands (§13 strings):
                     // it releases their loans instead of consuming them.
                     if crate::strings::is_comparison(op)
-                        && let Some(x) = s.values.get_mut(v)
+                        && let Some(x) = s.values.get(v)
                         && !x.owned
                         && crate::strings::is_text(&x.ty)
                     {
-                        x.consumed = true;
-                        x.loan = None;
+                        s.release(*v);
                     } else {
                         self.consume(s, *v, &i.span);
                     }
@@ -864,10 +912,7 @@ impl Flow<'_> {
                 // Operands are `in` reads (lanes are copy, a string is a
                 // shared borrow): the operation releases their loans.
                 for v in args {
-                    if let Some(x) = s.values.get_mut(v) {
-                        x.consumed = true;
-                        x.loan = None;
-                    } else {
+                    if !s.release(*v) {
                         self.consume(s, *v, &i.span)
                     }
                 }
@@ -887,9 +932,8 @@ impl Flow<'_> {
                 for a in args {
                     if a.pass == Pass::Sink {
                         self.consume(s, a.value, &i.span);
-                    } else if let Some(v) = s.values.get_mut(&a.value) {
-                        v.consumed = true;
-                        v.loan = None;
+                    } else {
+                        s.release(a.value);
                     }
                 }
             }
@@ -916,10 +960,8 @@ impl Flow<'_> {
                 for a in args {
                     if a.pass == Pass::Sink {
                         self.consume(s, a.value, &i.span);
-                    } else if let Some(v) = s.values.get_mut(&a.value) {
-                        // Loan release is not an owned-consumption witness.
-                        v.consumed = true;
-                        v.loan = None;
+                    } else {
+                        s.release(a.value);
                     }
                 }
                 let effectful = if let Some(f) = self.world.functions.get(callee) {
@@ -953,13 +995,12 @@ impl Flow<'_> {
                         None
                     }
                 });
-                if let Some(v) = s.values.get_mut(callee)
+                if let Some(v) = s.values.get(callee)
                     && !v.owned
                     && matches!(&*v.ty, Type::Function { mode, .. } if *mode != Mode::Copy)
                 {
                     // A lent function parameter is read by its call (§4.2).
-                    v.consumed = true;
-                    v.loan = None;
+                    s.release(*callee);
                 } else {
                     self.consume(s, *callee, &i.span);
                 }
@@ -967,10 +1008,8 @@ impl Flow<'_> {
                 for a in args {
                     if a.pass == Pass::Sink {
                         self.consume(s, a.value, &i.span);
-                    } else if let Some(v) = s.values.get_mut(&a.value) {
-                        // Loan release is not an owned-consumption witness.
-                        v.consumed = true;
-                        v.loan = None;
+                    } else {
+                        s.release(a.value);
                     }
                 }
                 if row.is_some_and(|r| {
@@ -1036,14 +1075,14 @@ impl Flow<'_> {
                     .or_insert_with(|| Rc::new(i.ty.clone())),
             )
         };
-        s.values.insert(
+        s.define(
             i.dest,
             ValueState {
                 ty,
                 owned,
                 consumed: false,
-                loan,
             },
+            loan,
         );
     }
     /// Joins `b` into `out` at a CFG join, and says whether `out` changed.
@@ -1051,17 +1090,17 @@ impl Flow<'_> {
     /// it on every edge: copying a large function's whole state to build
     /// the join, then comparing it with the old one, was most of checking
     /// its package.
-    fn merge(&mut self, out: &mut State, b: &State, span: &Span) -> bool {
+    fn merge(&mut self, out: &mut State<'a>, b: &State<'a>, span: &Span) -> bool {
         let mut changed = false;
         for (n, slot) in &b.slots {
             if let Some(old) = out.slots.get_mut(n) {
                 // The cheap tests come first: `mode` is pure, so the order
                 // does not change the answer (#1331).
                 let x = old.pass == Pass::Sink
-                    && !old.moved.contains(&vec![])
+                    && !old.moved.contains(&MovedPath::Root)
                     && self.mode(&old.ty) == Mode::Linear;
                 let y = slot.pass == Pass::Sink
-                    && !slot.moved.contains(&vec![])
+                    && !slot.moved.contains(&MovedPath::Root)
                     && self.mode(&slot.ty) == Mode::Linear;
                 if x != y {
                     self.caused(format!("linear place '{n}' has inconsistent ownership at a CFG join"), span.clone(), self.origins.slot(n), "Ownership of a linear place must agree on the incoming control-flow edges.");
@@ -1074,12 +1113,12 @@ impl Flow<'_> {
                 }
             } else {
                 if slot.pass == Pass::Sink
-                    && !slot.moved.contains(&vec![])
+                    && !slot.moved.contains(&MovedPath::Root)
                     && self.mode(&slot.ty) == Mode::Linear
                 {
                     self.caused(format!("linear place '{n}' survives only one CFG edge"), span.clone(), self.origins.slot(n), "An owned linear place cannot disappear on another incoming control-flow edge.");
                 }
-                out.slots.insert(n.clone(), slot.clone());
+                out.slots.insert(n, slot.clone());
                 changed = true;
             }
         }
@@ -1098,21 +1137,21 @@ impl Flow<'_> {
                 }
                 if value.consumed && !old.consumed {
                     old.consumed = true;
-                    changed = true;
-                }
-                if old.consumed && old.loan.is_some() {
-                    old.loan = None;
+                    out.loans.remove(id);
                     changed = true;
                 }
             } else {
                 added.push((*id, value.clone()));
+                if let Some(loan) = b.loans.get(id) {
+                    out.loans.insert(*id, loan.clone());
+                }
                 changed = true;
             }
         }
         out.values.extend(added);
         changed
     }
-    fn function(&mut self, f: &FunctionIr) {
+    fn function(&mut self, f: &'a FunctionIr) {
         if f.blocks.is_empty() {
             return;
         }
@@ -1123,7 +1162,7 @@ impl Flow<'_> {
             let borrowed =
                 p.pass == Pass::Sink && lent.is_some_and(|names| names.contains(&p.name));
             initial.slots.insert(
-                p.name.clone(),
+                &p.name,
                 SlotState {
                     ty: Rc::new(p.ty.clone()),
                     pass: if borrowed { Pass::In } else { p.pass },
@@ -1131,7 +1170,8 @@ impl Flow<'_> {
                 },
             );
         }
-        let mut incoming = BTreeMap::from([(0, initial)]);
+        let mut incoming = vec![None; f.blocks.len()];
+        incoming[0] = Some(initial);
         let mut queue = VecDeque::from([0]);
         // Which blocks are in `queue`, so that queueing a block does not
         // scan the whole queue.
@@ -1145,7 +1185,7 @@ impl Flow<'_> {
                 self.error("IR ownership dataflow did not converge", 0..0);
                 break;
             }
-            let mut state = incoming[&block].clone();
+            let mut state = incoming[block].clone().expect("queued block has input");
             self.local_consumes.clear();
             let b = &f.blocks[block];
             let mut diverges = false;
@@ -1164,15 +1204,15 @@ impl Flow<'_> {
                 .last()
                 .map(|i| i.span.clone())
                 .unwrap_or(0..0);
-            let edges = match &b.terminator {
+            let edges: Vec<(usize, &[ValueId])> = match &b.terminator {
                 Terminator::Return(v) => {
                     self.consume(&mut state, *v, &span);
                     self.end(&state, &span);
                     vec![]
                 }
-                Terminator::Jump { block, args } => vec![(*block, args.clone())],
-                Terminator::Branch { yes, no, .. } => vec![(*yes, vec![]), (*no, vec![])],
-                Terminator::Match { arms, .. } => arms.iter().map(|(_, b)| (*b, vec![])).collect(),
+                Terminator::Jump { block, args } => vec![(*block, args)],
+                Terminator::Branch { yes, no, .. } => vec![(*yes, &[]), (*no, &[])],
+                Terminator::Match { arms, .. } => arms.iter().map(|&(_, b)| (b, &[][..])).collect(),
                 Terminator::Unreachable => vec![],
             };
             let last = edges.len().saturating_sub(1);
@@ -1185,7 +1225,7 @@ impl Flow<'_> {
                 };
                 for (arg, param) in args.iter().zip(&f.blocks[target].params) {
                     self.consume(&mut edge, *arg, &span);
-                    edge.values.insert(
+                    edge.define(
                         *param,
                         ValueState {
                             ty: Rc::clone(
@@ -1195,14 +1235,14 @@ impl Flow<'_> {
                             ),
                             owned: true,
                             consumed: false,
-                            loan: None,
                         },
+                        None,
                     );
                 }
-                let changed = match incoming.get_mut(&target) {
+                let changed = match &mut incoming[target] {
                     Some(old) => self.merge(old, &edge, &span),
-                    None => {
-                        incoming.insert(target, edge);
+                    slot @ None => {
+                        *slot = Some(edge);
                         true
                     }
                 };

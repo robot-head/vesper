@@ -195,6 +195,18 @@ fn intern(inout ctx: Ctx, in text: Str) -> u32 {
     ctx.names.intern(in text.as_bytes())
 }
 
+pub fn wrapping_op(inout names: Names, op: u32) -> u32 {
+    if names.spells(op, in "+%".as_bytes()) {
+        names.intern(in "wrapping_add".as_bytes())
+    } else if names.spells(op, in "-%".as_bytes()) {
+        names.intern(in "wrapping_sub".as_bytes())
+    } else if names.spells(op, in "*%".as_bytes()) {
+        names.intern(in "wrapping_mul".as_bytes())
+    } else {
+        op
+    }
+}
+
 pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
     let mut ctx = ctx;
     let mut program = program_new();
@@ -614,7 +626,7 @@ fn unit(inout l: L, s0: u64, s1: u64) -> u32 {
 
 fn put_literal(inout l: L, kind: u64, lo: u64, hi: u64) {
     put(inout l, kind, Tag::Raw);
-    if kind == Lit::String {
+    if kind == Lit::String || kind == Lit::ByteString {
         put(inout l, lo, Tag::Name);
     } else {
         put(inout l, lo, Tag::Raw);
@@ -998,7 +1010,8 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         let lhs = operand(inout l, op, ex.b);
         let rhs = operand(inout l, op, ex.c);
         let ops_start = l.operands.len();
-        put(inout l, ex.a, Tag::Name);
+        let opcode = wrapping_op(inout l.ctx.names, op);
+        put(inout l, w(opcode), Tag::Name);
         put(inout l, w(lhs), Tag::Value);
         put(inout l, w(rhs), Tag::Value);
         return emit(inout l, Op::Binary, ops_start, ex.s0, ex.s1);
@@ -1011,7 +1024,7 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         if root != NONE32 {
             name_bytes(in l, root, inout text);
             for i in 0..syms.len() {
-                text.push(46);
+                text.push(FIELD_PATH_SEPARATOR);
                 name_bytes(in l, u32_at(in syms, i), inout text);
             }
         }
@@ -1030,6 +1043,9 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     }
     if kind == X_TRY {
         let value = expr(inout l, ex.a);
+        if ex.b != 0 {
+            return lower_result_return(inout l, ex, value);
+        }
         let ops_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
         return emit(inout l, Op::Try, ops_start, ex.s0, ex.s1);
@@ -1049,6 +1065,8 @@ pub fn expr(inout l: L, id: u64) -> u32 {
 // `a.set(i, v)` on an array (a tuple of one repeated type): the element
 // write `a[i] = v`, as Rust's arrays lowering rewrites it.
 const ARRAY_SET_ARGS: u64 = 2;
+// The `.` between the fields of a written place's display path.
+const FIELD_PATH_SEPARATOR: u8 = 46;
 const ARRAY_SET_VALUE_ARG: u64 = 1;
 const ARRAY_SET_METHOD: Str = "set";
 const ARRAY_WRITE_OP: Str = "[]=";
@@ -1087,7 +1105,7 @@ fn array_set(inout l: L, ex: Ex, callee: Ex) -> u32 {
     if root != NONE32 {
         name_bytes(in l, root, inout text);
         for i in 0..syms.len() {
-            text.push(46);
+            text.push(FIELD_PATH_SEPARATOR);
             name_bytes(in l, u32_at(in syms, i), inout text);
         }
     }
@@ -1160,6 +1178,80 @@ fn lower_if(
     jump(inout l, l.cur_block, join, else_value);
     l.cur_block = join;
     output
+}
+
+// A match on an early-return Result has a single continuation, the Ok arm.
+fn lower_result_return(inout l: L, ex: Ex, value: u32) -> u32 {
+    let ok = intern(inout l.ctx, "Result::Ok");
+    let err = intern(inout l.ctx, "Result::Err");
+    let field = intern(inout l.ctx, "0");
+    let ok_block = new_block(inout l);
+    let err_block = new_block(inout l);
+    let ops_start = l.operands.len();
+    put(inout l, w(value), Tag::Value);
+    put(inout l, 2, Tag::Raw);
+    try_pattern(inout l, ex, ok, field, NONE32);
+    put(inout l, ok_block, Tag::Block);
+    try_pattern(inout l, ex, err, field, NONE32);
+    put(inout l, err_block, Tag::Block);
+    set_term(inout l, l.cur_block, Term::Match, ops_start);
+
+    l.cur_block = err_block;
+    let result = n32(wrapping_sub(ex.b, 1));
+    let err_ty = l.ctx.types.arg(result, 1);
+    let payload = bind_try_payload(inout l, ex, value, err, field, err_ty);
+    let data_at = l.operands.len();
+    put(inout l, w(err), Tag::Name);
+    put(inout l, 1, Tag::Raw);
+    put(inout l, w(field), Tag::Name);
+    put(inout l, w(payload), Tag::Value);
+    let wrapped = emit_at(inout l, Op::Data, data_at, ex.s0, ex.s1, result);
+    let exit_at = l.operands.len();
+    put(inout l, w(wrapped), Tag::Value);
+    put(inout l, w(l.owner), Tag::Name);
+    let never = l.ctx.types.named0(l.ctx.world.k.never);
+    let _exit = emit_at(inout l, Op::Exit, exit_at, ex.s0, ex.s1, never);
+    set_term(inout l, l.cur_block, Term::Unreachable, l.operands.len());
+
+    l.cur_block = ok_block;
+    let ok_ty = type_at(inout l, ex.s0, ex.s1);
+    bind_try_payload(inout l, ex, value, ok, field, ok_ty)
+}
+
+fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
+    put(inout l, widen_u64(Pat::Constructor), Tag::Raw);
+    put(inout l, ex.s0, Tag::Raw);
+    put(inout l, ex.s1, Tag::Raw);
+    put(inout l, w(constructor), Tag::Name);
+    // Positional constructor with one payload.
+    put(inout l, 0, Tag::Raw);
+    put(inout l, 1, Tag::Raw);
+    put(inout l, w(field), Tag::Name);
+    let kind: u8 = if bind == NONE32 { Pat::Wild } else { Pat::Bind };
+    put(inout l, widen_u64(kind), Tag::Raw);
+    put(inout l, ex.s0, Tag::Raw);
+    put(inout l, ex.s1, Tag::Raw);
+    if bind != NONE32 {
+        put(inout l, w(bind), Tag::Name);
+    }
+}
+
+fn bind_try_payload(
+    inout l: L,
+    ex: Ex,
+    scrutinee: u32,
+    constructor: u32,
+    field: u32,
+    ty: u32
+) -> u32 {
+    let id = fresh(inout l);
+    let local = slot_name(inout l, "$slot", id, NONE32, "");
+    set_local(inout l, local, ty);
+    let bind_at = l.operands.len();
+    put(inout l, w(scrutinee), Tag::Value);
+    try_pattern(inout l, ex, constructor, field, local);
+    let _bound = emit_at(inout l, Op::Bind, bind_at, ex.s0, ex.s1, l.ctx.types.unit);
+    read(inout l, local, 0, TyPass::Sink, 0, 0, ex.s0, ex.s1)
 }
 
 fn lower_match(inout l: L, ex: Ex) -> u32 {
@@ -1242,8 +1334,8 @@ fn binary_call(inout l: L, ex: Ex, op: u32) -> u32 {
     emit(inout l, Op::Binary, ops_start, ex.s0, ex.s1)
 }
 
-fn unary_call(inout l: L, ex: Ex, op: u32) -> u32 {
-    let arg_value = expr(inout l, l.ast.x(inc(ex.b)));
+fn unary_call(inout l: L, ex: Ex, op: u32, operand: u64) -> u32 {
+    let arg_value = expr(inout l, operand);
     let ops_start = l.operands.len();
     put(inout l, w(op), Tag::Name);
     put(inout l, w(arg_value), Tag::Value);
@@ -1430,6 +1522,20 @@ fn call(inout l: L, ex: Ex) -> u32 {
         let method = n32(callee.b);
         let base_ty = span_type(in l, base.s0, base.s1);
         let type_name = l.ctx.types.name(base_ty);
+        let known = l.ctx.world.k;
+        if ex.n == 0
+            && ex.m == 0
+            && l.ctx.names.spells(method, in "to_bits".as_bytes())
+            && (type_name == known.f32_ || type_name == known.f64_)
+        {
+            let spelling = if type_name == known.f32_ {
+                "to_bits_f32"
+            } else {
+                "to_bits_f64"
+            };
+            let op = l.ctx.names.intern(in spelling.as_bytes());
+            return unary_call(inout l, ex, op, callee.a);
+        }
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         path_text(in l, type_name, method, inout text);
         let tiled = is_named(in l, base_ty, l.ctx.world.k.tiled_seq)
@@ -1470,7 +1576,7 @@ fn call(inout l: L, ex: Ex) -> u32 {
             return binary_call(inout l, ex, name);
         }
         if (intrinsic_class & I_CONVERSION) != 0 && ex.n == 1 {
-            return unary_call(inout l, ex, name);
+            return unary_call(inout l, ex, name, l.ast.x(inc(ex.b)));
         }
         if (intrinsic_class & I_ROTATE) != 0 && ex.n == 2 {
             return binary_call(inout l, ex, name);
@@ -1478,7 +1584,14 @@ fn call(inout l: L, ex: Ex) -> u32 {
         if (intrinsic_class & I_FLOAT) != 0 {
             let unary = (intrinsic_class & I_FLOAT_NOT_UNARY) == 0;
             if unary && ex.n == 1 {
-                return unary_call(inout l, ex, name);
+                let op = if l.ctx.names.spells(name, in "f32::from_bits".as_bytes()) {
+                    l.ctx.names.intern(in "from_bits_f32".as_bytes())
+                } else if l.ctx.names.spells(name, in "f64::from_bits".as_bytes()) {
+                    l.ctx.names.intern(in "from_bits_f64".as_bytes())
+                } else {
+                    name
+                };
+                return unary_call(inout l, ex, op, l.ast.x(inc(ex.b)));
             }
             if ex.n == 2 {
                 return binary_call(inout l, ex, name);
@@ -3441,19 +3554,20 @@ fn header(inout l: L, func: FnR) {
 fn inst_at(in l: L, i: u64) -> In {
     match l.insts.try_get(i) {
         Option::Some(inst) => inst,
-        Option::None => In {
-            block: 0,
-            dest: 0,
-            ty: 0,
-            s0: 0,
-            s1: 0,
-            fallible: false,
-            action: false,
-            read: false,
-            op: Op::Unit,
-            a: 0,
-            n: 0
-        },
+        Option::None =>
+            In {
+                block: 0,
+                dest: 0,
+                ty: 0,
+                s0: 0,
+                s1: 0,
+                fallible: false,
+                action: false,
+                read: false,
+                op: Op::Unit,
+                a: 0,
+                n: 0
+            },
     }
 }
 

@@ -6,6 +6,38 @@ The checked-in PDF was regenerated from the under-review manuscript using Typst 
 
 These are publication checks, not an audit of language rules, examples, proofs, implementations, security claims, or the completeness of spill-page detection.
 
+## Surface syntax revision, 29 November 2026
+
+Typst 0.15.1 compiled the revised manuscript with bundled fonts. The local Aspect publication check verified 267 pages, 43 chapters, 334 bookmarks, 672 links, 182 preserved code blocks and eight embedded font subsets. It reported no layout errors. Section 2.3 records proposed language changes for owner review.
+
+The rebuilt PDF passed the same publication checks after Section 2.2 was updated for integer bitwise compound assignment and omitted handler return clauses.
+
+After the core `while` grammar was added, the PDF passed publication checks with 267 pages, 334 bookmarks, 671 links and 182 preserved code blocks.
+
+The `if let` and `while let` revision kept the same publication counts and reported no layout errors.
+
+The `.vsys` revision for `@link_name`, omitted function results and named wire field lengths kept the same publication counts and reported no layout errors.
+
+The `<<=` and `>>=` grammar revision passed the same publication checks.
+
+The Boolean negation revision kept the same publication counts and reported no layout errors.
+
+After the scripting chapter and the raw and indented multiline string rules were combined, the PDF passed publication checks with 273 pages, 348 bookmarks, 678 links and 186 preserved code blocks.
+
+The `.vsys` target-condition revision kept those publication counts and reported no layout errors.
+
+The shared escape grammar kept the same publication counts and reported no layout errors.
+
+The wrapping addition, subtraction and multiplication grammar passed publication checks with the same counts.
+
+The named region capacity grammar kept the same publication counts and reported no layout errors.
+
+The wrapping shift grammar passed publication checks with the same counts.
+
+The lossless, modular and checked cast grammar passed publication checks with 274 pages, 348 bookmarks, 678 links and 186 preserved code blocks.
+
+The saturating arithmetic grammar passed publication checks with the same counts.
+
 ## Tempest insertion: 28 November 2026
 
 Chapter 25 adds Tempest to Part IV, including the Nightmare Mode storage model in Section 25.6. The original code listings and anchors remain in place. Typst 0.15.1 produced a 265-page PDF with 43 chapters, 329 bookmarks, 670 links, and 182 preserved code blocks. The verifier reported no layout errors. The HTML reference and all 45 guide pages also generated successfully with existing guide URLs and PDF destinations preserved.
@@ -93,3 +125,17 @@ Remainder-range completion: both fresh extension audits passed with 25 straight-
 Continuation-fission insertion: the supplied chapter is Chapter 6 in Part I, followed by Pact/Forge as Chapter 7 and the compiler pipeline as Chapter 8. The verifier now requires `range(1, 43)` and the shifted Part boundaries. Source checks confirmed all 156 original code blocks and anchors are preserved and displayed cross-references agree with their target headings; three supplied code blocks were added. Typst 0.15.1 compilation, both verifier unit tests, and publication QA passed after replacing the unsupported `leadsto` symbol and splitting two overwide inference-rule premises. The missing ContinuationFission source citation is explicitly illustrative; no new formal soundness claim was validated by this publication work.
 
 Chapter integration upstream check: pulled through `2e29cd2a`, reapplied the existing Box field-floor fix and regression without conflicts, and removed the task-owned stash after validation. All 11 FIP tests, 108 language tests, eight top CLI tests, and the Chrono package suite passed. The website build and checks also passed with the updated PDF.
+
+Saturating casts: Typst publication verification passed with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The cast syntax and clamping rules are flagged for manuscript owner review.
+
+Result propagation: seven propagation tests and 32 Wasm tests passed, including lexical failure selection, early returns in functions and closures, and rejection when an early return would drop a linear value. Typst publication verification passed with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The effect selection and early-return rules are flagged for manuscript owner review.
+
+Let-else bindings: 16 control-flow tests passed, including single evaluation, mutable success bindings, visibility of the old binding in the failure block, and rejection of a failure block that completes. Typst publication verification passed with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The grammar and scoping rules are flagged for manuscript owner review.
+
+Character and byte literals: evaluator, JIT and both native object targets agreed on Unicode scalar values, exact byte escapes and typed patterns. The rebuilt manuscript passed publication verification with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The literal grammar is flagged for manuscript owner review.
+
+Numeric suffixes: all 18 integer-width tests passed. The self-hosted parser, AST and checker comparisons covered explicit widths, signed minima, out-of-range patterns and single-rounding binary32 literals. TextMate reported zero mismatches across 1,703 files. The rebuilt manuscript passed publication verification with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The suffix grammar and rounding rules are flagged for manuscript owner review.
+
+The inherent floating-point bit methods preserved signaling NaN payloads and signed zero in the evaluator and JIT. Both native object targets compiled the same tests. The self-hosted frontend, checker and Place IR comparisons passed. The rebuilt manuscript passed publication verification with 274 pages, 348 bookmarks, 678 links, and 186 preserved code blocks. The primitive path and method rules are flagged for manuscript owner review.
+
+Byte-string tests passed in the evaluator, JIT and Vesper Wasm backend. Both native object targets compiled the tests. The checker rejected attempts to mutate static views, and the self-hosted frontend and typing comparisons passed. TextMate reported zero mismatches across 1,703 files. The rebuilt manuscript passed publication verification with 274 pages, 347 bookmarks, 678 links, and 186 preserved code blocks. The byte-string grammar and storage rules are flagged for manuscript owner review.

@@ -10,7 +10,17 @@ pub const TAGGED_LITERAL: SyntaxKind = SyntaxKind(223);
 /// for the two pipeline operators. All other infix operators associate left.
 pub(super) fn core_operator(k: K) -> Option<(u8, bool)> {
     let level = match k {
-        K::Eq | K::PlusEq | K::MinusEq | K::StarEq | K::SlashEq | K::PercentEq => 2,
+        K::Eq
+        | K::PlusEq
+        | K::MinusEq
+        | K::StarEq
+        | K::SlashEq
+        | K::PercentEq
+        | K::PipeEq
+        | K::AmpEq
+        | K::CaretEq
+        | K::ShlEq
+        | K::ShrEq => 2,
         K::Or => 4,
         K::And => 6,
         K::EqEq | K::Ne => 8,
@@ -18,9 +28,9 @@ pub(super) fn core_operator(k: K) -> Option<(u8, bool)> {
         K::Pipe => 12,
         K::Caret => 14,
         K::Amp => 16,
-        K::Shl | K::Shr => 18,
-        K::Plus | K::Minus => 20,
-        K::Star | K::Slash | K::Percent => 22,
+        K::Shl | K::Shr | K::WrapShl | K::WrapShr => 18,
+        K::Plus | K::Minus | K::WrapAdd | K::WrapSub | K::SatAdd | K::SatSub => 20,
+        K::Star | K::Slash | K::Percent | K::WrapMul | K::SatMul => 22,
         _ => return None,
     };
     Some((level, level == 2))
@@ -53,12 +63,36 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
     // has a PlusEq token). It is the leading glyph that chooses the tier.
     let base = match next.kind {
         K::EqEq | K::Ne => K::EqEq,
-        K::Lt | K::Le | K::Shl | K::Gt | K::Ge | K::Shr => K::Lt,
+        K::Lt
+        | K::Le
+        | K::Shl
+        | K::ShlEq
+        | K::Gt
+        | K::Ge
+        | K::Shr
+        | K::ShrEq
+        | K::WrapShl
+        | K::WrapShr => K::Lt,
         K::Pipe | K::PipeEq | K::Or => K::Pipe,
-        K::Caret => K::Caret,
+        K::Caret | K::CaretEq => K::Caret,
         K::Amp | K::AmpEq | K::And => K::Amp,
-        K::Plus | K::Minus | K::PlusEq | K::MinusEq | K::Arrow => K::Plus,
-        K::Star | K::Slash | K::Percent | K::StarEq | K::SlashEq | K::PercentEq => K::Star,
+        K::Plus
+        | K::Minus
+        | K::PlusEq
+        | K::MinusEq
+        | K::Arrow
+        | K::WrapAdd
+        | K::WrapSub
+        | K::SatAdd
+        | K::SatSub => K::Plus,
+        K::Star
+        | K::Slash
+        | K::Percent
+        | K::StarEq
+        | K::SlashEq
+        | K::PercentEq
+        | K::WrapMul
+        | K::SatMul => K::Star,
         _ => return None,
     };
     let mut end = start + 2;
@@ -73,8 +107,6 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
                 | K::Bang
                 | K::FatArrow
                 | K::Arrow
-                | K::PipeEq
-                | K::AmpEq
         ) || core_operator(token.kind).is_some();
         if !symbol || tokens[end - 1].span.end != token.span.start {
             break;
@@ -117,6 +149,14 @@ impl Parser<'_> {
 
     pub(super) fn at_tagged_literal(&self) -> bool {
         if !self.surface || !(self.at(K::Lower) || self.at_contextual_name()) {
+            return false;
+        }
+        if !self
+            .text(0)
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix.iter().all(u8::is_ascii_alphabetic))
+        {
             return false;
         }
         let word = self.index(0);
