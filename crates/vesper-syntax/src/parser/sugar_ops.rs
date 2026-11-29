@@ -21,6 +21,7 @@ pub(super) fn core_operator(k: K) -> Option<(u8, bool)> {
         | K::CaretEq
         | K::ShlEq
         | K::ShrEq => 2,
+        K::Coalesce | K::RequireSome => 3,
         K::Or => 4,
         K::And => 6,
         K::EqEq | K::Ne => 8,
@@ -149,6 +150,14 @@ impl Parser<'_> {
 
     pub(super) fn at_tagged_literal(&self) -> bool {
         if !self.surface || !(self.at(K::Lower) || self.at_contextual_name()) {
+            return false;
+        }
+        if !self
+            .text(0)
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix.iter().all(u8::is_ascii_alphabetic))
+        {
             return false;
         }
         let word = self.index(0);
