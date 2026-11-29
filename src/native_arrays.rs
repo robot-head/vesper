@@ -62,30 +62,24 @@ impl<M: Module> Codegen<'_, '_, M> {
             return Err("native array write requires an array".into());
         };
         let mut element = fs.first().ok_or("write into an empty array")?.clone();
-        element.ty = crate::numeric::default_type(element_ty);
+        let assign = &op[crate::arrays::WRITE_PREFIX.len()..];
+        element.ty = if assign
+            .strip_suffix('=')
+            .is_some_and(crate::numeric::is_shift)
+        {
+            crate::numeric::default_type(&element.ty)
+        } else {
+            crate::numeric::default_type(element_ty)
+        };
         let base = self.address(l)?;
         self.index_check(span, index, fs.len() as u64)?;
         let offset = self.b.ins().imul_imm(index, element.layout.size as i64);
         let address = self.b.ins().iadd(base, offset);
-        let assign = &op[crate::arrays::WRITE_PREFIX.len()..];
         let value = if assign == "=" {
             value
         } else {
             let old = self.load(address, &element.ty)?;
-            let unsigned =
-                crate::numeric::IntegerKind::from_type(&element.ty).is_some_and(|k| k.unsigned());
-            let checked = crate::numeric::IntegerKind::from_type(&element.ty)
-                .filter(|_| self.world.overflow_ops.contains(&(span.start, span.end)));
-            let v = if let Some(kind) = checked {
-                self.checked_arithmetic(&assign[..1], kind, old, value)?
-            } else {
-                let flush = self.flushes(span);
-                let old = self.flush(flush, old);
-                let value = self.flush(flush, value);
-                let r = self.binary(&assign[..1], old, value, unsigned)?;
-                self.flush(flush, r)
-            };
-            self.coerce(v, Some(&element.ty))
+            self.compound_value(assign, &element.ty, old, value, span)?
         };
         self.store(address, value, &element.ty)?;
         Ok(self.zero())
@@ -208,22 +202,29 @@ impl<M: Module> Codegen<'_, '_, M> {
         let Some(name) = crate::arrays::table_function(callee) else {
             return Ok(None);
         };
-        let f = self
-            .world
-            .functions
-            .get(&name)
-            .ok_or("unknown native constant table")?;
-        let bytes =
-            crate::arrays::constant_bytes(self.world, f)?.ok_or("non-constant native table")?;
-        let size = bytes.len() as u32;
-        let id = self
-            .m
-            .declare_anonymous_data(false, false)
-            .map_err(|e| e.to_string())?;
-        let mut data = cranelift_module::DataDescription::new();
-        data.define(bytes.into_boxed_slice());
-        data.set_align(8);
-        self.m.define_data(id, &data).map_err(|e| e.to_string())?;
+        let (id, size) = if let Some(&table) = self.tables.get(&name) {
+            table
+        } else {
+            let f = self
+                .world
+                .functions
+                .get(&name)
+                .ok_or("unknown native constant table")?;
+            let bytes =
+                crate::arrays::constant_bytes(self.world, f)?.ok_or("non-constant native table")?;
+            let size = bytes.len() as u32;
+            let id = self
+                .m
+                .declare_anonymous_data(false, false)
+                .map_err(|e| e.to_string())?;
+            let mut data = cranelift_module::DataDescription::new();
+            data.define(bytes.into_boxed_slice());
+            const TABLE_ALIGNMENT: u64 = 8;
+            data.set_align(TABLE_ALIGNMENT);
+            self.m.define_data(id, &data).map_err(|e| e.to_string())?;
+            self.tables.insert(name, (id, size));
+            (id, size)
+        };
         let global = self.m.declare_data_in_func(id, self.b.func);
         let pointer = self.m.target_config().pointer_type();
         let table = self.b.ins().symbol_value(pointer, global);

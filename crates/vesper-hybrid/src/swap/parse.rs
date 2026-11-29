@@ -47,18 +47,16 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether the Vesper driver parses a standalone source itself: only with
-/// the parse swap installed (`VESPER_HYBRID_SWAPS`), since its parse is the
-/// swap's. Starts the clock of the parse's Vesper time when stats are on.
-pub(crate) fn driver_parse_begin() -> bool {
-    let on = on("parse");
-    if on && stats::level() > 0 {
+/// The Vesper driver starts its own parse of a standalone source, in every
+/// swap set (#1893: the session's `ReportSyntax` and `EmitCst` passes are
+/// gone). Starts the clock of the parse's Vesper time when stats are on.
+pub(crate) fn driver_parse_begin() {
+    if stats::level() > 0 {
         DRIVER_PARSE_START.with(|t| t.set(Some(std::time::Instant::now())));
     }
-    on
 }
 
-/// A parse the Vesper driver ran (`packages/vesper-driver-passes/src/front.ves`), read
+/// A parse the Vesper driver ran (`packages/vesper-driver-front/src/front.ves`), read
 /// back from its `parse_words` stream like the parse swap's; its Vesper
 /// time runs from `driver_parse_begin`.
 pub(crate) fn driver_parse(source: &str, words: &[u64]) -> vesper_syntax::parser::Parse {
