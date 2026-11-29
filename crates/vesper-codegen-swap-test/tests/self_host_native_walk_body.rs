@@ -3777,6 +3777,64 @@ fn vesper_inout_arguments_to_fail_only_callees_match() {
 /// comparisons of a JIT-running host.
 const MIN_FAIL_SRET: u64 = 16;
 
+/// An `inout` sequence parameter lent on to a `fail_only` callee: `relay`'s
+/// `xs` keeps its home slot once. Its local entry carried `LOCAL_HOME`
+/// twice before, so the emitter read it as a product parameter with no
+/// address and lent the wrong word (serde's `index::container`, #3105).
+const SEQ_PARAM_FAIL_SOURCE: &str = "
+enum Oops {
+    Big,
+}
+fn push_checked(p: u64, inout xs: ChunkSeq[u64]) -> Unit eff [Fail[Oops]] {
+    if p > 100 {
+        Fail::raise(Oops::Big);
+    }
+    xs.push(p);
+}
+fn relay(p: u64, inout xs: ChunkSeq[u64]) -> Unit eff [Fail[Oops]] {
+    push_checked(p, inout xs);
+    push_checked(wrapping_add(p, 1), inout xs);
+}
+fn main() -> u64 {
+    let mut xs = ChunkSeq::new[u64]();
+    handle Fail[Oops] in {
+        relay(3, inout xs);
+        relay(200, inout xs);
+        wrapping_add(xs.len(), 100)
+    } with {
+        return value => value,
+        raise(error, resume) => 1000,
+    }
+}
+";
+
+#[test]
+fn vesper_inout_sequence_params_to_fail_only_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SEQ_PARAM_FAIL_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("seq_param_fail", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "seq_param_fail: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_SEQ_PARAM_FAIL_EMITTED,
+            "only {emitted} seq_param_fail functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `relay` at both optimizer settings, once per comparison.
+const MIN_SEQ_PARAM_FAIL_EMITTED: u64 = 2;
+
 /// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
 /// passive for the frame, and a foreign operation is a direct call of its
 /// import symbol.
@@ -6604,6 +6662,68 @@ fn vesper_pop_clear_match() {
 /// `POP_CLEAR`'s functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
 const MIN_POP_CLEAR_EMITTED: u64 = 12;
+
+/// `push_str` of a `Str` onto a `String` (#2653): kit's `greet`, a string
+/// built from `String::with_capacity`, a literal and a parameter, and
+/// `push_str` on a `String` lent `inout` that grows past its capacity.
+const PUSH_STR: &str = "
+fn greet(in name: Str) -> String {
+    let mut s = String::with_capacity(8);
+    s.push_str(\"hello, \");
+    s.push_str(name);
+    s
+}
+
+fn shout(inout s: String, in tail: Str) {
+    s.push_str(tail);
+    s.push_str(\"!\");
+}
+
+fn main() -> i64 {
+    let mut g = greet(in \"vesper\");
+    for _ in 0..40 {
+        shout(inout g, in \"abc\");
+    }
+    wrapping_i64(g.len())
+}
+";
+
+#[test]
+fn vesper_push_str_matches() {
+    big_stack(|| {
+        for made in [false, true] {
+            MADE_POOLS.with(|m| m.set(made));
+            let parsed = vesper::parser::parse(PUSH_STR);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            let before = EMITTED_HERE.with(std::cell::Cell::get);
+            let total = both("push_str", &checked.world, true);
+            let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+            eprintln!(
+                "push_str (made pools {made}): {}; {emitted} functions emitted from Vesper",
+                total.summary()
+            );
+            let ran = if cross() { 0 } else { 2 };
+            assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+            let min_emitted = if cross() {
+                MIN_PUSH_STR_EMITTED / 2
+            } else {
+                MIN_PUSH_STR_EMITTED
+            };
+            assert!(
+                emitted >= min_emitted,
+                "only {emitted} push_str functions came from Vesper (expected {min_emitted})"
+            );
+            assert!(total.is_clean(), "{}", total.summary());
+        }
+        MADE_POOLS.with(|m| m.set(false));
+    });
+}
+
+/// `PUSH_STR`'s functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_PUSH_STR_EMITTED: u64 = 8;
 
 /// The hoisted, fixed-width and field-receiver fixtures planned from the
 /// pool rows Stage 2 makes (#2653): `bounds_hoist`'s access codes
