@@ -95,6 +95,43 @@ impl Checker<'_> {
             );
         }
     }
+
+    pub(super) fn check_compound_operands(&mut self, op: &str, ty: &Type, span: Span) {
+        if op
+            .strip_suffix('=')
+            .is_some_and(crate::numeric::is_bit_operator)
+        {
+            if !super::integer(ty) {
+                self.error(
+                    "E0200",
+                    "bitwise assignment requires integer operands",
+                    span,
+                );
+            }
+        } else if op != "=" && !super::numeric(ty) {
+            self.error(
+                "E0200",
+                "compound assignment requires numeric operands",
+                span,
+            );
+        }
+    }
+
+    pub(super) fn check_shift_assignment_amount(
+        &mut self,
+        op: &str,
+        ty: &Type,
+        amount: &Expr,
+        env: &mut Env,
+        span: Span,
+    ) {
+        let bounds = self.shift_amount(amount, env, &format!("'{op}'"));
+        if let Some(kind) = IntegerKind::from_type(ty)
+            && !bounds.is_some_and(|(lo, hi)| lo >= 0 && hi < i128::from(kind.bits()))
+        {
+            self.overflow_failure(env, span);
+        }
+    }
     /// Prefix `!` on an integer operand is its bitwise complement, `~`
     /// (manuscript ch. 3, "Integer kinds"): records the span, so the module
     /// is rewritten to `~` and checked again, and returns whether `t` is an
