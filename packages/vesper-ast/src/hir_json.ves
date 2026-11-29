@@ -1,0 +1,221 @@
+// Serialize the AST word schema as the pretty JSON emitted by Rust's HIR
+// command. The containers follow serde_json's two-space indentation.
+use self::{Ast, EffectNode, EffectsNode, list_at, list_len, lit_at, none, type_at};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+struct Json {
+    out: ChunkSeq[u8],
+    populated: ChunkSeq[u8]
+}
+
+fn newline(inout j: Json) {
+    j.out.push(10);
+    for _ in 0..j.populated.len() {
+        j.out.extend(in "  ".as_bytes());
+    }
+}
+
+fn begin(inout j: Json, token: u8) {
+    j.out.push(token);
+    j.populated.push(0);
+}
+
+fn end(inout j: Json, token: u8) {
+    let top = wrapping_sub(j.populated.len(), 1);
+    let populated = j.populated.try_get(top).unwrap_or(0);
+    j.populated.truncate(top);
+    if populated != 0 {
+        newline(inout j);
+    }
+    j.out.push(token);
+}
+
+fn next(inout j: Json) {
+    let top = wrapping_sub(j.populated.len(), 1);
+    if j.populated.try_get(top).unwrap_or(0) != 0 {
+        j.out.push(44);
+    }
+    j.populated.try_set(top, 1);
+    newline(inout j);
+}
+
+fn key(inout j: Json, in name: Str) {
+    next(inout j);
+    tag(inout j, in name);
+    j.out.extend(in ": ".as_bytes());
+}
+
+fn tag(inout j: Json, in text: Str) {
+    j.out.push(34);
+    j.out.extend(in text.as_bytes());
+    j.out.push(34);
+}
+
+fn hex(c: u8) -> u8 {
+    if c < 10 {
+        wrapping_add(c, 48)
+    } else {
+        wrapping_add(c, 87)
+    }
+}
+
+fn name(inout j: Json, in a: Ast, id: u32) {
+    if id == none() {
+        j.out.extend(in "null".as_bytes());
+        return;
+    }
+    let (start, end_at) = a.names.span(symbol_from_id(id));
+    j.out.push(34);
+    for i in start..end_at {
+        let c = a.names.text_byte(i).unwrap_or(0);
+        match c {
+            34 | 92 => {
+                j.out.push(92);
+                j.out.push(c);
+            },
+            8 => j.out.extend(in "\\b".as_bytes()),
+            9 => j.out.extend(in "\\t".as_bytes()),
+            10 => j.out.extend(in "\\n".as_bytes()),
+            12 => j.out.extend(in "\\f".as_bytes()),
+            13 => j.out.extend(in "\\r".as_bytes()),
+            _ => {
+                if c < 32 {
+                    j.out.extend(in "\\u00".as_bytes());
+                    j.out.push(hex(c >> 4));
+                    j.out.push(hex(c & 15));
+                } else {
+                    j.out.push(c);
+                }
+            },
+        };
+    }
+    j.out.push(34);
+}
+
+fn decimal(inout j: Json, number: u128) {
+    if number > 9 {
+        decimal(inout j, number / 10);
+    }
+    j.out.push(wrapping_u8(wrapping_add(number % 10, 48)));
+}
+
+fn pass(inout j: Json, value: u32) {
+    match value {
+        0 => tag(inout j, in "In"),
+        1 => tag(inout j, in "Inout"),
+        _ => tag(inout j, in "Sink"),
+    };
+}
+
+fn mode(inout j: Json, value: u32) {
+    match value {
+        0 => tag(inout j, in "Copy"),
+        1 => tag(inout j, in "Affine"),
+        _ => tag(inout j, in "Linear"),
+    };
+}
+
+fn types(inout j: Json, in a: Ast, list: u32) {
+    begin(inout j, 91);
+    for i in 0..list_len(in a, list) {
+        next(inout j);
+        ty(inout j, in a, list_at(in a, list, i));
+    }
+    end(inout j, 93);
+}
+
+fn effects(inout j: Json, in a: Ast, id: u32) {
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](id), EffectsNode { instances: 0, tail: none() });
+    begin(inout j, 123);
+    key(inout j, in "instances");
+    begin(inout j, 91);
+    for i in 0..list_len(in a, row.instances) {
+        let effect = list_at(in a, row.instances, i);
+        let item = a.effect_nodes.get_or(
+            idx_from_raw[EffectNode](effect),
+            EffectNode { label: none(), name: none(), args: 0 }
+        );
+        next(inout j);
+        begin(inout j, 123);
+        key(inout j, in "label");
+        name(inout j, in a, item.label);
+        key(inout j, in "name");
+        name(inout j, in a, item.name);
+        key(inout j, in "args");
+        types(inout j, in a, item.args);
+        end(inout j, 125);
+    }
+    end(inout j, 93);
+    key(inout j, in "tail");
+    name(inout j, in a, row.tail);
+    end(inout j, 125);
+}
+
+fn ty(inout j: Json, in a: Ast, id: u32) {
+    let t = type_at(in a, id);
+    if t.kind == 5 {
+        tag(inout j, in "Infer");
+        return;
+    }
+    begin(inout j, 123);
+    match t.kind {
+        1 => {
+            key(inout j, in "Named");
+            begin(inout j, 91);
+            next(inout j);
+            name(inout j, in a, t.a);
+            next(inout j);
+            types(inout j, in a, t.b);
+            end(inout j, 93);
+        },
+        2 => {
+            key(inout j, in "Tuple");
+            types(inout j, in a, t.a);
+        },
+        3 => {
+            key(inout j, in "Function");
+            begin(inout j, 123);
+            key(inout j, in "params");
+            begin(inout j, 91);
+            for i in 0..(list_len(in a, t.a) / 2) {
+                let pair = wrapping_mul(i, 2);
+                next(inout j);
+                begin(inout j, 91);
+                next(inout j);
+                pass(inout j, list_at(in a, t.a, pair));
+                next(inout j);
+                ty(inout j, in a, list_at(in a, t.a, wrapping_add(pair, 1)));
+                end(inout j, 93);
+            }
+            end(inout j, 93);
+            key(inout j, in "result");
+            ty(inout j, in a, t.b);
+            key(inout j, in "effects");
+            effects(inout j, in a, t.c);
+            key(inout j, in "mode");
+            mode(inout j, t.d);
+            end(inout j, 125);
+        },
+        4 => {
+            key(inout j, in "Row");
+            effects(inout j, in a, t.a);
+        },
+        _ => {
+            key(inout j, in "IntLiteral");
+            let n = lit_at(in a, t.a);
+            if n.neg {
+                j.out.push(45);
+            }
+            decimal(inout j, (widen_u128(n.hi) << 64) | widen_u128(n.bits));
+        },
+    };
+    end(inout j, 125);
+}
+
+pub fn type_json(in a: Ast, id: u32) -> ChunkSeq[u8] {
+    let mut j = Json { out: ChunkSeq::new[u8](), populated: ChunkSeq::new[u8]() };
+    ty(inout j, in a, id);
+    j.out
+}
