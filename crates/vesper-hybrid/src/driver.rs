@@ -64,6 +64,7 @@ pub fn main() -> c_int {
             // Passes catch their panics; the Vesper code does not unwind.
             .unwrap_or(PANIC_EXIT)
     };
+    COMPLETED.store(code == 0, std::sync::atomic::Ordering::Relaxed);
     if code == binding::delegate() {
         // Dispatch through `cli` directly and return `c_int` rather than
         // calling `crate::main()` / `std::process::exit`: on Windows MSVC,
@@ -91,6 +92,10 @@ pub fn main() -> c_int {
 
 /// Passes the Vesper driver ran (`VESPER_HYBRID_STATS=1` reports it).
 pub static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the Vesper driver finished successfully, for its exit statistics.
+pub(crate) static COMPLETED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The exit status of a Rust panic.
 const PANIC_EXIT: i64 = 101;
