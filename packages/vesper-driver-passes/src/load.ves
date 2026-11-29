@@ -28,8 +28,8 @@
 // (driver-commands' `join`).
 
 use @vesper-std/fs::{
-    IoError, read_path, canonicalize_path, metadata_path, is_dir_path, is_file_path, kind_dir,
-    kind_file, kind_symlink, arch, arch_x86_64, arch_aarch64
+    IoError, error_text, read_path, canonicalize_path, metadata_path, is_dir_path, is_file_path,
+    kind_dir, kind_file, kind_symlink, arch, arch_x86_64, arch_aarch64
 };
 use @vesper-std/env::{os, os_linux, os_macos, os_windows};
 use @vesper/front::lex::{
@@ -44,7 +44,7 @@ use @vesper/vsys::{parse_library};
 use @vesper/vsys::lexer::{VsysError};
 // `include_str` calls, expanded as the loader reads a module.
 use self::host::{HostSession, dh_step, dh_text};
-use self::includes::{IncludeText, expand_includes};
+use self::includes::{IncludeText, IoEnd, NOT_UTF8, expand_includes, push_decimal};
 // The parse errors of a graph with manifest errors, and the sugar regions
 // of an expanded graph.
 use self::assemble::{HOLE, PLACE, SugarOrigins, graph_parse_errors, no_sugar_origins};
@@ -143,6 +143,9 @@ struct Ld {
     // The files holding the original texts of the modules whose sugar was
     // expanded.
     originals: ChunkSeq[u64],
+    // The Rust loader's error (`Err` of `Loader::package`) that ended the
+    // read, or empty when a `failed` read goes back to it instead.
+    error: ChunkSeq[u8],
 }
 
 // The tables' record widths and field offsets (see `Ld`). A field
@@ -521,41 +524,68 @@ fn host_text(in s: HostSession) -> ChunkSeq[u8] eff [Ffi[HybridDriver]] {
 
 // ---------------------------------------------------------- the file system
 
+// Ends the read with the loader's error `message`, unless it already
+// ended.
+fn fail_with(inout l: Ld, in message: Slice[u8]) {
+    if !l.failed {
+        l.error.extend(in message);
+    }
+    l.failed = true;
+}
+
+// Ends the read with the loader's error `<path>: <why>`.
+fn fail_at(inout l: Ld, in path: Slice[u8], in why: Slice[u8]) {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in ": ".as_bytes());
+    message.extend(in why);
+    fail_with(inout l, in message.as_slice());
+}
+
+// Ends the read with the I/O error of `path` (`format!("{}: {e}", ...)`).
+fn fail_io(inout l: Ld, in path: Slice[u8], e: IoError) eff [Ffi[StdFs]] {
+    let why = error_text(e);
+    fail_at(inout l, in path, in why.as_slice());
+}
+
 fn read_text(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let r = handle Fail[IoError] in {
-        Option::Some(read_path(in path))
+        bytes = read_path(in path);
+        IoEnd::IoDone
     } with {
         return v => v,
-        raise(_e, _k) => Option::None,
+        raise(e, _k) => IoEnd::IoFailed(e),
     };
     match r {
-        Option::Some(bytes) => {
-            match String::from_utf8(in bytes.as_slice()) {
-                Option::Some(_) => bytes,
-                Option::None => {
-                    l.failed = true;
-                    ChunkSeq::new[u8]()
-                },
-            }
+        IoEnd::IoDone => {},
+        IoEnd::IoFailed(e) => {
+            fail_io(inout l, in path, e);
+            return ChunkSeq::new[u8]();
         },
+    }
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(_) => bytes,
         Option::None => {
-            l.failed = true;
+            fail_at(inout l, in path, in NOT_UTF8.as_bytes());
             ChunkSeq::new[u8]()
         },
     }
 }
 
 fn canonical(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let r = handle Fail[IoError] in {
-        Option::Some(canonicalize_path(in path))
+        c = canonicalize_path(in path);
+        IoEnd::IoDone
     } with {
         return v => v,
-        raise(_e, _k) => Option::None,
+        raise(e, _k) => IoEnd::IoFailed(e),
     };
     match r {
-        Option::Some(c) => c,
-        Option::None => {
-            l.failed = true;
+        IoEnd::IoDone => c,
+        IoEnd::IoFailed(e) => {
+            fail_io(inout l, in path, e);
             ChunkSeq::new[u8]()
         },
     }
@@ -566,16 +596,18 @@ fn no_entries() -> Entries {
 }
 
 fn listing(inout l: Ld, in path: Slice[u8]) -> Entries eff [Ffi[StdFs]] {
+    let mut entries = no_entries();
     let r = handle Fail[IoError] in {
-        Option::Some(list_dir_path(in path))
+        entries = list_dir_path(in path);
+        IoEnd::IoDone
     } with {
         return v => v,
-        raise(_e, _k) => Option::None,
+        raise(e, _k) => IoEnd::IoFailed(e),
     };
     match r {
-        Option::Some(e) => e,
-        Option::None => {
-            l.failed = true;
+        IoEnd::IoDone => entries,
+        IoEnd::IoFailed(e) => {
+            fail_io(inout l, in path, e);
             no_entries()
         },
     }
@@ -583,16 +615,18 @@ fn listing(inout l: Ld, in path: Slice[u8]) -> Entries eff [Ffi[StdFs]] {
 
 // The kind of `path`, following symbolic links (`fs::metadata`).
 fn kind_of(inout l: Ld, in path: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
+    let mut kind: u32 = 0;
     let r = handle Fail[IoError] in {
-        Option::Some(metadata_path(in path).kind)
+        kind = metadata_path(in path).kind;
+        IoEnd::IoDone
     } with {
         return v => v,
-        raise(_e, _k) => Option::None,
+        raise(e, _k) => IoEnd::IoFailed(e),
     };
     match r {
-        Option::Some(k) => k,
-        Option::None => {
-            l.failed = true;
+        IoEnd::IoDone => kind,
+        IoEnd::IoFailed(e) => {
+            fail_io(inout l, in path, e);
             0
         },
     }
@@ -934,7 +968,10 @@ fn walk(
     inout rel_ends: ChunkSeq[u64]
 ) eff [Ffi[StdFs]] {
     if depth > max_depth() {
-        l.failed = true;
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.extend(in "module tree deeper than ".as_bytes());
+        push_decimal(inout why, max_depth());
+        fail_at(inout l, in dir, in why.as_slice());
         return;
     }
     let e = listing(inout l, in dir);
@@ -976,7 +1013,11 @@ fn walk(
             }
         } else if kind == kind_file() && ends_with(in name, in ".ves".as_bytes()) {
             if path_ends.len() >= max_files() {
-                l.failed = true;
+                let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                why.extend(in "more than ".as_bytes());
+                push_decimal(inout why, max_files());
+                why.extend(in " sources".as_bytes());
+                fail_at(inout l, in dir, in why.as_slice());
                 return;
             }
             // A name that is not UTF-8 (`to_string_lossy`) is left to Rust.
@@ -1040,7 +1081,11 @@ fn package(
         }
     }
     if np >= max_packages() {
-        l.failed = true;
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in "more than ".as_bytes());
+        push_decimal(inout message, max_packages());
+        message.extend(in " packages".as_bytes());
+        fail_with(inout l, in message.as_slice());
         return 0;
     }
     let manifest_path = join(in dir, in "Loom.toml".as_bytes(), l.windows);
@@ -1217,13 +1262,13 @@ fn package(
             return 0;
         }
         // The loader expands a module's `include_str` calls as it reads it
-        // (`packages::expand_includes`); a call it rejects goes back to Rust,
-        // which reports it.
+        // (`packages::expand_includes`); a call it rejects ends the load
+        // with the module's path and the call's error.
         let text = match expand_includes(in dir, in read.as_slice(), l.windows) {
             IncludeText::NoIncludes => read,
             IncludeText::IncludesExpanded(t) => t,
-            IncludeText::IncludeRejected => {
-                l.failed = true;
+            IncludeText::IncludeRejected(why) => {
+                fail_at(inout l, in path_seq.as_slice(), in why.as_slice());
                 return 0;
             },
         };
@@ -2910,6 +2955,9 @@ pub enum GraphRead {
     // The graph's manifest errors, which end the load: their count, their
     // `package_diagnostics_json` stream and their stderr lines.
     GraphManifestErrors(u64, ChunkSeq[u8], ChunkSeq[u8]),
+    // The loader's error that ended the load (`Err` of
+    // `packages::load_for_target`).
+    GraphLoadFailed(ChunkSeq[u8]),
     // The Rust loader reads the graph instead.
     GraphHandedBack,
 }
@@ -2956,7 +3004,8 @@ pub fn read_graph(
         manifest_errors: 0,
         manifest_json: ChunkSeq::new[u8](),
         manifest_text: ChunkSeq::new[u8](),
-        originals: ChunkSeq::new[u64]()
+        originals: ChunkSeq::new[u64](),
+        error: ChunkSeq::new[u8]()
     };
     let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_path(inout l, inout shown, in input);
@@ -2964,6 +3013,9 @@ pub fn read_graph(
         let _ = package(inout s, inout l, in input, in shown.as_slice());
     }
     if l.failed {
+        if l.error.len() != 0 {
+            return GraphRead::GraphLoadFailed(l.error);
+        }
         return GraphRead::GraphHandedBack;
     }
     let tests_package = if l.tests {
