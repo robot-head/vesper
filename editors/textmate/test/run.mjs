@@ -46,9 +46,12 @@ const CONTEXTUAL_FUNCTION_NAMES = new Set([
 const RULES = [
   ["ws", /[ \t\r\n\x0C]+/y],
   ["string", /b?'(?:[^\\'\r\n]|\\[^\r\n])*'/uy],
+  ["string", /b"(?:[^"\\\r\n]|\\[^\r\n])*"/uy],
   ["comment", /\/\/[^\n]*/y],
   ["upper", /[A-Z][A-Za-z0-9_]*/y],
   ["lower", /[a-z_][A-Za-z0-9_]*/y],
+  ["number", /(?:0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*)(?:[iu](?:128|64|32|16|8|size))/y],
+  ["number", /[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?f(?:32|64)/y],
   ["number", /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/y],
   ["number", /0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*/y],
   ["string", /r(#*)"[\s\S]*?"\1/y],
@@ -174,12 +177,24 @@ for (const escape of ["\\x41", "\\u{41}", "\\0"]) {
 }
 assert(probeScopes[literalProbe.indexOf("\\q")].includes("invalid.illegal.escape.vesper"));
 assert(probeScopes[literalProbe.indexOf("\\u0041")].includes("invalid.illegal.escape.vesper"));
+const suffixProbe = "0xff_u8 -128i8 1_000u64 1.0f32 2e-3f64";
+const suffixScopes = scopes(suffixProbe);
+for (const literal of ["0xff_u8", "128i8", "1_000u64", "1.0f32", "2e-3f64"]) {
+  const at = suffixProbe.indexOf(literal);
+  assert(suffixScopes.slice(at, at + literal.length).every(want.number), literal);
+}
 const characterProbe = "'λ' b'\\xFF' '\\u{1F642}' b'\\u{65}'";
 const characterScopes = scopes(characterProbe);
 assert(characterScopes[characterProbe.indexOf("λ")].includes("string.quoted.single.vesper"));
 assert(characterScopes[characterProbe.indexOf("b'")].includes("string.quoted.byte.vesper"));
 assert(characterScopes[characterProbe.indexOf("\\xFF")].includes("constant.character.escape.vesper"));
 assert(characterScopes[characterProbe.indexOf("\\u{65}")].includes("invalid.illegal.escape.vesper"));
+const byteStringProbe = 'b"\\xFF\\0" b"\\u{65}" b"λ"';
+const byteStringScopes = scopes(byteStringProbe);
+assert(byteStringScopes[0].includes("string.quoted.double.byte.vesper"));
+assert(byteStringScopes[byteStringProbe.indexOf("\\xFF")].includes("constant.character.escape.vesper"));
+assert(byteStringScopes[byteStringProbe.indexOf("\\u{65}")].includes("invalid.illegal.escape.vesper"));
+assert(byteStringScopes[byteStringProbe.indexOf("λ")].includes("invalid.illegal.character.vesper"));
 const castProbe = "value as% u8 :> u64 as? u32 as| u16";
 const castScopes = scopes(castProbe);
 for (const operator of ["as%", ":>", "as?", "as|"]) {

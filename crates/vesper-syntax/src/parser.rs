@@ -831,6 +831,7 @@ impl<'a> Parser<'a> {
     fn placeholder_pattern(&self) -> Pattern {
         Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Wild,
             span: self.start()..self.start(),
         }
@@ -913,6 +914,9 @@ impl<'a> Parser<'a> {
             | K::String
             | K::Character
             | K::Byte
+            | K::ByteString
+            | K::SuffixedInt
+            | K::SuffixedFloat
             | K::True
             | K::False
             | K::LBrace
@@ -2698,6 +2702,7 @@ impl<'a> Parser<'a> {
         });
         let outer_pat = Pattern {
             integer_kind: None,
+            float_kind: None,
             span: pat.span.clone(),
             kind: PatternKind::Tuple(binders),
         };
@@ -2713,6 +2718,7 @@ impl<'a> Parser<'a> {
                     statements: vec![Statement::Let {
                         pat: Pattern {
                             integer_kind: None,
+                            float_kind: None,
                             span: point.clone(),
                             kind: PatternKind::Bind(name.clone()),
                         },
@@ -2731,6 +2737,7 @@ impl<'a> Parser<'a> {
 
         let wildcard = Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Wild,
             span: else_keyword.clone(),
         };
@@ -2743,6 +2750,7 @@ impl<'a> Parser<'a> {
                 statements: vec![Statement::Let {
                     pat: Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         span: point.clone(),
                         kind: PatternKind::Bind(name.clone()),
                     },
@@ -3000,6 +3008,7 @@ impl<'a> Parser<'a> {
             });
             let wild = Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span: keyword,
             };
@@ -3184,17 +3193,20 @@ impl<'a> Parser<'a> {
         let at = body.span.end.saturating_sub(1)..body.span.end;
         let value = Pattern {
             integer_kind: None,
+            float_kind: None,
             kind: PatternKind::Bind(binder.clone()),
             span: at.clone(),
         };
         let pat = if stateful {
             let state = Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Wild,
                 span: at.clone(),
             };
             Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Tuple(vec![value, state]),
                 span: at.clone(),
             }
@@ -3275,9 +3287,26 @@ impl<'a> Parser<'a> {
         let mut lhs = if matches!(self.kind(), K::Minus | K::Bang | K::Tilde) {
             let start = self.start();
             let op = self.bump();
+            let suffixed_integer = self.at(K::SuffixedInt).then(|| self.span());
             let v = self.binary(24);
             let kind = if op == "-" {
                 match v.kind {
+                    ExprKind::Unary(conversion, mut literal)
+                        if suffixed_integer.as_ref() == Some(&v.span) =>
+                    {
+                        literal.kind = ExprKind::Literal(match literal.kind {
+                            ExprKind::Literal(Literal::Int(n)) => Literal::Int(-n),
+                            ExprKind::Literal(Literal::WideInt(n)) if n == WIDE_NEG_MIN => {
+                                Literal::Int(i128::MIN)
+                            }
+                            ExprKind::Literal(Literal::WideInt(_)) => {
+                                self.error("integer literal exceeds i128 range when negated");
+                                Literal::Int(0)
+                            }
+                            _ => unreachable!("a suffixed integer contains an integer literal"),
+                        });
+                        ExprKind::Unary(conversion, literal)
+                    }
                     // `i128::MIN` has no negation: `- -170..728` stays a
                     // unary minus (and overflows when checked).
                     ExprKind::Literal(Literal::Int(n)) if n != i128::MIN => {
@@ -3546,8 +3575,14 @@ impl<'a> Parser<'a> {
                 let scalar = character_scalar(&text, kind).unwrap_or(0);
                 Some(Literal::Int(i128::from(scalar)))
             }
-            K::Int => {
-                let n = lexer::integer_magnitude(self.bump());
+            token_kind @ (K::Int | K::SuffixedInt) => {
+                let token = self.bump();
+                let digits = if token_kind == K::SuffixedInt {
+                    lexer::integer_suffix(&token).map_or(token.as_str(), |(digits, _)| digits)
+                } else {
+                    token.as_str()
+                };
+                let n = lexer::integer_magnitude(digits.to_owned());
                 Some(match n {
                     Ok(n) => Literal::int(n),
                     Err(_) => {
@@ -3556,10 +3591,19 @@ impl<'a> Parser<'a> {
                     }
                 })
             }
-            K::Float => {
-                let mut s = self.bump();
-                s.retain(|c| c != '_');
-                Some(Literal::Float(s.parse().unwrap_or(0.0)))
+            K::Float | K::SuffixedFloat => {
+                let token = self.bump();
+                let (digits, kind) = lexer::float_suffix(&token)
+                    .map_or((token.as_str(), None), |(digits, kind)| {
+                        (digits, Some(kind))
+                    });
+                let digits = digits.replace('_', "");
+                let value = if kind == Some(vesper_core::numeric::FloatKind::F32) {
+                    f64::from(digits.parse::<f32>().unwrap_or(0.0))
+                } else {
+                    digits.parse::<f64>().unwrap_or(0.0)
+                };
+                Some(Literal::Float(value))
             }
             K::True => {
                 self.bump_token();
@@ -3582,6 +3626,12 @@ impl<'a> Parser<'a> {
                     }),
                 ))
             }
+            K::ByteString => {
+                let token = self.bump();
+                Some(Literal::ByteString(
+                    byte_string_value(&token).unwrap_or_default(),
+                ))
+            }
             _ => None,
         }
     }
@@ -3596,11 +3646,28 @@ impl<'a> Parser<'a> {
     }
     fn primary_inner(&mut self) -> Expr {
         let start = self.start();
-        let numeric_kind = character_kind(self.kind());
+        let conversion = character_kind(self.kind())
+            .or_else(|| {
+                if self.at(K::SuffixedInt) {
+                    lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+                } else {
+                    None
+                }
+            })
+            .map(|kind| vesper_core::numeric::Conversion::Widen.name(kind))
+            .or_else(|| {
+                if self.at(K::SuffixedFloat) {
+                    lexer::float_suffix(self.text(0)).map(|(_, kind)| {
+                        vesper_core::numeric::float::FloatConversion::Nearest.name(kind)
+                    })
+                } else {
+                    None
+                }
+            });
         let kind = if let Some(l) = self.literal() {
-            if let Some(kind) = numeric_kind {
+            if let Some(op) = conversion {
                 ExprKind::Unary(
-                    vesper_core::numeric::Conversion::Widen.name(kind),
+                    op,
                     Box::new(Expr {
                         kind: ExprKind::Literal(l),
                         span: start..start,
@@ -3619,6 +3686,13 @@ impl<'a> Parser<'a> {
                 }
                 K::Lower if self.surface && self.nth(1) == K::Bang => self.surface_macro_call(),
                 _ if self.at_tagged_literal() => self.tagged_literal(),
+                K::Lower
+                    if self.nth(1) == K::ColonColon
+                        && self.text(2) == "from_bits"
+                        && vesper_core::numeric::float::is_float_name(self.text(0)) =>
+                {
+                    ExprKind::Name(self.qualified_path())
+                }
                 _ if self.at_path_root() => {
                     // `self::m::f`, `super::m::T { .. }`, `@scope/name::m::E::V`.
                     let name = self.qualified_path();
@@ -3848,7 +3922,18 @@ impl<'a> Parser<'a> {
         self.builder.start_node(PATTERN);
         let start = self.start();
         let negative = self.eat(K::Minus);
-        let integer_kind = character_kind(self.kind());
+        let integer_kind = character_kind(self.kind()).or_else(|| {
+            if self.at(K::SuffixedInt) {
+                lexer::integer_suffix(self.text(0)).map(|(_, kind)| kind)
+            } else {
+                None
+            }
+        });
+        let float_kind = if self.at(K::SuffixedFloat) {
+            lexer::float_suffix(self.text(0)).map(|(_, kind)| kind)
+        } else {
+            None
+        };
         let kind = if !negative && self.surface && self.at_pattern_phrase() {
             self.pattern_phrase();
             PatternKind::Wild
@@ -3923,6 +4008,7 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
         Pattern {
             integer_kind,
+            float_kind,
             kind,
             span: start..self.end(),
         }
@@ -3946,6 +4032,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(field.clone()),
                         span: start..self.end(),
                     }
@@ -3984,7 +4071,12 @@ pub(crate) fn character_scalar(token: &str, kind: K) -> Option<u32> {
     if kind == K::Byte && (!contents.is_ascii() || contents.starts_with("\\u")) {
         return None;
     }
-    let decoded = cooked_string_value(contents, false)?;
+    let mode = if kind == K::Byte {
+        Cooked::Bytes
+    } else {
+        Cooked::Text
+    };
+    let decoded = cooked_string_value(contents, mode)?;
     let mut scalars = decoded.chars();
     let scalar = u32::from(scalars.next()?);
     scalars.next().is_none().then_some(scalar)
@@ -4007,7 +4099,15 @@ pub fn string_literal_value(token: &str) -> Option<String> {
     if token.starts_with("\"\"\"") {
         return multiline_string_value(token);
     }
-    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, false)
+    cooked_string_value(token.strip_prefix('"')?.strip_suffix('"')?, Cooked::Text)
+}
+
+pub fn byte_string_value(token: &str) -> Option<Vec<u8>> {
+    let contents = token.strip_prefix("b\"")?.strip_suffix('"')?;
+    cooked_string_value(contents, Cooked::Bytes)?
+        .chars()
+        .map(|scalar| u8::try_from(u32::from(scalar)).ok())
+        .collect()
 }
 
 /// Size of one scalar when written inside a cooked source string.
@@ -4050,14 +4150,24 @@ fn hex_scalar(bytes: &[u8]) -> Option<u32> {
     })
 }
 
-fn cooked_string_value(text: &str, multiline: bool) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cooked {
+    Text,
+    Multiline,
+    Bytes,
+}
+
+fn cooked_string_value(text: &str, mode: Cooked) -> Option<String> {
+    if mode == Cooked::Bytes && !text.is_ascii() {
+        return None;
+    }
     let bytes = text.as_bytes();
     let mut value = String::with_capacity(bytes.len());
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        if c < 32 && !(multiline && c == b'\t') {
+        if c < 32 && !(mode == Cooked::Multiline && c == b'\t') {
             return None;
         }
         if c != b'\\' {
@@ -4078,7 +4188,7 @@ fn cooked_string_value(text: &str, multiline: bool) -> Option<String> {
                 i += 2;
                 char::from_u32(scalar)?
             }
-            b'u' if bytes.get(i) == Some(&b'{') => {
+            b'u' if mode != Cooked::Bytes && bytes.get(i) == Some(&b'{') => {
                 let digits = i + 1;
                 let width = bytes
                     .get(digits..)?
@@ -4121,7 +4231,7 @@ fn multiline_string_value(token: &str) -> Option<String> {
             continue;
         }
         let line = line.strip_prefix(indent)?;
-        result.push_str(&cooked_string_value(line, true)?);
+        result.push_str(&cooked_string_value(line, Cooked::Multiline)?);
     }
     Some(result)
 }
@@ -4346,6 +4456,7 @@ fn splat(value: Expr, n: usize, span: Span) -> ExprKind {
         statements: vec![Statement::Let {
             pat: Pattern {
                 integer_kind: None,
+                float_kind: None,
                 kind: PatternKind::Bind(ARRAY_SPLAT_BINDING.into()),
                 span: value.span.clone(),
             },

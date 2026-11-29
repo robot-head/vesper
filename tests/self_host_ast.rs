@@ -88,6 +88,9 @@ fn lit(l: &Literal) -> String {
         Literal::Float(f) => format!("float {:#018x}", f.to_bits()),
         Literal::Bool(v) => format!("bool {v}"),
         Literal::String(s) => format!("str {}", q(s)),
+        Literal::ByteString(bytes) => {
+            format!("bytes {}", q(&vesper::ast::byte_string_symbol(bytes)))
+        }
     }
 }
 
@@ -159,8 +162,8 @@ impl Dump {
             PatternKind::Bind(n) => self.line(d, &format!("P bind {}{s}", q(n))),
             PatternKind::Literal(l) => {
                 let ty = p
-                    .integer_kind
-                    .map(|k| format!(" type={}", q(k.name())))
+                    .literal_kind_name()
+                    .map(|k| format!(" type={}", q(k)))
                     .unwrap_or_default();
                 self.line(d, &format!("P lit {}{ty}{s}", lit(l)))
             }
@@ -998,11 +1001,15 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "use @a/b-c::m::{x, Y as Z}; use self::m; use super::super::m::{a, b,}; pub use self::m::f; use model M; use x::y;",
         "fn f(in self, inout a: u8, sink b: S, c, d.e.{f, g.h}: T, i.{j.{k, l}, m}) {}",
         // Expressions.
+        "fn f(x: u8) { match x { 0xff_u8 => -128i8, _ => 127i8, }; 7_f64; 1.0000000596046447753906250000000001f32; 340282366920938463463374607431768211455u128 }",
+        "fn f(x: f32) { match x { -1.5f32 => 1e99f32, 0f32 => 0f32, _ => 1f32 } }",
         r"const SEP: u8 = b':'; fn f(c: u8) -> u32 { match c { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' } }",
+        r#"fn f() { let bytes = b"A\xFF\0"; bytes.len(); b""; }"#,
         "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
         "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
         "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",
         "fn f(x: i64) -> u16 { -x as% u8 :> u16 +% 3 as? u16 as| u16 }",
+        "fn f(x: u64, y: f32) -> (u64, u32) { (f64::from_bits(x).to_bits(), y.to_bits()) }",
         "fn f() { -1; - -1; -x; !x; ~x; -1.5; - 0; a = b = c; a += 1; a.b.c?.d(); S { x, y: 1 }; if S {} {}; (1,); (); (1, 2); ((1)) }",
         "fn f() { 1 + 2 * 3 - 4 / 5 % 6 << 7 >> 8 & 9 ^ 10 | 11 == 12 != 13 < 14 <= 15 > 16 >= 17 && 18 || 19 }",
         "fn f() { f[u8](1); g[T, U](in x, inout y, sink z); Box::new[dyn Show](x); h[e: E[u8] | r, x, T | e](y); TiledSeq::col_get[c](t) }",
@@ -1568,6 +1575,7 @@ fn built_modules_cross_into_vesper_as_words() {
                     kind: PatternKind::Literal(Literal::Int(-7)),
                     span: span.clone(),
                     integer_kind: vesper::numeric::IntegerKind::from_name("i16"),
+                    float_kind: None,
                 },
                 ty: Type::IntLiteral(-(1i128 << 100)),
                 value: int(i128::MIN),
