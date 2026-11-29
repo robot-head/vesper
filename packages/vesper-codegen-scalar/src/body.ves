@@ -55,10 +55,10 @@ use super::refusals::{
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
     DROP_SINK_PARAM, DROP_FAILS, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS,
-    DROP_ARM_PATTERN, TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of,
-    SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE,
-    SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT,
-    seq_label_code
+    DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ,
+    TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER,
+    SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT,
+    SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
@@ -3753,6 +3753,7 @@ impl Gen {
                 && kind != INST_PLACE
                 && kind != INST_SPLIT_READ
                 && kind != INST_SPLIT_COPY
+                && kind != INST_RAISE
             {
                 return false;
             }
@@ -4968,6 +4969,17 @@ impl Gen {
                 return false;
             }
             if !self.body_seq_type(t) {
+                // A struct or enum in memory that owns memory, bound by
+                // `let` or taken by value (`SeqDrop::Fields` or
+                // `SeqDrop::Owned`): the walk frees what it owns at each
+                // exit, which this plan does not carry yet.
+                if self.body_adt_type(t)
+                    && !self.body_register(t)
+                    && !self.body_borrowed_param(in h, name)
+                    && type_needs_drop(inout self.ctx, t)
+                {
+                    return self.drop_refused(DROP_OWNED_AGGREGATE);
+                }
                 continue;
             }
             // Only sequences of scalars or of elements that need no drop:
@@ -5352,6 +5364,14 @@ impl Gen {
             TY_CODE_I64
         };
         (flags, ty)
+    }
+
+    // Whether `t` names a struct or enum of the world (`seq_drop_plan`'s
+    // `world.adts`).
+    fn body_adt_type(inout self, t: u32) -> bool {
+        let d = default_type(inout self.ctx.types, t);
+        let n = self.ctx.types.node(d);
+        n.kind == TyKind::Named && self.ctx.world.lookup(n.name) != NONE32
     }
 
     // Whether `t` is a `ChunkSeq[T]` (#2750).
