@@ -121,7 +121,7 @@ struct Tc {
     region_in_closure_body: bool,
     region_observed: u32,
     region_fault: Option[RegionFault],
-    range_fault: Option[(u64, u64)],
+    range_fault: Option[RangeFault],
     sequence_view_fault: Option[SequenceViewFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
@@ -476,6 +476,51 @@ fn ctor_info(inout tc: Tc, cname: u32, dt: u32) -> (u32, u64, Vars) {
     (adt, vi, vars)
 }
 
+copy struct RangeFault {
+    refutable_binding: bool,
+    start: u64,
+    end: u64
+}
+
+const PATTERN_FIELD_WORDS: u64 = 2;
+
+fn range_in_pattern(in a: Ast, id: u64) -> Option[Pt] {
+    let p = a.pt(id);
+    if p.kind == Pat::Range {
+        return Option::Some(p);
+    }
+    if p.kind == Pat::Tuple || p.kind == Pat::Constructor {
+        for i in 0..p.n {
+            let child_at = if p.kind == Pat::Tuple {
+                i
+            } else {
+                wrapping_add(wrapping_mul(i, PATTERN_FIELD_WORDS), 1)
+            };
+            let child = u64_at(in a.pxs, wrapping_add(p.b, child_at));
+            let range = range_in_pattern(in a, child);
+            if range.is_some() {
+                return range;
+            }
+        }
+    }
+    Option::None
+}
+
+fn check_irrefutable_range(inout tc: Tc, in a: Ast, id: u64) {
+    if tc.range_fault.is_none() {
+        match range_in_pattern(in a, id) {
+            Option::Some(p) => {
+                tc.range_fault = Option::Some(RangeFault {
+                    refutable_binding: true,
+                    start: p.s0,
+                    end: p.s1
+                });
+            },
+            Option::None => {},
+        }
+    }
+}
+
 fn range_bound_ok(known: Known, ty: u32, p: Pt) -> bool {
     if p.kind != Pat::Literal
         || (p.a != Lit::Int && p.a != Lit::WideInt)
@@ -527,7 +572,11 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
     };
     if p.kind == Pat::Range {
         if tc.range_fault.is_none() && !correct_pattern_range(inout tc, in a, p, ty) {
-            tc.range_fault = Option::Some((p.s0, p.s1));
+            tc.range_fault = Option::Some(RangeFault {
+                refutable_binding: false,
+                start: p.s0,
+                end: p.s1
+            });
         }
         return;
     }
@@ -3337,6 +3386,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                 } else {
                     exp
                 };
+                check_irrefutable_range(inout tc, in a, pt);
                 bind_pat(inout tc, in a, pt, bound);
                 if open && is_int_ty(in tc, bound) {
                     open_last(inout tc, pt);
@@ -3508,6 +3558,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             it
         };
         push_scope(inout tc);
+        check_irrefutable_range(inout tc, in a, e.a);
         bind_pat(inout tc, in a, e.a, elem);
         if literal_range && plain && hint == NONE32 && is_int_ty(in tc, it) {
             open_last(inout tc, e.a);
@@ -4400,6 +4451,7 @@ fn check_fn_with_literal_typing(
     tc.lit_mismatch = false;
     let violation = tc.sugar_violation;
     let region_fault = tc.region_fault;
+    let range_fault = tc.range_fault;
     let sequence_view_fault = tc.sequence_view_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
@@ -4418,6 +4470,7 @@ fn check_fn_with_literal_typing(
         tc.lit_probe = true;
         tc.sugar_violation = violation;
         tc.region_fault = region_fault;
+        tc.range_fault = range_fault;
         tc.sequence_view_fault = sequence_view_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
@@ -4429,6 +4482,7 @@ fn check_fn_with_literal_typing(
     undo_trait_calls(inout tc, n_tcalls);
     tc.sugar_violation = violation;
     tc.region_fault = region_fault;
+    tc.range_fault = range_fault;
     tc.sequence_view_fault = sequence_view_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
@@ -4860,11 +4914,16 @@ pub fn typecheck_ast_traits(
         nmap: ChunkSeq::new[u32]()
     };
     match tc.range_fault {
-        Option::Some((start, end)) => {
-            region_errors.extend(in "E0211 invalid integer range pattern at ".as_bytes());
-            push_decimal(inout region_errors, start);
+        Option::Some(fault) => {
+            if fault.refutable_binding {
+                region_errors
+                    .extend(in "E0210 a binding pattern must be irrefutable at ".as_bytes());
+            } else {
+                region_errors.extend(in "E0211 invalid integer range pattern at ".as_bytes());
+            }
+            push_decimal(inout region_errors, fault.start);
             region_errors.extend(in "..".as_bytes());
-            push_decimal(inout region_errors, end);
+            push_decimal(inout region_errors, fault.end);
             region_errors.extend(in "\n".as_bytes());
         },
         Option::None => {},
