@@ -1,5 +1,5 @@
 //! `World::mode` (SH5 lane 8, #1331): the mode of a type in a world, with a
-//! per-world memo of ADT expansions.
+//! memo of ADT expansions shared by worlds with the same declaration snapshot.
 //!
 //! [`reference`] is the original algorithm, kept for the differential test
 //! (tests/world_mode_speed.rs). It expands an ADT instance `n[args]` (keyed
@@ -20,9 +20,62 @@
 //! recursive cycle below its entry point) are not recorded, and run as
 //! before.
 use super::World;
-use crate::ast::{Mode, Type};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::ast::{Adt, Mode, Type};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, RwLock};
+
+/// A world's ADT declarations. Clones share the declarations and mode memo
+/// until a write, which invalidates the memo for the edited snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct AdtTable(Arc<AdtData>);
+
+#[derive(Clone, Debug, Default)]
+struct AdtData {
+    declarations: BTreeMap<String, Adt>,
+    modes: ModeCache,
+}
+
+impl AdtTable {
+    pub(super) fn clear_modes(&self) {
+        self.0.modes.clear();
+    }
+}
+
+impl PartialEq for AdtTable {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.declarations == other.0.declarations
+    }
+}
+
+impl Deref for AdtTable {
+    type Target = BTreeMap<String, Adt>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.declarations
+    }
+}
+
+impl DerefMut for AdtTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let data = Arc::make_mut(&mut self.0);
+        data.modes
+            .entries
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        &mut data.declarations
+    }
+}
+
+impl<'a> IntoIterator for &'a AdtTable {
+    type Item = (&'a String, &'a Adt);
+    type IntoIter = btree_map::Iter<'a, String, Adt>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 
 /// An ADT instance: its name and the modes of its type arguments.
 type Key = (String, Vec<Mode>);
@@ -36,11 +89,10 @@ struct Entry {
     reached: Arc<BTreeSet<Key>>,
 }
 
-/// The memo. It belongs to one [`World`]: a clone starts empty, and the memo
-/// never makes two worlds unequal. A world whose `adts` change after its
-/// first `mode` query must call [`World::clear_mode_cache`].
+/// The memo belongs to the declaration snapshot. Copying a snapshot for
+/// mutation starts with an empty memo.
 #[derive(Default)]
-pub struct ModeCache {
+struct ModeCache {
     entries: RwLock<HashMap<String, Row>>,
 }
 
@@ -60,13 +112,13 @@ impl ModeCache {
             row.push((key.1, Entry { mode, reached }));
         }
     }
-    pub(super) fn clear(&self) {
+    fn clear(&self) {
         self.entries
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    pub(super) fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.entries
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -79,12 +131,6 @@ impl ModeCache {
 impl Clone for ModeCache {
     fn clone(&self) -> Self {
         Self::default()
-    }
-}
-
-impl PartialEq for ModeCache {
-    fn eq(&self, _: &Self) -> bool {
-        true
     }
 }
 
@@ -268,7 +314,8 @@ impl Walk<'_> {
                     }
                     return a.mode;
                 }
-                if let Some((m, reached)) = self.w.mode_cache.get(n, &argument_modes, &self.path) {
+                let memo = &self.w.adts.0.modes;
+                if let Some((m, reached)) = memo.get(n, &argument_modes, &self.path) {
                     if let Some(top) = self.reached.last_mut() {
                         top.extend(reached.iter().cloned());
                     }
@@ -307,7 +354,7 @@ impl Walk<'_> {
                     if let Some(top) = self.reached.last_mut() {
                         top.extend(reached.iter().cloned());
                     }
-                    self.w.mode_cache.put(key, m, reached);
+                    memo.put(key, m, reached);
                 }
                 m
             }
@@ -331,5 +378,5 @@ pub(super) fn mode(w: &World, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mod
 
 /// The number of recorded expansions (for the bench and tests).
 pub(super) fn cached(w: &World) -> usize {
-    w.mode_cache.len()
+    w.adts.0.modes.len()
 }

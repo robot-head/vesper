@@ -36,6 +36,7 @@ mod sugar;
 mod try_option;
 #[path = "check/world_mode.rs"]
 mod world_mode;
+pub use world_mode::AdtTable;
 
 const TRY_OPERAND: &str = "'?' requires Result[T, E], or Option[T] in a function returning Option";
 #[path = "seq/check.rs"]
@@ -45,7 +46,7 @@ mod string_rules;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
-    pub adts: BTreeMap<String, Adt>,
+    pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
     pub effects: BTreeMap<String, EffectDecl>,
     pub types: TypeMap,
@@ -85,9 +86,6 @@ pub struct World {
     /// Second-class trait objects: `dyn` parameters, vtable stubs and the
     /// vtables the program needs (empty without `dyn`; §7.1).
     pub dyn_objects: crate::dyn_trait::DynObjects,
-    /// Memoized ADT expansions of [`World::mode`]. A clone starts empty and
-    /// it never makes two worlds unequal.
-    pub mode_cache: world_mode::ModeCache,
 }
 impl World {
     pub fn collect(module: &Module) -> (Self, Vec<Diagnostic>) {
@@ -300,7 +298,7 @@ impl World {
         })
     }
     /// The mode of `ty` in this world, with `bounds` giving the modes of
-    /// type parameters. ADT expansions are memoized per world
+    /// type parameters. ADT expansions are memoized per declaration snapshot
     /// ([`world_mode`]); the answer is the original algorithm's
     /// ([`world_mode::reference`]).
     pub fn mode(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
@@ -311,10 +309,9 @@ impl World {
     pub fn mode_reference(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
         world_mode::reference(self, ty, bounds)
     }
-    /// Forgets the memoized modes. Call it after changing `adts` of a world
-    /// that has answered a `mode` query.
+    /// Forgets the memoized modes for worlds sharing these ADT declarations.
     pub fn clear_mode_cache(&self) {
-        self.mode_cache.clear();
+        self.adts.clear_modes();
     }
     /// How many ADT expansions the mode memo holds.
     #[doc(hidden)]
