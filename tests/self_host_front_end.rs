@@ -268,6 +268,18 @@ fn edge_cases_and_typed_errors() {
                 Expect::Seed,
             ),
             (
+                "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
+                Expect::Seed,
+            ),
+            (
+                "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
+                Expect::Seed,
+            ),
+            (
+                "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); }",
+                Expect::Seed,
+            ),
+            (
                 "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
                 Expect::Seed,
             ),
