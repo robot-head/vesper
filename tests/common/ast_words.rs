@@ -84,6 +84,7 @@ struct Writer<'m> {
     lits: Arena<4>,
     exprs: Arena<8>,
     expression_caps: Option<Vec<[u64; 2]>>,
+    hir_float_text: bool,
     pats: Arena<6>,
     types: Arena<5>,
     stmts: Arena<5>,
@@ -126,6 +127,7 @@ impl<'m> Writer<'m> {
             lits: Arena::new(),
             exprs: Arena::new(),
             expression_caps: None,
+            hir_float_text: false,
             pats: Arena::new(),
             types: Arena::new(),
             stmts: Arena::new(),
@@ -192,7 +194,15 @@ impl<'m> Writer<'m> {
                 [1, b(*n < 0), m as u64, (m >> 64) as u64]
             }
             Literal::WideInt(n) => [5, 0, *n as u64, (*n >> 64) as u64],
-            Literal::Float(f) => [2, 0, f.to_bits(), 0],
+            Literal::Float(f) => {
+                let text = if self.hir_float_text {
+                    let json = serde_json::to_string(f).expect("a floating-point JSON value");
+                    self.intern_name(Cow::Owned(json)) + 1
+                } else {
+                    0
+                };
+                [2, 0, f.to_bits(), text]
+            }
             Literal::Bool(v) => [3, 0, b(*v), 0],
             Literal::String(s) => [4, 0, self.name(s), 0],
             Literal::ByteString(bytes) => [
@@ -913,4 +923,40 @@ pub fn module_words(m: &Module) -> Vec<u64> {
     let mut out = Vec::new();
     put_module(&mut out, m);
     out
+}
+
+/// The HIR module's normal AST section followed by sugar origins. The float
+/// rows also carry the existing JSON scalar spelling in their unused word.
+pub fn hir_module_input(m: &Module) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.hir_float_text = true;
+    let lists = writer.module(m);
+    let mut origins = vec![m.sugar_origins.len() as u64];
+    let put_span = |out: &mut Vec<u64>, span: &Span| {
+        out.extend([span.start as u64, span.end as u64]);
+    };
+    for origin in &m.sugar_origins {
+        put_span(&mut origins, &origin.expanded);
+        origins.push(origin.holes.len() as u64);
+        for hole in &origin.holes {
+            put_span(&mut origins, hole);
+        }
+        origins.push(origin.places.len() as u64);
+        for (span, pass) in &origin.places {
+            put_span(&mut origins, span);
+            origins.push(match pass {
+                SugarPass::In => 0,
+                SugarPass::Inout => 1,
+                SugarPass::Out => 2,
+                SugarPass::Sink => 3,
+            });
+        }
+        origins.push(writer.effects(&origin.emits));
+        put_span(&mut origins, &origin.call);
+        put_span(&mut origins, &origin.rule);
+    }
+    let mut words = Vec::new();
+    write_module(&mut words, &writer, &lists);
+    words.extend(origins);
+    words.into_iter().flat_map(u64::to_le_bytes).collect()
 }

@@ -9,6 +9,7 @@ use self::{
     AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode, ConfNode, TypeAliasNode, ModelUseNode,
     BoundNode, UseNode, UseNameNode, ItemNode
 };
+use self::words::{WordReader, read_ast_words, word_reader};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 
@@ -288,9 +289,16 @@ fn literal(inout j: Json, in a: Ast, id: u32) {
             decimal(inout j, (widen_u128(v.hi) << 64) | widen_u128(v.bits));
         },
         2 => {
-            // Float text requires the shortest round-trip decimal encoding.
-            // Do not return a partial document to the caller.
-            j.complete = false;
+            if v.hi == 0 {
+                j.complete = false;
+            } else {
+                key(inout j, in "Float");
+                let sym = symbol_from_id(wrapping_u32(wrapping_sub(v.hi, 1)));
+                let (start, finish) = a.names.span(sym);
+                for at in start..finish {
+                    j.out.push(a.names.text_byte(at).unwrap_or(0));
+                }
+            }
         },
         3 => {
             key(inout j, in "Bool");
@@ -1306,8 +1314,7 @@ fn item(inout j: Json, in a: Ast, id: u32) {
     end(inout j, 125);
 }
 
-pub fn module_json(in a: Ast) -> Option[ChunkSeq[u8]] {
-    let mut j = Json { out: ChunkSeq::new[u8](), populated: ChunkSeq::new[u8](), complete: true };
+fn module(inout j: Json, in a: Ast, inout r: WordReader, in bytes: Slice[u8]) {
     begin(inout j, 123);
     key(inout j, in "items");
     begin(inout j, 91);
@@ -1325,6 +1332,7 @@ pub fn module_json(in a: Ast) -> Option[ChunkSeq[u8]] {
         }
         end(inout j, 93);
     }
+    sugar_origins(inout j, in a, inout r, in bytes);
     if a.m_model_uses.len() != 0 {
         key(inout j, in "model_uses");
         begin(inout j, 91);
@@ -1362,6 +1370,68 @@ pub fn module_json(in a: Ast) -> Option[ChunkSeq[u8]] {
         end(inout j, 93);
     }
     end(inout j, 125);
+}
+
+fn read_span(inout j: Json, inout r: WordReader, in bytes: Slice[u8]) {
+    let start = wrapping_u32(r.word(in bytes));
+    let finish = wrapping_u32(r.word(in bytes));
+    span(inout j, start, finish);
+}
+
+fn sugar_origins(inout j: Json, in a: Ast, inout r: WordReader, in bytes: Slice[u8]) {
+    let count = r.word(in bytes);
+    if count == 0 {
+        return;
+    }
+    key(inout j, in "sugar_origins");
+    begin(inout j, 91);
+    for _ in 0..count {
+        next(inout j);
+        begin(inout j, 123);
+        key(inout j, in "expanded");
+        read_span(inout j, inout r, in bytes);
+        key(inout j, in "holes");
+        begin(inout j, 91);
+        let holes = r.word(in bytes);
+        for _ in 0..holes {
+            next(inout j);
+            read_span(inout j, inout r, in bytes);
+        }
+        end(inout j, 93);
+        key(inout j, in "places");
+        begin(inout j, 91);
+        let places = r.word(in bytes);
+        for _ in 0..places {
+            next(inout j);
+            begin(inout j, 91);
+            next(inout j);
+            read_span(inout j, inout r, in bytes);
+            next(inout j);
+            match r.word(in bytes) {
+                2 => tag(inout j, in "Out"),
+                3 => tag(inout j, in "Sink"),
+                pass_word => pass(inout j, wrapping_u32(pass_word)),
+            };
+            end(inout j, 93);
+        }
+        end(inout j, 93);
+        key(inout j, in "emits");
+        let emits = wrapping_u32(r.word(in bytes));
+        effects(inout j, in a, emits);
+        key(inout j, in "call");
+        read_span(inout j, inout r, in bytes);
+        key(inout j, in "rule");
+        read_span(inout j, inout r, in bytes);
+        end(inout j, 125);
+    }
+    end(inout j, 93);
+}
+
+pub fn module_json_words(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut r = word_reader();
+    let a = read_ast_words(inout r, in bytes);
+    let mut j = Json { out: ChunkSeq::new[u8](), populated: ChunkSeq::new[u8](), complete: true };
+    module(inout j, in a, inout r, in bytes);
     if j.complete {
         Option::Some(j.out)
     } else {
