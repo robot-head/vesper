@@ -50,32 +50,31 @@ pub fn main() -> c_int {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    let code = std::thread::Builder::new()
-        .name("vesper".to_owned())
-        .stack_size(crate::CLI_STACK_BYTES)
-        .spawn(binding::main_code)
-        .expect("spawn the vesper CLI thread")
-        .join()
-        // Passes catch their panics; the Vesper code does not unwind.
-        .unwrap_or(PANIC_EXIT);
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    let script = crate::script_commands::uses_script_entry(&argv);
+    let code = if script {
+        binding::delegate()
+    } else {
+        std::thread::Builder::new()
+            .name("vesper".to_owned())
+            .stack_size(crate::CLI_STACK_BYTES)
+            .spawn(binding::main_code)
+            .expect("spawn the vesper CLI thread")
+            .join()
+            // Passes catch their panics; the Vesper code does not unwind.
+            .unwrap_or(PANIC_EXIT)
+    };
     if code == binding::delegate() {
         // Dispatch through `cli` directly and return `c_int` rather than
         // calling `crate::main()` / `std::process::exit`: on Windows MSVC,
         // `std::process::exit` calls `ExitProcess`, skipping C `atexit(report)`
         // (`VESPER_HYBRID_STATS=1`).
         const _: fn() = crate::main;
-        if let Some(tool_code) =
-            crate::tool_commands::dispatch(|c| crate::COMPILER_COMMANDS.contains(&c))
-        {
+        if let Some(tool_code) = crate::dispatch_tool() {
             let _ = io::stdout().flush();
             return tool_code as c_int;
         }
-        let result = std::thread::Builder::new()
-            .name("vesper".to_owned())
-            .stack_size(crate::CLI_STACK_BYTES)
-            .spawn(crate::cli)
-            .expect("spawn the vesper CLI thread")
-            .join();
+        let result = crate::run_cli_thread(script);
         let _ = io::stdout().flush();
         return match result {
             Ok(Ok(())) => 0,
@@ -340,12 +339,14 @@ enum Step {
     // to the world it holds (#2024), and 11 (`EmitInterface`, the package
     // name of an interface export) to the Vesper driver's manifest read
     // (#1893), and 15 (`VerifiedBuild`) into the Vesper driver's verified
-    // build (#1895); numbers are not reused.
+    // build (#1895), and 5 (`EmitCst`) and 6 (`ReportSyntax`) to the
+    // Vesper driver's own parse and syntax report (#1893); numbers are not
+    // reused.
     Load = 2,
     EbpfBuild = 3,
+    /// A standalone source the Vesper driver declines: one whose sugar
+    /// expansion declares Forge `macro`s.
     Parse = 4,
-    EmitCst = 5,
-    ReportSyntax = 6,
     PackageVsys = 7,
     VsysRun = 8,
     Check = 9,
@@ -384,12 +385,10 @@ enum Step {
     WorldBegin = 81,
 }
 
-const STEPS: [Step; 33] = [
+const STEPS: [Step; 31] = [
     Step::Load,
     Step::EbpfBuild,
     Step::Parse,
-    Step::EmitCst,
-    Step::ReportSyntax,
     Step::PackageVsys,
     Step::VsysRun,
     Step::Check,
@@ -524,8 +523,6 @@ impl Session {
                 Ok(0)
             }
             Step::Parse
-            | Step::EmitCst
-            | Step::ReportSyntax
             | Step::Check
             | Step::CheckUntyped
             | Step::CheckTensor
@@ -793,7 +790,7 @@ pub mod host {
 
     /// The package graph `LoadPackage` read, as the Vesper driver
     /// assembled it (`assembled_words` of
-    /// packages/vesper-driver-passes/src/assemble.ves, #1986):
+    /// packages/vesper-driver-front/src/assemble.ves, #1986):
     /// `LoadPackage`'s result for it.
     ///
     /// # Safety
@@ -835,11 +832,12 @@ pub mod host {
         })
     }
 
-    /// 1 when the Vesper driver parses a standalone source itself (the
-    /// parse swap is installed), else 0.
+    /// The Vesper driver starts parsing a standalone source itself (in
+    /// every swap set); always 1.
     #[unsafe(no_mangle)]
     pub extern "C" fn hd_front_begin() -> u32 {
-        u32::from(crate::vesper_hybrid::driver_parse_begin())
+        crate::vesper_hybrid::driver_parse_begin();
+        1
     }
 
     /// `crate::write(None, ..)` of `cli()`: `text` to stdout, 0 or `FAIL`

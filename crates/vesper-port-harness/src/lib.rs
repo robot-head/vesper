@@ -29,9 +29,13 @@
 //!    With [`stage2::BUILDER_ENV`] set, the Stage 2 port builder runs
 //!    first, and the compiler only builds the ports it declines.
 //! 3. Otherwise the in-tree compiler, built by a nested
-//!    `cargo build -p vesper --bin vesper` into
+//!    `cargo build -p vesper --bin vesper --profile port-compiler` into
 //!    `<target dir>/vesper-port-compiler`, so a plain
 //!    `cargo test -p <crate>` works with nothing installed.
+//!
+//! Under `cargo clippy`, or with [`CHECK_ONLY_ENV`] set to `1`, no object
+//! is built (nothing links one) and no binding is checked; the crate still
+//! gets [`CFG`], so the same code is linted and type-checked.
 //!
 //! In `build.rs` (under `#[cfg(feature = "vesper-port")]` for a crate whose
 //! port is optional):
@@ -66,6 +70,36 @@ pub const OBJECT_PACKAGES_ENV: &str = "VESPER_PORT_OBJECT_PACKAGES";
 pub const IN_COMPILER_BUILD_ENV: &str = "VESPER_PORT_IN_COMPILER_BUILD";
 /// The cfg [`Port::build`] sets on the crate being built.
 pub const CFG: &str = "vesper_port";
+/// Set to `1` for a check-only build (`cargo check`): no port is compiled,
+/// archived or linked, and no binding is checked. [`Port::build`] still
+/// sets [`CFG`], so the crate type-checks as it builds. `cargo clippy`
+/// gets the same without it (see [`CLIPPY_ENV`]).
+pub const CHECK_ONLY_ENV: &str = "VESPER_PORT_CHECK_ONLY";
+/// Set by `cargo clippy` for the whole build, build scripts included.
+/// Clippy links nothing, so a port object would go unused; skipping the
+/// compile keeps `cargo clippy` on a crate with many ports (vesper-hybrid
+/// has one per swapped module) within a cloud session's time. Bazel's
+/// clippy targets get prebuilt objects and are unaffected, and every
+/// `cargo build` or `cargo test` still compiles the ports and checks the
+/// bindings.
+pub const CLIPPY_ENV: &str = "CLIPPY_ARGS";
+/// The [`CHECK_ONLY_ENV`] value that turns check-only builds on.
+const CHECK_ONLY_ON: &str = "1";
+
+/// Whether a build script should skip compiling ports: under
+/// `cargo clippy` (`clippy` is [`CLIPPY_ENV`]) or with [`CHECK_ONLY_ENV`]
+/// (`check_only`) set to `1`.
+pub fn check_only(clippy: Option<&std::ffi::OsStr>, check_only: Option<&str>) -> bool {
+    clippy.is_some() || check_only == Some(CHECK_ONLY_ON)
+}
+
+/// [`check_only`] for the environment of the running build script.
+fn check_only_build() -> bool {
+    check_only(
+        std::env::var_os(CLIPPY_ENV).as_deref(),
+        std::env::var(CHECK_ONLY_ENV).ok().as_deref(),
+    )
+}
 
 /// One Vesper library linked into the crate being built.
 #[derive(Debug, Clone)]
@@ -137,6 +171,10 @@ impl Port {
             OBJECT_ENV,
             GENERATED_BINDING_ENV,
             IN_COMPILER_BUILD_ENV,
+            CHECK_ONLY_ENV,
+            // So a `cargo build` after `cargo clippy` reruns this script
+            // and compiles the ports a clippy run skipped.
+            CLIPPY_ENV,
             OBJECT_PACKAGES_ENV,
             stage2::BUILDER_ENV,
             stage2::WASMTIME_ENV,
@@ -163,6 +201,9 @@ impl Port {
         let source = dir.join(&self.source);
         for input in inputs(&source)? {
             println!("cargo:rerun-if-changed={}", input.display());
+        }
+        if check_only_build() {
+            return Ok(());
         }
         let extension = if target.contains("windows") {
             "obj"
@@ -742,20 +783,29 @@ pub fn compiler() -> Result<PathBuf, String> {
         None => root.join("target"),
     }
     .join("vesper-port-compiler");
-    // Rebuild (a no-op when fresh) whenever the compiler's sources change.
-    for input in ["src", "crates", "Cargo.toml", "Cargo.lock"] {
+    // Rebuild when the host tool or its local dependency closure changes.
+    for input in [
+        "src",
+        "Cargo.lock",
+        "packages/vesper-preludes/preludes",
+        "lean/RewriteWitness.lean",
+        "lean/StylusAndLintSafety.lean",
+        "tools/proof-audit/Audit.lean",
+    ] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }
+    watch_compiler_dependencies(&root)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     // An explicit host triple: the compiler runs here, whatever target the
     // outer build (or CARGO_BUILD_TARGET) selects, and its path is then
-    // always `<target dir>/<host>/debug`.
+    // always `<target dir>/<host>/<profile>`.
+    const PROFILE: &str = "port-compiler";
     let host = env("HOST")?;
     let mut command = Command::new(&cargo);
     command
         .current_dir(&root)
         .args(["build", "--locked", "-p", "vesper", "--bin", "vesper"])
-        .args(["--target", &host])
+        .args(["--profile", PROFILE, "--target", &host])
         .arg("--target-dir")
         .arg(&target_dir)
         .env(IN_COMPILER_BUILD_ENV, "1")
@@ -770,7 +820,76 @@ pub fn compiler() -> Result<PathBuf, String> {
     }
     run(&mut command, Path::new(&cargo))?;
     let exe = format!("vesper{}", std::env::consts::EXE_SUFFIX);
-    Ok(target_dir.join(host).join("debug").join(exe))
+    Ok(target_dir.join(host).join(PROFILE).join(exe))
+}
+
+/// Cargo resolves registry dependencies from the lockfile. Watch the local
+/// packages reached by normal or build dependencies, including target-specific
+/// and inherited workspace dependencies. Dev dependencies do not build the
+/// host compiler.
+fn watch_compiler_dependencies(root: &Path) -> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    fn read_manifest(path: &Path) -> Result<toml::Table, String> {
+        let source =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        toml::from_str(&source).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let manifest = root.join("Cargo.toml");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let workspace = read_manifest(&manifest)?;
+    let inherited = workspace
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"));
+    let mut paths = vec![root.clone()];
+    let mut seen = BTreeSet::new();
+    while let Some(dir) = paths.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let member = if dir == root {
+            &workspace
+        } else {
+            println!("cargo:rerun-if-changed={}", dir.display());
+            &read_manifest(&dir.join("Cargo.toml"))?
+        };
+        let targets = member.get("target").and_then(toml::Value::as_table);
+        let tables = std::iter::once(member).chain(
+            targets
+                .into_iter()
+                .flat_map(|t| t.values().filter_map(toml::Value::as_table)),
+        );
+        for table in tables {
+            for key in ["dependencies", "build-dependencies"] {
+                let Some(deps) = table.get(key).and_then(toml::Value::as_table) else {
+                    continue;
+                };
+                for (name, spec) in deps {
+                    let (spec, base) =
+                        if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+                            (inherited.and_then(|d| d.get(name)), &root)
+                        } else {
+                            (Some(spec), &dir)
+                        };
+                    if let Some(path) = spec
+                        .and_then(|d| d.get("path"))
+                        .and_then(toml::Value::as_str)
+                    {
+                        let path = base.join(path);
+                        paths.push(
+                            path.canonicalize()
+                                .map_err(|e| format!("{}: {e}", path.display()))?,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run(command: &mut Command, program: &Path) -> Result<(), String> {
@@ -795,7 +914,18 @@ fn env(name: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::vsys_target;
+    use super::{check_only, vsys_target};
+
+    #[test]
+    fn clippy_and_the_check_only_flag_skip_port_builds() {
+        let clippy = std::ffi::OsStr::new("[]");
+        assert!(check_only(Some(clippy), None));
+        assert!(check_only(Some(clippy), Some("0")));
+        assert!(check_only(None, Some("1")));
+        assert!(!check_only(None, None));
+        assert!(!check_only(None, Some("0")));
+        assert!(!check_only(None, Some("")));
+    }
 
     #[test]
     fn rust_targets_map_to_vsys_targets_by_arch_and_os() {
