@@ -218,6 +218,12 @@ fn front_passes_match_the_default_compiler() {
             "oversize_sugar.ves",
             "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\n// é\nfn main() -> i64 {\n    1 .+ 42\n}\n",
         ),
+        // `macro` in a comment only: no Forge macro declaration, so the
+        // driver reports the expansion's E0003 itself.
+        (
+            "oversize_sugar_macro_comment.ves",
+            "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\n// macro\nfn main() -> i64 {\n    1 .+ 42\n}\n",
+        ),
     ] {
         let path = scratch.join(name);
         std::fs::write(&path, oversize(head)).unwrap();
