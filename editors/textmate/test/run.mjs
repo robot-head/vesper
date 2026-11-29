@@ -50,6 +50,8 @@ const RULES = [
   ["lower", /[a-z_][A-Za-z0-9_]*/y],
   ["number", /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/y],
   ["number", /0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*/y],
+  ["string", /r(#*)"[\s\S]*?"\1/y],
+  ["string", /"""(?:\\[\s\S]|(?!""")[^\\])*"""/y],
   ["string", /"(?:[^"\\]|\\[\s\S])*"/y],
 ];
 
@@ -145,16 +147,32 @@ function scopes(src) {
   return out;
 }
 
-const literalProbe = '0b10_10 0O7_7 1_000.5_00e-0_3 "\\u0041\\x41\\u{41}"';
+const literalProbe = '0b10_10 0O7_7 1_000.5_00e-0_3 "\\u0041\\x41\\u{41}\\0\\q"';
 const probeScopes = scopes(literalProbe);
+const rawProbe = 'r"\\n" r##"\\n"#\n// still text"## let x = 0';
+const rawScopes = scopes(rawProbe);
+const afterRaw = rawProbe.indexOf(" let");
+for (let i = 0; i < afterRaw; i++) {
+  if (i === rawProbe.indexOf(" r") || rawProbe[i] === "\n") continue;
+  assert(rawScopes[i].includes("string.quoted.raw.vesper"), `raw string at ${i}`);
+  assert(!rawScopes[i].some((scope) => scope.includes("escape")), `raw escape at ${i}`);
+}
+assert(want["kw:decl"](rawScopes[afterRaw + 1]), "declaration after the raw string");
+const tripleProbe = '"""\n  // string "text"\\n\n  """ let x = 0';
+const tripleScopes = scopes(tripleProbe);
+for (let i = 0; i < tripleProbe.indexOf(" let"); i++) {
+  if (tripleProbe[i] !== "\n") assert(tripleScopes[i].includes("string.quoted.triple.vesper"));
+}
+assert(want["kw:decl"](tripleScopes[tripleProbe.indexOf("let")]), "declaration after the multiline string");
 for (const text of ["0b10_10", "0O7_7", "1_000.5_00e-0_3"]) {
   const start = literalProbe.indexOf(text);
   assert(probeScopes.slice(start, start + text.length).every(want.number), text);
 }
-assert(probeScopes[literalProbe.indexOf("\\u0041")].includes("constant.character.escape.vesper"));
-for (const escape of ["\\x41", "\\u{41}"]) {
-  assert(probeScopes[literalProbe.indexOf(escape)].includes("invalid.illegal.escape.vesper"), escape);
+for (const escape of ["\\x41", "\\u{41}", "\\0"]) {
+  assert(probeScopes[literalProbe.indexOf(escape)].includes("constant.character.escape.vesper"), escape);
 }
+assert(probeScopes[literalProbe.indexOf("\\q")].includes("invalid.illegal.escape.vesper"));
+assert(probeScopes[literalProbe.indexOf("\\u0041")].includes("invalid.illegal.escape.vesper"));
 
 // ---- run ----
 
