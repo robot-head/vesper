@@ -3117,6 +3117,22 @@ impl Checker<'_> {
                 // A literal or call receiver (`"a".concat(b)`).
                 t = self.receiver_type(base, env);
             }
+            if method == "to_bits"
+                && (crate::numeric::FloatKind::from_type(&t).is_some()
+                    || t == Type::Infer && Place::from_expr(base).is_none())
+            {
+                self.by_value_operands("to_bits", types, args, 0, &span);
+                let ty = self.expr(base, env, Usage::Own);
+                if let Some(kind) = crate::numeric::FloatKind::from_type(&ty) {
+                    return kind.bits_kind().ty();
+                }
+                self.error(
+                    "E0200",
+                    format!("'to_bits' requires a float, found {ty}"),
+                    span,
+                );
+                return Type::Infer;
+            }
             let name = format!("{}::{method}", t.name());
             if let Some(f) = self.world.functions.get(&name) {
                 return self.apply(f, types, args, Some(base), env, span, expected);
@@ -3347,6 +3363,12 @@ impl Checker<'_> {
                     .get(n)
                     .filter(|f| f.generics.is_empty())
                     .map(|f| f.result.clone())
+                    .or_else(|| {
+                        let (false, kind) = crate::numeric::float::bits_intrinsic(n)? else {
+                            return None;
+                        };
+                        Some(kind.ty())
+                    })
                     .unwrap_or(Type::Infer),
                 ExprKind::Field(base, method) => {
                     let base_ty = self.receiver_type(base, env);
@@ -4903,6 +4925,25 @@ impl Checker<'_> {
                     self.string_capacity = self.string_capacity.max(s.len());
                 }
                 let lt = if let Some(kind) = p.integer_kind {
+                    let out_of_range = match l {
+                        Literal::Int(n) if !kind.fits(*n) => Some(n.to_string()),
+                        Literal::WideInt(n) if kind != crate::numeric::IntegerKind::U128 => {
+                            Some(n.to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = out_of_range {
+                        self.error(
+                            "E0209",
+                            format!(
+                                "integer literal {n} is outside the range of {}",
+                                kind.name()
+                            ),
+                            p.span.clone(),
+                        );
+                    }
+                    kind.ty()
+                } else if let Some(kind) = p.float_kind {
                     kind.ty()
                 } else if matches!(l, Literal::Float(_))
                     && crate::numeric::FloatKind::from_type(ty)
@@ -5859,6 +5900,7 @@ fn matrix_covered(world: &World, rows: &[Vec<Pattern>], types: &[Type], depth: u
                     .iter()
                     .map(|_| Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Wild,
                         span: p.span.clone(),
                     })
