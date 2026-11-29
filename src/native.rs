@@ -1621,8 +1621,8 @@ pub struct BodyGate {
     /// every capability identity is a failure exit of the `fail_only`
     /// record. (`inout` scalar parameters pass, #2563.)
     pub instance: bool,
-    /// The graph the walk defines from has no fip reuse slots and no `Box`
-    /// drops. (The hook's own refusals come after the gate: sequence
+    /// The graph the walk defines from has no fip reuse slots and lists no
+    /// `Box` drop (a block's drop entry may be empty). (The hook's own refusals come after the gate: sequence
     /// drops and fused reads, #2653, and result homes or split locals.)
     pub graph: bool,
 }
@@ -2378,14 +2378,15 @@ pub(crate) fn local_symbol(i: usize, key: &str) -> String {
 /// module can land further apart than that, so cranelift-jit aborts on the
 /// call relocation (`compiled_blob.rs`: `diff >> 26` on AArch64,
 /// `i32::try_from` (`PosOverflow`) on x86-64, seen in
-/// `stage2_compiles_compiler_packages`). An arena keeps every function of
-/// the module within its reservation.
+/// `stage2_compiles_compiler_packages` and, on Windows MSVC,
+/// `vesper_rewritten_graphs_stay_on_rust`). An arena keeps every function
+/// of the module within its reservation.
 pub(crate) fn keep_code_near(builder: &mut JITBuilder) {
-    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(windows)))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(JIT_ARENA_BYTES) {
         builder.memory_provider(Box::new(arena));
     }
-    #[cfg(not(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(windows))))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = builder;
 }
 /// The reservation of [`keep_code_near`]: address space only (pages are
@@ -2393,6 +2394,12 @@ pub(crate) fn keep_code_near(builder: &mut JITBuilder) {
 /// byte of it reaches any other.
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(windows)))]
 const JIT_ARENA_BYTES: usize = 120 << 20;
+/// [`keep_code_near`]'s reservation on Windows, where the `region` crate
+/// commits the whole arena up front (`MEM_RESERVE | MEM_COMMIT`), so each
+/// live module charges all of it against the commit limit: smaller than
+/// elsewhere, and still far more than one JIT-run program's code and data.
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), windows))]
+const JIT_ARENA_BYTES: usize = 64 << 20;
 pub(crate) fn register_jit_runtime_symbols(builder: &mut JITBuilder, trace_host: bool) {
     builder.symbol("fmod", native_float_remainder as *const u8);
     builder.symbol("fmodf", float_math::native_float_remainder_f32 as *const u8);
@@ -4213,6 +4220,16 @@ impl<M: Module> Codegen<'_, '_, M> {
         // argument is a whole local, passed by its address (a scratch word
         // for a register; a `fail_only` callee's loans keep home slots,
         // #2614) and loaded back after the call.
+        // A struct or slice parameter borrowed `inout` (#2829) is lent the
+        // address of the caller's place: a local, or a struct field of one
+        // (`Codegen::address`); a slice only as a whole local.
+        let lent_type = |t: &Type| {
+            crate::seq::is_slice_type(t)
+                || (!crate::seq::is_seq_type(t)
+                    && !matches!(t, Type::Function { .. })
+                    && !contains_function(self.world, t)
+                    && Layout::of(self.world, t).is_ok_and(|l| l.aggregate()))
+        };
         for (a, p) in args.iter().zip(&source.params) {
             let whole_local = a.place.as_ref().is_some_and(|place| {
                 place.path.is_empty()
@@ -4221,9 +4238,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                             .is_ok_and(|l| !l.aggregate())
                     })
             });
+            let lent_place = a.place.as_ref().is_some_and(|place| {
+                locals.contains_key(&place.root)
+                    && (place.path.is_empty() || !crate::seq::is_slice_type(&p.ty))
+            });
             match (a.pass, p.pass) {
                 (Pass::In, Pass::In) => {}
                 (Pass::Inout, Pass::Inout) if whole_local => {}
+                (Pass::Inout, Pass::Inout) if lent_place && lent_type(&p.ty) => {}
                 _ => return None,
             }
         }
@@ -4258,15 +4280,24 @@ impl<M: Module> Codegen<'_, '_, M> {
         // (#2581): `aggregates::enum_shape`'s words, as many as its ABI
         // returns.
         let key = instance_key(callee, &vars);
-        let words_result =
-            aggregates::enum_shape(self.world, &crate::numeric::default_type(&f.result))
-                .is_some_and(|shape| {
-                    self.abi.of(&key).result_words == Some(shape.words.len() as u32)
-                });
+        let result_type = crate::numeric::default_type(&f.result);
+        let shape = aggregates::enum_shape(self.world, &result_type);
+        // A struct result the callee returns in registers (#2893): the
+        // caller stores the words to storage that needs no zeroing, as
+        // `call_function_into` does for `result_words`.
+        let buffer_result = !fails
+            && shape.is_none()
+            && self.abi.of(&key).result_words.is_some()
+            && !contains_function(self.world, &result_type)
+            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
+            && aggregates::plain_data(self.world, &result_type);
+        let words_result = buffer_result
+            || shape.is_some_and(|shape| {
+                self.abi.of(&key).result_words == Some(shape.words.len() as u32)
+            });
         // A struct or enum result written through the result pointer
         // (#2654): the caller passes storage that needs no zeroing on the
         // optimize path (`aggregates::plain_data`).
-        let result_type = crate::numeric::default_type(&f.result);
         let sret_result = !fails
             && self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
@@ -4293,6 +4324,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 scalar_type(&p.ty)
                     || in_aggregate(p)
                     || (p.pass == Pass::In && (handle_type(&p.ty) || view_type(&p.ty)))
+                    || (p.pass == Pass::Inout && lent_type(&p.ty))
             })
         {
             return None;
@@ -4364,11 +4396,13 @@ impl<M: Module> Codegen<'_, '_, M> {
                 .capabilities
                 .values()
                 .all(|identity| self.fail_record.is_some() && identity.starts_with(FAIL_EXIT));
+        // Drop elaboration keys a `Return` block's entry before it lists
+        // any drop, so an entry with no drops leaves the graph plain.
         let graph = body.fip_call_slots.is_empty()
             && body.fip_join_slots.is_empty()
-            && body.box_drops_before_inst.is_empty()
-            && body.box_drops_after_inst.is_empty()
-            && body.box_drops_before_term.is_empty();
+            && body.box_drops_before_inst.values().all(Vec::is_empty)
+            && body.box_drops_after_inst.values().all(Vec::is_empty)
+            && body.box_drops_before_term.values().all(Vec::is_empty);
         BodyGate { instance, graph }
     }
     /// Asks the `body` hook to emit `body` (`codegen_swap::body`) of a
@@ -4474,8 +4508,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                 &BTreeMap::new(),
             );
             for (id, home) in &homes {
-                if *home != aggregates::Home::Result || sret.is_none() {
+                if *home != aggregates::Home::Result {
                     return Ok(false);
+                }
+                // With no result pointer (a small enum returned as words,
+                // #2893) the walk builds such a value in fresh storage as if
+                // it had no home (`resolve_home`), so none is listed.
+                if sret.is_none() {
+                    continue;
                 }
                 let Some(index) = graph.values.keys().position(|v| v == id) else {
                     return Ok(false);
@@ -4629,7 +4669,8 @@ impl<M: Module> Codegen<'_, '_, M> {
     }
     /// Whether the body hook emits the drop slots of graph `f`
     /// (`fip::seq_drop_plan`, #2653): none, or one for each `ChunkSeq`
-    /// local of scalars that is not a parameter, in a hosted image (a
+    /// local of scalars that is not a borrowed parameter (a `sink` one's
+    /// variable holds it, #2909), in a hosted image (a
     /// freestanding one has no allocator to free into). The hook frees
     /// them as `seq_drop_free` does and refuses a graph whose uses of them
     /// it does not carry.
@@ -4645,7 +4686,11 @@ impl<M: Module> Codegen<'_, '_, M> {
             .locals
             .iter()
             .filter(|(name, ty)| {
-                crate::seq::is_seq_type(ty) && !f.params.iter().any(|p| &p.name == *name)
+                crate::seq::is_seq_type(ty)
+                    && !f
+                        .params
+                        .iter()
+                        .any(|p| &p.name == *name && p.pass != Pass::Sink)
             })
             .collect::<Vec<_>>();
         plan.len() == seqs.len()
