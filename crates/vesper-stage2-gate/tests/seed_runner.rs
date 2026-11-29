@@ -123,6 +123,10 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 .and_then(|file| file.to_str());
             let result = build(&a, &dir, &format!("corpus-{tag}"), &src);
             let region_error = match region_fixture {
+                Some("reject_cross_region.ves") => Some("E0792: this box belongs to region@"),
+                Some("reject_escape_struct.ves") => {
+                    Some("E0791: a reference into region 'r' escapes its block as")
+                }
                 Some("reject_signature.ves") => Some(
                     "E0797: the first argument of RegionBox must name a region capability in scope, found r",
                 ),
@@ -170,6 +174,26 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 diffs.push(format!("{name}: wasmtime {expected:?}, vwasm {got:?}"));
             }
         }
+        // A diagnostic found in a callee must survive until the result is
+        // rendered, even when the checker normally rewinds its scratch heap.
+        let wrong_capability = "
+            fn get(in box: RegionBox[a, i64]) -> i64 eff [a: Region, b: Region] {
+                b.get(box)
+            }
+            fn main() -> i64 {
+                region a {
+                    region b {
+                        get(a.box(1))
+                    }
+                }
+            }
+        ";
+        let error = build(&a, &dir, "region-brands", wrong_capability)
+            .expect_err("a callee cannot read a box through a different region");
+        assert!(
+            error.contains("E0792: this box belongs to region of get"),
+            "{error}"
+        );
         eprintln!(
             "vwasm differential: {compared} runs compared ({traps} traps), {fuel_skips} over the fuel limit, {imports} with other imports, {refused} not built by stage A, {} differ",
             diffs.len()

@@ -5,7 +5,7 @@ use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, vars_new};
 use @vesper/check-data::util::{add, push_decimal, u8_at, w};
 use @vesper/check-data::world::{Known};
-use @vesper/check-regions-seqs::regions::{is_handle_name, normalize, validate_type};
+use @vesper/check-regions-seqs::regions::{is_handle_name, normalize, region_display, validate_type};
 use self::collect::{CollectedProgram, FnInfo};
 
 const REGION_OPERATIONS: u64 = 8;
@@ -38,7 +38,7 @@ fn builtin(in program: CollectedProgram) -> bool {
 }
 
 // Whether validation can report a Region type error anywhere in this type.
-fn has_region(in types: Types, known: Known, ty: u32) -> bool {
+pub fn has_region(in types: Types, known: Known, ty: u32) -> bool {
     let node = types.node(ty);
     if node.kind == TyKind::Named
         && (is_handle_name(known, node.name) || (node.name == known.tiled_seq && node.n == 2))
@@ -108,6 +108,15 @@ fn valid_region_type(
     }
 }
 
+pub fn function_region_name(inout names: Names, function: u32, index: u64) -> u32 {
+    let mut key = ChunkSeq::new[u8]();
+    key.extend(in "$fncap:".as_bytes());
+    names.write(function, inout key);
+    key.push(COLON);
+    push_decimal(inout key, index);
+    names.intern(in key.as_slice())
+}
+
 fn check_type(
     inout program: CollectedProgram,
     f: FnInfo,
@@ -126,12 +135,8 @@ fn check_type(
         let effect = program.types.effect_at(add(w(effects.a), i));
         if effect.label != 0 && effect.name == known.region {
             let source = wrapping_sub(effect.label, 1);
-            let mut key = ChunkSeq::new[u8]();
-            key.extend(in "$fncap:".as_bytes());
-            program.names.write(f.name, inout key);
-            key.push(COLON);
-            push_decimal(inout key, i);
-            labels.set(source, program.names.intern(in key.as_slice()));
+            let cap = function_region_name(inout program.names, f.name, i);
+            labels.set(source, cap);
         }
     }
     let normalized = normalize(inout program.types, known, ty, in labels);
@@ -183,5 +188,66 @@ pub fn check_region_signatures(inout program: CollectedProgram, inout out: Chunk
         out.extend(in ")\n".as_bytes());
         write_range(inout out, in diags, row.help_a, row.end);
         out.push(10);
+    }
+}
+
+pub copy enum RegionProblem {
+    BoxRegion,
+    WatermarkRegion,
+    Escape,
+}
+
+pub copy struct RegionFault {
+    problem: RegionProblem,
+    // Operation name for access, or the source capability name for escape.
+    name: u32,
+    ty: u32,
+    start: u64,
+    stop: u64,
+}
+
+pub fn write_region_fault(
+    in types: Types,
+    in names: Names,
+    known: Known,
+    fault: RegionFault,
+    inout out: ChunkSeq[u8]
+) {
+    match fault.problem {
+        RegionProblem::BoxRegion => {
+            out.extend(in "E0792: this box belongs to ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
+            out.extend(in ", not to the region whose capability performs '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "'".as_bytes());
+        },
+        RegionProblem::WatermarkRegion => {
+            out.extend(in "E0792: this watermark belongs to ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
+            out.extend(in ", not to the region performing '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "'".as_bytes());
+        },
+        RegionProblem::Escape => {
+            out.extend(in "E0791: a reference into region '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "' escapes its block as ".as_bytes());
+            region_display(in types, in names, known, fault.ty, inout out);
+        },
+    }
+    out.extend(in " (bytes ".as_bytes());
+    push_decimal(inout out, fault.start);
+    out.extend(in "..".as_bytes());
+    push_decimal(inout out, fault.stop);
+    out.extend(in ")\n".as_bytes());
+    match fault.problem {
+        RegionProblem::BoxRegion => out.extend(
+            in "access a box through the capability of the region that allocated it\n".as_bytes()
+        ),
+        RegionProblem::WatermarkRegion => {},
+        RegionProblem::Escape => out.extend(
+            in "[T-RegionScope] requires r not to occur in the block's result type; copy the payload out with get or take\n"
+                .as_bytes()
+        ),
     }
 }
