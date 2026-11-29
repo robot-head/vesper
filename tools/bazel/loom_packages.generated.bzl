@@ -102,6 +102,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-preludes",
     "packages/vesper-proof-audit",
     "packages/vesper-run",
+    "packages/vesper-schema-codegen",
+    "packages/vesper-schema-manifest",
     "packages/vesper-stage2",
     "packages/vesper-stage2-native",
     "packages/vesper-std/arena",

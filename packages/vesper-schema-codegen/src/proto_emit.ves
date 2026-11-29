@@ -1,0 +1,91 @@
+use self::proto_message::{parse_message};
+
+// Return a primitive Vesper type only for wire scalars supported by this
+// emitter. Strings and bytes remain unsupported here.
+fn scalar_type(in spelling: Slice[u8]) -> Option[String] {
+    if spelling.eq(in "int32".as_bytes())
+        || spelling.eq(in "sint32".as_bytes())
+        || spelling.eq(in "sfixed32".as_bytes())
+    {
+        Option::Some("i32")
+    } else if spelling.eq(in "int64".as_bytes())
+        || spelling.eq(in "sint64".as_bytes())
+        || spelling.eq(in "sfixed64".as_bytes())
+    {
+        Option::Some("i64")
+    } else if spelling.eq(in "uint32".as_bytes()) || spelling.eq(in "fixed32".as_bytes()) {
+        Option::Some("u32")
+    } else if spelling.eq(in "uint64".as_bytes()) || spelling.eq(in "fixed64".as_bytes()) {
+        Option::Some("u64")
+    } else if spelling.eq(in "float".as_bytes()) {
+        Option::Some("f32")
+    } else if spelling.eq(in "double".as_bytes()) {
+        Option::Some("f64")
+    } else if spelling.eq(in "bool".as_bytes()) {
+        Option::Some("bool")
+    } else {
+        Option::None
+    }
+}
+
+// A namespace prefix keeps Protobuf names from becoming Vesper keywords.
+// This returns a declaration only, not a wire codec or a WASI component.
+pub fn emit_message(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "pub copy struct Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in " {\n".as_bytes());
+    for field in message.fields.as_slice() {
+        if field.repeated {
+            return Option::None;
+        }
+        let ty = match scalar_type(in source[field.type_start..field.type_end]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        output.extend(in "    pub pb_".as_bytes());
+        output.extend(in source[field.name_start..field.name_end]);
+        output.extend(in ": Option[".as_bytes());
+        output.extend(in ty.as_bytes());
+        output.extend(in "],\n".as_bytes());
+    }
+    output.extend(in "}\n".as_bytes());
+    Option::Some(output)
+}
+
+test {
+    fn test_singular_emitter_rejects_repeated() -> bool {
+        let source = "message M { repeated uint64 items = 1; }";
+        emit_message(in source.as_bytes()) == Option::None
+    }
+
+    fn test_emits_presence_and_safe_names() -> bool {
+        let source = "message Payment { int64 amount = 1; bool match = 2; }";
+        let expected = "pub copy struct ProtoPayment {\n    pub pb_amount: Option[i64],\n    pub pb_match: Option[bool],\n}\n";
+        match emit_message(in source.as_bytes()) {
+            Option::Some(output) => output.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_rejects_unimplemented_types() -> bool {
+        let source = "message Payment { string id = 1; }";
+        match emit_message(in source.as_bytes()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_float_and_integer_types() -> bool {
+        let source = "message Sample { float f = 1; double d = 2; sint32 x = 3; fixed64 y = 4; }";
+        let expected = "pub copy struct ProtoSample {\n    pub pb_f: Option[f32],\n    pub pb_d: Option[f64],\n    pub pb_x: Option[i32],\n    pub pb_y: Option[u64],\n}\n";
+        match emit_message(in source.as_bytes()) {
+            Option::Some(output) => output.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+}
