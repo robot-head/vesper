@@ -201,11 +201,14 @@ fn put_str(inout out: ChunkSeq[u8], in bytes: Slice[u8]) {
     out.extend(in bytes);
 }
 
-fn failure(in message: Slice[u8]) -> ChunkSeq[u8] {
-    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push64(inout out, FAILED);
-    put_str(inout out, in message);
-    out
+fn failure(sink message: ChunkSeq[u8]) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) {
+    (false, message, ChunkSeq::new[u8]())
+}
+
+fn malformed() -> (bool, ChunkSeq[u8], ChunkSeq[u8]) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in MALFORMED.as_bytes());
+    failure(message)
 }
 
 pub fn at64(in s: ChunkSeq[u64], i: u64) -> u64 {
@@ -902,36 +905,88 @@ fn push_dec(inout out: ChunkSeq[u8], value: u64) {
 
 // The library object of one request (see the top of this file).
 pub fn library_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, false, PHASE_ALL, in NO_WALK.as_bytes(), in NO_WALK.as_bytes())
+    serialized_object(in req, false)
 }
 
-// `library_object`'s answer to `req` read back: whether it built the
-// object, and the object or the error text (empty for an answer too
-// short to hold one).
+// Return the object or the error directly to the callers that only write
+// the bytes, avoiding a copy into and out of the serialized result.
 pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
-    let answer = library_object(in req);
-    let status = answer.as_slice().try_read_u64_le(0).unwrap_or(FAILED);
-    let len = answer.as_slice().try_read_u64_le(WORD_BYTES).unwrap_or(0);
-    let start = wrapping_add(WORD_BYTES, WORD_BYTES);
-    let end = wrapping_add(start, len);
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if end < start || end > answer.len() {
-        return (false, text);
-    }
-    text.extend(in answer[start..end]);
-    (status == OK, text)
+    let (ok, bytes, _) = object_of(
+        in req,
+        false,
+        false,
+        true,
+        PHASE_ALL,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes()
+    );
+    (ok, bytes)
 }
 
-// An executable's object (slice 4e, #2752), as `vesper build` compiles
-// one (`object_with_options`, `compile_entry` with an object entry): the
-// request is a library request whose one export is the entry under the
-// symbol `main`, whose calls input's first task is the entry (no library
-// flag), and which ends after the calls input. Every instance is defined
-// as for a library, the entry exported and the rest local; there are no
-// 128-bit entries or v2 glue. The C runtime's `main` is the entry, which
-// the host links with `cc <object> -o <path> -lm`.
 pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, true, PHASE_ALL, in NO_WALK.as_bytes(), in NO_WALK.as_bytes())
+    serialized_object(in req, true)
+}
+
+pub fn executable_object_bytes(
+    in req: Slice[u8],
+    split_sections: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[Cranelift]] {
+    let (ok, bytes, _) = object_of(
+        in req,
+        true,
+        false,
+        split_sections,
+        PHASE_ALL,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes()
+    );
+    if ok {
+        Option::Some(bytes)
+    } else {
+        Option::None
+    }
+}
+
+fn serialized_object(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let (ok, bytes, clif) = object_of(
+        in req,
+        executable,
+        true,
+        !executable,
+        PHASE_ALL,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes()
+    );
+    serialized(ok, in bytes, in clif)
+}
+
+// `OK`, the object and its CLIF, or `FAILED` and the error.
+fn serialized(ok: bool, in bytes: ChunkSeq[u8], in clif: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut out = ChunkSeq::new[u8]();
+    push64(inout out, if ok { OK } else { FAILED });
+    put_str(inout out, in bytes.as_slice());
+    if ok {
+        put_str(inout out, in clif.as_slice());
+    }
+    out
+}
+
+// A phase's answer: `object_of` answers a phase's file already
+// serialized, or its error.
+fn phase_answer(ok: bool, sink bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    if ok {
+        bytes
+    } else {
+        failed(in bytes.as_slice())
+    }
+}
+
+// `FAILED` and `message`.
+fn failed(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push64(inout out, FAILED);
+    put_str(inout out, in message);
+    out
 }
 
 // `executable_object` in several runs, each with all of Stage 2's 4 GiB
@@ -948,7 +1003,16 @@ pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]]
 // (`library_walk_calls_input_rest`'s `rest`), one for the optimize flag,
 // then the calls input the segment ended with.
 pub fn executable_walk(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, true, PHASE_WALK, in NO_WALK.as_bytes(), in NO_WALK.as_bytes())
+    let (ok, bytes, _) = object_of(
+        in req,
+        true,
+        false,
+        false,
+        PHASE_WALK,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes()
+    );
+    phase_answer(ok, bytes)
 }
 
 // The inliner in three runs (@vesper/library-ir `library_inline_input`,
@@ -957,15 +1021,16 @@ pub fn executable_walk(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
 // them applied. Each answers `OK` and its file, or `FAILED` and the error.
 pub fn executable_inline_input(in walk: Slice[u8]) -> ChunkSeq[u8] {
     if walk.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
-        return failure(in MALFORMED_WALK.as_bytes());
+        return failed(in MALFORMED_WALK.as_bytes());
     }
     let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
     let from = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
     let to = walk.len();
     let input = library_inline_input(in walk[from..to], optimize);
-    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
-        wrapping_add(input.len(), wrapping_mul(WORD_BYTES, ANSWER_HEADER_WORDS))
-    );
+    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_add(
+        input.len(),
+        wrapping_mul(WORD_BYTES, ANSWER_HEADER_WORDS)
+    ));
     push64(inout out, OK);
     put_str(inout out, in input.as_slice());
     out
@@ -973,9 +1038,10 @@ pub fn executable_inline_input(in walk: Slice[u8]) -> ChunkSeq[u8] {
 
 pub fn executable_inline_words(in inliner_input: Slice[u8]) -> ChunkSeq[u8] {
     let words = library_inline_words(in inliner_input);
-    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
-        wrapping_add(words.len(), wrapping_mul(WORD_BYTES, ANSWER_HEADER_WORDS))
-    );
+    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_add(
+        words.len(),
+        wrapping_mul(WORD_BYTES, ANSWER_HEADER_WORDS)
+    ));
     push64(inout out, OK);
     put_str(inout out, in words.as_slice());
     out
@@ -983,7 +1049,7 @@ pub fn executable_inline_words(in inliner_input: Slice[u8]) -> ChunkSeq[u8] {
 
 pub fn executable_inline_apply(in walk: Slice[u8], in words: Slice[u8]) -> ChunkSeq[u8] {
     if walk.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
-        return failure(in MALFORMED_WALK.as_bytes());
+        return failed(in MALFORMED_WALK.as_bytes());
     }
     let rest = walk.try_read_u64_le(0).unwrap_or(0);
     let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
@@ -1005,7 +1071,7 @@ pub fn executable_walk_hoist(in walk: Slice[u8]) -> ChunkSeq[u8] {
 
 fn executable_walk_more(in walk: Slice[u8], segment: u64) -> ChunkSeq[u8] {
     if walk.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
-        return failure(in MALFORMED_WALK.as_bytes());
+        return failed(in MALFORMED_WALK.as_bytes());
     }
     let rest = walk.try_read_u64_le(0).unwrap_or(0);
     let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
@@ -1023,7 +1089,8 @@ pub fn executable_object_walked(
     in walk: Slice[u8],
     in main: Slice[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, true, PHASE_DEFINE, in walk, in main)
+    let (ok, bytes, clif) = object_of(in req, true, true, false, PHASE_DEFINE, in walk, in main);
+    serialized(ok, in bytes, in clif)
 }
 
 // The body plans' heaviest step in runs of its own (#2931): from the
@@ -1037,25 +1104,32 @@ pub fn executable_facts(
     in req: Slice[u8],
     in walk: Slice[u8]
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    object_of(in req, true, PHASE_FACTS, in walk, in NO_WALK.as_bytes())
+    let (ok, bytes, _) = object_of(
+        in req,
+        true,
+        false,
+        false,
+        PHASE_FACTS,
+        in walk,
+        in NO_WALK.as_bytes()
+    );
+    phase_answer(ok, bytes)
 }
 
 pub fn executable_main(in facts: Slice[u8]) -> ChunkSeq[u8] {
     let main = main_file(in facts);
     if main.len() == 0 {
-        return failure(in MALFORMED_FACTS.as_bytes());
+        return failed(in MALFORMED_FACTS.as_bytes());
     }
     main_answer(in main)
 }
 
 // `OK` and `file`; an empty file is the one-word `MAIN_NONE` file.
 fn main_answer(in file: ChunkSeq[u8]) -> ChunkSeq[u8] {
-    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
-        wrapping_add(
-            wrapping_add(file.len(), WORD_BYTES),
-            wrapping_mul(WORD_BYTES, ANSWER_HEADER_WORDS)
-        )
-    );
+    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_add(
+        wrapping_add(file.len(), WORD_BYTES),
+        wrapping_mul(WORD_BYTES, ANSWER_HEADER_WORDS)
+    ));
     push64(inout out, OK);
     if file.len() == 0 {
         push64(inout out, WORD_BYTES);
@@ -1079,9 +1153,10 @@ const WALK_HEADER_WORDS: u64 = 4;
 
 // `OK` and the walk file of `walk`.
 fn walk_answer(rest: u64, optimize: bool, in walk: Slice[u8]) -> ChunkSeq[u8] {
-    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
-        wrapping_add(walk.len(), wrapping_mul(WORD_BYTES, WALK_HEADER_WORDS))
-    );
+    let mut out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_add(
+        walk.len(),
+        wrapping_mul(WORD_BYTES, WALK_HEADER_WORDS)
+    ));
     push64(inout out, OK);
     push64(inout out, wrapping_add(walk.len(), wrapping_mul(WORD_BYTES, WALK_FILE_WORDS)));
     push64(inout out, rest);
@@ -1092,10 +1167,15 @@ fn walk_answer(rest: u64, optimize: bool, in walk: Slice[u8]) -> ChunkSeq[u8] {
 
 // The library IR pipeline's refusal.
 fn walk_failure(status: u64) -> ChunkSeq[u8] {
+    let message = walk_error(status);
+    failed(in message.as_slice())
+}
+
+fn walk_error(status: u64) -> ChunkSeq[u8] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in NO_WALK_PROGRAM.as_bytes());
     push_dec(inout message, status);
-    failure(in message.as_slice())
+    message
 }
 
 // `object_of`'s phases: everything, the library IR pipeline alone, or the
@@ -1246,27 +1326,36 @@ fn dup_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
     out
 }
 
+const SKIP_DEFINITION_READBACK: Str = ";vesper_definition_readback=false";
+const SPLIT_FUNCTION_SECTIONS: Str = ";vesper_function_sections=true";
+
 fn object_of(
     in req: Slice[u8],
     executable: bool,
+    read_clif: bool,
+    split_sections: bool,
     phase: u64,
     in walk_in: Slice[u8],
     in main_in: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
-    let flags = r.bytes(in req);
+    let mut flags = r.bytes(in req);
+    flags.extend(in SKIP_DEFINITION_READBACK.as_bytes());
+    if split_sections {
+        flags.extend(in SPLIT_FUNCTION_SECTIONS.as_bytes());
+    }
     let name = r.bytes(in req);
-    let keep = r.word(in req) == SET;
+    let keep = r.word(in req) == SET && read_clif;
     let locations = r.word(in req);
     if r.bad {
-        return failure(in MALFORMED.as_bytes());
+        return malformed();
     }
     let mut m = match module_new(in triple.as_slice(), in flags.as_slice(), in name.as_slice()) {
         Option::Some(m) => m,
         Option::None => {
             let message = new_error_text();
-            return failure(in message.as_slice());
+            return failure(message);
         }
     };
     module_keep_clif(inout m, keep);
@@ -1282,7 +1371,7 @@ fn object_of(
     let (calls_start, calls_end) = r.span(in req);
     if r.bad {
         module_free(m);
-        return failure(in MALFORMED.as_bytes());
+        return malformed();
     }
     let declare_from = stage2_heap_mark();
     let mut d = declared_new();
@@ -1293,7 +1382,7 @@ fn object_of(
     };
     if declare_err.len() != 0 {
         module_free(m);
-        return failure(in declare_err.as_slice());
+        return failure(declare_err);
     }
     // The declarations' own read of the program is dead now, and a
     // compiler-sized program's is more than a GiB (#2931).
@@ -1301,7 +1390,9 @@ fn object_of(
     if phase == PHASE_DEFINE || phase == PHASE_FACTS {
         if walk_in.len() < wrapping_mul(WALK_FILE_WORDS, WORD_BYTES) {
             module_free(m);
-            return failure(in MALFORMED_WALK.as_bytes());
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in MALFORMED_WALK.as_bytes());
+            return failure(message);
         }
         let rest_in = walk_in.try_read_u64_le(0).unwrap_or(0);
         let walk_start = wrapping_mul(WALK_FILE_WORDS, WORD_BYTES);
@@ -1333,9 +1424,9 @@ fn object_of(
                 facts: answer
             } = all;
             if answer.len() == 0 {
-                return main_answer(in answer);
+                return (true, main_answer(in answer), ChunkSeq::new[u8]());
             }
-            return answer;
+            return (true, answer, ChunkSeq::new[u8]());
         }
         return define_walked(
             sink m,
@@ -1349,6 +1440,7 @@ fn object_of(
             rest_in,
             locations,
             executable,
+            keep,
             in main_in
         );
     }
@@ -1360,9 +1452,9 @@ fn object_of(
             Walk::Optimize
         );
         if status != IrStatus::Ok {
-            return walk_failure(status);
+            return failure(walk_error(status));
         }
-        return walk_answer(rest, d.optimize, in walk.as_slice());
+        return (true, walk_answer(rest, d.optimize, in walk.as_slice()), ChunkSeq::new[u8]());
     }
     let (status, walk, rest) = library_walk_calls_input_rest(
         in req[calls_start..calls_end],
@@ -1370,7 +1462,7 @@ fn object_of(
     );
     if status != IrStatus::Ok {
         module_free(m);
-        return walk_failure(status);
+        return failure(walk_error(status));
     }
     define_walked(
         sink m,
@@ -1384,13 +1476,15 @@ fn object_of(
         rest,
         locations,
         executable,
+        keep,
         in NO_WALK.as_bytes()
     )
 }
 
 // `object_of` after the library IR pipeline: the body plans, the
 // definitions and the object, from the walked program `walk` (`rest`:
-// where the request's calls input has its foreign-call facts).
+// where the request's calls input has its foreign-call facts; `keep`:
+// whether to answer the CLIF too).
 fn define_walked(
     sink m: Module,
     in req: Slice[u8],
@@ -1403,8 +1497,9 @@ fn define_walked(
     rest: u64,
     locations: u64,
     executable: bool,
+    keep: bool,
     in main: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let from = if rest > calls.len() {
         calls.len()
     } else {
@@ -1443,7 +1538,7 @@ fn define_walked(
             if !executable {
                 free_pending(pending);
                 module_free(m);
-                return failure(in err.as_slice());
+                return failure(err);
             }
             if refused == 0 {
                 first_err = err;
@@ -1459,12 +1554,12 @@ fn define_walked(
         first_err.extend(in REFUSED_OF.as_bytes());
         push_dec(inout first_err, count);
         first_err.extend(in REFUSED_TAIL.as_bytes());
-        return failure(in first_err.as_slice());
+        return failure(first_err);
     }
     let err = define_pending(inout m, pending, in pending_at, in d);
     if err.len() != 0 {
         module_free(m);
-        return failure(in err.as_slice());
+        return failure(err);
     }
     if !executable {
         // `compile_exports` after the walk: the 128-bit export entries, then
@@ -1472,27 +1567,24 @@ fn define_walked(
         let err = self::exports::define_wide_entries(inout m, in req, inout r, in d, in exports);
         if err.len() != 0 {
             module_free(m);
-            return failure(in err.as_slice());
+            return failure(err);
         }
         let err = self::exports::define_v2_glue(inout m, in req, inout r);
         if err.len() != 0 {
             module_free(m);
-            return failure(in err.as_slice());
+            return failure(err);
         }
     }
-    let clif = module_clif(in m);
+    let clif = if keep {
+        module_clif(in m)
+    } else {
+        ChunkSeq::new[u8]()
+    };
     match module_finish(m) {
-        Option::Some(product) => {
-            let object = object_bytes(product);
-            let mut out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            push64(inout out, OK);
-            put_str(inout out, in object.as_slice());
-            put_str(inout out, in clif.as_slice());
-            out
-        }
+        Option::Some(product) => (true, object_bytes(product), clif),
         Option::None => {
             let message = new_error_text();
-            failure(in message.as_slice())
+            failure(message)
         }
     }
 }
