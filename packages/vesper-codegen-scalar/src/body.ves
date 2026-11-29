@@ -53,11 +53,11 @@ use super::blocks::{layout};
 use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE, WHY_LAYOUT,
     WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE, WHY_TEMPORARIES,
-    WHY_TERMINATOR, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS, DROP_SINK_PARAM, DROP_FAILS,
-    DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS, DROP_ARM_PATTERN,
-    TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK,
-    SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT,
-    SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT, seq_label_code
+    WHY_TERMINATOR, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS, DROP_FAILS, DROP_INST, DROP_WRITE,
+    DROP_READ_PATH, DROP_BIND, DROP_ARM_BINDS, DROP_ARM_PATTERN, TEMP_NO_VALUE, TEMP_AT_ENTRY,
+    TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER,
+    SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT,
+    SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
 use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -173,6 +173,11 @@ pub const INST_EXIT_SRET: u64 = 124;
 // An early `return` of a small enum's words in registers
 // (`TERM_RETURN_WORDS`'s): the number of words, then each word's register.
 pub const INST_EXIT_WORDS: u64 = 125;
+// An early `return` of a small enum result kept in memory by a function
+// that returns its words in registers (#2893, `exit_to` with a scalar
+// target): the word count, then each field word's offset after the tag
+// (`Codegen::enum_words`).
+pub const INST_EXIT_MEMORY: u64 = 126;
 // `INST_SEQ`'s forms: a header word loaded at an offset (`Str::len`,
 // `Slice::len`); the operand itself (`as_str`); a byte view of a string
 // (`as_bytes`); a checked byte (`byte_at`); a checked slice element
@@ -251,6 +256,27 @@ const SEQ_CHUNK_TRY_GET_WORDS: u64 = 45;
 // Added to a get or `try_get` form whose read `bounds_hoist` proved in
 // bounds (`Hoisted(..)`): the same access with no bounds check.
 const SEQ_HOISTED: u64 = 100;
+// A fixed-width integer read of a byte sequence (`SeqOp::Wide`,
+// `read_u64_le` and kin, #2653): the form, whether the receiver is a
+// `ChunkSeq`, the width in bytes, whether big-endian and whether total,
+// then the `Option` words (`body_option`) or the raise of a checked read.
+const SEQ_WIDE: u64 = 46;
+// The label @vesper/place-ir-lower gives a `SeqOp::Wide`
+// (`Wide(Wide { bytes: B, big: G, write: W, total: T })`), and a
+// hoisted one's prefix.
+const WIDE_PREFIX: Str = "Wide(Wide { bytes: ";
+const HOISTED_PREFIX: Str = "Hoisted(";
+const HOISTED_WIDE_PREFIX: Str = "Hoisted(Wide(";
+// `seq::Wide`'s widths in bytes.
+const WIDE_HALF: u64 = 2;
+const WIDE_QUARTER: u64 = 4;
+const WIDE_WORD: u64 = 8;
+// A read's flag bits, and the reads `body_seq` matches: each width with
+// each flag combination.
+const WIDE_BIG: u64 = 1;
+const WIDE_TOTAL: u64 = 2;
+const WIDE_FLAGS: u64 = 4;
+const WIDE_FORMS: u64 = 12;
 // The plan's runtime word: the body grows a sequence, or reads the
 // shared empty header (whose JIT address only the walk knows).
 const RUNTIME_GROWS: u64 = 1;
@@ -1095,12 +1121,14 @@ impl Gen {
                     // graph raises to the handler in scope; `body`
                     // refuses it.
                     h.captures = inc(h.captures);
-                } else if eff.label == 0
-                    && eff.n == 0
+                } else if eff.n == 0
                     && self.ctx.names.has_prefix(eff_name, in FOREIGN_EFFECT_PREFIX.as_bytes())
                 {
                     // A foreign library's `Ffi[Lib]` (#2751): passive for the
                     // frame, its operations direct calls (`INST_FOREIGN`).
+                    // A handler's graph sees it under the function's
+                    // capability label (`$fncap:f:i`, the checker's
+                    // `handler_effects`), which changes nothing here.
                 } else if eff_name != ops_s.const_time
                     && eff_name != ops_s.realtime
                     && eff_name != ops_s.det_float
@@ -2916,7 +2944,20 @@ impl Gen {
             // register.
             let returned = self.enums.returns(self.fi);
             let kept = self.body_words(in h, v);
-            if returned != 0 || kept != 0 {
+            if returned != 0 && kept == 0 {
+                let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if d != 0
+                    || self.body_lane(vty) != LANE_PRODUCT
+                    || self.body_fused_at(v) != NONE64
+                    || !self.body_enum_shape(h.result, inout offsets)
+                    || inc(offsets.len()) != returned
+                {
+                    return false;
+                }
+                kind = INST_EXIT_MEMORY;
+                extra.push(returned);
+                extra.extend(in offsets.as_slice());
+            } else if returned != 0 || kept != 0 {
                 if kept != returned || self.body_fused_at(v) != NONE64 {
                     return false;
                 }
@@ -3347,6 +3388,7 @@ impl Gen {
             && kind != INST_SEQ
             && kind != INST_EXIT_SRET
             && kind != INST_EXIT_WORDS
+            && kind != INST_EXIT_MEMORY
         {
             if self.body_lane(i.ty) == LANE_PRODUCT
                 && kind != INST_READ
@@ -3488,6 +3530,38 @@ impl Gen {
         let slice = node.kind == TyKind::Named && node.n == 1 && node.name == k.slice;
         let chunk = node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq;
         let ops_s = self.ops;
+        let wide = self.ctx.names.has_prefix(label, in WIDE_PREFIX.as_bytes())
+            || self.ctx.names.has_prefix(label, in HOISTED_WIDE_PREFIX.as_bytes());
+        if wide && n == 2 && (slice || chunk) {
+            for bits in 0..WIDE_FORMS {
+                let width = if bits < WIDE_FLAGS {
+                    WIDE_HALF
+                } else if bits < wrapping_mul(WIDE_FLAGS, 2) {
+                    WIDE_QUARTER
+                } else {
+                    WIDE_WORD
+                };
+                let flags = bits % WIDE_FLAGS;
+                let big = (flags & WIDE_BIG) != 0;
+                let total = (flags & WIDE_TOTAL) != 0;
+                for hoisted_read in 0..2 {
+                    let hoisted = hoisted_read == 1;
+                    if self.body_wide_label(label, width, big, total, hoisted) {
+                        return self.body_seq_wide(
+                            in h,
+                            i,
+                            kept,
+                            chunk,
+                            width,
+                            big,
+                            total,
+                            hoisted,
+                            inout extra
+                        );
+                    }
+                }
+            }
+        }
         // A read `bounds_hoist` proved in bounds (`Hoisted(TryGet)`,
         // `Hoisted(Get)`): its access's form plus `SEQ_HOISTED`, with no
         // bounds check (#2653).
@@ -3698,6 +3772,86 @@ impl Gen {
             return self.body_option(in h, i, self.ctx.types.node(elem).name, inout extra);
         }
         false
+    }
+
+    // Whether `label` spells the read `Wide(Wide { bytes: width, big,
+    // write: false, total })`, inside `Hoisted(..)` when `hoisted`.
+    fn body_wide_label(
+        in self,
+        label: u32,
+        width: u64,
+        big: bool,
+        total: bool,
+        hoisted: bool
+    ) -> bool {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if hoisted {
+            text.extend(in HOISTED_PREFIX.as_bytes());
+        }
+        text.extend(in WIDE_PREFIX.as_bytes());
+        if width == WIDE_HALF {
+            text.extend(in "2".as_bytes());
+        } else if width == WIDE_QUARTER {
+            text.extend(in "4".as_bytes());
+        } else {
+            text.extend(in "8".as_bytes());
+        }
+        if big {
+            text.extend(in ", big: true".as_bytes());
+        } else {
+            text.extend(in ", big: false".as_bytes());
+        }
+        if total {
+            text.extend(in ", write: false, total: true })".as_bytes());
+        } else {
+            text.extend(in ", write: false, total: false })".as_bytes());
+        }
+        if hoisted {
+            text.extend(in ")".as_bytes());
+        }
+        self.ctx.names.spells(label, in text.as_slice())
+    }
+
+    // `byte_seq_op`'s fixed-width read (#2653): `SEQ_WIDE` (plus
+    // `SEQ_HOISTED` when its bounds are proved), its receiver kind, width,
+    // byte order and totality, then a total read's `Option` words or a
+    // checked read's raise.
+    fn body_seq_wide(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        kept: u64,
+        chunk: bool,
+        width: u64,
+        big: bool,
+        total: bool,
+        hoisted: bool,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        if !total && kept != 0 {
+            return false;
+        }
+        extra.push(add(if hoisted { SEQ_HOISTED } else { 0 }, SEQ_WIDE));
+        extra.push(if chunk { 1 } else { 0 });
+        extra.push(width);
+        extra.push(if big { 1 } else { 0 });
+        extra.push(if total { 1 } else { 0 });
+        let k = self.ctx.world.k;
+        if total {
+            let int = if width == WIDE_HALF {
+                k.u16_
+            } else if width == WIDE_QUARTER {
+                k.u32_
+            } else {
+                k.u64_
+            };
+            return self.body_option(in h, i, int, inout extra);
+        }
+        if hoisted {
+            return true;
+        }
+        let ops_s = self.ops;
+        self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
     }
 
     // An `Op::Seq` refusal's detail (refusals.ves `SEQ_WHY_*`): its
@@ -4250,16 +4404,15 @@ impl Gen {
             if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
                 return self.drop_refused(DROP_ELEMENTS);
             }
-            let mut param = false;
+            // A `sink` parameter is a slot too: its variable holds the
+            // parameter, which a move out leaves empty.
+            let mut borrowed = false;
             for j in 0..h.params.len() {
-                if u64_at(in h.params, j) == name {
-                    param = true;
-                    if u64_at(in h.ppass, j) == PASS_SINK {
-                        return self.drop_refused(DROP_SINK_PARAM);
-                    }
+                if u64_at(in h.params, j) == name && u64_at(in h.ppass, j) != PASS_SINK {
+                    borrowed = true;
                 }
             }
-            if !param {
+            if !borrowed {
                 slots.push(name);
             }
         }
@@ -4902,14 +5055,10 @@ impl Gen {
         self.body_value(in h, self.program.op(add(inc(pa), k)))
     }
 
-    // Whether `f`'s fip side tables (its trailer) are all empty.
+    // Whether `f`'s fip side tables (its trailer) list no slot and no drop
+    // (`Program::trailer_plain`; a drop entry may be empty).
     fn body_no_trailer(in self, f: FnRow) -> bool {
-        for i in f.ta..add(f.ta, f.tn) {
-            if self.program.op(i) != 0 {
-                return false;
-            }
-        }
-        true
+        f.tn == 0 || self.program.trailer_plain(f)
     }
 
     // Each block's parameters, then the lowering order and the blocks
