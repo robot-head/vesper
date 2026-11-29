@@ -225,6 +225,128 @@ fn scan_string(start: i64, i: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] 
     }
 }
 
+fn apostrophe() -> i64 {
+    39
+}
+fn backslash() -> i64 {
+    92
+}
+fn byte_prefix() -> i64 {
+    98
+}
+
+fn character_kind() -> i64 {
+    99
+}
+fn byte_kind() -> i64 {
+    100
+}
+
+fn scan_character_end(start: i64, i: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+    let current = source_byte(i);
+    if current == apostrophe() {
+        i
+    } else if current == -1 || current == 10 || current == 13 {
+        fail_i(Diag::Lex(start))
+    } else if current == backslash() {
+        let following = source_byte(i + 1);
+        if following == -1 || following == 10 || following == 13 {
+            fail_i(Diag::Lex(start))
+        } else {
+            scan_character_end(start, i + 2)
+        }
+    } else {
+        scan_character_end(start, i + 1)
+    }
+}
+
+// Decode a bounded UTF-8 tail for the single raw-character case.
+fn character_utf8_tail(i: i64, end: i64, value: i64) -> i64 eff [Fail[ArithOverflow]] {
+    if i >= end {
+        value
+    } else {
+        let next = source_byte(i);
+        let continuation_start = 0x80;
+        let continuation_limit = 0xc0;
+        let continuation_mask = 0x3f;
+        let continuation_radix = 64;
+        if next < continuation_start || next >= continuation_limit {
+            -1
+        } else {
+            character_utf8_tail(i + 1, end, value * continuation_radix + (next & continuation_mask))
+        }
+    }
+}
+
+fn raw_character(i: i64, end: i64, byte_literal: bool) -> bool eff [Fail[ArithOverflow]] {
+    if i >= end {
+        return false;
+    }
+    let lead = source_byte(i);
+    let ascii_start = 32;
+    let ascii_limit = 128;
+    if lead < ascii_limit {
+        return i + 1 == end && lead >= ascii_start;
+    }
+    let two_start = 0xc2;
+    let three_start = 0xe0;
+    let four_start = 0xf0;
+    let lead_limit = 0xf5;
+    if byte_literal || lead < two_start || lead >= lead_limit {
+        return false;
+    }
+    let (width, mask, minimum) = if lead < three_start {
+        (2, 0x1f, 0x80)
+    } else if lead < four_start {
+        (3, 0x0f, 0x800)
+    } else {
+        (4, 0x07, 0x10000)
+    };
+    if i + width != end {
+        return false;
+    }
+    let scalar = character_utf8_tail(i + 1, end, lead & mask);
+    let max_unicode = 0x10ffff;
+    let surrogate_start = 0xd800;
+    let surrogate_limit = 0xe000;
+    scalar >= minimum
+        && scalar <= max_unicode
+        && !(scalar >= surrogate_start && scalar < surrogate_limit)
+}
+
+fn character_token(start: i64, bytes: bool) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
+    let i = start + (if bytes { 2 } else { 1 });
+    let end = scan_character_end(start, i);
+    let valid = if source_byte(i) == backslash() {
+        let escape = source_byte(i + 1);
+        let hex_marker = 120;
+        let unicode_marker = 117;
+        let open_brace = 123;
+        let after_escape = handle Fail[Diag] in {
+            if escape == hex_marker {
+                hex_byte_end(start, i + 2, end)
+            } else if !bytes && escape == unicode_marker && source_byte(i + 2) == open_brace {
+                braced_scalar_end(start, i + 3, end, 0, 0)
+            } else if simple_escape(escape) {
+                i + 2
+            } else {
+                -1
+            }
+        } with {
+            return value => value,
+            raise(_d, _k) => -1,
+        };
+        after_escape == end
+    } else {
+        raw_character(i, end, bytes)
+    };
+    if valid {
+        tok(if bytes { byte_kind() } else { character_kind() }, start, end + 1)
+    } else {
+        fail_tok(Diag::Lex(start))
+    }
+}
+
 fn raw_quote(i: i64) -> i64 eff [Fail[ArithOverflow]] {
     if source_byte(i) == 35 {
         raw_quote(i + 1)
@@ -415,33 +537,152 @@ fn exponent_end(i: i64) -> i64 eff [Fail[ArithOverflow]] {
     }
 }
 
-fn number(i: i64) -> Tok eff [Fail[ArithOverflow]] {
-    let decimal = scan_decimal(i + 1);
-    if source_byte(i) == 48 {
-        let radix = prefix_radix(source_byte(i + 1));
-        let first = source_byte(i + 2);
-        if radix == 16 && is_hex(first) {
-            return tok(6, i, scan_hex(i + 2));
-        }
-        if (radix == 2 || radix == 8) && radix_digit(first, radix) {
-            return tok(6, i, scan_radix(i + 2, radix));
-        }
+fn suffixed_integer_kind() -> i64 {
+    101
+}
+fn suffixed_float_kind() -> i64 {
+    102
+}
+
+fn integer_suffix_end(at: i64) -> i64 eff [Fail[ArithOverflow]] {
+    let marker = source_byte(at);
+    let signed_marker = 105;
+    let unsigned_marker = 117;
+    if marker != signed_marker && marker != unsigned_marker {
+        return at;
     }
-    let float_end = if source_byte(decimal) == 46 && is_digit(source_byte(decimal + 1)) {
-        let fraction = scan_decimal(decimal + 1);
-        let e = exponent_end(fraction);
-        if e == -1 { fraction } else { e }
+    let first = source_byte(at + 1);
+    let second = source_byte(at + 2);
+    let third = source_byte(at + 3);
+    let fourth = source_byte(at + 4);
+    if first == 56 {
+        at + 2
+    } else if (first == 49 && second == 54)
+        || (first == 51 && second == 50)
+        || (first == 54 && second == 52)
+    {
+        at + 3
+    } else if first == 49 && second == 50 && third == 56 {
+        at + 4
+    } else if first == 115 && second == 105 && third == 122 && fourth == 101 {
+        at + 5
     } else {
-        exponent_end(decimal)
-    };
-    if float_end > decimal {
-        tok(5, i, float_end)
-    } else {
-        tok(6, i, decimal)
+        at
     }
 }
 
-// One- and two-byte punctuation; `/` is handled with comments.
+fn float_suffix_end(at: i64) -> i64 eff [Fail[ArithOverflow]] {
+    let floating_marker = 102;
+    let first = source_byte(at + 1);
+    let second = source_byte(at + 2);
+    if source_byte(at) == floating_marker
+        && ((first == 51 && second == 50) || (first == 54 && second == 52))
+    {
+        at + 3
+    } else {
+        at
+    }
+}
+
+fn integer_token(start: i64, digits_end: i64) -> Tok eff [Fail[ArithOverflow]] {
+    let end = integer_suffix_end(digits_end);
+    if end > digits_end {
+        tok(suffixed_integer_kind(), start, end)
+    } else {
+        tok(6, start, digits_end)
+    }
+}
+
+fn number(i: i64) -> Tok eff [Fail[ArithOverflow]] {
+    let decimal = scan_decimal(i + 1);
+    let prefix_end = if source_byte(i) == 48 {
+        let radix = prefix_radix(source_byte(i + 1));
+        let first = source_byte(i + 2);
+        if radix == 16 && is_hex(first) {
+            scan_hex(i + 2)
+        } else if (radix == 2 || radix == 8) && radix_digit(first, radix) {
+            scan_radix(i + 2, radix)
+        } else {
+            -1
+        }
+    } else {
+        -1
+    };
+    if prefix_end >= 0 {
+        integer_token(i, prefix_end)
+    } else {
+        let float_end = if source_byte(decimal) == 46 && is_digit(source_byte(decimal + 1)) {
+            let fraction = scan_decimal(decimal + 1);
+            let e = exponent_end(fraction);
+            if e == -1 { fraction } else { e }
+        } else {
+            exponent_end(decimal)
+        };
+        let last_digit = if float_end > decimal {
+            float_end
+        } else {
+            decimal
+        };
+        let suffix = float_suffix_end(last_digit);
+        if suffix > last_digit {
+            tok(suffixed_float_kind(), i, suffix)
+        } else if float_end > decimal {
+            tok(5, i, float_end)
+        } else {
+            integer_token(i, decimal)
+        }
+    }
+}
+
+fn wrap_add_kind() -> i64 {
+    87
+}
+
+fn wrap_sub_kind() -> i64 {
+    88
+}
+
+fn wrap_mul_kind() -> i64 {
+    89
+}
+
+fn wrap_shl_kind() -> i64 {
+    90
+}
+
+fn wrap_shr_kind() -> i64 {
+    91
+}
+
+fn cast_widen_kind() -> i64 {
+    92
+}
+
+fn cast_wrap_kind() -> i64 {
+    93
+}
+
+fn cast_check_kind() -> i64 {
+    94
+}
+
+fn sat_add_kind() -> i64 {
+    95
+}
+
+fn sat_sub_kind() -> i64 {
+    96
+}
+
+fn sat_mul_kind() -> i64 {
+    97
+}
+
+fn cast_saturating_kind() -> i64 {
+    98
+}
+
+// Punctuation; `/` is handled with comments.
 fn punct(i: i64, c: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
     let d = source_byte(i + 1);
     match c {
@@ -455,6 +696,8 @@ fn punct(i: i64, c: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
         59 => tok(39, i, i + 1),
         58 => if d == 58 {
             tok(41, i, i + 2)
+        } else if d == 62 {
+            tok(cast_widen_kind(), i, i + 2)
         } else {
             tok(40, i, i + 1)
         },
@@ -469,6 +712,10 @@ fn punct(i: i64, c: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
             tok(46, i, i + 2)
         } else if d == 61 {
             tok(53, i, i + 2)
+        } else if d == 37 {
+            tok(wrap_sub_kind(), i, i + 2)
+        } else if d == 124 {
+            tok(sat_sub_kind(), i, i + 2)
         } else {
             tok(55, i, i + 1)
         },
@@ -481,11 +728,19 @@ fn punct(i: i64, c: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
         },
         43 => if d == 61 {
             tok(49, i, i + 2)
+        } else if d == 37 {
+            tok(wrap_add_kind(), i, i + 2)
+        } else if d == 124 {
+            tok(sat_add_kind(), i, i + 2)
         } else {
             tok(54, i, i + 1)
         },
         42 => if d == 61 {
             tok(50, i, i + 2)
+        } else if d == 37 {
+            tok(wrap_mul_kind(), i, i + 2)
+        } else if d == 124 {
+            tok(sat_mul_kind(), i, i + 2)
         } else {
             tok(56, i, i + 1)
         },
@@ -501,6 +756,8 @@ fn punct(i: i64, c: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
         },
         60 => if d == 60 && source_byte(i + 2) == 61 {
             tok(shl_eq_kind(), i, i + 3)
+        } else if d == 60 && source_byte(i + 2) == 37 {
+            tok(wrap_shl_kind(), i, i + 3)
         } else if d == 61 {
             tok(62, i, i + 2)
         } else {
@@ -508,6 +765,8 @@ fn punct(i: i64, c: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
         },
         62 => if d == 62 && source_byte(i + 2) == 61 {
             tok(shr_eq_kind(), i, i + 3)
+        } else if d == 62 && source_byte(i + 2) == 37 {
+            tok(wrap_shr_kind(), i, i + 3)
         } else if d == 61 {
             tok(64, i, i + 2)
         } else {
@@ -557,25 +816,35 @@ fn lex_at(i: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
         }
     } else if is_upper(c) {
         tok(3, i, scan_ident(i))
+    } else if c == 97 && source_byte(i + 1) == 115 && source_byte(i + 2) == 37 {
+        tok(cast_wrap_kind(), i, i + 3)
+    } else if c == 97 && source_byte(i + 1) == 115 && source_byte(i + 2) == 63 {
+        tok(cast_check_kind(), i, i + 3)
+    } else if c == 97 && source_byte(i + 1) == 115 && source_byte(i + 2) == 124 {
+        tok(cast_saturating_kind(), i, i + 3)
+    } else if c == apostrophe() {
+        character_token(i, false)
+    } else if c == byte_prefix() && source_byte(i + 1) == apostrophe() {
+        character_token(i, true)
     } else if is_lower_start(c) {
-        if c == 114 {
-            let quote = raw_quote(i + 1);
-            if source_byte(quote) == 34 {
-                return tok(7, i, scan_raw_string(i, quote + 1, quote - i - 1));
-            }
-            if quote > i + 1 {
-                return fail_tok(Diag::Lex(i));
-            }
+        let quote = if c == 114 { raw_quote(i + 1) } else { -1 };
+        if quote >= 0 && source_byte(quote) == 34 {
+            tok(7, i, scan_raw_string(i, quote + 1, quote - i - 1))
+        } else if quote > i + 1 {
+            fail_tok(Diag::Lex(i))
+        } else {
+            let end = scan_ident(i);
+            tok(keyword(i, end), i, end)
         }
-        let end = scan_ident(i);
-        tok(keyword(i, end), i, end)
     } else if is_digit(c) {
         number(i)
     } else if c == 34 {
-        if triple_quote(i) {
-            return tok(7, i, scan_multiline(i, i + 3));
-        }
-        tok(7, i, scan_string(i, i + 1))
+        let end = if triple_quote(i) {
+            scan_multiline(i, i + 3)
+        } else {
+            scan_string(i, i + 1)
+        };
+        tok(7, i, end)
     } else {
         punct(i, c)
     }

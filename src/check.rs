@@ -38,6 +38,7 @@ mod sugar;
 mod try_option;
 #[path = "check/world_mode.rs"]
 mod world_mode;
+pub use world_mode::AdtTable;
 
 const TRY_OPERAND: &str = "'?' requires Result[T, E], or Option[T] in a function returning Option";
 #[path = "seq/check.rs"]
@@ -47,7 +48,7 @@ mod string_rules;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
-    pub adts: BTreeMap<String, Adt>,
+    pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
     pub effects: BTreeMap<String, EffectDecl>,
     pub types: TypeMap,
@@ -87,9 +88,6 @@ pub struct World {
     /// Second-class trait objects: `dyn` parameters, vtable stubs and the
     /// vtables the program needs (empty without `dyn`; §7.1).
     pub dyn_objects: crate::dyn_trait::DynObjects,
-    /// Memoized ADT expansions of [`World::mode`]. A clone starts empty and
-    /// it never makes two worlds unequal.
-    pub mode_cache: world_mode::ModeCache,
 }
 impl World {
     pub fn collect(module: &Module) -> (Self, Vec<Diagnostic>) {
@@ -302,7 +300,7 @@ impl World {
         })
     }
     /// The mode of `ty` in this world, with `bounds` giving the modes of
-    /// type parameters. ADT expansions are memoized per world
+    /// type parameters. ADT expansions are memoized per declaration snapshot
     /// ([`world_mode`]); the answer is the original algorithm's
     /// ([`world_mode::reference`]).
     pub fn mode(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
@@ -409,7 +407,7 @@ impl World {
         world.function_results.remove(&func_norm.name);
 
         let mut diagnostics;
-        let mut option_tries;
+        let mut early_tries;
         let mut types;
         let mut for_plans;
         let mut iteration = 0usize;
@@ -453,7 +451,7 @@ impl World {
                 control: vec![],
                 shadowed: vec![],
                 literals: Default::default(),
-                option_tries: BTreeSet::new(),
+                early_tries: BTreeMap::new(),
                 for_sequences: BTreeMap::new(),
                 loop_borrows: vec![],
                 view_sources: vec![],
@@ -468,12 +466,12 @@ impl World {
                 diagnostics: errors,
                 results,
                 handler_effects,
-                option_tries: tries,
+                early_tries: tries,
                 types: checked_types,
                 for_sequences: plans,
                 ..
             } = c;
-            option_tries = tries;
+            early_tries = tries;
             types = checked_types.into_map();
             for_plans = plans;
             let changed =
@@ -511,7 +509,7 @@ impl World {
             }
             return diagnostics;
         }
-        if !option_tries.is_empty() {
+        if !early_tries.is_empty() {
             let after = func_norm
                 .span
                 .end
@@ -521,7 +519,7 @@ impl World {
                 items: vec![Item::Function(Box::new(func_norm.clone()))],
                 ..Module::default()
             };
-            let desugared = try_option::desugar(&single, &option_tries, after);
+            let desugared = try_option::desugar(&single, &early_tries, after);
             if let Some(Item::Function(desugared_fn)) = desugared.items.into_iter().next() {
                 return self.check_isolated_item(&desugared_fn);
             }
@@ -830,7 +828,7 @@ pub(crate) fn check_core(
     let mut resolved;
     let mut diagnostics = vec![];
     let mut iteration = 0;
-    let mut option_tries: BTreeSet<(usize, usize)>;
+    let mut early_tries: BTreeMap<(usize, usize), try_option::EarlyTry>;
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
     let mut script_pipes;
     let mut os_view_args;
@@ -874,7 +872,7 @@ pub(crate) fn check_core(
             control: vec![],
             shadowed: vec![],
             literals: Default::default(),
-            option_tries: BTreeSet::new(),
+            early_tries: BTreeMap::new(),
             for_sequences: BTreeMap::new(),
             loop_borrows: vec![],
             view_sources: vec![],
@@ -901,7 +899,7 @@ pub(crate) fn check_core(
             lent_bodies,
             string_capacity,
             resolved: trait_calls,
-            option_tries: tries,
+            early_tries: tries,
             for_sequences: plans,
             script_pipes: pipes,
             os_view_args: borrowed,
@@ -909,7 +907,7 @@ pub(crate) fn check_core(
         } = c;
         script_pipes = pipes;
         os_view_args = borrowed;
-        option_tries = tries;
+        early_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
         let changed = world.function_results != results || world.handler_effects != handler_effects;
@@ -972,8 +970,8 @@ pub(crate) fn check_core(
             return check_core(&module, traits);
         }
     }
-    if !option_tries.is_empty() {
-        // Check the early exits `?` on `Option` means instead (`try_option`).
+    if !early_tries.is_empty() {
+        // Recheck the early-return branches with the ordinary ownership rules.
         let after = world
             .functions
             .values()
@@ -982,7 +980,7 @@ pub(crate) fn check_core(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core(&try_option::desugar(module, &option_tries, after), traits);
+        return check_core(&try_option::desugar(module, &early_tries, after), traits);
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1107,8 +1105,8 @@ struct Checker<'a> {
     shadowed: Vec<BTreeMap<String, Binding>>,
     /// Literal-initialized bindings typed from their uses.
     literals: literal_typing::LiteralTyping,
-    /// Spans of `?` on `Option` ([`try_option`]), rewritten after checking.
-    option_tries: BTreeSet<(usize, usize)>,
+    /// Typed early-return forms of postfix `?`, rewritten after checking.
+    early_tries: BTreeMap<(usize, usize), try_option::EarlyTry>,
     /// `for` loops over arrays and sequences by the span of their iterable
     /// ([`for_sequences`]), rewritten to index loops after checking.
     for_sequences: BTreeMap<(usize, usize), for_sequences::Plan>,
@@ -2223,6 +2221,14 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
+                self.conversion_expr(op, conversion, v, env, e.span.clone())
+            }
+            ExprKind::Unary(op, v)
+                if let Some(conversion) = crate::numeric::float::float_conversion(op) =>
+            {
+                self.float_conversion_expr(op, conversion, v, env)
+            }
             ExprKind::Unary(op, v) => {
                 let t = self.expr_expected(v, env, Usage::Own, expected);
                 let t = crate::numeric::default_type(&t);
@@ -2253,8 +2259,22 @@ impl Checker<'_> {
             {
                 self.string_comparison(l, r, env)
             }
-            ExprKind::Binary(op, l, r) if crate::numeric::is_shift(op) => {
+            ExprKind::Binary(op, l, r)
+                if crate::numeric::is_shift(op) || crate::numeric::wrapping_shift(op).is_some() =>
+            {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
+            }
+            ExprKind::Binary(op, l, r)
+                if crate::numeric::wrapping_operator(op).is_some()
+                    || crate::numeric::saturating_operator(op).is_some() =>
+            {
+                self.total_integer_operands(
+                    op,
+                    [l.as_ref(), r.as_ref()].into_iter(),
+                    env,
+                    e.span.clone(),
+                    expected,
+                )
             }
             ExprKind::Binary(op, l, r) => 'binary: {
                 let bit = crate::numeric::is_bit_operator(op);
@@ -2677,29 +2697,7 @@ impl Checker<'_> {
                 }
                 if let Type::Named(n, args) = t {
                     if n == "Result" && args.len() == 2 {
-                        self.require_effect(
-                            &Effect {
-                                label: None,
-                                name: "Fail".into(),
-                                args: vec![args[1].clone()],
-                            },
-                            env,
-                            e.span.clone(),
-                        );
-                        if args[0] == Type::Infer {
-                            // `Err(e)?` with nothing to infer its `Ok` type
-                            // from: the operand never succeeds, so its `Ok`
-                            // payload is `Unit` and every backend has a
-                            // layout for it (SH5 lane 6, #1329).
-                            let ok = Type::unit();
-                            self.constrain_literals(
-                                value,
-                                &Type::Named("Result".into(), vec![ok.clone(), args[1].clone()]),
-                            );
-                            ok
-                        } else {
-                            args[0].clone()
-                        }
+                        self.try_result(e, value, env, &args[0], &args[1])
                     } else {
                         self.error("E0200", TRY_OPERAND, e.span.clone());
                         Type::Infer
@@ -3119,6 +3117,22 @@ impl Checker<'_> {
                 // A literal or call receiver (`"a".concat(b)`).
                 t = self.receiver_type(base, env);
             }
+            if method == "to_bits"
+                && (crate::numeric::FloatKind::from_type(&t).is_some()
+                    || t == Type::Infer && Place::from_expr(base).is_none())
+            {
+                self.by_value_operands("to_bits", types, args, 0, &span);
+                let ty = self.expr(base, env, Usage::Own);
+                if let Some(kind) = crate::numeric::FloatKind::from_type(&ty) {
+                    return kind.bits_kind().ty();
+                }
+                self.error(
+                    "E0200",
+                    format!("'to_bits' requires a float, found {ty}"),
+                    span,
+                );
+                return Type::Infer;
+            }
             let name = format!("{}::{method}", t.name());
             if let Some(f) = self.world.functions.get(&name) {
                 return self.apply(f, types, args, Some(base), env, span, expected);
@@ -3349,6 +3363,12 @@ impl Checker<'_> {
                     .get(n)
                     .filter(|f| f.generics.is_empty())
                     .map(|f| f.result.clone())
+                    .or_else(|| {
+                        let (false, kind) = crate::numeric::float::bits_intrinsic(n)? else {
+                            return None;
+                        };
+                        Some(kind.ty())
+                    })
                     .unwrap_or(Type::Infer),
                 ExprKind::Field(base, method) => {
                     let base_ty = self.receiver_type(base, env);
@@ -4507,6 +4527,17 @@ impl Checker<'_> {
                 );
             }
         }
+        self.total_integer_operands(name, args.iter().map(|arg| &arg.expr), env, span, expected)
+    }
+
+    fn total_integer_operands<'a>(
+        &mut self,
+        spelling: &str,
+        operands: impl Iterator<Item = &'a Expr> + Clone,
+        env: &mut Env,
+        span: Span,
+        expected: &Type,
+    ) -> Type {
         let goal = if crate::numeric::IntegerKind::from_type(expected).is_some()
             && !matches!(expected, Type::IntLiteral(_))
         {
@@ -4516,13 +4547,13 @@ impl Checker<'_> {
         };
         let mut common = goal.clone();
         let mut actual = vec![];
-        for a in args {
+        for operand in operands.clone() {
             let goal = if matches!(common, Type::IntLiteral(_)) {
                 Type::Infer
             } else {
                 common.clone()
             };
-            let t = self.expr_expected(&a.expr, env, Usage::Own, &goal);
+            let t = self.expr_expected(operand, env, Usage::Own, &goal);
             if matches!(common, Type::Infer | Type::IntLiteral(_)) {
                 common = match (&common, &t) {
                     (Type::IntLiteral(x), Type::IntLiteral(y)) => Type::IntLiteral((*x).max(*y)),
@@ -4535,16 +4566,16 @@ impl Checker<'_> {
         if crate::numeric::IntegerKind::from_type(&common).is_none() {
             self.error(
                 "E0200",
-                format!("'{name}' requires integer operands of one kind, found {common}"),
+                format!("'{spelling}' requires integer operands of one kind, found {common}"),
                 span.clone(),
             );
             return Type::Infer;
         }
-        for (a, t) in args.iter().zip(&actual) {
-            self.expect_type(&common, t, a.expr.span.clone());
-            if matches!(t, Type::IntLiteral(_)) {
+        for (operand, ty) in operands.zip(&actual) {
+            self.expect_type(&common, ty, operand.span.clone());
+            if matches!(ty, Type::IntLiteral(_)) {
                 self.types
-                    .insert((a.expr.span.start, a.expr.span.end), common.clone());
+                    .insert((operand.span.start, operand.span.end), common.clone());
             }
         }
         common
@@ -4574,7 +4605,17 @@ impl Checker<'_> {
             ExprKind::Binary(op, a, b) => {
                 let k = kind(a).or_else(|| kind(e))?;
                 let (a, b) = (self.integer_fact(a, env)?, self.integer_fact(b, env)?);
-                integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                if let Some(op) = crate::numeric::wrapping_operator(op)
+                    .and_then(crate::numeric::wrapping_intrinsic)
+                {
+                    k.wrapping(op, a, b)
+                } else if let Some(base) = crate::numeric::saturating_operator(op) {
+                    k.saturating(base, a, b)?
+                } else if crate::numeric::wrapping_shift(op).is_some() {
+                    k.shift(op, a, b).ok()?
+                } else {
+                    integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                }
             }
             ExprKind::Call { callee, args, .. } => {
                 let ExprKind::Name(name) = &callee.kind else {
@@ -4884,6 +4925,25 @@ impl Checker<'_> {
                     self.string_capacity = self.string_capacity.max(s.len());
                 }
                 let lt = if let Some(kind) = p.integer_kind {
+                    let out_of_range = match l {
+                        Literal::Int(n) if !kind.fits(*n) => Some(n.to_string()),
+                        Literal::WideInt(n) if kind != crate::numeric::IntegerKind::U128 => {
+                            Some(n.to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = out_of_range {
+                        self.error(
+                            "E0209",
+                            format!(
+                                "integer literal {n} is outside the range of {}",
+                                kind.name()
+                            ),
+                            p.span.clone(),
+                        );
+                    }
+                    kind.ty()
+                } else if let Some(kind) = p.float_kind {
                     kind.ty()
                 } else if matches!(l, Literal::Float(_))
                     && crate::numeric::FloatKind::from_type(ty)
@@ -5840,6 +5900,7 @@ fn matrix_covered(world: &World, rows: &[Vec<Pattern>], types: &[Type], depth: u
                     .iter()
                     .map(|_| Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Wild,
                         span: p.span.clone(),
                     })

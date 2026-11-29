@@ -12,10 +12,22 @@ fn statements(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     } else {
         let l = eat(p, 13);
         if ate(p, l) {
-            let q = pattern(l);
+            let binding = if at_word(l, 0, mut_word()) && nth(l, 1).kind != 40 {
+                bump(l)
+            } else {
+                l
+            };
+            let q = pattern(binding);
             let c = eat(q, 40);
             let q = if ate(q, c) { ty(c) } else { q };
-            statements(expect(expr(expect(q, 48)), 39))
+            let value = expr(expect(q, 48));
+            let otherwise = eat(value, 29);
+            let done = if ate(value, otherwise) {
+                block(otherwise)
+            } else {
+                value
+            };
+            statements(expect(done, 39))
         } else {
             let q = expr(p);
             let s = eat(q, 39);
@@ -26,6 +38,10 @@ fn statements(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
             }
         }
     }
+}
+
+fn mut_word() -> i64 {
+    0x6d7574
 }
 
 // Expressions.
@@ -43,6 +59,13 @@ fn expr_inner(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
         match_expr(p)
     } else if k == 28 {
         if_expr(p)
+    } else if k == return_kind() {
+        let next = bump(p);
+        if jump_value_ends(kind(next)) {
+            next
+        } else {
+            expr(next)
+        }
     } else if at_word(p, 0, while_word()) {
         condition_block(bump(p))
     } else if k == 68 || k == 66 {
@@ -50,6 +73,14 @@ fn expr_inner(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     } else {
         binary(p, 0)
     }
+}
+
+fn return_kind() -> i64 {
+    26
+}
+
+fn jump_value_ends(k: i64) -> bool {
+    k == 39 || k == 35 || k == 33 || k == 37 || k == 38 || k == 70
 }
 
 fn while_word() -> i64 {
@@ -152,10 +183,19 @@ fn clauses(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+fn region_cap_word() -> i64 {
+    0x636170
+}
+
 fn region_expr(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let q = lower(bump(p));
     let l = eat(q, 32);
     if ate(q, l) {
+        let l = if at_word(l, 0, region_cap_word()) {
+            expect(bump(l), 48)
+        } else {
+            l
+        };
         let t = nth(l, 0);
         if t.kind == 6 {
             let v = int_small(t);
@@ -169,6 +209,28 @@ fn region_expr(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
         }
     } else {
         block(q)
+    }
+}
+
+fn numeric_cast(k: i64) -> bool {
+    k == cast_widen_kind()
+        || k == cast_wrap_kind()
+        || k == cast_check_kind()
+        || k == cast_saturating_kind()
+}
+
+fn cast_target(t: Tok, kind: i64) -> bool eff [Fail[ArithOverflow]] {
+    if t.kind != 4 {
+        return false;
+    }
+    match word(t.start, t.end) {
+        // u8/u16/u32/u64/u128 and i8/i16/i32/i64/i128. The final pair is usize/isize.
+        0x7538 | 0x753136 | 0x753332 | 0x753634 | 0x75313238 | 0x6938 | 0x693136 | 0x693332
+        | 0x693634 | 0x69313238 | 0x7573697a65 | 0x6973697a65 =>
+            true,
+        // f32/f64 are lossless cast targets only.
+        0x663332 | 0x663634 => kind == cast_widen_kind(),
+        _ => false,
     }
 }
 
@@ -194,10 +256,20 @@ fn precedence(k: i64) -> i64 {
         4
     } else if k == 61 || k == 62 || k == 63 || k == 64 {
         5
-    } else if k == 54 || k == 55 {
+    } else if k == wrap_shl_kind() || k == wrap_shr_kind() {
         6
-    } else if k == 56 || k == 57 || k == 58 {
+    } else if k == 54
+        || k == 55
+        || k == wrap_add_kind()
+        || k == wrap_sub_kind()
+        || k == sat_add_kind()
+        || k == sat_sub_kind()
+    {
         7
+    } else if k == 56 || k == 57 || k == 58 || k == wrap_mul_kind() || k == sat_mul_kind() {
+        8
+    } else if numeric_cast(k) {
+        10
     } else {
         0
     }
@@ -215,9 +287,17 @@ fn binary(p: P, min: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
 }
 
 fn binary_rest(p: P, min: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
-    let prec = precedence(kind(p));
+    let k = kind(p);
+    let prec = precedence(k);
     if prec == 0 || prec < min {
         p
+    } else if numeric_cast(k) {
+        let q = bump(enter(p));
+        if cast_target(q.cur, k) {
+            binary_rest(bump(q), min)
+        } else {
+            fail_p(Diag::Invalid(q.cur.start))
+        }
     } else {
         let q = bump(enter(p));
         let r = if prec == 1 {
@@ -291,6 +371,8 @@ fn primary_inner(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let k = kind(p);
     if at_literal(p) {
         literal(p)
+    } else if k == 4 && float_bits_path(nth(p, 0), nth(p, 1), nth(p, 2)) {
+        bump(bump(bump(p)))
     } else if k == 4 || k == 22 {
         bump(p)
     } else if k == 3 {
@@ -343,7 +425,14 @@ fn pattern_inner(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let negative = ate(p, n);
     let k = kind(n);
     if at_literal(n) {
-        if negative && k != 5 && k != 6 {
+        if negative
+            && k != 5
+            && k != 6
+            && k != character_kind()
+            && k != byte_kind()
+            && k != suffixed_integer_kind()
+            && k != suffixed_float_kind()
+        {
             fail_p(Diag::Invalid(nth(n, 0).start))
         } else {
             literal(n)
