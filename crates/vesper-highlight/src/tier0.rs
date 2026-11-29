@@ -17,7 +17,7 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 /// Every lexer token kind, in discriminant order (the CST stores tokens as
 /// `SyntaxKind(TokenKind as u16)`).
-const TOKEN_KINDS: [K; 87] = [
+const TOKEN_KINDS: [K; 101] = [
     K::Whitespace,
     K::Comment,
     K::BlockComment,
@@ -105,6 +105,20 @@ const TOKEN_KINDS: [K; 87] = [
     K::ShrEq,
     K::Bom,
     K::Shebang,
+    K::WrapAdd,
+    K::WrapSub,
+    K::WrapMul,
+    K::WrapShl,
+    K::WrapShr,
+    K::CastWiden,
+    K::CastWrap,
+    K::CastCheck,
+    K::SatAdd,
+    K::SatSub,
+    K::SatMul,
+    K::CastSaturating,
+    K::Character,
+    K::Byte,
 ];
 
 fn token_kind(raw: SyntaxKind) -> K {
@@ -446,7 +460,9 @@ fn classify(src: &str, toks: &[Tok], token_mode: bool) -> Vec<HighlightSpan> {
                 C::PassModeInOut
             }
             K::Sink => C::PassModeSink,
-            K::True | K::False | K::Int | K::Float | K::String => C::LiteralScalar,
+            K::True | K::False | K::Int | K::Float | K::String | K::Character | K::Byte => {
+                C::LiteralScalar
+            }
             K::Upper => match effects.iter().find(|(n, _)| *n == text(t)) {
                 Some((_, true)) => C::EffectLinear,
                 Some((_, false)) => C::EffectAbortable,

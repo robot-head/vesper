@@ -290,7 +290,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         self.b.ins().iconcat(low, high)
     }
     /// Whether the `I128` value `v` is negative.
-    fn wide_negative(&mut self, v: ir::Value) -> ir::Value {
+    pub(super) fn wide_negative(&mut self, v: ir::Value) -> ir::Value {
         let (_, high) = self.b.ins().isplit(v);
         self.b.ins().icmp_imm(IntCC::SignedLessThan, high, 0)
     }
@@ -375,6 +375,23 @@ impl<M: Module> Codegen<'_, '_, M> {
         a: ir::Value,
         b: ir::Value,
     ) -> Result<ir::Value, String> {
+        let (overflow, product) = self.wide_arithmetic_overflow(op, kind, a, b);
+        if let Some(overflow) = overflow {
+            self.check_overflow(overflow)?;
+        }
+        match product {
+            Some(product) => Ok(product),
+            None => self.binary(op, a, b, kind.unsigned()),
+        }
+    }
+
+    pub(super) fn wide_arithmetic_overflow(
+        &mut self,
+        op: &str,
+        kind: IntegerKind,
+        a: ir::Value,
+        b: ir::Value,
+    ) -> (Option<ir::Value>, Option<ir::Value>) {
         let overflow = match (op, kind.signed()) {
             ("+", false) => {
                 let r = self.b.ins().iadd(a, b);
@@ -404,11 +421,10 @@ impl<M: Module> Codegen<'_, '_, M> {
                 if let (Some(al), Some(bl)) = (self.low_word_of(a), self.low_word_of(b)) {
                     let low = self.b.ins().imul(al, bl);
                     let high = self.b.ins().umulhi(al, bl);
-                    return Ok(self.b.ins().iconcat(low, high));
+                    return (None, Some(self.b.ins().iconcat(low, high)));
                 }
                 let (overflow, p) = self.wide_product(a, b);
-                self.check_overflow(overflow)?;
-                return Ok(p);
+                return (Some(overflow), Some(p));
             }
             ("*", true) => {
                 let na = self.wide_negative(a);
@@ -426,8 +442,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     .icmp(IntCC::UnsignedGreaterThanOrEqual, p, limit);
                 let out = self.b.ins().select(negative, above, reaches);
                 let overflow = self.b.ins().bor(unsigned, out);
-                self.check_overflow(overflow)?;
-                return Ok(self.wide_magnitude(p, negative));
+                return (Some(overflow), Some(self.wide_magnitude(p, negative)));
             }
             ("/", true) => {
                 let min = self.wide_const(i128::MIN);
@@ -438,10 +453,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             }
             _ => None,
         };
-        if let Some(overflow) = overflow {
-            self.check_overflow(overflow)?;
-        }
-        self.binary(op, a, b, kind.unsigned())
+        (overflow, None)
     }
     /// `/` or `%` of two `I128` values with a nonzero divisor. Division
     /// truncates toward zero and the remainder has the dividend's sign;
@@ -777,6 +789,43 @@ impl<M: Module> Codegen<'_, '_, M> {
         };
         Some(self.b.ins().iconcat(lo, hi))
     }
+    pub(super) fn saturating_convert(
+        &mut self,
+        from: IntegerKind,
+        to: IntegerKind,
+        value: ir::Value,
+    ) -> ir::Value {
+        let wide = if from.wide() {
+            value
+        } else if from.signed() {
+            self.b.ins().sextend(types::I128, value)
+        } else {
+            self.b.ins().uextend(types::I128, value)
+        };
+        let mut result = wide;
+        if to.min() > from.min() {
+            let limit = self.wide_const(to.min());
+            let below = self.b.ins().icmp(IntCC::SignedLessThan, wide, limit);
+            result = self.select_integer(below, limit, result);
+        }
+        if to.max_u128() < from.max_u128() {
+            let limit = self.wide_const(to.max_u128() as i128);
+            let compare = if from.signed() {
+                IntCC::SignedGreaterThan
+            } else {
+                IntCC::UnsignedGreaterThan
+            };
+            let above = self.b.ins().icmp(compare, wide, limit);
+            result = self.select_integer(above, limit, result);
+        }
+        if to.wide() {
+            result
+        } else {
+            let low = self.b.ins().ireduce(types::I64, result);
+            self.coerce(low, Some(&to.ty()))
+        }
+    }
+
     /// `widen_k`, `narrow_k` and `wrapping_k` where `from` or `to` is a
     /// 128-bit kind. A one-word lane is canonical (narrow unsigned kinds
     /// zero-extended, narrow signed kinds sign-extended), so its exact value

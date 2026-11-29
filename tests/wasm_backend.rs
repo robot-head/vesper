@@ -308,6 +308,15 @@ fn checked_arithmetic_matches_the_evaluator() {
         "let a: i64 = 9223372036854775807; wrapping_add(a, 1)",
         "let a: i64 = -9223372036854775808; wrapping_sub(a, 1)",
         "let a: i64 = 4611686018427387904; wrapping_mul(a, 4)",
+        "let a: i64 = -8; let n: u8 = 65; a >>% n",
+        "let a: i64 = -9223372036854775808; a *| -1",
+        "let x: i64 = -1; if x as| u8 == 0 { 1 } else { 0 }",
+        "let x: u64 = 18446744073709551615; x as| i64",
+        "let x: f64 = 0.0 / 0.0; x as| i64",
+        "let x: f64 = 340.5; if x as| u8 == 255 { 1 } else { 0 }",
+        "let a: u8 = 0; if a -| 4 == 0 { 1 } else { 0 }",
+        "let a: u32 = 4294967295; if a +| 1 == a { 1 } else { 0 }",
+        "let a: u8 = 129; let n: i64 = -7; if a <<% n == 2 { 1 } else { 0 }",
         "let x: u8 = 200; let y: u8 = 100; let z = x + y; 0",
         "let x: u8 = 200; let y: u8 = 100; if wrapping_add(x, y) == 44 { 1 } else { 0 }",
         "let x: u8 = 3; let y: u8 = 4; let z = x - y; 0",
@@ -350,6 +359,32 @@ fn failure_selects_its_own_instance() {
         "fn main() -> i64 { handle Fail[i64] in { let x: Result[u8, i64] = Err(7); let y = x?; 1 } with { return x => x, raise(e, k) => e, } }",
     );
     differential("fn main() -> i64 { let xs = (20, 42, 3); let index = 1; xs[index] }");
+}
+
+#[test]
+fn result_try_returns_from_a_pure_function() {
+    differential(
+        "fn next(sink r: Result[u64, u64]) -> Result[bool, u64] {
+             let value = r?;
+             Ok(value == 17)
+         }
+         fn main() -> u64 {
+             let ok = match next(Ok(17)) { Ok(true) => 17, _ => 0 };
+             let err = match next(Err(25)) { Err(e) => e, _ => 0 };
+             wrapping_add(ok, err)
+         }",
+    );
+}
+
+#[test]
+fn let_else_returns_when_the_pattern_does_not_match() {
+    differential(
+        "fn get(x: Option[u64]) -> u64 {
+             let Some(value) = x else { return 7; };
+             value
+         }
+         fn main() -> u64 { wrapping_add(get(Some(13)), get(None)) }",
+    );
 }
 
 // ---- aggregates ----------------------------------------------------------
