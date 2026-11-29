@@ -1,18 +1,25 @@
-// 128-bit division for the `body` hook's emission (body.ves), moved here
+// 128-bit (`I128`) arithmetic for the `body` hook's emission (body.ves), moved here
 // to keep body.ves under the lexer's token limit: `Codegen::wide_divide`
-// and the helpers it calls (src/native.rs).
+// and the helpers it calls, and the other `I128` operations
+// (`Codegen::wide_binary`, `Codegen::wide_unary`; src/native.rs).
 
 use @vesper/cranelift::codes::{BinImm};
 use @vesper/cranelift::{
-    Value, append_block_param, cc_ne, cc_slt, cc_uge, cc_ugt, cc_ult, create_block, ins_band,
-    ins_band_imm, ins_binary_imm, ins_bor, ins_brif0, ins_bxor, ins_clz, ins_iadd, ins_icmp,
-    ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul, ins_ineg, ins_ishl, ins_ishl_imm, ins_isplit,
-    ins_isub, ins_jump, ins_select, ins_sshr_imm, ins_udiv, ins_uextend, ins_ushr, ins_ushr_imm,
+    Value, append_block_param, cc_eq, cc_ne, cc_sge, cc_sgt, cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule,
+    cc_ult, create_block, ins_band, ins_band_imm, ins_binary_imm, ins_bnot, ins_bor, ins_brif0,
+    ins_bxor, ins_clz, ins_ctz, ins_iadd, ins_icmp, ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul,
+    ins_ineg, ins_ireduce, ins_ishl, ins_ishl_imm, ins_isplit, ins_isub, ins_jump, ins_popcnt,
+    ins_select, ins_sextend, ins_sshr, ins_sshr_imm, ins_udiv, ins_uextend, ins_ushr, ins_ushr_imm,
     inst_result, invalid, is_invalid, switch_to_block, ty_i128, ty_i64, vals2
 };
 use super::body::{
-    DIGIT_BASE, DIGIT_BITS, DIGIT_MASK, WBIN_SDIV, WBIN_UDIV, WBIN_UREM, WORD_BITS, WORD_TOP_BIT
+    BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG, DIGIT_BASE, DIGIT_BITS, DIGIT_MASK,
+    WBIN_BAND, WBIN_BOR, WBIN_BXOR, WBIN_EQ, WBIN_IADD, WBIN_IMUL, WBIN_ISUB, WBIN_NE, WBIN_SDIV,
+    WBIN_SGE, WBIN_SGT, WBIN_SHL, WBIN_SLE, WBIN_SLT, WBIN_SREM, WBIN_SSHR, WBIN_UDIV, WBIN_UGE,
+    WBIN_UGT, WBIN_ULE, WBIN_ULT, WBIN_UREM, WBIN_USHR, WORD_BITS, WORD_TOP_BIT, WUN_BIT, WUN_BNOT,
+    WUN_CONVERT, WUN_INEG, is_wide_kind
 };
+use super::{coerce, kind_unsigned};
 
 // `Codegen::wide_negative`: whether the `I128` `v` is negative.
 fn wide_negative(inout b: Builder, v: Value) -> Value eff [Ffi[Cranelift]] {
@@ -220,4 +227,115 @@ pub fn emit_wide_divide(
     } else {
         wide_magnitude(inout b, r, na)
     }
+}
+
+pub fn emit_wide_unary(
+    inout b: Builder,
+    wun: u64,
+    a: u64,
+    c: u64,
+    src: Value,
+    optimize: bool
+) -> Value eff [Ffi[Cranelift]] {
+    if wun == WUN_BNOT {
+        return ins_bnot(inout b, src);
+    }
+    if wun == WUN_INEG {
+        return ins_ineg(inout b, src);
+    }
+    if wun == WUN_CONVERT {
+        let x = if is_wide_kind(a) {
+            src
+        } else if !kind_unsigned(a) {
+            ins_sextend(inout b, ty_i128(), src)
+        } else {
+            ins_uextend(inout b, ty_i128(), src)
+        };
+        if is_wide_kind(c) {
+            return x;
+        }
+        let low = ins_ireduce(inout b, ty_i64(), x);
+        return coerce(inout b, low, c, optimize);
+    }
+    if wun == WUN_BIT {
+        if a == BIT_OP_CLZ {
+            let r = ins_clz(inout b, src);
+            return ins_ireduce(inout b, ty_i64(), r);
+        }
+        if a == BIT_OP_CTZ {
+            let r = ins_ctz(inout b, src);
+            return ins_ireduce(inout b, ty_i64(), r);
+        }
+        if a == BIT_OP_POPCNT {
+            let r = ins_popcnt(inout b, src);
+            return ins_ireduce(inout b, ty_i64(), r);
+        }
+        if a == BIT_OP_WRAPPING_NEG {
+            return ins_ineg(inout b, src);
+        }
+    }
+    Value { id: invalid() }
+}
+
+pub fn emit_wide_binary(
+    inout b: Builder,
+    wb: u64,
+    lhs: Value,
+    rhs: Value
+) -> Value eff [Ffi[Cranelift]] {
+    if wb == WBIN_UDIV || wb == WBIN_SDIV || wb == WBIN_UREM || wb == WBIN_SREM {
+        return emit_wide_divide(inout b, wb, lhs, rhs);
+    }
+    if wb == WBIN_IADD {
+        return ins_iadd(inout b, lhs, rhs);
+    }
+    if wb == WBIN_ISUB {
+        return ins_isub(inout b, lhs, rhs);
+    }
+    if wb == WBIN_IMUL {
+        return ins_imul(inout b, lhs, rhs);
+    }
+    if wb == WBIN_BAND {
+        return ins_band(inout b, lhs, rhs);
+    }
+    if wb == WBIN_BOR {
+        return ins_bor(inout b, lhs, rhs);
+    }
+    if wb == WBIN_BXOR {
+        return ins_bxor(inout b, lhs, rhs);
+    }
+    if wb == WBIN_SHL {
+        return ins_ishl(inout b, lhs, rhs);
+    }
+    if wb == WBIN_USHR {
+        return ins_ushr(inout b, lhs, rhs);
+    }
+    if wb == WBIN_SSHR {
+        return ins_sshr(inout b, lhs, rhs);
+    }
+    let cc = if wb == WBIN_EQ {
+        cc_eq()
+    } else if wb == WBIN_NE {
+        cc_ne()
+    } else if wb == WBIN_SLT {
+        cc_slt()
+    } else if wb == WBIN_SLE {
+        cc_sle()
+    } else if wb == WBIN_SGT {
+        cc_sgt()
+    } else if wb == WBIN_SGE {
+        cc_sge()
+    } else if wb == WBIN_ULT {
+        cc_ult()
+    } else if wb == WBIN_ULE {
+        cc_ule()
+    } else if wb == WBIN_UGT {
+        cc_ugt()
+    } else if wb == WBIN_UGE {
+        cc_uge()
+    } else {
+        return Value { id: invalid() };
+    };
+    let cmp = ins_icmp(inout b, cc, lhs, rhs);
+    ins_uextend(inout b, ty_i64(), cmp)
 }
