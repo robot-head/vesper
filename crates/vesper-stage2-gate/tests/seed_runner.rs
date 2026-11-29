@@ -235,12 +235,37 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 }
             }
         ";
-        let error = build(&a, &dir, "region-brands", wrong_capability)
-            .expect_err("a callee cannot read a box through a different region");
-        assert!(
-            error.contains("E0792: this box belongs to region of get"),
-            "{error}"
-        );
+        let linear_get = "
+            linear struct T { v: i64 }
+            fn main() -> i64 {
+                region r {
+                    let b = r.box(T { v: 1 });
+                    let T { v } = r.get(b);
+                    v
+                }
+            }
+        ";
+        let copy_take = "fn main() -> i64 { region r { let b = r.box(1); r.take(b) } }";
+        for (name, src, expected) in [
+            (
+                "region-brands",
+                wrong_capability,
+                "E0792: this box belongs to region of get",
+            ),
+            (
+                "region-linear-get",
+                linear_get,
+                "E0793: 'get' needs a copy payload, but T is Linear",
+            ),
+            (
+                "region-copy-take",
+                copy_take,
+                "E0794: 'take' moves out of a unique box, but i64 is copy and its box may be aliased",
+            ),
+        ] {
+            let error = build(&a, &dir, name, src).expect_err("Stage 2 rejects the region program");
+            assert!(error.contains(expected), "{name}: {error}");
+        }
         eprintln!(
             "vwasm differential: {compared} runs compared ({traps} traps), {fuel_skips} over the fuel limit, {imports} with other imports, {refused} not built by stage A, {} differ",
             diffs.len()
