@@ -62,10 +62,12 @@ use @vesper/cranelift::{
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
+use @vesper/codegen-seq-emit::strings::{str_append};
 use @vesper/codegen-seq-emit::bytes::{compare_bytes, find_bytes, seq_fill_elems};
 use @vesper/codegen-seq-emit::common::{
-    ElemDesc, NO_VALUE_WORD, runtime_call, seq_move, seq_set_len_if
+    ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if
 };
+use @vesper/codegen-seq-emit::drops::{emit_drop_tree_words};
 use super::wide::{emit_wide_binary, emit_wide_unary};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
@@ -230,6 +232,11 @@ const TAIL_EXTEND: u64 = 2;
 // A `String`'s `reserve` (#2653), and the byte stride its growth takes.
 const SEQ_STR_RESERVE: u64 = 40;
 const BYTE_STRIDE: i64 = 1;
+// A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
+const SEQ_STR_PUSH_STR: u64 = 53;
+// `copy_from` and `try_copy_from` (#2653): `seq_fits`, then the source's
+// elements moved in (`seq_move`), behind a raise or a branch on the fit.
+const SEQ_COPY_FROM: u64 = 54;
 // `ChunkSeq::with_capacity` (`seq_make`), then its element stride.
 const SEQ_WITH_CAPACITY: u64 = 41;
 // `SEQ_FUSED_TRY_GET` and `SEQ_TRY_GET` of a `ChunkSeq` receiver.
@@ -298,6 +305,9 @@ const INST_BIND_FIELDS: u64 = 72;
 const CALLEE_ID_MASK: u64 = 4294967295;
 // `codegen_swap::body::SRET_CALL` (#2654).
 const SRET_CALL: u64 = 34359738368;
+// `codegen_swap::body::ZEROED_CALL`: with `SRET_CALL`, a result that is not
+// plain data, whose fresh storage is zeroed (#2962).
+const ZEROED_CALL: u64 = 68719476736;
 // A `Fail` handler (#2657): its handled body and clauses as nested graphs.
 const INST_HANDLE: u64 = 60;
 // `codegen_swap::body::NESTED_CALLS_SHIFT` (#2657): the callee count word
@@ -316,6 +326,15 @@ const HANDLER_HOME: u64 = 131072;
 // A sequence drop slot (`fip::seq_drop_plan`, #2653): freed when it is
 // bound again and at each return.
 const DROP_SLOT: u64 = 262144;
+// With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
+const FIELDS_SLOT: u64 = 524288;
+// A struct slot's words in `Body::field_slots`: the local, its storage's
+// size, its tree's start and length in `field_trees`, its storage.
+const FIELD_SLOT_SIZE: u64 = 1;
+const FIELD_SLOT_TREE: u64 = 2;
+const FIELD_SLOT_TREE_LEN: u64 = 3;
+const FIELD_SLOT_STORAGE: u64 = 4;
+const FIELD_SLOT_WORDS: u64 = 5;
 // A read of a drop slot moved out (`seq_drop_moved`).
 const INST_READ_MOVED: u64 = 82;
 const INST_DROP_TEMP: u64 = 83;
@@ -332,6 +351,9 @@ const INST_DATA: u64 = 32;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
 const INST_READ_COPY: u64 = 35;
+// A struct drop slot moved out: its copy, then the slot left empty
+// (`seq_drop_moved`'s `DROP_MOVED_CLEAR`).
+const INST_READ_COPY_MOVED: u64 = 127;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 // Split struct locals (@vesper/codegen-scalar splits.ves, #2924).
@@ -1165,6 +1187,10 @@ pub struct Body {
     invariant: ChunkSeq[u32],
     // The sequence drop slots, by local index, in name order.
     drops: ChunkSeq[u64],
+    // The struct drop slots (#2909): (local, size, tree start, tree
+    // length, storage) each, the trees' words in `field_trees`.
+    field_slots: ChunkSeq[u64],
+    field_trees: ChunkSeq[u64],
     // The sequence runtime's argument words, empty when the request gave
     // none (`emit_body_words`).
     runtime: ChunkSeq[u64],
@@ -1212,6 +1238,21 @@ pub struct Body {
 }
 
 impl Body {
+    // The position in `field_slots` of struct slot `local`, or NO_LOCAL.
+    fn field_slot(in self, local: u64) -> u64 {
+        let mut at: u64 = 0;
+        loop {
+            if at >= self.field_slots.len() {
+                break;
+            }
+            if at64(in self.field_slots, at) == local {
+                return at;
+            }
+            at = wrapping_add(at, FIELD_SLOT_WORDS);
+        }
+        NO_LOCAL
+    }
+
     fn is_drop_slot(in self, local: u64) -> bool {
         for k in 0..self.drops.len() {
             if at64(in self.drops, k) == local {
@@ -1227,6 +1268,30 @@ impl Body {
     fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) eff [Ffi[Cranelift]] {
         self.ensure_runtime(inout b, inout m);
         let value = self.use_local(inout b, local);
+        let at = self.field_slot(local);
+        if at != NO_LOCAL {
+            // `DROP_FREE_GUARD` of a struct slot: its drop tree unless it
+            // is empty (0).
+            let start = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE));
+            let len = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE_LEN));
+            let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
+            let free = create_block(inout b);
+            let done = create_block(inout b);
+            ins_brif0(inout b, present, free, done);
+            switch_to_block(inout b, free);
+            let mut pos: u64 = 0;
+            emit_drop_tree_words(
+                in self.field_trees[start..wrapping_add(start, len)],
+                inout pos,
+                inout b,
+                inout m,
+                value
+            );
+            let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            ins_jump(inout b, done, in no_args.as_slice());
+            switch_to_block(inout b, done);
+            return;
+        }
         let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
         let free = create_block(inout b);
         let done = create_block(inout b);
@@ -2116,6 +2181,23 @@ impl Body {
         ins_stack_addr(inout b, module_pointer_type(in m), slot, 0)
     }
 
+    // The fresh storage a call with callee `word` writes its `size`-byte
+    // result to (`call_function_into`): zeroed when the result is not plain
+    // data (`ZEROED_CALL`, #2962), else as `storage` makes it.
+    fn call_storage(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        size: u64,
+        word: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        if (word & ZEROED_CALL) != 0 {
+            self.zeroed(inout b, in m, size)
+        } else {
+            self.storage(inout b, in m, size)
+        }
+    }
+
     // `Codegen::copy_bytes` of `size` bytes (whole words) from `from` to
     // `to`: a load and a store per word.
     fn copy_words(
@@ -2726,6 +2808,17 @@ impl Body {
         if form == SEQ_STR_RESERVE {
             self.ensure_runtime(inout b, inout m);
             return str_reserve(inout b, inout m, x, y);
+        }
+        if form == SEQ_COPY_FROM {
+            return self.seq_copy_from(inout b, inout m, inout w, x, y, z);
+        }
+        if form == SEQ_STR_PUSH_STR {
+            // `str_op`'s `PushStr`: the source's length and data, appended.
+            self.ensure_runtime(inout b, inout m);
+            let n = ins_load(inout b, ty_i64(), PLAIN, y, STR_LEN);
+            let data = ins_load(inout b, ty_i64(), PLAIN, y, STR_DATA);
+            str_append(inout b, inout m, x, data, n);
+            return ins_iconst(inout b, ty_i64(), 0);
         }
         if hoisted
             && (form == SEQ_SET
@@ -3442,6 +3535,78 @@ impl Body {
 
     // `extend` from a slice or a sequence `y`: its elements moved after
     // the receiver's once `seq_reserve_then` has the room.
+    // `CopyFrom`: the receiver's view, the source's, `seq_fits(len, at, n)`,
+    // then (`seq_when`) a raise when it does not fit and the move, or for
+    // `try_copy_from` the move on a branch and the fit as the result.
+    fn seq_copy_from(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        at: Value,
+        y: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let from_seq = w.next() != 0;
+        let stride = w.next();
+        let total = w.next() != 0;
+        let (h, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let (sh, sstart, n) = if from_seq {
+            self.chunk_view(inout b, y)
+        } else {
+            self.seq_view(inout b, y)
+        };
+        let below = ins_icmp(inout b, cc_ule(), at, len);
+        let room = ins_isub(inout b, len, at);
+        let fits = ins_icmp(inout b, cc_ule(), n, room);
+        let valid = ins_band(inout b, below, fits);
+        if !total {
+            let index = w.next();
+            let size = w.next();
+            let tag = w.next();
+            if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                return Value { id: invalid() };
+            }
+            self.copy_in(inout b, inout m, h, start, at, sh, sstart, n, stride);
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        let yes = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, valid, yes, done);
+        switch_to_block(inout b, yes);
+        self.copy_in(inout b, inout m, h, start, at, sh, sstart, n, stride);
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_jump(inout b, done, in none.as_slice());
+        switch_to_block(inout b, done);
+        ins_uextend(inout b, ty_i64(), valid)
+    }
+
+    // `copy_from`'s write: `n` elements of `stride` bytes from the source's
+    // start to the receiver's element `at`.
+    fn copy_in(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        h: Value,
+        start: Value,
+        at: Value,
+        sh: Value,
+        sstart: Value,
+        n: Value,
+        stride: u64
+    ) eff [Ffi[Cranelift]] {
+        let dst = self.seq_elem_addr(inout b, h, start, at, stride);
+        let z = ins_iconst(inout b, ty_i64(), 0);
+        let src = self.seq_elem_addr(inout b, sh, sstart, z, stride);
+        let bytes = ins_imul_imm(inout b, n, wrapping_i64(stride));
+        seq_move(inout b, in m, dst, src, bytes);
+    }
+
     fn seq_extend(
         inout self,
         inout b: Builder,
@@ -3824,7 +3989,24 @@ impl Body {
             if local != NO_LOCAL && self.is_drop_slot(local) {
                 self.drop_free(inout b, inout m, local);
             }
-            if local != NO_LOCAL {
+            // A struct slot's value is copied into the slot's own storage,
+            // which the binding then names (`DROP_REBIND_COPY`).
+            let at = if local != NO_LOCAL {
+                self.field_slot(local)
+            } else {
+                NO_LOCAL
+            };
+            if at != NO_LOCAL {
+                let size = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_SIZE));
+                let storage = Value {
+                    id: wrapping_u32(at64(
+                        in self.field_slots,
+                        wrapping_add(at, FIELD_SLOT_STORAGE)
+                    ))
+                };
+                copy_bytes(inout b, x, storage, wrapping_u32(size));
+                self.def_local(inout b, local, storage);
+            } else if local != NO_LOCAL {
                 self.def_local(inout b, local, x);
             }
             ins_iconst(inout b, ty_i64(), 0)
@@ -4027,7 +4209,7 @@ impl Body {
                     out = if !is_invalid(home) {
                         home
                     } else {
-                        self.storage(inout b, in m, size)
+                        self.call_storage(inout b, in m, size, word)
                     };
                     let mut with_out: ChunkSeq[u32] = ChunkSeq::new[u32]();
                     with_out.push(out.id);
@@ -4053,7 +4235,7 @@ impl Body {
                     out = if self.sret != invalid() && has_call(in self.homes, dest) {
                         Value { id: self.sret }
                     } else {
-                        self.storage(inout b, in m, result_size)
+                        self.call_storage(inout b, in m, result_size, word)
                     };
                     let mut with_out: ChunkSeq[u32] = ChunkSeq::new[u32]();
                     with_out.push(out.id);
@@ -4238,7 +4420,7 @@ impl Body {
                 result = if self.sret != invalid() && has_call(in self.homes, dest) {
                     Value { id: self.sret }
                 } else {
-                    self.storage(inout b, in m, size)
+                    self.call_storage(inout b, in m, size, word)
                 };
                 let mut with_out: ChunkSeq[u32] = ChunkSeq::new[u32]();
                 with_out.push(result.id);
@@ -4944,13 +5126,13 @@ impl Body {
                 return false;
             }
             v
-        } else if kind == INST_READ_COPY {
+        } else if kind == INST_READ_COPY || kind == INST_READ_COPY_MOVED {
             let local = w.next();
             let size = w.next();
             let from = self.use_local(inout b, local);
             // The one read of a local whose storage is the result's home
             // (#2654, `aggregates::plan`) yields that storage.
-            if !is_invalid(self.home_pointer(inout b, in m, dest)) {
+            let out = if !is_invalid(self.home_pointer(inout b, in m, dest)) {
                 from
             } else {
                 let to = self.storage(inout b, in m, size);
@@ -4964,7 +5146,30 @@ impl Body {
                     off = wrapping_add(off, widen_u64(WORD_BYTES));
                 }
                 to
+            };
+            if kind == INST_READ_COPY_MOVED {
+                // What the slot owned now belongs to the copy: the slot is
+                // zeroed, unless it was never bound (0).
+                let ptr = self.use_local(inout b, local);
+                let bound = ins_icmp_imm(inout b, cc_ne(), ptr, 0);
+                let clear = create_block(inout b);
+                let done = create_block(inout b);
+                ins_brif0(inout b, bound, clear, done);
+                switch_to_block(inout b, clear);
+                let mut off: u64 = 0;
+                loop {
+                    if off >= size {
+                        break;
+                    }
+                    let zero = ins_iconst(inout b, ty_i64(), 0);
+                    ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(off));
+                    off = wrapping_add(off, widen_u64(WORD_BYTES));
+                }
+                let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                ins_jump(inout b, done, in no_args.as_slice());
+                switch_to_block(inout b, done);
             }
+            out
         } else if kind == INST_FOREIGN {
             let out = self.foreign(inout b, inout m, inout w, in ops);
             if is_invalid(out) {
@@ -5041,6 +5246,21 @@ impl Body {
                 let p = append_block_param(inout b, self.block(bi), lane_type(at64(in lanes, i)));
                 let ok = self.params.try_set(i, p.id);
             }
+        }
+        // `seq_drop_slots`, after the block parameters: each struct slot's
+        // own zeroed storage (`DROP_SLOTS_FIELDS`).
+        let mut at: u64 = 0;
+        loop {
+            if at >= self.field_slots.len() {
+                break;
+            }
+            let storage_at = wrapping_add(at, FIELD_SLOT_STORAGE);
+            if at64(in self.field_slots, storage_at) == widen_u64(invalid()) {
+                let size = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_SIZE));
+                let storage = alloc(inout b, in m, wrapping_u32(size));
+                let _ = self.field_slots.try_set(storage_at, widen_u64(storage.id));
+            }
+            at = wrapping_add(at, FIELD_SLOT_WORDS);
         }
         // The lowering order.
         let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -5986,6 +6206,8 @@ pub fn emit_body_words(
         entry_reads: ChunkSeq::new[u32](),
         invariant: ChunkSeq::new[u32](),
         drops: ChunkSeq::new[u64](),
+        field_slots: ChunkSeq::new[u64](),
+        field_trees: ChunkSeq::new[u64](),
         runtime: ChunkSeq::new[u64](),
         fused: ChunkSeq::new[u64](),
         views: ChunkSeq::new[u64](),
@@ -6036,6 +6258,17 @@ pub fn emit_body_words(
         s.kinds.push(kind_word & KIND_MASK);
         if (kind_word & DROP_SLOT) != 0 {
             s.drops.push(k);
+        }
+        if (kind_word & FIELDS_SLOT) != 0 {
+            s.field_slots.push(k);
+            s.field_slots.push(w.next());
+            let n = w.next();
+            s.field_slots.push(s.field_trees.len());
+            s.field_slots.push(n);
+            s.field_slots.push(widen_u64(invalid()));
+            for _ in 0..n {
+                s.field_trees.push(w.next());
+            }
         }
         let mut address = invalid();
         // A local a handler names keeps its slot on the optimize path too

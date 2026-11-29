@@ -361,6 +361,7 @@ impl Lowering<'_> {
             ExprKind::Literal(Literal::Bool(_)) => Type::named("bool"),
             ExprKind::Literal(Literal::Float(_)) => Type::named("f64"),
             ExprKind::Literal(Literal::String(_)) => Type::named("String"),
+            ExprKind::Literal(l @ Literal::ByteString(_)) => crate::check::literal_type(l),
             ExprKind::Struct { name, .. } if self.decls.fields.contains_key(name) => {
                 Type::Named(name.clone(), vec![])
             }
@@ -690,6 +691,7 @@ impl Lowering<'_> {
                 hoisted.push(Statement::Let {
                     pat: Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(name),
                         span: pat_span,
                     },
@@ -713,6 +715,7 @@ impl Lowering<'_> {
                 hoisted.push(Statement::Let {
                     pat: Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Bind(name),
                         span: pat_span,
                     },
@@ -1001,6 +1004,7 @@ impl Lowering<'_> {
                         field(n),
                         Pattern {
                             integer_kind: None,
+                            float_kind: None,
                             kind: PatternKind::Bind(renamed.get(n).cloned().unwrap_or(n.clone())),
                             span,
                         },
@@ -1015,6 +1019,7 @@ impl Lowering<'_> {
                     statements: vec![Statement::Let {
                         pat: Pattern {
                             integer_kind: None,
+                            float_kind: None,
                             kind: PatternKind::Constructor {
                                 name: struct_name.clone(),
                                 fields,

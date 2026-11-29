@@ -320,6 +320,63 @@ fn saturating_casts_clamp_and_handle_floats() {
 }
 
 #[test]
+fn scalar_literals_have_fixed_integer_types() {
+    agree(
+        r"const SEP: u8 = b':';
+          fn classify(x: u8) -> u32 {
+              match x { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' }
+          }
+          fn main() -> (u32, u32, u32, u8) {
+              (classify(b':'), classify(b'\xFF'), classify(b' '), b'\'')
+          }",
+        "(955, 128578, 0, 39)",
+    );
+    rejects("fn f() -> u8 { 'a' }", "E0200");
+    rejects("fn f() -> u32 { b'a' }", "E0200");
+}
+
+#[test]
+fn numeric_suffixes_fix_width_and_round_once() {
+    agree(
+        "fn classify(x: f32) -> bool { match x { -1.5f32 => true, _ => false } }
+         fn main() -> (u8, i8, u64, i128, u128, u32, bool) {
+            (0xff_u8, -128i8, 18446744073709551615u64,
+             -170141183460469231731687303715884105728i128,
+             340282366920938463463374607431768211455u128,
+             to_bits_f32(1.0000000596046447753906250000000001f32), classify(-1.5f32))
+         }",
+        "(255, -128, 18446744073709551615, -170141183460469231731687303715884105728, 340282366920938463463374607431768211455, 1065353217, true)",
+    );
+    rejects("fn f() -> i64 { 1u8 }", "E0200");
+    rejects("fn f() -> u8 { 256u8 }", "E0200");
+    rejects("fn f() -> i8 { -129i8 }", "E0200");
+    rejects("fn f(x: u8) { match x { 256u8 => (), _ => () } }", "E0209");
+    rejects("fn f(x: f32) { match x { 0f64 => (), _ => () } }", "E0200");
+}
+
+#[test]
+fn byte_strings_borrow_exact_static_bytes() {
+    agree(
+        r#"fn len(in s: Slice[u8]) -> u64 { s.len() }
+           fn main() -> (u8, u64, u64) {
+               let s = b"A\xFF\0";
+               let byte = match s.try_get(1) { Some(x) => x, None => 0u8 };
+               (byte, len(s), len(b""))
+           }"#,
+        "(255, 3, 0)",
+    );
+    rejects(r#"fn f() { let mut bytes = b"A"; }"#, "E1531");
+    rejects(
+        r#"fn f() { let bytes = b"A"; bytes.try_set(0, 1); }"#,
+        "E0307",
+    );
+    rejects(
+        r#"fn sink_bytes(inout s: Slice[u8]) {} fn f() { sink_bytes(inout b"A"); }"#,
+        "E0300",
+    );
+}
+
+#[test]
 fn conversions_agree_between_every_pair_of_kinds() {
     for from in INTEGER_KINDS {
         let values = boundaries(from);
