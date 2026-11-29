@@ -14,7 +14,7 @@ mod pact_binding;
 #[path = "../../../../tests/common/pact_words.rs"]
 mod pact_words;
 
-use super::{Registry, Swap, check_words, must, on, open, pass, stats};
+use super::{Registry, Swap, check_words, must, on, pass, stats};
 
 /// Packages whose trait declarations the Vesper declaration pass checked.
 static PACT_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -167,13 +167,13 @@ const VESPER_PACT_SESSION: vesper::pact_frontend::PactSessionTable =
     vesper::pact_frontend::PactSessionTable {
         open: |module, base_world, identity, solver, fingerprint| {
             let timer = stats::Timer::start();
-            let (max_depth, max_steps, max_fix) = solver.map_or((48, 100_000, 16), |s| {
-                (
-                    s.max_depth as u64,
-                    s.max_steps,
-                    s.max_fixpoint_iterations as u64,
-                )
-            });
+            // Rust's own limits when the caller sets none.
+            let s = solver.unwrap_or_default();
+            let (max_depth, max_steps, max_fix) = (
+                s.max_depth as u64,
+                s.max_steps,
+                s.max_fixpoint_iterations as u64,
+            );
             let prelude = vesper::pact_frontend::prelude_world();
             let input = pact_words::session_input(
                 module,
@@ -210,14 +210,8 @@ const VESPER_PACT_SESSION: vesper::pact_frontend::PactSessionTable =
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
     pass("declaration_pass", "pact-declarations", "#2517"),
-    open(
-        "pact_session",
-        "no flip-gate workload: the session also answers every later solve and mono check, so it needs an end-to-end check_package timing (#2684)",
-    ),
-    open(
-        "builtin_wanted",
-        "flip gate FAIL ~4.2x: the swap encodes the whole module to answer one bit (scripts/ci/flip-gate/pact-builtin-wanted.json, #2684)",
-    ),
+    pass("pact_session", "pact-session", "#2684"),
+    pass("builtin_wanted", "pact-builtin-wanted", "#2684"),
     pass("deps_pass", "pact-deps", "#2684"),
 ];
 
