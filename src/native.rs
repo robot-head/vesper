@@ -4428,7 +4428,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         // (`ZEROED_CALL`), as `call_function_into` allocates it.
         let sret_result = self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
-            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate());
+            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
+            // A `String` result stays with the walk, which frees it as a
+            // string temporary.
+            && !crate::strings::is_string_type(&result_type);
         let zeroed = if sret_result && !aggregates::plain_data(self.world, &result_type) {
             crate::codegen_swap::body::ZEROED_CALL
         } else {
