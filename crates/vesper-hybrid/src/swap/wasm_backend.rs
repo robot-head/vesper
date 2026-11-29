@@ -185,9 +185,6 @@ pub(crate) fn wasm_build_input(
     if super::env_off("VESPER_HYBRID_DRIVER_WASM") {
         return None;
     }
-    if !w.functions.contains_key(entry) {
-        return None;
-    }
     let program = wasm_words::backend_program(w, o)?;
     wasm_words::wasm_input(w, &program, entry, o)
 }
