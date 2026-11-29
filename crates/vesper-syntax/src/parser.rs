@@ -26,6 +26,7 @@ pub const TYPE: SyntaxKind = SyntaxKind(204);
 pub const BLOCK: SyntaxKind = SyntaxKind(205);
 pub const ERROR_NODE: SyntaxKind = SyntaxKind(206);
 pub const INCOMPLETE: SyntaxKind = SyntaxKind(207);
+mod effect_aliases;
 mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
@@ -464,6 +465,7 @@ fn parse_module_profile(
         trait_bounds: vec![],
         uses: vec![],
         public_items: vec![],
+        effect_aliases: vec![],
         extra_items: vec![],
         pending_bounds: vec![],
         limits,
@@ -508,6 +510,13 @@ fn parse_module_profile(
     }
     if !surface {
         lower_const_uses(&mut module);
+        if !p.halted
+            && !p.effect_aliases.is_empty()
+            && let Err(diagnostic) =
+                effect_aliases::expand(&mut module, std::mem::take(&mut p.effect_aliases), p.limits)
+        {
+            p.diagnostic(diagnostic);
+        }
     }
     let green = p.builder.finish();
     if let Some(macros) = macros
@@ -530,6 +539,13 @@ fn parse_module_profile(
         diagnostics: p.diagnostics,
     })
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BracketType {
+    Shape,
+    Array,
+    Projection,
+}
+
 struct Parser<'a> {
     surface: bool,
     template_scopes: bool,
@@ -549,6 +565,7 @@ struct Parser<'a> {
     uses: Vec<UseDecl>,
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
+    effect_aliases: Vec<effect_aliases::Alias>,
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
@@ -946,7 +963,7 @@ impl<'a> Parser<'a> {
     fn at_path_root(&self) -> bool {
         match self.kind() {
             K::SelfKw => self.nth(1) == K::ColonColon,
-            K::Lower => self.text(0) == "super" && self.nth(1) == K::ColonColon,
+            K::Lower => self.nth(1) == K::ColonColon,
             K::At => {
                 // The adjacent tokens of a package name, then `::`.
                 let mut end = self.tokens[self.index(0)].span.end;
@@ -1002,6 +1019,9 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
+    fn at_mode(&self, offset: usize) -> bool {
+        matches!(self.nth(offset), K::Copy | K::Affine | K::Linear)
+    }
     /// A pass mode (`in`, `inout`, `sink`) in a function type, where one is
     /// always a mode.
     fn pass(&mut self) -> (Pass, bool) {
@@ -1041,8 +1061,8 @@ impl<'a> Parser<'a> {
                     // is recovered from use by `vesper::tensor_types`.
                     self.bump_token();
                 } else {
-                    // `T: Ord`, `T: mod copy`, or several joined by `+`
-                    // (`T: mod copy + Ord + Hash`).
+                    // Trait bounds and an optional usage bound share one list.
+                    let mut saw_mode = false;
                     loop {
                         if self.at(K::Upper) {
                             let start = self.start();
@@ -1054,7 +1074,13 @@ impl<'a> Parser<'a> {
                                 owner: String::new(),
                             });
                         } else {
-                            self.expect(K::Mod);
+                            if !self.at_mode(0) {
+                                self.expect(K::Mod);
+                            }
+                            if saw_mode {
+                                self.error("duplicate modal bound");
+                            }
+                            saw_mode = true;
                             bound = self.mode().unwrap_or_else(|| {
                                 self.error("expected modal bound");
                                 Mode::Linear
@@ -1084,17 +1110,23 @@ impl<'a> Parser<'a> {
             if self.at_word(0, "pub")
                 && ((self.nth(1) == K::Lower && self.nth(2) == K::Colon)
                     || ((self.at_word(1, "hot") || self.at_word(1, "cold"))
-                        && self.nth(2) == K::Lower
-                        && self.nth(3) == K::Colon))
+                        && (self.nth(2) == K::Lower && self.nth(3) == K::Colon || self.at_mode(2)))
+                    || self.at_mode(1))
             {
                 self.bump_token();
             }
-            let temperature = if self.at_word(0, "hot") && self.nth(1) == K::Lower {
-                self.bump_token();
-                Some(FieldTemperature::Hot)
-            } else if self.at_word(0, "cold") && self.nth(1) == K::Lower {
-                self.bump_token();
-                Some(FieldTemperature::Cold)
+            let temperature =
+                if self.at_word(0, "hot") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Hot)
+                } else if self.at_word(0, "cold") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Cold)
+                } else {
+                    None
+                };
+            let leading = if self.nth(1) != K::Colon {
+                self.mode()
             } else {
                 None
             };
@@ -1113,12 +1145,15 @@ impl<'a> Parser<'a> {
                 self.builder.finish_node();
             }
             let modality = if self.eat(K::AtAt) {
+                if leading.is_some() {
+                    self.error("duplicate field modality");
+                }
                 Some(self.mode().unwrap_or_else(|| {
                     self.error("expected field modality");
                     Mode::Linear
                 }))
             } else {
-                None
+                leading
             };
             out.push(Field {
                 name,
@@ -1350,6 +1385,23 @@ impl<'a> Parser<'a> {
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
             return Some((Item::Function(Box::new(self.const_item(start))), public));
+        }
+        if self.at(K::Effect) && self.at_word(1, "alias") {
+            if public {
+                self.error("effect-row aliases are local to their module");
+            }
+            self.bump_token();
+            self.bump_token();
+            let name = self.upper();
+            self.expect(K::Eq);
+            let row = self.effect_row();
+            self.expect(K::Semi);
+            self.effect_aliases.push(effect_aliases::Alias {
+                name,
+                row,
+                span: start..self.end(),
+            });
+            return None;
         }
         if self.at_word(0, "trait") {
             return Some((Item::Trait(self.trait_decl(start, public)), public));
@@ -1913,30 +1965,36 @@ impl<'a> Parser<'a> {
             mode,
         }
     }
-    /// Whether the `[` at the cursor opens an array type `[T; N]`: a `;`
-    /// at bracket depth one before the matching `]`. A tensor shape
-    /// `[M, N]` has none.
-    fn array_type_ahead(&self) -> bool {
+    /// Distinguish `[T; N]`, `[T as Trait]::Assoc` and a tensor shape.
+    fn bracket_type_ahead(&self) -> BracketType {
+        if !self.at(K::LBracket) {
+            return BracketType::Shape;
+        }
         let mut depth = 0usize;
-        for token in &self.tokens[self.pos..] {
+        let mut subject = false;
+        let mut after_as = false;
+        for token in self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia()) {
             let k = token.kind;
-            if k.trivia() {
-                continue;
+            if after_as && k == K::Upper {
+                return BracketType::Projection;
             }
+            after_as =
+                depth == 1 && subject && k == K::Lower && &self.source[token.span.clone()] == "as";
+            subject |= depth == 1;
             match k {
-                K::LBracket | K::LParen | K::LBrace => depth += 1,
-                K::RBracket | K::RParen | K::RBrace => {
+                K::LBracket | K::LParen | K::LBrace | K::Lt => depth += 1,
+                K::RBracket | K::RParen | K::RBrace | K::Gt => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return false;
+                        break;
                     }
                 }
-                K::Semi if depth == 1 => return true,
-                K::Eof => return false,
+                K::Semi if depth == 1 => return BracketType::Array,
+                K::Eof => break,
                 _ => {}
             }
         }
-        false
+        BracketType::Shape
     }
     /// The integer literal length `N` of `[T; N]` or `[x; N]`.
     fn array_length(&mut self) -> usize {
@@ -1959,11 +2017,20 @@ impl<'a> Parser<'a> {
     }
     fn ty_inner(&mut self) -> Type {
         self.builder.start_node(TYPE);
+        let brackets = self.bracket_type_ahead();
+        let leading = if self.at_mode(0) && self.nth(1) == K::Fn {
+            self.mode()
+        } else {
+            None
+        };
         let result = if self.eat(K::Fn) {
             let mode = if self.eat(K::At) {
+                if leading.is_some() {
+                    self.error("duplicate function type modality");
+                }
                 self.mode().unwrap_or(Mode::Affine)
             } else {
-                Mode::Affine
+                leading.unwrap_or(Mode::Affine)
             };
             self.function_signature(mode)
         } else if self.eat(K::LParen) {
@@ -1976,7 +2043,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(K::RParen);
             Type::Tuple(args)
-        } else if self.at(K::LBracket) && self.array_type_ahead() {
+        } else if brackets == BracketType::Array {
             // A fixed-size array `[T; N]` (§5): the homogeneous `N`-tuple.
             self.bump_token();
             let element = self.ty();
@@ -1990,6 +2057,22 @@ impl<'a> Parser<'a> {
                 n = 0;
             }
             Type::Tuple(vec![element; n])
+        } else if self.at(K::Lt) || brackets == BracketType::Projection {
+            let end = if self.at(K::Lt) { K::Gt } else { K::RBracket };
+            self.bump_token();
+            // `[T as Trait[args]]::Assoc`, with legacy angle brackets.
+            let self_ty = self.ty();
+            if self.at_word(0, "as") {
+                self.bump_token();
+            } else {
+                self.error("expected 'as' in a qualified projection");
+            }
+            let trait_name = self.upper();
+            let trait_args = self.type_args();
+            self.expect(end);
+            self.expect(K::ColonColon);
+            let assoc = self.upper();
+            projection_type(self_ty, Some((trait_name, trait_args)), assoc)
         } else if self.eat(K::LBracket) {
             // A tensor shape `[M, N * K, 128]` (§28.2), encoded as the
             // unspellable `[]` type over its dimensions (see SHAPE_TYPE).
@@ -2003,20 +2086,6 @@ impl<'a> Parser<'a> {
             }
             self.expect(K::RBracket);
             Type::Named(SHAPE_TYPE.into(), dims)
-        } else if self.eat(K::Lt) {
-            // `<T as Trait[args]>::Assoc`
-            let self_ty = self.ty();
-            if self.at_word(0, "as") {
-                self.bump_token();
-            } else {
-                self.error("expected 'as' in a qualified projection");
-            }
-            let trait_name = self.upper();
-            let trait_args = self.type_args();
-            self.expect(K::Gt);
-            self.expect(K::ColonColon);
-            let assoc = self.upper();
-            projection_type(self_ty, Some((trait_name, trait_args)), assoc)
         } else if self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper {
             // `dyn Trait[args]` (manuscript §5 `DynType`, §7.1).
             self.bump_token();
@@ -2408,7 +2477,18 @@ impl<'a> Parser<'a> {
         let mut args = vec![];
         if self.eat(K::LBracket) {
             while !self.at(K::RBracket) && !self.at(K::Eof) {
-                if self.at(K::Lower)
+                if self.at(K::Eff) && matches!(self.nth(1), K::Lower | K::LBracket) {
+                    self.bump_token();
+                    let row = if self.at(K::LBracket) {
+                        self.effect_row()
+                    } else {
+                        Effects {
+                            instances: vec![],
+                            tail: Some(self.lower()),
+                        }
+                    };
+                    args.push(Type::Row(row));
+                } else if self.at(K::Lower)
                     && !self.primitive()
                     && !self.at_path_root()
                     && !(self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper)
@@ -2480,6 +2560,9 @@ impl<'a> Parser<'a> {
         if !self.eat(K::Eff) {
             return Effects::default();
         }
+        self.effect_row()
+    }
+    fn effect_row(&mut self) -> Effects {
         self.expect(K::LBracket);
         let mut out = Effects::default();
         while !self.at(K::RBracket) && !self.at(K::Eof) {
@@ -2516,7 +2599,7 @@ impl<'a> Parser<'a> {
     fn statement_anchor(&self) -> bool {
         matches!(self.kind(), K::Let | K::Match | K::Return | K::If)
             || (self.at(K::Handle) && self.handle_starts())
-            || self.at_word(0, "while")
+            || (self.at_word(0, "while") && self.core_while())
     }
     fn recover_statement(&mut self) {
         if self.at(K::Semi) {
@@ -2636,17 +2719,20 @@ impl<'a> Parser<'a> {
                 });
             } else {
                 let diagnostics_before = self.diagnostics.len();
+                let scoped_model = self.scoped_model_starts();
                 let e = self.expr();
                 if self.eat(K::Semi) {
                     statements.push(Statement::Expr(e));
-                } else if matches!(
-                    e.kind,
-                    ExprKind::Loop(_)
-                        | ExprKind::For { .. }
-                        | ExprKind::If { .. }
-                        | ExprKind::Match { .. }
-                        | ExprKind::Handle { .. }
-                ) && self.source[..e.span.end.min(self.source.len())].ends_with('}')
+                } else if (scoped_model
+                    || matches!(
+                        e.kind,
+                        ExprKind::Loop(_)
+                            | ExprKind::For { .. }
+                            | ExprKind::If { .. }
+                            | ExprKind::Match { .. }
+                            | ExprKind::Handle { .. }
+                    ))
+                    && self.source[..e.span.end.min(self.source.len())].ends_with('}')
                     && !matches!(self.kind(), K::RBrace | K::Eof)
                 {
                     // A block-like statement ending in `}` needs no `;` before
@@ -2803,6 +2889,7 @@ impl<'a> Parser<'a> {
         self.builder.start_node(EXPR);
         let e = match self.kind() {
             K::Handle if self.handle_starts() => self.handle(),
+            K::With if self.scoped_model_starts() => self.scoped_model(),
             K::Lower
                 if self.at_word(0, "region")
                     && self.nth(1) == K::Lower
@@ -2813,7 +2900,7 @@ impl<'a> Parser<'a> {
             K::Match => self.match_expr(),
             K::If => self.if_expr(),
             K::Lower if self.at_word(0, "loop") && self.nth(1) == K::LBrace => self.loop_expr(),
-            K::Lower if self.at_word(0, "while") => self.while_expr(),
+            K::Lower if self.at_word(0, "while") && self.core_while() => self.while_expr(),
             K::Lower if self.at_word(0, "for") && self.for_header() => self.for_expr(),
             K::Lower if self.at_word(0, "break") && !self.bound_values.contains("break") => {
                 self.jump_expr(false)
@@ -2827,6 +2914,26 @@ impl<'a> Parser<'a> {
         self.builder.finish_node();
         e
     }
+    fn scoped_model_starts(&self) -> bool {
+        self.at(K::With) && self.at_word(1, "model")
+    }
+
+    fn scoped_model(&mut self) -> Expr {
+        let start = self.start();
+        self.bump_token();
+        self.bump_token();
+        let model = self.upper();
+        let body_start = self.start();
+        self.model_uses.push(ModelUse {
+            model,
+            span: start..self.end(),
+            scope: body_start..body_start,
+        });
+        let mut body = self.block();
+        body.span.start = start;
+        body
+    }
+
     /// `loop { body }` (manuscript `LoopExpr`).
     fn loop_expr(&mut self) -> Expr {
         let start = self.start();
@@ -2836,6 +2943,48 @@ impl<'a> Parser<'a> {
             kind: ExprKind::Loop(body),
             span: start..self.end(),
         }
+    }
+
+    /// Whether `while` starts a core `while` loop: its header runs to a `{`
+    /// with no head word after a complete operand. A word there continues a
+    /// clause sugar such as std/verify's
+    /// `while c invariant phi decreases d { ... }`, which parses as a phrase.
+    fn core_while(&self) -> bool {
+        let mut depth = 0usize;
+        let mut after_operand = false;
+        let header = self.tokens[self.pos..]
+            .iter()
+            .filter(|t| !t.kind.trivia())
+            .skip(1);
+        for token in header {
+            match token.kind {
+                K::Eof => return true,
+                K::LBrace if depth == 0 => return true,
+                K::LParen | K::LBracket | K::LBrace => depth += 1,
+                K::RParen | K::RBracket | K::RBrace => depth = depth.saturating_sub(1),
+                K::Lower if depth == 0 && after_operand => return false,
+                _ => {}
+            }
+            after_operand = matches!(
+                token.kind,
+                K::Lower
+                    | K::Upper
+                    | K::Int
+                    | K::Float
+                    | K::SuffixedInt
+                    | K::SuffixedFloat
+                    | K::String
+                    | K::ByteString
+                    | K::Character
+                    | K::Byte
+                    | K::True
+                    | K::False
+                    | K::SelfKw
+                    | K::RParen
+                    | K::RBracket
+            );
+        }
+        true
     }
 
     fn while_expr(&mut self) -> Expr {
@@ -3471,6 +3620,26 @@ impl<'a> Parser<'a> {
         self.depth = previous;
         self.record_expr(result)
     }
+    // An upper-case path may supply type arguments before its method name.
+    fn bracket_member_ahead(&self) -> bool {
+        let mut tokens = self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia());
+        let mut depth = 0usize;
+        while let Some(token) = tokens.next() {
+            match token.kind {
+                K::LBracket => depth += 1,
+                K::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return tokens.next().is_some_and(|t| t.kind == K::ColonColon);
+                    }
+                }
+                K::Eof => break,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn postfix_inner(&mut self, pipeline_rhs: bool) -> Expr {
         let checkpoint = self.builder.checkpoint();
         let mut e = self.primary();
@@ -3500,6 +3669,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 K::LBracket => {
+                    let typed_member = matches!(e.kind, ExprKind::Name(_))
+                        && self.pos != 0
+                        && self.tokens[self.pos - 1].kind == K::Upper
+                        && self.bracket_member_ahead();
                     let named_row = self.nth(1) == K::Lower && self.nth(2) == K::Colon;
                     let tiled_col_arg = match &e.kind {
                         ExprKind::Field(_, m) => {
@@ -3520,11 +3693,15 @@ impl<'a> Parser<'a> {
                             && !matches!(&e.kind,ExprKind::Name(n) if self.bound_values.contains(n))
                     };
                     // `Tensor::reshape[[M, N]](x)`: no index expression starts with `[`.
-                    let generic = named_row
+                    let generic = typed_member
+                        || (self.nth(1) == K::Eff
+                            && matches!(self.nth(2), K::Lower | K::LBracket))
+                        || named_row
                         || tiled_col_arg
                         || scoped_row
                         || self.nth(1) == K::Upper
                         || self.nth(1) == K::LBracket
+                        || (self.at_mode(1) && self.nth(2) == K::Fn)
                         // `f[self::m::T](x)`, `f[@scope/name::T](x)`: a
                         // qualified type argument (ch 11.3).
                         || self.nth(1) == K::At
@@ -3540,7 +3717,17 @@ impl<'a> Parser<'a> {
                                     && !matches!(text, "Unit" | "Never"))
                         };
                     if generic {
-                        let types = self.type_args();
+                        let mut types = self.type_args();
+                        if typed_member {
+                            self.expect(K::ColonColon);
+                            let member = self.lower();
+                            if let ExprKind::Name(path) = &mut e.kind {
+                                path.push_str("::");
+                                path.push_str(&member);
+                            }
+                            e.span.end = self.end();
+                            types.extend(self.type_args());
+                        }
                         self.expect(K::LParen);
                         let args = self.args(pipeline_rhs);
                         self.expect(K::RParen);

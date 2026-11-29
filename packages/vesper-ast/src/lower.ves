@@ -29,6 +29,7 @@ use self::{
     list_at, expr_at, pat_at, type_at, lit_at, type_name, LIT_BYTE_STRING
 };
 use self::text::{parse_float, parse_f32, decode_string};
+use self::effect_aliases::{expand_effect_aliases};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/front::{P};
@@ -39,8 +40,9 @@ use @vesper/front::lex::{
 use @vesper/front::diag::{diags_new};
 use @vesper/front::util::{character_scalar, byte_string_byte, integer_suffix_start};
 use @vesper/front::parse::{
-    hard_depth, head_word, parse_surface_tokens, parse_template_tokens, parse_test_tokens,
-    parse_tokens, sugar_operator_at, integer_word, integer_wide
+    BracketType, bracket_member_at, bracket_type_at, hard_depth, head_word, parse_surface_tokens,
+    parse_template_tokens, parse_test_tokens, parse_tokens, sugar_operator_at, integer_word,
+    integer_wide
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::kinds::{
@@ -59,7 +61,8 @@ use @vesper/front::kinds::{
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_trait, w_tiled, w_wire, w_for, w_where,
     w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
-    w_underscore, w_super, w_const, is_primitive_word, w_while, w_from_bits, is_float_kind_word
+    w_underscore, w_super, w_const, is_primitive_word, w_while, w_from_bits, is_float_kind_word,
+    w_alias
 };
 
 // Symbols the lowering writes itself.
@@ -85,6 +88,14 @@ pub copy struct Syms {
     cont: u32,
     for_: u32,
     minus: u32
+}
+
+// An `effect alias Name = eff [..];` item: its name, its row and its span.
+pub copy struct EffectAlias {
+    name: u32,
+    row: u32,
+    start: u32,
+    end: u32
 }
 
 // The lowering state.
@@ -115,6 +126,7 @@ pub struct L {
     // 1 for an untyped value enum member (`enum E: _`), whose uses are its
     // literal.
     const_untyped: ChunkSeq[u8],
+    aliases: ChunkSeq[EffectAlias],
     // Further items of the latest declaration: the member constants of a
     // value enum after its first (`Parser::extra_items`).
     extra: ChunkSeq[u32],
@@ -136,19 +148,19 @@ pub struct L {
 
 // ---------------------------------------------------------------- helpers
 
-fn inc(x: u64) -> u64 {
+pub fn inc(x: u64) -> u64 {
     wrapping_add(x, 1)
 }
 
-fn n32(x: u64) -> u32 {
+pub fn n32(x: u64) -> u32 {
     wrapping_u32(x)
 }
 
-fn w(x: u32) -> u64 {
+pub fn w(x: u32) -> u64 {
     widen_u64(x)
 }
 
-fn u32_at(in s: ChunkSeq[u32], i: u64) -> u32 {
+pub fn u32_at(in s: ChunkSeq[u32], i: u64) -> u32 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0,
@@ -411,16 +423,16 @@ fn bind_pattern(inout l: L, pat: u32) {
 
 // ---------------------------------------------------------------- nodes
 
-fn mark(in l: L) -> u64 {
+pub fn mark(in l: L) -> u64 {
     l.stk.len()
 }
 
-fn push(inout l: L, v: u32) {
+pub fn push(inout l: L, v: u32) {
     l.stk.push(v);
 }
 
 // The words pushed on the scratch stack since `m`, as a list.
-fn list_from(inout l: L, m: u64) -> u32 {
+pub fn list_from(inout l: L, m: u64) -> u32 {
     let n = wrapping_sub(l.stk.len(), m);
     if n == 0 {
         return 0;
@@ -805,7 +817,7 @@ fn at_path_root(in l: L) -> bool {
         return nth(in l, 1) == k_colon_colon();
     }
     if k == k_lower() {
-        return at_word(in l, 0, w_super()) && nth(in l, 1) == k_colon_colon();
+        return nth(in l, 1) == k_colon_colon();
     }
     if k != k_at() {
         return false;
@@ -967,7 +979,9 @@ fn generics(inout l: L) -> u32 {
                         });
                         l.pending.push(b.raw());
                     } else {
-                        expect(inout l, k_mod());
+                        if !is_mode_kind(kind(in l)) {
+                            expect(inout l, k_mod());
+                        }
                         let md = mode(inout l);
                         bound = if md == 3 { 2 } else { md };
                     }
@@ -997,23 +1011,30 @@ fn fields(inout l: L) -> u32 {
         if at_word(in l, 0, w_pub())
             && ((nth(in l, 1) == k_lower() && nth(in l, 2) == k_colon())
                 || ((at_word(in l, 1, w_hot()) || at_word(in l, 1, w_cold()))
-                    && nth(in l, 2) == k_lower()
-                    && nth(in l, 3) == k_colon()))
+                    && ((nth(in l, 2) == k_lower() && nth(in l, 3) == k_colon())
+                        || is_mode_kind(nth(in l, 2))))
+                || is_mode_kind(nth(in l, 1)))
         {
             bump(inout l);
         }
         let mut temperature: u8 = 0;
-        if at_word(in l, 0, w_hot()) && nth(in l, 1) == k_lower() {
+        if at_word(in l, 0, w_hot()) && (nth(in l, 1) == k_lower() || is_mode_kind(nth(in l, 1))) {
             bump(inout l);
             temperature = 1;
-        } else if at_word(in l, 0, w_cold()) && nth(in l, 1) == k_lower() {
+        } else if at_word(in l, 0, w_cold())
+            && (nth(in l, 1) == k_lower() || is_mode_kind(nth(in l, 1)))
+        {
             bump(inout l);
             temperature = 2;
         }
+        let mut modality = if nth(in l, 1) != k_colon() {
+            mode(inout l)
+        } else {
+            3
+        };
         let name = lower(inout l);
         expect(inout l, k_colon());
         let t = ty(inout l);
-        let mut modality: u8 = 3;
         if eat(inout l, k_at_at()) {
             let md = mode(inout l);
             modality = if md == 3 { 2 } else { md };
@@ -1248,6 +1269,16 @@ fn declaration(inout l: L) -> u32 {
     if at_word(in l, 0, w_const()) && nth(in l, 1) == k_upper() {
         let f = const_item(inout l, start);
         return item_node(inout l, 2, f);
+    }
+    if at(in l, k_effect()) && at_word(in l, 1, w_alias()) {
+        bump(inout l);
+        bump(inout l);
+        let name = upper(inout l);
+        expect(inout l, k_eq());
+        let row = effect_row(inout l);
+        expect(inout l, k_semi());
+        l.aliases.push(EffectAlias { name: name, row: row, start: n32(start), end: n32(l.last) });
+        return none();
     }
     if at_word(in l, 0, w_trait()) {
         let t = trait_decl(inout l, start, public);
@@ -1985,12 +2016,18 @@ fn place_tree(inout l: L) -> u32 {
 // ---------------------------------------------------------------- types
 
 fn ty(inout l: L) -> u32 {
+    let leading = if is_mode_kind(kind(in l)) && nth(in l, 1) == k_fn() {
+        mode(inout l)
+    } else {
+        3
+    };
+    let brackets = bracket_type_at(in l.p.t, idx(in l, 0), l.p.ntok);
     let result = if eat(inout l, k_fn()) {
         let md = if eat(inout l, k_at()) {
             let m = mode(inout l);
             if m == 3 { 1 } else { m }
         } else {
-            1
+            if leading == 3 { 1 } else { leading }
         };
         function_signature(inout l, md)
     } else if eat(inout l, k_l_paren()) {
@@ -2008,7 +2045,7 @@ fn ty(inout l: L) -> u32 {
         expect(inout l, k_r_paren());
         let args = list_from(inout l, m);
         mkt(inout l, 2, args, 0, 0, 0)
-    } else if at(in l, k_l_bracket()) && array_type_ahead(in l) {
+    } else if brackets == BracketType::Array {
         bump(inout l);
         let element = ty(inout l);
         expect(inout l, k_semi());
@@ -2023,6 +2060,23 @@ fn ty(inout l: L) -> u32 {
         }
         let args = list_from(inout l, m);
         mkt(inout l, 2, args, 0, 0, 0)
+    } else if at(in l, k_lt()) || brackets == BracketType::Projection {
+        let end = if at(in l, k_lt()) {
+            k_gt()
+        } else {
+            k_r_bracket()
+        };
+        bump(inout l);
+        let self_ty = ty(inout l);
+        if at_word(in l, 0, w_as()) {
+            bump(inout l);
+        }
+        let trait_name = upper(inout l);
+        let trait_args = type_args(inout l);
+        expect(inout l, end);
+        expect(inout l, k_colon_colon());
+        let assoc = upper(inout l);
+        projection(inout l, self_ty, trait_name, trait_args, assoc)
     } else if eat(inout l, k_l_bracket()) {
         let m = mark(in l);
         loop {
@@ -2040,17 +2094,6 @@ fn ty(inout l: L) -> u32 {
         let dims = list_from(inout l, m);
         let s = l.s.shape;
         named(inout l, s, dims)
-    } else if eat(inout l, k_lt()) {
-        let self_ty = ty(inout l);
-        if at_word(in l, 0, w_as()) {
-            bump(inout l);
-        }
-        let trait_name = upper(inout l);
-        let trait_args = type_args(inout l);
-        expect(inout l, k_gt());
-        expect(inout l, k_colon_colon());
-        let assoc = upper(inout l);
-        projection(inout l, self_ty, trait_name, trait_args, assoc)
     } else if at_word(in l, 0, w_dyn()) && nth(in l, 1) == k_upper() {
         bump(inout l);
         let name = upper(inout l);
@@ -2132,28 +2175,6 @@ fn function_signature(inout l: L, md: u8) -> u32 {
     mkt(inout l, 3, ps, result, effs, widen_u32(md))
 }
 
-fn array_type_ahead(in l: L) -> bool {
-    let mut depth: u64 = 0;
-    for i in l.pos..l.p.ntok {
-        let k = tk(in l, i);
-        if k == k_l_bracket() || k == k_l_paren() || k == k_l_brace() {
-            depth = inc(depth);
-        } else if k == k_r_bracket() || k == k_r_paren() || k == k_r_brace() {
-            if depth > 0 {
-                depth = wrapping_sub(depth, 1);
-            }
-            if depth == 0 {
-                return false;
-            }
-        } else if k == k_semi() && depth == 1 {
-            return true;
-        } else if k == k_eof() {
-            return false;
-        }
-    }
-    false
-}
-
 // `Parser::array_length`: 0 after an error.
 fn array_length(inout l: L) -> u64 {
     if !at(in l, k_int()) {
@@ -2184,7 +2205,7 @@ fn or_pattern_expansion() -> u64 {
     262144
 }
 
-fn saturating_add_u64(a: u64, b: u64) -> u64 {
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
     let s = wrapping_add(a, b);
     if s < a { 18446744073709551615 } else { s }
 }
@@ -2242,7 +2263,17 @@ fn type_args(inout l: L) -> u32 {
             break;
         }
         let cur = idx(in l, 0);
-        if at(in l, k_lower())
+        if at(in l, k_eff()) && (nth(in l, 1) == k_lower() || nth(in l, 1) == k_l_bracket()) {
+            bump(inout l);
+            let effs = if at(in l, k_l_bracket()) {
+                effect_row(inout l)
+            } else {
+                let tail = lower(inout l);
+                effects_node(inout l, 0, tail)
+            };
+            let t = mkt(inout l, 4, effs, 0, 0, 0);
+            push(inout l, t);
+        } else if at(in l, k_lower())
             && !is_primitive_word(tword(in l, cur))
             && !at_path_root(in l)
             && !(tword(in l, cur) == w_dyn() && nth(in l, 1) == k_upper())
@@ -2306,6 +2337,10 @@ fn effects(inout l: L) -> u32 {
     if !eat(inout l, k_eff()) {
         return effects_node(inout l, 0, none());
     }
+    effect_row(inout l)
+}
+
+fn effect_row(inout l: L) -> u32 {
     expect(inout l, k_l_bracket());
     let m = mark(in l);
     let mut tail: u32 = none();
@@ -2345,6 +2380,9 @@ fn effects(inout l: L) -> u32 {
     let inst = list_from(inout l, m);
     effects_node(inout l, inst, tail)
 }
+
+// `ExprNode.kind` of a `handle` or `region` expression.
+pub const HANDLER_EXPR_KIND: u8 = 16;
 
 // `use (@scope/name | self | super ..) :: .. ;` (a `pub` has been consumed).
 fn use_item(inout l: L, public: bool) {
@@ -2494,6 +2532,10 @@ fn use_model(inout l: L, scope_start: u64, scope_end: u64) {
     bump(inout l);
     let model = upper(inout l);
     expect(inout l, k_semi());
+    push_model_use(inout l, model, start, scope_start, scope_end);
+}
+
+fn push_model_use(inout l: L, model: u32, start: u64, scope_start: u64, scope_end: u64) {
     let end = l.last;
     let u = l.ast.model_uses.alloc(ModelUseNode {
         model: model,
@@ -2753,6 +2795,7 @@ fn block(inout l: L) -> u32 {
             let s = let_stmt(inout l, binding, annotation, initializer, mutable);
             push(inout l, s);
         } else {
+            let scoped_model = scoped_model_starts(in l);
             let e = expr(inout l);
             if eat(inout l, k_semi()) {
                 push_stmt(inout l, e);
@@ -2762,7 +2805,7 @@ fn block(inout l: L) -> u32 {
                 let closes = end != 0
                     && end <= l.p.src.len()
                     && u8_at(in l.p.src, wrapping_sub(end, 1)) == 125;
-                if is_block_like(en.kind)
+                if (scoped_model || is_block_like(en.kind))
                     && closes
                     && !at(in l, k_r_brace())
                     && !at(in l, k_eof())
@@ -2898,6 +2941,8 @@ fn expr(inout l: L) -> u32 {
     let k = kind(in l);
     if k == k_handle() && handle_starts(in l) {
         handle_expr(inout l)
+    } else if scoped_model_starts(in l) {
+        scoped_model(inout l)
     } else if k == k_lower()
         && at_word(in l, 0, w_region())
         && nth(in l, 1) == k_lower()
@@ -2915,6 +2960,24 @@ fn expr(inout l: L) -> u32 {
     } else {
         expr_rest(inout l, k)
     }
+}
+
+fn scoped_model_starts(in l: L) -> bool {
+    at(in l, k_with()) && at_word(in l, 1, w_model())
+}
+
+fn scoped_model(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    bump(inout l);
+    bump(inout l);
+    let model = upper(inout l);
+    let body_start = cur_start(in l);
+    push_model_use(inout l, model, start, body_start, body_start);
+    let id = block(inout l);
+    let mut body = ex(in l, id);
+    body.start = n32(start);
+    l.ast.exprs.set(idx_from_raw[ExprNode](id), body);
+    id
 }
 
 fn expr_rest(inout l: L, k: u8) -> u32 {
@@ -3292,7 +3355,7 @@ fn handle_expr(inout l: L) -> u32 {
     expect(inout l, k_r_brace());
     let clauses = list_from(inout l, cm);
     let end = l.last;
-    mk5(inout l, 16, start, end, eff_node, state_pat, state_expr, body, clauses)
+    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, state_pat, state_expr, body, clauses)
 }
 
 fn identity_return(inout l: L, binder: u32, body: u32, stateful: bool) -> u32 {
@@ -3351,7 +3414,7 @@ fn region(inout l: L) -> u32 {
     let clauses = list_from(inout l, cm);
     let rg = l.s.region;
     let eff_node = effect_node(inout l, label, rg, 0);
-    mk5(inout l, 16, start, end, eff_node, none(), none(), body, clauses)
+    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
 }
 
 // The binding power of the operator at the cursor (0 for none) and
@@ -3643,6 +3706,20 @@ fn unary_arg_call(inout l: L, callee: u32, value: u32, start: u64, end: u64) -> 
     mk(inout l, 6, start, end, callee, 0, args)
 }
 
+fn append_type_args(inout l: L, outer: u32, inner: u32) -> u32 {
+    if inner == 0 {
+        return outer;
+    }
+    let m = mark(in l);
+    for i in 0..list_len(in l.ast, outer) {
+        push(inout l, list_at(in l.ast, outer, i));
+    }
+    for i in 0..list_len(in l.ast, inner) {
+        push(inout l, list_at(in l.ast, inner, i));
+    }
+    list_from(inout l, m)
+}
+
 fn postfix(inout l: L) -> u32 {
     let mut e = primary(inout l);
     loop {
@@ -3664,7 +3741,30 @@ fn postfix(inout l: L) -> u32 {
             let end = l.last;
             e = mk(inout l, 6, start, end, e, 0, a);
         } else if k == k_l_bracket() {
-            if nth(in l, 1) == k_question() {
+            let base = ex(in l, e);
+            let typed_member = base.kind == 2
+                && l.pos != 0
+                && tk(in l, wrapping_sub(l.pos, 1)) == k_upper()
+                && bracket_member_at(in l.p.t, idx(in l, 0), l.p.ntok);
+            if typed_member {
+                let outer = type_args(inout l);
+                expect(inout l, k_colon_colon());
+                let member = lower(inout l);
+                l.buf.clear();
+                push_name(inout l, base.a);
+                l.buf.push_str(in "::");
+                push_name(inout l, member);
+                let name = intern_buf(inout l);
+                let end = l.last;
+                let callee = mk(inout l, 2, start, end, name, none(), none());
+                let inner = type_args(inout l);
+                let types = append_type_args(inout l, outer, inner);
+                expect(inout l, k_l_paren());
+                let a = args(inout l);
+                expect(inout l, k_r_paren());
+                let end = l.last;
+                e = mk(inout l, 6, start, end, callee, types, a);
+            } else if nth(in l, 1) == k_question() {
                 bump(inout l);
                 let marker = cur_start(in l);
                 bump(inout l);
@@ -4284,6 +4384,9 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
     }
     let m_parse = stage2_heap_mark();
     let raw = lower_utf8(in source);
+    if raw.p.d.code.len() != 0 {
+        return raw;
+    }
     let mut tmp = String::new();
     let s_ast = stage2_heap_swap(ast_perm);
     let mut ed = diags_new();
@@ -4332,6 +4435,7 @@ pub fn lower_source_perm(in source: Slice[u8], inout ast_perm: u64, ast_perm_end
         consts: out_consts,
         const_lits: out_const_lits,
         const_untyped: out_const_untyped,
+        aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
         evc: 0,
@@ -4396,6 +4500,7 @@ fn lower_core_source(in source: Str, include_tests: bool) -> L {
         consts: ChunkSeq::new[u32](),
         const_lits: ChunkSeq::new[u32](),
         const_untyped: ChunkSeq::new[u8](),
+        aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
         evc: 0,
@@ -4489,6 +4594,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         consts: ChunkSeq::new[u32](),
         const_lits: ChunkSeq::new[u32](),
         const_untyped: ChunkSeq::new[u8](),
+        aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
         evc: 0,
@@ -4586,6 +4692,9 @@ fn run(inout l: L) {
     }
     if !l.p.surface {
         lower_const_uses(inout l);
+        if l.aliases.len() != 0 && l.p.d.code.len() == 0 {
+            expand_effect_aliases(inout l);
+        }
     }
 }
 

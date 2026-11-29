@@ -301,7 +301,7 @@ Item           ::= Vis? ( StructDecl | EnumDecl | QuotientDecl | TypeAliasDecl
                         | EffectDecl | TraitDecl | ImplDecl | ModelDecl
                         | MeasureDecl | SugarDecl | MacroDecl | FnDecl
                         | ConstDecl )
-                 | ItemSugar ;
+                 | EffectAliasDecl | ItemSugar ;
 ItemSugar      ::= LowerIdent PhraseHead* SugarGroup ;   (* `test "name" { ... }` *)
 Vis            ::= 'pub' ;
 
@@ -309,7 +309,8 @@ Vis            ::= 'pub' ;
 GhostMod       ::= 'ghost' ;                           (* runtime presence rho = 0 *)
 StorageSpec    ::= 'wire' | 'tiled' '(' IntLit ')' ;   (* Bridge ABI or Strata AoSoA *)
 
-ModeAxis       ::= 'copy' | 'affine' | 'linear'        (* Usage axis: default 'affine' *)
+UsageMode      ::= 'copy' | 'affine' | 'linear' ;
+ModeAxis       ::= UsageMode
                  | 'portable' | 'pinned'               (* Cross-shard transfer axis *)
                  | 'uncontended' | 'contended'         (* Shared reference contention *)
                  | 'unordered' | 'lifo' ;              (* Stack-ordered discharge axis *)
@@ -321,13 +322,15 @@ TypeParam      ::= UpperIdent ( ':' ParamBounds )?
                  | LowerIdent ':' 'clock'              (* guarded recursion clock kappa *)
                  | '@' LowerIdent ':' PrimType         (* refinement index binder *)
                  | LowerIdent ':' 'pred' '(' TypeList ')' ; (* Horn abstract refinement *)
-ParamBounds    ::= 'mod' ModeSpec | Path ( '+' Path )* ;
+ParamBounds    ::= ParamBound ( '+' ParamBound )* ;
+ParamBound     ::= 'mod'? UsageMode | Path ;
 
 (* ==================== 3. ADTS, QUOTIENTS, EFFECTS & TRAITS ============= *)
 StructDecl     ::= GhostMod? StorageSpec? ModeSpec? 'struct' UpperIdent TypeParams?
                    ( '{' FieldDeclList? '}' | ';' ) ;
 FieldDeclList  ::= FieldDecl ( ',' FieldDecl )* ','? ;
-FieldDecl      ::= Vis? GhostMod? TempTier? LowerIdent ':' Type ( '@@' ModeSpec )? ;
+FieldDecl      ::= Vis? GhostMod? TempTier? UsageMode? LowerIdent ':' Type
+                   ( '@@' UsageMode )? ;
 TempTier       ::= 'hot' | 'cold' ;                    (* tiled(N) AoSoA column tier *)
 
 EnumDecl       ::= GhostMod? 'open'? ModeSpec? 'enum' UpperIdent TypeParams?
@@ -344,6 +347,8 @@ QuotientDecl   ::= ModeSpec? 'quotient' UpperIdent TypeParams?
 TypeAliasDecl  ::= 'type' UpperIdent TypeParams? '=' Type ';' ;
 
 EffectDecl     ::= ModeSpec? 'effect' UpperIdent TypeParams? '{' EffectOp* '}' ;
+EffectAliasDecl::= 'effect' 'alias' UpperIdent '=' '[' EffectAliasRow? ']' ';' ;
+EffectAliasRow ::= EffInst ( ',' EffInst )* ','? ;
 EffectOp       ::= 'fn' LowerIdent TypeParams? '(' ParamList? ')' ( '->' Type )? ';' ;
 
 TraitDecl      ::= 'trait' UpperIdent TypeParams? '{' TraitItem* '}' ;
@@ -402,14 +407,17 @@ PatternRefType ::= BaseType ( 'is' RefinePat )? ( '@' ModeSpec )? ;
 LaterType      ::= 'Later' '[' LowerIdent ',' Type ']' ;
 DynType        ::= 'dyn' Path ;
 
-FnType         ::= 'fn' ( '@' ModeSpec )? '(' ParamTypeList? ')'
+FnType         ::= UsageMode? 'fn' ( '@' UsageMode? )? '(' ParamTypeList? ')'
                    ( '->' GhostMod? Type )? EffClause? ;
 ParamTypeList  ::= ( GhostMod? PassMode? Type ( '~>' Type )? ) ( ',' ParamTypeList )? ;
 
-BaseType       ::= PrimType | '(' TypeList? ')' | ArrayType | Path TypeArgs? ;
+BaseType       ::= PrimType | '(' TypeList? ')' | ArrayType | Path TypeArgs?
+                 | AssociatedType ;
+AssociatedType ::= '[' Type 'as' UpperIdent TypeArgs? ']' '::' UpperIdent ;
 ArrayType      ::= '[' Type ';' IntLit ']' ;            (* fixed-size array [T; N] *)
 TypeArgs       ::= '[' TypeArg ( ',' TypeArg )* ','? ']' ;
-TypeArg        ::= Type | EffRow | '@' RefineExpr ;
+TypeArg        ::= Type | EffRow | 'eff' ( LowerIdent | '[' EffRow? ']' )
+                 | '@' RefineExpr ;
 TypeList       ::= Type ( ',' Type )* ','? ;
 PrimType       ::= 'u8' | 'u16' | 'u32' | 'u64' | 'usize' | 'u128'
                  | 'i8' | 'i16' | 'i32' | 'i64' | 'isize' | 'i128'
@@ -428,7 +436,7 @@ LetStmt        ::= 'let' GhostMod? 'mut'? Pat ( ':' Type )? '=' Expr ( 'else' Bl
 TailSugarStmt  ::= GhostMod? LowerIdent PhraseHead* ( SugarGroup ';'? | ';' ) ;
 UseModelStmt   ::= 'use' 'model' Path ';' ;
 
-Expr           ::= HandleExpr | MatchExpr | IfExpr | LoopExpr | WhileExpr | ForExpr
+Expr           ::= HandleExpr | ModelScopeExpr | MatchExpr | IfExpr | LoopExpr | WhileExpr | ForExpr
                  | ClauseSugarExpr | ClosureExpr | ReturnExpr | BreakExpr
                  | ContinueExpr | GhostExpr | AssignExpr ;
 ClauseSugarExpr ::= GhostMod? LowerIdent PhraseHead* SugarGroup
@@ -442,6 +450,7 @@ HeaderExpr     ::= Expr ;   (* parsed in header mode: stops before '{' and HeadW
 HandleExpr     ::= 'handle' ( LowerIdent ':' )? Path TypeArgs?
                    ( 'state' Pat '=' Expr )? 'in' Block
                    'with' '{' ( ReturnClause ','? )? OpClause* '}' ;
+ModelScopeExpr ::= 'with' 'model' UpperIdent Block ;
 ReturnClause   ::= 'return' Pat '=>' Expr ;
 OpClause       ::= LowerIdent '(' PatList? ')' '=>' Expr ','? ;
 
@@ -497,7 +506,7 @@ TaggedDelimExpr ::= TagIdent ( StringLit | '{' SugarToken* '}' ) ;
 TagIdent       ::= LowerIdent ;   (* two leading ASCII letters, adjacent delimiter *)
 Path           ::= PathRoot? UpperIdent ( '::' ( UpperIdent | LowerIdent ) )*
                  | PathRoot LowerIdent ;               (* a function of a module *)
-PathRoot       ::= UseRoot '::' ( LowerIdent '::' )* ;  (* qualified path, ch 11.3 *)
+PathRoot       ::= ( UseRoot | LowerIdent ) '::' ( LowerIdent '::' )* ;
 FloatBitPath   ::= ( 'f32' | 'f64' ) '::' 'from_bits' ;
 
 (* ==================== 7. PATTERNS & LEXICAL TOKENS ===================== *)
@@ -572,7 +581,11 @@ during declaration collection and type checking.
 
 *Option fallback.* Both fallback operators evaluate the left operand once. If it is `Some`, the expression yields its payload. On `None`, `option ?? fallback` evaluates and yields the fallback, which has the payload type. On `None`, `option !? error` evaluates the error and dispatches it under the same rules as `Result::Err(error)?`. The operators associate to the right. They bind more tightly than assignment and more loosely than pipelines.
 
+*Usage qualifiers.* Put `copy`, `affine` or `linear` before the item keyword, field name or function type, as in `copy struct Scratch`, `copy id: u32` and `linear fn()`. A field qualifier must respect the mode of the field's type. A type parameter can combine its usage bound with trait bounds, as in `T: copy + Ord`. The existing spellings `id: u32 @@copy`, `fn @linear ()` and `T: mod copy + Ord` express the same modes. A single field, function type or type parameter may specify its usage mode at most once.
+
 *Checked indexing.* `s[?i]` evaluates a `ChunkSeq[T]` or `Slice[T]` receiver and its `u64` index once, in that order. It yields `Some` for an in-bounds element and `None` otherwise. A match on a non-copy element of a sequence or slice place lends the element under the ordinary element-view rules. With `s[?i] = value`, an in-bounds element of a mutable place is borrowed exclusively while `value` is evaluated, assigned under the ordinary overwrite rules, and the expression yields `true`. An out-of-bounds index yields `false` immediately. Both forms perform the bounds test without raising an effect.
+
+*Shared call views.* A `ChunkSeq[T]` place passed to an `in Slice[T]` operand is borrowed through its whole slice. For example, `count(bytes)` can call `count(in items: Slice[u8])` with a `ChunkSeq[u8]` binding. Sequence methods that accept a shared source slice use the same rule. The existing `String` to `in Str` conversion also lends a whole view. The generated loan ends with the call and obeys the same overlap and escape rules as an explicit view. An `inout` slice uses an explicit mutable view with its ordinary place checks.
 
 *Or-patterns.* A `match` arm `p1 | p2 | ... => e` has one or more alternatives: it means exactly the arms `p1 => e`, `p2 => e`, ... in that order, so the value takes the first alternative that matches, every alternative counts toward exhaustiveness, and the body is checked once per alternative, with that alternative's bindings. Every alternative must bind the same names at the same types (`E0214`); a diagnostic in the shared body is reported once. `|` separates alternatives only at the top of an arm's pattern: nested or-patterns (`Some(1 | 2)`), a leading `|` and guards are not part of the grammar. _Current implementation:_ backends see one arm per alternative, so the body's code is emitted once per alternative; the self-hosted Stage 1 checker (`packages/vesper-compiler`) does not accept or-patterns.
 
@@ -599,6 +612,14 @@ With these rules every slot is chosen from at most two tokens after the head wor
 
 *Float kinds.* `f32` and `f64` are IEEE 754 binary32 and binary64 under the contract `vesper.float.ieee754/1`; there are no implicit conversions between them or with integers, and no fast-math rewriting. `+`, `-`, `*`, `/`, `sqrt` and `fma` are correctly rounded (round to nearest, ties to even), `%` is the truncated remainder of C `fmod` (exact), and every float operation is total: overflow, division by zero and invalid operations produce infinities and NaNs, never failures. An unsuffixed float literal has type `f32` where its context expects `f32` and `f64` otherwise. In an `f32` context it rounds from the decimal literal's `f64` value. An explicit `f32` suffix rounds directly from the decimal value. The generic intrinsics `sqrt`, `abs`, `floor`, `ceil`, `round` (ties away from zero), `trunc`, `min`, `max` (IEEE 754-2019 `minimum`/`maximum`: NaN propagates, `-0 < +0`) and `fma` take operands of one float kind. Conversions are explicit: `widen_f32`/`widen_f64` are accepted only when exact (`f32` to `f64`, integers of at most 16 bits to `f32`, at most 32 bits to `f64`); `nearest_f32`/`nearest_f64` round any integer or float to nearest, ties to even; `narrow_k(x)` of a float truncates toward zero and raises `Fail[ArithOverflow]` on a NaN or an out-of-range value; `saturating_k(x)` truncates, clamps to `k`'s range and maps NaN to zero; `to_bits_f32`/`to_bits_f64` and `from_bits_f32`/`from_bits_f64` reinterpret exactly. The inherent forms `x.to_bits()` and `f32::from_bits(bits)` or `f64::from_bits(bits)` use the corresponding unsigned kind, `u32` or `u64`. They preserve every bit, including the sign of zero and NaN payloads. The bit pattern of a NaN result is unspecified, except in a program with an `eff [DetFloat]` function, where the result of every arithmetic operation, `sqrt`, `fma`, `min`, `max`, rounding and width conversion is the canonical quiet NaN (`0x7fc00000`, `0x7ff8000000000000`); negation, `abs`, `%` and bit reinterpretation preserve payloads. The transcendental functions `exp_f64`, `ln_f64`, `sin_f64`, `cos_f64` and their `f32` counterparts are ordinary Vesper source functions (ports of fdlibm, the `f32` versions evaluate in `f64` and round once) added to a module that uses them, so every backend computes the same bits on every target without calling libm. They are within 1 ulp of the exact result; `sin` and `cos` use a three-part Cody-Waite reduction that is accurate for `|x| < 2^20 * pi/2` and do not yet implement Payne-Hanek reduction for larger arguments. They carry `DetFloat` and `Realtime` implicitly so that such code may call them. Lean extraction models `f32` as `Float32` and `f64` as `Float` for the basic operations and comparisons, and refuses the intrinsics with a typed diagnostic.
 
+*Effect-row aliases.* `effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` names a closed row in the declaring module. Use its name as a row entry, as in `eff [CheckEff | r]`. Expansion preserves the order, labels and type arguments of the member instances. An alias may reference later aliases in its module, and `effect alias Pure = [];` expands to no instances. Alias references take no label or arguments. Duplicate names, recursive expansions and using a row alias as a single `handle` effect are errors.
+
+*Associated type projections.* `[T as Trait[U]]::Assoc` selects the associated type named by that trait and its arguments for `T`. The current frontend also accepts the legacy `<T as Trait[U]>::Assoc` spelling. The bracketed form can appear within another type, as in `[[T as Trait[U]]::Assoc; 4]`.
+
+*Model selection scopes.* `with model ByX { ... }` selects `ByX` while type-checking its body. The expression has the body's result and effects, and subsequent statements use the surrounding model selection. A nested selection takes precedence within its body.
+
+*Type-prefixed calls and explicit effect arguments.* `ChunkSeq[u8]::with_capacity(n)` supplies the owner type arguments at the type name. Any arguments written after the member follow them, as in `Buffer[16]::make[u8](x)`. A generic call can mark a row argument explicitly with `f[eff r](x)` or `f[eff [Log | r]](x)`. Existing member-suffix and row-argument spellings remain accepted.
+
 *Script entry headers.* A standalone script file (`.ves`) may begin with a UTF-8 byte-order mark (`EF BB BF`), a single shebang at the start of the file or immediately after the mark, and a contiguous block of file-level `//!` inner doc comments. The block may contain one fenced `loom` manifest (#link(<ch-10-6>)[Section 11.6]).
 
 ```ebnf
@@ -615,23 +636,25 @@ The following additions and migrations are design proposals. They describe how t
 
 ==== Parameter modes, projections and effects
 
-Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters, including intrinsics. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Method receivers follow the same rules via `(inout x).update()` or `(sink tx).commit()`. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. An `in` parameter expecting `Slice[T]` or `Str` may borrow a `ChunkSeq[T]` or `String` directly. The inserted view lives for the call and obeys the same overlap and escape rules as an explicit view.
+Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters, including intrinsics. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Method receivers follow the same rules via `(inout x).update()` or `(sink tx).commit()`. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. Carry implicit sequence views through standalone Stage 2 lowering with the same call-loan checks.
 
-Use leading mode qualifiers in item, function type and field declarations, and write modal and trait bounds in one list. Examples include `copy struct Scratch`, `linear fn()`, `copy id: u32` and `T: copy + Ord`. A field qualifier constrains the field's storage and must respect the mode of its type. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
+Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions. Dereferencing a region box would elaborate to a borrow through its region capability and retain that capability's lifetime and exclusivity checks.
 
-`effect alias CheckEff = [Fail[CheckError], Fail[Diag], Fail[ArithOverflow]];` introduces a transparent effect-row abbreviation. Expand aliases before effect comparison, and reject recursive aliases. A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
+A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
 ==== Control flow, patterns and updates
 
 Evaluate pattern constants before constructor resolution, with the same folding and overflow rules used for their declarations. Range endpoints must be compile-time values of an ordered scalar type, with `..` exclusive and `..=` inclusive. Guards run after a pattern matches and do not establish exhaustiveness. A failed guard continues to the next arm. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
 
-The shorthand lint rewrites `field: field` only when both spellings name the same local with the same mode and the edit preserves comments. A rest pattern `{ field, .. }` accounts for omitted fields under the existing borrow and discard rules. In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
+The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
+
+A rest pattern `{ field, .. }` accounts for omitted fields under the existing borrow and discard rules. In `Foo { updated: v, ..base }`, evaluate the explicit field operands in order, evaluate `base` once and take its remaining fields. Check the disposal of replaced fields, including rejection if a linear field would be discarded.
 
 ==== Names, generics, macros and FFI
 
-Put compile-time constants in a scoped item table. Resolve imports through the same visibility rules as other items, fold initializer dependencies with cycle detection, and share the resulting value between patterns, array lengths and ordinary expressions. The existing compiler can import public constants through its function-based representation in supported paths. The proposed table removes that representation from name resolution. A top-level `type Name[T] = Type;` is a transparent alias with explicit generic binders, and expansion reports alias cycles. Allow a module import such as `use @vesper-std::collections::flat_table as ft;` to bind `ft` as an alias for the `flat_table` module of `@vesper-std/collections`.
+Put compile-time constants in a scoped item table. Resolve imports through the same visibility rules as other items, fold initializer dependencies with cycle detection, and share the resulting value between patterns, array lengths and ordinary expressions. The existing compiler can import public constants through its function-based representation in supported paths. The proposed table removes that representation from name resolution. A top-level `type Name[T] = Type;` is a transparent alias with explicit generic binders, and expansion reports alias cycles.
 
-Type arguments may attach to an upper-case path segment, as in `ChunkSeq[u8]::with_capacity(n)`. In call position, `[` followed by an upper-case type name, a primitive type, `eff` or `@` opens generic arguments. Use `eff r` for a row and `@n` for a value. A bracket beginning with a lower-case value name opens indexing. Parenthesize a constant index when a call follows, as in `handlers[(DEFAULT)](x)`. The parser makes this decision from syntax before name resolution. `[T as Trait]::Assoc` is the qualified associated type spelling. Resolve traits and models in their declaring modules, make `@derive(Eq, Ord, Hash)` request synthesized instances explicitly, and limit named model selection to the body of `with model ByX { ... }`.
+The proposed value argument spelling is `f[@n](x)`. In call position, `[` followed by an upper-case type name, a primitive type, an explicit effect row or `@` opens generic arguments. A bracket beginning with a lower-case value name opens indexing. Parenthesize a constant index when a call follows, as in `handlers[(DEFAULT)](x)`. The parser makes this decision from syntax before name resolution. Resolve traits and models in their declaring modules and make `@derive(Eq, Ord, Hash)` request synthesized instances explicitly.
 
 Give hygienic `sugar` a call form for `name!(...)` and an explicit syntax-capture hole whose caller expression is evaluated at the template's use site. Keep ordinary expression holes evaluate-once. Type-check the expanded control flow, including each possible exit, and preserve call-site spans and the distinction between caller and expansion bindings. Migrate restricted expression macros to call sugar and recognize `@export(...)` and `@case(...)` as declaration attributes.
 
@@ -3275,7 +3298,9 @@ use @demo::geometry::shapes::{Shape, area as shape_area};
 use self::util::clamp;
 ```
 
-Only `Vis`-marked (`pub`) functions, types, effects, constants and value enums can be imported; every other item is private to its file. Importing a constant `NAME` binds it as a value, and importing a value enum `E` binds each of its members as `E::M` (§2.2, value enums). Importing an enum or effect makes its variants or operations usable; variant and operation names share one namespace per program, so two modules may not declare the same one. Trait and named-model names are global in the same way and are never imported: a `trait`, a canonical `impl Trait for Type`, a `model`, a trait bound and a `use model` scope may each appear in any module, and a conformance applies wherever its type is visible. Inherent `impl` blocks for one type may be split across the modules that import the type. Importing a name that is also declared or already imported in the module is an ambiguity error, and an unimported item of another module is not in scope. Imports of whole modules (`use self::m;`) are not part of this revision. A `UseDecl` or a qualified path in a file checked on its own (outside a package) is an error (`E0110`).
+Only `Vis`-marked (`pub`) functions, types, effects, constants and value enums can be imported; every other item is private to its file. Importing a constant `NAME` binds it as a value, and importing a value enum `E` binds each of its members as `E::M` (§2.2, value enums). Importing an enum or effect makes its variants or operations usable; variant and operation names share one namespace per program, so two modules may not declare the same one. Trait and named-model names are global in the same way and are never imported: a `trait`, a canonical `impl Trait for Type`, a `model`, a trait bound and a `use model` scope may each appear in any module, and a conformance applies wherever its type is visible. Inherent `impl` blocks for one type may be split across the modules that import the type. Importing a name that is also declared or already imported in the module is an ambiguity error, and an unimported item of another module is not in scope. A `UseDecl` or a qualified path in a file checked on its own (outside a package) is an error (`E0110`).
+
+A private import with `as` can name a submodule when lookup finds no item with that name. For example, `use @vesper-std::collections::flat_table as ft;` binds `ft` as a path root in the importing module. Use `ft::FlatTable` to refer to the public type. An alias uses a lower-case name, and binding it to two different modules is an ambiguity error (`E0113`). Items reached through an alias follow the ordinary visibility rules.
 
 *Namespaces.* A function lives in the value namespace, an effect in the type namespace, and a struct or enum in both (its name is a type, a struct's name is also its constructor, and `E::V` starts at the type). An import binds its name only in the namespaces of the item it names, so `use self::reader::u64;` makes `u64(x)` the imported function while `u64` in a type is still the scalar type.
 
