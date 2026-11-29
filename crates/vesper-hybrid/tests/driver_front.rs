@@ -75,6 +75,14 @@ fn default_compiler() -> PathBuf {
 /// sugar) and source sugar (the session's expansion).
 const PROGRAMS: &[(&str, &str)] = &[
     (
+        "hir_literals.ves",
+        r#"fn decimal() -> f64 { 1.0000000000000002 }
+fn wide() -> u128 { 340282366920938463463374607431768211455u128 }
+fn escaped() -> String { "a\t\"é" }
+fn main() -> i64 { 42 }
+"#,
+    ),
+    (
         "tests_block.ves",
         "fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\ntest {\n    @test\n    fn adds() {\n        assert(add(1, 2) == 3);\n    }\n}\nfn main() -> i64 {\n    add(1, 2)\n}\n",
     ),
