@@ -2221,6 +2221,14 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
+                self.conversion_expr(op, conversion, v, env, e.span.clone())
+            }
+            ExprKind::Unary(op, v)
+                if let Some(conversion) = crate::numeric::float::float_conversion(op) =>
+            {
+                self.float_conversion_expr(op, conversion, v, env)
+            }
             ExprKind::Unary(op, v) => {
                 let t = self.expr_expected(v, env, Usage::Own, expected);
                 let t = crate::numeric::default_type(&t);
@@ -2251,7 +2259,9 @@ impl Checker<'_> {
             {
                 self.string_comparison(l, r, env)
             }
-            ExprKind::Binary(op, l, r) if crate::numeric::is_shift(op) => {
+            ExprKind::Binary(op, l, r)
+                if crate::numeric::is_shift(op) || crate::numeric::wrapping_shift(op).is_some() =>
+            {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
             }
             ExprKind::Binary(op, l, r) if crate::numeric::wrapping_operator(op).is_some() => self
@@ -4595,6 +4605,8 @@ impl Checker<'_> {
                     .and_then(crate::numeric::wrapping_intrinsic)
                 {
                     k.wrapping(op, a, b)
+                } else if crate::numeric::wrapping_shift(op).is_some() {
+                    k.shift(op, a, b).ok()?
                 } else {
                     integer_widths_rules::fact_checked(k, op, a, b).ok()?
                 }
