@@ -4279,8 +4279,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         // (#2654): the caller passes storage that needs no zeroing on the
         // optimize path (`aggregates::plain_data`).
         let result_type = crate::numeric::default_type(&f.result);
-        let sret_result = !fails
-            && self.abi.of(&key).result_words.is_none()
+        // A `fail_only` callee (#2873) takes the storage first and its
+        // failure record last.
+        let sret_result = self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
             && aggregates::plain_data(self.world, &result_type);
@@ -4328,8 +4329,14 @@ impl<M: Module> Codegen<'_, '_, M> {
         let id = u64::from(self.ids.get(&key)?.as_u32());
         Some(if words_result {
             id | crate::codegen_swap::body::WORDS_CALL
-        } else if sret_result {
+        } else if sret_result && !fails {
             id | crate::codegen_swap::body::SRET_CALL
+        } else if sret_result && abi.status {
+            id | crate::codegen_swap::body::SRET_CALL
+                | crate::codegen_swap::body::FAIL_CALL
+                | crate::codegen_swap::body::STATUS_CALL
+        } else if sret_result {
+            id | crate::codegen_swap::body::SRET_CALL | crate::codegen_swap::body::FAIL_CALL
         } else if !fails {
             id
         } else if abi.status {
