@@ -158,8 +158,7 @@ pub fn label_len(k: u32) -> u64 { label(k).len() }",
     ),
     // Results built in place (#2843): constructors and calls that
     // `aggregates::plan` builds in the result, through a branch's join,
-    // for a register result (`Pair`) and an `sret` one (`Quad`). (A call
-    // to a callee with a register result has no call word yet.)
+    // for a register result (`Pair`) and an `sret` one (`Quad`).
     (
         "homes",
         "pub copy struct Pair { a: u64, b: u64 }
@@ -172,6 +171,41 @@ pub fn pair(x: u64, n: u64) -> Pair {
 }
 pub fn quad(x: u64, n: u64) -> Quad { quad_of(x, n) }
 pub fn checked(a: u64, b: u64) -> Pair eff [Fail[ArithOverflow]] { Pair { a: a + b, b: b } }",
+    ),
+    // Calls to callees with a register result (#2893): the call's words
+    // stored to the caller's result, through a branch's join and for one
+    // and two words.
+    (
+        "register_calls",
+        "pub copy struct Pair { a: u64, b: u64 }
+pub copy struct One { a: u32 }
+fn pair_of(x: u64, n: u64) -> Pair {
+    if n == 0 { Pair { a: x, b: 1 } } else { pair_of(x ^ n, wrapping_sub(n, 1)) }
+}
+fn one_of(x: u32) -> One { One { a: x | 1 } }
+pub fn pair(x: u64, n: u64) -> Pair { pair_of(x, n) }
+pub fn pick(x: u64, c: bool) -> Pair { if c { pair_of(x, 2) } else { Pair { a: 0, b: x } } }
+pub fn one(x: u32) -> One { one_of(x) }",
+    ),
+    // Small enum results returned as words whose early return builds the
+    // value in the result home (#2893), as alloc's `mul_bytes` and
+    // beacon's `hex8` do.
+    (
+        "enum_returns",
+        "fn bytes(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        return Option::Some(0);
+    }
+    if b > 1000 { Option::None } else { Option::Some(wrapping_mul(a, b)) }
+}
+fn lanes(x: u64) -> Option[u64] {
+    if x & 128 != 0 {
+        return Option::None;
+    }
+    Option::Some(x ^ 48)
+}
+pub fn total(a: u64, b: u64) -> u64 { bytes(a, b).unwrap_or(7) }
+pub fn lane(x: u64) -> u64 { lanes(x).unwrap_or(1) }",
     ),
     // v2 libraries: the runtime entry points next to the functions, and
     // the drop glue of a handle type.
@@ -266,6 +300,67 @@ pub fn word(in s: Slice[u64], i: u64) -> u64 {
         Option::None => 5,
         Option::Some(v) => v,
     }
+}",
+    ),
+    // A sequence field of an `in` struct parameter read once at entry
+    // (#2873): its handle loaded from the field's offset.
+    (
+        "field_views",
+        "pub struct Bag { width: u64, xs: ChunkSeq[u64] }
+fn at(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+pub fn bag_sum(in b: Bag) -> u64 {
+    let mut s: u64 = 0;
+    let mut j: u64 = 0;
+    loop {
+        if j >= b.width {
+            break;
+        }
+        s = wrapping_add(s, at(in b.xs.as_slice(), j));
+        j = wrapping_add(j, 1);
+    }
+    s
+}",
+    ),
+    // 128-bit division by the word algorithm (#2873), as the prelude's
+    // `checked_mul_u128` (highlight, hybrid_parse).
+    (
+        "wide_divisions",
+        "pub fn tenth(x: u128) -> u128 {
+    x / 10
+}
+pub fn signed_rem(x: i128) -> i128 {
+    x % 7
+}
+pub fn product(a: u128, b: u128) -> u64 {
+    match checked_mul_u128(a, b) {
+        Option::Some(p) => wrapping_u64(p),
+        Option::None => 1,
+    }
+}",
+    ),
+    // A `Box` world (#2909): a field type that mentions `Box` loads the
+    // prelude, and drop elaboration keys each `Return` block's entry with
+    // no drop listed, which leaves the graph plain.
+    (
+        "box_world",
+        "struct Holder { b: Box[u64] }
+pub fn scaled(a: u64, b: u64) -> u64 { wrapping_mul(a, b) }
+pub fn pick(c: bool, a: u64, b: u64) -> u64 {
+    if c { a } else { b }
+}",
+    ),
+    // The empty sequence header before anything defined the sequence
+    // runtime (#2909): the body defines it there, as the walk's
+    // `seq_empty_header` does in a hosted object.
+    (
+        "empty_seqs",
+        "pub fn empty_words() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
 }",
     ),
 ];

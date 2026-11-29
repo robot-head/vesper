@@ -67,15 +67,17 @@ use @vesper/codegen-calls::data::{calls_input_round_trip};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/place-ir::{Program, read_program};
 use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNPLANNED};
-use @vesper/bounds-hoist::pass::{entry_views};
 use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
 use @vesper/library-ir::{Status as IrStatus, library_walk_calls_input_rest};
 use self::declare::{
-    Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, declare_executable,
+    Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, copy_declared, declare_executable,
     declare_library, declared_new, exports_new
 };
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use self::generic::{HOMES_ENTRY, HOME_HEADER_WORDS, NO_INSTANCE_PLAN, home_entry, instance_plans};
+use self::views::{graph_views};
+use @vesper/bounds-hoist::hoists::{VIEW_STEPS_SHIFT};
 
 // The answer's status words.
 const OK: u64 = 0;
@@ -123,9 +125,6 @@ const CALL_HEADER_WORDS: u64 = 2;
 const NO_POINTER_TYPE: u32 = 0;
 // A program function with no body plan.
 const NO_PLAN: u64 = 18446744073709551615;
-// A header parameter's words before its paths: name, pass, path count,
-// type, span start and end.
-const HEADER_PARAM_WORDS: u64 = 6;
 // A body plan entry's function and word count, before its words.
 const PLAN_HEADER_WORDS: u64 = 2;
 const NO_BODY_PLAN: Str = "no body plan for a definition: ";
@@ -134,7 +133,6 @@ const REFUSED_OF: Str = " of ";
 const REFUSED_TAIL: Str = " definitions refused";
 // Between the definition and why the planner gave it no plan.
 const WHY_SEPARATOR: Str = ": ";
-const RESULT_HOMES: Str = "a definition builds its result in place, but has no result pointer: ";
 const ELSEWHERE_HOMES: Str = "a definition builds a value in place outside its result: ";
 const NO_REFUSAL: Str = "";
 
@@ -306,7 +304,7 @@ fn define_one(
     let words = at64(in d.result_words, index);
     // The values `aggregates::plan` builds in the result (#2843), on the
     // optimize path. The walk keeps a graph with split locals or another
-    // home, or with a result home but no result pointer, to itself.
+    // home to itself.
     let homes = plans.homes_of(index, optimize == SET);
     let has_pointer = kind == RESULT_SRET || kind == RESULT_BUFFER;
     let home_status = if homes.len() == 0 {
@@ -321,8 +319,6 @@ fn define_one(
     let in_result = homes.len() >= HOME_HEADER_WORDS && at64(in homes, 1) != 0;
     let refusal = if home_status == HOMES_ELSEWHERE && in_result {
         ELSEWHERE_HOMES
-    } else if listed && in_result && !has_pointer {
-        RESULT_HOMES
     } else {
         NO_REFUSAL
     };
@@ -361,7 +357,10 @@ fn define_one(
     args.push(nc);
     args.extend(in callees.as_slice());
     args.push(result);
-    if listed {
+    // With no result pointer (a small enum returned as words, #2893) the
+    // walk builds a value homed in the result in fresh storage, as if it
+    // had no home, and lists none.
+    if listed && has_pointer {
         args.extend(in homes[1..homes.len()]);
     } else {
         args.push(0);
@@ -383,14 +382,15 @@ fn define_one(
         args.push(nviews);
         k = wrapping_add(k, 1);
         for _ in 0..nviews {
-            args.push(at64(in plans.views, k));
+            // The parameter word, read count, reads and field offsets
+            // (views.ves, #2873).
+            let word = at64(in plans.views, k);
             let nr = at64(in plans.views, wrapping_add(k, 1));
-            args.push(nr);
-            k = wrapping_add(k, 2);
-            for _ in 0..nr {
-                args.push(at64(in plans.views, k));
-                k = wrapping_add(k, 1);
+            let end = wrapping_add(wrapping_add(k, 2), wrapping_add(nr, word >> VIEW_STEPS_SHIFT));
+            for x in k..end {
+                args.push(at64(in plans.views, x));
             }
+            k = end;
         }
     }
     // The sequence runtime's words (#2653): a body that grows a sequence
@@ -854,79 +854,6 @@ fn copy_homes(in from: ChunkSeq[u64], at: u64, inout out: ChunkSeq[u64]) -> u64 
     start
 }
 
-// `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
-// as the request words that `NativeCodegen::entry_views` makes: the view
-// count, then per view its parameter index, read count and the reads'
-// value indexes. False when a header hoist is not such a view.
-fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout out: ChunkSeq[u64]) -> bool {
-    let rows = entry_views(in p, inout c.types, in c.names, fi);
-    if at64(in rows, 0) != SET {
-        return false;
-    }
-    let ids = value_ids(in p, fi);
-    let count_at = out.len();
-    out.push(0);
-    let mut nviews: u64 = 0;
-    let mut k: u64 = 1;
-    loop {
-        if k >= rows.len() {
-            break;
-        }
-        out.push(at64(in rows, k));
-        let nr = at64(in rows, wrapping_add(k, 1));
-        out.push(nr);
-        k = wrapping_add(k, 2);
-        for _ in 0..nr {
-            let index = position(in ids, at64(in rows, k));
-            if index == NO_PLAN {
-                return false;
-            }
-            out.push(index);
-            k = wrapping_add(k, 1);
-        }
-        nviews = wrapping_add(nviews, 1);
-    }
-    out.try_set(count_at, nviews)
-}
-
-// The value ids of graph `fi`'s header, in its order (the walk's value
-// indexes).
-fn value_ids(in p: Program, fi: u64) -> ChunkSeq[u64] {
-    let f = p.function(fi);
-    let mut i = f.ha;
-    let np = p.op(i);
-    i = wrapping_add(i, 1);
-    for _ in 0..np {
-        // name, pass, path count and paths, type, span start and end
-        let nproj = p.op(wrapping_add(i, 2));
-        i = wrapping_add(wrapping_add(i, HEADER_PARAM_WORDS), nproj);
-    }
-    // result and effects, then the bounds' pairs and the names
-    i = wrapping_add(i, 2);
-    let nb = p.op(i);
-    i = wrapping_add(wrapping_add(i, 1), wrapping_mul(nb, 2));
-    let nn = p.op(i);
-    i = wrapping_add(wrapping_add(i, 1), nn);
-    let nv = p.op(i);
-    i = wrapping_add(i, 1);
-    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _ in 0..nv {
-        ids.push(p.op(i));
-        i = wrapping_add(i, 2);
-    }
-    ids
-}
-
-// The index of `x` in `ids`, or NO_PLAN.
-fn position(in ids: ChunkSeq[u64], x: u64) -> u64 {
-    for k in 0..ids.len() {
-        if at64(in ids, k) == x {
-            return k;
-        }
-    }
-    NO_PLAN
-}
-
 fn push_dec(inout out: ChunkSeq[u8], value: u64) {
     if value >= DECIMAL_BASE {
         push_dec(inout out, value / DECIMAL_BASE);
@@ -999,6 +926,27 @@ fn contains(in s: Slice[u8], in word: Str) -> bool {
     false
 }
 
+// `stage2_heap_mark` outside Stage 2's self-built heap.
+const NO_HEAP_MARK: u64 = 0;
+
+// `d`, with the heap after `from` freed: `d` is copied to the top of the
+// heap, the heap is reset to `from`, and `d` is copied from there down to
+// `from`. When that copy would reach the first one, or without Stage 2's
+// heap, nothing is freed.
+fn keep_declared(sink d: Declared, from: u64) -> Declared {
+    if from == NO_HEAP_MARK {
+        return d;
+    }
+    let top = stage2_heap_mark();
+    let d_t = copy_declared(in d);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < from || need > wrapping_sub(top, from) {
+        return d_t;
+    }
+    stage2_heap_reset(from);
+    copy_declared(in d_t)
+}
+
 fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
@@ -1029,6 +977,7 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         module_free(m);
         return failure(in MALFORMED.as_bytes());
     }
+    let declare_from = stage2_heap_mark();
     let mut d = declared_new();
     let declare_err = if executable {
         declare_executable(inout m, in calls.as_slice(), in exports, inout d)
@@ -1039,6 +988,9 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         module_free(m);
         return failure(in declare_err.as_slice());
     }
+    // The declarations' own read of the program is dead now, and a
+    // compiler-sized program's is more than a GiB (#2931).
+    let d = keep_declared(sink d, declare_from);
     let (status, walk, rest) = library_walk_calls_input_rest(in calls.as_slice(), d.optimize);
     if status != IrStatus::Ok {
         module_free(m);

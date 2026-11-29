@@ -1,6 +1,6 @@
 //! The Vesper driver's own read of the package graph (#1986 slice 2): the
 //! driver reads and decodes every `Loom.toml` (slice 2b), walks `src/` and
-//! reads the `.vsys` and object files itself (modules/driver/src/load.ves),
+//! reads the `.vsys` and object files itself (packages/vesper-driver-passes/src/load.ves),
 //! with each `.vsys` library's link mode and type names from @vesper/vsys
 //! and the read's settings (the target's source-directory OS, the host's
 //! `.vsys` target, the parser's byte budget) its own (#2760). `LoadBegin`
@@ -17,6 +17,8 @@
 //! Graph      input length, the assembler's input, n vsys (package,
 //!               display, text, n targets (target, display, text)),
 //!               n objects (package, display, n files (target or 4, path))
+//!               n originals (file, text): the sources of the modules
+//!               whose sugar the driver expanded
 //! ```
 
 use super::*;

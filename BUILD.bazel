@@ -152,7 +152,6 @@ vesper_crate(
         "test/lean4lean_reconstruction42",
         "test/lean4lean_normalized_completion42",
         "test/lean4lean_map_tree42",
-        "test/wasm_seed_package_io",
     ],
     extra_integration_compile_data = [
         "//crates/vesper-doc:files",
@@ -185,11 +184,11 @@ vesper_crate(
         "lean/**",
     ],
     # `vesper <tool>` runs `vesper-<tool>` (crates/vesper-tools, self-hosting
-    # SH0 lane 2, #1124). Building //:bin/vesper builds them beside it at
-    # crates/vesper-tools/bin/, where the dispatcher looks, so every script
-    # and test that runs vesper gets them; tests also find them on PATH.
+    # SH0 lane 2, #1124); the tests find them on PATH. They are not run-time
+    # data of //:bin/vesper: every `vesper_port_object` runs //:bin/vesper,
+    # so a tool linking a port-backed crate would be a cycle (#2925).
+    # //:vesper_shipped, the compiler scripts and tasks run, carries them.
     extra_test_path_binaries = _TOOLS,
-    binary_data = {"vesper": _TOOLS},
     remote_tests = ["test/self_host_front_end"],
     test_data_by_target = {
         "test/lean4lean_foundations42": [":proof_packet_data"],
@@ -422,38 +421,15 @@ vesper_crate(
             "packages/**",
             "tests/fixtures/**",
         ]) + ["tests/wasm_backend.rs"],
-        # Rust exit gap wave 1 lane 9 (#1506): the port's sequences and
-        # strings under Wasmtime against the evaluator.
-        "test/wasm_seed_breadth": glob(["packages/**"]),
-        # Rust exit gap wave 1 lane 10 (#1508): StdEnv and StdFs over WASI
-        # (the .vsys files of packages/vesper-std) and Box in the port, and
-        # @vesper/front parsing examples/ and its own sources under Wasmtime,
-        # plus the C seed runner reading its explicitly mapped files.
-        "test/wasm_seed_package_io": glob([
+        # #1508: @vesper/front built by the Rust front end and the Vesper
+        # wasm backend against the native JIT, and the backend compiled to
+        # wasm against the native port; the C seed runner (//bootstrap)
+        # reads explicitly mapped files. The rest of the old
+        # tests/wasm_seed_*.rs runs in crates/vesper-stage2-gate (#2904).
+        "test/wasm_seed_rust_differential": glob([
             "examples/**",
             "packages/**",
-        ]) + [
-            # Packages with their own BUILD.bazel are outside the glob; the
-            # Stage 2 package fixed point (#1928) builds them too.
-            "//packages/vesper-codegen-numeric:files",
-            "//packages/vesper-cranelift:files",
-            "//packages/vesper-crypto:files",
-            "//bootstrap:files",
-            # @vesper/run keeps region books in @vesper/alloc (#2053).
-            "//crates/vesper-alloc:files",
-            # @vesper/lsp-publish renders through @vesper/diagnostics (#1828).
-            "//crates/vesper-diagnostics:files",
-            "//crates/vesper-ebpf:files",
-            # @vesper/driver-commands formats through @vesper/fmt (#1996).
-            "//crates/vesper-fmt:files",
-            "//crates/vesper-lean-syntax:files",
-            # ... and graphs Loom.lock through @vesper/loom-calculus (#1996).
-            "//crates/vesper-loom-calculus:files",
-            "//crates/vesper-pact:files",
-            "//crates/vesper-resonance:files",
-            "//crates/vesper-serde:files",
-            "//crates/vesper-span:files",
-        ],
+        ]) + ["//bootstrap:files"],
         # #2210: @vesper/wit-component against wit-component over the
         # Cranelift imports.
         "test/wasm_cranelift_wit_component": glob(["packages/**"]),
@@ -707,6 +683,13 @@ vesper_crate(
         # #2024 slice 3: the core typing input built in Vesper, on the same
         # corpus.
         "test/self_host_check_world": glob([
+            "examples/**",
+            "packages/**",
+            "tests/fixtures/**",
+        ]),
+        # #1179 slice 4f: the Place IR lowering input built in Vesper, on
+        # the same corpus.
+        "test/self_host_check_lower_input": glob([
             "examples/**",
             "packages/**",
             "tests/fixtures/**",
@@ -1062,6 +1045,7 @@ vesper_crate(
         "test/self_host_ast": {"VESPER_AST_FUZZ": "1000"},
         "test/self_host_check_core_typing_exprs": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_check_world": {"CHECK_HARNESS_STRIDE": "4"},
+        "test/self_host_check_lower_input": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_checked_diagnostics": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_check_loops_atomics": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_check_pact": {"RUST_TEST_THREADS": "1"},
@@ -1087,7 +1071,6 @@ vesper_crate(
     },
     test_path_binaries = {
         "test/self_host_front_end": [],
-        "test/wasm_seed_package_io": ["@wasmtime//:wasmtime"],
     },
     # The corpus implements TEST_TOTAL_SHARDS/TEST_SHARD_INDEX itself
     # (tests/common/corpus_shard.rs). The others were the slow tail of
@@ -1102,10 +1085,6 @@ vesper_crate(
         "test/self_host_ir_opt_policy": 4,
         "test/self_host_place_ir_jit": 4,
         "test/self_host_swap_inputs": 4,
-        "test/wasm_seed_breadth": 4,
-        # Its stage2 builds, split three ways, so no shard waits for one big
-        # memory reservation at the end of "Test all targets".
-        "test/wasm_seed_package_io": 3,
     },
     # Reservations include subprocess overhead; they do not enforce RSS limits.
     # `lean_replay` marks the Lean/Logos suite run by "Native and acceptance
@@ -1128,12 +1107,9 @@ vesper_crate(
             "resources:memory:5120",
             "resources:cpu:4",
         ],
-        # Per shard (test_shards): one stage2 compiler build at a time
-        # (stage2_slots() in the test), under Wasmtime with up to 4 GiB of
-        # linear memory, plus the in-process compile. Locally each of the
-        # three shards peaked at 3.4-4.6 GiB with its subprocesses. Unsharded
-        # and unreserved, it ran the 22GB VM out of memory.
-        "test/wasm_seed_package_io": [
+        # The wasm backend compiles itself under the C runner with up to
+        # 1 GiB of guest heap, beside the Rust-hosted port's compile of it.
+        "test/wasm_seed_rust_differential": [
             "resources:memory:6144",
             "resources:cpu:2",
         ],
@@ -1405,10 +1381,9 @@ vesper_crate(
         "test/self_host_codegen_seq": "long",
         # The wasm backend differential: about 10 min in a debug build.
         "test/self_host_wasm_backend": "long",
-        # Loads the port package, then 17 compilations and Wasmtime runs.
-        "test/wasm_seed_breadth": "long",
-        # Loads the port package, then native, Wasmtime (crate + hermetic @wasmtime CLI), and fixed-point runs.
-        "test/wasm_seed_package_io": "eternal",
+        # The wasm backend compiles itself under the C runner (10 billion
+        # fuel), after the corpus parses natively and under Wasmtime.
+        "test/wasm_seed_rust_differential": "eternal",
         # The component wrapping differential (#1334): ~2 min release.
         "test/self_host_wit_component": "long",
         "test/self_host_codegen_scalar": "long",
@@ -1456,6 +1431,9 @@ vesper_crate(
         "test/self_host_check_core_typing_exprs": "long",
         # The checked world differential (#2024 slice 3) checks every corpus file.
         "test/self_host_check_world": "long",
+        # The lowering input differential (#1179 slice 4f) types and lowers
+        # every corpus file.
+        "test/self_host_check_lower_input": "long",
         # The checked diagnostics differential (#1179 slice 4f) checks every
         # single corpus file and a mutant of each clean one.
         "test/self_host_checked_diagnostics": "long",
@@ -2447,6 +2425,21 @@ vesper_package(
     ],
 )
 
+# @vesper/cli-commands, the commands that run in Vesper end to end, which
+# both @vesper/driver-commands and the Rust-free `vesper` run (#2906).
+vesper_package(
+    name = "cli_commands_package",
+    srcs = glob(["packages/vesper-cli-commands/src/**/*.ves"]),
+    manifest = "packages/vesper-cli-commands/Loom.toml",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":driver_package",
+        ":std_env_package",
+        ":std_fs_package",
+        "//crates/vesper-fmt:port_package",
+    ],
+)
+
 # @vesper/driver-commands, the command layers the hybrid's driver hands on
 # (self-hosting SH5 lane 13, #1336).
 vesper_package(
@@ -2455,6 +2448,7 @@ vesper_package(
     manifest = "packages/vesper-driver-commands/Loom.toml",
     visibility = ["//visibility:public"],
     deps = [
+        ":cli_commands_package",
         ":driver_engines_package",
         ":driver_package",
         ":ebpf_check_package",
@@ -2465,8 +2459,69 @@ vesper_package(
         ":std_fs_package",
         ":std_process_package",
         ":verify_package",
-        "//crates/vesper-fmt:port_package",
         "//crates/vesper-loom-calculus:port_package",
+    ],
+)
+
+# @vesper/driver-passes, the pass sequence of the compile commands: the
+# driver of both the hybrid (its host functions call the Rust session
+# through `HybridDriver`) and @vesper/cli (#2919).
+vesper_package(
+    name = "driver_passes_package",
+    srcs = glob(["packages/vesper-driver-passes/src/**/*.ves"]),
+    manifest = "packages/vesper-driver-passes/Loom.toml",
+    vsys = glob(["packages/vesper-driver-passes/driver-*.vsys"]),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":ast_package",
+        ":bounds_hoist_package",
+        ":check_collect_package",
+        ":check_data_package",
+        ":check_layout_package",
+        ":check_loops_atomics_package",
+        ":check_names_packages_package",
+        ":codegen_calls_package",
+        ":driver_commands_package",
+        ":driver_package",
+        ":ebpf_backend_package",
+        ":ebpf_check_package",
+        ":ebpf_load_package",
+        ":egraph_package",
+        ":export_build_package",
+        ":front_package",
+        ":ir_inline_package",
+        ":ir_opt_package",
+        ":ir_opt_policy_package",
+        ":library_ir_package",
+        ":lsp_package",
+        ":lsp_server_package",
+        ":native_lib_package",
+        ":place_ir_lower_package",
+        ":place_ir_package",
+        ":proof_audit_package",
+        ":std_arena_package",
+        ":std_collections_package",
+        ":std_env_package",
+        ":std_fmt_package",
+        ":std_fs_package",
+        ":std_hash_package",
+        ":std_hash_sys_package",
+        ":std_intern_package",
+        ":std_process_package",
+        ":std_toml_package",
+        ":sugar_package",
+        ":verified_codegen_package",
+        ":verify_package",
+        ":vsys_package",
+        ":wasm_backend_package",
+        ":wit_component_package",
+        "//crates/vesper-diagnostics:port_package",
+        "//crates/vesper-ebpf:port_package",
+        "//crates/vesper-fmt:port_package",
+        "//crates/vesper-hybrid:hybrid_parse_package",
+        "//crates/vesper-lean-syntax:port_package",
+        "//crates/vesper-loom-calculus:port_package",
+        "//crates/vesper-serde:port_package",
     ],
 )
 
@@ -2755,6 +2810,28 @@ stage2_port_builder(
     name = "exe_builder",
     out = "vesper-exe-builder.wasm",
     builder_package = "packages/vesper-exe-builder",
+    cranelift = "//crates/vesper-cranelift-component:component",
+    packages = glob([
+        "packages/**/*.ves",
+        "packages/**/Loom.toml",
+        "packages/**/*.vsys",
+    ]) + [
+        "//packages/vesper-codegen-numeric:files",
+        "//packages/vesper-cranelift:files",
+        "//packages/vesper-crypto:files",
+    ],
+    seed = "//bootstrap/stage2-seed:seed",
+    visibility = ["//visibility:public"],
+)
+
+# The Rust-free `vesper` (packages/vesper-cli, #2831) built for wasm32-wasip2
+# the same way, so its `build` (#2918) runs under the pinned wasmtime CLI.
+# crates/vesper-port-harness/tests/stage2_executable.rs builds the fixtures
+# with it: WASI starts no linker, so the test links the objects it writes.
+stage2_port_builder(
+    name = "cli_wasm",
+    out = "vesper-cli.wasm",
+    builder_package = "packages/vesper-cli",
     cranelift = "//crates/vesper-cranelift-component:component",
     packages = glob([
         "packages/**/*.ves",

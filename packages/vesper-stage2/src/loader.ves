@@ -4,7 +4,9 @@
 
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-names-packages::{resolve_sugar_imports_bytes};
-use @vesper/preludes::{option_source, strings_source, telemetrable_source, trace_source};
+use @vesper/preludes::{
+    atomics_source, option_source, strings_source, telemetrable_source, trace_source
+};
 use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_traits_wanted};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput, FREE_NAME_WORDS, Imports, PackageSugarBinding, PackageSugarDefinition,
@@ -1367,6 +1369,9 @@ fn parse_kind_suffix(in s: Slice[u8], start: u64) -> u64 {
     99
 }
 
+// The intrinsic slots `match_intrinsic_token` answers (`mul_wide` is the last).
+const INTRINSIC_SLOTS: u64 = 109;
+
 fn match_intrinsic_token(in tok: Slice[u8]) -> u64 {
     if eq_bytes(in tok, in "mul_wide".as_bytes()) {
         return 108;
@@ -1428,6 +1433,8 @@ fn next_code_byte(in src: Slice[u8], pos0: u64) -> (u64, u64) {
     (pos0, 0)
 }
 
+// The SWAR masks are spelled in hex as src/integer_widths.rs spells them,
+// so the intrinsic's spans match Rust's.
 fn push_swar(inout out: ChunkSeq[u8], in suf: Str) {
     out.extend(in "let v1".as_bytes());
     out.extend(in suf.as_bytes());
@@ -1435,26 +1442,26 @@ fn push_swar(inout out: ChunkSeq[u8], in suf: Str) {
     out.extend(in suf.as_bytes());
     out.extend(in ", (v0".as_bytes());
     out.extend(in suf.as_bytes());
-    out.extend(in " >> 1) & 6148914691236517205); ".as_bytes());
+    out.extend(in " >> 1) & 0x5555555555555555); ".as_bytes());
     out.extend(in "let v2".as_bytes());
     out.extend(in suf.as_bytes());
     out.extend(in " = wrapping_add(v1".as_bytes());
     out.extend(in suf.as_bytes());
-    out.extend(in " & 3689348814741910323, (v1".as_bytes());
+    out.extend(in " & 0x3333333333333333, (v1".as_bytes());
     out.extend(in suf.as_bytes());
-    out.extend(in " >> 2) & 3689348814741910323); ".as_bytes());
+    out.extend(in " >> 2) & 0x3333333333333333); ".as_bytes());
     out.extend(in "let v3".as_bytes());
     out.extend(in suf.as_bytes());
     out.extend(in " = wrapping_add(v2".as_bytes());
     out.extend(in suf.as_bytes());
     out.extend(in ", v2".as_bytes());
     out.extend(in suf.as_bytes());
-    out.extend(in " >> 4) & 1085102592571150095; ".as_bytes());
+    out.extend(in " >> 4) & 0x0f0f0f0f0f0f0f0f; ".as_bytes());
     out.extend(in "let c".as_bytes());
     out.extend(in suf.as_bytes());
     out.extend(in ": u32 = wrapping_u32(wrapping_mul(v3".as_bytes());
     out.extend(in suf.as_bytes());
-    out.extend(in ", 72340172838076673) >> 56); ".as_bytes());
+    out.extend(in ", 0x0101010101010101) >> 56); ".as_bytes());
 }
 
 fn push_popcount(inout out: ChunkSeq[u8], kind_idx: u64, in bits_expr: Str) {
@@ -1718,7 +1725,7 @@ fn scan_mod_intrinsics(in src: Slice[u8], inout need: ChunkSeq[bool], inout skip
                 pos = wrapping_add(pos, 1);
             }
             let slot = match_intrinsic_token(in src[start..pos]);
-            if slot < 109 {
+            if slot < INTRINSIC_SLOTS {
                 if prev_was_fn {
                     let _ = skip.try_set(slot, true);
                 } else {
@@ -1735,16 +1742,34 @@ fn scan_mod_intrinsics(in src: Slice[u8], inout need: ChunkSeq[bool], inout skip
     }
 }
 
+// Marks in `need` each intrinsic `src` calls without defining it.
+fn need_unshadowed(in src: Slice[u8], inout need: ChunkSeq[bool]) {
+    let mut used = ChunkSeq::new[bool]();
+    let mut defined = ChunkSeq::new[bool]();
+    for _i in 0..INTRINSIC_SLOTS {
+        used.push(false);
+        defined.push(false);
+    }
+    scan_mod_intrinsics(in src, inout used, inout defined);
+    for slot in 0..INTRINSIC_SLOTS {
+        if used.try_get(slot).unwrap_or(false) && !defined.try_get(slot).unwrap_or(false) {
+            let _ = need.try_set(slot, true);
+        }
+    }
+}
+
 fn append_extra_intrinsics(in mods: ChunkSeq[ModEntry], inout out: ChunkSeq[u8]) {
     let mut need = ChunkSeq::new[bool]();
     let mut skip = ChunkSeq::new[bool]();
-    for _i in 0..109 {
+    for _i in 0..INTRINSIC_SLOTS {
         need.push(false);
         skip.push(false);
     }
+    // A module that defines an intrinsic's name shadows it only in itself:
+    // another module that calls it still gets the prelude's.
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
-            Option::Some(m) => scan_mod_intrinsics(in m.text.as_slice(), inout need, inout skip),
+            Option::Some(m) => need_unshadowed(in m.text.as_slice(), inout need),
             Option::None => {},
         }
     }
@@ -2077,6 +2102,85 @@ fn append_string_prelude(in mods: ChunkSeq[ModEntry], inout out: ChunkSeq[u8]) {
     }
 }
 
+// The atomic prelude (@vesper/preludes `atomics_source`, the Rust
+// checker's src/atomics.rs `PRELUDE`, #2913): the `Atomic[T]` cell, its
+// orders and its operations, when a module names `Atomic` or
+// `MemoryOrder` and no module declares either (`needs_prelude`).
+fn append_atomics_prelude(in mods: ChunkSeq[ModEntry], inout out: ChunkSeq[u8]) {
+    let mut mentioned = false;
+    for mi in 0..mods.len() {
+        match mods.try_get(mi) {
+            Option::Some(m) => {
+                let (mentions, declares) = scan_atomic_names(in m.text.as_slice());
+                if declares {
+                    return;
+                }
+                mentioned = mentioned || mentions;
+            },
+            Option::None => {},
+        }
+    }
+    if mentioned {
+        out.extend(in atomics_source().as_bytes());
+    }
+}
+
+// Whether the code of `src` (not its comments or string literals) names
+// `Atomic` or `MemoryOrder`, and whether it declares one (`struct Atomic`,
+// `enum MemoryOrder`).
+fn scan_atomic_names(in src: Slice[u8]) -> (bool, bool) {
+    let n = src.len();
+    let mut pos: u64 = 0;
+    let mut mentions = false;
+    let mut after_decl = false;
+    loop {
+        if pos >= n {
+            break;
+        }
+        let (next_p, skipped) = next_code_byte(in src, pos);
+        if skipped != 0 {
+            // A comment is space; a string literal ends a declaration head.
+            if byte_at(in src, pos) == QUOTE_BYTE {
+                after_decl = false;
+            }
+            pos = next_p;
+            continue;
+        }
+        let b = byte_at(in src, pos);
+        if b == SLASH_BYTE
+            && wrapping_add(pos, 1) < n
+            && byte_at(in src, wrapping_add(pos, 1)) == STAR_BYTE
+        {
+            pos = block_comment_end(in src, pos);
+            continue;
+        }
+        if is_ident_byte(b) {
+            let start = pos;
+            loop {
+                if pos >= n || !is_ident_byte(byte_at(in src, pos)) {
+                    break;
+                }
+                pos = wrapping_add(pos, 1);
+            }
+            let tok = src[start..pos];
+            let atomic_name = eq_bytes(in tok, in "Atomic".as_bytes())
+                || eq_bytes(in tok, in "MemoryOrder".as_bytes());
+            if atomic_name && after_decl {
+                return (mentions, true);
+            }
+            mentions = mentions || atomic_name;
+            after_decl = eq_bytes(in tok, in "struct".as_bytes())
+                || eq_bytes(in tok, in "enum".as_bytes());
+            continue;
+        }
+        pos = wrapping_add(pos, 1);
+        if !is_space_byte(b) {
+            after_decl = false;
+        }
+    }
+    (mentions, false)
+}
+
 // The Beacon prelude names (src/trace_effects.rs `PRELUDE_NAMES`); the
 // last is `Telemetrable`, which also brings in its own prelude.
 const BEACON_NAME_COUNT: u64 = 5;
@@ -2088,6 +2192,9 @@ const TELEMETRABLE_SLOT: u64 = 4;
 const BEACON_NONE: u64 = 999;
 // The `"` that opens a string literal.
 const QUOTE_BYTE: u8 = 34;
+// The `/` and `*` that open a block comment.
+const SLASH_BYTE: u8 = 47;
+const STAR_BYTE: u8 = 42;
 
 fn beacon_slot(in tok: Slice[u8]) -> u64 {
     if eq_bytes(in tok, in "Trace".as_bytes()) {
@@ -2532,6 +2639,63 @@ pub fn load_package_graph_bytes_with(
     load_package_graph_bytes_full(in root_dir, in os, in root_extra, false)
 }
 
+// The directory of the root package whose files replace dependency modules
+// in a Stage 2 build: `<root>/stage2-override/<package name>/<module>.ves`
+// stands in for that package's top-level `<module>.ves`. The Rust loader
+// never reads it, so a binary Stage 2 builds (the Rust-free vesper) can
+// swap a module a hybrid build answers through foreign calls.
+const OVERRIDE_DIR: Str = "stage2-override";
+
+// Collects, before package `pi`'s own modules, the override files the root
+// package `root` holds for it, so the package's `mod` of the same name finds
+// the module already loaded and keeps the override.
+fn collect_overrides(
+    pi: u64,
+    in root: Slice[u8],
+    in pkg: PkgNode,
+    inout base_off: u64,
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry]
+) eff [Ffi[StdFs]] {
+    let base = join_path(in root, in OVERRIDE_DIR.as_bytes());
+    let dir = join_path(in base.as_slice(), in pkg.name.as_slice());
+    let entries = match try_list_dir(in dir.as_slice()) {
+        Option::Some(e) => e,
+        Option::None => return,
+    };
+    for i in 0..entry_count(in entries) {
+        let nm = match entry_path(in entries, i) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        let nb = nm.as_bytes();
+        if entry_kind(in entries, i) != kind_file() || !ends_with_ves(in nb) {
+            continue;
+        }
+        let fpath = entry_join(in dir.as_slice(), in entries, i);
+        match try_read_file(in fpath.as_slice()) {
+            Option::Some(text) => {
+                let mut seg = ChunkSeq::new[u8]();
+                seg.extend(in nb[0..wrapping_sub(nb.len(), 4)]);
+                let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
+                segs.push(sink seg);
+                collect_mod_files(
+                    pi,
+                    in pkg.dir.as_slice(),
+                    in dir.as_slice(),
+                    in segs,
+                    in fpath.as_slice(),
+                    sink text,
+                    inout base_off,
+                    inout files,
+                    inout mods
+                );
+            },
+            Option::None => {},
+        }
+    }
+}
+
 // The package graph with `root_extra` appended to the root module and the
 // builtin traits when `traits`.
 pub fn load_package_graph_bytes_full(
@@ -2559,6 +2723,22 @@ pub fn load_package_graph_bytes_full(
             },
             Option::None => ChunkSeq::new[u8](),
         };
+        if pi != 0 {
+            match pkgs.try_get(pi) {
+                Option::Some(p) => {
+                    let root = normalize_dir(in ".".as_bytes(), in root_dir);
+                    collect_overrides(
+                        pi,
+                        in root.as_slice(),
+                        in p,
+                        inout base_off,
+                        inout files,
+                        inout mods
+                    );
+                },
+                Option::None => {},
+            }
+        }
         let src_dir = pkg_src_dir(in dir.as_slice(), in os);
         let lib_p = join_path(in src_dir.as_slice(), in "lib.ves".as_bytes());
         let main_p = join_path(in src_dir.as_slice(), in "main.ves".as_bytes());
@@ -2641,9 +2821,11 @@ pub fn load_package_graph_bytes_full(
     let mut sp_src = ChunkSeq::new[u8]();
     let with_builtins = traits && add_derived_conformances(inout files, inout mods, inout base_off);
     // The Rust checker's order (src/check.rs `World::collect`): the width
-    // intrinsics, the string prelude, then the option methods.
+    // intrinsics, the string prelude, the atomic prelude, then the option
+    // methods.
     append_extra_intrinsics(in mods, inout sp_src);
     append_string_prelude(in mods, inout sp_src);
+    append_atomics_prelude(in mods, inout sp_src);
     append_option_methods(in mods, inout sp_src);
     append_beacon_prelude(in mods, inout sp_src);
     if with_builtins {
@@ -3811,6 +3993,49 @@ test {
         let (a, _) = option_scan(in "let s = \"x.unwrap_or(0)\"; // y.is_some()\n".as_bytes());
         let (b, _) = option_scan(in "/* x.or(y) */ or(x)".as_bytes());
         a == 0 && b == 0
+    }
+
+    fn intrinsic_module(in text: Str) -> ModEntry {
+        ModEntry {
+            pkg: 0,
+            file: 0,
+            segs: ChunkSeq::new[ChunkSeq[u8]](),
+            text: fixture_bytes(in text)
+        }
+    }
+
+    fn mentions(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+        if needle.len() > hay.len() {
+            return false;
+        }
+        for i in 0..wrapping_add(wrapping_sub(hay.len(), needle.len()), 1) {
+            if eq_bytes(in hay[i..wrapping_add(i, needle.len())], in needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn intrinsics_of(in texts: ChunkSeq[ModEntry]) -> ChunkSeq[u8] {
+        let mut out = ChunkSeq::new[u8]();
+        append_extra_intrinsics(in texts, inout out);
+        out
+    }
+
+    // A module's own `checked_sub_i64` (@vesper/ebpf's) shadows the
+    // intrinsic in that module only: another module that calls it still
+    // gets the prelude's definition.
+    fn test_an_intrinsic_defined_elsewhere_stays_in_the_prelude() -> bool {
+        let own = "pub fn checked_sub_i64(a: i64, b: i64) -> Option[i64] { Option::None } fn f() { let _ = checked_sub_i64(1, 2); }";
+        let mut alone = ChunkSeq::new[ModEntry]();
+        alone.push(sink intrinsic_module(in own));
+        let mut both = ChunkSeq::new[ModEntry]();
+        both.push(sink intrinsic_module(in own));
+        both.push(sink intrinsic_module(in "fn g() -> bool { checked_sub_i64(3, 4).is_none() }"));
+        let name = "fn checked_sub_i64(".as_bytes();
+        let shadowed = intrinsics_of(in alone);
+        let kept = intrinsics_of(in both);
+        !mentions(in shadowed.as_slice(), in name) && mentions(in kept.as_slice(), in name)
     }
 
     fn test_only_an_option_impl_defines() -> bool {
