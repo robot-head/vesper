@@ -468,6 +468,21 @@ fn policy(e: &mut Enc, p: &NativeVerifierPolicy) {
     e.opt_str(d.reduction_order.as_deref());
 }
 
+/// `verify_function`'s verdict on an emitted function (input.ves): valid,
+/// invalid (then its error), or not run because the detfloat verifier does
+/// not audit the function.
+const VERDICT_OK: u64 = 0;
+const VERDICT_INVALID: u64 = 1;
+const VERDICT_NOT_RUN: u64 = 2;
+
+/// The status of an emitted function's machine code (input.ves): compiled
+/// (then the code), failed (then the error), no ISA, or not compiled
+/// because the stack verifier does not reach it.
+const CODE_COMPILED: u64 = 0;
+const CODE_FAILED: u64 = 1;
+const CODE_NO_ISA: u64 = 2;
+const CODE_NOT_REACHED: u64 = 3;
+
 /// Encodes one verification run (input.ves documents the sections).
 pub fn encode(
     world: &World,
@@ -561,6 +576,30 @@ pub fn encode(
             e.str(msg);
         }
     }
+    // What `verify_emitted` (mode 0) never reaches is left out: a
+    // const-time entry naming a function that was not emitted fails before
+    // the stack verifier compiles anything, the stack verifier stops at the
+    // first function that does not compile, and the detfloat verifier runs
+    // `verify_function` only on the functions it audits.
+    let emitted_mode = kind == 0;
+    let fails_early = emitted_mode
+        && requested.contains(&NativeVerifier::ConstTime)
+        && base
+            .const_time
+            .keys()
+            .any(|k| !functions.iter().any(|f| f.key == *k));
+    let mut compile = !emitted_mode || (requested.contains(&NativeVerifier::Stack) && !fails_early);
+    let audited = |key: &str| {
+        !emitted_mode
+            || (!fails_early
+                && requested.contains(&NativeVerifier::DetFloat)
+                && base.det_float.functions.as_ref().is_none_or(|list| {
+                    list.iter().any(|n| {
+                        key.strip_prefix(n.as_str())
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::cold#"))
+                    })
+                }))
+    };
     // The emitted functions.
     e.put(functions.len() as u64);
     for f in functions {
@@ -617,25 +656,32 @@ pub fn encode(
             }
         }
         // Cranelift's verdict on the function (Kinetic's audit runs it).
-        let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
-        match cranelift_codegen::verify_function(&f.function, &flags) {
-            Ok(()) => {
-                e.put(0);
-                e.str("");
+        if audited(&f.key) {
+            let flags =
+                cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+            match cranelift_codegen::verify_function(&f.function, &flags) {
+                Ok(()) => {
+                    e.put(VERDICT_OK);
+                    e.str("");
+                }
+                Err(err) => {
+                    e.put(VERDICT_INVALID);
+                    e.str(&err.to_string());
+                }
             }
-            Err(err) => {
-                e.put(1);
-                e.str(&err.to_string());
-            }
+        } else {
+            e.put(VERDICT_NOT_RUN);
+            e.str("");
         }
         // The machine code the stack verifier measures.
         match &isa {
+            Ok(_) if !compile => e.put(CODE_NOT_REACHED),
             Ok(isa) => {
                 let mut ctx = Context::for_function(f.function.clone());
                 match ctx.compile(&**isa, &mut ControlPlane::default()) {
                     Ok(compiled) => {
                         let code = compiled.code_buffer();
-                        e.put(0);
+                        e.put(CODE_COMPILED);
                         e.put(code.len() as u64);
                         let words: Vec<u64> = code
                             .chunks(8)
@@ -658,12 +704,13 @@ pub fn encode(
                         e.strs(&libcalls);
                     }
                     Err(err) => {
-                        e.put(1);
+                        e.put(CODE_FAILED);
                         e.str(&format!("{:?}", err.inner));
+                        compile = !emitted_mode;
                     }
                 }
             }
-            Err(_) => e.put(2),
+            Err(_) => e.put(CODE_NO_ISA),
         }
         clif(&mut e, &f.function);
     }
