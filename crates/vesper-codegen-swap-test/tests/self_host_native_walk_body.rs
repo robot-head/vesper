@@ -5854,7 +5854,10 @@ fn vesper_inout_lends_match() {
 /// and a call whose result is the caller's own result (`home_pair`).
 /// A `ChunkSeq` local or parameter lent `inout` (`grow_on`, `grow_local`)
 /// is lent its handle word's address, as a scalar local is. A scalar
-/// handed on `sink` (`eat_on`) is passed as an `in` one is.
+/// handed on `sink` (`eat_on`) is passed as an `in` one is. A struct that
+/// holds a sequence (`make_bin`) is written to zeroed storage
+/// (`ZEROED_CALL`), its result home (`wrap_bin`) or its field home
+/// (`hold`).
 const INOUT_RESULTS: &str = "
 copy struct Pair {
     a: u64,
@@ -5951,8 +5954,35 @@ fn eat_on(n: u64) -> u64 {
     let w = eat(sink v, 2);
     wrapping_add(w, eat(sink n, 1))
 }
+struct Bin {
+    items: ChunkSeq[u64],
+    n: u64
+}
+struct Holder {
+    bin: Bin,
+    k: u64
+}
+fn make_bin(n: u64) -> Bin {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(n);
+    items.push(wrapping_add(n, 1));
+    Bin { items: items, n: n }
+}
+fn wrap_bin(n: u64) -> Bin {
+    make_bin(wrapping_mul(n, 2))
+}
+fn hold(n: u64) -> Holder {
+    Holder { bin: make_bin(n), k: 3 }
+}
+fn bin_sum(n: u64) -> u64 {
+    let b = make_bin(n);
+    let w = wrap_bin(n);
+    let h = hold(n);
+    wrapping_add(wrapping_add(b.n, b.items.len()), wrapping_add(w.n, wrapping_add(h.k, h.bin.n)))
+}
 fn main() -> u64 {
-    wrapping_add(wrapping_add(use_all(6), use_all(1)), wrapping_add(grow_local(3), eat_on(4)))
+    let s = wrapping_add(grow_local(3), wrapping_add(eat_on(4), bin_sum(5)));
+    wrapping_add(wrapping_add(use_all(6), use_all(1)), s)
 }
 ";
 
@@ -5981,11 +6011,12 @@ fn vesper_inout_result_calls_match() {
 }
 
 /// The emissions from Vesper `INOUT_RESULTS` must reach over both builds:
-/// 48, against 34 with none of these calls planned. `use_all`,
+/// 58, against 34 with none of these calls planned (before `bin_sum`'s
+/// functions, which bring 54 without `ZEROED_CALL`). `use_all`,
 /// `home_pair` and `home_quad` plan their result calls, `grow_on` and
-/// `grow_local` lend their `ChunkSeq` locals, and `eat_on` hands its
-/// scalars on `sink`.
-const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 48;
+/// `grow_local` lend their `ChunkSeq` locals, `eat_on` hands its scalars
+/// on `sink`, and `wrap_bin`, `hold` and `bin_sum` call `make_bin`.
+const MIN_INOUT_RESULT_CALLS_EMITTED: u64 = 58;
 
 /// `push` on a `ChunkSeq` field of an `inout` struct (`self.body.push(n)`,
 /// as the checks module's `Checks::fields` pushes, #2653), and on one of
