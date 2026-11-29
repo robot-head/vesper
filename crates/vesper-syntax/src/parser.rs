@@ -466,6 +466,7 @@ fn parse_module_profile(
         uses: vec![],
         public_items: vec![],
         effect_aliases: vec![],
+        conditional_bindings: None,
         extra_items: vec![],
         pending_bounds: vec![],
         limits,
@@ -566,6 +567,7 @@ struct Parser<'a> {
     /// Names of `pub` functions, types and effects, in source order.
     public_items: Vec<String>,
     effect_aliases: Vec<effect_aliases::Alias>,
+    conditional_bindings: Option<Vec<ConditionalBinding>>,
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
@@ -1177,7 +1179,7 @@ impl<'a> Parser<'a> {
             false
         }
     }
-    /// Consumes a balanced `(...)` argument list for `@test(...)` or `@test_case(...)`.
+    /// Consumes a balanced parenthesized attribute argument list.
     fn attr_paren_args(&mut self) {
         self.expect(K::LParen);
         let mut depth: usize = 1;
@@ -1217,9 +1219,50 @@ impl<'a> Parser<'a> {
                 self.error("@test_case requires an argument list in parentheses");
             }
             true
+        } else if self.at(K::At) && self.at_word(1, "case") {
+            self.bump_token();
+            self.bump_token();
+            if self.at(K::LParen) {
+                self.attr_paren_args();
+            } else {
+                self.error("@case requires a named invocation in parentheses");
+            }
+            true
         } else {
             false
         }
+    }
+    fn derive_attr(&mut self, requests: &mut Vec<TraitRef>) {
+        self.bump_token();
+        self.bump_token();
+        self.expect(K::LParen);
+        if self.at(K::RParen) {
+            self.error("@derive requires at least one trait");
+        }
+        while !self.at(K::RParen) && !self.at(K::Eof) {
+            let span = self.span();
+            if self.at(K::Upper) && matches!(self.text(0), "Eq" | "Ord" | "Hash") {
+                if requests.iter().any(|request| request.name == self.text(0)) {
+                    self.error("duplicate trait in @derive");
+                    self.bump_token();
+                } else {
+                    let name = self.bump();
+                    requests.push(TraitRef {
+                        package: None,
+                        name,
+                        args: vec![],
+                        span,
+                    });
+                }
+            } else {
+                self.error("expected Eq, Ord or Hash in @derive");
+                self.bump_token();
+            }
+            if !self.eat(K::Comma) {
+                break;
+            }
+        }
+        self.expect(K::RParen);
     }
     fn at_test_block(&self) -> bool {
         self.at_word(0, "test") && self.nth(1) == K::LBrace
@@ -1271,6 +1314,17 @@ impl<'a> Parser<'a> {
         }
         if self.at_test_block() {
             self.skip_test_block();
+            return None;
+        }
+        if self.at(K::At) && self.at_word(1, "export") {
+            self.bump_token();
+            self.bump_token();
+            if self.at(K::LParen) {
+                self.attr_paren_args();
+                self.eat(K::Semi);
+            } else {
+                self.error("@export requires an argument list in parentheses");
+            }
             return None;
         }
         if self.surface
@@ -1341,6 +1395,7 @@ impl<'a> Parser<'a> {
         }
         let mut fip = false;
         let mut has_test_attr = false;
+        let mut derive_requests = vec![];
         let mut public = false;
         loop {
             if self.fip_attr() {
@@ -1349,6 +1404,10 @@ impl<'a> Parser<'a> {
             }
             if self.test_attr() {
                 has_test_attr = true;
+                continue;
+            }
+            if self.at(K::At) && self.at_word(1, "derive") {
+                self.derive_attr(&mut derive_requests);
                 continue;
             }
             if !public
@@ -1362,7 +1421,9 @@ impl<'a> Parser<'a> {
                     || (self.nth(1) == K::At
                         && (self.at_word(2, "fip")
                             || self.at_word(2, "test")
-                            || self.at_word(2, "test_case"))))
+                            || self.at_word(2, "test_case")
+                            || self.at_word(2, "case")
+                            || self.at_word(2, "derive"))))
             {
                 self.bump_token();
                 public = true;
@@ -1374,7 +1435,16 @@ impl<'a> Parser<'a> {
             self.error("@fip may only annotate a fn declaration");
         }
         if has_test_attr && !self.at(K::Fn) {
-            self.error("@test and @test_case may only annotate a fn declaration");
+            self.error("@test, @test_case and @case may only annotate a fn declaration");
+        }
+        if !derive_requests.is_empty()
+            && !(self.at(K::Struct)
+                || (matches!(self.kind(), K::Copy | K::Affine | K::Linear)
+                    && self.nth(1) == K::Struct)
+                || (self.at_word(0, "wire") && self.nth(1) == K::Struct)
+                || self.at_word(0, "tiled"))
+        {
+            self.error("@derive may only annotate a struct declaration");
         }
         if cli
             && !(self.at(K::Struct)
@@ -1448,6 +1518,28 @@ impl<'a> Parser<'a> {
                 }
                 self.own_type_bounds(&name);
                 let fields = self.fields(cli);
+                if !derive_requests.is_empty() {
+                    let self_ty = Type::Named(
+                        name.clone(),
+                        generics
+                            .iter()
+                            .map(|g| Type::Named(g.name.clone(), vec![]))
+                            .collect(),
+                    );
+                    self.extra_items
+                        .extend(derive_requests.into_iter().map(|trait_ref| {
+                            Item::Conformance(Conformance {
+                                kind: ConformanceKind::Canonical,
+                                generics: generics.clone(),
+                                self_ty: self_ty.clone(),
+                                span: trait_ref.span.clone(),
+                                trait_ref,
+                                where_clauses: vec![],
+                                assoc: vec![],
+                                methods: vec![],
+                            })
+                        }));
+                }
                 Some(Item::Adt(Adt {
                     name: name.clone(),
                     mode,
@@ -3003,9 +3095,9 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.bump_token();
         let keyword = start..self.end();
-        let pattern = self.condition_pattern();
+        let (pattern, mutable) = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = self.condition_block(pattern.as_ref());
+        let then = self.condition_block(pattern.as_ref(), mutable);
         let end = self.end();
         let span = condition.span.start..end;
         let exit = Box::new(Expr {
@@ -3127,9 +3219,9 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.expect(K::If);
         let keyword = start..self.end();
-        let pattern = self.condition_pattern();
+        let (pattern, mutable) = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = self.condition_block(pattern.as_ref());
+        let then = self.condition_block(pattern.as_ref(), mutable);
         let otherwise = if self.eat(K::Else) {
             Some(Box::new(if self.at(K::If) {
                 self.if_expr()
@@ -3149,24 +3241,56 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn condition_pattern(&mut self) -> Option<Pattern> {
+    fn condition_pattern(&mut self) -> (Option<Pattern>, Vec<ConditionalBinding>) {
         if self.eat(K::Let) {
+            let previous = self.conditional_bindings.replace(vec![]);
             let pattern = self.pattern();
+            let bindings =
+                std::mem::replace(&mut self.conditional_bindings, previous).unwrap_or_default();
             self.expect(K::Eq);
-            Some(pattern)
+            (Some(pattern), bindings)
         } else {
-            None
+            (None, vec![])
         }
     }
 
-    fn condition_block(&mut self, pattern: Option<&Pattern>) -> Box<Expr> {
+    fn condition_block(
+        &mut self,
+        pattern: Option<&Pattern>,
+        mutable: Vec<ConditionalBinding>,
+    ) -> Box<Expr> {
         let outer = self.bound_values.mark();
         if let Some(pattern) = pattern {
             pattern_bindings(pattern, &mut self.bound_values);
         }
-        let block = Box::new(self.block());
+        for binding in &mutable {
+            self.bound_values.insert(binding.name.clone());
+        }
+        let mut block = self.block();
         self.bound_values.restore(outer);
-        block
+        if let ExprKind::Block { statements, .. } = &mut block.kind
+            && !mutable.is_empty()
+        {
+            statements.splice(
+                0..0,
+                mutable.into_iter().map(|binding| Statement::Let {
+                    pat: Pattern {
+                        kind: PatternKind::Bind(binding.name),
+                        integer_kind: None,
+                        float_kind: None,
+                        span: binding.span.clone(),
+                    },
+                    ty: Type::Infer,
+                    value: Expr {
+                        kind: ExprKind::Name(binding.temporary),
+                        span: binding.span,
+                    },
+                    mutable: true,
+                }),
+            );
+            block = self.record_expr(block);
+        }
+        Box::new(block)
     }
 
     fn conditional(
@@ -4195,7 +4319,28 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let kind = if !negative && self.surface && self.at_pattern_phrase() {
+        let kind = if !negative
+            && self.conditional_bindings.is_some()
+            && self.at_word(0, "mut")
+            && (self.nth(1) == K::Lower || contextual_kind(self.nth(1)))
+        {
+            self.bump_token();
+            let span = self.span();
+            if self.at_word(0, "_") {
+                self.error("expected pattern");
+            }
+            let name = self.lower();
+            let temporary = format!("$mut_pat_{}", span.start);
+            self.conditional_bindings
+                .as_mut()
+                .expect("conditional pattern bindings are active")
+                .push(ConditionalBinding {
+                    name,
+                    temporary: temporary.clone(),
+                    span,
+                });
+            PatternKind::Bind(temporary)
+        } else if !negative && self.surface && self.at_pattern_phrase() {
             self.pattern_phrase();
             PatternKind::Wild
         } else if let Some(l) = self.literal() {
@@ -4575,6 +4720,12 @@ fn multiline_string_value(token: &str) -> Option<String> {
         result.push_str(&cooked_string_value(line, Cooked::Multiline)?);
     }
     Some(result)
+}
+
+struct ConditionalBinding {
+    name: String,
+    temporary: String,
+    span: Span,
 }
 
 fn let_else_binders(pattern: &Pattern, binders: &mut Vec<Pattern>) {

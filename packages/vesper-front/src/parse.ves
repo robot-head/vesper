@@ -23,10 +23,10 @@ use self::kinds::{
 };
 use self::util::{integer_suffix_start};
 use self::words::{
-    w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_wire, w_for, w_where,
-    w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
-    w_underscore, w_super, w_const, is_primitive_word, is_cast_target_word, w_while, w_from_bits,
-    is_float_kind_word, w_alias
+    w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_case, w_wire, w_for,
+    w_where, w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break,
+    w_continue, w_underscore, w_super, w_const, is_primitive_word, is_cast_target_word, w_while,
+    w_from_bits, is_float_kind_word, w_alias, w_derive, derive_bit, w_export
 };
 use self::util::{
     inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
@@ -1086,7 +1086,7 @@ fn fip_attr(inout p: P) -> bool {
 }
 
 // `Parser::attr_paren_args`: a balanced `(...)` list for `@test(...)` or
-// `@test_case(...)`.
+// `@test_case(...)` or `@case(...)`.
 fn attr_paren_args(inout p: P) {
     expect(inout p, k_l_paren());
     let mut depth: u64 = 1;
@@ -1107,7 +1107,7 @@ fn attr_paren_args(inout p: P) {
     }
 }
 
-// `Parser::test_attr`: `@test`, `@test(...)` or `@test_case(...)`.
+// `Parser::test_attr`: a function test attribute.
 fn test_attr(inout p: P) -> bool {
     if at(in p, k_at()) && at_word(in p, 1, w_test()) {
         bump(inout p);
@@ -1125,9 +1125,46 @@ fn test_attr(inout p: P) -> bool {
             err(inout p, in "@test_case requires an argument list in parentheses");
         }
         true
+    } else if at(in p, k_at()) && at_word(in p, 1, w_case()) {
+        bump(inout p);
+        bump(inout p);
+        if at(in p, k_l_paren()) {
+            attr_paren_args(inout p);
+        } else {
+            err(inout p, in "@case requires a named invocation in parentheses");
+        }
+        true
     } else {
         false
     }
+}
+
+fn derive_attr(inout p: P, seen: u8) -> u8 {
+    bump(inout p);
+    bump(inout p);
+    expect(inout p, k_l_paren());
+    if at(in p, k_r_paren()) {
+        err(inout p, in "@derive requires at least one trait");
+    }
+    let mut traits = seen;
+    loop {
+        if at(in p, k_r_paren()) || at(in p, k_eof()) || p.halted {
+            break;
+        }
+        let bit = derive_bit(tword(in p, idx(in p, 0)));
+        if bit == 0 {
+            err(inout p, in "expected Eq, Ord or Hash in @derive");
+        } else if traits & bit != 0 {
+            err(inout p, in "duplicate trait in @derive");
+        }
+        traits = traits | bit;
+        bump(inout p);
+        if !eat(inout p, k_comma()) {
+            break;
+        }
+    }
+    expect(inout p, k_r_paren());
+    traits
 }
 
 fn is_mode_kind(k: u8) -> bool {
@@ -1156,7 +1193,9 @@ fn pub_item_follows(in p: P) -> bool {
         || (nth(in p, 1) == k_at()
             && (at_word(in p, 2, w_fip())
                 || at_word(in p, 2, w_test())
-                || at_word(in p, 2, w_test_case())))
+                || at_word(in p, 2, w_test_case())
+                || at_word(in p, 2, w_case())
+                || at_word(in p, 2, w_derive())))
 }
 
 // Keep inactive test declarations as lossless tokens in the ordinary CST.
@@ -1187,6 +1226,17 @@ fn declaration(inout p: P) -> bool {
     }
     if at_word(in p, 0, w_test()) && nth(in p, 1) == k_l_brace() {
         skip_test_block(inout p);
+        return false;
+    }
+    if at(in p, k_at()) && at_word(in p, 1, w_export()) {
+        bump(inout p);
+        bump(inout p);
+        if at(in p, k_l_paren()) {
+            attr_paren_args(inout p);
+            eat(inout p, k_semi());
+        } else {
+            err(inout p, in "@export requires an argument list in parentheses");
+        }
         return false;
     }
     if p.surface && at_item_phrase(in p) {
@@ -1224,6 +1274,7 @@ fn declaration(inout p: P) -> bool {
     p.item_start = cur_start(in p);
     let mut fip = false;
     let mut has_test_attr = false;
+    let mut derive_requests: u8 = 0;
     let mut public = false;
     loop {
         if fip_attr(inout p) {
@@ -1232,6 +1283,10 @@ fn declaration(inout p: P) -> bool {
         }
         if test_attr(inout p) {
             has_test_attr = true;
+            continue;
+        }
+        if at(in p, k_at()) && at_word(in p, 1, w_derive()) {
+            derive_requests = derive_attr(inout p, derive_requests);
             continue;
         }
         if !public && at_word(in p, 0, w_pub()) && pub_item_follows(in p) {
@@ -1245,7 +1300,15 @@ fn declaration(inout p: P) -> bool {
         err(inout p, in "@fip may only annotate a fn declaration");
     }
     if has_test_attr && !at(in p, k_fn()) {
-        err(inout p, in "@test and @test_case may only annotate a fn declaration");
+        err(inout p, in "@test, @test_case and @case may only annotate a fn declaration");
+    }
+    if derive_requests != 0
+        && !(at(in p, k_struct())
+            || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_struct())
+            || (at_word(in p, 0, w_wire()) && nth(in p, 1) == k_struct())
+            || at_word(in p, 0, w_tiled()))
+    {
+        err(inout p, in "@derive may only annotate a struct declaration");
     }
     if at_word(in p, 0, w_const()) && nth(in p, 1) == k_upper() {
         const_item(inout p);
@@ -2586,7 +2649,10 @@ fn condition_head(inout p: P) -> (u64, bool, Ex) {
     let mark = p.binds.len();
     let has_pat = eat(inout p, k_let());
     if has_pat {
+        let previous = p.conditional_pattern;
+        p.conditional_pattern = true;
         pattern(inout p);
+        p.conditional_pattern = previous;
         expect(inout p, k_eq());
     }
     (mark, has_pat, restricted(inout p))
@@ -3440,6 +3506,20 @@ fn pattern(inout p: P) {
 fn pattern_inner(inout p: P) {
     start_node(inout p, NodeKind::Pattern);
     let negative = eat(inout p, k_minus());
+    if !negative
+        && p.conditional_pattern
+        && at_word(in p, 0, w_mut())
+        && (nth(in p, 1) == k_lower() || contextual_name(nth(in p, 1)))
+    {
+        bump(inout p);
+        if at_word(in p, 0, w_underscore()) {
+            err(inout p, in "expected pattern");
+        }
+        let name = lower(inout p);
+        p.binds.push(tsym(in p, name));
+        finish_node(inout p);
+        return;
+    }
     if !negative && p.surface && at_pattern_phrase(in p) {
         pattern_phrase(inout p);
         finish_node(inout p);
@@ -3646,6 +3726,7 @@ fn parse_tokens_new(
         pos: 0,
         ev: ChunkSeq::with_capacity[u32](add(ntok, ntok >> 1)),
         no_struct: false,
+        conditional_pattern: false,
         rows: ChunkSeq::new[u32](),
         rows_trail: ChunkSeq::new[u32](),
         vals: ChunkSeq::new[u32](),

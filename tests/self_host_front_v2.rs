@@ -340,6 +340,12 @@ fn test_blocks_match_the_rust_parser() {
     for source in [
         "test { fn example() -> bool { true } } fn main() {}",
         "test /* comment */ { fn break() {} } fn f() { loop { break; } }",
+        "test { @case(edge((2 + 3))) fn probe(value: i64) {} } pub @case(simple(7)) fn input(n: i64) {}",
+        "@case fn missing() {} @case(wrong()) struct Wrong {}",
+        "pub @derive(Eq, Hash,) @derive(Ord) copy struct Key[T] { value: T }",
+        "@derive() struct Empty {} @derive(Eq, Eq, Other) enum Wrong { A }",
+        "@export(abi 3 options) @export(vsys Lib isolated(mpk)); pub fn read() {}",
+        "@export fn missing() {}",
         "test { fn open() {",
     ] {
         if let Some(difference) = compare(source) {
@@ -602,6 +608,8 @@ fn edge_cases_and_limits_match_the_rust_parser() {
         "fn f(x: [[X as Convert[bool]]::Output; 2], y: [N, M * K]) -> [[X as A]::Item as B]::Output { x }",
         "fn forward[r: eff](x: u8) eff [r] { Box[T]::new(x); Buffer[@16]::make[u8](x); f[eff r](x); f[eff [E | r]](x); (x)[r](); }",
         "fn f() { let A { item: B { n, .. }, .. } = source; match source { A { .. } => x } }",
+        "fn f() { if let Some(mut x) = option { x = 42; x } else { 0 }; while let A { field: Some(mut x), .. } = value { x = 42; } }",
+        "fn f() { if let Some(mut _) = option {} }",
         // Qualified paths, `pub use`, `super` and open intervals (#1106).
         "use super::super::m::{a, B as C, state as linear};",
         "pub use self::m::f; pub use @a/b-c::m::T; pub use super::x; pub use x::y; pub use;",
