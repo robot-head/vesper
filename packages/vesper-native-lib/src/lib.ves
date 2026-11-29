@@ -71,9 +71,10 @@ use @vesper/native-walk::{native_walk_call_words_nested_bytes};
 use @vesper/native-walk::frame::{graph_plain};
 use @vesper/library-ir::{Status as IrStatus, library_walk_calls_input_rest};
 use self::declare::{
-    Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, declare_executable,
+    Declared, NEWLINE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS, copy_declared, declare_executable,
     declare_library, declared_new, exports_new
 };
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use self::generic::{HOMES_ENTRY, HOME_HEADER_WORDS, NO_INSTANCE_PLAN, home_entry, instance_plans};
 use self::views::{graph_views};
 use @vesper/bounds-hoist::hoists::{VIEW_STEPS_SHIFT};
@@ -132,7 +133,6 @@ const REFUSED_OF: Str = " of ";
 const REFUSED_TAIL: Str = " definitions refused";
 // Between the definition and why the planner gave it no plan.
 const WHY_SEPARATOR: Str = ": ";
-const RESULT_HOMES: Str = "a definition builds its result in place, but has no result pointer: ";
 const ELSEWHERE_HOMES: Str = "a definition builds a value in place outside its result: ";
 const NO_REFUSAL: Str = "";
 
@@ -304,7 +304,7 @@ fn define_one(
     let words = at64(in d.result_words, index);
     // The values `aggregates::plan` builds in the result (#2843), on the
     // optimize path. The walk keeps a graph with split locals or another
-    // home, or with a result home but no result pointer, to itself.
+    // home to itself.
     let homes = plans.homes_of(index, optimize == SET);
     let has_pointer = kind == RESULT_SRET || kind == RESULT_BUFFER;
     let home_status = if homes.len() == 0 {
@@ -319,8 +319,6 @@ fn define_one(
     let in_result = homes.len() >= HOME_HEADER_WORDS && at64(in homes, 1) != 0;
     let refusal = if home_status == HOMES_ELSEWHERE && in_result {
         ELSEWHERE_HOMES
-    } else if listed && in_result && !has_pointer {
-        RESULT_HOMES
     } else {
         NO_REFUSAL
     };
@@ -359,7 +357,10 @@ fn define_one(
     args.push(nc);
     args.extend(in callees.as_slice());
     args.push(result);
-    if listed {
+    // With no result pointer (a small enum returned as words, #2893) the
+    // walk builds a value homed in the result in fresh storage, as if it
+    // had no home, and lists none.
+    if listed && has_pointer {
         args.extend(in homes[1..homes.len()]);
     } else {
         args.push(0);
@@ -925,6 +926,27 @@ fn contains(in s: Slice[u8], in word: Str) -> bool {
     false
 }
 
+// `stage2_heap_mark` outside Stage 2's self-built heap.
+const NO_HEAP_MARK: u64 = 0;
+
+// `d`, with the heap after `from` freed: `d` is copied to the top of the
+// heap, the heap is reset to `from`, and `d` is copied from there down to
+// `from`. When that copy would reach the first one, or without Stage 2's
+// heap, nothing is freed.
+fn keep_declared(sink d: Declared, from: u64) -> Declared {
+    if from == NO_HEAP_MARK {
+        return d;
+    }
+    let top = stage2_heap_mark();
+    let d_t = copy_declared(in d);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < from || need > wrapping_sub(top, from) {
+        return d_t;
+    }
+    stage2_heap_reset(from);
+    copy_declared(in d_t)
+}
+
 fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
@@ -955,6 +977,7 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         module_free(m);
         return failure(in MALFORMED.as_bytes());
     }
+    let declare_from = stage2_heap_mark();
     let mut d = declared_new();
     let declare_err = if executable {
         declare_executable(inout m, in calls.as_slice(), in exports, inout d)
@@ -965,6 +988,9 @@ fn object_of(in req: Slice[u8], executable: bool) -> ChunkSeq[u8] eff [Ffi[Crane
         module_free(m);
         return failure(in declare_err.as_slice());
     }
+    // The declarations' own read of the program is dead now, and a
+    // compiler-sized program's is more than a GiB (#2931).
+    let d = keep_declared(sink d, declare_from);
     let (status, walk, rest) = library_walk_calls_input_rest(in calls.as_slice(), d.optimize);
     if status != IrStatus::Ok {
         module_free(m);
