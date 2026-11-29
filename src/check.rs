@@ -749,6 +749,16 @@ pub struct Checked {
 /// [`crate::pact_frontend`] into ordinary core functions and calls first;
 /// the returned World then contains only the existing core schema.
 pub fn check(module: &Module) -> Checked {
+    if !module.type_aliases.is_empty() {
+        return match crate::type_aliases::expand(module) {
+            Ok(expanded) => check(&expanded),
+            Err(diagnostic) => Checked {
+                world: World::default(),
+                diagnostics: vec![diagnostic],
+                expression_types: TypeMap::new(),
+            },
+        };
+    }
     // Untyped value enum members are literals at every use (§2.2).
     if let Some((module, diagnostics)) = crate::arrays::untyped_members(module) {
         let mut checked = check(&module);

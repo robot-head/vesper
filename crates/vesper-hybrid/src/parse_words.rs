@@ -16,6 +16,7 @@ use vesper_syntax::parser::Parse;
 pub const FORMAT: u64 = 1;
 
 const NONE: u32 = u32::MAX;
+const TYPE_ALIAS_ARENA: u64 = u64::MAX;
 const TAG_SHIFT: u32 = 62;
 const TAG_TOKEN: u64 = 0;
 const TAG_START: u64 = 1;
@@ -191,6 +192,7 @@ struct Ast<'a> {
     uses: Arena<'a>,
     use_names: Arena<'a>,
     lists: Arena<'a>,
+    type_aliases: Arena<'a>,
     pool: &'a [u64],
     m_items: &'a [u64],
     m_model_uses: &'a [u64],
@@ -270,6 +272,15 @@ impl<'a> Ast<'a> {
         let uses = r.arena(7);
         let use_names = r.arena(4);
         let lists = r.arena(2);
+        let type_aliases = if r.w.get(r.at) == Some(&TYPE_ALIAS_ARENA) {
+            r.next();
+            r.arena(5)
+        } else {
+            Arena {
+                rows: &[],
+                width: 5,
+            }
+        };
         let mut seq = || {
             let n = r.count();
             r.take(n)
@@ -312,6 +323,7 @@ impl<'a> Ast<'a> {
             uses,
             use_names,
             lists,
+            type_aliases,
             pool,
             m_items,
             m_model_uses,
@@ -775,6 +787,21 @@ impl<'a> Ast<'a> {
         Module {
             sugar_origins: Vec::new(),
             items: self.m_items.iter().map(|&i| self.item(i)).collect(),
+            type_aliases: self
+                .type_aliases
+                .rows
+                .chunks_exact(self.type_aliases.width)
+                .map(|r| TypeAlias {
+                    name: self.name(r[0]),
+                    params: self
+                        .list(r[1])
+                        .iter()
+                        .map(|&name| self.name(name))
+                        .collect(),
+                    ty: self.ty(r[2]),
+                    span: span(r[3], r[4]),
+                })
+                .collect(),
             model_uses: self
                 .m_model_uses
                 .iter()
