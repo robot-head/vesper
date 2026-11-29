@@ -170,6 +170,9 @@ mod interface {
         Err(format!("unsupported type `{t}`"))
     }
 
+    /// The result type of a function that returns nothing.
+    const UNIT_RESULT: &str = "Unit";
+
     /// Every `fn` of a `.vsys` library, in declaration order.
     pub fn parse(src: &str) -> Result<Vec<Func>, String> {
         let handles = handle_types(src);
@@ -181,16 +184,21 @@ mod interface {
             let err = |m: String| format!("{m} in `{line}`");
             let (name, rest) = rest.split_once('(').ok_or_else(|| err("no `(`".into()))?;
             let (params, rest) = rest.split_once(')').ok_or_else(|| err("no `)`".into()))?;
-            let ret = rest
-                .trim()
-                .strip_prefix("->")
-                .map(str::trim)
-                .and_then(|r| r.strip_suffix(';'))
-                .and_then(|r| r.strip_prefix("ForeignVal["))
-                .and_then(|r| r.strip_suffix(']'))
-                .ok_or_else(|| err("result is not ForeignVal[..]".into()))?;
+            let rest = rest.trim();
+            // `fn f(..);` is the canonical spelling of a unit result, the
+            // same as `-> ForeignVal[Unit]`.
+            let ret = if rest == ";" {
+                Some(UNIT_RESULT)
+            } else {
+                rest.strip_prefix("->")
+                    .map(str::trim)
+                    .and_then(|r| r.strip_suffix(';'))
+                    .and_then(|r| r.strip_prefix("ForeignVal["))
+                    .and_then(|r| r.strip_suffix(']'))
+            }
+            .ok_or_else(|| err("result is not ForeignVal[..]".into()))?;
             let ret_text = ret.to_string();
-            let ret = if ret == "Unit" {
+            let ret = if ret == UNIT_RESULT {
                 Ret::Unit
             } else if let Some(h) = ret
                 .strip_prefix("Option[")
