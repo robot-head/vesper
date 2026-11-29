@@ -851,7 +851,7 @@ const ARM_BODY_PRECEDENCE: u8 = 1;
 const OR_PATTERN_PRECEDENCE: u8 = 13;
 fn infix_precedence(kind: K) -> Option<u8> {
     Some(match kind {
-        K::Or => 2,
+        K::Or | K::Coalesce | K::RequireSome => 2,
         K::And => 3,
         K::EqEq | K::Ne => 4,
         K::Lt | K::Le | K::Gt | K::Ge => 5,
@@ -880,6 +880,11 @@ fn ends_operand(kind: K) -> bool {
             | K::Int
             | K::Float
             | K::String
+            | K::Character
+            | K::Byte
+            | K::ByteString
+            | K::SuffixedInt
+            | K::SuffixedFloat
             | K::True
             | K::False
             | K::SelfKw

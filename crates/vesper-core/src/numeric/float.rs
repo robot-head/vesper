@@ -64,7 +64,9 @@ use crate::ast::Type;
 /// above changes.
 pub const FLOAT_SEMANTICS: &str = "vesper.float.ieee754/1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum FloatKind {
     F32,
     F64,
@@ -102,6 +104,18 @@ impl FloatKind {
         match self {
             Self::F32 => 32,
             Self::F64 => 64,
+        }
+    }
+    pub fn to_bits_intrinsic(self) -> &'static str {
+        match self {
+            Self::F32 => "to_bits_f32",
+            Self::F64 => "to_bits_f64",
+        }
+    }
+    pub fn from_bits_intrinsic(self) -> &'static str {
+        match self {
+            Self::F32 => "from_bits_f32",
+            Self::F64 => "from_bits_f64",
         }
     }
     /// Significand precision in bits, including the implicit bit.
@@ -416,7 +430,10 @@ pub fn bits_intrinsic(name: &str) -> Option<(bool, FloatKind)> {
     }
     Some((
         false,
-        FloatKind::from_name(name.strip_prefix("from_bits_")?)?,
+        FloatKind::from_name(
+            name.strip_prefix("from_bits_")
+                .or_else(|| name.strip_suffix("::from_bits"))?,
+        )?,
     ))
 }
 
