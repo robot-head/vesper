@@ -327,6 +327,7 @@ pub fn differential_run(step: usize, execute: bool) -> Tally {
     check_default_handlers(&f);
     check_clock(&f);
     check_stdout(&f);
+    check_trace(&f);
     let mut t = Tally::default();
     for c in cases().iter().step_by(step) {
         for (k, o) in configs().iter().enumerate() {
@@ -526,6 +527,40 @@ fn check_stdout(port: &Entry) {
     assert_eq!(ours.core, rust.core);
     assert_eq!(ours.wit, rust.wit);
     assert_eq!(ours.component, rust.component);
+}
+
+fn check_trace(port: &Entry) {
+    let mixed = r#"
+        linear effect Clock { fn now_ns() -> u64; }
+        linear effect Stdout { fn write(s: String); }
+        fn main() -> u64 eff [Trace, Clock, Stdout] {
+            let span = Trace::start_span(0, "mixed");
+            Stdout::write("hello");
+            let now = Clock::now_ns();
+            Trace::emit_ok(span, now);
+            now
+        }
+    "#;
+    let fixtures = [
+        mixed,
+        include_str!("fixtures/trace_effects/accept/nested_calls.ves"),
+        include_str!("fixtures/trace_effects/accept/telemetry.ves"),
+        include_str!("fixtures/trace_effects/accept/with_parent.ves"),
+    ];
+    for source in fixtures {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let options = WasmOptions::default();
+        let rust = wasm_backend::compile(&checked.world, "main", &options).unwrap();
+        let ours = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper compiles the Beacon Trace capability");
+        assert_eq!(ours.imports, rust.imports);
+        assert_eq!(ours.core, rust.core);
+        assert_eq!(ours.wit, rust.wit);
+        assert_eq!(ours.component, rust.component);
+    }
 }
 
 /// ABBA timing over the cases the port compiles to a module, under the

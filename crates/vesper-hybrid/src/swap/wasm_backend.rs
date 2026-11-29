@@ -32,9 +32,8 @@ pub(crate) static DRIVER_WASM_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// The `wasm` hook of `vesper::codegen_swap` from `modules/wasm_backend`:
 /// `@vesper/wasm-backend` writes the core module and the WIT, and
 /// `@vesper/wit-component` wraps them into the component (#1334), with
-/// Rust's wit-component where it declines (host imports). Errors (so the
-/// messages stay Rust's) and constructs not ported yet (Trace and non-tail
-/// resumption) decline to the Rust backend.
+/// Rust's wit-component where it declines. Errors (so the messages stay
+/// Rust's) and non-tail resumption decline to the Rust backend.
 fn vesper_wasm(
     world: &vesper::check::World,
     entry: &str,

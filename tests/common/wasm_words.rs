@@ -480,6 +480,39 @@ interface wall-clock {
 /// #2210), which a program calling `Ffi[Cranelift]` imports.
 const CRANELIFT_WIT: &str = include_str!("../../crates/vesper-cranelift-component/wit/vcl.wit");
 
+const BEACON_WIT: &str = "package vesper:beacon@0.1.0;
+
+interface trace {
+  record span-context {
+    trace-id-hi: u64,
+    trace-id-lo: u64,
+    span-id: u64,
+    %flags: u8,
+  }
+
+  record active-span {
+    ctx: span-context,
+    parent-span-id: u64,
+    start-mono-ns: u64,
+    schema-id: u32,
+  }
+
+  variant telemetry-attr {
+    no-attr,
+    count(u64),
+    bytes(u64),
+    redacted,
+  }
+
+  current-ctx: func() -> span-context;
+  start-span: func(schema-id: u32, name: string) -> active-span;
+  start-child: func(parent: span-context, schema-id: u32, name: string) -> active-span;
+  emit-ok: func(span: active-span, attr-u64: u64);
+  emit-err: func(span: active-span, err-code: u32, msg: string);
+  emit-attr: func(span: active-span, attr: telemetry-attr);
+}
+";
+
 const FILESYSTEM_WIT: &str = r#"package wasi:filesystem@0.2.0;
 
 interface types {
@@ -602,6 +635,11 @@ pub fn wrap(mut core: Vec<u8>, wit: &str, world: WasmWorld) -> Vec<u8> {
     resolve
         .push_source("vesper-cranelift.wit", CRANELIFT_WIT)
         .unwrap();
+    if wit.contains("import vesper:beacon/trace@0.1.0;") {
+        resolve
+            .push_source("vesper-beacon.wit", BEACON_WIT)
+            .unwrap();
+    }
     let pkg = resolve.push_source("vesper-program.wit", wit).unwrap();
     let name = match world {
         WasmWorld::Command => "program",
@@ -657,21 +695,25 @@ pub fn port_host_imports(
 ) -> Vec<vesper::wasm_backend::HostCapability> {
     use vesper::wasm_backend::HostCapability;
     let effects = &w.functions[entry].effects;
-    [HostCapability::Stdout, HostCapability::Clock]
-        .into_iter()
-        .filter(|cap| {
-            effects
-                .instances
-                .iter()
-                .any(|effect| effect.name == cap.effect())
-                && wit.lines().any(|line| {
-                    line.trim()
-                        .strip_prefix("import ")
-                        .and_then(|name| name.strip_suffix(';'))
-                        == Some(cap.interface())
-                })
-        })
-        .collect()
+    [
+        HostCapability::Stdout,
+        HostCapability::Clock,
+        HostCapability::Trace,
+    ]
+    .into_iter()
+    .filter(|cap| {
+        effects
+            .instances
+            .iter()
+            .any(|effect| effect.name == cap.effect())
+            && wit.lines().any(|line| {
+                line.trim()
+                    .strip_prefix("import ")
+                    .and_then(|name| name.strip_suffix(';'))
+                    == Some(cap.interface())
+            })
+    })
+    .collect()
 }
 
 /// `wasm_backend::compile`'s artifact for a module the port returned, as the

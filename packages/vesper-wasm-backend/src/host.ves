@@ -39,6 +39,7 @@ use self::enc::{Code, ValTy, code_new, function_bytes, vt};
 use self::err::{WErr, werr};
 use self::module::{Builder};
 use self::vcl_host::{vcl_imports};
+use self::trace_host::{TraceImports, no_trace, trace_dispatch, trace_imports};
 
 const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
@@ -86,6 +87,7 @@ const MASK32: u64 = 4294967295;
 // import nothing.
 pub const HOST_STDOUT: u8 = 0;
 pub const HOST_CLOCK: u8 = 1;
+pub const HOST_TRACE: u8 = 2;
 pub const STDOUT_INTERFACE: Str = "wasi:cli/stdout@0.2.0";
 pub const CLOCK_INTERFACE: Str = "wasi:clocks/monotonic-clock@0.2.0";
 const DISPATCH_HEAD: u64 = 2;
@@ -342,6 +344,8 @@ pub fn op_index(in name: Slice[u8], lib: u8, in passes: ChunkSeq[u8]) -> u64 eff
 pub struct Host {
     i_clock: u32,
     clock_slot: u32,
+    trace_slot: u32,
+    trace: TraceImports,
     stdout_slot: u32,
     env: bool,
     fs: bool,
@@ -399,6 +403,8 @@ pub fn host_none() -> Host {
     Host {
         i_clock: NONE32,
         clock_slot: NONE32,
+        trace_slot: NONE32,
+        trace: no_trace(),
         stdout_slot: NONE32,
         env: false,
         fs: false,
@@ -591,11 +597,14 @@ pub fn host_new(inout builder: Builder, in codes: ChunkSeq[u8]) -> Host eff [Fai
     let mut host = host_none();
     let mut clock = false;
     let mut stdout = false;
+    let mut trace = false;
     for i in 0..codes.len() {
         match codes.try_get(i) {
             Option::Some(code) => {
                 if code == HOST_CLOCK {
                     clock = true;
+                } else if code == HOST_TRACE {
+                    trace = true;
                 } else if code == HOST_STDOUT {
                     stdout = true;
                 } else if code == HOST_ENV {
@@ -623,6 +632,9 @@ pub fn host_new(inout builder: Builder, in codes: ChunkSeq[u8]) -> Host eff [Fai
         results.push(vt(VT_I64));
         host.i_clock = builder
             .import(in CLOCK_INTERFACE.as_bytes(), in "now".as_bytes(), in no_vals(), in results);
+    }
+    if trace {
+        host.trace = trace_imports(inout builder);
     }
     if !host.env && !host.fs && !host.vcl {
         return host;
@@ -697,7 +709,7 @@ fn import_stdout_stream(inout host: Host, inout builder: Builder) eff [Fail[WErr
 
 // Rust's dispatch signature takes a frame, an operation and its arguments.
 pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, alloc: u32) {
-    if host.stdout_slot == NONE32 && host.i_clock == NONE32 {
+    if host.stdout_slot == NONE32 && host.i_clock == NONE32 && host.trace.current_ctx == NONE32 {
         return;
     }
     let mut params = ChunkSeq::new[ValTy]();
@@ -721,6 +733,12 @@ pub fn declare_effects(inout host: Host, inout builder: Builder, arity: u64, all
         let mut code = code_new();
         code.call(host.i_clock);
         code.op(OP_END);
+        builder.define(function, in function_bytes(in counts, in results, in code));
+    }
+    if host.trace.current_ctx != NONE32 {
+        let function = builder.declare(in params, in results);
+        host.trace_slot = builder.table_slot(function);
+        let code = trace_dispatch(host.trace, first, alloc);
         builder.define(function, in function_bytes(in counts, in results, in code));
     }
 }
