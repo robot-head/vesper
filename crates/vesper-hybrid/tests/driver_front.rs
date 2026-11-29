@@ -135,6 +135,10 @@ const PROGRAMS: &[(&str, &str)] = &[
         "sugar_syntax.ves",
         "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\nfn main( -> i64 {\n    1 .+ 42\n}\n",
     ),
+    (
+        "forge_expansion_failure.ves",
+        "sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }\nmacro bad()->expr{quote{missing()}}\nfn main() -> i64 { 1 .+ bad!() }\n",
+    ),
     ("semantic.ves", "fn main() -> i64 {\n    nope\n}\n"),
     (
         "sugar.ves",
