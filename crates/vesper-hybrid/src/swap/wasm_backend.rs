@@ -114,7 +114,7 @@ fn artifact(
         },
         params: f.params.iter().map(|p| p.ty.clone()).collect(),
         result: vesper::numeric::default_type(&f.result),
-        stack_switching: false,
+        stack_switching: wasm_words::uses_stack_switching(handlers),
         imports,
         handlers: wasm_words::handler_lowerings(w, handlers),
         functions,

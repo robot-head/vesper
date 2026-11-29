@@ -467,7 +467,11 @@ fn check_default_handlers(port: &Entry) {
         }
     ";
     let options = WasmOptions::default();
-    for src in [ABORT, include_str!("../examples/counter.ves")] {
+    for (src, stack_switching) in [
+        (ABORT, false),
+        (include_str!("../examples/counter.ves"), false),
+        (include_str!("../examples/resumptions.ves"), true),
+    ] {
         let parsed = vesper::parser::parse(src);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let checked = vesper::check::check(&parsed.module);
@@ -475,9 +479,10 @@ fn check_default_handlers(port: &Entry) {
         let world = &checked.world;
         let rust =
             wasm_backend::compile(world, "main", &options).expect("Rust compiles the handler");
-        assert!(!rust.stack_switching);
+        assert_eq!(rust.stack_switching, stack_switching);
         let ours = compile_with(world, "main", &options, |input| port.words(input))
             .expect("Vesper compiles the handler");
+        assert_eq!(ours.stack_switching, stack_switching);
         assert_eq!(ours.handlers, rust.handlers);
         assert_eq!(ours.core, rust.core);
         assert_eq!(ours.wit, rust.wit);

@@ -394,7 +394,7 @@ pub enum Outcome {
 }
 
 /// One handler the port lowered: its site instance, its effect and each
-/// clause's operation index and mode (0 Abort, 1 Tail).
+/// clause's operation index and mode (0 Abort, 1 Tail, 2 StackSwitching).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortHandler {
     pub site: String,
@@ -662,6 +662,17 @@ pub fn wrap(mut core: Vec<u8>, wit: &str, world: WasmWorld) -> Vec<u8> {
         .unwrap()
 }
 
+const STACK_SWITCHING_CLAUSE: u64 = 2;
+
+pub fn uses_stack_switching(handlers: &[PortHandler]) -> bool {
+    handlers.iter().any(|handler| {
+        handler
+            .clauses
+            .iter()
+            .any(|&(_, mode)| mode == STACK_SWITCHING_CLAUSE)
+    })
+}
+
 /// The artifact's `handlers` for the port's report: operation names from
 /// the world, as `wasm_backend::compile` writes them.
 pub fn handler_lowerings(w: &World, handlers: &[PortHandler]) -> Vec<HandlerLowering> {
@@ -676,10 +687,11 @@ pub fn handler_lowerings(w: &World, handlers: &[PortHandler]) -> Vec<HandlerLowe
                 .map(|&(op, mode)| {
                     (
                         w.effects[&h.effect].ops[op].name.clone(),
-                        if mode == 0 {
-                            HandlerMode::Abort
-                        } else {
-                            HandlerMode::Tail
+                        match mode {
+                            0 => HandlerMode::Abort,
+                            1 => HandlerMode::Tail,
+                            STACK_SWITCHING_CLAUSE => HandlerMode::StackSwitching,
+                            _ => unreachable!("invalid handler mode {mode}"),
                         },
                     )
                 })
@@ -741,7 +753,7 @@ pub fn artifact(
         },
         params: f.params.iter().map(|p| p.ty.clone()).collect(),
         result: vesper::numeric::default_type(&f.result),
-        stack_switching: false,
+        stack_switching: uses_stack_switching(handlers),
         imports,
         handlers: handler_lowerings(w, handlers),
         functions,
