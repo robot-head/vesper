@@ -5263,8 +5263,10 @@ fn vesper_wide_reads_match() {
 const MIN_WIDE_READS_EMITTED: u64 = 16;
 
 /// `push` on a `ChunkSeq` field of an `inout` struct (`self.body.push(n)`,
-/// as the checks module's `Checks::fields` pushes, #2653): the grown
-/// header is written back to the field.
+/// as the checks module's `Checks::fields` pushes, #2653), and on one of
+/// a struct local (`c.out.push(x)`): the grown header is written back to
+/// the field; and a `try_get` of a field of an `in` struct
+/// (`a.hdr.try_get(i)`).
 const FIELD_PUSH: &str = "
 struct Acc {
     tag: u64,
@@ -5284,10 +5286,25 @@ fn fill(inout acc: Acc, n: u64) {
     }
 }
 
+fn local_push(n: u64) -> u64 {
+    let mut c = Acc { tag: 1, body: ChunkSeq::new[u64]() };
+    for i in 0..n {
+        c.body.push(i);
+    }
+    c.body.len()
+}
+
+fn peek(in a: Acc, i: u64) -> u64 {
+    match a.body.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 5,
+    }
+}
+
 fn main() -> i64 {
     let mut acc = Acc { tag: 3, body: ChunkSeq::new[u64]() };
     fill(inout acc, 40);
-    wrapping_i64(acc.body.len())
+    wrapping_i64(acc.body.len() ^ local_push(9) ^ peek(in acc, 2) ^ peek(in acc, 99))
 }
 ";
 
@@ -5322,4 +5339,4 @@ fn vesper_field_push_matches() {
 
 /// `FIELD_PUSH`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
-const MIN_FIELD_PUSH_EMITTED: u64 = 2;
+const MIN_FIELD_PUSH_EMITTED: u64 = 4;
