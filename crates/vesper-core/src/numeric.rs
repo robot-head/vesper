@@ -91,6 +91,19 @@ pub fn wrapping_name(op: &str) -> Option<&'static str> {
         .find(|(_, o)| *o == op)
         .map(|(n, _)| *n)
 }
+/// The existing wrapping intrinsic used to implement a surface infix operator.
+pub fn wrapping_operator(op: &str) -> Option<&'static str> {
+    op.strip_suffix('%').and_then(wrapping_name)
+}
+/// The arithmetic operation of a saturating infix operator.
+pub fn saturating_operator(op: &str) -> Option<&'static str> {
+    match op {
+        "+|" => Some("+"),
+        "-|" => Some("-"),
+        "*|" => Some("*"),
+        _ => None,
+    }
+}
 /// Whether an operator may raise `Fail[ArithOverflow]` on integer operands.
 pub fn may_overflow(op: &str, kind: IntegerKind) -> bool {
     matches!(op, "+" | "-" | "*" | "+=" | "-=" | "*=")
@@ -353,6 +366,26 @@ impl IntegerKind {
             Err(ArithFailure::Overflow)
         }
     }
+    /// Add, subtract or multiply and clamp to the integer kind’s range.
+    /// `u128` values use their full-width bit patterns.
+    pub fn saturating(self, op: &str, a: i128, b: i128) -> Option<i128> {
+        if self == Self::U128 {
+            let (a, b) = (a as u128, b as u128);
+            return Some(match op {
+                "+" => a.saturating_add(b),
+                "-" => a.saturating_sub(b),
+                "*" => a.saturating_mul(b),
+                _ => return None,
+            } as i128);
+        }
+        let result = match op {
+            "+" => a.saturating_add(b),
+            "-" => a.saturating_sub(b),
+            "*" => a.saturating_mul(b),
+            _ => return None,
+        };
+        Some(result.clamp(self.min(), self.max()))
+    }
     /// Checked value-level negation.
     pub fn checked_neg(self, a: i128) -> Option<i128> {
         // `-i128::MIN` is past the domain itself (a wrapped i128 fact).
@@ -400,13 +433,21 @@ impl IntegerKind {
         }
         self.wrap(!self.pattern(a) as i128)
     }
-    /// Checked `<<` and `>>`: the amount (of any integer kind) must be in
-    /// `0..bits`, else `Fail[ArithOverflow]`. `<<` discards the bits shifted out; `>>` is logical on
+    /// An amount of any integer kind supplies a shift count. For checked
+    /// `<<` and `>>` it must be in `0..bits`, else `Fail[ArithOverflow]`.
+    /// Wrapping `<<%` and `>>%` reduce the amount modulo the width.
+    /// Left shifts discard shifted-out bits. Right shifts are logical on
     /// unsigned kinds and arithmetic on signed kinds.
     pub fn shift(self, op: &str, a: i128, amount: i128) -> Result<i128, ArithFailure> {
-        if !(0..i128::from(self.bits())).contains(&amount) {
-            return Err(ArithFailure::Overflow);
-        }
+        let width = i128::from(self.bits());
+        let (op, amount) = if let Some(base) = wrapping_shift(op) {
+            (base, amount.rem_euclid(width))
+        } else {
+            if !(0..width).contains(&amount) {
+                return Err(ArithFailure::Overflow);
+            }
+            (op, amount)
+        };
         let amount = amount as u32;
         if self.wide() {
             return wide::shift(self, op, a as u128, amount).map(|p| p as i128);
@@ -441,8 +482,7 @@ impl IntegerKind {
         to.min() <= self.min() && self.max_u128() <= to.max_u128()
     }
 }
-/// The three explicit integer conversion families (`widen_<k>`, `narrow_<k>`
-/// and `wrapping_<k>` for every integer kind `k`).
+/// Explicit integer conversions, including the clamping cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Conversion {
     /// `widen_<k>(x)`: lossless; the checker rejects a source kind whose
@@ -454,6 +494,8 @@ pub enum Conversion {
     /// `wrapping_<k>(x)`: total; the value modulo `2^bits(k)`, read in `k`'s
     /// two's complement.
     Wrapping,
+    /// `x as| k`: total, clamping to `k`'s bounds.
+    Saturating,
 }
 impl Conversion {
     pub fn prefix(self) -> &'static str {
@@ -461,6 +503,7 @@ impl Conversion {
             Self::Widen => "widen_",
             Self::Narrow => "narrow_",
             Self::Wrapping => "wrapping_",
+            Self::Saturating => "saturating$",
         }
     }
     /// The intrinsic name converting to `to`.
@@ -471,6 +514,7 @@ impl Conversion {
     pub fn apply(self, to: IntegerKind, n: i128) -> Result<i128, ArithFailure> {
         match self {
             Self::Wrapping => Ok(to.wrap(n)),
+            Self::Saturating => Ok(n.clamp(to.min(), to.max())),
             _ if to.fits(n) => Ok(n),
             _ => Err(ArithFailure::Overflow),
         }
@@ -478,12 +522,17 @@ impl Conversion {
 }
 /// The conversion intrinsic spelled `name`, with its target kind.
 pub fn conversion(name: &str) -> Option<(Conversion, IntegerKind)> {
-    [Conversion::Widen, Conversion::Narrow, Conversion::Wrapping]
-        .into_iter()
-        .find_map(|c| {
-            let kind = IntegerKind::from_name(name.strip_prefix(c.prefix())?)?;
-            Some((c, kind))
-        })
+    [
+        Conversion::Widen,
+        Conversion::Narrow,
+        Conversion::Wrapping,
+        Conversion::Saturating,
+    ]
+    .into_iter()
+    .find_map(|c| {
+        let kind = IntegerKind::from_name(name.strip_prefix(c.prefix())?)?;
+        Some((c, kind))
+    })
 }
 /// The total rotation intrinsics; `true` rotates left.
 pub const ROTATE_INTRINSICS: [(&str, bool); 2] = [("rotate_left", true), ("rotate_right", false)];
@@ -502,6 +551,14 @@ pub fn is_bit_operator(op: &str) -> bool {
 /// Whether `op` is a shift operator, whose amount may fail.
 pub fn is_shift(op: &str) -> bool {
     matches!(op, "<<" | ">>")
+}
+/// The direction operator of a total shift that takes its amount modulo the width.
+pub fn wrapping_shift(op: &str) -> Option<&'static str> {
+    match op {
+        "<<%" => Some("<<"),
+        ">>%" => Some(">>"),
+        _ => None,
+    }
 }
 /// The byte-order intrinsics, each defined for every integer kind `k` of 16
 /// bits or more: `to_le_bytes_<k>(x)` and `to_be_bytes_<k>(x)` return a

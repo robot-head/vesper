@@ -16,13 +16,15 @@ use self::kinds::{
     k_star_eq, k_slash_eq, k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent,
     k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot,
     k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq,
-    kind_name, k_caret_eq, k_shl_eq, k_shr_eq
+    kind_name, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul, k_sat_add,
+    k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap, k_cast_check,
+    k_cast_saturating, k_character, k_byte
 };
 use self::words::{
     w_use, w_model, w_pub, w_fip, w_trait, w_tiled, w_test, w_test_case, w_wire, w_for, w_where,
     w_as, w_type, w_dim, w_dyn, w_hot, w_cold, w_mut, w_region, w_loop, w_break, w_continue,
     w_underscore, w_load_tile_vec, w_col_set, w_super, w_const, w_TiledSeq, is_primitive_word,
-    w_while
+    is_cast_target_word, w_while
 };
 use self::util::{
     inc, saturating_add_u64, saturating_mul_u64, add, max64, narrow, byte, u8_at, u32_at, w32, shl,
@@ -684,7 +686,10 @@ fn int_class(in p: P, i: u64) -> u8 {
 // past `u64::MAX`).
 fn literal(inout p: P) -> (u8, u64) {
     let k = kind(in p);
-    if k == k_int() {
+    if k == k_character() || k == k_byte() {
+        bump(inout p);
+        (l_int(), 0)
+    } else if k == k_int() {
         let i = bump(inout p);
         let (ok, v) = int_value(in p, i);
         if !ok && int_class(in p, i) == M_NONE {
@@ -2113,12 +2118,24 @@ fn block_inner(inout p: P) -> Ex {
             }
             let mark = p.binds.len();
             pattern(inout p);
-            if eat(inout p, k_colon()) {
-                ty(inout p);
-            }
+            let annotated = if eat(inout p, k_colon()) {
+                ty(inout p) != t_infer()
+            } else {
+                false
+            };
             expect(inout p, k_eq());
-            let value = expr(inout p);
-            h = hmax(h, value.h);
+            let mut value_h = expr(inout p).h;
+            if eat(inout p, k_else()) {
+                let fallback = block(inout p);
+                let scrutinee_h = if annotated {
+                    wrapping_add(value_h, 1)
+                } else {
+                    value_h
+                };
+                let failure_h = wrapping_add(fallback.h, 1);
+                value_h = wrapping_add(hmax(scrutinee_h, failure_h), 1);
+            }
+            h = hmax(h, value_h);
             let missing_semi = p.editor && !at(in p, k_semi());
             expect(inout p, k_semi());
             if missing_semi {
@@ -2561,6 +2578,10 @@ fn region(inout p: P) -> Ex {
     bump(inout p);
     lower(inout p);
     if eat(inout p, k_l_paren()) {
+        if at_lower(in p, 0, in "cap") {
+            bump(inout p);
+            expect(inout p, k_eq());
+        }
         if at(in p, k_int()) {
             let (_, v) = literal(inout p);
             if v == 0 || v > 1073741824 {
@@ -2599,14 +2620,16 @@ fn binary_operand(inout p: P, min: u64, pipe: bool) -> Ex {
 const PRECEDENCE: [u64; 128] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 10, 10, 11, 11, 11, 4, 4, 5,
-    5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 1, 1, 0, 0, 8, 7, 9, 9, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0,
+    5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 1, 1, 0, 0, 8, 7, 9, 9, 0, 1, 1, 1, 0, 0, 10, 10, 11, 9, 9, 0,
+    0, 0, 10, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0,
 ];
 
 fn precedence(k: u8) -> u64 {
     PRECEDENCE[k & 127]
 }
+
+const CAST_PRECEDENCE: u64 = 23;
 
 fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
     let checkpoint = p.ev.len();
@@ -2628,10 +2651,17 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
     loop {
         // A surface operator (`|>`, `|?>`, `.+` ..): its level and end.
         let (custom, custom_end) = surface_operator(in p);
+        let k = kind(in p);
+        let cast = k == k_cast_widen()
+            || k == k_cast_wrap()
+            || k == k_cast_check()
+            || k == k_cast_saturating();
         let prec = if custom != 0 {
             custom
+        } else if cast {
+            CAST_PRECEDENCE
         } else {
-            shl(precedence(kind(in p)), 1)
+            shl(precedence(k), 1)
         };
         if prec == 0 || prec < min {
             break;
@@ -2642,6 +2672,22 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
         }
         if !enter(inout p) {
             break;
+        }
+        if cast {
+            bump(inout p);
+            let valid = is_cast_target_word(tword(in p, idx(in p, 0)), k == k_cast_widen());
+            if valid {
+                bump(inout p);
+            } else {
+                err(inout p, in "expected a numeric cast target type");
+                if at(in p, k_lower()) || at(in p, k_upper()) {
+                    bump(inout p);
+                }
+            }
+            let mut e = ex(x_unary(), widen_u64(lhs.start), last_end(in p), lhs.h);
+            e.pure = lhs.pure;
+            lhs = record(inout p, e);
+            continue;
         }
         if custom != 0 {
             consume_sugar_operator(inout p, custom_end);
@@ -2885,13 +2931,24 @@ fn primary(inout p: P) -> Ex {
 
 fn primary_inner(inout p: P) -> Ex {
     let start = cur_start(in p);
+    let k = kind(in p);
     let (lit, _) = literal(inout p);
     if lit != 0 {
         let mut l = ex(
-            if lit == l_int() { x_int() } else { x_literal() },
+            if k == k_character() || k == k_byte() {
+                x_unary()
+            } else if lit == l_int() {
+                x_int()
+            } else {
+                x_literal()
+            },
             start,
             last_end(in p),
-            0
+            if k == k_character() || k == k_byte() {
+                1
+            } else {
+                0
+            }
         );
         l.pure = true;
         return l;
@@ -3687,6 +3744,8 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
         || next == k_ge()
         || next == k_shr()
         || next == k_shr_eq()
+        || next == k_wrap_shl()
+        || next == k_wrap_shr()
     {
         10
     } else if next == k_pipe() || next == k_pipe_eq() || next == k_or() {
@@ -3699,6 +3758,10 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
         || next == k_minus()
         || next == k_plus_eq()
         || next == k_minus_eq()
+        || next == k_wrap_add()
+        || next == k_wrap_sub()
+        || next == k_sat_add()
+        || next == k_sat_sub()
         || next == k_arrow()
     {
         20
@@ -3706,6 +3769,8 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
         || next == k_slash()
         || next == k_percent()
         || next == k_star_eq()
+        || next == k_wrap_mul()
+        || next == k_sat_mul()
         || next == k_slash_eq()
         || next == k_percent_eq()
     {
@@ -4023,6 +4088,8 @@ fn pattern_phrase(inout p: P) {
             || k == k_int()
             || k == k_float()
             || k == k_string()
+            || k == k_character()
+            || k == k_byte()
             || k == k_true()
             || k == k_false()
             || k == k_minus()
