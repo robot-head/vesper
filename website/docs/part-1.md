@@ -169,11 +169,11 @@ Six lexical and delimiter conventions aim to keep surface parsing local and impo
 
 In the grammar, alternatives describe choices and repeated elements describe lists. Read a production such as a function declaration from its leading keyword through parameters, result, effects, and body. Keywords depend on their position. For example, `state` can name a local even though a stateful handler uses it as syntax. Braces can start a block or a record. Parenthesizing a record literal in a loop or condition makes the boundary clear.
 
-A `loop` can yield its `break` value. A range `a..b` excludes the upper bound and `a..=b` includes it. A `for` can also visit collection elements. A `return` exits the enclosing function or closure, so an early exit must account for its live owners. In an optional result, `?` can return `None` early. On a `Result` it can perform a failure effect. In `match`, alternatives joined by `|` share an arm and must bind the same names at the same types.
+A `loop` can yield its `break` value. A range `a..b` excludes the upper bound and `a..=b` includes it. A `for` can also visit collection elements. A `return` exits the enclosing function or closure, so an early exit must account for its live owners. In an optional result, `?` can return `None` early. On `Result[T, E]` it uses a matching `Fail[E]` capability when one is available. Otherwise it returns `Err` early from a function or closure returning `Result[U, E]`. In `match`, alternatives joined by `|` share an arm and must bind the same names at the same types.
 
 Integer kinds have distinct widths and signs. Choose an explicit widening, narrowing, saturating, or wrapping operation to say what an out-of-range value means. A fixed array `[T; N]` stores its elements inline. A module constant names a compile-time value. A scalar-valued enum groups constants, while a data-carrying variant selects a shape to match.
 
-Write binary integers with `0b` and octal integers with `0o`. For example, `0b10_10` and `0o12` both denote ten. A float's whole part, fraction, and exponent can each contain separators, as in `1_000.5_00e-0_3`.
+Write binary integers with `0b` and octal integers with `0o`. For example, `0b10_10` and `0o12` both denote ten. A float's whole part, fraction, and exponent can each contain separators, as in `1_000.5_00e-0_3`. Write a Unicode scalar of type `u32` as `'λ'` or `'\u{1F642}'`. Write a byte of type `u8` as `b'/'` or `b'\xFF'`.
 
 Use a raw string such as `r#"C:\new"#` to keep backslashes and line breaks verbatim. The closing quote must be followed by the same number of `#` characters as the opening quote. Use triple quotes for cooked multiline text. The indentation before the closing triple quote is stripped from each nonblank content line. Cooked strings accept `\0`, `\xNN`, and `\u{H}` for NUL and Unicode scalars.
 
@@ -181,7 +181,7 @@ Use `|=`, `&=`, `^=`, `<<=` or `>>=` to update a mutable integer place. Shift as
 
 A handler can omit its `return` clause to forward its body's normal result. A handler that owns linear state still needs an explicit clause to account for that state.
 
-Use `if let` to enter a block only when a pattern matches. `while let` repeats the match before each iteration and stops at the first failure. Pattern bindings stay within the success block.
+Use `if let` to enter a block only when a pattern matches. `while let` repeats the match before each iteration and stops at the first failure. Pattern bindings stay within the success block. With `let pat = value else { ... };`, a successful match binds names for the rest of the enclosing block. The failure block must leave that continuation.
 
 Floating-point operations use their floating-point results for infinities and NaNs. Explicit conversions select rounding behavior. The deterministic floating-point contract specifies canonical NaNs for selected operations. Bit reinterpretation lets a program inspect a representation directly. The grammar sketch and the compiler cover different sets of programs. For runnable syntax, start with the language guide.
 
