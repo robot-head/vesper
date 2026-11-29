@@ -168,9 +168,11 @@ bazel test --config=cloud --config=ci_opt //:test/self_host_front_end
 
 ### Which required checks to run locally
 
-While BuildBuddy is unavailable, a pull request merges on local results
-(`AGENTS.md`), so run the parts of each required check that the change can
-affect. With no remote cache, a cold build of the root crate and its tests
+Before pushing, run the parts of each required check that the change can
+affect. These local runs add to the required checks; they do not replace
+them, and merging still waits for the checks `AGENTS.md` lists unless a
+maintainer decides otherwise (for example during a BuildBuddy outage). With
+no remote cache, a cold build of the root crate and its tests
 takes a long time on 4 CPUs, so run targets, not `//...`:
 
 | Changed paths | Run locally | Required check it stands in for |
