@@ -3,13 +3,16 @@
 //! core typing), or declines the input with the reason
 //! (packages/vesper-check-diagnostics).
 //!
-//! - `small_sources_match_rust` pins a few errors by code and span.
-//! - `diagnostics_match_rust` compares the code and span of every
-//!   diagnostic, in order, with Rust's `check::check(...).diagnostics` over
-//!   the clean corpus files, the fixture and example files that fail to
-//!   check, and each clean corpus file with one erroneous function
-//!   appended. It prints how many match, how many each reason declines,
-//!   and asserts that none differ.
+//! - `small_sources_match_rust` pins a few errors.
+//! - `diagnostics_match_rust` compares every field of every diagnostic
+//!   (code, message, span, related labels and help), in order, with Rust's
+//!   `check::check(...).diagnostics` over the clean corpus files, the
+//!   fixture and example files that fail to check, and each clean corpus
+//!   file with one erroneous function appended. It also checks that
+//!   `checked_fields` gives the bytes the hybrid's `push_diag_fields`
+//!   encoding gives for Rust's diagnostics, and declines what
+//!   `checked_diagnostics` declines. It prints how many match, how many
+//!   each reason declines, and asserts that none differ.
 
 #[path = "common/check_harness.rs"]
 mod check_harness;
@@ -24,52 +27,165 @@ fn package() -> &'static Package {
     PACKAGE.get_or_init(|| Package::load("packages/vesper-check-diagnostics"))
 }
 
-fn entry() -> &'static Entry {
+fn text_entry() -> &'static Entry {
     static ENTRY: OnceLock<Entry> = OnceLock::new();
     ENTRY.get_or_init(|| package().entry("checked_diagnostics", true))
+}
+
+fn fields_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| package().entry("checked_fields_packed", true))
 }
 
 /// The answer's first line when the chain computed the diagnostics.
 const ANSWER_OK: &str = "ok";
 /// The prefix of the answer's first line when it declined.
 const ANSWER_DECLINED: &str = "declined ";
+/// The prefixes of a diagnostic's related-label and help lines.
+const LINE_RELATED: &str = "  related ";
+const LINE_HELP: &str = "  help ";
+
+/// The first byte of `checked_fields_packed`'s answer.
+const FIELDS_TAG: u8 = b'F';
+const DECLINED_TAG: u8 = b'X';
 
 /// Sources past this size are left out, as the harness corpus does.
 const MAX_SOURCE_BYTES: usize = 1 << 20;
 
+/// One diagnostic, every field compared.
+#[derive(Debug, PartialEq)]
+struct Diag {
+    code: String,
+    message: String,
+    start: usize,
+    end: usize,
+    related: Vec<(usize, usize, String)>,
+    help: Option<String>,
+}
+
 /// What the Vesper chain answered for a source.
 #[derive(Debug, PartialEq)]
 enum Answer {
-    Rows(Vec<String>),
+    Rows(Vec<Diag>),
     Declined(String),
 }
 
+fn number(s: &str) -> usize {
+    s.parse().unwrap_or_else(|_| panic!("not a number: {s:?}"))
+}
+
 fn vesper(source: &str) -> Answer {
-    let text = entry().text(source.as_bytes());
+    let text = text_entry().text(source.as_bytes());
     let mut lines = text.lines();
     let head = lines.next().unwrap_or_default();
     if let Some(reason) = head.strip_prefix(ANSWER_DECLINED) {
         return Answer::Declined(reason.to_string());
     }
     assert_eq!(head, ANSWER_OK, "{text}");
-    Answer::Rows(lines.map(str::to_string).collect())
+    let mut rows: Vec<Diag> = vec![];
+    for line in lines {
+        if let Some(rest) = line.strip_prefix(LINE_RELATED) {
+            let mut parts = rest.splitn(3, ' ');
+            let start = number(parts.next().unwrap_or_default());
+            let end = number(parts.next().unwrap_or_default());
+            let label = parts.next().unwrap_or_default().to_string();
+            rows.last_mut()
+                .expect(line)
+                .related
+                .push((start, end, label));
+        } else if let Some(help) = line.strip_prefix(LINE_HELP) {
+            rows.last_mut().expect(line).help = Some(help.to_string());
+        } else {
+            let mut parts = line.splitn(4, ' ');
+            let code = parts.next().unwrap_or_default().to_string();
+            let start = number(parts.next().unwrap_or_default());
+            let end = number(parts.next().unwrap_or_default());
+            let message = parts.next().unwrap_or_default().to_string();
+            rows.push(Diag {
+                code,
+                message,
+                start,
+                end,
+                related: vec![],
+                help: None,
+            });
+        }
+    }
+    Answer::Rows(rows)
 }
 
-/// Rust's diagnostics of the parsed `source` as `code start end` rows, or
-/// `None` when it does not parse cleanly.
-fn rust(source: &str) -> Option<Vec<String>> {
+/// The bytes of `checked_fields`: `Ok(bytes)` for `Fields`, `Err(reason)`
+/// for `Declined`.
+fn vesper_fields(source: &str) -> Result<Vec<u8>, String> {
+    let words = fields_entry().words(source.as_bytes());
+    let len = words[0] as usize;
+    let mut bytes: Vec<u8> = words[1..].iter().flat_map(|w| w.to_le_bytes()).collect();
+    bytes.truncate(len);
+    match bytes.split_first() {
+        Some((&FIELDS_TAG, rest)) => Ok(rest.to_vec()),
+        Some((&DECLINED_TAG, rest)) => Err(String::from_utf8_lossy(rest).into_owned()),
+        _ => panic!("no tag: {bytes:?}"),
+    }
+}
+
+/// `push_diag_fields` of crates/vesper-hybrid/src/driver/front.rs after
+/// the count (a u64 LE), as the hybrid writes Rust's diagnostics for
+/// `report_of` of @vesper/driver.
+fn hybrid_fields(ds: &[vesper::ast::Diagnostic]) -> Vec<u8> {
+    let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let mut out = vec![];
+    push_u64(&mut out, ds.len() as u64);
+    for d in ds {
+        push_str(&mut out, &d.code);
+        push_str(&mut out, &d.message);
+        push_u64(&mut out, d.span.start as u64);
+        push_u64(&mut out, d.span.end as u64);
+        push_u64(&mut out, d.related.len() as u64);
+        for r in &d.related {
+            push_u64(&mut out, r.span.start as u64);
+            push_u64(&mut out, r.span.end as u64);
+            push_str(&mut out, &r.message);
+        }
+        match &d.help {
+            Some(h) => {
+                push_u64(&mut out, 1);
+                push_str(&mut out, h);
+            }
+            None => push_u64(&mut out, 0),
+        }
+    }
+    out
+}
+
+/// Rust's diagnostics of the parsed `source`, or `None` when it does not
+/// parse cleanly.
+fn rust(source: &str) -> Option<Vec<vesper::ast::Diagnostic>> {
     let parsed = vesper::parser::parse(source);
     if !parsed.diagnostics.is_empty() {
         return None;
     }
-    let checked = vesper::check::check(&parsed.module);
-    Some(
-        checked
-            .diagnostics
-            .iter()
-            .map(|d| format!("{} {} {}", d.code, d.span.start, d.span.end))
-            .collect(),
-    )
+    Some(vesper::check::check(&parsed.module).diagnostics)
+}
+
+fn rows_of(ds: &[vesper::ast::Diagnostic]) -> Vec<Diag> {
+    ds.iter()
+        .map(|d| Diag {
+            code: d.code.clone(),
+            message: d.message.clone(),
+            start: d.span.start,
+            end: d.span.end,
+            related: d
+                .related
+                .iter()
+                .map(|r| (r.span.start, r.span.end, r.message.clone()))
+                .collect(),
+            help: d.help.clone(),
+        })
+        .collect()
 }
 
 /// The single-file corpus: every `.ves` file under the harness's corpus
@@ -130,6 +246,7 @@ const MUTANTS: &[&str] = &[
 struct Tally {
     matched: usize,
     rows: usize,
+    with_help: usize,
     declined: BTreeMap<String, usize>,
     differ: Vec<String>,
     unparsed: usize,
@@ -142,16 +259,26 @@ impl Tally {
             self.unparsed += 1;
             return;
         };
-        let v = std::panic::catch_unwind(|| vesper(source));
+        let v = std::panic::catch_unwind(|| (vesper(source), vesper_fields(source)));
+        let rows = rows_of(&r);
         match v {
-            Ok(Answer::Declined(reason)) => *self.declined.entry(reason).or_default() += 1,
-            Ok(Answer::Rows(v)) if v == r => {
+            Ok((Answer::Declined(reason), Err(fields_reason))) if reason == fields_reason => {
+                *self.declined.entry(reason).or_default() += 1
+            }
+            Ok((Answer::Rows(v), Ok(fields))) if v == rows && fields == hybrid_fields(&r) => {
                 self.matched += 1;
                 self.rows += v.len();
+                self.with_help += v.iter().filter(|d| d.help.is_some()).count();
             }
-            Ok(Answer::Rows(v)) => self
+            Ok((Answer::Rows(v), Ok(_))) if v == rows => self
                 .differ
-                .push(format!("{name}: rust {r:?}, vesper {v:?}")),
+                .push(format!("{name}: the fields differ from push_diag_fields'")),
+            Ok((Answer::Rows(v), _)) => self
+                .differ
+                .push(format!("{name}: rust {rows:?}, vesper {v:?}")),
+            Ok((text, fields)) => self.differ.push(format!(
+                "{name}: the answers disagree: text {text:?}, fields {fields:?}"
+            )),
             Err(_) => self.differ.push(format!("{name}: the Vesper chain failed")),
         }
     }
@@ -159,10 +286,11 @@ impl Tally {
     fn report(&self, label: &str) {
         let declined: usize = self.declined.values().sum();
         eprintln!(
-            "{label}: {} match ({} diagnostics), {declined} declined, {} differ, {} left out \
-             (no clean parse or Rust panics)",
+            "{label}: {} match ({} diagnostics, {} with help), {declined} declined, {} differ, \
+             {} left out (no clean parse or Rust panics)",
             self.matched,
             self.rows,
+            self.with_help,
             self.differ.len(),
             self.unparsed
         );
@@ -184,16 +312,25 @@ fn small_sources_match_rust() {
         "enum E { A, B } fn h(e: E) -> u64 { match e { E::A => 1 } }",
         "fn d() -> u64 { 1 } fn d() -> u64 { 2 }",
         "fn k(c: bool) -> u64 { if c { 1 } else { false } }",
+        "fn nb(a: bool) -> bool { a < a }",
+        "fn bx(a: u32, b: u64) -> u64 { a & b }",
+        "fn a(x: u64) -> u64 { a(x, x) }",
+        "struct S { a: u64 } fn g(s: S) -> u64 { s.b }",
     ];
     for source in sources {
         let r = rust(source).expect("parses");
         assert!(!r.is_empty(), "{source}");
-        assert_eq!(vesper(source), Answer::Rows(r), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&r)), "{source}");
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&r)), "{source}");
     }
     // A clean world needs the checks the chain does not run yet.
     assert_eq!(
         vesper("fn f(x: u64) -> u64 { x + 1 }"),
         Answer::Declined("post-checks".into())
+    );
+    assert_eq!(
+        vesper_fields("fn f(x: u64) -> u64 { x + 1 }"),
+        Err("post-checks".into())
     );
 }
 
