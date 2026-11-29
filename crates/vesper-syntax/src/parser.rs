@@ -2455,6 +2455,7 @@ impl<'a> Parser<'a> {
     fn statement_anchor(&self) -> bool {
         matches!(self.kind(), K::Let | K::Match | K::Return | K::If)
             || (self.at(K::Handle) && self.handle_starts())
+            || self.at_word(0, "while")
     }
     fn recover_statement(&mut self) {
         if self.at(K::Semi) {
@@ -2639,6 +2640,7 @@ impl<'a> Parser<'a> {
             K::Match => self.match_expr(),
             K::If => self.if_expr(),
             K::Lower if self.at_word(0, "loop") && self.nth(1) == K::LBrace => self.loop_expr(),
+            K::Lower if self.at_word(0, "while") => self.while_expr(),
             K::Lower if self.at_word(0, "for") && self.for_header() => self.for_expr(),
             K::Lower if self.at_word(0, "break") && !self.bound_values.contains("break") => {
                 self.jump_expr(false)
@@ -2660,6 +2662,26 @@ impl<'a> Parser<'a> {
         Expr {
             kind: ExprKind::Loop(body),
             span: start..self.end(),
+        }
+    }
+
+    fn while_expr(&mut self) -> Expr {
+        let start = self.start();
+        self.bump_token();
+        let keyword = start..self.end();
+        let pattern = self.condition_pattern();
+        let condition = Box::new(self.restricted());
+        let then = self.condition_block(pattern.as_ref());
+        let end = self.end();
+        let span = condition.span.start..end;
+        let exit = Box::new(Expr {
+            kind: ExprKind::Break(None),
+            span: keyword.clone(),
+        });
+        let guard = Self::conditional(pattern, condition, then, Some(exit), keyword, span);
+        Expr {
+            kind: ExprKind::Loop(Box::new(guard)),
+            span: start..end,
         }
     }
     /// Whether `for` starts a `ForExpr` (`for Pat in`), not a value named `for`.
@@ -2770,8 +2792,10 @@ impl<'a> Parser<'a> {
     fn if_expr_inner(&mut self) -> Expr {
         let start = self.start();
         self.expect(K::If);
+        let keyword = start..self.end();
+        let pattern = self.condition_pattern();
         let condition = Box::new(self.restricted());
-        let then = Box::new(self.block());
+        let then = self.condition_block(pattern.as_ref());
         let otherwise = if self.eat(K::Else) {
             Some(Box::new(if self.at(K::If) {
                 self.if_expr()
@@ -2781,14 +2805,66 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Expr {
-            kind: ExprKind::If {
+        Self::conditional(
+            pattern,
+            condition,
+            then,
+            otherwise,
+            keyword,
+            start..self.end(),
+        )
+    }
+
+    fn condition_pattern(&mut self) -> Option<Pattern> {
+        if self.eat(K::Let) {
+            let pattern = self.pattern();
+            self.expect(K::Eq);
+            Some(pattern)
+        } else {
+            None
+        }
+    }
+
+    fn condition_block(&mut self, pattern: Option<&Pattern>) -> Box<Expr> {
+        let outer = self.bound_values.mark();
+        if let Some(pattern) = pattern {
+            pattern_bindings(pattern, &mut self.bound_values);
+        }
+        let block = Box::new(self.block());
+        self.bound_values.restore(outer);
+        block
+    }
+
+    fn conditional(
+        pattern: Option<Pattern>,
+        condition: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Option<Box<Expr>>,
+        keyword: Span,
+        span: Span,
+    ) -> Expr {
+        let kind = if let Some(pattern) = pattern {
+            let fallback = otherwise.map(|e| *e).unwrap_or_else(|| Expr {
+                kind: ExprKind::Tuple(vec![]),
+                span: keyword.end..keyword.end,
+            });
+            let wild = Pattern {
+                integer_kind: None,
+                kind: PatternKind::Wild,
+                span: keyword,
+            };
+            ExprKind::Match {
+                value: condition,
+                arms: vec![(pattern, *then), (wild, fallback)],
+            }
+        } else {
+            ExprKind::If {
                 condition,
                 then,
                 otherwise,
-            },
-            span: start..self.end(),
-        }
+            }
+        };
+        Expr { kind, span }
     }
     fn match_expr(&mut self) -> Expr {
         let start = self.start();
@@ -2908,18 +2984,22 @@ impl<'a> Parser<'a> {
         let body = Box::new(self.block());
         self.expect(K::With);
         self.expect(K::LBrace);
-        self.expect(K::Return);
-        let pat = self.pattern();
-        self.expect(K::FatArrow);
-        let outer_values = self.bound_values.mark();
-        pattern_bindings(&pat, &mut self.bound_values);
-        let ret = Box::new(Clause {
-            name: "return".into(),
-            pats: vec![pat],
-            body: self.expr(),
-        });
-        self.bound_values.restore(outer_values);
-        self.eat(K::Comma);
+        let ret = if self.eat(K::Return) {
+            let pat = self.pattern();
+            self.expect(K::FatArrow);
+            let outer_values = self.bound_values.mark();
+            pattern_bindings(&pat, &mut self.bound_values);
+            let ret = Clause {
+                name: "return".into(),
+                pats: vec![pat],
+                body: self.expr(),
+            };
+            self.bound_values.restore(outer_values);
+            self.eat(K::Comma);
+            ret
+        } else {
+            Self::identity_return("$handler_return".into(), &body, state.is_some())
+        };
         let mut ops = vec![];
         while !self.at(K::RBrace) && !self.at(K::Eof) {
             let name = self.lower();
@@ -2942,12 +3022,45 @@ impl<'a> Parser<'a> {
                 effect: Effect { label, name, args },
                 state,
                 body,
-                ret,
+                ret: Box::new(ret),
                 ops,
             },
             span: start..self.end(),
         }
     }
+
+    fn identity_return(binder: String, body: &Expr, stateful: bool) -> Clause {
+        // Give the synthetic binding and its use the closing brace's span.
+        let at = body.span.end.saturating_sub(1)..body.span.end;
+        let value = Pattern {
+            integer_kind: None,
+            kind: PatternKind::Bind(binder.clone()),
+            span: at.clone(),
+        };
+        let pat = if stateful {
+            let state = Pattern {
+                integer_kind: None,
+                kind: PatternKind::Wild,
+                span: at.clone(),
+            };
+            Pattern {
+                integer_kind: None,
+                kind: PatternKind::Tuple(vec![value, state]),
+                span: at.clone(),
+            }
+        } else {
+            value
+        };
+        Clause {
+            name: "return".into(),
+            pats: vec![pat],
+            body: Expr {
+                kind: ExprKind::Name(binder),
+                span: at,
+            },
+        }
+    }
+
     /// `region r { body }` or `region r(capacity) { body }` (design §15.2):
     /// a lexical region capability `r`, encoded as a handler of the built-in
     /// [`REGION_EFFECT`] with a reserved return binder and no clauses.
@@ -2974,20 +3087,7 @@ impl<'a> Parser<'a> {
         }
         let body = Box::new(self.block());
         let span = start..self.end();
-        // The closing brace: no other expression or pattern starts there.
-        let at = body.span.end.saturating_sub(1)..body.span.end;
-        let ret = Box::new(Clause {
-            name: "return".into(),
-            pats: vec![Pattern {
-                integer_kind: None,
-                kind: PatternKind::Bind(marker.clone()),
-                span: at.clone(),
-            }],
-            body: Expr {
-                kind: ExprKind::Name(marker),
-                span: at,
-            },
-        });
+        let ret = Box::new(Self::identity_return(marker, &body, false));
         Expr {
             kind: ExprKind::Handle {
                 effect: Effect {
