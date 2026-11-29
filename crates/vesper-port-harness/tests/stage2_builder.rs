@@ -69,7 +69,7 @@ const OBJECT_DECLINES: &[&str] = &[
     "Stage 2's front end made no calls input",
     "native-lib answered with an error",
     "the interface was declined",
-    "native-lib ran out of Stage 2's memory",
+    "the object step ran out of Stage 2's memory",
 ];
 
 fn repo() -> PathBuf {
