@@ -143,6 +143,10 @@ fn x_handle() -> u8 {
     22
 }
 
+fn x_checked_index() -> u8 {
+    23
+}
+
 // Type shapes (`Type`), as far as the parser looks at them.
 fn t_infer() -> u8 {
     0
@@ -888,7 +892,7 @@ fn at_path_root(in p: P) -> bool {
         return nth(in p, 1) == k_colon_colon();
     }
     if k == k_lower() {
-        return at_word(in p, 0, w_super()) && nth(in p, 1) == k_colon_colon();
+        return nth(in p, 1) == k_colon_colon();
     }
     if k != k_at() {
         return false;
@@ -999,6 +1003,7 @@ fn generics(inout p: P) -> bool {
             } else if at_word(in p, 0, w_dim()) {
                 bump(inout p);
             } else {
+                let mut saw_mode = false;
                 loop {
                     if at(in p, k_upper()) {
                         let start = cur_start(in p);
@@ -1007,7 +1012,13 @@ fn generics(inout p: P) -> bool {
                         p.pending.push(narrow(start));
                         p.pending.push(narrow(end));
                     } else {
-                        expect(inout p, k_mod());
+                        if !is_mode_kind(kind(in p)) {
+                            expect(inout p, k_mod());
+                        }
+                        if saw_mode {
+                            err(inout p, in "duplicate modal bound");
+                        }
+                        saw_mode = true;
                         if !mode(inout p) {
                             err(inout p, in "expected modal bound");
                         }
@@ -1041,20 +1052,25 @@ fn fields(inout p: P) {
         if at_word(in p, 0, w_pub())
             && ((nth(in p, 1) == k_lower() && nth(in p, 2) == k_colon())
                 || ((at_word(in p, 1, w_hot()) || at_word(in p, 1, w_cold()))
-                    && nth(in p, 2) == k_lower()
-                    && nth(in p, 3) == k_colon()))
+                    && ((nth(in p, 2) == k_lower() && nth(in p, 3) == k_colon())
+                        || is_mode_kind(nth(in p, 2))))
+                || is_mode_kind(nth(in p, 1)))
         {
             bump(inout p);
         }
-        if at_word(in p, 0, w_hot()) && nth(in p, 1) == k_lower() {
-            bump(inout p);
-        } else if at_word(in p, 0, w_cold()) && nth(in p, 1) == k_lower() {
+        if (at_word(in p, 0, w_hot()) || at_word(in p, 0, w_cold()))
+            && (nth(in p, 1) == k_lower() || is_mode_kind(nth(in p, 1)))
+        {
             bump(inout p);
         }
+        let leading = nth(in p, 1) != k_colon() && mode(inout p);
         lower(inout p);
         expect(inout p, k_colon());
         ty(inout p);
         if eat(inout p, k_at_at()) {
+            if leading {
+                err(inout p, in "duplicate field modality");
+            }
             if !mode(inout p) {
                 err(inout p, in "expected field modality");
             }
@@ -1672,8 +1688,15 @@ fn signature(inout p: P) {
 fn ty_inner(inout p: P) -> u8 {
     start_node(inout p, NodeKind::TypeNode);
     let mut leaves: u64 = 1;
+    let leading = is_mode_kind(kind(in p)) && nth(in p, 1) == k_fn();
+    if leading {
+        bump(inout p);
+    }
     let shape = if eat(inout p, k_fn()) {
         if eat(inout p, k_at()) {
+            if leading {
+                err(inout p, in "duplicate function type modality");
+            }
             mode(inout p);
         }
         signature(inout p);
@@ -1783,14 +1806,27 @@ fn dimension_factor(inout p: P) {
     }
 }
 
-// `@scope/name` at `@`: the adjacent tokens of a package name.
+// Adjacent tokens of `@scope::name` or the package ID `@scope/name`.
 fn package_name(inout p: P) {
     bump(inout p);
+    let root = last_end(in p);
+    let mut separated = false;
     loop {
         let k = kind(in p);
-        if !(k == k_lower() || k == k_minus() || k == k_slash() || k == k_int())
-            || cur_start(in p) != last_end(in p)
+        let start = cur_start(in p);
+        if start != last_end(in p) {
+            return;
+        }
+        if k == k_lower() || k == k_minus() || k == k_slash() || k == k_int() {
+            separated = separated || k == k_slash();
+        } else if k == k_colon_colon()
+            && !separated
+            && start > root
+            && nth(in p, 1) == k_lower()
+            && tend(in p, idx(in p, 0)) == tstart(in p, idx(in p, 1))
         {
+            separated = true;
+        } else {
             return;
         }
         bump(inout p);
@@ -2725,12 +2761,20 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
         } else {
             binary_operand(inout p, inc(prec), custom == 3)
         };
-        let mut e = ex(
-            if right { x_assign() } else { x_binary() },
-            widen_u64(lhs.start),
-            widen_u64(rhs.end),
-            hmax(lhs.h, rhs.h)
-        );
+        let checked_write = right && k == k_eq() && lhs.k == x_checked_index();
+        let kind = if checked_write {
+            x_match()
+        } else if right {
+            x_assign()
+        } else {
+            x_binary()
+        };
+        let rhs_height = if checked_write {
+            wrapping_add(rhs.h, 2)
+        } else {
+            rhs.h
+        };
+        let mut e = ex(kind, widen_u64(lhs.start), widen_u64(rhs.end), hmax(lhs.h, rhs_height));
         e.pure = !right && !option_operator && lhs.pure && rhs.pure;
         if custom != 0 {
             start_node_at(
@@ -2773,7 +2817,12 @@ fn generic_call(in p: P, e: Ex) -> bool {
     if scope_has(in p.rows, tsym(in p, t1)) && !(e.k == x_name() && bound(in p, e.sym)) {
         return true;
     }
-    if n1 == k_upper() || n1 == k_l_bracket() || n1 == k_fn() || n1 == k_at() {
+    if n1 == k_upper()
+        || n1 == k_l_bracket()
+        || n1 == k_fn()
+        || n1 == k_at()
+        || (is_mode_kind(n1) && nth(in p, 2) == k_fn())
+    {
         return true;
     }
     // `f[self::m::T](x)`, `f[super::T](x)`: a qualified type argument.
@@ -2819,6 +2868,12 @@ fn postfix_inner(inout p: P, pipe: bool) -> Ex {
                 let a = args(inout p, pipe);
                 expect(inout p, k_r_paren());
                 ex(x_call(), start, last_end(in p), hmax(e.h, a))
+            } else if nth(in p, 1) == k_question() {
+                bump(inout p);
+                bump(inout p);
+                let index = dexpr(inout p);
+                expect(inout p, k_r_bracket());
+                ex(x_checked_index(), start, last_end(in p), hmax(wrapping_add(e.h, 1), index.h))
             } else {
                 bump(inout p);
                 let index = if at(in p, k_dot_dot()) {

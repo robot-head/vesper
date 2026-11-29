@@ -946,7 +946,7 @@ impl<'a> Parser<'a> {
     fn at_path_root(&self) -> bool {
         match self.kind() {
             K::SelfKw => self.nth(1) == K::ColonColon,
-            K::Lower => self.text(0) == "super" && self.nth(1) == K::ColonColon,
+            K::Lower => self.nth(1) == K::ColonColon,
             K::At => {
                 // The adjacent tokens of a package name, then `::`.
                 let mut end = self.tokens[self.index(0)].span.end;
@@ -1002,6 +1002,9 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
+    fn at_mode(&self, offset: usize) -> bool {
+        matches!(self.nth(offset), K::Copy | K::Affine | K::Linear)
+    }
     /// A pass mode (`in`, `inout`, `sink`) in a function type, where one is
     /// always a mode.
     fn pass(&mut self) -> (Pass, bool) {
@@ -1041,8 +1044,8 @@ impl<'a> Parser<'a> {
                     // is recovered from use by `vesper::tensor_types`.
                     self.bump_token();
                 } else {
-                    // `T: Ord`, `T: mod copy`, or several joined by `+`
-                    // (`T: mod copy + Ord + Hash`).
+                    // Trait bounds and an optional usage bound share one list.
+                    let mut saw_mode = false;
                     loop {
                         if self.at(K::Upper) {
                             let start = self.start();
@@ -1054,7 +1057,13 @@ impl<'a> Parser<'a> {
                                 owner: String::new(),
                             });
                         } else {
-                            self.expect(K::Mod);
+                            if !self.at_mode(0) {
+                                self.expect(K::Mod);
+                            }
+                            if saw_mode {
+                                self.error("duplicate modal bound");
+                            }
+                            saw_mode = true;
                             bound = self.mode().unwrap_or_else(|| {
                                 self.error("expected modal bound");
                                 Mode::Linear
@@ -1084,17 +1093,23 @@ impl<'a> Parser<'a> {
             if self.at_word(0, "pub")
                 && ((self.nth(1) == K::Lower && self.nth(2) == K::Colon)
                     || ((self.at_word(1, "hot") || self.at_word(1, "cold"))
-                        && self.nth(2) == K::Lower
-                        && self.nth(3) == K::Colon))
+                        && (self.nth(2) == K::Lower && self.nth(3) == K::Colon || self.at_mode(2)))
+                    || self.at_mode(1))
             {
                 self.bump_token();
             }
-            let temperature = if self.at_word(0, "hot") && self.nth(1) == K::Lower {
-                self.bump_token();
-                Some(FieldTemperature::Hot)
-            } else if self.at_word(0, "cold") && self.nth(1) == K::Lower {
-                self.bump_token();
-                Some(FieldTemperature::Cold)
+            let temperature =
+                if self.at_word(0, "hot") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Hot)
+                } else if self.at_word(0, "cold") && (self.nth(1) == K::Lower || self.at_mode(1)) {
+                    self.bump_token();
+                    Some(FieldTemperature::Cold)
+                } else {
+                    None
+                };
+            let leading = if self.nth(1) != K::Colon {
+                self.mode()
             } else {
                 None
             };
@@ -1113,12 +1128,15 @@ impl<'a> Parser<'a> {
                 self.builder.finish_node();
             }
             let modality = if self.eat(K::AtAt) {
+                if leading.is_some() {
+                    self.error("duplicate field modality");
+                }
                 Some(self.mode().unwrap_or_else(|| {
                     self.error("expected field modality");
                     Mode::Linear
                 }))
             } else {
-                None
+                leading
             };
             out.push(Field {
                 name,
@@ -1959,11 +1977,19 @@ impl<'a> Parser<'a> {
     }
     fn ty_inner(&mut self) -> Type {
         self.builder.start_node(TYPE);
+        let leading = if self.at_mode(0) && self.nth(1) == K::Fn {
+            self.mode()
+        } else {
+            None
+        };
         let result = if self.eat(K::Fn) {
             let mode = if self.eat(K::At) {
+                if leading.is_some() {
+                    self.error("duplicate function type modality");
+                }
                 self.mode().unwrap_or(Mode::Affine)
             } else {
-                Mode::Affine
+                leading.unwrap_or(Mode::Affine)
             };
             self.function_signature(mode)
         } else if self.eat(K::LParen) {
@@ -2069,13 +2095,28 @@ impl<'a> Parser<'a> {
             self.ty()
         }
     }
-    /// `@scope/name` at `@`: the adjacent tokens of a package name.
+    /// Adjacent tokens of `@scope::name` or the package ID `@scope/name`.
     fn package_name(&mut self) -> String {
         let mut package = self.bump();
-        while matches!(self.kind(), K::Lower | K::Minus | K::Slash | K::Int)
-            && self.tokens[self.index(0)].span.start == self.end()
-        {
-            package.push_str(&self.bump());
+        let mut separated = false;
+        while self.start() == self.end() {
+            match self.kind() {
+                K::Lower | K::Minus | K::Slash | K::Int => {
+                    separated |= self.at(K::Slash);
+                    package.push_str(&self.bump());
+                }
+                K::ColonColon
+                    if !separated
+                        && package.len() > 1
+                        && self.nth(1) == K::Lower
+                        && self.span().end == self.tokens[self.index(1)].span.start =>
+                {
+                    separated = true;
+                    self.bump_token();
+                    package.push('/');
+                }
+                _ => break,
+            }
         }
         package
     }
@@ -3389,7 +3430,7 @@ impl<'a> Parser<'a> {
             };
             let span = lhs.span.start..rhs.span.end;
             let kind = if right {
-                ExprKind::Assign(op, Box::new(lhs), Box::new(rhs))
+                self.assignment(op, lhs, rhs, operator_span)
             } else if option_operator {
                 option_fallback(lhs, rhs, operator_span, op == "!?")
             } else {
@@ -3404,6 +3445,49 @@ impl<'a> Parser<'a> {
         }
         lhs
     }
+    fn assignment(&mut self, op: String, mut lhs: Expr, rhs: Expr, operator: Span) -> ExprKind {
+        let ExprKind::Call { callee, .. } = &mut lhs.kind else {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        };
+        let ExprKind::Field(_, method) = &mut callee.kind else {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        };
+        if method != CHECKED_INDEX || op != "=" {
+            return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
+        }
+        *method = CHECKED_INDEX_MUT.into();
+        let name = format!("$element{}", operator.start);
+        let at = operator.start..operator.start;
+        let (some, none) = option_patterns(&name, &at);
+        let target = Expr {
+            span: at.clone(),
+            kind: ExprKind::Name(name),
+        };
+        let assign = self.record_expr(Expr {
+            span: operator.start..rhs.span.end,
+            kind: ExprKind::Assign(op, Box::new(target), Box::new(rhs)),
+        });
+        let success = Expr {
+            span: operator.end..operator.end,
+            kind: ExprKind::Literal(Literal::Bool(true)),
+        };
+        let yes = self.record_expr(Expr {
+            span: operator.clone(),
+            kind: ExprKind::Block {
+                statements: vec![Statement::Expr(assign)],
+                tail: Some(Box::new(success)),
+            },
+        });
+        let no = Expr {
+            span: at,
+            kind: ExprKind::Literal(Literal::Bool(false)),
+        };
+        ExprKind::Match {
+            value: Box::new(lhs),
+            arms: vec![(some, yes), (none, no)],
+        }
+    }
+
     fn postfix(&mut self, pipeline_rhs: bool) -> Expr {
         let previous = self.depth;
         if !self.enter() {
@@ -3467,6 +3551,7 @@ impl<'a> Parser<'a> {
                         || scoped_row
                         || self.nth(1) == K::Upper
                         || self.nth(1) == K::LBracket
+                        || (self.at_mode(1) && self.nth(2) == K::Fn)
                         // `f[self::m::T](x)`, `f[@scope/name::T](x)`: a
                         // qualified type argument (ch 11.3).
                         || self.nth(1) == K::At
@@ -3490,6 +3575,24 @@ impl<'a> Parser<'a> {
                             callee: Box::new(e),
                             types,
                             args,
+                        }
+                    } else if self.nth(1) == K::Question {
+                        self.bump_token();
+                        let marker = self.span();
+                        self.bump_token();
+                        let index = self.delimited_expr();
+                        self.expect(K::RBracket);
+                        ExprKind::Call {
+                            callee: Box::new(self.record_expr(Expr {
+                                span: marker,
+                                kind: ExprKind::Field(Box::new(e), CHECKED_INDEX.into()),
+                            })),
+                            types: vec![],
+                            args: vec![Arg {
+                                expr: index,
+                                pass: Pass::In,
+                                explicit: false,
+                            }],
                         }
                     } else {
                         self.bump_token();
@@ -4058,9 +4161,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -> ExprKind {
-    let bind = format!("$option{}", operator.start);
-    let placeholder = operator.start..operator.start;
+fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
     let pattern = |kind| Pattern {
         kind,
         span: placeholder.clone(),
@@ -4069,7 +4170,7 @@ fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -
     };
     let some = pattern(PatternKind::Constructor {
         name: "Option::Some".into(),
-        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.clone())))],
+        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.into())))],
         named: false,
     });
     let none = pattern(PatternKind::Constructor {
@@ -4077,6 +4178,13 @@ fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -
         fields: vec![],
         named: false,
     });
+    (some, none)
+}
+
+fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -> ExprKind {
+    let bind = format!("$option{}", operator.start);
+    let placeholder = operator.start..operator.start;
+    let (some, none) = option_patterns(&bind, &placeholder);
     let payload = Expr {
         kind: ExprKind::Name(bind),
         span: placeholder.clone(),

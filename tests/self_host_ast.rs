@@ -987,6 +987,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         // Projections, dyn and shapes.
         "fn f(x: <T as Tr[u8]>::A, y: T::B, z: dyn Show[u8], w: dyn FnMut(in u8) -> u8 eff [e], v: [M, N * K * 2, 128], u: A[u8, 16]) {}",
         "fn f(a: fn(in i64, inout u8, sink S) -> i64 eff [Io], b: fn @copy () -> (), c: fn @ () -> u8, d: fn @linear (u8)) {}",
+        "copy struct Callback { pub hot copy f: copy fn() -> u64, copy: u64 } fn id[T: copy + Ord](x: T) -> T { x } fn call() { f[linear fn()](x); }",
         // Trait bounds and their owners.
         "fn f[T: Ord + Hash, U: mod copy + Show, N: dim, e: eff](x: T) where T: Eq, (U, T): Show[u8] {}",
         "struct S[T: Ord] { x: T } enum E[T: Hash, U: Eq] { A(T), B { u: U } } effect F[T: Ord] { fn op(x: T); } trait Tr[A: Show] {}",
@@ -999,6 +1000,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "tiled(16) struct A { x: u32 } tiled(8_) struct B {} tiled(4294967296) struct C {} wire struct D { a: u8 } tiled(8) enum E {}",
         "enum E { A, B(i64, (u8, u8)), C { x: i64, y: [u8; 2] }, D(), } struct S { } struct T { x: u8, }",
         "use @a/b-c::m::{x, Y as Z}; use self::m; use super::super::m::{a, b,}; pub use self::m::f; use model M; use x::y;",
+        "use @a-b::c-d::m::{x, Y as Z}; fn path(x: @a-b::c-d::m::T) { @a-b::c-d::m::f(x); }",
         "fn f(in self, inout a: u8, sink b: S, c, d.e.{f, g.h}: T, i.{j.{k, l}, m}) {}",
         // Expressions.
         "fn f(x: u8) { match x { 0xff_u8 => -128i8, _ => 127i8, }; 7_f64; 1.0000000596046447753906250000000001f32; 340282366920938463463374607431768211455u128 }",
@@ -1006,6 +1008,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         r"const SEP: u8 = b':'; fn f(c: u8) -> u32 { match c { SEP => 'λ', b'\xFF' => '\u{1F642}', _ => '\0' } }",
         r#"fn f() { let bytes = b"A\xFF\0"; bytes.len(); b""; }"#,
         "fn f(a: Option[u64], b: Option[u64]) { a ?? b ?? 1u64; a !? 7u8; }",
+        "fn f(inout s: Slice[u8], i: u64) -> (u8, bool) { (s[?i] ?? 0u8, s[?i +% 1] = 9u8) }",
         "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
         "fn f(a: u8, b: u8) -> u8 { a +| b *| 4 -| 1 }",
         "fn f(a: u8, b: i64) -> u8 { a <<% b +% 1 >>% 9 }",
