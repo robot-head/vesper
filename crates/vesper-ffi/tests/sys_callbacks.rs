@@ -23,6 +23,55 @@ fn linux(body: &str) -> Result<LibraryDescriptor, Error> {
     library("c", body)
 }
 
+#[test]
+fn link_name_and_default_unit_preserve_the_foreign_signature() {
+    let short = linux(r#"@link_name("_cleanup2") fn close(n: u64);"#).unwrap();
+    let explicit =
+        linux(r#"#[link_name = "_cleanup2"] fn close(n: u64) -> ForeignVal[Unit];"#).unwrap();
+    assert_eq!(
+        short.function("close").unwrap().link_name(),
+        Some("_cleanup2")
+    );
+    assert_eq!(short.canonical_bytes(), explicit.canonical_bytes());
+}
+
+#[test]
+fn target_conditions_select_declarations_before_name_resolution() {
+    let filtered = linux(
+        r#"
+        @cfg(os = "windows") const LEN: u32 = 5;
+        @cfg(os = "linux") const LEN: u32 = 3;
+        @cfg(arch = "aarch64") wire struct Frame { data: ByteArray[ABSENT] }
+        @cfg(arch = "x86_64") wire struct Frame { data: ByteArray[LEN] }
+        @link_name("linux_flush") @cfg(os = "linux", arch = "x86_64") fn flush();
+        @cfg(os = "macos") fn flush() -> ForeignVal[u64];
+        "#,
+    )
+    .unwrap();
+    let expected = linux(
+        r#"const LEN: u32 = 3;
+        wire struct Frame { data: ByteArray[3] }
+        @link_name("linux_flush") fn flush();"#,
+    )
+    .unwrap();
+    assert_eq!(filtered.canonical_bytes(), expected.canonical_bytes());
+    assert_eq!(
+        linux(r#"fn flush(); @cfg(os = "linux") fn flush();"#)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Duplicate
+    );
+    for body in [
+        r#"@cfg(os = "linux", os = "macos") fn flush();"#,
+        r#"@cfg(os = "plan9") fn flush();"#,
+        r#"@cfg(arch = "riscv64") fn flush();"#,
+        r#"@cfg(target = "linux") fn flush();"#,
+        "@cfg() fn flush();",
+    ] {
+        assert!(linux(body).is_err(), "{body}");
+    }
+}
+
 const LOADER: &str = r#"
     linear extern type Instance;
     fn destroy(sink i: Instance) -> ForeignVal[Unit];
@@ -139,6 +188,13 @@ fn malformed_callbacks_and_link_names_are_refused() {
         r#"#[link_name = "a-b"] fn g() -> ForeignVal[u64];"#,
         r#"#[link_name = "lookup"] callback F() -> ForeignVal[u64];"#,
         r#"#[link = "lookup"] fn g() -> ForeignVal[u64];"#,
+        r#"@link_name("a-b") fn g();"#,
+        r#"@link_name("") fn g();"#,
+        r#"@link_name("7lookup") fn g();"#,
+        r#"@link_name("lookup") callback F() -> ForeignVal[u64];"#,
+        r#"@link_name("a") @link_name("b") fn g();"#,
+        "callback F(); fn g();",
+        "fn g() -> Unit;",
     ] {
         assert!(linux(body).is_err(), "{body}");
     }
