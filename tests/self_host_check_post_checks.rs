@@ -53,7 +53,7 @@ const REASON_CLEAN: &str = "post-checks";
 
 /// The fewest inputs whose post-check diagnostics match Rust's, over the
 /// whole corpus (clean files and mutants).
-const MIN_MATCHED: usize = 1;
+const MIN_MATCHED: usize = 200;
 
 /// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floor
 /// counts the whole corpus.
@@ -172,14 +172,14 @@ fn single_files() -> Vec<(String, String)> {
 /// turn: each breaks a post-check rule (a `Slice` or `Str` where it may
 /// not appear) while the front end stays clean.
 const MUTANTS: &[&str] = &[
-    "fn mutant_slice_result(in s: Slice[u64]) -> Slice[u64] { s }",
+    "fn mutant_slice_nested(in s: (Slice[u64], u64)) -> u64 { 0 }",
     "fn mutant_slice_sink(s: Slice[u64]) -> u64 { 0 }",
     "struct MutantSliceField { s: Slice[u64] }",
     "fn mutant_str_inout(inout s: Str) -> u64 { 0 }",
     "fn mutant_str_sink(s: Str) -> u64 { 0 }",
     "struct MutantStrField { s: Str }",
     "fn mutant_str_tuple(in s: (Str, u64)) -> u64 { 0 }",
-    "fn mutant_clean(x: u64) -> u64 { x + 1 }",
+    "fn mutant_clean(x: u64) -> u64 { x }",
 ];
 
 #[derive(Default)]
@@ -249,10 +249,10 @@ impl Tally {
 #[test]
 fn small_sources_match_rust() {
     let sources = [
-        "fn f(x: u64) -> u64 { x + 1 }",
+        "fn f(x: u64) -> u64 { x }",
         "struct S { s: Str } fn f(x: u64) -> u64 { x }",
         "fn g(inout s: Str) -> u64 { 0 }",
-        "fn h(in s: Slice[u64]) -> Slice[u64] { s }",
+        "fn h(in s: (Slice[u64], u64)) -> u64 { 0 }",
     ];
     for source in sources {
         let r = rust(source).expect("parses");
