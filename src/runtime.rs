@@ -1217,6 +1217,7 @@ impl<'a> Runtime<'a> {
                 Literal::Float(n) => Value::Float(n),
                 Literal::Bool(b) => Value::Bool(b),
                 Literal::String(s) => Value::String(s),
+                Literal::ByteString(bytes) => seq::byte_string(&bytes),
             },
             Op::Unit => Value::Tuple(vec![]),
             Op::Read { root, path, .. } => {
@@ -1694,6 +1695,7 @@ impl<'a> Runtime<'a> {
                             Literal::Float(n) => Value::Float(n),
                             Literal::Bool(b) => Value::Bool(b),
                             Literal::String(s) => Value::String(s),
+                            Literal::ByteString(bytes) => seq::byte_string(&bytes),
                         }),
                         ExprKind::Name(n) => {
                             let value = if let Some(slot) = env.get(&n) {
@@ -1898,6 +1900,23 @@ impl<'a> Runtime<'a> {
                             })))
                         }
                         ExprKind::Call { callee, args, .. } => {
+                            if let ExprKind::Field(base, method) = &callee.kind
+                                && method == "to_bits"
+                                && let Some(kind) = self
+                                    .world
+                                    .types
+                                    .get(&(base.span.start, base.span.end))
+                                    .and_then(crate::numeric::FloatKind::from_type)
+                            {
+                                let flush = self.float_mode(&operation_site);
+                                self.stack.push(Frame::Unary(
+                                    kind.to_bits_intrinsic().into(),
+                                    flush,
+                                    evidence_environment(&env),
+                                ));
+                                control = Control::Eval(*base.clone(), env);
+                                continue;
+                            }
                             if let ExprKind::Field(base, method) = &callee.kind
                                 && let Ok(slot) = place_slot(base, &env)
                                 && let Value::Data { ty, .. } = slot.get()?

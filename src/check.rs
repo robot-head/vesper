@@ -1665,7 +1665,7 @@ impl Checker<'_> {
             self.error("E0201", format!("unknown binding '{}'", p.root), span);
             return Type::Infer;
         };
-        if b.frozen && matches!(usage, Usage::Borrow(Pass::Inout)) {
+        if b.frozen && b.pass != Pass::In && matches!(usage, Usage::Borrow(Pass::Inout)) {
             self.error(
                 "E0313",
                 format!(
@@ -1827,12 +1827,17 @@ impl Checker<'_> {
                 }
             }
             Usage::Borrow(Pass::Inout) if b.pass == Pass::In => {
+                let (role, declaration) = if b.frozen {
+                    ("view", "shared view bound here")
+                } else {
+                    ("parameter", "shared parameter declared here")
+                };
                 self.error(
                     "E0307",
-                    format!("cannot mutate shared parameter '{}'", p.root),
+                    format!("cannot mutate shared {role} '{}'", p.root),
                     span,
                 );
-                self.related(b.span.clone(), "shared parameter declared here");
+                self.related(b.span.clone(), declaration);
             }
             _ => {}
         }
@@ -1859,6 +1864,17 @@ impl Checker<'_> {
         };
         let ty = match &e.kind {
             ExprKind::Literal(l) => {
+                if matches!(l, Literal::ByteString(_))
+                    && !matches!(usage, Usage::Borrow(Pass::In))
+                    && !(matches!(usage, Usage::Own)
+                        && self.slice_args.get(&(e.span.start, e.span.end)) == Some(&Pass::In))
+                {
+                    self.error(
+                        "E1531",
+                        "a byte string is a read-only slice; bind it with let or borrow it in",
+                        e.span.clone(),
+                    );
+                }
                 if let Literal::String(s) = l {
                     self.string_capacity = self.string_capacity.max(s.len());
                 }
@@ -3117,6 +3133,22 @@ impl Checker<'_> {
                 // A literal or call receiver (`"a".concat(b)`).
                 t = self.receiver_type(base, env);
             }
+            if method == "to_bits"
+                && (crate::numeric::FloatKind::from_type(&t).is_some()
+                    || t == Type::Infer && Place::from_expr(base).is_none())
+            {
+                self.by_value_operands("to_bits", types, args, 0, &span);
+                let ty = self.expr(base, env, Usage::Own);
+                if let Some(kind) = crate::numeric::FloatKind::from_type(&ty) {
+                    return kind.bits_kind().ty();
+                }
+                self.error(
+                    "E0200",
+                    format!("'to_bits' requires a float, found {ty}"),
+                    span,
+                );
+                return Type::Infer;
+            }
             let name = format!("{}::{method}", t.name());
             if let Some(f) = self.world.functions.get(&name) {
                 return self.apply(f, types, args, Some(base), env, span, expected);
@@ -3347,6 +3379,12 @@ impl Checker<'_> {
                     .get(n)
                     .filter(|f| f.generics.is_empty())
                     .map(|f| f.result.clone())
+                    .or_else(|| {
+                        let (false, kind) = crate::numeric::float::bits_intrinsic(n)? else {
+                            return None;
+                        };
+                        Some(kind.ty())
+                    })
                     .unwrap_or(Type::Infer),
                 ExprKind::Field(base, method) => {
                     let base_ty = self.receiver_type(base, env);
@@ -4081,7 +4119,9 @@ impl Checker<'_> {
         }
     }
     fn peek_type(&self, e: &Expr, env: &Env) -> Type {
-        if let Some(p) = Place::from_expr(e) {
+        if let ExprKind::Literal(l @ Literal::ByteString(_)) = &e.kind {
+            literal_type(l)
+        } else if let Some(p) = Place::from_expr(e) {
             env.bindings
                 .get(&p.root)
                 .and_then(|b| self.world.field(&b.ty, &p.path))
@@ -4899,10 +4939,33 @@ impl Checker<'_> {
                 );
             }
             PatternKind::Literal(l) => {
+                if matches!(l, Literal::ByteString(_)) {
+                    self.error("E0210", "a byte string cannot be a pattern", p.span.clone());
+                    return;
+                }
                 if let Literal::String(s) = l {
                     self.string_capacity = self.string_capacity.max(s.len());
                 }
                 let lt = if let Some(kind) = p.integer_kind {
+                    let out_of_range = match l {
+                        Literal::Int(n) if !kind.fits(*n) => Some(n.to_string()),
+                        Literal::WideInt(n) if kind != crate::numeric::IntegerKind::U128 => {
+                            Some(n.to_string())
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = out_of_range {
+                        self.error(
+                            "E0209",
+                            format!(
+                                "integer literal {n} is outside the range of {}",
+                                kind.name()
+                            ),
+                            p.span.clone(),
+                        );
+                    }
+                    kind.ty()
+                } else if let Some(kind) = p.float_kind {
                     kind.ty()
                 } else if matches!(l, Literal::Float(_))
                     && crate::numeric::FloatKind::from_type(ty)
@@ -5471,6 +5534,7 @@ pub fn literal_type(l: &Literal) -> Type {
         Literal::Float(_) => Type::named("f64"),
         Literal::Bool(_) => Type::named("bool"),
         Literal::String(_) => Type::named("String"),
+        Literal::ByteString(_) => crate::seq::slice_of(Type::named("u8")),
     }
 }
 pub fn integer(t: &Type) -> bool {
@@ -5859,6 +5923,7 @@ fn matrix_covered(world: &World, rows: &[Vec<Pattern>], types: &[Type], depth: u
                     .iter()
                     .map(|_| Pattern {
                         integer_kind: None,
+                        float_kind: None,
                         kind: PatternKind::Wild,
                         span: p.span.clone(),
                     })
