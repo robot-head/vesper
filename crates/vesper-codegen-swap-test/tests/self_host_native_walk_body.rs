@@ -6529,6 +6529,43 @@ fn interface_file(in input: Slice[u8]) -> ChunkSeq[u8] {
 fn q_class(in q: Q) -> u64 {
     wrapping_add(q.class, q.issues.len())
 }
+struct Tagged {
+    label: String,
+    n: u64,
+    inner: Q,
+}
+fn tagged(n: u64) -> Tagged {
+    let mut label = \"\";
+    label.reserve(n);
+    Tagged { label: label, n: n, inner: q_new(n) }
+}
+fn grow(inout q: Q) {
+    q.issues.push(9);
+}
+fn grown(n: u64) -> u64 {
+    let mut q = q_new(n);
+    grow(inout q);
+    q.issues.len()
+}
+fn named(n: u64) -> u64 {
+    let t = tagged(n);
+    wrapping_add(t.n, t.inner.class)
+}
+fn looped(n: u64) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..n {
+        let q = q_new(i);
+        s = wrapping_add(s, q.class);
+    }
+    s
+}
+fn early(n: u64) -> u64 {
+    let q = q_new(n);
+    if n > 3 {
+        return 1;
+    }
+    q.class
+}
 fn class_of(class: u64) -> u64 {
     let q = q_new(class);
     q.class
@@ -6539,7 +6576,7 @@ fn classify(class: u64) -> u64 {
 }
 fn main() -> i64 {
     let q = compare(2);
-    let c = wrapping_add(classify(4), class_of(5));
+    let c = wrapping_add(wrapping_add(classify(4), class_of(5)), wrapping_add(wrapping_add(grown(2), named(3)), wrapping_add(looped(4), wrapping_add(early(2), early(5)))));
     let i = input_new();
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     text.push(5);
@@ -6580,7 +6617,7 @@ fn vesper_owned_result_calls_match() {
 
 /// `OWNED_RESULT_CALLS`' functions emitted from Vesper, both settings,
 /// both comparisons of a JIT-running host.
-const MIN_OWNED_RESULT_EMITTED: u64 = 17;
+const MIN_OWNED_RESULT_EMITTED: u64 = 32;
 
 /// `ChunkSeq::clear` of one-word elements (#2653): of an `inout`
 /// parameter, as forge's `delimiters` clears its stack, and of a local.

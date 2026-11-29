@@ -1,0 +1,123 @@
+// Struct drop slots (#2909): `fip::seq_drop_plan`'s `SeqDrop::Fields` for a
+// struct local that owns sequences or strings, as `seq_drop_slots` keeps
+// one. The slot's storage is the walk's own (`DROP_SLOTS_FIELDS`); its
+// free is `encode_drop_tree_world` of the struct, which the emitter hands
+// to @vesper/codegen-seq-emit's drop tree.
+
+use @vesper/check-data::util::{add, n32, u64_at};
+use @vesper/check-data::types::{default_type};
+use @vesper/check-layout::{L_PRODUCT, layout_of};
+use @vesper/codegen-aggregates::{type_needs_drop};
+use super::{Gen};
+use super::body::{Header};
+
+// `codegen_swap::seq::DROP_NODE_*` of the drop tree's nodes.
+const NODE_SEQ: u64 = 1;
+const NODE_STR: u64 = 2;
+const NODE_PRODUCT: u64 = 4;
+// `codegen_swap::ty_code(types::I64)`: a sequence handle's word.
+const TY_CODE_HANDLE: u64 = 4;
+// No type or layout (`layout_of` of a type it cannot lay out).
+const NONE32: u32 = 4294967295;
+// The words of a product node with no fields: its tag and count.
+const EMPTY_PRODUCT_WORDS: u64 = 2;
+
+impl Gen {
+    // The declared type of local `name`.
+    fn body_slot_type(in self, in h: Header, name: u64) -> u32 {
+        for k in 0..h.lname.len() {
+            if u64_at(in h.lname, k) == name {
+                return n32(u64_at(in h.lty, k));
+            }
+        }
+        NONE32
+    }
+
+    // The drop tree of drop slot type `t` and its size, when `t` is a struct
+    // whose owning fields are sequences of elements that free nothing,
+    // strings, or such structs (`seq_field_offsets`), with at least one; the
+    // tree is `[NODE_PRODUCT, n, n × (offset, aggregate, scalar type,
+    // subtree)]`. False for any other, which stays with the walk.
+    fn body_fields_tree(inout self, t: u32, inout out: ChunkSeq[u64], inout size: u64) -> bool {
+        let mark = self.layouts.mark();
+        let d = default_type(inout self.ctx.types, t);
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d
+        );
+        let mut ok = l != NONE32 && self.layouts.node(l).kind == L_PRODUCT;
+        if ok {
+            size = widen_u64(self.layouts.node(l).size);
+            let before = out.len();
+            ok = self.body_fields_product(l, inout out) && out.len() > before;
+            // A product with no owning field has no slot.
+            if ok && out.len() == add(before, EMPTY_PRODUCT_WORDS) {
+                ok = false;
+            }
+        }
+        self.layouts.reset(mark);
+        ok
+    }
+
+    // `encode_drop_tree_world` of product layout `l`.
+    fn body_fields_product(inout self, l: u32, inout out: ChunkSeq[u64]) -> bool {
+        let node = self.layouts.node(l);
+        let mut owning: u64 = 0;
+        for k in 0..widen_u64(node.n) {
+            let field = self.layouts.lfield(add(widen_u64(node.a), k));
+            if type_needs_drop(inout self.ctx, field.ty) {
+                owning = add(owning, 1);
+            }
+        }
+        out.push(NODE_PRODUCT);
+        out.push(owning);
+        for k in 0..widen_u64(node.n) {
+            let field = self.layouts.lfield(add(widen_u64(node.a), k));
+            if !type_needs_drop(inout self.ctx, field.ty) {
+                continue;
+            }
+            let ft = default_type(inout self.ctx.types, field.ty);
+            let aggregate = self.layouts.aggregate(field.layout);
+            out.push(wrapping_u64(widen_i64(field.offset)));
+            out.push(if aggregate { 1 } else { 0 });
+            out.push(if aggregate { 0 } else { TY_CODE_HANDLE });
+            if self.body_seq_type(ft) {
+                if aggregate {
+                    return false;
+                }
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(ft, 0));
+                if type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                let (stride, lane) = self.body_elem(ft);
+                if stride == 0 {
+                    return false;
+                }
+                let (_, ty) = self.body_elem_desc(elem, stride, lane);
+                // An element that frees nothing: its type's hash names no
+                // element glue (`emit_drop_elements_tree`).
+                out.push(NODE_SEQ);
+                out.push(0);
+                out.push(stride);
+                out.push(0);
+                out.push(0);
+                out.push(ty);
+            } else if self.body_string_type(ft) {
+                if !aggregate {
+                    return false;
+                }
+                out.push(NODE_STR);
+            } else if aggregate && self.layouts.node(field.layout).kind == L_PRODUCT {
+                if !self.body_fields_product(field.layout, inout out) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+}
