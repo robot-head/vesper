@@ -30,12 +30,15 @@ mod layered;
 mod literal_typing;
 #[path = "loops/check.rs"]
 mod loop_rules;
+#[path = "check/script_ops.rs"]
+mod script_ops;
 #[path = "check/sugar.rs"]
 mod sugar;
 #[path = "loops/try_option.rs"]
 mod try_option;
 #[path = "check/world_mode.rs"]
 mod world_mode;
+pub use world_mode::AdtTable;
 
 const TRY_OPERAND: &str = "'?' requires Result[T, E], or Option[T] in a function returning Option";
 #[path = "seq/check.rs"]
@@ -45,7 +48,7 @@ mod string_rules;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
-    pub adts: BTreeMap<String, Adt>,
+    pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
     pub effects: BTreeMap<String, EffectDecl>,
     pub types: TypeMap,
@@ -85,9 +88,6 @@ pub struct World {
     /// Second-class trait objects: `dyn` parameters, vtable stubs and the
     /// vtables the program needs (empty without `dyn`; §7.1).
     pub dyn_objects: crate::dyn_trait::DynObjects,
-    /// Memoized ADT expansions of [`World::mode`]. A clone starts empty and
-    /// it never makes two worlds unequal.
-    pub mode_cache: world_mode::ModeCache,
 }
 impl World {
     pub fn collect(module: &Module) -> (Self, Vec<Diagnostic>) {
@@ -300,7 +300,7 @@ impl World {
         })
     }
     /// The mode of `ty` in this world, with `bounds` giving the modes of
-    /// type parameters. ADT expansions are memoized per world
+    /// type parameters. ADT expansions are memoized per declaration snapshot
     /// ([`world_mode`]); the answer is the original algorithm's
     /// ([`world_mode::reference`]).
     pub fn mode(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
@@ -310,11 +310,6 @@ impl World {
     #[doc(hidden)]
     pub fn mode_reference(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
         world_mode::reference(self, ty, bounds)
-    }
-    /// Forgets the memoized modes. Call it after changing `adts` of a world
-    /// that has answered a `mode` query.
-    pub fn clear_mode_cache(&self) {
-        self.mode_cache.clear();
     }
     /// How many ADT expansions the mode memo holds.
     #[doc(hidden)]
@@ -413,7 +408,6 @@ impl World {
 
         let mut diagnostics;
         let mut option_tries;
-        let mut integer_nots: BTreeSet<(usize, usize)>;
         let mut types;
         let mut for_plans;
         let mut iteration = 0usize;
@@ -463,7 +457,9 @@ impl World {
                 view_sources: vec![],
                 result_ranges: Default::default(),
                 total_operands: 0,
-                integer_nots: BTreeSet::new(),
+                script_pipes: None,
+                os_view_params: None,
+                os_view_args: BTreeSet::new(),
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
@@ -473,10 +469,8 @@ impl World {
                 option_tries: tries,
                 types: checked_types,
                 for_sequences: plans,
-                integer_nots: nots,
                 ..
             } = c;
-            integer_nots = nots;
             option_tries = tries;
             types = checked_types.into_map();
             for_plans = plans;
@@ -530,17 +524,6 @@ impl World {
                 return self.check_isolated_item(&desugared_fn);
             }
         }
-        if !integer_nots.is_empty() {
-            // Check the complements `!` on integers means instead.
-            let single = Module {
-                items: vec![Item::Function(Box::new(func_norm.clone()))],
-                ..Module::default()
-            };
-            let rewritten = integer_widths_rules::complement_nots(&single, &integer_nots);
-            if let Some(Item::Function(rewritten_fn)) = rewritten.items.into_iter().next() {
-                return self.check_isolated_item(&rewritten_fn);
-            }
-        }
         let after = func_norm
             .span
             .end
@@ -556,17 +539,6 @@ impl World {
         diagnostics
             .retain(|d| seen.insert((d.code.clone(), d.span.start, d.span.end, d.message.clone())));
         diagnostics
-    }
-
-    /// Convenience wrapper around [`Self::check_isolated_item`] returning `Ok(())`
-    /// when `func` produces zero diagnostics, or `Err(diagnostics)` otherwise.
-    pub fn check_isolated_module_fn(&self, func: &Function) -> Result<(), Vec<Diagnostic>> {
-        let diagnostics = self.check_isolated_item(func);
-        if diagnostics.is_empty() {
-            Ok(())
-        } else {
-            Err(diagnostics)
-        }
     }
 }
 
@@ -790,6 +762,27 @@ pub fn check(module: &Module) -> Checked {
     checked
 }
 
+thread_local! {
+    // These declarations have ordinary Vesper signatures and a separately
+    // linked native definition. Source callers cannot opt into this scope.
+    static NATIVE_IMPORTS: std::cell::RefCell<BTreeSet<String>> = const {
+        std::cell::RefCell::new(BTreeSet::new())
+    };
+}
+
+pub(crate) fn with_native_imports<R>(names: BTreeSet<String>, check: impl FnOnce() -> R) -> R {
+    struct Restore(BTreeSet<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NATIVE_IMPORTS.with(|imports| {
+                imports.replace(std::mem::take(&mut self.0));
+            });
+        }
+    }
+    let _restore = Restore(NATIVE_IMPORTS.with(|imports| imports.replace(names)));
+    check()
+}
+
 /// Whether `t` is a builtin scalar (an integer, float, `bool` or `Unit`),
 /// which every backend passes as one word by value. Two-phase argument
 /// loans (§4.3) let such a value be read from a reserved `inout` place.
@@ -828,14 +821,17 @@ pub(crate) fn check_core(
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
     let module = with_consts.as_ref().unwrap_or(module);
+    let views = script_ops::prepare_views(module);
     let ceilings = sugar::Ceilings::new(&module.sugar_origins);
-    let (mut world, collection_errors) = World::collect(module);
+    let (mut world, collection_errors) =
+        World::collect(views.as_ref().map_or(module, |(view, _)| view));
     let mut resolved;
     let mut diagnostics = vec![];
     let mut iteration = 0;
     let mut option_tries: BTreeSet<(usize, usize)>;
-    let mut integer_nots: BTreeSet<(usize, usize)>;
     let mut for_plans: BTreeMap<(usize, usize), for_sequences::Plan>;
+    let mut script_pipes;
+    let mut os_view_args;
     loop {
         iteration += 1;
         let mut c = Checker {
@@ -882,7 +878,9 @@ pub(crate) fn check_core(
             view_sources: vec![],
             result_ranges: Default::default(),
             total_operands: 0,
-            integer_nots: BTreeSet::new(),
+            script_pipes: Some(BTreeMap::new()),
+            os_view_params: views.as_ref().map(|(_, sites)| sites),
+            os_view_args: BTreeSet::new(),
         };
         c.declarations();
         for f in world.functions.values() {
@@ -903,10 +901,12 @@ pub(crate) fn check_core(
             resolved: trait_calls,
             option_tries: tries,
             for_sequences: plans,
-            integer_nots: nots,
+            script_pipes: pipes,
+            os_view_args: borrowed,
             ..
         } = c;
-        integer_nots = nots;
+        script_pipes = pipes;
+        os_view_args = borrowed;
         option_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
@@ -951,6 +951,25 @@ pub(crate) fn check_core(
             + 1;
         return check_core(&for_sequences::desugar(module, &for_plans, after), traits);
     }
+    if let Some(module) = script_pipes
+        .as_ref()
+        .and_then(|sites| script_ops::lower_pipes(module, sites))
+    {
+        return check_core(&module, traits);
+    }
+    if !os_view_args.is_empty() {
+        let after = world
+            .functions
+            .values()
+            .map(|f| f.span.end)
+            .chain(world.types.keys().map(|k| k.1))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        if let Some(module) = script_ops::lower_view_args(module, &os_view_args, after) {
+            return check_core(&module, traits);
+        }
+    }
     if !option_tries.is_empty() {
         // Check the early exits `?` on `Option` means instead (`try_option`).
         let after = world
@@ -962,13 +981,6 @@ pub(crate) fn check_core(
             .unwrap_or(0)
             + 1;
         return check_core(&try_option::desugar(module, &option_tries, after), traits);
-    }
-    if !integer_nots.is_empty() {
-        // Check the complements `!` on integers means instead.
-        return check_core(
-            &integer_widths_rules::complement_nots(module, &integer_nots),
-            traits,
-        );
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1084,6 +1096,9 @@ struct Checker<'a> {
     traits: Option<&'a dyn TraitCalls>,
     current: String,
     resolved: BTreeMap<(usize, usize), String>,
+    script_pipes: Option<BTreeMap<(usize, usize), String>>,
+    os_view_params: Option<&'a BTreeSet<(usize, usize)>>,
+    os_view_args: BTreeSet<(usize, usize)>,
     /// Loop, function and handler boundaries for `break`/`return`.
     control: Vec<loop_rules::ControlFrame>,
     /// Bindings each enclosing block has shadowed, innermost last.
@@ -1110,9 +1125,6 @@ struct Checker<'a> {
     /// and `*` may be proven in range by range facts
     /// ([`crate::integer_widths`] check rules).
     total_operands: usize,
-    /// Spans of prefix `!` on an integer operand: the bitwise complement,
-    /// rewritten to `~` and checked again.
-    integer_nots: BTreeSet<(usize, usize)>,
 }
 impl Checker<'_> {
     fn error(&mut self, code: &str, msg: impl Into<String>, span: Span) {
@@ -1578,7 +1590,7 @@ impl Checker<'_> {
                 env.bindings.keys().cloned().collect(),
                 body.span.clone(),
             );
-        } else {
+        } else if !NATIVE_IMPORTS.with(|imports| imports.borrow().contains(&f.name)) {
             self.error(
                 "E0103",
                 "a function outside an effect declaration requires a body",
@@ -2215,8 +2227,6 @@ impl Checker<'_> {
                 if op == "~" {
                     self.check_complement(&t, e.span.clone());
                     t
-                } else if op == "!" && self.integer_not(&t, e.span.clone()) {
-                    t
                 } else if op == "!" {
                     self.expect_type(&Type::named("bool"), &t, e.span.clone());
                     Type::named("bool")
@@ -2244,7 +2254,15 @@ impl Checker<'_> {
             ExprKind::Binary(op, l, r) if crate::numeric::is_shift(op) => {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
             }
-            ExprKind::Binary(op, l, r) => {
+            ExprKind::Binary(op, l, r) if crate::numeric::wrapping_operator(op).is_some() => self
+                .wrapping_operands(
+                    op,
+                    [l.as_ref(), r.as_ref()].into_iter(),
+                    env,
+                    e.span.clone(),
+                    expected,
+                ),
+            ExprKind::Binary(op, l, r) => 'binary: {
                 let bit = crate::numeric::is_bit_operator(op);
                 let arithmetic = bit || matches!(op.as_str(), "+" | "-" | "*" | "/" | "%");
                 let goal = if matches!(op.as_str(), "&&" | "||") {
@@ -2261,8 +2279,13 @@ impl Checker<'_> {
                 let left_bounds = self.integer_bounds(l, env);
                 let left_index = Self::loop_index(l, env);
                 let left_operand = self.total_operand_bounds(l, env);
+                let pipe = (op == script_ops::PIPE_OPERATOR && self.script_pipes.is_some())
+                    .then(|| script_ops::pipe_function(self.world, &a))
+                    .flatten();
                 let right_goal = if goal != Type::Infer {
                     goal
+                } else if let Some(pipe) = pipe {
+                    pipe.params[1].ty.clone()
                 } else if float_math_rules::float_literal_tree(l) {
                     // `2.0 * x`: the right operand decides the float kind.
                     Type::Infer
@@ -2293,6 +2316,12 @@ impl Checker<'_> {
                 } else {
                     self.expr_expected(r, env, Usage::Own, &right_goal)
                 };
+                if let (Some(pipe), Some(sites)) = (pipe, &mut self.script_pipes)
+                    && b == pipe.params[1].ty
+                {
+                    sites.insert((e.span.start, e.span.end), pipe.name.clone());
+                    break 'binary pipe.result.clone();
+                }
                 // A float literal left operand takes an f32 right operand's
                 // kind (`2.0 * x`).
                 let a = self.retype_float_literal(l, env, &a, &b);
@@ -3760,6 +3789,9 @@ impl Checker<'_> {
                 self.lent_closures.insert((expr.span.start, expr.span.end));
             }
             let captures_base = self.lent_captures.len();
+            let os_view = self
+                .os_view_params
+                .is_some_and(|sites| sites.contains(&(param.span.start, param.span.end)));
             let mut actual = if !param.projections.is_empty() {
                 if let Some(p) = &place {
                     for path in &param.projections {
@@ -3774,7 +3806,7 @@ impl Checker<'_> {
             } else {
                 if param.pass == Pass::Inout {
                     self.expr(expr, env, usage)
-                } else if crate::strings::is_str_type(&target) {
+                } else if os_view || crate::strings::is_str_type(&target) {
                     // A String argument is coerced to its view below.
                     self.expr(expr, env, usage)
                 } else {
@@ -3870,6 +3902,10 @@ impl Checker<'_> {
                 && crate::strings::is_str_type(&target)
                 && crate::strings::is_string_type(&actual)
             {
+                actual = target.clone();
+            }
+            if os_view && crate::strings::is_text(&actual) {
+                self.os_view_args.insert((expr.span.start, expr.span.end));
                 actual = target.clone();
             }
             infer(&param.ty, &actual, &f.generics, vars);
@@ -4477,6 +4513,17 @@ impl Checker<'_> {
                 );
             }
         }
+        self.wrapping_operands(name, args.iter().map(|arg| &arg.expr), env, span, expected)
+    }
+
+    fn wrapping_operands<'a>(
+        &mut self,
+        spelling: &str,
+        operands: impl Iterator<Item = &'a Expr> + Clone,
+        env: &mut Env,
+        span: Span,
+        expected: &Type,
+    ) -> Type {
         let goal = if crate::numeric::IntegerKind::from_type(expected).is_some()
             && !matches!(expected, Type::IntLiteral(_))
         {
@@ -4486,13 +4533,13 @@ impl Checker<'_> {
         };
         let mut common = goal.clone();
         let mut actual = vec![];
-        for a in args {
+        for operand in operands.clone() {
             let goal = if matches!(common, Type::IntLiteral(_)) {
                 Type::Infer
             } else {
                 common.clone()
             };
-            let t = self.expr_expected(&a.expr, env, Usage::Own, &goal);
+            let t = self.expr_expected(operand, env, Usage::Own, &goal);
             if matches!(common, Type::Infer | Type::IntLiteral(_)) {
                 common = match (&common, &t) {
                     (Type::IntLiteral(x), Type::IntLiteral(y)) => Type::IntLiteral((*x).max(*y)),
@@ -4505,16 +4552,16 @@ impl Checker<'_> {
         if crate::numeric::IntegerKind::from_type(&common).is_none() {
             self.error(
                 "E0200",
-                format!("'{name}' requires integer operands of one kind, found {common}"),
+                format!("'{spelling}' requires integer operands of one kind, found {common}"),
                 span.clone(),
             );
             return Type::Infer;
         }
-        for (a, t) in args.iter().zip(&actual) {
-            self.expect_type(&common, t, a.expr.span.clone());
-            if matches!(t, Type::IntLiteral(_)) {
+        for (operand, ty) in operands.zip(&actual) {
+            self.expect_type(&common, ty, operand.span.clone());
+            if matches!(ty, Type::IntLiteral(_)) {
                 self.types
-                    .insert((a.expr.span.start, a.expr.span.end), common.clone());
+                    .insert((operand.span.start, operand.span.end), common.clone());
             }
         }
         common
@@ -4544,7 +4591,13 @@ impl Checker<'_> {
             ExprKind::Binary(op, a, b) => {
                 let k = kind(a).or_else(|| kind(e))?;
                 let (a, b) = (self.integer_fact(a, env)?, self.integer_fact(b, env)?);
-                integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                if let Some(op) = crate::numeric::wrapping_operator(op)
+                    .and_then(crate::numeric::wrapping_intrinsic)
+                {
+                    k.wrapping(op, a, b)
+                } else {
+                    integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                }
             }
             ExprKind::Call { callee, args, .. } => {
                 let ExprKind::Name(name) = &callee.kind else {
@@ -6401,11 +6454,11 @@ fn ok_tx() -> i64 {
             "expected E0301 with related span, got: {e0301_diags:?}"
         );
         assert!(
-            world.check_isolated_module_fn(&ok_fn).is_ok(),
+            world.check_isolated_item(&ok_fn).is_empty(),
             "expected ok_tx to pass isolated check"
         );
         assert!(
-            world.check_isolated_module_fn(&leak_fn).is_err(),
+            !world.check_isolated_item(&leak_fn).is_empty(),
             "expected leak_tx to fail isolated check"
         );
         // Parent world must remain unmodified.
