@@ -341,6 +341,9 @@ const INST_DATA: u64 = 32;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
 const INST_READ_COPY: u64 = 35;
+// A struct drop slot moved out: its copy, then the slot left empty
+// (`seq_drop_moved`'s `DROP_MOVED_CLEAR`).
+const INST_READ_COPY_MOVED: u64 = 127;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 // Split struct locals (@vesper/codegen-scalar splits.ves, #2924).
@@ -4993,13 +4996,13 @@ impl Body {
                 return false;
             }
             v
-        } else if kind == INST_READ_COPY {
+        } else if kind == INST_READ_COPY || kind == INST_READ_COPY_MOVED {
             let local = w.next();
             let size = w.next();
             let from = self.use_local(inout b, local);
             // The one read of a local whose storage is the result's home
             // (#2654, `aggregates::plan`) yields that storage.
-            if !is_invalid(self.home_pointer(inout b, in m, dest)) {
+            let out = if !is_invalid(self.home_pointer(inout b, in m, dest)) {
                 from
             } else {
                 let to = self.storage(inout b, in m, size);
@@ -5013,7 +5016,30 @@ impl Body {
                     off = wrapping_add(off, widen_u64(WORD_BYTES));
                 }
                 to
+            };
+            if kind == INST_READ_COPY_MOVED {
+                // What the slot owned now belongs to the copy: the slot is
+                // zeroed, unless it was never bound (0).
+                let ptr = self.use_local(inout b, local);
+                let bound = ins_icmp_imm(inout b, cc_ne(), ptr, 0);
+                let clear = create_block(inout b);
+                let done = create_block(inout b);
+                ins_brif0(inout b, bound, clear, done);
+                switch_to_block(inout b, clear);
+                let mut off: u64 = 0;
+                loop {
+                    if off >= size {
+                        break;
+                    }
+                    let zero = ins_iconst(inout b, ty_i64(), 0);
+                    ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(off));
+                    off = wrapping_add(off, widen_u64(WORD_BYTES));
+                }
+                let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                ins_jump(inout b, done, in no_args.as_slice());
+                switch_to_block(inout b, done);
             }
+            out
         } else if kind == INST_FOREIGN {
             let out = self.foreign(inout b, inout m, inout w, in ops);
             if is_invalid(out) {
