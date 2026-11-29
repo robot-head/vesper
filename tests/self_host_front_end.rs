@@ -264,6 +264,18 @@ fn edge_cases_and_typed_errors() {
         let front_end = read_front_end();
         let cases: &[(&str, Expect)] = &[
             (
+                "effect alias PublicRow = [Leaf, Empty, label: E[u8]]; effect alias Empty = []; effect alias Leaf = [Fail[fn(u8) -> u8 eff [E]]]; fn example[r: eff](f: fn(u8) -> u8 eff [Leaf]) eff [PublicRow | r] {}",
+                Expect::Seed,
+            ),
+            (
+                "fn f() { with model First { with model Second { g() }; } let x = with model Third { h() }; x }",
+                Expect::Seed,
+            ),
+            (
+                "fn projected(x: [Wrap[u8] as Convert[bool]]::Output) -> [X as Convert[u8]]::Output { x }",
+                Expect::Seed,
+            ),
+            (
                 "fn f(a: u8, b: u8) -> u8 { a +% b *% 4 -% 1 }",
                 Expect::Seed,
             ),
