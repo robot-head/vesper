@@ -57,13 +57,14 @@ use @vesper/cranelift::{
     linkage_import, linkage_local, module_freestanding, sig_new, sig_param, sig_return,
     sig_param_ext, sig_return_ext, ty_i16, SigId, import_signature, ins_call_indirect, SigRef,
     FuncRef, ins_jump0, ins_trapz, ins_isub, ins_binary_imm, ins_isplit, ins_ishl_imm, ins_ushr_imm,
-    ins_sshr_imm, vals2
+    ins_sshr_imm, vals2, ins_bswap
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::bytes::{seq_fill_elems};
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, runtime_call, seq_move, seq_set_len_if
 };
+use super::wide::{emit_wide_divide};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
     kind_unsigned, narrow_type, operand, planned, temp
@@ -158,6 +159,8 @@ const INST_PLACE: u64 = 116;
 // a small enum's words (`Codegen::exit_to`).
 const INST_EXIT_SRET: u64 = 124;
 const INST_EXIT_WORDS: u64 = 125;
+// `codegen_scalar::body::INST_EXIT_MEMORY` (#2893).
+const INST_EXIT_MEMORY: u64 = 126;
 // An element write that only stores (@vesper/codegen-scalar's `AW_STORE`);
 // a compound one names `CK_ADD`, `CK_SUB` or `CK_MUL`.
 const AW_STORE: u64 = 0;
@@ -223,6 +226,13 @@ const SEQ_TRY_GET_WORDS: u64 = 44;
 const SEQ_CHUNK_TRY_GET_WORDS: u64 = 45;
 // Added to a get or `try_get` form whose read is hoisted in bounds.
 const SEQ_HOISTED: u64 = 100;
+// A fixed-width integer read of a byte sequence (`SeqOp::Wide`,
+// `read_u64_le` and kin): its receiver kind, width and byte order, then
+// its `Option` (a total read) or its raise (a checked one).
+const SEQ_WIDE: u64 = 46;
+// `seq::Wide::int_type`'s widths in bytes below a word.
+const WIDE_HALF: u64 = 2;
+const WIDE_QUARTER: u64 = 4;
 const SEQ_MAKE: Str = "vesper_seq_make";
 // The length a request past the address space saturates to.
 const SATURATED_LEN: i64 = -1;
@@ -445,16 +455,16 @@ const WBIN_UGE: u64 = 16;
 const WBIN_SHL: u64 = 17;
 const WBIN_USHR: u64 = 18;
 const WBIN_SSHR: u64 = 19;
-const WBIN_UDIV: u64 = 20;
-const WBIN_SDIV: u64 = 21;
-const WBIN_UREM: u64 = 22;
+pub const WBIN_UDIV: u64 = 20;
+pub const WBIN_SDIV: u64 = 21;
+pub const WBIN_UREM: u64 = 22;
 const WBIN_SREM: u64 = 23;
 // The 32-bit digits of `wide_div_words` (`Codegen::wide_div_words`): a
 // digit's bits, its base and mask, and the 64-bit word's top bit index.
-const DIGIT_BITS: i64 = 32;
-const DIGIT_BASE: i64 = 4294967296;
-const DIGIT_MASK: i64 = 4294967295;
-const WORD_TOP_BIT: i64 = 63;
+pub const DIGIT_BITS: i64 = 32;
+pub const DIGIT_BASE: i64 = 4294967296;
+pub const DIGIT_MASK: i64 = 4294967295;
+pub const WORD_TOP_BIT: i64 = 63;
 
 const KIND_WIDE_I128: u64 = 11;
 const KIND_WIDE_U128: u64 = 12;
@@ -486,7 +496,7 @@ const ARG_PARAMS: u64 = 3;
 const NO_LOCATION: u64 = 18446744073709551615;
 
 // Numeric constants.
-const WORD_BITS: u64 = 64;
+pub const WORD_BITS: u64 = 64;
 const KIND_U8: u64 = 1;
 const KIND_U16: u64 = 2;
 const KIND_U32: u64 = 3;
@@ -1097,214 +1107,6 @@ fn emit_wide_unary(
         }
     }
     Value { id: invalid() }
-}
-
-// `Codegen::wide_negative`: whether the `I128` `v` is negative.
-fn wide_negative(inout b: Builder, v: Value) -> Value eff [Ffi[Cranelift]] {
-    let lo = ins_isplit(inout b, v);
-    let hi = inst_result(inout b, 1);
-    ins_icmp_imm(inout b, cc_slt(), hi, 0)
-}
-
-// `Codegen::wide_magnitude`: `|v|` of a signed `I128` as an unsigned one.
-fn wide_magnitude(inout b: Builder, v: Value, negative: Value) -> Value eff [Ffi[Cranelift]] {
-    let minus = ins_ineg(inout b, v);
-    ins_select(inout b, negative, minus, v)
-}
-
-// `Codegen::word_divrem`: one-word quotient and remainder, `d != 0`.
-fn word_divrem(inout b: Builder, n: Value, d: Value) -> (Value, Value) eff [Ffi[Cranelift]] {
-    let q = ins_udiv(inout b, n, d);
-    let p = ins_imul(inout b, q, d);
-    let r = ins_isub(inout b, n, p);
-    (q, r)
-}
-
-// `Codegen::shr_complement`: `x >> (64 - s)`, 0 when `s` is 0.
-fn shr_complement(inout b: Builder, x: Value, s: Value) -> Value eff [Ffi[Cranelift]] {
-    let amount = ins_binary_imm(inout b, BinImm::IrsubImm, s, wrapping_i64(WORD_BITS));
-    let shifted = ins_ushr(inout b, x, amount);
-    let neg = ins_ineg(inout b, s);
-    let mask = ins_sshr_imm(inout b, neg, WORD_TOP_BIT);
-    ins_band(inout b, shifted, mask)
-}
-
-// `Codegen::quotient_digit`: one quotient digit of `wide_div_words`.
-fn quotient_digit(
-    inout b: Builder,
-    top: Value,
-    next: Value,
-    vn1: Value,
-    vn0: Value
-) -> Value eff [Ffi[Cranelift]] {
-    let zero = ins_iconst(inout b, ty_i64(), 0);
-    let (q0, r0) = word_divrem(inout b, top, vn1);
-    let mut q = q0;
-    let mut rhat = r0;
-    let mut live = Value { id: invalid() };
-    for _ in 0..2 {
-        let full = ins_icmp_imm(inout b, cc_uge(), q, DIGIT_BASE);
-        let lhs = ins_imul(inout b, q, vn0);
-        let shifted = ins_ishl_imm(inout b, rhat, DIGIT_BITS);
-        let rhs = ins_bor(inout b, shifted, next);
-        let big = ins_icmp(inout b, cc_ugt(), lhs, rhs);
-        let mut step = ins_bor(inout b, full, big);
-        if !is_invalid(live) {
-            step = ins_band(inout b, step, live);
-        }
-        let by = ins_uextend(inout b, ty_i64(), step);
-        q = ins_isub(inout b, q, by);
-        let add = ins_select(inout b, step, vn1, zero);
-        rhat = ins_iadd(inout b, rhat, add);
-        let small = ins_icmp_imm(inout b, cc_ult(), rhat, DIGIT_BASE);
-        live = ins_band(inout b, step, small);
-    }
-    q
-}
-
-// `Codegen::wide_div_words`: the two-word `(u1, u0)` by the one-word `v`
-// when `u1 < v` (Hacker's Delight `divlu`).
-fn wide_div_words(
-    inout b: Builder,
-    u1: Value,
-    u0: Value,
-    v0: Value
-) -> (Value, Value) eff [Ffi[Cranelift]] {
-    let s = ins_clz(inout b, v0);
-    let v = ins_ishl(inout b, v0, s);
-    let vn1 = ins_ushr_imm(inout b, v, DIGIT_BITS);
-    let vn0 = ins_band_imm(inout b, v, DIGIT_MASK);
-    let up = ins_ishl(inout b, u1, s);
-    let down = shr_complement(inout b, u0, s);
-    let un32 = ins_bor(inout b, up, down);
-    let un10 = ins_ishl(inout b, u0, s);
-    let un1 = ins_ushr_imm(inout b, un10, DIGIT_BITS);
-    let un0 = ins_band_imm(inout b, un10, DIGIT_MASK);
-    let q1 = quotient_digit(inout b, un32, un1, vn1, vn0);
-    let high0 = ins_ishl_imm(inout b, un32, DIGIT_BITS);
-    let high = ins_bor(inout b, high0, un1);
-    let qv1 = ins_imul(inout b, q1, v);
-    let un21 = ins_isub(inout b, high, qv1);
-    let q0 = quotient_digit(inout b, un21, un0, vn1, vn0);
-    let low0 = ins_ishl_imm(inout b, un21, DIGIT_BITS);
-    let low = ins_bor(inout b, low0, un0);
-    let qv0 = ins_imul(inout b, q0, v);
-    let r0 = ins_isub(inout b, low, qv0);
-    let r = ins_ushr(inout b, r0, s);
-    let qh = ins_ishl_imm(inout b, q1, DIGIT_BITS);
-    let q = ins_bor(inout b, qh, q0);
-    (q, r)
-}
-
-// `Codegen::wide_udivrem`: the unsigned quotient and remainder of two
-// `I128` values, `d != 0`, by the word algorithm on 64-bit `udiv`.
-fn wide_udivrem(inout b: Builder, n: Value, d: Value) -> (Value, Value) eff [Ffi[Cranelift]] {
-    let nl = ins_isplit(inout b, n);
-    let nh = inst_result(inout b, 1);
-    let dl = ins_isplit(inout b, d);
-    let dh = inst_result(inout b, 1);
-    let one_word = create_block(inout b);
-    let fast = create_block(inout b);
-    let by_word = create_block(inout b);
-    let by_wide = create_block(inout b);
-    let join = create_block(inout b);
-    let q_param = append_block_param(inout b, join, ty_i128());
-    let r_param = append_block_param(inout b, join, ty_i128());
-    let wide_divisor = ins_icmp_imm(inout b, cc_ne(), dh, 0);
-    ins_brif0(inout b, wide_divisor, by_wide, one_word);
-    switch_to_block(inout b, one_word);
-    let wide_dividend = ins_icmp_imm(inout b, cc_ne(), nh, 0);
-    ins_brif0(inout b, wide_dividend, by_word, fast);
-    // Both operands fit in 64 bits: one `udiv`.
-    switch_to_block(inout b, fast);
-    let (fq, fr) = word_divrem(inout b, nl, dl);
-    let fq_wide = ins_uextend(inout b, ty_i128(), fq);
-    let fr_wide = ins_uextend(inout b, ty_i128(), fr);
-    let fast_args = vals2(fq_wide, fr_wide);
-    ins_jump(inout b, join, in fast_args.as_slice());
-    // A one-word divisor: the high word, then the rest by 32-bit digits
-    // below 2^32, else by `wide_div_words`.
-    switch_to_block(inout b, by_word);
-    let (qh, rh) = word_divrem(inout b, nh, dl);
-    let short = create_block(inout b);
-    let long = create_block(inout b);
-    let small = ins_icmp_imm(inout b, cc_ult(), dl, DIGIT_BASE);
-    ins_brif0(inout b, small, short, long);
-    switch_to_block(inout b, short);
-    let digit1 = ins_ushr_imm(inout b, nl, DIGIT_BITS);
-    let top0 = ins_ishl_imm(inout b, rh, DIGIT_BITS);
-    let top = ins_bor(inout b, top0, digit1);
-    let (q1, r1) = word_divrem(inout b, top, dl);
-    let digit0 = ins_band_imm(inout b, nl, DIGIT_MASK);
-    let next0 = ins_ishl_imm(inout b, r1, DIGIT_BITS);
-    let next = ins_bor(inout b, next0, digit0);
-    let (q0, sr) = word_divrem(inout b, next, dl);
-    let ql0 = ins_ishl_imm(inout b, q1, DIGIT_BITS);
-    let ql = ins_bor(inout b, ql0, q0);
-    let sq = ins_iconcat(inout b, ql, qh);
-    let sr_wide = ins_uextend(inout b, ty_i128(), sr);
-    let short_args = vals2(sq, sr_wide);
-    ins_jump(inout b, join, in short_args.as_slice());
-    switch_to_block(inout b, long);
-    let (lql, lr) = wide_div_words(inout b, rh, nl, dl);
-    let lq = ins_iconcat(inout b, lql, qh);
-    let lr_wide = ins_uextend(inout b, ty_i128(), lr);
-    let long_args = vals2(lq, lr_wide);
-    ins_jump(inout b, join, in long_args.as_slice());
-    // A two-word divisor: estimate the one-word quotient from the
-    // normalized divisor's high word (Hacker's Delight 9-5).
-    switch_to_block(inout b, by_wide);
-    let s = ins_clz(inout b, dh);
-    let up = ins_ishl(inout b, dh, s);
-    let down = shr_complement(inout b, dl, s);
-    let v1 = ins_bor(inout b, up, down);
-    let half = ins_ushr_imm(inout b, n, 1);
-    let hl = ins_isplit(inout b, half);
-    let hh = inst_result(inout b, 1);
-    let (wq1, _) = wide_div_words(inout b, hh, hl, v1);
-    let back = ins_binary_imm(inout b, BinImm::IrsubImm, s, WORD_TOP_BIT);
-    let wq0 = ins_ushr(inout b, wq1, back);
-    let nonzero_b = ins_icmp_imm(inout b, cc_ne(), wq0, 0);
-    let nonzero = ins_uextend(inout b, ty_i64(), nonzero_b);
-    let est = ins_isub(inout b, wq0, nonzero);
-    let est_wide = ins_uextend(inout b, ty_i128(), est);
-    let p = ins_imul(inout b, est_wide, d);
-    let r0 = ins_isub(inout b, n, p);
-    let over_b = ins_icmp(inout b, cc_uge(), r0, d);
-    let less = ins_isub(inout b, r0, d);
-    let wr = ins_select(inout b, over_b, less, r0);
-    let over = ins_uextend(inout b, ty_i64(), over_b);
-    let wq = ins_iadd(inout b, est, over);
-    let wq_wide = ins_uextend(inout b, ty_i128(), wq);
-    let wide_args = vals2(wq_wide, wr);
-    ins_jump(inout b, join, in wide_args.as_slice());
-    switch_to_block(inout b, join);
-    (q_param, r_param)
-}
-
-// `Codegen::wide_divide`: `/` or `%` of two `I128` values with a nonzero
-// divisor, truncating toward zero; the remainder has the dividend's sign.
-fn emit_wide_divide(
-    inout b: Builder,
-    wb: u64,
-    lhs: Value,
-    rhs: Value
-) -> Value eff [Ffi[Cranelift]] {
-    if wb == WBIN_UDIV || wb == WBIN_UREM {
-        let (q, r) = wide_udivrem(inout b, lhs, rhs);
-        return if wb == WBIN_UDIV { q } else { r };
-    }
-    let na = wide_negative(inout b, lhs);
-    let nb = wide_negative(inout b, rhs);
-    let ua = wide_magnitude(inout b, lhs, na);
-    let ub = wide_magnitude(inout b, rhs, nb);
-    let (q, r) = wide_udivrem(inout b, ua, ub);
-    if wb == WBIN_SDIV {
-        let negative = ins_bxor(inout b, na, nb);
-        wide_magnitude(inout b, q, negative)
-    } else {
-        wide_magnitude(inout b, r, na)
-    }
 }
 
 fn emit_wide_binary(
@@ -2849,7 +2651,9 @@ impl Body {
             planned
         };
         if form == SEQ_NEW {
-            // `seq_empty_header` in an object: the runtime's header.
+            // `seq_empty_header` in an object: the runtime's header, the
+            // runtime defined first.
+            self.ensure_runtime(inout b, inout m);
             let id = match module_get_data(inout m, in SEQ_EMPTY.as_bytes()) {
                 Option::Some(d) => d,
                 Option::None => return Value { id: invalid() },
@@ -2946,6 +2750,9 @@ impl Body {
             let data = ins_load(inout b, ty_i64(), PLAIN, x, STR_DATA);
             let at = ins_iadd(inout b, data, y);
             return ins_uload8(inout b, ty_i64(), PLAIN, at, 0);
+        }
+        if form == SEQ_WIDE {
+            return self.seq_wide(inout b, inout m, inout w, x, y, dest, hoisted);
         }
         if form == SEQ_LAST || form == SEQ_TRY_GET_WORDS || form == SEQ_CHUNK_TRY_GET_WORDS {
             return self.seq_last(inout b, inout w, x, y, form, hoisted);
@@ -3057,6 +2864,61 @@ impl Body {
             return self.option_close(inout b, inout w, in o, value);
         }
         Value { id: invalid() }
+    }
+
+    // `byte_seq_op`'s fixed-width read (#2653): the view, `seq_fits` of
+    // its width (none when hoisted), the byte address, then the load
+    // through `seq_option` (a total read) or after `seq_guard`.
+    fn seq_wide(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value,
+        dest: u64,
+        hoisted: bool
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let bytes = w.next();
+        let big = w.next() != 0;
+        let total = w.next() != 0;
+        let (handle, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let mut valid = Value { id: invalid() };
+        if !hoisted {
+            let width = ins_iconst(inout b, ty_i64(), wrapping_i64(bytes));
+            let below = ins_icmp(inout b, cc_ule(), y, len);
+            let room = ins_isub(inout b, len, y);
+            let fits = ins_icmp(inout b, cc_ule(), width, room);
+            valid = ins_band(inout b, below, fits);
+        }
+        let addr = self.seq_elem_addr(inout b, handle, start, y, STRIDE_BYTE);
+        if !total {
+            if !hoisted {
+                let index = w.next();
+                let size = w.next();
+                let tag = w.next();
+                if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
+                    return Value { id: invalid() };
+                }
+            }
+            return wide_load(inout b, addr, bytes, big);
+        }
+        let present = if hoisted {
+            ins_iconst(inout b, ty_i8(), 1)
+        } else {
+            valid
+        };
+        let o = self.option_open(inout b, in m, inout w, dest, present);
+        if is_invalid(o.out) {
+            return o.out;
+        }
+        let value = wide_load(inout b, addr, bytes, big);
+        self.option_close(inout b, inout w, in o, value)
     }
 
     // `seq_option` up to the `Some` edge's load (#2654): kept as words,
@@ -3278,6 +3140,11 @@ impl Body {
         let stride = w.next();
         let kind = w.next();
         let local = w.next();
+        // A field receiver's offsets from its root local (#2653).
+        let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..w.next() {
+            steps.push(w.next());
+        }
         self.ensure_runtime(inout b, inout m);
         let len = self.seq_word(inout b, x, HEADER_LEN);
         let next = ins_iadd_imm(inout b, len, 1);
@@ -3291,7 +3158,7 @@ impl Body {
             desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
             source: (x, x, x),
         };
-        self.reserve_then(inout b, inout m, x, next, local, t);
+        self.reserve_then(inout b, inout m, x, next, local, in steps, t);
         ins_iconst(inout b, ty_i64(), 0)
     }
 
@@ -3331,7 +3198,7 @@ impl Body {
             desc: ElemDesc { flags: flags, size_or_ty: ty, stride: wrapping_i64(stride) },
             source: (x, x, x),
         };
-        self.reserve_then(inout b, inout m, x, n, local, t);
+        self.reserve_then(inout b, inout m, x, n, local, in ChunkSeq::new[u64](), t);
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
         ins_iconst(inout b, ty_i64(), 0)
@@ -3368,7 +3235,7 @@ impl Body {
             desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
             source: source,
         };
-        self.reserve_then(inout b, inout m, x, needed, local, t);
+        self.reserve_then(inout b, inout m, x, needed, local, in ChunkSeq::new[u64](), t);
         ins_iconst(inout b, ty_i64(), 0)
     }
 
@@ -3382,6 +3249,7 @@ impl Body {
         x: Value,
         needed: Value,
         local: u64,
+        in steps: ChunkSeq[u64],
         t: Tail
     ) eff [Ffi[Cranelift]] {
         let cap = self.seq_word(inout b, x, HEADER_CAP);
@@ -3401,7 +3269,11 @@ impl Body {
         rargs.push(sv.id);
         rargs.push(needed.id);
         let grown = runtime_call(inout b, inout m, in SEQ_GROW, in rargs.as_slice());
-        self.write_back(inout b, local, grown);
+        if steps.len() == 0 {
+            self.write_back(inout b, local, grown);
+        } else {
+            self.write_back_field(inout b, local, in steps, grown);
+        }
         self.tail(inout b, in m, grown, t);
         ins_jump0(inout b, done);
         switch_to_block(inout b, done);
@@ -3464,6 +3336,27 @@ impl Body {
     fn write_back(inout self, inout b: Builder, l: u64, v: Value) eff [Ffi[Cranelift]] {
         self.def_local(inout b, l, v);
         self.store_local(inout b, l, v);
+        let z = ins_iconst(inout b, ty_i64(), 0);
+    }
+
+    // `seq_write_back` to a field place (`Codegen::expr`'s `Assign` of
+    // the place from the grown handle's variable): the variable read, the
+    // field's address from its root local, the store, the unit result.
+    fn write_back_field(
+        inout self,
+        inout b: Builder,
+        l: u64,
+        in steps: ChunkSeq[u64],
+        v: Value
+    ) eff [Ffi[Cranelift]] {
+        let var = declare_var(inout b, ty_i64());
+        def_var(inout b, var, v);
+        let read = use_var(inout b, var);
+        let mut field = self.use_local(inout b, l);
+        for k in 0..steps.len() {
+            field = ins_iadd_imm(inout b, field, wrapping_i64(at64(in steps, k)));
+        }
+        ins_store(inout b, PLAIN, read, field, 0);
         let z = ins_iconst(inout b, ty_i64(), 0);
     }
 
@@ -3840,13 +3733,18 @@ impl Body {
                     }
                     words = wrapping_add(words, 1);
                 }
+                // The call's results, before the storage adds instructions.
+                let mut results: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                for k in 0..words {
+                    results.push(inst_result(inout b, wrapping_u32(k)).id);
+                }
                 let out = if self.sret != invalid() && has_call(in self.homes, dest) {
                     Value { id: self.sret }
                 } else {
                     self.uninit_storage(inout b, in m, wrapping_mul(words, widen_u64(WORD_BYTES)))
                 };
                 for k in 0..words {
-                    let value = inst_result(inout b, wrapping_u32(k));
+                    let value = Value { id: at32(in results, k) };
                     let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
                     ins_store(inout b, PLAIN, value, out, wrapping_i32(offset));
                 }
@@ -4387,6 +4285,24 @@ impl Body {
             if !self.return_sret(inout b, at64(in ops, 0), size) {
                 return false;
             }
+            let dead = create_block(inout b);
+            switch_to_block(inout b, dead);
+            ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_EXIT_MEMORY {
+            // `exit_to` of a small enum result kept in memory, by a
+            // function that returns its words in registers: the words read
+            // by its shape and returned, then a block nothing reaches.
+            let nw = w.next();
+            let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..nw {
+                if k != 0 {
+                    offsets.push(w.next());
+                }
+            }
+            if self.sret != invalid() || nw != self.result_words {
+                return false;
+            }
+            self.return_shape_words(inout b, x, in offsets);
             let dead = create_block(inout b);
             switch_to_block(inout b, dead);
             ins_iconst(inout b, ty_i64(), 0)
@@ -5200,6 +5116,24 @@ impl Body {
         true
     }
 
+    // A small enum's words read from its storage `from` by its shape
+    // (`Codegen::enum_words`: the tag, then each field word at its
+    // offset), returned.
+    fn return_shape_words(
+        inout self,
+        inout b: Builder,
+        from: Value,
+        in offsets: ChunkSeq[u64]
+    ) eff [Ffi[Cranelift]] {
+        let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        out.push(ins_load(inout b, ty_i64(), mem_trusted(), from, 0).id);
+        for k in 0..offsets.len() {
+            let at = ins_iadd_imm(inout b, from, wrapping_i64(at64(in offsets, k)));
+            out.push(ins_load(inout b, ty_i64(), PLAIN, at, 0).id);
+        }
+        ins_return(inout b, in out.as_slice());
+    }
+
     // `return_words`: the `nw` registers the plan names next, returned.
     fn return_words(inout self, inout b: Builder, inout w: Words, nw: u64) eff [Ffi[Cranelift]] {
         let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -5263,18 +5197,14 @@ impl Body {
                 // (`Codegen::enum_words`), else a word at a time
                 // (`Codegen::return_value`).
                 let from = self.value(i);
-                let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
                 if self.optimize && shape_words == self.result_words {
-                    out.push(ins_load(inout b, ty_i64(), mem_trusted(), from, 0).id);
-                    for k in 0..offsets.len() {
-                        let at = ins_iadd_imm(inout b, from, wrapping_i64(at64(in offsets, k)));
-                        out.push(ins_load(inout b, ty_i64(), PLAIN, at, 0).id);
-                    }
-                } else {
-                    for k in 0..self.result_words {
-                        let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
-                        out.push(ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset)).id);
-                    }
+                    self.return_shape_words(inout b, from, in offsets);
+                    return true;
+                }
+                let mut out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                for k in 0..self.result_words {
+                    let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
+                    out.push(ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset)).id);
                 }
                 ins_return(inout b, in out.as_slice());
                 return true;
@@ -5557,11 +5487,16 @@ pub fn emit_body_words(
     if (runtime & RUNTIME_EMPTY_HEADER) != 0 && jit {
         return DECLINED;
     }
-    // A body that grows one defines the runtime at its first growth when
-    // the request gives the runtime's words (#2653), as the walk does in a
-    // hosted object.
-    if (runtime & RUNTIME_EMPTY_HEADER) != 0 && !jit && !has_runtime(inout m) {
-        return DECLINED;
+    // A body that grows one, or reads the empty header first, defines the
+    // runtime there when the request gives the runtime's words (#2653,
+    // #2909), as the walk does in a hosted object.
+    if (runtime & RUNTIME_EMPTY_HEADER) != 0 && !jit {
+        if module_kind(in m) == module_freestanding() {
+            return DECLINED;
+        }
+        if nruntime == 0 && !has_runtime(inout m) {
+            return DECLINED;
+        }
     }
     if (runtime & RUNTIME_GROWS) != 0 && !jit {
         if module_kind(in m) == module_freestanding() {
@@ -5794,4 +5729,24 @@ fn copy_words(inout b: Builder, from: Value, to: Value, size: u64) eff [Ffi[Cran
         ins_store(inout b, PLAIN, word, to, wrapping_i32(at));
         at = wrapping_add(at, widen_u64(WORD_BYTES));
     }
+}
+
+// A fixed-width read's load: `bytes` bytes at `addr`, byte-swapped when
+// big-endian, then zero-extended to a word.
+fn wide_load(inout b: Builder, addr: Value, bytes: u64, big: bool) -> Value eff [Ffi[Cranelift]] {
+    let ty = if bytes == WIDE_HALF {
+        ty_i16()
+    } else if bytes == WIDE_QUARTER {
+        ty_i32()
+    } else {
+        ty_i64()
+    };
+    let mut v = ins_load(inout b, ty, PLAIN, addr, 0);
+    if big {
+        v = ins_bswap(inout b, v);
+    }
+    if bytes == WIDE_HALF || bytes == WIDE_QUARTER {
+        v = ins_uextend(inout b, ty_i64(), v);
+    }
+    v
 }
