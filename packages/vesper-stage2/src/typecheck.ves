@@ -6,6 +6,7 @@ use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_h
 use self::region_flow::{builtin_region};
 use self::region_signatures::{RegionFault, RegionProblem, has_region, write_region_fault};
 use self::handler_facts::{region_block};
+use @vesper/check-core-typing::ints::{Lit as IntegerLit, fits as integer_fits, int_unsigned};
 use @vesper/check-core-typing::regions::{type_contains_capability};
 use @vesper/check-regions-seqs::regions::{
     box_label, box_type, normalize, watermark_label, watermark_type
@@ -120,6 +121,7 @@ struct Tc {
     region_in_closure_body: bool,
     region_observed: u32,
     region_fault: Option[RegionFault],
+    range_fault: Option[(u64, u64)],
     sequence_view_fault: Option[SequenceViewFault],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
@@ -192,6 +194,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         region_in_closure_body: false,
         region_observed: empty_row,
         region_fault: Option::None,
+        range_fault: Option::None,
         sequence_view_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
@@ -473,11 +476,61 @@ fn ctor_info(inout tc: Tc, cname: u32, dt: u32) -> (u32, u64, Vars) {
     (adt, vi, vars)
 }
 
+fn range_bound_ok(known: Known, ty: u32, p: Pt) -> bool {
+    if p.kind != Pat::Literal
+        || (p.a != Lit::Int && p.a != Lit::WideInt)
+        || (p.n != 0 && p.n != wrapping_add(w(ty), 1))
+    {
+        return false;
+    }
+    let neg = p.a == Lit::Int && wrapping_i64(p.c) < 0;
+    let lo = if neg { wrapping_sub(0, p.b) } else { p.b };
+    let hi = if !neg {
+        p.c
+    } else if lo == 0 {
+        wrapping_sub(0, p.c)
+    } else {
+        wrapping_sub(NONE64, p.c)
+    };
+    integer_fits(known, ty, IntegerLit { neg: neg, mag: lo, hi: hi })
+}
+
+fn correct_pattern_range(inout tc: Tc, in a: Ast, p: Pt, ty: u32) -> bool {
+    let dt = default_type(inout tc.types, ty);
+    if tc.types.kind(dt) == TyKind::Infer {
+        return true;
+    }
+    let known = tc.world.k;
+    let name = tc.types.name(dt);
+    if tc.types.kind(dt) != TyKind::Named || !known.is_integer(name) {
+        return false;
+    }
+    let first = a.pt(p.a);
+    let last = a.pt(p.b);
+    if !range_bound_ok(known, name, first) || !range_bound_ok(known, name, last) {
+        return false;
+    }
+    if first.c == last.c {
+        return first.b <= last.b;
+    }
+    if int_unsigned(known, name) {
+        first.c < last.c
+    } else {
+        wrapping_i64(first.c) < wrapping_i64(last.c)
+    }
+}
+
 fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
     let p = match a.pts.try_get(pid) {
         Option::Some(v) => v,
         Option::None => return,
     };
+    if p.kind == Pat::Range {
+        if tc.range_fault.is_none() && !correct_pattern_range(inout tc, in a, p, ty) {
+            tc.range_fault = Option::Some((p.s0, p.s1));
+        }
+        return;
+    }
     if p.kind == Pat::Bind {
         // The binding's type, for the linearity pass (linear.ves).
         record_span(inout tc, p.s0, p.s1, ty);
@@ -4416,6 +4469,7 @@ fn dummy_tc(k: Known) -> Tc {
         region_in_closure_body: false,
         region_observed: empty_row,
         region_fault: Option::None,
+        range_fault: Option::None,
         sequence_view_fault: Option::None,
         sugar_generic_start: 0,
         sugar_generic_count: 0,
@@ -4477,6 +4531,7 @@ fn rebuild_tc(
         region_in_closure_body: tc_region_in_closure_body,
         region_observed: tc_region_observed,
         region_fault: tc_region_fault,
+        range_fault: tc_range_fault,
         sequence_view_fault: tc_sequence_view_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
@@ -4581,6 +4636,7 @@ fn rebuild_tc(
         region_in_closure_body: tc_region_in_closure_body,
         region_observed: tc_region_observed,
         region_fault: tc_region_fault,
+        range_fault: tc_range_fault,
         sequence_view_fault: tc_sequence_view_fault,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
@@ -4704,7 +4760,10 @@ pub fn typecheck_ast_traits(
         let n_effs = tc.types.effs_len();
         tc.cur_fn = f.name;
         check_fn_with_literal_typing(inout tc, in a, f, n_spans, n_calls, n_pairs);
-        if tc.region_fault.is_some() || tc.sequence_view_fault.is_some() {
+        if tc.region_fault.is_some()
+            || tc.sequence_view_fault.is_some()
+            || tc.range_fault.is_some()
+        {
             // The diagnostic payload was allocated during this function.
             // Keep it until the error is rendered below.
             m = stage2_heap_mark();
@@ -4800,6 +4859,16 @@ pub fn typecheck_ast_traits(
         tmap: ChunkSeq::new[u32](),
         nmap: ChunkSeq::new[u32]()
     };
+    match tc.range_fault {
+        Option::Some((start, end)) => {
+            region_errors.extend(in "E0211 invalid integer range pattern at ".as_bytes());
+            push_decimal(inout region_errors, start);
+            region_errors.extend(in "..".as_bytes());
+            push_decimal(inout region_errors, end);
+            region_errors.extend(in "\n".as_bytes());
+        },
+        Option::None => {},
+    }
     let violation = match tc.region_fault {
         Option::Some(problem) => {
             write_region_fault(

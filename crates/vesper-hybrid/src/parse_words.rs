@@ -453,6 +453,10 @@ impl<'a> Ast<'a> {
                     .collect(),
                 named: r[5] == 1,
             },
+            6 => PatternKind::Range {
+                first: Box::new(self.pat(r[3])),
+                last: Box::new(self.pat(r[4])),
+            },
             other => panic!("vesper-hybrid: pattern kind {other}"),
         };
         let literal_kind = (r[0] == 3 && r[4] != u64::from(NONE)).then(|| self.name(r[4]));
