@@ -344,7 +344,104 @@ pub fn encode(
     Option::Some(output)
 }
 
+// Encode a single varint-length-prefixed message. The payload and complete
+// frame have separate limits so the length prefix cannot exceed the caller's
+// transport budget. Encoding remains within the dynamic subset above.
+pub fn encode_frame(
+    in schema: Slice[Field],
+    in values: Slice[Value],
+    in data: Slice[u8],
+    max_message_bytes: u64,
+    max_frame_bytes: u64,
+    max_fields: u64,
+    max_values: u64
+) -> Option[ChunkSeq[u8]] {
+    let message = match encode(
+        in schema,
+        in values,
+        in data,
+        max_message_bytes,
+        max_fields,
+        max_values
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let length = write_varint(message.len());
+    if length.len() > max_frame_bytes
+        || message.len() > wrapping_sub(max_frame_bytes, length.len())
+    {
+        return Option::None;
+    }
+    let mut frame = ChunkSeq::new[u8]();
+    frame.extend(in length.as_slice());
+    frame.extend(in message.as_slice());
+    Option::Some(frame)
+}
+
 test {
+    fn test_frame_encoding_round_trip_and_limits() -> bool {
+        let mut schema = ChunkSeq::new[Field]();
+        schema.push(Field { number: 1, kind: Kind::Text, repeated: false });
+        let text = "a";
+        let mut values = ChunkSeq::new[Value]();
+        values.push(Value { number: 1, scalar: 0, start: 0, end: 1, is_bytes: true });
+        if encode_frame(in schema.as_slice(), in values.as_slice(), in text.as_bytes(), 3, 3, 1, 1)
+            != Option::None
+        {
+            return false;
+        }
+        if encode_frame(in schema.as_slice(), in values.as_slice(), in text.as_bytes(), 2, 4, 1, 1)
+            != Option::None
+        {
+            return false;
+        }
+        let frame = match encode_frame(
+            in schema.as_slice(),
+            in values.as_slice(),
+            in text.as_bytes(),
+            3,
+            4,
+            1,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let decoded = match decode_frame(in schema.as_slice(), in frame.as_slice(), 0, 3, 1, 1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        match decoded.values.try_get(0) {
+            Option::Some(value) =>
+                decoded.tail_start == frame.len()
+                    && value.is_bytes
+                    && value.end == frame.len()
+                    && value.end == wrapping_add(value.start, 1)
+                    && frame.try_get(value.start) == Option::Some(97),
+            Option::None => false,
+        }
+    }
+
+    fn test_empty_frame_encoding() -> bool {
+        let schema = ChunkSeq::new[Field]();
+        let values = ChunkSeq::new[Value]();
+        let data = ChunkSeq::new[u8]();
+        let frame = match encode_frame(
+            in schema.as_slice(),
+            in values.as_slice(),
+            in data.as_slice(),
+            0,
+            1,
+            0,
+            0
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        frame.len() == 1 && frame.try_get(0) == Option::Some(0)
+    }
+
     fn test_framed_message_preserves_tail_and_absolute_ranges() -> bool {
         let mut schema = ChunkSeq::new[Field]();
         schema.push(Field { number: 1, kind: Kind::Text, repeated: false });
