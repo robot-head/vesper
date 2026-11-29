@@ -956,6 +956,33 @@ fn short_if_else_expressions_stay_on_one_line_like_rustfmt() {
     );
 }
 #[test]
+fn match_patterns_pack_at_the_arm_indent_and_long_bodies_can_wrap() {
+    let out = verify(concat!(
+        "fn classify(in value:Kind)->i64{match value{",
+        "Kind::FirstChoiceHere|Kind::SecondChoiceHere|Kind::ThirdChoiceHere|",
+        "Kind::FourthChoiceHere|Kind::FifthChoiceHere=>1,",
+        "Kind::HighlySpecificFallbackChoiceThatCannotBeShortened=>compute_fallback_value_for_this_case(value),",
+        "_=>0}}"
+    ));
+    assert!(
+        out.contains("Kind::FirstChoiceHere | Kind::SecondChoiceHere"),
+        "{out}"
+    );
+    assert!(out.contains("\n        | Kind::"), "{out}");
+    assert!(
+        out.contains("=>\n            compute_fallback_value_for_this_case(value)"),
+        "{out}"
+    );
+    assert!(out.lines().all(|line| line.len() <= 100), "{out}");
+
+    let commented = verify("fn f(x:Kind)->i64{match x{Kind::A // same arm\n|Kind::B=>1,_=>0}}");
+    assert!(
+        commented.contains("\n        | Kind::B => 1,"),
+        "{commented}"
+    );
+}
+
+#[test]
 fn long_bitwise_or_chains_break_before_each_pipe_like_rustfmt() {
     // A `|` chain too long for its line breaks before each `|`.
     assert_eq!(

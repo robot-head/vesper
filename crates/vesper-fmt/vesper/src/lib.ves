@@ -751,6 +751,8 @@ fn trivia(k: u8) -> bool {
 // ranks it. It is not in `infix_precedence`, since a `|` may also open a
 // closure.
 const PIPE_PRECEDENCE: u8 = 6;
+const ARM_BODY_PRECEDENCE: u8 = 1;
+const OR_PATTERN_PRECEDENCE: u8 = 13;
 
 // Weakest to strongest, matching the parser. A pipe can also open a closure.
 fn infix_precedence(k: u8) -> u8 {
@@ -1125,6 +1127,7 @@ const G_RETURN: u8 = 4;
 const G_HARD: u8 = 5;
 // Only from the sugar layout: a single space that never breaks.
 const G_SPACE: u8 = 6;
+const G_ARM_BODY: u8 = 7;
 const SGAP_NONE: u8 = 255;
 // No closing delimiter: the top-level sequence.
 const NO_END: u8 = 255;
@@ -1159,11 +1162,23 @@ const ATOM_TAGGED: u8 = 8;
 const ATOM_TYPE: u8 = 16;
 const ATOM_ITEM: u8 = 32;
 const ATOM_SAME_LINE: u8 = 64;
+const ATOM_PATTERN: u8 = 128;
 
 fn aflags(in a: Atoms, i: u64) -> u8 {
     match a.flags.try_get(i) {
         Option::Some(f) => f,
         Option::None => 0,
+    }
+}
+
+fn pattern_follows(in at: Atoms, pos: u64) -> bool {
+    let mut i = wrapping_add(pos, 1);
+    loop {
+        let k = akind(in at, i);
+        if k != K_COMMENT && k != K_BLOCK_COMMENT {
+            return aflags(in at, i) & ATOM_PATTERN != 0;
+        }
+        i = wrapping_add(i, 1);
     }
 }
 
@@ -1384,12 +1399,21 @@ fn chain_finish(
     chain = new_chain();
 }
 
-fn nest_continuation(inout d: Doc, lead: u64, content: u64) -> u64 eff [Fail[FmtFail]] {
+fn layout_continuation(
+    inout d: Doc,
+    lead: u64,
+    content: u64,
+    level: u8
+) -> u64 eff [Fail[FmtFail]] {
     if lead == NONE {
         content
     } else {
         let continuation = push_concat2(inout d, lead, content);
-        push_nest(inout d, 4, continuation)
+        if level == OR_PATTERN_PRECEDENCE {
+            push_group(inout d, continuation)
+        } else {
+            push_nest(inout d, 4, continuation)
+        }
     }
 }
 
@@ -1435,7 +1459,7 @@ fn layout_line(
                     NONE,
                     inout d
                 );
-                segments.push(wrapping_u32(nest_continuation(inout d, lead, rhs)));
+                segments.push(wrapping_u32(layout_continuation(inout d, lead, rhs, weakest)));
             }
             lead = w32(in ids, b.offset);
             operand = wrapping_add(b.offset, 1);
@@ -1443,7 +1467,7 @@ fn layout_line(
         }
     }
     let rhs = layout_line(in ids, in breaks, operand, end, child, last, NONE, inout d);
-    segments.push(wrapping_u32(nest_continuation(inout d, lead, rhs)));
+    segments.push(wrapping_u32(layout_continuation(inout d, lead, rhs, weakest)));
     if trail != NONE {
         segments.push(wrapping_u32(trail));
     }
@@ -2403,6 +2427,15 @@ fn sequence(
             // in rustfmt: the list breaks first (`) -> T {`).
             if g == G_RETURN && (previous_params || in_type) {
                 G_SOFT
+            } else if g == G_SOFT
+                && prev == K_FAT_ARROW
+                && in_expr
+                && !is_block
+                && c != K_COMMENT
+                && c != K_BLOCK_COMMENT
+                && aflags(in at, wrapping_sub(pos, 1)) & ATOM_EXPR != 0
+            {
+                G_ARM_BODY
             } else {
                 g
             }
@@ -2412,7 +2445,10 @@ fn sequence(
         // A `|` that follows no operand opens a closure's parameters, and the
         // next `|` closes them: only a bitwise `|` breaks like an operator.
         // The parameters hug their pipes, as in `|x: T| e`.
-        let spacing = if c == K_PIPE && sugar == SGAP_NONE {
+        let or_pattern = c == K_PIPE && sugar == SGAP_NONE && pattern_follows(in at, pos);
+        let spacing = if or_pattern && spacing != G_HARD {
+            G_OPERATOR
+        } else if c == K_PIPE && sugar == SGAP_NONE && !or_pattern {
             let operator = spacing == G_OPERATOR;
             if closure_params {
                 closure_params = false;
@@ -2477,7 +2513,7 @@ fn sequence(
             let lead = push_leaf(inout d, D_SOFT_SPACE);
             breaks.push(LayoutBreak { offset: line.len(), level: 1 });
             line.push(wrapping_u32(lead));
-        } else if spacing == G_EMPTY || spacing == G_OPERATOR {
+        } else if spacing == G_EMPTY || spacing == G_OPERATOR || spacing == G_ARM_BODY {
             let lead = push_leaf(
                 inout d,
                 if spacing == G_EMPTY {
@@ -2488,6 +2524,10 @@ fn sequence(
             );
             let level: u8 = if spacing == G_EMPTY {
                 12
+            } else if spacing == G_ARM_BODY {
+                ARM_BODY_PRECEDENCE
+            } else if or_pattern {
+                OR_PATTERN_PRECEDENCE
             } else if sugar == G_OPERATOR {
                 match at.slevel.try_get(pos) {
                     Option::Some(l) => l,
@@ -2652,8 +2692,10 @@ fn layout_parents(in ev: ChunkSeq[u32], n: u64) -> ChunkSeq[u8] {
             let depth = stack.len();
             if depth > 0 {
                 let parent = u32_at(in stack, wrapping_sub(depth, 1));
-                let flag = if parent == NODE_EXPR || parent == NODE_PATTERN {
+                let flag = if parent == NODE_EXPR {
                     ATOM_EXPR
+                } else if parent == NODE_PATTERN {
+                    ATOM_EXPR | ATOM_PATTERN
                 } else if parent == NODE_TYPE {
                     ATOM_TYPE
                 } else if parent == NODE_ITEM {
@@ -3529,7 +3571,9 @@ fn macro_tokens_in_groups(in src: Slice[u8], in p: P) -> bool {
             if k == K_WHITESPACE || k == K_COMMENT || k == K_BLOCK_COMMENT {
                 continue;
             }
-            let opaque = (opaque_word(in src, tok_start(in p.t, e), tok_end(in p.t, e))
+            let parent = open.try_get(wrapping_sub(open.len(), 1)).unwrap_or(0);
+            let opaque = (parent != NODE_EXPR
+                && opaque_word(in src, tok_start(in p.t, e), tok_end(in p.t, e))
                 && next_significant(in p.t, e) == K_L_BRACE)
                 || (k == K_BANG && (previous == K_UPPER || previous == K_LOWER));
             if opaque && groups == 0 {
@@ -4851,14 +4895,15 @@ pub fn format_recovery(
         recovery_run(in source.as_bytes(), in lim, inout w)
     } with {
         return v => v,
-        raise(e, _) => RecoveryFormat {
-            ok: false,
-            fail: e,
-            output: ChunkSeq::new[u8](),
-            changed: false,
-            edits: ChunkSeq::new[u64](),
-            formatted: 0
-        },
+        raise(e, _) =>
+            RecoveryFormat {
+                ok: false,
+                fail: e,
+                output: ChunkSeq::new[u8](),
+                changed: false,
+                edits: ChunkSeq::new[u64](),
+                formatted: 0
+            },
     }
 }
 

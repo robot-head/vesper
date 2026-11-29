@@ -159,6 +159,7 @@ struct Piece<'a> {
     /// The token's CST parent is an expression or pattern node, where a `{`
     /// right after a type name opens a struct literal or pattern.
     expr: bool,
+    pattern: bool,
     in_type: bool,
     in_item: bool,
     /// The `{` of a tagged sugar call (`sum{ .. }`, `zip{ .. }`), from the
@@ -177,6 +178,7 @@ fn pieces<'a>(source: &'a str, tokens: &[Token]) -> Vec<Piece<'a>> {
             same_line: false,
             sugar_gap: None,
             expr: false,
+            pattern: false,
             in_type: false,
             in_item: false,
             tagged: false,
@@ -478,6 +480,7 @@ fn once(
                     same_line,
                     sugar_gap: None,
                     expr: matches!(parent, Some(parser::EXPR | parser::PATTERN)),
+                    pattern: parent == Some(parser::PATTERN),
                     in_type: parent == Some(parser::TYPE),
                     in_item: parent == Some(parser::ITEM),
                     tagged: false,
@@ -674,14 +677,14 @@ impl Line {
                     &breaks[child_breaks..index],
                     None,
                 )?;
-                segments.push(nest_continuation(document, lead, rhs)?);
+                segments.push(layout_continuation(document, lead, rhs, weakest)?);
             }
             lead = Some(self.docs[offset]);
             operand = offset + 1;
             child_breaks = index + 1;
         }
         let rhs = self.layout(document, operand, end, &breaks[child_breaks..], None)?;
-        segments.push(nest_continuation(document, lead, rhs)?);
+        segments.push(layout_continuation(document, lead, rhs, weakest)?);
         segments.extend(trail);
         let concat = document.push(Doc::Concat(segments))?;
         document.push(Doc::Group(concat))
@@ -771,14 +774,19 @@ impl Chain {
     }
 }
 
-fn nest_continuation(
+fn layout_continuation(
     document: &mut Document<'_>,
     lead: Option<DocId>,
     content: DocId,
+    level: u8,
 ) -> Result<DocId, Error> {
     if let Some(lead) = lead {
         let continuation = document.push(Doc::Concat(vec![lead, content]))?;
-        document.push(Doc::Nest(4, continuation))
+        if level == OR_PATTERN_PRECEDENCE {
+            document.push(Doc::Group(continuation))
+        } else {
+            document.push(Doc::Nest(4, continuation))
+        }
     } else {
         Ok(content)
     }
@@ -806,6 +814,8 @@ fn is_binary_operator(kind: K) -> bool {
 /// ranks it. It is not in `infix_precedence`, since a `|` may also open a
 /// closure.
 const PIPE_PRECEDENCE: u8 = 6;
+const ARM_BODY_PRECEDENCE: u8 = 1;
+const OR_PATTERN_PRECEDENCE: u8 = 13;
 fn infix_precedence(kind: K) -> Option<u8> {
     Some(match kind {
         K::Or => 2,
@@ -1495,14 +1505,33 @@ fn sequence<'a>(
         // rustfmt: the list breaks first (`) -> T {`).
         let spacing = match spacing {
             Gap::Return if previous_params || current.in_type => Gap::Soft,
+            Gap::Soft
+                if current.expr
+                    && !is_block
+                    && current.sugar_gap.is_none()
+                    && !matches!(current.kind, K::Comment | K::BlockComment)
+                    && previous.is_some_and(|p| p.kind == K::FatArrow && p.expr) =>
+            {
+                Gap::Operator(ARM_BODY_PRECEDENCE)
+            }
             spacing => spacing,
         };
         // A `|` that follows no operand opens a closure's parameters, and the
         // next `|` closes them: only a bitwise `|` breaks like an operator.
         // The parameters hug their pipes, as in `|x: T| e`.
         let spacing = if current.kind == K::Pipe && current.sugar_gap.is_none() {
+            let or_pattern = atoms[*pos + 1..]
+                .iter()
+                .find(|a| !a.kind.trivia())
+                .is_some_and(|a| a.pattern);
             let operator = matches!(spacing, Gap::Operator(_));
-            if closure_params {
+            if or_pattern {
+                if matches!(spacing, Gap::Hard) {
+                    spacing
+                } else {
+                    Gap::Operator(OR_PATTERN_PRECEDENCE)
+                }
+            } else if closure_params {
                 closure_params = false;
                 closure_open = false;
                 // A line comment keeps its line break, and the two pipes of

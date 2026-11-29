@@ -55,6 +55,9 @@ fn macro_tokens_in_groups(syntax: &SyntaxNode) -> bool {
     while let Some(token) = tokens.next() {
         let kind = token.kind().0;
         let opaque = (super::opaque_word(token.text())
+            && token
+                .parent()
+                .is_none_or(|node| node.kind() != parser::EXPR)
             && tokens
                 .peek()
                 .is_some_and(|t| t.kind().0 == K::LBrace as u16))
