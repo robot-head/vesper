@@ -952,8 +952,7 @@ fn wasm_build_matches_the_rust_pass() {
             };
             if matches!(
                 relative.as_str(),
-                "tests/fixtures/integer_widths/kinds.ves"
-                    | "tests/fixtures/lockstep/accept_continuation_alias.ves"
+                "tests/fixtures/lockstep/accept_continuation_alias.ves"
                     | "tests/fixtures/self_host_check/empty_constructor.ves"
             ) {
                 let stats = String::from_utf8_lossy(&v.output.stderr);
