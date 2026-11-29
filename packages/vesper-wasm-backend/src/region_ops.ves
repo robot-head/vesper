@@ -1,0 +1,217 @@
+// Scalar region slots live on a free list separate from the ordinary Wasm
+// heap. Each slot has the address of its owning handler's region state.
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{u32_at, w};
+use self::err::{WErr, werr_syms, K_NOT_PORTED};
+use self::lower::{L};
+use self::plan::{prefixed_key};
+
+const NONE32: u32 = 4294967295;
+const FRAME_STATE: u64 = 8;
+const STATE_LIMIT: u64 = 0;
+const STATE_USED: u64 = 8;
+const STATE_HEAD: u64 = 16;
+const STATE_TAIL: u64 = 24;
+pub const REGION_STATE_BYTES: u64 = 32;
+
+const SLOT_OWNER: u64 = 0;
+const SLOT_VALUE: u64 = 8;
+const SLOT_NEXT: u64 = 16;
+const SLOT_BYTES: u64 = 24;
+const SCALAR_PAYLOAD_BYTES: u64 = 8;
+const UNSUPPORTED_PAYLOAD_SITE: u64 = 641;
+
+const OP_UNREACHABLE: u8 = 0;
+const OP_IF: u8 = 4;
+const OP_ELSE: u8 = 5;
+const OP_END: u8 = 11;
+const OP_I64_EQZ: u8 = 80;
+const OP_I64_NE: u8 = 82;
+const OP_I64_GT_U: u8 = 86;
+const OP_I64_ADD: u8 = 124;
+
+impl L {
+    fn region_word(in self, ty: u32) -> bool {
+        let k = self.ctx.known;
+        let node = self.ctx.types.node(ty);
+        if node.kind == TyKind::Tuple {
+            return node.n == 0;
+        }
+        if node.kind != TyKind::Named || node.n != 0 {
+            return false;
+        }
+        let n = node.name;
+        n == k.u8_
+            || n == k.u16_
+            || n == k.u32_
+            || n == k.u64_
+            || n == k.usize_
+            || n == k.i8_
+            || n == k.i16_
+            || n == k.i32_
+            || n == k.i64_
+            || n == k.isize_
+            || n == k.f32_
+            || n == k.f64_
+            || n == k.bool_
+            || n == k.unit
+    }
+
+    fn trap_if(inout self) {
+        self.cur_fn.code.open(OP_IF);
+        self.cur_fn.code.op(OP_UNREACHABLE);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    pub fn open_region(inout self, frame: u32, offset: u64, bytes: u64) {
+        let state = self.local();
+        let zero = self.local();
+        let limit = self.local();
+        self.cur_fn.code.get(frame);
+        self.cur_fn.code.u64_const(offset);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(state);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.set(zero);
+        self.cur_fn.code.u64_const(bytes);
+        self.cur_fn.code.set(limit);
+        self.store(frame, FRAME_STATE, state);
+        self.store(state, STATE_LIMIT, limit);
+        self.store(state, STATE_USED, zero);
+        self.store(state, STATE_HEAD, zero);
+        self.store(state, STATE_TAIL, zero);
+    }
+
+    pub fn close_region(inout self, frame: u32) {
+        let state = self.local();
+        let head = self.local();
+        let tail = self.local();
+        let previous_free = self.local();
+        let zero = self.local();
+        self.load(frame, FRAME_STATE);
+        self.cur_fn.code.set(state);
+        self.load(state, STATE_HEAD);
+        self.cur_fn.code.tee(head);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.open(OP_IF);
+        self.load(state, STATE_TAIL);
+        self.cur_fn.code.set(tail);
+        self.cur_fn.code.global_get(self.region_free);
+        self.cur_fn.code.set(previous_free);
+        self.store(tail, SLOT_NEXT, previous_free);
+        self.cur_fn.code.get(head);
+        self.cur_fn.code.global_set(self.region_free);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.set(zero);
+        self.store(frame, FRAME_STATE, zero);
+    }
+
+    fn make_region_box(inout self, state: u32, value: u32) -> u32 {
+        let used = self.local();
+        self.load(state, STATE_USED);
+        self.cur_fn.code.u64_const(SCALAR_PAYLOAD_BYTES);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.tee(used);
+        self.load(state, STATE_LIMIT);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.trap_if();
+        self.store(state, STATE_USED, used);
+
+        let slot = self.local();
+        self.cur_fn.code.global_get(self.region_free);
+        self.cur_fn.code.tee(slot);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.open(OP_IF);
+        let fresh = self.alloc_block(SLOT_BYTES);
+        self.cur_fn.code.get(fresh);
+        self.cur_fn.code.set(slot);
+        self.cur_fn.code.op(OP_ELSE);
+        self.load(slot, SLOT_NEXT);
+        self.cur_fn.code.global_set(self.region_free);
+        self.cur_fn.code.op(OP_END);
+
+        let previous_head = self.local();
+        self.load(state, STATE_HEAD);
+        self.cur_fn.code.tee(previous_head);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.open(OP_IF);
+        self.store(state, STATE_TAIL, slot);
+        self.cur_fn.code.op(OP_END);
+        self.store(slot, SLOT_OWNER, state);
+        self.store(slot, SLOT_VALUE, value);
+        self.store(slot, SLOT_NEXT, previous_head);
+        self.store(state, STATE_HEAD, slot);
+        slot
+    }
+
+    pub fn region_operation(
+        inout self,
+        op: u32,
+        label: u32,
+        result_type: u32,
+        in args: ChunkSeq[u32]
+    ) -> Option[u32] eff [Fail[WErr]] {
+        if self.region_free == NONE32 || label == NONE32 {
+            return Option::None;
+        }
+        let boxing = self.ctx.names.spells(op, in "box".as_bytes()) && args.len() == 1;
+        let reading = self.ctx.names.spells(op, in "get".as_bytes()) && args.len() == 1;
+        let writing = self.ctx.names.spells(op, in "set".as_bytes()) && args.len() == 2;
+        let usage = self.ctx.names.spells(op, in "used".as_bytes()) && args.len() == 0;
+        if !boxing && !reading && !writing && !usage {
+            return Option::None;
+        }
+        let key = prefixed_key(inout self.ctx, true, label);
+        let evidence = self.env_global(key);
+        if evidence == NONE32 {
+            return Option::None;
+        }
+        let payload = if boxing {
+            self.ctx.types.arg(result_type, 1)
+        } else {
+            result_type
+        };
+        if (boxing || reading) && !self.region_word(payload) {
+            Fail::raise(werr_syms(
+                K_NOT_PORTED,
+                0,
+                UNSUPPORTED_PAYLOAD_SITE,
+                self.cur_fn.inst.key,
+                op
+            ));
+        }
+        let frame = self.local();
+        let state = self.local();
+        self.cur_fn.code.global_get(evidence);
+        self.cur_fn.code.tee(frame);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.trap_if();
+        self.load(frame, FRAME_STATE);
+        self.cur_fn.code.tee(state);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.trap_if();
+        if boxing {
+            return Option::Some(self.make_region_box(state, u32_at(in args, 0)));
+        }
+        let out = self.local();
+        if reading || writing {
+            let slot = u32_at(in args, 0);
+            self.load(slot, SLOT_OWNER);
+            self.cur_fn.code.get(state);
+            self.cur_fn.code.op(OP_I64_NE);
+            self.trap_if();
+            if writing {
+                self.store(slot, SLOT_VALUE, u32_at(in args, 1));
+                self.cur_fn.code.i64_const(0);
+            } else {
+                self.load(slot, SLOT_VALUE);
+            }
+        } else {
+            self.load(state, STATE_USED);
+        }
+        self.cur_fn.code.set(out);
+        Option::Some(out)
+    }
+}

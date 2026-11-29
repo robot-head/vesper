@@ -456,6 +456,49 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_dereferences_scalar_region_boxes() {
+    with_large_stack(|| {
+        let dir = fresh("region-deref");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn read(b: RegionBox[r, u64]) -> u64 eff [r: Region] { *b }
+fn main() -> u64 {
+    region r(cap = 8) {
+        let outer = r.box(0u64);
+        r.set(outer, 20u64);
+        if r.used() == 8 {
+            region r(cap = 8) {
+                let inner = r.box(22u64);
+                *outer +% read(in inner)
+            }
+        } else { 0 }
+    }
+}"#;
+        let component = build(&compiler, &dir, "region-deref-shadowing", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let overflow = build(
+            &compiler,
+            &dir,
+            "region-capacity",
+            "fn main() -> u64 { region r(cap = 7) { let boxed = r.box(42u64); *boxed } }",
+        )
+        .unwrap();
+        assert!(support::run(&overflow, &support::Ctx::default()).is_err());
+        let error = build(
+            &compiler,
+            &dir,
+            "non-box-dereference",
+            "fn main() -> u64 { *42 }",
+        )
+        .unwrap_err();
+        assert!(error.contains("E0798"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_resolves_named_array_type_lengths() {
     with_large_stack(|| {
         let dir = fresh("symbolic-array-lengths");
