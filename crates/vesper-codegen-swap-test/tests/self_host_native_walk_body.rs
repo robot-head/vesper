@@ -2643,12 +2643,11 @@ fn vesper_struct_field_reads_and_writes_match() {
 const MIN_FIELD_BODIES: u64 = 20;
 
 /// Struct fields of locals (#2895): fields of struct locals read by value
-/// and assigned, scalar, nested and whole-struct. On the optimize path a
-/// local the walk splits into word variables (`aggregates::split_locals`:
-/// `split_sum`, `kept`) or builds in place (`swap_halves`) keeps its graph
-/// on the walk, so those emit from Vesper only unoptimized; `wide`'s local
-/// is too wide to split and stays in memory at both settings. A loop
-/// keeps each callee a call.
+/// and assigned, scalar, nested and whole-struct. On the optimize path
+/// `split_sum`, `kept` and `swap_halves` build a constructor in its
+/// parent's storage (`NESTED_SOURCE` covers those homes, `SPLIT_SOURCE`
+/// split locals); `wide`'s local is too wide to split and stays in memory
+/// at both settings. A loop keeps each callee a call.
 const LOCAL_FIELDS_SOURCE: &str = "
 copy struct Pair {
     lo: u64,
@@ -2801,10 +2800,288 @@ fn vesper_struct_local_fields_match() {
     });
 }
 
-/// `LOCAL_FIELDS_SOURCE`'s `total`, `s_touch`, `make_wide` and `wide` at
-/// both optimizer settings and `split_sum`, `kept`, `swap_halves` and
-/// `main` unoptimized, each compiled for its object and its run.
-const MIN_LOCAL_FIELD_BODIES: u64 = 24;
+/// `LOCAL_FIELDS_SOURCE`'s eight functions at both optimizer settings,
+/// each compiled for its object and its run.
+const MIN_LOCAL_FIELD_BODIES: u64 = 32;
+
+/// Struct locals the optimize path splits into word variables (#2924,
+/// `aggregates::split_locals`): scalar fields read and assigned, struct
+/// fields and whole structs assigned (loaded from a copy), a split local
+/// bound to another (`split_copy`), whole reads passed to a call (fresh
+/// storage) and narrow, `bool`, `f32` and `f64` words. A loop keeps each
+/// callee a call and makes splitting the cheaper choice.
+const SPLIT_SOURCE: &str = "
+copy struct Pair {
+    lo: u64,
+    hi: u64,
+}
+copy struct Box2 {
+    a: Pair,
+    b: Pair,
+    k: u64,
+}
+copy struct Mix {
+    tag: u8,
+    on: bool,
+    w: f64,
+    h: f32,
+    n: i32,
+}
+fn make_pair(x: u64) -> Pair {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    Pair { lo: x, hi: wrapping_add(x, 1) }
+}
+fn make_mix(x: u8) -> Mix {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    Mix { tag: x, on: false, w: 0.5, h: 1.5, n: 3 }
+}
+fn total(t: Box2) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(t.a.lo, wrapping_add(t.b.hi, t.k))
+}
+fn sum_fields(b: Box2) -> u64 {
+    let mut t = b;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.a.lo = wrapping_add(t.a.lo, i);
+        t.k = wrapping_add(t.k, t.b.hi);
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(t.a.lo, t.k)
+}
+fn copy_split(b: Box2) -> u64 {
+    let mut t = b;
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.k = wrapping_add(t.k, t.a.hi);
+        let u = t;
+        s = wrapping_add(s, wrapping_add(u.k, u.b.lo));
+        i = wrapping_add(i, 1);
+    }
+    s
+}
+fn whole_writes(b: Box2) -> u64 {
+    let mut t = b;
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        t.a = make_pair(i);
+        t.b = t.a;
+        s = wrapping_add(s, wrapping_add(t.a.lo, t.b.hi));
+        t = b;
+        t.k = s;
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(s, total(t))
+}
+fn mixed(x: u8) -> u64 {
+    let mut m = make_mix(x);
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        m.tag = 200;
+        m.on = !m.on;
+        m.w = m.w + 1.5;
+        m.h = m.h * 2.0;
+        m.n = -7;
+        if m.on && m.w > 1.0 && m.h > 2.0 {
+            s = wrapping_add(s, widen_u64(m.tag));
+        }
+        i = wrapping_add(i, 1);
+    }
+    s
+}
+fn main() -> i64 {
+    let x = Box2 { a: Pair { lo: 1, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 };
+    let a = sum_fields(x);
+    let b = copy_split(x);
+    let c = whole_writes(x);
+    let d = mixed(5);
+    wrapping_i64(a ^ b ^ c ^ d)
+}
+";
+
+#[test]
+fn vesper_split_struct_locals_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SPLIT_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the split locals program does not build: {e}");
+        }
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("split_struct_locals", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "split struct locals: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // A cross build compiles each setting once (no run).
+        let min_emitted = if cross() {
+            MIN_SPLIT_BODIES / 2
+        } else {
+            MIN_SPLIT_BODIES
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} split local bodies came from Vesper (expected >= {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `SPLIT_SOURCE`'s bodies from Vesper, each compiled for its object and
+/// its run: `make_pair`, `make_mix`, `total`, `sum_fields`, `copy_split`
+/// and `main` (whose constructors build in their parents) at both
+/// optimizer settings, and `whole_writes` and `mixed` (which split their
+/// locals) optimized.
+const MIN_SPLIT_BODIES: u64 = 28;
+
+/// Constructors built in a field of a later constructor (#2924,
+/// `aggregates::plan`'s `Home::Field`): in the result buffer, in a parent
+/// bound to a local (whose storage is a stack slot made when its first
+/// field resolves), a call's result written straight into a field, an
+/// enum payload past its tag and an `f32` field's word zeroed.
+const NESTED_SOURCE: &str = "
+copy struct Pair {
+    lo: u64,
+    hi: u64,
+}
+copy struct Box2 {
+    a: Pair,
+    b: Pair,
+    k: u64,
+}
+copy struct Mix {
+    h: f32,
+    n: u64,
+}
+copy struct Wrap {
+    m: Mix,
+    p: Pair,
+}
+fn make_pair(x: u64) -> Pair {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    Pair { lo: x, hi: wrapping_add(x, 1) }
+}
+fn total(t: Box2) -> u64 {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(t.a.lo, wrapping_add(t.b.hi, t.k))
+}
+fn nest(x: u64) -> Box2 {
+    Box2 { a: Pair { lo: x, hi: 2 }, b: make_pair(x), k: 7 }
+}
+fn nest_local(x: u64) -> u64 {
+    let t = Box2 { a: make_pair(x), b: Pair { lo: 3, hi: x }, k: 1 };
+    wrapping_add(total(t), t.k)
+}
+fn wrap(x: u64) -> Wrap {
+    Wrap { m: Mix { h: 1.5, n: x }, p: Pair { lo: x, hi: x } }
+}
+fn some_pair(x: u64) -> Option[Pair] {
+    if x > 3 {
+        return Option::None;
+    }
+    Option::Some(Pair { lo: x, hi: 9 })
+}
+fn main() -> i64 {
+    let a = total(nest(4));
+    let b = nest_local(5);
+    let w = wrap(6);
+    let c = match some_pair(2) {
+        Option::Some(p) => wrapping_add(p.lo, p.hi),
+        Option::None => 0,
+    };
+    let d = total(Box2 { a: Pair { lo: 1, hi: 2 }, b: Pair { lo: 3, hi: 4 }, k: 5 });
+    wrapping_i64(a ^ b ^ c ^ d ^ w.p.hi ^ w.m.n)
+}
+";
+
+#[test]
+fn vesper_nested_constructors_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(NESTED_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the nested constructors program does not build: {e}");
+        }
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("nested_constructors", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "nested constructors: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_NESTED_BODIES / 2
+        } else {
+            MIN_NESTED_BODIES
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} nested constructor bodies came from Vesper (expected >= {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `NESTED_SOURCE`'s bodies from Vesper, each compiled for its object and
+/// its run: every function unoptimized, and all but `main` (whose `Some(p)`
+/// arm destructures into a split local) optimized, `make_pair` inlined
+/// into `nest` and `nest_local` through a block parameter built in its
+/// field.
+const MIN_NESTED_BODIES: u64 = 24;
 
 /// `inout` scalar parameters (#2563): each is loaded at entry, read through
 /// its address and stored through it at every definition, with a loop, a
@@ -4131,6 +4408,90 @@ fn vesper_seq_drop_slots_match() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_SEQ_DROPS_EMITTED: u64 = 22;
 
+/// Early returns from a body with sequence drop slots (#2909, the hybrid
+/// codegen_control module's `build_vtable_data`): each `return` frees
+/// every slot still holding a sequence (`exit_to`'s `seq_drop_exit`)
+/// before it returns, and a slot moved out by the `return` is empty.
+const EXIT_DROPS: &str = "
+fn fresh(n: u64) -> ChunkSeq[u64] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s
+}
+fn early(n: u64) -> u64 {
+    let s = fresh(n);
+    if n > 5 {
+        return s.len();
+    }
+    wrapping_add(s.len(), 1)
+}
+fn early_seq(n: u64) -> ChunkSeq[u64] {
+    let s = fresh(n);
+    let t = fresh(wrapping_add(n, 1));
+    if n > 5 {
+        return s;
+    }
+    t
+}
+fn early_none(n: u64) -> Option[u64] {
+    let s = fresh(n);
+    if n > 5 {
+        return Option::None;
+    }
+    Option::Some(s.len())
+}
+fn main() -> i64 {
+    let a = early_seq(7);
+    let b = early_seq(2);
+    let c = match early_none(3) {
+        Option::Some(v) => v,
+        Option::None => 9,
+    };
+    let d = match early_none(8) {
+        Option::Some(v) => v,
+        Option::None => 11,
+    };
+    wrapping_i64(early(2) ^ early(9) ^ a.len() ^ b.len() ^ c ^ d)
+}
+";
+
+#[test]
+fn vesper_exit_drops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(EXIT_DROPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("exit_drops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "exit_drops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_EXIT_DROPS_EMITTED / 2
+        } else {
+            MIN_EXIT_DROPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} early-return drop functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `EXIT_DROPS`' functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_EXIT_DROPS_EMITTED: u64 = 14;
+
 /// `sink` sequence parameters as drop slots (#2909, the hybrid doc
 /// module's `divergent`): the parameter's variable is the slot, freed at
 /// each return unless a move out left it empty.
@@ -5357,7 +5718,9 @@ const MIN_WIDE_READS_EMITTED: u64 = 16;
 /// `sum_on`), each passed the address of its place (`Codegen::address`).
 /// A struct with a sequence field lent through a wrapper the inliner
 /// folds away (`bag_wrap`, whose read of `b` is left dead), and lent
-/// beside a slice `in` argument (`bag_add_on`).
+/// beside a slice `in` argument (`bag_add_on`). An `inout` slice's
+/// element stores (`put_first`'s `set`, `put_at`'s and `put_both`'s
+/// `try_set`) through its view.
 const INOUT_LENDS: &str = "
 copy struct Cursor {
     at: u64,
@@ -5388,6 +5751,14 @@ fn local_bump(n: u64) -> u64 {
 fn put_first(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
     xs.set(0, v);
 }
+fn put_at(inout w: Slice[u8], i: u64, v: u8) -> bool {
+    w.try_set(i, v)
+}
+fn put_both(inout w: Slice[u8], v: u8) -> u64 {
+    let a = if put_at(inout w, 0, v) { 1 } else { 0 };
+    let b = if w.try_set(9, v) { 2 } else { 0 };
+    wrapping_add(a, b)
+}
 fn fill_on(inout xs: Slice[u64], v: u64) eff [Fail[RuntimeError]] {
     put_first(inout xs, v);
 }
@@ -5406,6 +5777,11 @@ fn lent(n: u64) -> u64 eff [Fail[RuntimeError]] {
     v.push(5);
     v.push(n);
     fill_on(inout v.as_slice_mut(), 9);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(1);
+    bytes.push(2);
+    let put = put_both(inout bytes.as_slice_mut(), 7);
+    v.push(put);
     sum_on(inout v.as_slice_mut())
 }
 struct Bag {
@@ -5459,10 +5835,10 @@ fn vesper_inout_lends_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        // bump, bump_twice, outer_bump, local_bump, fill_on, sum_on,
-        // bag_count, bag_wrap, bag_add and bag_add_on, at least once in
-        // each build.
-        let min_emitted = if cross() { 10 } else { 20 };
+        // bump, bump_twice, outer_bump, local_bump, put_first, fill_on,
+        // sum_on, put_at, put_both, bag_count, bag_wrap, bag_add and
+        // bag_add_on, at least once in each build.
+        let min_emitted = if cross() { 13 } else { 26 };
         assert!(
             emitted >= min_emitted,
             "only {emitted} inout-lend functions came from Vesper (expected {min_emitted})"
