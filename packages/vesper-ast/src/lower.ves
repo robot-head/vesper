@@ -29,7 +29,8 @@ use self::{
     TypeAliasNode, AdtNode, FnNode, EffectDeclNode, ImplNode, TraitNode, AssocDeclNode,
     TraitRefNode, WhereNode, AssocBindNode, ConfNode, ItemNode, ModelUseNode, BoundNode, UseNode,
     UseNameNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, type_name, LIT_BYTE_STRING,
-    LIT_INT
+    LIT_INT, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL,
+    FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE
 };
 use self::text::{parse_float, parse_f32, decode_string};
 use self::effect_aliases::{expand_effect_aliases};
@@ -2387,21 +2388,20 @@ fn array_length(inout l: L) -> u64 {
     if ok && v <= max_array_length() { v } else { 0 }
 }
 
-// The scalar elements of a value of type `t`, through nested tuples.
 fn unexpanded_array(inout l: L, element: u32, length: u32) -> u32 {
     let m = mark(in l);
     push(inout l, element);
     push(inout l, length);
     let args = list_from(inout l, m);
     let marker = l.ast.names.intern(in ARRAY_LENGTH_MARKER).id();
-    mkt(inout l, 1, marker, args, 0, 0)
+    mkt(inout l, TYPE_NAMED, marker, args, 0, 0)
 }
 
 fn lower_array_type(inout l: L, element: u32) -> u32 {
     if at_path_root(in l) || at(in l, k_lower()) || at(in l, k_upper()) {
         let (name, _) = qualified_path(inout l);
         expect(inout l, k_r_bracket());
-        let length = mkt(inout l, 1, name, 0, 0, 0);
+        let length = mkt(inout l, TYPE_NAMED, name, 0, 0, 0);
         return unexpanded_array(inout l, element, length);
     }
     let mut n = array_length(inout l);
@@ -2411,7 +2411,7 @@ fn lower_array_type(inout l: L, element: u32) -> u32 {
             Option::Some(marker) => {
                 if has_symbolic_array(in l.ast, element, marker.id()) {
                     let literal = lit(inout l, LIT_INT, false, n);
-                    let length = mkt(inout l, 6, literal, 0, 0, 0);
+                    let length = mkt(inout l, TYPE_INT_LITERAL, literal, 0, 0, 0);
                     return unexpanded_array(inout l, element, length);
                 }
             },
@@ -2426,20 +2426,24 @@ fn lower_array_type(inout l: L, element: u32) -> u32 {
         push(inout l, element);
     }
     let args = list_from(inout l, m);
-    mkt(inout l, 2, args, 0, 0, 0)
+    mkt(inout l, TYPE_TUPLE, args, 0, 0, 0)
 }
 
 fn has_symbolic_array(in a: Ast, t: u32, marker: u32) -> bool {
     let node = type_at(in a, t);
-    if node.kind == 1 {
+    if node.kind == TYPE_NAMED {
         return node.a == marker || types_have_symbolic_array(in a, node.b, marker);
     }
-    if node.kind == 2 {
+    if node.kind == TYPE_TUPLE {
         return types_have_symbolic_array(in a, node.a, marker);
     }
-    if node.kind == 3 {
-        for i in 0..(list_len(in a, node.a) / 2) {
-            let child = list_at(in a, node.a, wrapping_add(wrapping_mul(i, 2), 1));
+    if node.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in a, node.a) / FUNCTION_PARAM_WORDS) {
+            let child = list_at(
+                in a,
+                node.a,
+                wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE)
+            );
             if has_symbolic_array(in a, child, marker) {
                 return true;
             }
@@ -2447,7 +2451,7 @@ fn has_symbolic_array(in a: Ast, t: u32, marker: u32) -> bool {
         return has_symbolic_array(in a, node.b, marker)
             || effects_have_symbolic_array(in a, node.c, marker);
     }
-    node.kind == 4 && effects_have_symbolic_array(in a, node.a, marker)
+    node.kind == TYPE_ROW && effects_have_symbolic_array(in a, node.a, marker)
 }
 
 fn types_have_symbolic_array(in a: Ast, list: u32, marker: u32) -> bool {
@@ -2479,9 +2483,10 @@ fn effects_have_symbolic_array(in a: Ast, id: u32, marker: u32) -> bool {
     false
 }
 
+// The scalar elements of a value of type `t`, through nested tuples.
 pub fn type_leaves(in a: Ast, t: u32) -> u64 {
     let n = type_at(in a, t);
-    if n.kind != 2 {
+    if n.kind != TYPE_TUPLE {
         return 1;
     }
     let mut sum: u64 = 0;

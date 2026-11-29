@@ -148,6 +148,43 @@ fn array_type_lengths_resolve_local_constants_before_checking() {
 }
 
 #[test]
+fn package_array_types_resolve_local_value_enum_members() {
+    let temp = Temp::new();
+    fs::write(
+        temp.0.join("Loom.toml"),
+        "[package]\nname = \"@test/array-bounds\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = []\n",
+    )
+    .unwrap();
+    fs::create_dir(temp.0.join("src")).unwrap();
+    fs::write(
+        temp.0.join("src/main.ves"),
+        "enum Size: u64 { Width = 2 }
+         fn main() -> u64 {
+             let row: [u64; Size::Width] = [20, 22];
+             let (a, b) = row;
+             a +% b
+         }",
+    )
+    .unwrap();
+    let loaded = vesper::packages::load(&temp.0).unwrap();
+    assert!(
+        loaded.manifest_errors.is_empty(),
+        "{:?}",
+        loaded.manifest_errors
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let checked = check::check(&loaded.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert_eq!(
+        Runtime::new(&checked.world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn array_types_and_literals_are_homogeneous_tuples() {
     let p = parser::parse(
         "fn f(in a: [u64; 3], b: [[u8; 2]; 2]) -> [i64; 2] { let s = [g(); 2]; [1, 2] } fn g() -> i64 { 1 }",

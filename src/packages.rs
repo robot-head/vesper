@@ -2871,7 +2871,14 @@ impl Renamer<'_> {
                     Type::Named(source, args) if args.is_empty() => {
                         let mut resolved = source.clone();
                         if source.contains("::") {
-                            self.type_name(&mut resolved, span);
+                            let local = format!("{CONST_PREFIX}{source}");
+                            if self.own.contains_key(&local)
+                                && let Some(target) = self.resolve(&local, span, Kind::Value)
+                            {
+                                resolved = target;
+                            } else {
+                                self.type_name(&mut resolved, span);
+                            }
                         } else if let Some(target) =
                             self.resolve(source, span, Kind::Value).or_else(|| {
                                 self.resolve(&format!("{CONST_PREFIX}{source}"), span, Kind::Value)

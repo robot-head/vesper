@@ -462,8 +462,8 @@ fn stage2_resolves_named_array_type_lengths() {
         let compiler = stage_a(&dir);
         let source = r#"
 use self::dimensions::WIDTH;
-const ROWS: u64 = 1;
-fn read(in values: [[u64; WIDTH]; ROWS]) -> u64 {
+enum Size: u64 { Rows = 1 }
+fn read(in values: [[u64; WIDTH]; Size::Rows]) -> u64 {
     let (row,) = values;
     let (a, b) = row;
     a +% b
