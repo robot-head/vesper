@@ -180,6 +180,15 @@ fn elaborated_sources_decline() {
 /// `Telemetrable` trait and the tensor prelude.
 const MAX_DECLINED: usize = 20;
 
+/// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floors
+/// count the whole corpus.
+fn sampled() -> bool {
+    std::env::var("CHECK_HARNESS_STRIDE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n > 1)
+}
+
 #[test]
 fn typing_input_matches_rust() {
     let _quiet = quiet_panics();
@@ -205,7 +214,9 @@ fn typing_input_matches_rust() {
     }
     assert!(differ.is_empty());
     assert!(matched > declined);
-    assert!(declined <= MAX_DECLINED, "{declined} declined");
+    if !sampled() {
+        assert!(declined <= MAX_DECLINED, "{declined} declined");
+    }
 }
 
 /// The functions core typing checks over the Vesper input. The Rust input
@@ -271,5 +282,7 @@ fn typing_over_vesper_input_matches_rust() {
          checked (over the Rust input {over_rust})"
     );
     assert_eq!(bad, 0);
-    assert!(over_vesper >= MIN_CHECKED, "{over_vesper} checked");
+    if !sampled() {
+        assert!(over_vesper >= MIN_CHECKED, "{over_vesper} checked");
+    }
 }
