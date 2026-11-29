@@ -42,6 +42,8 @@ const OBJECT_DECLINES: &[&str] = &[
     "native-lib answered with an error",
     "(no exe-builder reason)",
     "native-lib ran out of Stage 2's memory",
+    "the program needs capability verifiers",
+    "the program has foreign operations",
 ];
 
 fn fixtures() -> PathBuf {
@@ -337,6 +339,13 @@ const GUEST_ROOT: &str = "/w";
 const NO_LINKER: &str = "vesper: could not invoke native linker 'cc': ";
 /// `vesper build`'s object beside the executable (`with_extension`).
 const OBJECT_EXTENSION: &str = "vesper.o";
+/// Fixtures the Rust-free `vesper build` declines with a message, and
+/// leaves no object for: a capability verifier the Rust CLI runs
+/// (`Realtime`), and a `.vsys` operation the link would need a host
+/// library for (@vesper-std/fs).
+const DECLINED: &[&str] = &["declined_realtime", "declined_vsys"];
+/// How each declined build begins its message.
+const DECLINED_MESSAGE: &str = "vesper: build of a program with ";
 /// `build` arguments both `vesper`s refuse before reading any file, with
 /// the same message and status.
 const BUILD_ARGUMENT_ERRORS: &[&[&str]] = &[
@@ -363,6 +372,38 @@ fn stage2_cli(
         .args(["--argv0", "vesper"])
         .arg(cli)
         .args(args))
+}
+
+/// Runs the Rust-free `vesper build` on a fixture it declines.
+fn cli_declines(wasmtime: &Path, cli: &Path, name: &str, scratch: &Path) -> Result<(), String> {
+    let dir = scratch.join(name);
+    let package = vesper_port_harness::copy_package(&fixtures().join(name), &dir.join("input"))?;
+    let rel = package
+        .strip_prefix(scratch)
+        .map_err(|_| format!("{} is not under {}", package.display(), scratch.display()))?
+        .to_str()
+        .ok_or("a fixture path is not UTF-8")?
+        .to_string();
+    let out = format!("{GUEST_ROOT}/{name}/stage2");
+    let guest_package = format!("{GUEST_ROOT}/{rel}");
+    let built = stage2_cli(
+        wasmtime,
+        cli,
+        scratch,
+        &["build", &guest_package, "-o", &out, "--target", TRIPLE],
+    )?;
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    if !built.stdout.is_empty() || !stderr.starts_with(DECLINED_MESSAGE) {
+        return Err(format!(
+            "not declined: {}{stderr}",
+            String::from_utf8_lossy(&built.stdout)
+        ));
+    }
+    let object = dir.join(format!("stage2.{OBJECT_EXTENSION}"));
+    if object.exists() {
+        return Err(format!("{} was left behind", object.display()));
+    }
+    Ok(())
 }
 
 /// Builds one fixture with the Rust-free `vesper build`, links its object
@@ -480,6 +521,11 @@ fn rust_free_vesper_build_matches_rust() {
                 theirs.status.code(),
                 String::from_utf8_lossy(&theirs.stderr)
             ));
+        }
+    }
+    for name in DECLINED {
+        if let Err(e) = cli_declines(&wasmtime, &cli, name, &scratch) {
+            failures.push(format!("{name}: {e}"));
         }
     }
     for &(name, defined_status) in FIXTURES {
