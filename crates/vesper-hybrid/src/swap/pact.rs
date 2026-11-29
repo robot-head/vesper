@@ -167,13 +167,13 @@ const VESPER_PACT_SESSION: vesper::pact_frontend::PactSessionTable =
     vesper::pact_frontend::PactSessionTable {
         open: |module, base_world, identity, solver, fingerprint| {
             let timer = stats::Timer::start();
-            let (max_depth, max_steps, max_fix) = solver.map_or((48, 100_000, 16), |s| {
-                (
-                    s.max_depth as u64,
-                    s.max_steps,
-                    s.max_fixpoint_iterations as u64,
-                )
-            });
+            // Rust's own limits when the caller sets none.
+            let s = solver.unwrap_or_default();
+            let (max_depth, max_steps, max_fix) = (
+                s.max_depth as u64,
+                s.max_steps,
+                s.max_fixpoint_iterations as u64,
+            );
             let prelude = vesper::pact_frontend::prelude_world();
             let input = pact_words::session_input(
                 module,
