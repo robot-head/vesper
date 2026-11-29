@@ -181,6 +181,30 @@ pub enum TokenKind {
     /// Leading UTF-8 byte order mark and interpreter line, respectively.
     Bom,
     Shebang,
+    #[token("+%")]
+    WrapAdd,
+    #[token("-%")]
+    WrapSub,
+    #[token("*%")]
+    WrapMul,
+    #[token("<<%")]
+    WrapShl,
+    #[token(">>%")]
+    WrapShr,
+    #[token(":>")]
+    CastWiden,
+    #[token("as%")]
+    CastWrap,
+    #[token("as?")]
+    CastCheck,
+    #[token("+|")]
+    SatAdd,
+    #[token("-|")]
+    SatSub,
+    #[token("*|")]
+    SatMul,
+    #[token("as|")]
+    CastSaturating,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {

@@ -108,7 +108,7 @@ fn tuple(items: &[String]) -> String {
 #[test]
 fn binary_operators_agree_on_every_kind_at_boundaries() {
     type Reference = fn(IntegerKind, i128, i128) -> Result<i128, ArithFailure>;
-    let operators: [(&str, Reference); 13] = [
+    let operators: [(&str, Reference); 19] = [
         ("a + b", |k, a, b| k.checked("+", a, b)),
         ("a - b", |k, a, b| k.checked("-", a, b)),
         ("a * b", |k, a, b| k.checked("*", a, b)),
@@ -120,6 +120,18 @@ fn binary_operators_agree_on_every_kind_at_boundaries() {
         ("wrapping_add(a, b)", |k, a, b| Ok(k.wrapping("+", a, b))),
         ("wrapping_sub(a, b)", |k, a, b| Ok(k.wrapping("-", a, b))),
         ("wrapping_mul(a, b)", |k, a, b| Ok(k.wrapping("*", a, b))),
+        ("a +% b", |k, a, b| Ok(k.wrapping("+", a, b))),
+        ("a -% b", |k, a, b| Ok(k.wrapping("-", a, b))),
+        ("a *% b", |k, a, b| Ok(k.wrapping("*", a, b))),
+        ("a +| b", |k, a, b| {
+            Ok(a.saturating_add(b).clamp(k.min(), k.max()))
+        }),
+        ("a -| b", |k, a, b| {
+            Ok(a.saturating_sub(b).clamp(k.min(), k.max()))
+        }),
+        ("a *| b", |k, a, b| {
+            Ok(a.saturating_mul(b).clamp(k.min(), k.max()))
+        }),
         ("if a < b { a } else { b }", |_, a, b| Ok(a.min(b))),
         ("if a == b { a } else { ~b }", |k, a, b| {
             Ok(if a == b { a } else { k.not(b) })
@@ -144,6 +156,32 @@ fn binary_operators_agree_on_every_kind_at_boundaries() {
             );
         }
     }
+}
+
+#[test]
+fn wrapping_infix_is_total_and_uses_arithmetic_precedence() {
+    agree(
+        "fn main() -> (u8, u8) { let wrapping_add: u8 = 20; let n: u8 = 250 +% 3 *% 4 -% 1; (n, wrapping_add) }",
+        "(5, 20)",
+    );
+    rejects("fn f(a: f64, b: f64) -> f64 { a +% b }", "E0200");
+    rejects("fn f(a: u8, b: u16) -> u8 { a *% b }", "E0200");
+}
+
+#[test]
+fn saturating_operators_keep_integer_bounds() {
+    agree(
+        "fn main() -> (u128, u128, i128, i128, u8) {
+             let top: u128 = 340282366920938463463374607431768211455;
+             let zero: u128 = 0;
+             let bottom: i128 = -170141183460469231731687303715884105728;
+             let small: u8 = 250 +| 3 *| 4;
+             (top +| 1, zero -| 1, bottom *| -1, bottom -| 1, small)
+         }",
+        "(340282366920938463463374607431768211455, 0, 170141183460469231731687303715884105727, -170141183460469231731687303715884105728, 255)",
+    );
+    rejects("fn f(a: u8, b: u16) -> u8 { a +| b }", "E0200");
+    rejects("fn f(a: f64, b: f64) -> f64 { a *| b }", "E0200");
 }
 
 #[test]
@@ -173,9 +211,15 @@ fn shifts_and_rotations_agree_on_every_kind() {
             .flat_map(|a| amounts.iter().map(move |b| (*a, *b)))
             .collect();
         type Reference = fn(IntegerKind, i128, i128) -> Result<i128, ArithFailure>;
-        let operators: [(&str, Reference); 4] = [
+        let operators: [(&str, Reference); 6] = [
             ("a << b", |k, a, b| k.shift("<<", a, b)),
             ("a >> b", |k, a, b| k.shift(">>", a, b)),
+            ("a <<% b", |k, a, b| {
+                k.shift("<<", a, b.rem_euclid(i128::from(k.bits())))
+            }),
+            ("a >>% b", |k, a, b| {
+                k.shift(">>", a, b.rem_euclid(i128::from(k.bits())))
+            }),
             ("rotate_left(a, b)", |k, a, b| Ok(k.rotate(true, a, b))),
             ("rotate_right(a, b)", |k, a, b| Ok(k.rotate(false, a, b))),
         ];
@@ -202,6 +246,77 @@ fn shifts_and_rotations_agree_on_every_kind() {
             .collect::<Vec<_>>(),
     );
     agree(&program("i64", "u8", "i64", "a << b", &cases), &expected);
+}
+
+#[test]
+fn wrapping_shifts_use_the_left_width_with_wide_amounts() {
+    agree(
+        "fn left(a: u128, b: i128) -> u128 { a <<% b }
+         fn right(a: i128, b: u128) -> i128 { a >>% b }
+         fn narrow(a: u8, b: u128) -> u8 { a <<% b }
+         fn main() -> (u128, i128, u8) {
+             (left(1, -1), right(-8, 129), narrow(5, 340282366920938463463374607431768211455))
+         }",
+        "(170141183460469231731687303715884105728, -4, 128)",
+    );
+    rejects("fn f(a: u64, n: f64) -> u64 { a <<% n }", "E0200");
+}
+
+#[test]
+fn cast_operators_preserve_modes_and_precedence() {
+    agree(
+        "fn checked(x: i64) -> u8 eff [Fail[ArithOverflow]] { x as? u8 }
+         fn main() -> (u64, u8, u8, u8) {
+             let wrapping_u8: u8 = 42;
+             let n = -1 as% u8 :> u64;
+             let ok = 16 as? u8 +% 1;
+             let bad = handle Fail[ArithOverflow] in { checked(300) }
+                 with { raise(e, resume) => 7, };
+             (n, ok, bad, wrapping_u8)
+         }",
+        "(255, 17, 7, 42)",
+    );
+    agree(
+        "fn narrow(x: f64) -> u8 eff [Fail[ArithOverflow]] { x as? u8 }
+         fn main() -> (u8, u8) {
+             let integer: i16 = 17;
+             let value = integer :> f32 :> f64;
+             let ok = handle Fail[ArithOverflow] in { narrow(value + 0.9) }
+                 with { raise(e, resume) => 0, };
+             let bad = handle Fail[ArithOverflow] in { narrow(300.0) }
+                 with { raise(e, resume) => 7, };
+             (ok, bad)
+         }",
+        "(17, 7)",
+    );
+    rejects("fn f(x: u64) -> u8 { x :> u8 }", "E0200");
+    rejects("fn f(x: f64) -> u8 { x as% u8 }", "E0200");
+    rejects("fn f(x: u64) -> u8 { x as? u8 }", "E0401");
+}
+
+#[test]
+fn saturating_casts_clamp_and_handle_floats() {
+    agree(
+        "fn neg(x: i128) -> u128 { x as| u128 }
+         fn to_signed(x: u128) -> i128 { x as| i128 }
+         fn to_small(x: i128) -> i8 { x as| i8 }
+         fn to_byte(x: i64) -> u8 { x as| u8 }
+         fn main() -> (u128, i128, i8, i8, u8, u8) {
+             (neg(-5), to_signed(340282366920938463463374607431768211455),
+              to_small(-129), to_small(99), to_byte(-1), to_byte(300))
+         }",
+        "(0, 170141183460469231731687303715884105727, -128, 99, 0, 255)",
+    );
+    agree(
+        "fn narrow(x: f64) -> u8 { x as| u8 }
+         fn signed(x: f32) -> i16 { x as| i16 }
+         fn main() -> (u8, u8, u8, u8, i16, i16) {
+             (narrow(12.9), narrow(1.0 / 0.0), narrow(-1.0 / 0.0),
+              narrow(0.0 / 0.0), signed(-10.9), signed(-32769.0))
+         }",
+        "(12, 255, 0, 0, -10, -32768)",
+    );
+    rejects("fn f(x: f64) -> u128 { x as| u128 }", "E0200");
 }
 
 #[test]

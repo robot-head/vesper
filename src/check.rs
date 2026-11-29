@@ -38,6 +38,7 @@ mod sugar;
 mod try_option;
 #[path = "check/world_mode.rs"]
 mod world_mode;
+pub use world_mode::AdtTable;
 
 const TRY_OPERAND: &str = "'?' requires Result[T, E], or Option[T] in a function returning Option";
 #[path = "seq/check.rs"]
@@ -47,7 +48,7 @@ mod string_rules;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
-    pub adts: BTreeMap<String, Adt>,
+    pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
     pub effects: BTreeMap<String, EffectDecl>,
     pub types: TypeMap,
@@ -87,9 +88,6 @@ pub struct World {
     /// Second-class trait objects: `dyn` parameters, vtable stubs and the
     /// vtables the program needs (empty without `dyn`; §7.1).
     pub dyn_objects: crate::dyn_trait::DynObjects,
-    /// Memoized ADT expansions of [`World::mode`]. A clone starts empty and
-    /// it never makes two worlds unequal.
-    pub mode_cache: world_mode::ModeCache,
 }
 impl World {
     pub fn collect(module: &Module) -> (Self, Vec<Diagnostic>) {
@@ -302,7 +300,7 @@ impl World {
         })
     }
     /// The mode of `ty` in this world, with `bounds` giving the modes of
-    /// type parameters. ADT expansions are memoized per world
+    /// type parameters. ADT expansions are memoized per declaration snapshot
     /// ([`world_mode`]); the answer is the original algorithm's
     /// ([`world_mode::reference`]).
     pub fn mode(&self, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode {
@@ -2223,6 +2221,14 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
+                self.conversion_expr(op, conversion, v, env, e.span.clone())
+            }
+            ExprKind::Unary(op, v)
+                if let Some(conversion) = crate::numeric::float::float_conversion(op) =>
+            {
+                self.float_conversion_expr(op, conversion, v, env)
+            }
             ExprKind::Unary(op, v) => {
                 let t = self.expr_expected(v, env, Usage::Own, expected);
                 let t = crate::numeric::default_type(&t);
@@ -2253,8 +2259,22 @@ impl Checker<'_> {
             {
                 self.string_comparison(l, r, env)
             }
-            ExprKind::Binary(op, l, r) if crate::numeric::is_shift(op) => {
+            ExprKind::Binary(op, l, r)
+                if crate::numeric::is_shift(op) || crate::numeric::wrapping_shift(op).is_some() =>
+            {
                 self.shift_expr(op, l, r, env, e.span.clone(), expected)
+            }
+            ExprKind::Binary(op, l, r)
+                if crate::numeric::wrapping_operator(op).is_some()
+                    || crate::numeric::saturating_operator(op).is_some() =>
+            {
+                self.total_integer_operands(
+                    op,
+                    [l.as_ref(), r.as_ref()].into_iter(),
+                    env,
+                    e.span.clone(),
+                    expected,
+                )
             }
             ExprKind::Binary(op, l, r) => 'binary: {
                 let bit = crate::numeric::is_bit_operator(op);
@@ -4507,6 +4527,17 @@ impl Checker<'_> {
                 );
             }
         }
+        self.total_integer_operands(name, args.iter().map(|arg| &arg.expr), env, span, expected)
+    }
+
+    fn total_integer_operands<'a>(
+        &mut self,
+        spelling: &str,
+        operands: impl Iterator<Item = &'a Expr> + Clone,
+        env: &mut Env,
+        span: Span,
+        expected: &Type,
+    ) -> Type {
         let goal = if crate::numeric::IntegerKind::from_type(expected).is_some()
             && !matches!(expected, Type::IntLiteral(_))
         {
@@ -4516,13 +4547,13 @@ impl Checker<'_> {
         };
         let mut common = goal.clone();
         let mut actual = vec![];
-        for a in args {
+        for operand in operands.clone() {
             let goal = if matches!(common, Type::IntLiteral(_)) {
                 Type::Infer
             } else {
                 common.clone()
             };
-            let t = self.expr_expected(&a.expr, env, Usage::Own, &goal);
+            let t = self.expr_expected(operand, env, Usage::Own, &goal);
             if matches!(common, Type::Infer | Type::IntLiteral(_)) {
                 common = match (&common, &t) {
                     (Type::IntLiteral(x), Type::IntLiteral(y)) => Type::IntLiteral((*x).max(*y)),
@@ -4535,16 +4566,16 @@ impl Checker<'_> {
         if crate::numeric::IntegerKind::from_type(&common).is_none() {
             self.error(
                 "E0200",
-                format!("'{name}' requires integer operands of one kind, found {common}"),
+                format!("'{spelling}' requires integer operands of one kind, found {common}"),
                 span.clone(),
             );
             return Type::Infer;
         }
-        for (a, t) in args.iter().zip(&actual) {
-            self.expect_type(&common, t, a.expr.span.clone());
-            if matches!(t, Type::IntLiteral(_)) {
+        for (operand, ty) in operands.zip(&actual) {
+            self.expect_type(&common, ty, operand.span.clone());
+            if matches!(ty, Type::IntLiteral(_)) {
                 self.types
-                    .insert((a.expr.span.start, a.expr.span.end), common.clone());
+                    .insert((operand.span.start, operand.span.end), common.clone());
             }
         }
         common
@@ -4574,7 +4605,17 @@ impl Checker<'_> {
             ExprKind::Binary(op, a, b) => {
                 let k = kind(a).or_else(|| kind(e))?;
                 let (a, b) = (self.integer_fact(a, env)?, self.integer_fact(b, env)?);
-                integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                if let Some(op) = crate::numeric::wrapping_operator(op)
+                    .and_then(crate::numeric::wrapping_intrinsic)
+                {
+                    k.wrapping(op, a, b)
+                } else if let Some(base) = crate::numeric::saturating_operator(op) {
+                    k.saturating(base, a, b)?
+                } else if crate::numeric::wrapping_shift(op).is_some() {
+                    k.shift(op, a, b).ok()?
+                } else {
+                    integer_widths_rules::fact_checked(k, op, a, b).ok()?
+                }
             }
             ExprKind::Call { callee, args, .. } => {
                 let ExprKind::Name(name) = &callee.kind else {

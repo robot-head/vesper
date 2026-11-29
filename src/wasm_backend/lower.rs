@@ -3080,6 +3080,61 @@ impl<'l, 'a> Emit<'l, 'a> {
         })
     }
 
+    fn saturating_conversion(
+        &mut self,
+        source: u32,
+        from: Scalar,
+        to: crate::numeric::IntegerKind,
+    ) -> Result<(), WasmError> {
+        use crate::numeric::IntegerKind as K;
+
+        let (source, from) = match from {
+            Scalar::F64 => {
+                let local = self.local();
+                let trunc = if to.signed() {
+                    I::I64TruncSatF64S
+                } else {
+                    I::I64TruncSatF64U
+                };
+                self.code.extend([
+                    I::LocalGet(source),
+                    I::F64ReinterpretI64,
+                    trunc,
+                    I::LocalSet(local),
+                ]);
+                (local, if to.signed() { K::I64 } else { K::U64 })
+            }
+            Scalar::I64 => (source, K::I64),
+            Scalar::U64 => (source, K::U64),
+            Scalar::U32 => (source, K::U32),
+            Scalar::U8 => (source, K::U8),
+            _ => return Err(self.err(Unsupported::Operation, "saturating cast source")),
+        };
+        self.push(I::LocalGet(source));
+        if from.min() < to.min() {
+            let minimum = to.min() as i64;
+            // Put the original first so that a true condition keeps it.
+            self.code.extend([
+                I::I64Const(minimum),
+                I::LocalGet(source),
+                I::I64Const(minimum),
+                I::I64GeS,
+                I::Select,
+            ]);
+        }
+        if from.max_u128() > to.max_u128() {
+            let maximum = to.max_u128() as i64;
+            self.code.extend([
+                I::I64Const(maximum),
+                I::LocalGet(source),
+                I::I64Const(maximum),
+                if from.signed() { I::I64LeS } else { I::I64LeU },
+                I::Select,
+            ]);
+        }
+        Ok(())
+    }
+
     fn scalar_of(&self, ty: &Type) -> Result<Scalar, WasmError> {
         match layout::shape(self.l.world, ty)? {
             Shape::Scalar(s) => Ok(s),
@@ -3169,6 +3224,22 @@ impl<'l, 'a> Emit<'l, 'a> {
                 let s = self.scalar_of(&self.vty(*v))?;
                 let d = self.dest(inst.dest);
                 match (op.as_str(), s) {
+                    (_, _)
+                        if let Some((crate::numeric::Conversion::Saturating, to)) =
+                            crate::numeric::conversion(op) =>
+                    {
+                        self.scalar_of(&ty)?;
+                        self.saturating_conversion(x, s, to)?;
+                    }
+                    ("~", Scalar::I64 | Scalar::U64 | Scalar::U32 | Scalar::U8) => {
+                        let mask = match s {
+                            Scalar::U8 => i64::from(u8::MAX),
+                            Scalar::U32 => i64::from(u32::MAX),
+                            _ => -1,
+                        };
+                        self.code
+                            .extend([I::LocalGet(x), I::I64Const(mask), I::I64Xor]);
+                    }
                     ("!", Scalar::Bool) => {
                         self.code
                             .extend([I::LocalGet(x), I::I64Eqz, I::I64ExtendI32U])
@@ -3896,6 +3967,28 @@ impl<'l, 'a> Emit<'l, 'a> {
             ]);
             return Ok(d);
         }
+        if let Some(base) = crate::numeric::wrapping_shift(op)
+            && let (Some(kind), Some(_)) = (integer(s1), integer(s2))
+        {
+            let shift = match base {
+                "<<" => I::I64Shl,
+                _ if kind.unsigned() => I::I64ShrU,
+                _ => I::I64ShrS,
+            };
+            self.code.extend([
+                I::LocalGet(x),
+                I::LocalGet(y),
+                I::I64Const(i64::from(kind.bits()) - 1),
+                I::I64And,
+                shift,
+            ]);
+            if kind.bits() < 64 {
+                self.code
+                    .extend([I::I64Const(kind.mask() as i64), I::I64And]);
+            }
+            self.push(I::LocalSet(d));
+            return Ok(d);
+        }
         let kind = match (integer(s1), integer(s2)) {
             (Some(a), Some(b)) => {
                 if a.unsigned() {
@@ -3922,6 +4015,35 @@ impl<'l, 'a> Emit<'l, 'a> {
             "<=" => cmp(&mut self.code, if signed { I::I64LeS } else { I::I64LeU }),
             ">" => cmp(&mut self.code, if signed { I::I64GtS } else { I::I64GtU }),
             ">=" => cmp(&mut self.code, if signed { I::I64GeS } else { I::I64GeU }),
+            _ if let Some(base) = crate::numeric::saturating_operator(op) => {
+                self.arithmetic_overflow_flag(base, kind, x, y)?;
+                self.push(I::If(BlockType::Result(ValType::I64)));
+                if signed {
+                    self.code.extend([
+                        I::I64Const(kind.min() as i64),
+                        I::I64Const(kind.max() as i64),
+                    ]);
+                    self.push(I::LocalGet(x));
+                    if base == "*" {
+                        self.code.extend([I::LocalGet(y), I::I64Xor]);
+                    }
+                    self.code.extend([I::I64Const(0), I::I64LtS, I::Select]);
+                } else {
+                    self.push(I::I64Const(if base == "-" {
+                        0
+                    } else {
+                        kind.mask() as i64
+                    }));
+                }
+                self.push(I::Else);
+                let ins = match base {
+                    "+" => I::I64Add,
+                    "-" => I::I64Sub,
+                    _ => I::I64Mul,
+                };
+                self.code
+                    .extend([I::LocalGet(x), I::LocalGet(y), ins, I::End]);
+            }
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
                 let ins = match op {
                     "wrapping_add" => I::I64Add,
@@ -3982,6 +4104,20 @@ impl<'l, 'a> Emit<'l, 'a> {
     }
 
     fn overflow_check(
+        &mut self,
+        op: &str,
+        kind: IntegerKind,
+        x: u32,
+        y: u32,
+    ) -> Result<(), WasmError> {
+        self.arithmetic_overflow_flag(op, kind, x, y)?;
+        self.push(I::If(BlockType::Empty));
+        self.raise_overflow()?;
+        self.push(I::End);
+        Ok(())
+    }
+
+    fn arithmetic_overflow_flag(
         &mut self,
         op: &str,
         kind: IntegerKind,
@@ -4080,9 +4216,6 @@ impl<'l, 'a> Emit<'l, 'a> {
                 )));
             }
         }
-        self.push(I::If(BlockType::Empty));
-        self.raise_overflow()?;
-        self.push(I::End);
         Ok(())
     }
 

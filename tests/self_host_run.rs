@@ -70,6 +70,18 @@ const PROGRAMS: &[(&str, &str)] = &[
          (wrapping_add(a, b), wrapping_sub(c, d), e, f, g, h < i) }",
     ),
     (
+        "saturating operators",
+        "fn main() -> (u8, i8, u64) { let a: u8 = 250; let b: i8 = -120; let c: u64 = 0; (a +| 10, b *| 2, c -| 1) }",
+    ),
+    (
+        "saturating casts",
+        "fn clamp(x: f64) -> u8 { x as| u8 } fn main() -> (u8, i16, u8, u8) { let x: i64 = -3; let y: u64 = 65536; (x as| u8, y as| i16, clamp(300.0), clamp(0.0 / 0.0)) }",
+    ),
+    (
+        "wrapping shifts",
+        "fn main() -> (u8, i64) { let x: u8 = 129; let y: i64 = -8; let n: u32 = 65; (x <<% n, y >>% n) }",
+    ),
+    (
         "bits",
         "fn main() -> (u32, u8, u8, i32, u8, i64) { \
          let one: u32 = 1; let x: u8 = 129; let y: u8 = 1; let z: u8 = 9; let five: i32 = 5; \
