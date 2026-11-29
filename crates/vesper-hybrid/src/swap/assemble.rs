@@ -220,12 +220,21 @@ fn assembled_from(
     Ok(assembled)
 }
 
-/// The pass of a sugar place (`pass` of modules/driver/src/assemble.ves).
+/// The passes of a sugar place in the `sugar` section (the expander's
+/// `expand_words` numbering, which modules/driver/src/assemble.ves passes
+/// through); any other word is `Sink`.
+const PASS_IN: u64 = 1;
+const PASS_INOUT: u64 = 2;
+const PASS_OUT: u64 = 3;
+/// A region without an `emits` row (else the row's `ast` section follows).
+const NO_ROW: u64 = 0;
+
+/// The pass of a sugar place.
 fn sugar_pass(word: u64) -> SugarPass {
     match word {
-        1 => SugarPass::In,
-        2 => SugarPass::Inout,
-        3 => SugarPass::Out,
+        PASS_IN => SugarPass::In,
+        PASS_INOUT => SugarPass::Inout,
+        PASS_OUT => SugarPass::Out,
         _ => SugarPass::Sink,
     }
 }
@@ -242,7 +251,7 @@ fn sugar_region(words: &[u64], r: &mut Words<'_>) -> SugarEffectRegion {
             (span, sugar_pass(r.next()))
         })
         .collect();
-    let emits = if r.next() == 0 {
+    let emits = if r.next() == NO_ROW {
         Effects::default()
     } else {
         match parse_words::read_ast_section(words, &mut r.at)
