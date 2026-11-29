@@ -6535,3 +6535,73 @@ fn vesper_handled_products_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// Scalars lent `in` to calls that are not pure (#1330, `keeps_in_home`):
+/// `base` and `step` are lent inside a loop and also read apart from those
+/// loans, so the walk keeps them in home slots; `once` lends `base` outside
+/// the loop only, so it stays a register. The body plan keeps the same
+/// homes (`body_homed`), which Cranelift lays out as frame slots even after
+/// promoting them (Aegis `cbor::string`, `cca::platform_claims_node`).
+const LENT_IN_LOOPS: &str = "
+fn bound(x: u64, i: u64) -> u64 eff [Fail[ArithOverflow]] {
+    if i == 0 {
+        x + 1
+    } else {
+        bound(x, i - 1)
+    }
+}
+fn looped(base: u64, n: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let mut s = base;
+    let step = wrapping_add(base, 2);
+    let mut i = 0;
+    loop {
+        if i == n {
+            break;
+        }
+        s = wrapping_add(s, bound(base, i));
+        s = wrapping_add(s, bound(step, 1));
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(wrapping_add(s, base), step)
+}
+fn once(base: u64, n: u64) -> u64 eff [Fail[ArithOverflow]] {
+    let s = bound(base, n);
+    wrapping_add(s, base)
+}
+fn main() -> u64 {
+    handle Fail[ArithOverflow] in {
+        wrapping_add(looped(5, 3), once(7, 2))
+    } with {
+        return v => v,
+        raise(_, _) => 0,
+    }
+}
+";
+
+#[test]
+fn vesper_lent_in_loops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LENT_IN_LOOPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("lent_in_loops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "lent_in_loops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let looped = EMITTED_NAMES.with(|n| n.borrow().iter().filter(|f| *f == "looped").count());
+        // `looped` in each build, from the optimize path's home rule.
+        let min_looped = if cross() { 1 } else { 2 };
+        assert!(
+            looped >= min_looped,
+            "`looped` came from Vesper {looped} times (expected {min_looped})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
