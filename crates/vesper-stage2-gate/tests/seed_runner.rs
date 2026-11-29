@@ -262,6 +262,36 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 copy_take,
                 "E0794: 'take' moves out of a unique box, but i64 is copy and its box may be aliased",
             ),
+            (
+                "region-record-field",
+                "struct Holder { b: RegionBox[r, i64] } fn main() -> i64 { 0 }",
+                "E0797: the first argument of RegionBox must name a region capability in scope, found r",
+            ),
+            (
+                "region-reserved",
+                "effect Region { fn x(); } fn main() -> i64 { region r { 0 } }",
+                "E0797: 'Region' is the built-in Strata region effect",
+            ),
+            (
+                "region-manual-handler",
+                "fn main() -> i64 { handle r: Region in { 1 } with { return x => x, } }",
+                "E0797: the built-in Region effect cannot be handled by hand",
+            ),
+            (
+                "region-direct-operation",
+                "fn main() -> i64 { region r { Region::box(1); 0 } }",
+                "E0790: region operations are called through their capability, as in `r.box(value)`",
+            ),
+            (
+                "region-unknown-operation",
+                "fn main() -> i64 { region r { r.frob(1); 0 } }",
+                "E0790: unknown region operation 'frob'",
+            ),
+            (
+                "region-operation-arity",
+                "fn main() -> i64 { region r { r.box(1, 2); 0 } }",
+                "E0790: region operation 'box' expects 1 argument, found 2",
+            ),
         ] {
             let error = build(&a, &dir, name, src).expect_err("Stage 2 rejects the region program");
             assert!(error.contains(expected), "{name}: {error}");

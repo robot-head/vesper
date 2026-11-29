@@ -1218,6 +1218,19 @@ fn check_region_access(
     }
 }
 
+fn note_region_form(inout tc: Tc, problem: RegionProblem, name: u32, ex: Ex) {
+    if tc.region_fault.is_none() {
+        tc.region_fault = Option::Some(RegionFault {
+            problem: problem,
+            name: name,
+            ty: tc.infer_ty,
+            mode: TyMode::Copy,
+            start: ex.s0,
+            stop: ex.s1,
+        });
+    }
+}
+
 fn check_region_payload(inout tc: Tc, in a: Ast, payload: u32, operand: Ex, method: u32) {
     if !tc.region_fault.is_none() {
         return;
@@ -1276,10 +1289,19 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
     let method = n32(ce.b);
     let op = match find_effect_method(in a, effect.name, method) {
         Option::Some((_, op)) => op,
-        Option::None => return Option::None,
+        Option::None => {
+            note_region_form(inout tc, RegionProblem::RegionUnknownOperation, method, e);
+            return Option::Some(tc.infer_ty);
+        },
     };
     if e.n != op.param_count {
-        return Option::None;
+        note_region_form(
+            inout tc,
+            RegionProblem::RegionWrongOperationArity(op.param_count, e.n),
+            method,
+            e
+        );
+        return Option::Some(tc.infer_ty);
     }
     if tc.region_closure {
         tc.region_observed = observed_region_row(inout tc, wrapping_add(cap, 1), 0);
@@ -2964,6 +2986,13 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
     } else if e.kind == X_HANDLE {
         match a.hds.try_get(e.a) {
             Option::Some(h) => {
+                if tc.region_active
+                    && h.eff_name == tc.world.k.region
+                    && !region_block(in tc.names, in a, h, a.clause(h.return_clause))
+                {
+                    note_region_form(inout tc, RegionProblem::RegionManualHandler, h.eff_name, e);
+                    return tc.infer_ty;
+                }
                 if h.has_state {
                     let st = check_owned_expr(inout tc, in a, h.state_expr, tc.infer_ty);
                     bind_pat(inout tc, in a, h.state_pattern, st);
@@ -3048,6 +3077,10 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             Option::Some(ce) => {
                 if ce.kind == X_NAME {
                     let cname = n32(ce.a);
+                    if tc.region_active && tc.names.has_prefix(cname, in "Region::".as_bytes()) {
+                        note_region_form(inout tc, RegionProblem::RegionDirectOperation, cname, e);
+                        return tc.infer_ty;
+                    }
                     // A `.vsys` operation (`Lib::f`, renamed by ffi.ves).
                     if is_foreign_op(in tc, cname) && lookup_var(in tc, cname) == NONE32 {
                         match find_eop(in a, inout tc.names, cname) {

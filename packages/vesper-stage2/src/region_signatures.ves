@@ -1,5 +1,4 @@
-// The Region part of src/check.rs valid_type for function signatures.
-use @vesper/check-collect::regions::{region_operation};
+// The Region part of src/check.rs declaration and signature validation.
 use @vesper/check-data::diag::{Diags, diags_new};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode, Types, vars_new};
@@ -8,34 +7,7 @@ use @vesper/check-data::world::{Known};
 use @vesper/check-regions-seqs::regions::{is_handle_name, normalize, region_display, validate_type};
 use self::collect::{CollectedProgram, FnInfo};
 
-const REGION_OPERATIONS: u64 = 8;
 const COLON: u8 = 58;
-
-fn builtin(in program: CollectedProgram) -> bool {
-    for i in 0..program.eff_decls.len() {
-        let effect = match program.eff_decls.try_get(i) {
-            Option::Some(e) => e,
-            Option::None => continue,
-        };
-        if effect.name != program.world.k.region {
-            continue;
-        }
-        if !effect.linear || effect.gn != 0 || w(effect.on) != REGION_OPERATIONS {
-            return false;
-        }
-        for i in 0..w(effect.on) {
-            let op = match program.eff_ops.try_get(add(w(effect.oa), i)) {
-                Option::Some(op) => op,
-                Option::None => return false,
-            };
-            if !program.names.spells(op.name, in region_operation(i).as_bytes()) {
-                return false;
-            }
-        }
-        return true;
-    }
-    false
-}
 
 // Whether validation can report a Region type error anywhere in this type.
 pub fn has_region(in types: Types, known: Known, ty: u32) -> bool {
@@ -151,6 +123,31 @@ fn check_type(
     );
 }
 
+fn check_adt_fields(in program: CollectedProgram, inout diags: Diags) {
+    for i in 0..program.adt_sites.len() {
+        let site = match program.adt_sites.try_get(i) {
+            Option::Some(site) => site,
+            Option::None => continue,
+        };
+        let adt = program.world.adt(site.adt);
+        for j in 0..w(adt.vn) {
+            let variant = program.world.variant(add(w(adt.va), j));
+            for k in 0..w(variant.fc) {
+                let field = program.world.field(add(w(variant.fa), k));
+                valid_region_type(
+                    in program.types,
+                    in program.names,
+                    program.world.k,
+                    field.ty,
+                    w(site.start),
+                    w(site.end),
+                    inout diags
+                );
+            }
+        }
+    }
+}
+
 fn write_range(inout out: ChunkSeq[u8], in diags: Diags, start: u64, stop: u64) {
     for i in start..stop {
         out.push(u8_at(in diags.text, i));
@@ -158,10 +155,28 @@ fn write_range(inout out: ChunkSeq[u8], in diags: Diags, start: u64, stop: u64) 
 }
 
 pub fn check_region_signatures(inout program: CollectedProgram, inout out: ChunkSeq[u8]) {
-    if !builtin(in program) {
+    if !program.region_active {
         return;
     }
     let mut diags = diags_new();
+    for i in 0..program.region_declarations.len() {
+        match program.region_declarations.try_get(i) {
+            Option::Some(decl) => {
+                let code = diags.open(in "E0797");
+                let message = diags.text.len();
+                diags.text.extend(in "'Region' is the built-in Strata region effect".as_bytes());
+                diags.close(
+                    code,
+                    message,
+                    in "open a lexical region with `region r { ... }`",
+                    w(decl.start),
+                    w(decl.end)
+                );
+            },
+            Option::None => {},
+        }
+    }
+    check_adt_fields(in program, inout diags);
     for i in 0..program.fns.len() {
         let f = match program.fns.try_get(i) {
             Option::Some(row) => row,
@@ -197,6 +212,10 @@ pub copy enum RegionProblem {
     RegionEscapesBlock,
     RegionPayloadNeedsCopy,
     RegionTakeNeedsUnique,
+    RegionUnknownOperation,
+    RegionWrongOperationArity(u64, u64),
+    RegionDirectOperation,
+    RegionManualHandler,
 }
 
 pub copy struct RegionFault {
@@ -249,6 +268,32 @@ pub fn write_region_fault(
             region_display(in types, in names, known, fault.ty, inout out);
             out.extend(in " is copy and its box may be aliased".as_bytes());
         },
+        RegionProblem::RegionUnknownOperation => {
+            out.extend(in "E0790: unknown region operation '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "'".as_bytes());
+        },
+        RegionProblem::RegionWrongOperationArity(want, got) => {
+            out.extend(in "E0790: region operation '".as_bytes());
+            names.write(fault.name, inout out);
+            out.extend(in "' expects ".as_bytes());
+            push_decimal(inout out, want);
+            out.extend(
+                in if want == 1 {
+                    " argument, found ".as_bytes()
+                } else {
+                    " arguments, found ".as_bytes()
+                }
+            );
+            push_decimal(inout out, got);
+        },
+        RegionProblem::RegionDirectOperation => out.extend(
+            in "E0790: region operations are called through their capability, as in `r.box(value)`"
+                .as_bytes()
+        ),
+        RegionProblem::RegionManualHandler => out.extend(
+            in "E0797: the built-in Region effect cannot be handled by hand".as_bytes()
+        ),
         RegionProblem::RegionEscapesBlock => {
             out.extend(in "E0791: a reference into region '".as_bytes());
             names.write(fault.name, inout out);
@@ -272,9 +317,21 @@ pub fn write_region_fault(
         RegionProblem::RegionTakeNeedsUnique => out.extend(
             in "read a copy payload with get\n".as_bytes()
         ),
+        RegionProblem::RegionUnknownOperation => write_operations_help(inout out),
+        RegionProblem::RegionWrongOperationArity(_, _) => write_operations_help(inout out),
+        RegionProblem::RegionDirectOperation => {},
+        RegionProblem::RegionManualHandler => out.extend(
+            in "open a lexical region with `region r { ... }`\n".as_bytes()
+        ),
         RegionProblem::RegionEscapesBlock => out.extend(
             in "[T-RegionScope] requires r not to occur in the block's result type; copy the payload out with get or take\n"
                 .as_bytes()
         ),
     }
+}
+
+fn write_operations_help(inout out: ChunkSeq[u8]) {
+    out.extend(
+        in "region operations: box, get, set, take, checkpoint, rewind, commit, used\n".as_bytes()
+    );
 }
