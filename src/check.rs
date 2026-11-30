@@ -1,5 +1,6 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 use crate::ast::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     LazyLock,
@@ -17,6 +18,9 @@ mod float_math_rules;
 mod integer_widths_rules;
 #[path = "tiled/check.rs"]
 mod tiled_rules;
+
+#[path = "check/or_patterns.rs"]
+pub(crate) mod or_patterns;
 
 #[path = "check/struct_updates.rs"]
 mod struct_updates;
@@ -321,9 +325,9 @@ impl World {
         world_mode::cached(self)
     }
     pub fn field(&self, ty: &Type, path: &[String]) -> Option<Type> {
-        let mut ty = ty.clone();
+        let mut ty = Cow::Borrowed(ty);
         for name in path {
-            ty = match &ty {
+            ty = Cow::Owned(match ty.as_ref() {
                 // An interval loan `s[a..b]` of a sequence or slice place.
                 Type::Named(n, args)
                     if crate::seq::is_segment(name)
@@ -374,9 +378,9 @@ impl World {
                 }
                 Type::Tuple(ts) => ts.get(name.parse::<usize>().ok()?)?.clone(),
                 _ => return None,
-            };
+            });
         }
-        Some(ty)
+        Some(ty.into_owned())
     }
 
     /// Forks this checked [`World`], registers or replaces `func` in the clone,
@@ -389,6 +393,8 @@ impl World {
     pub fn check_isolated_item(&self, func: &Function) -> Vec<Diagnostic> {
         let mut world = self.clone();
         let mut func_norm = func.clone();
+        let mut receiver_modes = BTreeMap::new();
+        extract_receiver_modes(&mut func_norm, &mut receiver_modes);
         if crate::regions::active(&world) {
             let labels = func_norm
                 .effects
@@ -419,6 +425,7 @@ impl World {
         loop {
             iteration += 1;
             let mut c = Checker {
+                receiver_modes: &receiver_modes,
                 sugar: &sugar::Ceilings::default(),
                 world: &world,
                 diagnostics: vec![],
@@ -852,6 +859,22 @@ pub(crate) fn nominal_type_arity(world: &World, name: &str, generic: bool) -> Op
     })
 }
 
+fn extract_receiver_modes(function: &mut Function, modes: &mut BTreeMap<(usize, usize), Pass>) {
+    let Some(body) = &mut function.body else {
+        return;
+    };
+    crate::parser::walk_exprs(body, &mut |expr| {
+        if let ExprKind::Call { callee, .. } = &mut expr.kind
+            && let ExprKind::Field(base, _) = &mut callee.kind
+            && let ExprKind::Unary(marker, operand) = &base.kind
+            && let Some(pass) = Pass::from_receiver_marker(marker)
+        {
+            **base = (**operand).clone();
+            modes.insert((base.span.start, base.span.end), pass);
+        }
+    });
+}
+
 /// The core checker. With `traits`, unresolved trait calls are resolved
 /// through it and recorded by call span; the Place-IR validation is then
 /// skipped because the module still contains surface trait calls.
@@ -866,6 +889,10 @@ pub(crate) fn check_core(
     let ceilings = sugar::Ceilings::new(&module.sugar_origins);
     let (mut world, mut collection_errors) =
         World::collect(views.as_ref().map_or(module, |(view, _)| view));
+    let mut receiver_modes = BTreeMap::new();
+    for function in world.functions.values_mut() {
+        extract_receiver_modes(function, &mut receiver_modes);
+    }
     crate::rest_patterns::expand(&mut world, &mut collection_errors);
     let mut resolved;
     let mut diagnostics = vec![];
@@ -878,6 +905,7 @@ pub(crate) fn check_core(
     loop {
         iteration += 1;
         let mut c = Checker {
+            receiver_modes: &receiver_modes,
             sugar: &ceilings,
             world: &world,
             diagnostics: collection_errors.clone(),
@@ -1099,6 +1127,7 @@ fn finish_check(world: World, mut diagnostics: Vec<Diagnostic>) -> Checked {
 }
 #[derive(Clone)]
 struct Checker<'a> {
+    receiver_modes: &'a BTreeMap<(usize, usize), Pass>,
     sugar: &'a sugar::Ceilings<'a>,
     world: &'a World,
     diagnostics: Vec<Diagnostic>,
@@ -1678,23 +1707,21 @@ impl Checker<'_> {
     /// The type at `path` inside a value of type `ty`: fields, and the
     /// elements of sequences (`[..]` segments, [`Place::element`]).
     fn place_type(&self, ty: &Type, path: &[String]) -> Option<Type> {
-        let mut ty = ty.clone();
-        let mut fields: Vec<String> = vec![];
-        for segment in path {
+        let mut ty = Cow::Borrowed(ty);
+        let mut fields_start = 0;
+        for (index, segment) in path.iter().enumerate() {
             if is_element_segment(segment) {
-                if !fields.is_empty() {
-                    ty = self.world.field(&ty, &fields)?;
-                    fields.clear();
+                if fields_start < index {
+                    ty = Cow::Owned(self.world.field(ty.as_ref(), &path[fields_start..index])?);
                 }
-                ty = crate::seq::elem(&ty)?.clone();
-            } else {
-                fields.push(segment.clone());
+                ty = Cow::Owned(crate::seq::elem(ty.as_ref())?.clone());
+                fields_start = index + 1;
             }
         }
-        if fields.is_empty() {
-            Some(ty)
+        if fields_start == path.len() {
+            Some(ty.into_owned())
         } else {
-            self.world.field(&ty, &fields)
+            self.world.field(ty.as_ref(), &path[fields_start..])
         }
     }
     fn place(&mut self, p: &Place, env: &mut Env, usage: Usage, span: Span) -> Type {
@@ -1709,7 +1736,7 @@ impl Checker<'_> {
         span: Span,
         initialize: bool,
     ) -> Type {
-        let Some(b) = env.bindings.get(&p.root).cloned() else {
+        let Some(b) = env.bindings.get(&p.root) else {
             self.error("E0201", format!("unknown binding '{}'", p.root), span);
             return Type::Infer;
         };
@@ -1779,15 +1806,15 @@ impl Checker<'_> {
                 self.diagnostics.push(d);
             }
         }
-        for (loan, mode, origin) in self.loans.clone() {
+        let writes = matches!(usage, Usage::Borrow(Pass::Inout))
+            || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy);
+        for (loan, mode, origin) in &self.loans {
             let reserved =
-                mode == Pass::Inout && self.reserved_loans.contains(&(origin.start, origin.end));
-            let exclusive = (mode != Pass::In && !reserved)
-                || matches!(usage, Usage::Borrow(Pass::Inout))
-                || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy);
+                *mode == Pass::Inout && self.reserved_loans.contains(&(origin.start, origin.end));
+            let exclusive = (*mode != Pass::In && !reserved) || writes;
             if exclusive && loan.overlaps(p) {
                 transfer_allowed = false;
-                self.error(
+                self.diagnostics.push(Diagnostic::new(
                     "E0301",
                     format!(
                         "access to '{}' conflicts with active argument loan '{}'",
@@ -1795,21 +1822,16 @@ impl Checker<'_> {
                         loan.display()
                     ),
                     span.clone(),
-                );
-                self.related(origin, "conflicting argument access requested here");
-                self.related(b.span.clone(), "accessed binding introduced here");
-                self.help("An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.");
+                )
+                .with_related(origin.clone(), "conflicting argument access requested here")
+                .with_related(b.span.clone(), "accessed binding introduced here")
+                .with_help("An exclusive argument loan cannot overlap another access while the call's arguments are evaluated."));
             }
         }
-        if (matches!(usage, Usage::Borrow(Pass::Inout))
-            || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy))
-            && !self.loop_borrows.is_empty()
-            && !self.check_loop_borrows(p, &span)
-        {
+        if writes && !self.loop_borrows.is_empty() && !self.check_loop_borrows(p, &span) {
             transfer_allowed = false;
         }
-        if (matches!(usage, Usage::Borrow(Pass::Inout))
-            || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy))
+        if writes
             && !self.view_sources.is_empty()
             && !self.check_view_sources(
                 p,
@@ -1824,14 +1846,12 @@ impl Checker<'_> {
         {
             transfer_allowed = false;
         }
-        let writes = matches!(usage, Usage::Borrow(Pass::Inout))
-            || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy);
-        for (borrowed, origin, lent) in self.match_borrows.clone() {
+        for (borrowed, origin, lent) in &self.match_borrows {
             // An `inout` element view (§13) lends its sequence
             // exclusively: the arms cannot even read it.
-            if (writes || lent == Pass::Inout) && borrowed.overlaps(p) {
+            if (writes || *lent == Pass::Inout) && borrowed.overlaps(p) {
                 transfer_allowed = false;
-                self.error(
+                self.diagnostics.push(Diagnostic::new(
                     "E0301",
                     format!(
                         "access to '{}' conflicts with the borrow of '{}' by an enclosing match",
@@ -1839,13 +1859,13 @@ impl Checker<'_> {
                         borrowed.display()
                     ),
                     span.clone(),
-                );
-                self.related(origin, "this match lends the place to its arms");
-                self.help("The bindings of a match on a borrowed place borrow its payloads; the place cannot be written, lent `inout` or moved until the match ends.");
+                )
+                .with_related(origin.clone(), "this match lends the place to its arms")
+                .with_help("The bindings of a match on a borrowed place borrow its payloads; the place cannot be written, lent `inout` or moved until the match ends."));
             }
         }
         match usage {
-            Usage::Own if self.mode(&ty) != Mode::Copy => {
+            Usage::Own if writes => {
                 if b.pass != Pass::Sink {
                     transfer_allowed = false;
                     self.error(
@@ -2285,6 +2305,14 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, _) if Pass::from_receiver_marker(op).is_some() => {
+                self.error(
+                    "E0308",
+                    "a parenthesized pass mode needs a method call",
+                    e.span.clone(),
+                );
+                Type::Infer
+            }
             ExprKind::Unary(op, v) if op == "*" => self.region_deref(v, env, e.span.clone()),
             ExprKind::Unary(op, v) if let Some(conversion) = crate::numeric::conversion(op) => {
                 self.conversion_expr(op, conversion, v, env, e.span.clone())
@@ -2642,19 +2670,31 @@ impl Checker<'_> {
                 // type is not copy borrows it: the pattern's bindings are
                 // `in` borrows of its payloads, `Box` contents included, so a
                 // borrowed tree can be walked any number of times (§4.3).
-                let view = self.element_view_scrutinee(value, arms, env);
+                let Some(rows) = or_patterns::arms(arms) else {
+                    self.error(
+                        "E0214",
+                        "or-pattern alternatives exceed the coverage limit",
+                        e.span.clone(),
+                    );
+                    return Type::Infer;
+                };
+                let view = self.element_view_scrutinee(value, &rows, env);
                 let borrowed = view
                     .as_ref()
                     .map(|(pass, _)| *pass)
                     .or_else(|| self.borrowed_scrutinee(value, env));
-                if borrowed.is_some() && arms.iter().any(|(_, body)| body.match_guard().is_some()) {
+                if borrowed.is_some()
+                    && arms.iter().any(|(pattern, body)| {
+                        pattern.has_alternatives() || body.match_guard().is_some()
+                    })
+                {
                     self.guarded_borrows.insert((e.span.start, e.span.end));
                 }
                 let usage = borrowed.map_or(Usage::Own, |_| Usage::Borrow(Pass::In));
                 self.element_view = view.as_ref().map(|(pass, _)| *pass);
                 let t = self.expr(value, env, usage);
                 self.element_view = None;
-                self.coverage(arms, &t, e.span.clone());
+                self.coverage(&rows, &t, e.span.clone());
                 let borrow_base = self.match_borrows.len();
                 match view {
                     // An element view (§13) borrows its sequence for the
@@ -2672,15 +2712,39 @@ impl Checker<'_> {
                 let original = env.clone();
                 let mut branches = vec![];
                 let mut result = Type::named("Never");
-                // An or-pattern arm `p | q => e` arrives as consecutive arms
-                // sharing one body expression (the same span). Each
-                // alternative must bind the same names at the same types.
-                let mut group: Option<(Span, Vec<(String, Type)>)> = None;
-                for (pat, body) in arms {
+                let bindings = |env: &Env| {
+                    env.bindings
+                        .iter()
+                        .filter(|(name, binding)| {
+                            original
+                                .bindings
+                                .get(*name)
+                                .is_none_or(|old| old.span != binding.span)
+                        })
+                        .map(|(name, binding)| (name.clone(), binding.ty.clone(), binding.pass))
+                        .collect::<Vec<_>>()
+                };
+                for group in rows.chunk_by(|a, b| a.1.span == b.1.span) {
+                    let (pat, body) = &group[0];
                     let mut arm = original.clone();
-                    self.bind_mode(pat, &t, &mut arm, borrowed.unwrap_or(Pass::Sink));
-                    let repeat = group.as_ref().is_some_and(|(s, _)| *s == body.span);
-                    let before = self.diagnostics.len();
+                    let pass = borrowed.unwrap_or(Pass::Sink);
+                    self.bind_mode(pat, &t, &mut arm, pass);
+                    let typed = bindings(&arm);
+                    for (alternative, _) in &group[1..] {
+                        let mut alt = original.clone();
+                        self.bind_mode(alternative, &t, &mut alt, pass);
+                        if bindings(&alt) != typed {
+                            self.error(
+                                "E0214",
+                                "every alternative of an or-pattern must bind the same names, types and modes",
+                                alternative.span.clone(),
+                            );
+                        }
+                    }
+                    let names = typed
+                        .into_iter()
+                        .map(|(name, _, _)| name)
+                        .collect::<Vec<_>>();
                     let arm_body = if let Some((condition, guarded)) = body.match_guard() {
                         let mut guard_env = arm.clone();
                         for (name, binding) in &mut guard_env.bindings {
@@ -2716,42 +2780,6 @@ impl Checker<'_> {
                         body
                     };
                     let arm_type = self.expr_expected(arm_body, &mut arm, Usage::Own, expected);
-                    let names = arm
-                        .bindings
-                        .iter()
-                        .filter(|(n, b)| {
-                            original
-                                .bindings
-                                .get(*n)
-                                .is_none_or(|old| old.span != b.span)
-                        })
-                        .map(|(n, _)| n.clone())
-                        .collect::<Vec<_>>();
-                    let typed = names
-                        .iter()
-                        .map(|n| (n.clone(), arm.bindings[n].ty.clone()))
-                        .collect::<Vec<_>>();
-                    if repeat {
-                        // The shared body was checked for an earlier
-                        // alternative: keep only diagnostics that are new.
-                        let fresh = self.diagnostics.split_off(before);
-                        for d in fresh {
-                            if !self.diagnostics[..before].iter().any(|o| {
-                                o.code == d.code && o.span == d.span && o.message == d.message
-                            }) {
-                                self.diagnostics.push(d);
-                            }
-                        }
-                        if group.as_ref().is_some_and(|(_, first)| *first != typed) {
-                            self.error(
-                                "E0214",
-                                "every alternative of an or-pattern must bind the same names at the same types",
-                                pat.span.clone(),
-                            );
-                        }
-                    } else {
-                        group = Some((body.span.clone(), typed));
-                    }
                     self.exhaust(&arm, names.clone(), body.span.clone());
                     for n in names {
                         arm.bindings.remove(&n);
@@ -3243,6 +3271,7 @@ impl Checker<'_> {
                 && !env.bindings.contains_key(label)
                 && let Some(effect) = self.region_capability(label)
             {
+                self.check_receiver_mode(base, Pass::In);
                 return self.region_op(&effect, method, args, env, span, expected);
             }
             if let ExprKind::Name(label) = &base.kind
@@ -3259,6 +3288,7 @@ impl Checker<'_> {
                 && let Some(decl) = self.world.effects.get(&effect.name)
                 && let Some(f) = decl.ops.iter().find(|f| &f.name == method)
             {
+                self.check_receiver_mode(base, Pass::In);
                 let mut f = f.clone();
                 f.generics = decl.generics.clone();
                 let mut vars = BTreeMap::new();
@@ -3290,6 +3320,7 @@ impl Checker<'_> {
                 && (crate::numeric::FloatKind::from_type(&t).is_some()
                     || t == Type::Infer && Place::from_expr(base).is_none())
             {
+                self.check_receiver_mode(base, Pass::In);
                 self.by_value_operands("to_bits", types, args, 0, &span);
                 let ty = self.expr(base, env, Usage::Own);
                 if let Some(kind) = crate::numeric::FloatKind::from_type(&ty) {
@@ -3806,7 +3837,12 @@ impl Checker<'_> {
         }
         let mut actuals = vec![];
         if let Some(e) = receiver {
-            actuals.push((e, None));
+            actuals.push((
+                e,
+                self.receiver_modes
+                    .get(&(e.span.start, e.span.end))
+                    .copied(),
+            ));
         }
         actuals.extend(
             args.iter()
@@ -4190,6 +4226,17 @@ impl Checker<'_> {
         self.calls.insert((span.start, span.end), vars.clone());
         self.generic_bounds(&f.generics, vars, span);
         substitute(&f.result, vars)
+    }
+    fn check_receiver_mode(&mut self, base: &Expr, expected: Pass) {
+        if let Some(&pass) = self.receiver_modes.get(&(base.span.start, base.span.end))
+            && pass != expected
+        {
+            self.error(
+                "E0308",
+                format!("receiver mode {pass:?} does not match {expected:?} parameter"),
+                base.span.clone(),
+            );
+        }
     }
     fn constrain_literals(&mut self, e: &Expr, target: &Type) {
         let key = (e.span.start, e.span.end);
@@ -5254,11 +5301,11 @@ impl Checker<'_> {
     fn irrefutable(&self, p: &Pattern, t: &Type) -> bool {
         matrix_covered(self.world, &[vec![p.clone()]], std::slice::from_ref(t), 0)
     }
-    fn coverage(&mut self, arms: &[(Pattern, Expr)], t: &Type, span: Span) {
+    fn coverage(&mut self, arms: &[or_patterns::Arm<'_>], t: &Type, span: Span) {
         let rows = arms
             .iter()
             .filter(|(_, body)| body.match_guard().is_none())
-            .map(|(p, _)| vec![p.clone()])
+            .map(|(p, _)| vec![p.as_ref().clone()])
             .collect::<Vec<_>>();
         if !matrix_covered(self.world, &rows, std::slice::from_ref(t), 0) {
             self.error(

@@ -69,6 +69,20 @@ pub enum Pass {
     Inout,
     Sink,
 }
+impl Pass {
+    pub fn receiver_marker(self) -> &'static str {
+        match self {
+            Self::In => "$receiver_in",
+            Self::Inout => "$receiver_inout",
+            Self::Sink => "$receiver_sink",
+        }
+    }
+    pub fn from_receiver_marker(marker: &str) -> Option<Self> {
+        [Self::In, Self::Inout, Self::Sink]
+            .into_iter()
+            .find(|pass| pass.receiver_marker() == marker)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Type {
     /// A numeric literal awaiting its contextual integer type.
@@ -464,6 +478,10 @@ pub struct TraitBoundSyntax {
 /// identifier can spell it, and the frontend normalizes every occurrence to
 /// an ordinary type or rejects the module; it never reaches a checked World.
 pub const PROJECTION_TYPE: &str = "$projection";
+pub const PROJECTION_ARITY: usize = 3;
+pub const PROJECTION_SUBJECT: usize = 0;
+pub const PROJECTION_TRAIT: usize = 1;
+pub const PROJECTION_MEMBER: usize = 2;
 /// The second-class trait object type `dyn Trait[args]` (manuscript §7.1):
 /// `Named(DYN_TYPE, [Named(Trait, args)])`. `dyn` is not a type name, so the
 /// encoding cannot collide with a user type. The frontend
@@ -501,20 +519,24 @@ pub fn projection_type(
     )
 }
 pub fn as_projection(t: &Type) -> Option<ProjectionSyntax<'_>> {
-    match t {
-        Type::Named(n, args) if n == PROJECTION_TYPE => match args.as_slice() {
-            [self_ty, Type::Named(tr, targs), Type::Named(assoc, a)] if a.is_empty() => {
-                Some(ProjectionSyntax {
-                    self_ty,
-                    trait_name: (tr != PROJECTION_ANY_TRAIT).then_some(tr.as_str()),
-                    trait_args: targs,
-                    assoc,
-                })
-            }
-            _ => None,
-        },
-        _ => None,
+    let Type::Named(name, args) = t else {
+        return None;
+    };
+    if name != PROJECTION_TYPE || args.len() != PROJECTION_ARITY {
+        return None;
     }
+    let Type::Named(trait_name, trait_args) = &args[PROJECTION_TRAIT] else {
+        return None;
+    };
+    let Type::Named(assoc, member_args) = &args[PROJECTION_MEMBER] else {
+        return None;
+    };
+    member_args.is_empty().then_some(ProjectionSyntax {
+        self_ty: &args[PROJECTION_SUBJECT],
+        trait_name: (trait_name != PROJECTION_ANY_TRAIT).then_some(trait_name.as_str()),
+        trait_args,
+        assoc,
+    })
 }
 
 /// Elaboration metadata a checked World carries about source trait
@@ -636,6 +658,8 @@ pub struct Clause {
 }
 /// Unspellable method name used to elaborate checked sequence indexing.
 pub const CHECKED_INDEX: &str = "$checked_index";
+/// Unspellable constructor encoding alternatives in a source match pattern.
+pub const OR_PATTERN: &str = "$or_pattern";
 /// Unspellable marker for the trailing rest of a named-field pattern.
 pub const PATTERN_REST: &str = "$pattern_rest";
 /// Unspellable final field of a functional struct update.
@@ -756,6 +780,23 @@ pub struct Pattern {
     pub float_kind: Option<crate::numeric::FloatKind>,
 }
 impl Pattern {
+    pub fn alternatives(&self) -> Option<&[(String, Pattern)]> {
+        match &self.kind {
+            PatternKind::Constructor { name, fields, .. } if name == OR_PATTERN => Some(fields),
+            _ => None,
+        }
+    }
+
+    pub fn has_alternatives(&self) -> bool {
+        match &self.kind {
+            PatternKind::Tuple(children) => children.iter().any(Self::has_alternatives),
+            PatternKind::Constructor { name, fields, .. } => {
+                name == OR_PATTERN || fields.iter().any(|(_, child)| child.has_alternatives())
+            }
+            _ => false,
+        }
+    }
+
     /// The exact integer value of a literal pattern.
     pub fn integer_value(&self) -> Option<crate::numeric::wide::Exact> {
         use crate::numeric::{IntegerKind, wide::Exact};

@@ -354,8 +354,17 @@ impl Checker<'_> {
             );
         }
         if op == SeqOp::AsSlice {
+            self.check_receiver_mode(
+                base,
+                if method == "as_slice_mut" {
+                    Pass::Inout
+                } else {
+                    Pass::In
+                },
+            );
             return Some(self.slice_view(base, None, env, span, method == "as_slice_mut"));
         }
+        self.check_receiver_mode(base, op.receiver_pass());
         let arity = match op {
             SeqOp::Len
             | SeqOp::SliceLen
@@ -669,7 +678,7 @@ impl Checker<'_> {
     pub(super) fn element_view_scrutinee(
         &mut self,
         value: &Expr,
-        arms: &[(Pattern, Expr)],
+        arms: &[crate::check::or_patterns::Arm<'_>],
         env: &Env,
     ) -> Option<(Pass, Place)> {
         let ExprKind::Call { callee, args, .. } = &value.kind else {

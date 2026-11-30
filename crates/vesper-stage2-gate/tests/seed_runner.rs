@@ -231,13 +231,10 @@ fn stage2_resolves_trait_and_model_names_in_their_modules() {
         let dir = fresh("trait-model-namespaces");
         let compiler = stage_a(&dir);
         let package = dir.join("wrap");
-        write_probe(
-            &package,
-            &manifest("trait-model-namespaces"),
-            r#"use self::left::{Point as LPoint, Score as LeftScore, Selected as LeftModel};
+        let source = r#"use self::left::{Point as LPoint, Score as LeftScore, Selected as LeftModel};
 use self::right as rhs;
 
-fn left_value(in point: LPoint) -> [LPoint as LeftScore]::Out {
+fn left_value(in point: LPoint) -> [LPoint as self::left::Score]::Out {
     with model LeftModel { LeftScore::score(point) }
 }
 
@@ -247,8 +244,8 @@ fn main() -> u64 {
     let right_value: [rhs::Point as rhs::Score]::Out = with model rhs::Selected { rhs::Score::score(b) };
     left_value(a) +% right_value
 }
-"#,
-        );
+"#;
+        write_probe(&package, &manifest("trait-model-namespaces"), source);
         let module = r#"pub copy struct Point { n: u64 }
 pub trait Score { type Out: mod copy; fn score(in self) -> Self::Out; }
 impl Score for Point { type Out = u64; fn score(in self) -> u64 { self.n } }
@@ -256,6 +253,8 @@ pub model Selected: Score for Point {
     type Out = u64;
     fn score(in self) -> u64 { self.n *% 2 }
 }
+pub trait Read { fn read(in self) -> u64; }
+impl Read for Point { fn read(in self) -> u64 { self.n } }
 "#;
         std::fs::write(package.join("src/left.ves"), module).unwrap();
         std::fs::write(package.join("src/right.ves"), module).unwrap();
@@ -263,6 +262,18 @@ pub model Selected: Score for Point {
         assert_eq!(
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
+        );
+
+        let boxed = source.replace(
+            "left_value(a) +% right_value",
+            r#"let boxed: Box[dyn rhs::Read] = Box::new[dyn self::right::Read](b);
+    if boxed.read() == 11 { left_value(a) +% right_value } else { 0 }"#,
+        );
+        std::fs::write(package.join("src/lib.ves"), boxed).unwrap();
+        let error = build_compiler_package_probe(&compiler, &dir).unwrap_err();
+        assert!(
+            error.contains("boxed trait objects require a backend with vtable support"),
+            "{error}"
         );
     });
 }
@@ -414,6 +425,46 @@ fn main() -> u64 {
         ] {
             let error = build(&compiler, &dir, label, source).unwrap_err();
             assert!(error.contains("E1531"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_checks_explicit_method_receiver_modes() {
+    with_large_stack(|| {
+        let dir = fresh("method-receiver-modes");
+        let compiler = stage_a(&dir);
+        let source = r#"linear struct Ticket { n: u64 }
+impl Ticket {
+    fn bump(inout self, n: u64) { self.n = self.n +% n; }
+    fn finish(sink self) -> u64 { let Ticket { n } = self; n }
+}
+fn main() -> u64 {
+    let mut ticket = Ticket { n: 38 };
+    let mut values = ChunkSeq[u64]::new();
+    (inout values).push(3);
+    let sink: u64 = 0;
+    (inout ticket).bump((in values).len() +% (sink | 3));
+    (sink ticket).finish()
+}
+"#;
+        let component = build(&compiler, &dir, "explicit-receivers", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (name, wrong) in [
+            (
+                "inherent-receiver",
+                source.replace("(sink ticket)", "(in ticket)"),
+            ),
+            (
+                "primitive-receiver",
+                source.replace("(inout values)", "(in values)"),
+            ),
+        ] {
+            let error = build(&compiler, &dir, name, &wrong).unwrap_err();
+            assert!(error.contains("E0308 receiver mode"), "{error}");
         }
     });
 }
@@ -862,6 +913,73 @@ fn main() -> u64 {
         ] {
             let error = build(&compiler, &dir, label, source).unwrap_err();
             assert!(error.contains("E0200"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_shares_nested_or_pattern_arms() {
+    with_large_stack(|| {
+        let dir = fresh("nested-or-patterns");
+        let compiler = stage_a(&dir);
+        let source = r#"
+enum Shade { Light, Dark }
+fn classify(x: Option[(Shade, u64, u64)]) -> u64 {
+    match x {
+        Option::Some((Shade::Light | Shade::Dark, value, _))
+        | Option::Some((Shade::Light | Shade::Dark, _, value))
+            if value == 42 => 1,
+        Option::Some((_, _, second)) => second,
+        Option::None => 0,
+    }
+}
+fn main() -> u64 { classify(Option::Some((Shade::Dark, 1, 42))) }
+"#;
+        let component = build(&compiler, &dir, "nested-guard", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let alternatives = (0..512)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let wide = format!(
+            "fn classify(x: u64) -> u64 {{ match x {{ {alternatives} => 42, _ => 0 }} }}
+             fn main() -> u64 {{ classify(511) }}"
+        );
+        let component = build(&compiler, &dir, "wide-alternatives", &wide).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let deep = format!(
+            "fn main() -> u64 {{ {}42{} }}",
+            "match true { true | false => ".repeat(35),
+            " }".repeat(35)
+        );
+        let component = build(&compiler, &dir, "nested-depth", &deep).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let parts = vec!["0 | 1"; 20].join(", ");
+        let values = vec!["0"; 20].join(", ");
+        let costly =
+            format!("fn main() -> u64 {{ match ({values}) {{ ({parts}) => 7, _ => 0 }} }}");
+        for (label, invalid) in [
+            ("branch-budget", costly.as_str()),
+            (
+                "binding-names",
+                "fn main() -> u64 { match (1u64, 2u64) { (x | y, _) => 1 } }",
+            ),
+            (
+                "binding-types",
+                "fn main() -> u64 { match (1u64, 2u8) { (x, _) | (_, x) => 1 } }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, invalid).unwrap_err();
+            assert!(error.contains("E0214"), "{label}: {error}");
         }
     });
 }

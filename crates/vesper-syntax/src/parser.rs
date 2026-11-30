@@ -217,10 +217,7 @@ impl Parse {
 /// Combined guarded descent/AST wrapping depth; additional helper frames are
 /// bounded by this count. This is not a checker/runtime termination guarantee.
 pub const HARD_PARSE_DEPTH: usize = 128;
-/// The total token weight of the match-arm bodies that or-pattern
-/// alternatives may copy in one parse. Each extra alternative copies its
-/// body, and nested or-patterns multiply, so without a budget a short
-/// source could expand into an exponentially large AST.
+/// Upper bound on the total nodes in expanded choice rows of one match.
 pub const OR_PATTERN_EXPANSION: usize = 1 << 18;
 
 /// Built-in effect of a lexical Strata region (design §15.2). A source
@@ -521,7 +518,7 @@ fn parse_module_profile(
         halted: false,
         halt_kind: None,
         expr_heights: Default::default(),
-        expansion: 0,
+        allow_or_pattern: false,
         editor: false,
         site_limit: 0,
         site_exhausted: false,
@@ -682,9 +679,8 @@ struct Parser<'a> {
     halted: bool,
     halt_kind: Option<lexer::LexLimitKind>,
     expr_heights: std::collections::HashMap<(usize, usize), usize>,
-    /// Token weight of the or-pattern bodies copied so far (see
-    /// [`OR_PATTERN_EXPANSION`]).
-    expansion: usize,
+    /// Whether pipes in a nested pattern belong to a match arm.
+    allow_or_pattern: bool,
     editor: bool,
     site_limit: usize,
     site_exhausted: bool,
@@ -1066,6 +1062,15 @@ impl<'a> Parser<'a> {
     }
     /// At the root of a qualified path: `self::`, `super::` or
     /// `@scope/name::` (manuscript ch 11.3, "Qualified paths").
+    fn at_dyn_type(&self, at: usize) -> bool {
+        self.at_word(at, DYN_TYPE)
+            && match self.nth(at + 1) {
+                K::Upper | K::At => true,
+                K::Lower | K::SelfKw => self.nth(at + 2) == K::ColonColon,
+                _ => false,
+            }
+    }
+
     fn at_path_root(&self) -> bool {
         match self.kind() {
             K::SelfKw => self.nth(1) == K::ColonColon,
@@ -2213,7 +2218,7 @@ impl<'a> Parser<'a> {
         let mut after_as = false;
         for token in self.tokens[self.pos..].iter().filter(|t| !t.kind.trivia()) {
             let k = token.kind;
-            if after_as && matches!(k, K::Upper | K::Lower | K::At) {
+            if after_as && matches!(k, K::Upper | K::Lower | K::At | K::SelfKw) {
                 return BracketType::Projection;
             }
             after_as =
@@ -2341,9 +2346,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(K::RBracket);
             Type::Named(SHAPE_TYPE.into(), dims)
-        } else if self.at_word(0, DYN_TYPE)
-            && (matches!(self.nth(1), K::Upper | K::At) || self.nth(2) == K::ColonColon)
-        {
+        } else if self.at_dyn_type(0) {
             // `dyn Trait[args]` (manuscript §5 `DynType`, §7.1).
             self.bump_token();
             let name = self.scoped_item_name();
@@ -2760,7 +2763,7 @@ impl<'a> Parser<'a> {
                 } else if self.at(K::Lower)
                     && !self.primitive()
                     && !self.at_path_root()
-                    && !(self.at_word(0, DYN_TYPE) && self.nth(1) == K::Upper)
+                    && !self.at_dyn_type(0)
                 {
                     let label = self.bump();
                     if self.eat(K::Colon) {
@@ -3505,22 +3508,13 @@ impl<'a> Parser<'a> {
         let mut arms = vec![];
         while !self.at(K::RBrace) && !self.at(K::Eof) {
             let before = self.pos;
-            // `p | q => e` is one arm per alternative sharing the body: the
-            // AST holds consecutive arms whose bodies are the same expression
-            // (same span), which the checker groups again.
-            let mut alternatives = vec![self.pattern()];
-            while self.eat(K::Pipe) {
-                alternatives.push(self.pattern());
-            }
+            let previous = std::mem::replace(&mut self.allow_or_pattern, true);
+            let pat = self.pattern();
+            self.allow_or_pattern = previous;
             let outer_values = self.bound_values.mark();
-            for pat in &alternatives {
-                pattern_bindings(pat, &mut self.bound_values);
-            }
-            let (guard_start, expanded) = (self.pos, self.expansion);
+            pattern_bindings(&pat, &mut self.bound_values);
             let guard = self.eat(K::If).then(|| self.restricted());
-            let guard_tokens = self.pos - guard_start;
             self.expect(K::FatArrow);
-            let body_start = self.pos;
             let body = self.expr();
             let block_body = matches!(body.kind, ExprKind::Block { .. });
             let body = match guard {
@@ -3542,17 +3536,7 @@ impl<'a> Parser<'a> {
                 None => body,
             };
             self.bound_values.restore(outer_values);
-            // A body's weight is its tokens plus the copies nested in it.
-            let weight = guard_tokens + (self.pos - body_start) + (self.expansion - expanded);
-            let copies = weight.saturating_mul(alternatives.len() - 1);
-            self.expansion = self.expansion.saturating_add(copies);
-            if self.expansion > OR_PATTERN_EXPANSION {
-                self.error("or-pattern alternatives copy too much code; split the match");
-                alternatives.truncate(1);
-            }
-            for pat in alternatives {
-                arms.push((pat, body.clone()));
-            }
+            arms.push((pat, body));
             if !self.eat(K::Comma) && !self.at(K::RBrace) && !(block_body && self.pos > before) {
                 self.error("expected ',' between match arms");
                 break;
@@ -4021,7 +4005,7 @@ impl<'a> Parser<'a> {
                             text == "fn"
                                 || (text == "super" && self.nth(2) == K::ColonColon)
                                 // `Box::new[dyn Trait](x)` (§7.3)
-                                || (text == DYN_TYPE && self.nth(2) == K::Upper)
+                                || self.at_dyn_type(1)
                                 || (vesper_core::numeric::is_scalar_name(text)
                                     && !matches!(text, "Unit" | "Never"))
                         };
@@ -4304,6 +4288,22 @@ impl<'a> Parser<'a> {
                 }
                 K::LParen => {
                     self.bump_token();
+                    if self.at(K::In)
+                        || matches!(self.kind(), K::Inout | K::Sink)
+                            && self.pass_word_is_mode(false)
+                            && !matches!(self.nth(1), K::Pipe | K::Or)
+                    {
+                        let (pass, _) = self.pass();
+                        let operand = self.delimited_expr();
+                        self.expect(K::RParen);
+                        if !self.at(K::Dot) {
+                            self.error("a parenthesized pass mode needs a method call");
+                        }
+                        return Expr {
+                            kind: ExprKind::Unary(pass.receiver_marker().into(), Box::new(operand)),
+                            span: start..self.end(),
+                        };
+                    }
                     let mut values = vec![];
                     let mut comma = false;
                     while !self.at(K::RParen) && !self.at(K::Eof) {
@@ -4501,24 +4501,48 @@ impl<'a> Parser<'a> {
     }
     fn pattern_inner(&mut self) -> Pattern {
         self.builder.start_node(PATTERN);
-        let first = self.pattern_atom();
-        let pattern = if self.eat(K::DotDotEq) {
-            let last = self.pattern_atom();
-            let span = first.span.start..last.span.end;
+        let first = self.pattern_range();
+        let pattern = if self.allow_or_pattern && self.eat(K::Pipe) {
+            let start = first.span.start;
+            let mut fields = vec![(String::new(), first)];
+            loop {
+                fields.push((String::new(), self.pattern_range()));
+                if !self.eat(K::Pipe) {
+                    break;
+                }
+            }
             Pattern {
                 integer_kind: None,
                 float_kind: None,
-                kind: PatternKind::Range {
-                    first: Box::new(first),
-                    last: Box::new(last),
+                kind: PatternKind::Constructor {
+                    name: OR_PATTERN.into(),
+                    fields,
+                    named: false,
                 },
-                span,
+                span: start..self.end(),
             }
         } else {
             first
         };
         self.builder.finish_node();
         pattern
+    }
+    fn pattern_range(&mut self) -> Pattern {
+        let first = self.pattern_atom();
+        if !self.eat(K::DotDotEq) {
+            return first;
+        }
+        let last = self.pattern_atom();
+        let span = first.span.start..last.span.end;
+        Pattern {
+            integer_kind: None,
+            float_kind: None,
+            kind: PatternKind::Range {
+                first: Box::new(first),
+                last: Box::new(last),
+            },
+            span,
+        }
     }
     fn pattern_atom(&mut self) -> Pattern {
         let start = self.start();

@@ -455,7 +455,7 @@ ReturnClause   ::= 'return' Pat '=>' Expr ;
 OpClause       ::= LowerIdent '(' PatList? ')' '=>' Expr ','? ;
 
 MatchExpr      ::= 'match' HeaderExpr '{' MatchArm* '}' ;
-MatchArm       ::= Pat ( '|' Pat )* ( 'if' HeaderExpr )? '=>' Expr ','? ;
+MatchArm       ::= Pat ( 'if' HeaderExpr )? '=>' Expr ','? ;
 IfExpr         ::= 'if' CondHead Block ( 'else' ( IfExpr | Block ) )? ;
 CondHead       ::= HeaderExpr | 'let' Pat '=' HeaderExpr ;
 LoopExpr       ::= 'loop' Block ;
@@ -488,7 +488,9 @@ BinOp          ::= '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>='
 DottedBinOp    ::= '.' ( '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
                        | '==' | '!=' | '<' | '>' ) SymbolTail? ;
 UnaryExpr      ::= ( '!' | '-' | '~' )? PostfixExpr ;
-PostfixExpr    ::= PrimaryExpr PostfixOp* ;
+PostfixExpr    ::= ( PrimaryExpr | ReceiverCall ) PostfixOp* ;
+ReceiverCall   ::= '(' PassMode Expr ')' '.' LowerIdent ( '[' TypeArgs ']' )?
+                   '(' ArgList? ')' ;
 PostfixOp      ::= '(' ArgList? ')'                    (* value or effect call *)
                  | '[' TypeArgs ']' '(' ArgList? ')'   (* LL(2) generic instantiation *)
                  | '[' '?' Expr ']'                    (* total sequence index *)
@@ -513,7 +515,8 @@ PathRoot       ::= ( UseRoot | LowerIdent ) '::' ( LowerIdent '::' )* ;
 FloatBitPath   ::= ( 'f32' | 'f64' ) '::' 'from_bits' ;
 
 (* ==================== 7. PATTERNS & LEXICAL TOKENS ===================== *)
-Pat            ::= '_' | LowerIdent | Literal | '(' PatList? ')' | PatternSugar
+Pat            ::= PatAtom ( '|' PatAtom )* ;      (* alternatives only in match arms *)
+PatAtom        ::= '_' | LowerIdent | Literal | '(' PatList? ')' | PatternSugar
                  | Path ( '(' PatList? ')' | '{' FieldPatList? '}' )?
                  | RangeBound '..=' RangeBound ;
 RangeBound     ::= '-'? IntLit | CharacterLit | ByteLit | Path ;
@@ -595,7 +598,7 @@ during declaration collection and type checking.
 
 *Inclusive integer patterns.* A match pattern `LOW..=HIGH` includes both endpoints. Each endpoint is an integer, character or byte literal, or a visible folded integer constant. Explicit literal kinds must match the integer scrutinee type. Both endpoint values must fit that type, and the first must be no greater than the last. Intervals may occur inside a constructor or tuple pattern, as in `Some(b'0'..=b'9')`. A match still needs a fallback that covers the integer payload. The compiler compares the bounds directly.
 
-*Or-patterns.* A `match` arm `p1 | p2 | ... => e` has one or more alternatives: it means exactly the arms `p1 => e`, `p2 => e`, ... in that order, so the value takes the first alternative that matches, every alternative counts toward exhaustiveness, and the body is checked once per alternative, with that alternative's bindings. Every alternative must bind the same names at the same types (`E0214`); a diagnostic in the shared body is reported once. `|` separates alternatives only at the top of an arm's pattern: nested or-patterns (`Some(1 | 2)`), a leading `|` and guards are not part of the grammar. _Current implementation:_ backends see one arm per alternative, so the body's code is emitted once per alternative; the self-hosted Stage 1 checker (`packages/vesper-compiler`) does not accept or-patterns.
+*Or-patterns.* A `match` pattern can use `p1 | p2` at the top level or inside a tuple or constructor, as in `Some(1 | 2)`. The first matching alternative supplies the arm's bindings. Children are tested in source order, with later children varying first when they have independent choices. All alternatives must bind the same names at the same types and modes (`E0214`). An unguarded arm contributes every alternative to exhaustiveness. A guarded arm evaluates its condition once after the first matching alternative. A false guard proceeds to the next arm and leaves the scrutinee available there. The compiler joins the successful alternatives into one guard and one body, checking and emitting each once. A pattern product whose expanded rows exceed the coverage limit is rejected with `E0214`.
 
 *Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, or `TaggedDelimExpr`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
 
@@ -654,7 +657,7 @@ The following additions and migrations are design proposals. They describe how t
 
 ==== Parameter modes, projections and effects
 
-Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Method receivers follow the same rules via `(inout x).update()` or `(sink tx).commit()`. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. Extend the standalone Stage 2 call-loan checks to accesses while argument expressions are evaluated.
+Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Require receiver markers when a method exclusively borrows or consumes a place. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. Extend the standalone Stage 2 call-loan checks to accesses while argument expressions are evaluated.
 
 Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions.
 
@@ -662,7 +665,7 @@ A handler with a comma-separated head lists the effects it discharges in that sc
 
 ==== Control flow, patterns and updates
 
-Extend the integer interval syntax with an exclusive upper bound written `..`. Or-patterns can be nested and their alternatives must agree on binding names, types and modes. Lower alternatives into a shared guard and body with one set of incoming bindings, preserving first-match order and ownership across failed tests.
+Extend the integer interval syntax with an exclusive upper bound written `..`.
 
 The checked `field_shorthand` lint (L0104) changes `{ field: field }` to `{ field }` for a local of the same name. The fix preserves intervening comments by leaving those expressions intact.
 
@@ -895,6 +898,8 @@ _Current implementation:_ the production checker has no `~>` typestate transitio
 )
 
 This is a contract schema: the existing place calculus proves disjoint mutable/shared call safety, while the heap-field strong-update model proves havoc and its correspondence with lens patching. Allocation, linear heap payloads, and an integrated `out` semantics are still required to prove this entire rule.
+
+*Explicit method receivers.* Write `(inout point).update(dx)` or `(sink transaction).commit()` to show how a method uses its receiver. The marker must agree with the resolved method’s receiver parameter. The existing place, loan and consumption rules apply to the indicated receiver. A plain dotted call takes its receiver mode from the method signature.
 
 *Two-phase argument loans.* Every `inout` loan a call takes, of its receiver (`s.push(v)`, `s.try_set(i, v)`, or a method `p.bump(v)` whose `self` is `inout`) or of a plain argument (`f(inout s, v)`), is _reserved_ while the call's other arguments are evaluated and _activated_ only when the callee is entered. A reserved loan admits shared reads of its place: an argument may read it through `in` in a nested call or by copying a scalar (an integer, float, `bool` or `Unit`), and sees the value from before the call, as in `s.try_set(i, wrapping_add(s.get(i), 1))`, `s.push(s.len())`, `f(inout c, g(in c))` or `f(inout s, s.n)`. Writes, moves and `inout` loans of an overlapping place in the arguments are still refused (`E0301`, and `E0410` in the Place IR check), including the inner call of `w(inout o, w(inout o, 0))`, and an argument loan that is still live when the call is entered may not overlap the activated loan (`s.extend(in s[..])`, `f(inout p, in p)`, or a copy aggregate `f(inout q, q.p)`, which a backend may lend by address). The evaluator, native code and the Lean extraction evaluate the arguments before the call, so they agree. _Current implementation:_ the self-hosted Stage 1 checker (`packages/vesper-compiler`) does not reserve these loans, so it stays stricter and refuses these programs.
 
