@@ -2,6 +2,7 @@ use @vesper/serde::{Doc, Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
 use self::schema_emit::{boolean_domain, identifier, nullable_boolean_type, required_property};
+use self::schema_bound::{boolean_record_size_bound};
 use self::typed_codec::{emit_typed_codec};
 
 const ROOT: u64 = 0;
@@ -15,6 +16,8 @@ const FALSE_LITERAL: Str = "false";
 const FALSE_SUFFIX: Str = "False";
 const TRUE_SUFFIX: Str = "True";
 const LINE_FEED: u8 = 10;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
 
 fn json_limits(budget: JsonBudget) -> Limits {
     Limits {
@@ -173,20 +176,27 @@ fn branch_codec(
     budget: JsonBudget,
     max_fields: u64,
     max_output_bytes: u64
-) -> Option[ChunkSeq[u8]] {
+) -> Option[(ChunkSeq[u8], u64)] {
     let token = tok(in doc.tokens, index);
     let span = SourceRange { start: token.start, end: token.end };
     let mut branch_name = ChunkSeq::new[u8]();
     branch_name.extend(in name);
     branch_name.extend(in suffix.as_bytes());
-    emit_typed_codec(
+    let codec = match emit_typed_codec(
         in source,
         span,
         in branch_name.as_slice(),
         budget,
         max_fields,
         max_output_bytes
-    )
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match boolean_record_size_bound(in source, span, budget, max_fields, max_output_bytes) {
+        Option::Some(bound) => Option::Some((codec, bound)),
+        Option::None => Option::None,
+    }
 }
 
 fn codec_body_start(in source: Slice[u8]) -> Option[u64] {
@@ -283,6 +293,13 @@ fn write_union(inout output: ChunkSeq[u8], in name: Slice[u8], in discriminator:
     output.extend(in "    }\n}\n".as_bytes());
 }
 
+fn put_decimal(inout output: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        put_decimal(inout output, value / DECIMAL_BASE);
+    }
+    output.push(wrapping_add(DIGIT_ZERO, wrapping_u8(value % DECIMAL_BASE)));
+}
+
 // Emit a closed enum and typed codecs when both record branches have required,
 // singleton Boolean discriminator domains and those domains are disjoint.
 pub fn emit_boolean_one_of_codec(
@@ -342,7 +359,7 @@ pub fn emit_boolean_one_of_codec(
     } else {
         (first, second)
     };
-    let no = match branch_codec(
+    let (no, no_bound) = match branch_codec(
         in doc,
         in source,
         no,
@@ -355,7 +372,7 @@ pub fn emit_boolean_one_of_codec(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let yes = match branch_codec(
+    let (yes, yes_bound) = match branch_codec(
         in doc,
         in source,
         yes,
@@ -386,6 +403,16 @@ pub fn emit_boolean_one_of_codec(
     output.extend(in no.as_slice());
     output.extend(in "\n".as_bytes());
     output.extend(in yes[body..yes.len()]);
+    output.extend(in "\npub const JSON_SIZE_BOUND_".as_bytes());
+    output.extend(in name);
+    output.extend(in ": u64 = ".as_bytes());
+    let bound = if no_bound > yes_bound {
+        no_bound
+    } else {
+        yes_bound
+    };
+    put_decimal(inout output, bound);
+    output.extend(in ";\n".as_bytes());
     write_union(inout output, in name, in discriminator);
     if output.len() > max_output_bytes {
         return Option::None;
