@@ -12,6 +12,7 @@ const PACKED_EQUALS_OFFSET: u64 = 2;
 const PACKED_VALUE_OFFSET: u64 = 3;
 const PACKED_CLOSE_OFFSET: u64 = 4;
 const PACKED_NEXT_OFFSET: u64 = 5;
+const FEATURE_EXTRA_TOKENS: u64 = 2;
 
 pub copy enum RepeatedEncoding {
     PackedValues,
@@ -26,6 +27,7 @@ pub copy struct RepeatedU64Schema {
 struct NormalizedSchema {
     source: ChunkSeq[u8],
     packed: Option[bool],
+    feature: bool,
 }
 
 // Strip exactly one supported option before the narrow message parser runs.
@@ -38,6 +40,7 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
     };
     let mut result = ChunkSeq::new[u8]();
     let mut packed: Option[bool] = Option::None;
+    let mut feature = false;
     let mut start: u64 = 0;
     let mut index: u64 = 0;
     loop {
@@ -64,47 +67,77 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
                 Option::Some(value) => value,
                 Option::None => return Option::None
             };
-            let equals = match tokens.try_get(wrapping_add(index, PACKED_EQUALS_OFFSET)) {
+            feature = source[key.start..key.end].eq(in "features".as_bytes());
+            let extra = if feature { FEATURE_EXTRA_TOKENS } else { 0 };
+            if feature {
+                let dot = match tokens.try_get(wrapping_add(index, PACKED_EQUALS_OFFSET)) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                let name = match tokens.try_get(wrapping_add(index, PACKED_VALUE_OFFSET)) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                if !source[dot.start..dot.end].eq(in ".".as_bytes())
+                    || !source[name.start..name.end].eq(in "repeated_field_encoding".as_bytes())
+                {
+                    return Option::None;
+                }
+            } else if !source[key.start..key.end].eq(in "packed".as_bytes()) {
+                return Option::None;
+            }
+            let equals = match tokens
+                .try_get(wrapping_add(wrapping_add(index, PACKED_EQUALS_OFFSET), extra))
+            {
                 Option::Some(value) => value,
                 Option::None => return Option::None
             };
-            let value = match tokens.try_get(wrapping_add(index, PACKED_VALUE_OFFSET)) {
+            let value = match tokens
+                .try_get(wrapping_add(wrapping_add(index, PACKED_VALUE_OFFSET), extra))
+            {
                 Option::Some(value) => value,
                 Option::None => return Option::None
             };
-            let close = match tokens.try_get(wrapping_add(index, PACKED_CLOSE_OFFSET)) {
+            let close = match tokens
+                .try_get(wrapping_add(wrapping_add(index, PACKED_CLOSE_OFFSET), extra))
+            {
                 Option::Some(value) => value,
                 Option::None => return Option::None
             };
-            let next = match tokens.try_get(wrapping_add(index, PACKED_NEXT_OFFSET)) {
+            let next = match tokens
+                .try_get(wrapping_add(wrapping_add(index, PACKED_NEXT_OFFSET), extra))
+            {
                 Option::Some(value) => value,
                 Option::None => return Option::None
             };
             if !source[equals_before.start..equals_before.end].eq(in "=".as_bytes())
                 || previous.start == previous.end
-                || !source[key.start..key.end].eq(in "packed".as_bytes())
                 || !source[equals.start..equals.end].eq(in "=".as_bytes())
                 || !source[close.start..close.end].eq(in "]".as_bytes())
                 || !source[next.start..next.end].eq(in ";".as_bytes())
             {
                 return Option::None;
             }
-            packed = if source[value.start..value.end].eq(in "true".as_bytes()) {
+            packed = if (!feature && source[value.start..value.end].eq(in "true".as_bytes()))
+                || (feature && source[value.start..value.end].eq(in "PACKED".as_bytes()))
+            {
                 Option::Some(true)
-            } else if source[value.start..value.end].eq(in "false".as_bytes()) {
+            } else if (!feature && source[value.start..value.end].eq(in "false".as_bytes()))
+                || (feature && source[value.start..value.end].eq(in "EXPANDED".as_bytes()))
+            {
                 Option::Some(false)
             } else {
                 return Option::None;
             };
             result.extend(in source[start..token.start]);
             start = close.end;
-            index = wrapping_add(index, PACKED_NEXT_OFFSET);
+            index = wrapping_add(wrapping_add(index, PACKED_NEXT_OFFSET), extra);
         } else {
             index = wrapping_add(index, 1);
         }
     }
     result.extend(in source[start..source.len()]);
-    Option::Some(NormalizedSchema { source: result, packed: packed })
+    Option::Some(NormalizedSchema { source: result, packed: packed, feature: feature })
 }
 
 fn is_uint64(in source: Slice[u8], start: u64, end: u64) -> bool {
@@ -112,8 +145,8 @@ fn is_uint64(in source: Slice[u8], start: u64, end: u64) -> bool {
 }
 
 // Derive the default wire encoding only for a complete, single-field schema.
-// Accept the standard packed option in proto2/proto3; feature overrides and
-// fragments remain rejected rather than silently guessing their semantics.
+// Accept the standard packed option in proto2/proto3 and the Editions
+// repeated_field_encoding field feature; fragments remain unsupported.
 pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[RepeatedU64Schema] {
     if source.len() > max_source_bytes {
         return Option::None;
@@ -145,7 +178,13 @@ pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[Rep
     };
     let encoding = match normalized.packed {
         Option::Some(value) => {
-            if message.syntax != Syntax::Proto2 && message.syntax != Syntax::Proto3 {
+            if (normalized.feature
+                && message.syntax != Syntax::Editions
+                && message.syntax != Syntax::Editions2024)
+                || (!normalized.feature
+                    && message.syntax != Syntax::Proto2
+                    && message.syntax != Syntax::Proto3)
+            {
                 return Option::None;
             }
             if value {
@@ -337,6 +376,24 @@ pub fn encode_u64(
 }
 
 test {
+    fn test_editions_repeated_encoding_feature() -> bool {
+        let expanded = "edition = \"2024\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let packed = "edition = \"2023\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = PACKED]; }";
+        let wrong = "syntax = \"proto3\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let invalid = "edition = \"2024\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = OTHER]; }";
+        let a = match compile_schema(in expanded.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match compile_schema(in packed.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        a.encoding == RepeatedEncoding::UnpackedValues
+            && b.encoding == RepeatedEncoding::PackedValues
+            && compile_schema(in wrong.as_bytes(), 256) == Option::None
+            && compile_schema(in invalid.as_bytes(), 256) == Option::None
+    }
     fn test_packed_option_overrides_dialect_default() -> bool {
         let p2 = "syntax = \"proto2\"; message M { repeated uint64 values = 3 [packed = true]; }";
         let p3 = "syntax = \"proto3\"; message M { repeated uint64 values = 3 [packed = false]; }";
