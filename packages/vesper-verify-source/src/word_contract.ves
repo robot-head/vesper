@@ -3,6 +3,8 @@ use self::boolean_contract::{
     Parser, Report, unlocated, advance, kind, take, take_word, typed_signature
 };
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
+use @vesper/check-data::names::Names;
+use @vesper/check-lower-input::lowered_from_source;
 use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
     k_eof, k_colon, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_eq_eq, k_ne, k_lt, k_le,
@@ -25,12 +27,27 @@ const HALF_TYPE: Str = "u16";
 const SINGLE_TYPE: Str = "u32";
 const DOUBLE_TYPE: Str = "u64";
 const MAX_DEPTH: u64 = 32;
-const MAX_SOURCE_GATES: u64 = 4096;
+pub const MAX_SOURCE_GATES: u64 = 4096;
 const MAX_WORD_INPUT_BITS: u64 = 256;
 const MAX_CLAUSES: u64 = 64;
 pub const WRAPPING_ADD: Str = "wrapping_add";
 const PRE: Str = "requires";
 const POST: Str = "ensures";
+const RESULT_NAME: Str = "result";
+
+pub fn type_width(in names: Names, symbol: u32) -> u64 {
+    if names.spells(symbol, in BYTE_TYPE.as_bytes()) {
+        BYTE_BITS
+    } else if names.spells(symbol, in HALF_TYPE.as_bytes()) {
+        HALF_BITS
+    } else if names.spells(symbol, in SINGLE_TYPE.as_bytes()) {
+        SINGLE_BITS
+    } else if names.spells(symbol, in DOUBLE_TYPE.as_bytes()) {
+        DOUBLE_BITS
+    } else {
+        0
+    }
+}
 
 fn word_width(in text: Slice[u8]) -> u64 {
     if text.eq(in BYTE_TYPE.as_bytes()) {
@@ -82,7 +99,9 @@ pub fn take_type(inout p: Parser, in src: Slice[u8], width: u64) -> bool {
 struct WordGraph {
     g: Builder,
     width: u64,
-    falsity: u64
+    falsity: u64,
+    result_bits: ChunkSeq[u64],
+    allow_result: bool
 }
 fn expression(
     inout p: Parser,
@@ -112,7 +131,9 @@ fn expression(
                 break;
             }
         }
-        if index < p.params.len() {
+        if w.allow_result && take_word(inout p, in src, in RESULT_NAME) {
+            a.extend(in w.result_bits.as_slice());
+        } else if index < p.params.len() {
             advance(inout p);
             for b in 0..w.width {
                 a.push(input_bit(wrapping_add(wrapping_mul(index, w.width), b)));
@@ -251,8 +272,20 @@ copy struct Goal {
     end: u64
 }
 pub fn check(inout p: Parser, in src: Slice[u8], width: u64, budget: u64) -> (String, Report) {
+    let mut unused = ChunkSeq::new[u8]();
+    verify(inout p, in src, width, budget, true, inout unused)
+}
+pub fn verify(
+    inout p: Parser,
+    in src: Slice[u8],
+    width: u64,
+    budget: u64,
+    proof: bool,
+    inout erased: ChunkSeq[u8]
+) -> (String, Report) {
     let invalid = unlocated(INVALID);
-    let name = match typed_signature(inout p, in src, true, false, width) {
+    let function_start = w32(in p.tokens.start, p.pos);
+    let name = match typed_signature(inout p, in src, proof, false, width) {
         Option::Some(v) => v,
         Option::None => return (String::new(), invalid),
     };
@@ -269,7 +302,65 @@ pub fn check(inout p: Parser, in src: Slice[u8], width: u64, budget: u64) -> (St
         Option::Some(v) => v,
         Option::None => return (name, invalid),
     };
-    let mut w = WordGraph { g: g, width: width, falsity: falsity };
+    let mut w = WordGraph {
+        g: g,
+        width: width,
+        falsity: falsity,
+        result_bits: ChunkSeq::new[u64](),
+        allow_result: false
+    };
+    let mut after_body = p.pos;
+    let mut end_byte = p.last_end;
+    if !proof {
+        let clauses_at = p.pos;
+        let signature_end = p.last_end;
+        let clause_byte = w32(in p.tokens.start, p.pos);
+        while kind(in p) != k_l_brace() && kind(in p) != k_eof() {
+            advance(inout p);
+        }
+        let body_byte = w32(in p.tokens.start, p.pos);
+        if !take(inout p, k_l_brace()) {
+            return (name, invalid);
+        }
+        let mut depth: u64 = 1;
+        while depth != 0 {
+            if kind(in p) == k_eof() {
+                return (name, invalid);
+            }
+            if kind(in p) == k_l_brace() {
+                depth = wrapping_add(depth, 1);
+            }
+            if kind(in p) == k_r_brace() {
+                depth = wrapping_sub(depth, 1);
+            }
+            advance(inout p);
+        }
+        end_byte = p.last_end;
+        after_body = p.pos;
+        self::boolean_contract::erase_span(inout erased, clause_byte, body_byte);
+        let source = match String::from_utf8(in erased[function_start..end_byte]) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        let mut code: u64 = 0;
+        let lowered = match lowered_from_source(in source.as_str(), inout code) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        w.result_bits = match self::place_word::result_word(
+            in lowered,
+            in name.as_str(),
+            p.params.len(),
+            width,
+            falsity,
+            inout w.g
+        ) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        p.pos = clauses_at;
+        p.last_end = signature_end;
+    }
     let mut pre = opposite(falsity);
     let mut goals = ChunkSeq::new[Goal]();
     let mut count: u64 = 0;
@@ -279,6 +370,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], width: u64, budget: u64) -> (St
         if !post && !take_word(inout p, in src, in PRE) {
             break;
         }
+        w.allow_result = !proof && post;
         loop {
             if count >= MAX_CLAUSES {
                 return (name, invalid);
@@ -301,8 +393,12 @@ pub fn check(inout p: Parser, in src: Slice[u8], width: u64, budget: u64) -> (St
             }
         }
     }
-    if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
+    if goals.len() == 0 || !take(inout p, k_l_brace()) || (proof && !take(inout p, k_r_brace())) {
         return (name, invalid);
+    }
+    if !proof {
+        p.pos = after_body;
+        p.last_end = end_byte;
     }
     if budget == 0 {
         return (name, unlocated(UNKNOWN));
