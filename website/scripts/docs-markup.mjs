@@ -1,6 +1,7 @@
 import { escape } from './highlight.mjs';
 
-function publishedId(id) {
+// Preserve existing guide URLs and section fragments when printed numbers move.
+export function publishedId(id) {
   const [chapter, section] = id.toLowerCase().split('.');
   const number = Number(chapter);
   const route = number === 25 ? 'tempest' : number === 26 ? 'anvil' : number > 26 ? String(number - 2) : chapter;

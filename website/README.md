@@ -9,7 +9,7 @@ Use Node.js 22 or newer, Typst 0.15.1, and the repository’s pinned Rust toolch
 With Cargo:
 
 ```sh
-cargo build --locked -p vesper-hybrid --features gated-default -p vesper-tools --bin vesper-highlight
+cargo build --locked -p vesper-hybrid --features gated-default -p vesper-tools --bin vesper-hybrid --bin vesper-highlight
 rustup target add wasm32-unknown-unknown
 cd website
 VESPER_BIN=../target/debug/vesper-hybrid npm run build:wasm
@@ -21,7 +21,7 @@ Or with Bazel and Aspect (matching `.github/workflows/website.yml`, including th
 
 ```sh
 git lfs pull
-bazel build //:vesper_shipped //crates/vesper-tools:vesper-highlight
+bazel build //:vesper_shipped //crates/vesper-tools:bin/vesper-highlight
 aspect bootstrap stage2 -- core packages/vesper-tour target/vesper-tour-stage2.wasm
 rustup target add wasm32-unknown-unknown
 cd website

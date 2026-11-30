@@ -1,4 +1,4 @@
-import { inline, markdownBlocks, renderBlocks } from './docs-markup.mjs';
+import { inline, markdownBlocks, publishedId, renderBlocks } from './docs-markup.mjs';
 import { escape } from './highlight.mjs';
 import { siteChrome } from './chrome.mjs';
 import { insertFigures } from './figures.mjs';
@@ -10,14 +10,6 @@ const parts = [
   'Developer tools', 'Operating systems and security', 'Data and distributed systems',
   'Interfaces and compute', 'Proof models and visual identity',
 ];
-// Preserve existing guide URLs and section fragments when printed numbers move.
-function publishedId(id) {
-  const [chapter, section] = id.toLowerCase().split('.');
-  const number = Number(chapter);
-  const route = number === 25 ? 'tempest' : number === 26 ? 'anvil' : number > 26 ? String(number - 2) : chapter;
-  return section === undefined ? route : route + '-' + section;
-}
-
 const filename = id => /^\d+$/.test(id) ? `chapter-${publishedId(id).padStart(2, '0')}.html` : `appendix-${id.toLowerCase()}.html`;
 const label = id => /^\d+$/.test(id) ? `Chapter ${id}` : `Appendix ${id}`;
 const pdf = anchor => `../vesper-specification.pdf#nameddest=${anchor}`;
