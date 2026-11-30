@@ -447,12 +447,13 @@ PhraseHead     ::= 'let' Pat '=' HeaderExpr | PassMode PostfixExpr
 HeadWord       ::= LowerIdent | 'else' | 'model' | 'where' ;
 HeaderExpr     ::= Expr ;   (* parsed in header mode: stops before '{' and HeadWord *)
 
-HandleExpr     ::= 'handle' ( LowerIdent ':' )? Path TypeArgs?
-                   ( 'state' Pat '=' Expr )? 'in' Block
+HandleExpr     ::= 'handle' HandlerHead ( ',' HandlerHead )* 'in' Block
                    'with' '{' ( ReturnClause ','? )? OpClause* '}' ;
+HandlerHead    ::= (LowerIdent ':')? Path TypeArgs? ( 'state' Pat '=' Expr )? ;
 ModelScopeExpr ::= 'with' 'model' UpperIdent Block ;
 ReturnClause   ::= 'return' Pat '=>' Expr ;
-OpClause       ::= LowerIdent '(' PatList? ')' '=>' Expr ','? ;
+OpClause       ::= ( (Path | LowerIdent) '::' )? LowerIdent
+                   '(' PatList? ')' '=>' Expr ','? ;
 
 MatchExpr      ::= 'match' HeaderExpr '{' MatchArm* '}' ;
 MatchArm       ::= Pat ( 'if' HeaderExpr )? '=>' Expr ','? ;
@@ -600,6 +601,8 @@ during declaration collection and type checking.
 
 *Or-patterns.* A `match` pattern can use `p1 | p2` at the top level or inside a tuple or constructor, as in `Some(1 | 2)`. The first matching alternative supplies the arm's bindings. Children are tested in source order, with later children varying first when they have independent choices. All alternatives must bind the same names at the same types and modes (`E0214`). An unguarded arm contributes every alternative to exhaustiveness. A guarded arm evaluates its condition once after the first matching alternative. A false guard proceeds to the next arm and leaves the scrutinee available there. The compiler joins the successful alternatives into one guard and one body, checking and emitting each once. A pattern product whose expanded rows exceed the coverage limit is rejected with `E0214`.
 
+*Multiple handler heads.* A comma-separated `handle` head lists the effects in nesting order, with the first head outermost. An unqualified operation must belong to exactly one listed effect. Qualify an ambiguous operation with its effect name or capability label, as in `io::raise(error, _)`. Each clause uses the argument, state and continuation rules of its selected effect. The source `return` clause handles normal completion at the innermost boundary. Outer boundaries forward that result. A clause that terminates the computation supplies its result directly. Omitted `return` clauses forward the normal result under the ordinary state rules.
+
 *Sugar disambiguation.* `sugar` declarations (#link(<ch-6-sugar>)[Section 7.5]) never add productions; every user form must fit `ItemSugar`, `TailSugarStmt`, `ClauseSugarExpr`, `PatternSugar`, `PipeExpr`, `DottedBinOp`, or `TaggedDelimExpr`. `SugarToken` is any token except an unbalanced closing delimiter, and `SymbolTail` continues an operator glyph sequence. Eight rules make the choice between core syntax and a sugar slot deterministic, using only tokens and the lossless CST's trivia, never imports:
 
 + *Adjacent tags.* The lexer emits a `TagIdent` only when a `LowerIdent` starting with two ASCII letters touches a `'"'` or `'{'` with no whitespace or comment between them, as in `hex"dead beef"` or `bits{ ver: u4 = 4 }`. A spaced `name {` is never a tagged literal. Stylus never inserts or removes that space.
@@ -660,8 +663,6 @@ The following additions and migrations are design proposals. They describe how t
 Reserve `in`, `inout`, `out` and `sink` at parameter and call sites. An unmarked parameter defaults to `in`, as does an unmarked shared argument. Explicit `in` remains valid for shared parameters. Calls require `inout` or `out` on the corresponding argument and `sink` to move a non-copy place. A fresh owned value or an argument of copy type can supply a sink parameter directly. Require receiver markers when a method exclusively borrows or consumes a place. Reservation lets `sink (x, y)`, `sink [x, y]` and `sink -1` parse as marked operands. Extend the standalone Stage 2 call-loan checks to accesses while argument expressions are evaluated.
 
 Extend leading qualifiers and joined bounds to the portability, contention and release-order axes. A mechanical migration preserves each axis and diagnoses duplicate or inconsistent bounds. Mixed projected arguments and parameters carry modes on their branches, as in `budget.{inout work, max_work}`. Each unmarked branch is shared. Overlap is checked on the elaborated leaves, using each leaf's own permissions.
-
-A handler with a comma-separated head lists the effects it discharges in that scope. Associate each operation clause with its effect and require qualification when more than one listed effect declares that operation. Continuation usage, labels, and grades remain checks on the selected effect instance.
 
 ==== Control flow, patterns and updates
 
@@ -8359,9 +8360,9 @@ end Vesper.Anvil
 
 The `@vesper-test/anvil` planner checks capabilities, budgets, and OCI pins. On Linux, the pod supervisor unpacks verified bundles with rootless umoci and starts them in Bubblewrap. It can apply delegated cgroup limits, await TCP readiness, run a command on shared loopback, and release its services.
 
-The `@vesper-test/blackbox` package captures bounded subprocess output under a scrubbed environment. A linear lease supports timed collection or explicit stop. Golden comparison normalizes CRLF and scratch paths and rejects truncated output. On Unix, `@vesper-test/anvil-artifacts::bin_artifact` streams BLAKE3 over a bound executable. The runner binds its compiler as `vesper` and reads `[test-artifacts]` from `tests/Anvil.toml`. The digest can fill `SuiteIdentity.binary_artifact`. The `@vesper-test/anvil-cache` package stores passing verdicts in a trusted local directory. The runner can reuse pure Linux suite verdicts with isolated networking. Native pods still verify pinned images and service readiness.
+The `@vesper-test/blackbox` linear lease captures bounded output in a scrubbed environment and supports timed collection or stop. Golden comparisons normalize CRLF and scratch paths and reject truncation. On Unix, `@vesper-test/anvil-artifacts::bin_artifact` hashes a bound executable with BLAKE3 for `SuiteIdentity.binary_artifact`. The runner binds its compiler as `vesper` and reads `[test-artifacts]` from `tests/Anvil.toml`. The trusted local `@vesper-test/anvil-cache` can reuse passing verdicts for pure Linux suites with isolated networking. Native pods still check image pins and readiness.
 
-The `vesper anvil` runner selects a backend from the project's network policy. Inline tests require compiler support for test tables. Manifested consumers must fit `test_capability_ceiling`. Fresh stages preserve relative inputs. Top-level nullary tests can combine `timeout_ms` and `max_stack`. Anvil resolves named modules through checked HIR. Loose scalar cases can also set `zero_alloc = true` with a bound `vesper_bench` artifact. Anvil requires measured zero heap allocations and reallocations on the benchmark thread. One deadline covers the budget checks and compiler assertion. Linux supports scratch quotas, read-only inputs, and failure capsules.
+Anvil selects the backend by network policy. Inline tests require compiler support for test tables. Manifested consumers honor `test_capability_ceiling`, and fresh stages preserve relative inputs. Top-level nullary tests can combine `timeout_ms` and `max_stack`, with named entries resolved through checked HIR. Loose scalar tests with a bound `vesper_bench` can require zero allocations and reallocations with `zero_alloc = true`, or bound the peak hardware cycles with `max_cycles` across four complete, unmultiplexed calls. Missing evidence fails the test. One deadline covers the checks and assertion. Linux supports scratch quotas, read-only inputs, and failure capsules.
 
 #_compact-listing[
 ```vesper

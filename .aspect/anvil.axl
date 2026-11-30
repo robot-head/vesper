@@ -68,6 +68,37 @@ def _require(condition, message):
     if not condition:
         fail(message)
 
+def _prepare_anvil_userns(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    unshare = "/usr/bin/unshare"
+    probe = ["--user", "--map-root-user", "--net", "--", "/usr/bin/true"]
+    initial = command(ctx, unshare, probe, root).stderr("piped").spawn().wait_with_output()
+    if initial.status.success:
+        return 0
+    restriction = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+    _require(ctx.std.env.var("RUNNER_ENVIRONMENT") == "github-hosted"
+             and ctx.std.fs.exists(restriction)
+             and ctx.std.fs.read_to_string(restriction).strip() == "1",
+             "Anvil could not create a rootless user and network namespace: " + initial.stderr)
+    parser = ctx.std.process.which("apparmor_parser")
+    _require(parser, "Install the AppArmor policy parser before running the native Anvil fixture")
+    profile = scratch_dir(ctx, "vesper-anvil-apparmor-") + "/unshare"
+    ctx.std.fs.write(profile, """abi <abi/4.0>,
+profile vesper-anvil-unshare /usr/bin/unshare flags=(unconfined) {
+  userns,
+}
+""")
+    check(ctx, "sudo", [parser, "--skip-cache", "--add", profile], root)
+    check(ctx, unshare, probe, root)
+    return 0
+
+prepare_anvil_userns = task(
+    kind = "prepare-anvil-userns",
+    group = ["ci"],
+    summary = "Prepare rootless user namespaces for hosted Anvil checks",
+    implementation = _prepare_anvil_userns,
+)
+
 def _execution_flags(values, usage):
     execution = []
     flags = {}
@@ -646,7 +677,7 @@ def _lavapipe_icd(ctx):
     for entry in ctx.std.fs.read_dir(_VULKAN_ICD_DIRECTORY):
         name = entry.path.rsplit("/", 1)[-1]
         if name == "lvp_icd.json" or (name.startswith("lvp_icd.") and name.endswith(".json")):
-            candidates.append(entry.path)
+            candidates.append(_VULKAN_ICD_DIRECTORY + "/" + name)
     _require(len(candidates) == 1, "Set VK_DRIVER_FILES to the installed lavapipe ICD")
     return candidates[0]
 
@@ -1351,6 +1382,27 @@ fn uses_text() -> bool { let text = "anvil"; text == "anvil" }
     _require("bench string/aggregate expressions are unsupported" in unsupported.output
              and "PASS" not in unsupported.output,
              "An unsupported scalar profile passed without allocation evidence")
+
+    ctx.std.fs.write(source, "@test(max_cycles = 1) fn cycle_limited() -> bool { true }\n")
+    cycles = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
+                        reports + "/fresh-cycle-budget.xml", strict = True, watchdog = watchdog)
+    _require(("hardware cycles with a limit of 1" in cycles.output or
+              "did not obtain required PMU benchmark evidence" in cycles.output)
+             and "PASS" not in cycles.output
+             and 'name="tests/endpoint.ves::cycle_limited"><failure' in cycles.xml
+             and [event for event in cycles.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"],
+             "A failed cycle budget executed its assertion or left a service lease")
+    if "hardware cycles with a limit of 1" in cycles.output:
+        ctx.std.fs.write(source, """@test(max_cycles = 1_000_000_000, zero_alloc = true)
+fn measured_cycles() -> bool { true }
+""")
+        accepted = _check_run(ctx, runner, compiler, work, mock, 0,
+                              reports + "/fresh-cycle-accepted.xml", strict = True, watchdog = watchdog)
+        _require("hardware cycles with a limit of 1000000000" in accepted.output
+                 and "Anvil zero allocation verified in all measured windows" in accepted.output
+                 and 'name="tests/endpoint.ves::measured_cycles"/>' in accepted.xml
+                 and [event for event in accepted.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"],
+                 "Measured cycle and allocation limits did not compose with the assertion: " + accepted.output)
 
 def _check_case_deadline(ctx, runner, compiler, work, root, reports, mock, watchdog):
     _fixture(ctx, work, root)
