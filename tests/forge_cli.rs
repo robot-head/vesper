@@ -124,7 +124,7 @@ fn forge_migrates_consuming_macro_argument_places() {
     let source = r#"
 linear struct Ticket {}
 macro keep($x:expr) -> expr { quote { $x } }
-fn transfer(sink ticket: Ticket) -> Ticket { keep!(ticket) }
+fn transfer(sink ticket: Ticket) -> Ticket { keep!((/* ownership */ ticket)) }
 fn finish(sink ticket: Ticket) -> u64 { let Ticket {} = ticket; 40 }
 fn read(n: u64) -> u64 { keep!(n) }
 fn main() -> u64 { wrapping_add(finish(transfer(Ticket {})), read(2)) }
@@ -142,7 +142,7 @@ fn main() -> u64 { wrapping_add(finish(transfer(Ticket {})), read(2)) }
     );
     let text = String::from_utf8(migrated.stdout).unwrap();
     assert!(text.contains("rule (keep!(sink $x:place))"));
-    assert!(text.contains("keep!(sink ticket)"));
+    assert!(text.contains("keep!(sink (/* ownership */ ticket))"));
     assert!(text.contains("keep!(n)"));
     let fixture = Fixture::new(&text);
     let evaluated = output(Command::new(binary()).arg("run").arg(&fixture.path));

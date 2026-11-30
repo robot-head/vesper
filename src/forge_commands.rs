@@ -406,12 +406,30 @@ fn migrate_declarations(artifact: &ExpandedChecked) -> Result<String, String> {
     }
     let mut variants: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     let mut insertions = BTreeSet::new();
+    let tokens = parsed.tokens();
+    let is_consumed = |span: &vesper::ast::Span| {
+        let start = tokens.partition_point(|token| token.span.start < span.start);
+        let end = tokens.partition_point(|token| token.span.end <= span.end);
+        let mut significant = tokens[start..end]
+            .iter()
+            .filter(|token| !token.kind.trivia());
+        while let Some(first) = significant.next() {
+            let last = significant.next_back().unwrap_or(first);
+            if moves.contains(&(first.span.start, last.span.end)) {
+                return true;
+            }
+            if first.kind != TokenKind::LParen || last.kind != TokenKind::RParen {
+                return false;
+            }
+        }
+        false
+    };
     for invocation in parsed.invocations() {
         let consuming: Vec<_> = invocation
             .arguments
             .iter()
             .map(|span| {
-                let consumes = moves.contains(&(span.start, span.end));
+                let consumes = is_consumed(span);
                 if consumes {
                     insertions.insert(span.start);
                 }
@@ -433,7 +451,6 @@ fn migrate_declarations(artifact: &ExpandedChecked) -> Result<String, String> {
         }
         out.push_str(&source[start..end]);
     };
-    let tokens = parsed.tokens();
     for definition in parsed.definitions() {
         append_source(&mut output, start, definition.span.start);
         let name = &source[definition.name_span.clone()];

@@ -605,7 +605,7 @@ sugar keep: call {
     rule (keep!(sink $value:place)) => { $value }
     rule (keep!($value:expr_syntax)) => { $value }
 }
-fn transfer(sink ticket: Ticket) -> Ticket { keep!(sink ticket) }
+fn transfer(sink ticket: Ticket) -> Ticket { keep!(sink (ticket)) }
 fn finish(sink ticket: Ticket) -> u64 { let Ticket { id } = ticket; id }
 fn main() -> u64 {
     finish(sink transfer(sink Ticket { id: 40 })) +% keep!(2)
