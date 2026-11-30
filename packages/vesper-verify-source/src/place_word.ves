@@ -33,6 +33,7 @@ const READ_PROJECTIONS: u64 = 3;
 const HIGH_WORD: u64 = 2;
 const MAX_BODY_INSTRUCTIONS: u64 = 256;
 const MAX_BLOCK_VISITS: u64 = 64;
+const EXIT_WORDS: u64 = 2;
 const HEADER_WORDS: u64 = 4;
 const INCOMING_WORDS: u64 = 2;
 const BRANCH_WORDS: u64 = 3;
@@ -316,6 +317,30 @@ fn loop_step(
     Option::Some(LoopStep::ArbitraryHead(enabled))
 }
 
+fn return_value(
+    inout state: State,
+    inout g: Builder,
+    enabled: u64,
+    key: u64
+) -> Option[ChunkSeq[u64]] {
+    if (state.spec.invariants.len() != 0) {
+        state.return_count = wrapping_add(state.return_count, 1);
+        state.returns = match conjunction(inout g, opposite(state.returns), opposite(enabled)) {
+            Option::Some(v) => opposite(v),
+            Option::None => return Option::None,
+        };
+    }
+    let value = match ssa(in state.keys, in state.words, key) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if value.len() == state.width {
+        Option::Some(value)
+    } else {
+        Option::None
+    }
+}
+
 fn path(
     in l: L,
     inout state: State,
@@ -338,6 +363,22 @@ fn path(
     let mut at_header = false;
     for i in block.i0..wrapping_add(block.i0, block.ic) {
         let inst = l.program.inst(i);
+        if inst.op == Op::Exit {
+            let owner = wrapping_add(inst.a, 1);
+            if block.term != Term::Unreachable
+                || block.tn != 0
+                || wrapping_add(i, 1) != wrapping_add(block.i0, block.ic)
+                || inst.n != EXIT_WORDS
+                || inst.fallible != 0
+                || inst.has_token != 1
+                || l.program.tag(inst.a) != Tag::Value
+                || l.program.tag(owner) != Tag::Name
+                || l.program.op(owner) != widen_u64(f.name)
+            {
+                return Option::None;
+            }
+            return return_value(inout state, inout g, enabled, l.program.op(inst.a));
+        }
         if inst.op == Op::Loop {
             at_header = true;
             if block.term != Term::Branch
@@ -668,22 +709,7 @@ fn path(
         state.words.push(sink bits);
     }
     if block.term == Term::Return && block.tn == 1 && l.program.tag(block.ta) == Tag::Value {
-        if (state.spec.invariants.len() != 0) {
-            state.return_count = wrapping_add(state.return_count, 1);
-            state.returns = match conjunction(inout g, opposite(state.returns), opposite(enabled)) {
-                Option::Some(v) => opposite(v),
-                Option::None => return Option::None,
-            };
-        }
-        let value = match ssa(in state.keys, in state.words, l.program.op(block.ta)) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        return if value.len() == state.width {
-            Option::Some(value)
-        } else {
-            Option::None
-        };
+        return return_value(inout state, inout g, enabled, l.program.op(block.ta));
     }
     if block.term == Term::Jump
         && block.tn >= JUMP_PREFIX
@@ -802,6 +828,13 @@ fn path(
     }
     let mut result = ChunkSeq::new[u64]();
     for i in 0.. state.width {
+        if yes.try_get(i) == no.try_get(i) {
+            match yes.try_get(i) {
+                Option::Some(v) => result.push(v),
+                Option::None => return Option::None,
+            }
+            continue;
+        }
         let y = match conjunction(inout g, condition, yes.try_get(i).unwrap_or(0)) {
             Option::Some(v) => v,
             Option::None => return Option::None,
