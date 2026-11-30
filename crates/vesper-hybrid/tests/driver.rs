@@ -1120,6 +1120,110 @@ fn wasm_driver_reports_function_block_limit() {
     std::fs::remove_dir_all(&scratch).unwrap();
 }
 
+#[test]
+fn wasm_driver_reports_wit_name_collisions() {
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-wit-collisions-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("main.ves");
+    let default = default_compiler();
+    let hybrid = hybrid();
+    for (source, message, is_collision) in [
+        (
+            "fn main(foo_bar: u64, foo__bar: u64) -> u64 { wrapping_add(foo_bar, foo__bar) }",
+            "encoding: program WIT: param `foo-bar` is defined more than once",
+            true,
+        ),
+        (
+            "enum Example { CaseA, Case_A }
+             struct FooBar { x: u64 }
+             struct Foo_Bar { y: u64 }
+             fn main(e: Example, a: FooBar, b: Foo_Bar) -> u64 { wrapping_add(a.x, b.y) }",
+            "encoding: program WIT: name `foo-bar` is defined more than once",
+            true,
+        ),
+        (
+            "enum Example { FooBar, Foo_Bar }
+             fn main(a: Example, foo_bar: u64, foo__bar: u64) -> u64 { 42 }",
+            "encoding: program WIT: duplicate case `foo-bar`",
+            true,
+        ),
+        (
+            "struct Main { n: u64 } fn main(x: Main) -> u64 { x.n }",
+            "encoding: program WIT: duplicate name `main`",
+            true,
+        ),
+        (
+            "linear effect Ask { fn ask() -> i64; }
+             fn main(foo_bar: u64, foo__bar: u64) -> i64 {
+                 handle Ask in { Ask::ask() } with {
+                     return x => x,
+                     ask(k) => { let j = k; j(7) },
+                 }
+             }",
+            "unsupported FirstClassContinuation in ",
+            false,
+        ),
+    ] {
+        std::fs::write(&input, source).unwrap();
+        for no_opt in [false, true] {
+            let rust = wasm_run(&default, &scratch, "r.wasm", &input, no_opt, &[]);
+            assert_eq!(rust.output.status.code(), Some(1), "{:?}", rust.output);
+            assert!(rust.written.is_none());
+            let diagnostic = String::from_utf8_lossy(&rust.output.stderr);
+            let detail = diagnostic.strip_prefix("vesper: wasm32-wasip2: ").unwrap();
+            if is_collision {
+                assert_eq!(detail.trim_end(), message);
+            } else {
+                assert!(detail.starts_with(message), "{diagnostic}");
+            }
+            let mut vesper = wasm_run(
+                &hybrid,
+                &scratch,
+                "v.wasm",
+                &input,
+                no_opt,
+                &[("VESPER_HYBRID_STATS", "1")],
+            );
+            if is_collision {
+                let report = String::from_utf8_lossy(&vesper.output.stderr);
+                assert!(
+                    report
+                        .lines()
+                        .any(|line| line.starts_with(WASM_STATS_PREFIX)
+                            && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                    "{source}: {report}"
+                );
+            }
+            let (_, stderr) = stat(
+                &vesper.output.stderr,
+                WASM_STATS_PREFIX,
+                WASM_STATS_COMPONENTS,
+            );
+            vesper.output.stderr = stderr;
+            assert!(
+                wasm_diff(&rust, &vesper).is_empty(),
+                "{source}: {:?}",
+                vesper.output
+            );
+            let legacy = wasm_run(
+                &hybrid,
+                &scratch,
+                "legacy.wasm",
+                &input,
+                no_opt,
+                &[("VESPER_HYBRID_DRIVER_WASM", "0")],
+            );
+            assert!(
+                wasm_diff(&rust, &legacy).is_empty(),
+                "{source}: {:?}",
+                legacy.output
+            );
+        }
+    }
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
 // The default Wasm backend emits trapping components for these lexical-region
 // programs. Use the Rust evaluator as the runtime reference for this set.
 const WASM_REGION_EVALUATOR_CASES: &[(&str, Option<&str>)] = &[
@@ -1239,6 +1343,10 @@ fn wasm_build_matches_the_rust_pass() {
     for (name, source) in [
         ("missing-entry.ves", "fn other() -> i64 { 42 }"),
         (
+            "colliding-wit-fields.ves",
+            "struct Thing { aB: i64, a_b: i64 } fn main(x: Thing) -> i64 { 42 }",
+        ),
+        (
             "generic-empty-export.ves",
             "struct Holder[T] {} fn main(x: Holder[i64]) -> i64 { 42 }",
         ),
@@ -1248,6 +1356,10 @@ fn wasm_build_matches_the_rust_pass() {
         ("inout-entry.ves", "fn main(inout x: i64) -> i64 { x }"),
         ("float32-export.ves", "fn main(x: f32) -> f32 { x }"),
         ("str-export.ves", "fn main(x: Str) -> i64 { 42 }"),
+        (
+            "flat-entry-params.ves",
+            "fn main(a: (i64, i64, i64, i64, i64, i64, i64, i64, i64), b: (i64, i64, i64, i64, i64, i64, i64, i64)) -> i64 { 42 }",
+        ),
         (
             "function-export.ves",
             "fn main(x: fn(i64) -> i64) -> i64 { x(42) }",
@@ -1355,9 +1467,11 @@ fn wasm_build_matches_the_rust_pass() {
                 || relative.ends_with("/reachable-function-limit.ves")
                 || relative.ends_with("/float32-export.ves")
                 || relative.ends_with("/str-export.ves")
+                || relative.ends_with("/flat-entry-params.ves")
                 || relative.ends_with("/generic-empty-export.ves")
                 || relative.ends_with("/function-export.ves")
                 || relative.ends_with("/slice-export.ves")
+                || relative.ends_with("/colliding-wit-fields.ves")
             {
                 let stats = String::from_utf8_lossy(&v.output.stderr);
                 assert!(
