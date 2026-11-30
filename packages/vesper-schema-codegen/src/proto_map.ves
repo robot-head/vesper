@@ -1,4 +1,4 @@
-use self::proto_emit::{emit_with_origins};
+use self::proto_emit::{emit_with_origins, emit_mixed_with_origins, emit_framed_typed_codec};
 use self::proto_message::{parse_message};
 use self::proto_wire::{write_varint, read_varint};
 use self::{valid_proto_field_number};
@@ -250,6 +250,67 @@ pub fn emit_mapped_declaration(
     max_fields: u64,
     max_map_bytes: u64
 ) -> Option[MappedDeclaration] {
+    emit_mapped(
+        in schema,
+        in guest_path,
+        in package,
+        max_schema_bytes,
+        max_fields,
+        max_map_bytes,
+        0,
+        false
+    )
+}
+
+// Produce a framed typed scalar module and map the declaration identifiers
+// within that complete module, including repeated scalar fields.
+pub fn emit_mapped_framed_codec(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    max_schema_bytes: u64,
+    max_fields: u64,
+    max_map_bytes: u64,
+    max_output_bytes: u64
+) -> Option[MappedDeclaration] {
+    emit_mapped(
+        in schema,
+        in guest_path,
+        in package,
+        max_schema_bytes,
+        max_fields,
+        max_map_bytes,
+        max_output_bytes,
+        true
+    )
+}
+
+fn unique_offset(in haystack: Slice[u8], in needle: Slice[u8]) -> Option[u64] {
+    if needle.len() == 0 || needle.len() > haystack.len() {
+        return Option::None;
+    }
+    let mut result: Option[u64] = Option::None;
+    for offset in 0..wrapping_add(wrapping_sub(haystack.len(), needle.len()), 1) {
+        if haystack[offset..wrapping_add(offset, needle.len())].eq(in needle) {
+            if result != Option::None {
+                return Option::None;
+            }
+            result = Option::Some(offset);
+        }
+    }
+    result
+}
+
+fn emit_mapped(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    max_schema_bytes: u64,
+    max_fields: u64,
+    max_map_bytes: u64,
+    max_output_bytes: u64,
+    framed: bool
+) -> Option[MappedDeclaration] {
     if schema.len() > max_schema_bytes
         || !valid_guest_path(in guest_path)
         || !valid_package(in package)
@@ -263,7 +324,12 @@ pub fn emit_mapped_declaration(
     if !schema[parsed.package_start..parsed.package_end].eq(in package) {
         return Option::None;
     }
-    let emitted = match emit_with_origins(in schema, max_schema_bytes, max_fields) {
+    let emitted = match if framed {
+        emit_mixed_with_origins(in schema, max_schema_bytes, max_fields)
+    } else {
+        emit_with_origins(in schema, max_schema_bytes, max_fields)
+    }
+    {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -271,6 +337,25 @@ pub fn emit_mapped_declaration(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    let mut source = ChunkSeq::new[u8]();
+    let mut base: u64 = 0;
+    if framed {
+        source = match emit_framed_typed_codec(
+            in schema,
+            max_schema_bytes,
+            max_fields,
+            max_output_bytes
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        base = match unique_offset(in source.as_slice(), in emitted.source.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+    } else {
+        source.extend(in emitted.source.as_slice());
+    }
     let mut map = ChunkSeq::new[u8]();
     if !append(inout map, in FORMAT_MAGIC.as_bytes(), max_map_bytes)
         || !append_integer(inout map, guest_path.len(), max_map_bytes)
@@ -310,7 +395,7 @@ pub fn emit_mapped_declaration(
                 return Option::None;
             }
         }
-        if !append_integer(inout map, entry.generated_start, max_map_bytes)
+        if !append_integer(inout map, wrapping_add(base, entry.generated_start), max_map_bytes)
             || !append_integer(
                 inout map,
                 wrapping_sub(entry.generated_end, entry.generated_start),
@@ -325,7 +410,7 @@ pub fn emit_mapped_declaration(
             return Option::None;
         }
     }
-    Option::Some(MappedDeclaration { source: emitted.source, map: map })
+    Option::Some(MappedDeclaration { source: source, map: map })
 }
 
 // Recompute the supported declaration and sidecar from the trusted schema and
@@ -358,7 +443,86 @@ pub fn matches_mapped_declaration(
     expected.source.as_slice().eq(in generated) && expected.map.as_slice().eq(in map)
 }
 
+pub fn matches_mapped_framed_codec(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    in package: Slice[u8],
+    in generated: Slice[u8],
+    in map: Slice[u8],
+    max_schema_bytes: u64,
+    max_fields: u64,
+    max_map_bytes: u64,
+    max_output_bytes: u64
+) -> bool {
+    if map.len() > max_map_bytes || generated.len() > max_output_bytes {
+        return false;
+    }
+    let expected = match emit_mapped_framed_codec(
+        in schema,
+        in guest_path,
+        in package,
+        max_schema_bytes,
+        max_fields,
+        max_map_bytes,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    expected.source.as_slice().eq(in generated) && expected.map.as_slice().eq(in map)
+}
+
 test {
+    fn test_map_points_into_framed_codec() -> bool {
+        let schema = "package acme;\nmessage M { repeated uint32 counts = 2; bool flag = 1; }";
+        let mapped = match emit_mapped_framed_codec(
+            in schema.as_bytes(),
+            in "/in/a.proto".as_bytes(),
+            in "acme".as_bytes(),
+            128,
+            2,
+            512,
+            8192
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let decoded = match decode_map(in mapped.map.as_slice(), mapped.source.len(), 512, 3) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = match decoded.entries.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        field.field_number == 2
+            && field.generated_start > 0
+            && mapped.source.try_get(field.generated_start) == Option::Some(112)
+            && mapped.source.try_get(wrapping_add(field.generated_start, 1)) == Option::Some(98)
+            && wrapping_sub(field.generated_end, field.generated_start) == 9
+            && matches_mapped_framed_codec(
+                in schema.as_bytes(),
+                in "/in/a.proto".as_bytes(),
+                in "acme".as_bytes(),
+                in mapped.source.as_slice(),
+                in mapped.map.as_slice(),
+                128,
+                2,
+                512,
+                8192
+            )
+            && emit_mapped_framed_codec(
+                in schema.as_bytes(),
+                in "/in/a.proto".as_bytes(),
+                in "acme".as_bytes(),
+                128,
+                2,
+                512,
+                1
+            )
+                == Option::None
+    }
+
     fn test_binding_rejects_changed_source_and_map() -> bool {
         let schema = "package acme;\nmessage M { bool flag = 1; }";
         let path = "/in/a.proto";
