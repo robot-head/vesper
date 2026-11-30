@@ -469,7 +469,12 @@ pub fn verify(
     let mut after_body = p.pos;
     let mut end_byte = p.last_end;
     let mut goals = ChunkSeq::new[Goal]();
-    let mut returns = opposite(falsity);
+    let mut outcomes = ChunkSeq::new[self::place_word::ReturnPath]();
+    if proof {
+        outcomes.push(
+            self::place_word::ReturnPath { guard: opposite(falsity), value: ChunkSeq::new[u64]() }
+        );
+    }
     if !proof {
         let mut overflow_effect = false;
         let mut bounds_effect = false;
@@ -622,7 +627,7 @@ pub fn verify(
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
-        w.result_bits = match self::place_word::result_word(
+        outcomes = match self::place_word::return_paths(
             in lowered,
             in name.as_str(),
             p.params.len(),
@@ -638,7 +643,6 @@ pub fn verify(
             in p.sequence_params,
             sink mutable_bindings,
             sink spec,
-            inout returns,
             inout goals
         ) {
             Option::Some(v) => v,
@@ -681,35 +685,44 @@ pub fn verify(
                 },
                 Option::None => {},
             }
-            let formula = if p.option_result
-                && post
-                && kind(in p) == @vesper/front::kinds::k_match()
-            {
-                self::word_option::postcondition(inout p, in src, inout w)
-            } else {
-                comparison(inout p, in src, inout w)
-            };
-            let wire = match formula {
-                Option::Some(v) => v,
-                Option::None => return (name, invalid),
-            };
             if post {
-                goals.push(Goal {
-                    failure: REFUTED,
-                    wire: if returns == opposite(falsity) {
-                        wire
+                let begin = p.pos;
+                let end = p.last_end;
+                for outcome in outcomes {
+                    p.pos = begin;
+                    p.last_end = end;
+                    w.result_bits.truncate(0);
+                    w.result_bits.extend(in outcome.value.as_slice());
+                    w.bound_guard = outcome.guard;
+                    let formula = if p.option_result
+                        && kind(in p) == @vesper/front::kinds::k_match()
+                    {
+                        self::word_option::postcondition(inout p, in src, inout w)
                     } else {
-                        match conjunction(inout w.g, returns, opposite(wire)) {
-                            Option::Some(v) => opposite(v),
-                            Option::None => return (name, invalid),
-                        }
-                    },
-                    unconditional_wire: wire,
-                    activation: returns,
-                    start: start,
-                    end: p.last_end
-                });
+                        comparison(inout p, in src, inout w)
+                    };
+                    let wire = match formula {
+                        Option::Some(v) => v,
+                        Option::None => return (name, invalid),
+                    };
+                    let bad = match conjunction(inout w.g, outcome.guard, opposite(wire)) {
+                        Option::Some(v) => v,
+                        Option::None => return (name, invalid),
+                    };
+                    goals.push(Goal {
+                        failure: REFUTED,
+                        wire: opposite(bad),
+                        unconditional_wire: wire,
+                        activation: outcome.guard,
+                        start: start,
+                        end: p.last_end
+                    });
+                }
             } else {
+                let wire = match comparison(inout p, in src, inout w) {
+                    Option::Some(v) => v,
+                    Option::None => return (name, invalid),
+                };
                 requirements.push(wire);
                 pre = match conjunction(inout w.g, pre, wire) {
                     Option::Some(v) => v,
@@ -735,10 +748,7 @@ pub fn verify(
         return (name, unlocated(UNKNOWN));
     }
     for bound in w.bounds {
-        let active = match conjunction(inout w.g, returns, bound.activation) {
-            Option::Some(v) => v,
-            Option::None => return (name, invalid),
-        };
+        let active = bound.activation;
         let bad = match conjunction(inout w.g, active, opposite(bound.wire)) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
@@ -836,6 +846,20 @@ pub fn verify(
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
+        let mut with_facts = bad;
+        for i in requirements.len()..local.len() {
+            let premise = match local.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+            with_facts = match conjunction(inout w.g, with_facts, premise) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+        }
+        if @vesper/sundance::word_cases::refuted(in w.g, with_facts, budget) {
+            continue;
+        }
         let result = satisfiable(in w.g, bad, budget);
         if result != UNSAT {
             return (
