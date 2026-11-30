@@ -1,10 +1,10 @@
-use self::plan::{Plan, read_plan};
+use self::plan::{Plan, Span as InvocationSpan, read_plan};
 use self::prepared_inputs::{PreparedInputs};
 use self::paths::{source_under_mount};
 use self::tree::{Entry, source_tree_digest};
 use self::tree_proof::{Level, verify_file};
 use self::keys::{source_blob_digest};
-use self::protobuf_invocation::{read_step};
+use self::protobuf_invocation::{read_step, decode_protobuf_args};
 use @vesper-codegen/core::proto_message::{parse_message, normalized_package};
 use @vesper-codegen/core::proto_plugin::{
     compile_explicit_presence, compile_editions_wire, compile_editions_enum, EDITIONS_WIRE_PROFILE,
@@ -363,6 +363,43 @@ pub fn compile_one(
         Option::None => return Result::Err(PlanCompileError::InvalidPlan),
     };
     let profile = plan.text[step.profile.start..step.profile.end];
+    let mut bounded = limits;
+    if step.max_output_bytes < bounded.max_total_output_bytes {
+        bounded.max_total_output_bytes = step.max_output_bytes;
+    }
+    compile_source(in profile, in plan.text[step.source.start..step.source.end], in schema, bounded)
+}
+
+// Compile from lifted guest arguments and bytes read from the validated source
+// path. The sandbox boundary supplies the effective limits and owns file I/O.
+pub fn compile_protobuf_arguments(
+    in entry: Slice[u8],
+    in text: Slice[u8],
+    in args: Slice[InvocationSpan],
+    in schema: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, PlanCompileError] {
+    if schema.len() > limits.max_schema_bytes {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    let request = match decode_protobuf_args(in entry, in text, in args) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
+    };
+    compile_source(
+        in text[request.profile.start..request.profile.end],
+        in text[request.source.start..request.source.end],
+        in schema,
+        limits
+    )
+}
+
+fn compile_source(
+    in profile: Slice[u8],
+    in path: Slice[u8],
+    in schema: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, PlanCompileError] {
     let editions = profile.eq(in EDITIONS_WIRE_PROFILE.as_bytes());
     let package = if editions {
         match normalized_editions_source(in schema, limits.max_schema_bytes, limits.max_fields) {
@@ -372,17 +409,12 @@ pub fn compile_one(
     } else {
         message_package(in schema)
     };
-    let mut bounded = limits;
-    if step.max_output_bytes < bounded.max_total_output_bytes {
-        bounded.max_total_output_bytes = step.max_output_bytes;
-    }
-    let path = plan.text[step.source.start..step.source.end];
     let result = match package {
         Option::Some(value) if editions =>
-            compile_editions_wire(in profile, in schema, in path, in value.as_slice(), bounded),
+            compile_editions_wire(in profile, in schema, in path, in value.as_slice(), limits),
         Option::Some(value) =>
-            compile_explicit_presence(in profile, in schema, in path, in value.as_slice(), bounded),
-        Option::None if editions => compile_editions_enum(in profile, in schema, in path, bounded),
+            compile_explicit_presence(in profile, in schema, in path, in value.as_slice(), limits),
+        Option::None if editions => compile_editions_enum(in profile, in schema, in path, limits),
         Option::None => return Result::Err(PlanCompileError::CompileFailed),
     };
     match result {
@@ -580,13 +612,17 @@ test {
         }
     }
 
+    fn editions_enum_schema() -> Str {
+        "edition = \"2024\";\npackage acme /* note */ . ledger;\noption features.enum_type = CLOSED;\nenum Status { READY = 1; }"
+    }
+
     fn test_plan_compiles_editions_enum_with_source_provenance() -> bool {
         let text = editions_manifest();
         let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
             Option::Some(value) => value,
             Option::None => return false,
         };
-        let schema = "edition = \"2024\";\npackage acme /* note */ . ledger;\noption features.enum_type = CLOSED;\nenum Status { READY = 1; }";
+        let schema = editions_enum_schema();
         let mut limits = CompileLimits {
             max_schema_bytes: 256,
             max_fields: 1,
@@ -618,6 +654,49 @@ test {
                 .eq(in "acme.ledger.Status".as_bytes())
             && compile_one(in plan, 0, in schema.as_bytes(), limits)
                 == Result::Err(PlanCompileError::CompileFailed)
+    }
+
+    fn test_guest_compiles_same_editions_enum_artifacts_as_plan() -> bool {
+        let text = editions_manifest();
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let schema = editions_enum_schema();
+        let limits = CompileLimits {
+            max_schema_bytes: 256,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8192,
+        };
+        let output = match compile_one(in plan, 0, in schema.as_bytes(), limits) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let step = match read_step(in plan, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let policy = match step.unknown_policy {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut args = ChunkSeq::new[InvocationSpan]();
+        args.push(step.source);
+        args.push(step.profile);
+        args.push(policy);
+        let guest = match compile_protobuf_arguments(
+            in plan.text[step.entry.start..step.entry.end],
+            in plan.text.as_slice(),
+            in args.as_slice(),
+            in schema.as_bytes(),
+            limits
+        ) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        output_matches(in output, in guest.source.as_slice(), in guest.source_map.as_slice())
     }
 
     fn test_plan_rejects_unsupported_unknown_policy() -> bool {
