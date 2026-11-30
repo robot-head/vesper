@@ -196,6 +196,32 @@ fn main() -> u64 {
 }
 
 #[test]
+fn constant_shifts_keep_the_count_kind_and_fold_literal_widening() {
+    let source = r#"
+const WIDTH: u32 = b'\x02' :> u32;
+const TAG: u8 = 1 <<% (255 +| 2);
+const NARROW: u8 = 1 <<% (255u8 +| 2);
+const NEGATIVE: u8 = 1 <<% -7i16;
+fn dynamic() -> u8 { 1 <<% (255 +| 2) }
+fn main() -> u64 {
+    let items: [u64; WIDTH] = [0, 42];
+    match (2u8, 128u8, 2u8, dynamic()) {
+        (TAG, NARROW, NEGATIVE, TAG) => items[1],
+        _ => 0
+    }
+}
+"#;
+    let world = accepted(source).world;
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn package_array_types_resolve_local_value_enum_members() {
     let temp = Temp::new();
     fs::write(
