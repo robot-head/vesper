@@ -5,11 +5,13 @@ use @vesper/place-ir::{Op, Lit, Pat, Tag, Term};
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/sundance::bitvec::Builder;
-use @vesper/sundance::word_proof::{combine, Operator, input_bit, opposite, predicate, conjunction};
+use @vesper/sundance::word_proof::{
+    combine, Operator, input_bit, opposite, predicate, word_predicate, conjunction
+};
 use self::{PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_TYPE_OFFSET};
 use self::word_contract::{
     type_width, Goal, MAX_SOURCE_GATES, WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL,
-    WRAPPING_SHIFT_LEFT, WRAPPING_SHIFT_RIGHT, SATURATING_ADD, SATURATING_SUB
+    WRAPPING_SHIFT_LEFT, WRAPPING_SHIFT_RIGHT, SATURATING_ADD, SATURATING_SUB, SIGNED_TYPE
 };
 
 const CHECKED_ADD: Str = "+";
@@ -29,6 +31,8 @@ const BIND_START: u64 = 2;
 const ASSIGN: Str = "=";
 const WRITE_WORDS: u64 = 3;
 const BINARY_WORDS: u64 = 3;
+const UNARY_WORDS: u64 = 2;
+const WIDEN_SIGNED: Str = "widen_i64";
 const LITERAL_WORDS: u64 = 3;
 const RIGHT_OPERAND: u64 = 2;
 const READ_MODE: u64 = 2;
@@ -63,6 +67,7 @@ struct State {
     keys: ChunkSeq[u64],
     words: ChunkSeq[ChunkSeq[u64]],
     width: u64,
+    signed: bool,
     falsity: u64,
     body_offset: u64,
     projected_body: u64,
@@ -80,6 +85,15 @@ pub fn typed_width(in l: L, ty: u64) -> u64 {
         return 0;
     }
     type_width(in l.ctx.names, node.name)
+}
+fn matches_word(in l: L, ty: u64, width: u64, signed: bool) -> bool {
+    if !signed {
+        return typed_width(in l, ty) == width;
+    }
+    let node = l.ctx.types.node(wrapping_u32(ty));
+    node.kind == TyKind::Named
+        && node.n == 0
+        && l.ctx.names.spells(node.name, in SIGNED_TYPE.as_bytes())
 }
 fn ssa(
     in keys: ChunkSeq[u64],
@@ -111,6 +125,7 @@ pub fn return_paths(
     in name: Str,
     arity: u64,
     width: u64,
+    signed: bool,
     falsity: u64,
     inout g: Builder,
     body_offset: u64,
@@ -153,7 +168,7 @@ pub fn return_paths(
                 return Option::None;
             }
             slice_roots.push(l.program.op(at));
-        } else if typed_width(in l, ty) != width {
+        } else if !matches_word(in l, ty, width, signed) {
             return Option::None;
         }
         roots.push(l.program.op(at));
@@ -190,6 +205,7 @@ pub fn return_paths(
         keys: ChunkSeq::new[u64](),
         words: ChunkSeq::new[ChunkSeq[u64]](),
         width: width,
+        signed: signed,
         falsity: falsity,
         body_offset: body_offset,
         projected_body: projected_body,
@@ -425,7 +441,8 @@ fn path(
         let subtracting = binary && l.ctx.names.spells(symbol, in CHECKED_SUB.as_bytes());
         let checked = adding || subtracting;
         let dividing = binary && l.ctx.names.spells(symbol, in DIVIDE.as_bytes());
-        if (inst.fallible != 0 && !checked && !dividing && inst.op != Op::Seq)
+        if (state.signed && (checked || dividing || inst.op == Op::Seq))
+            || (inst.fallible != 0 && !checked && !dividing && inst.op != Op::Seq)
             || (inst.has_token != 0
                 && !checked
                 && !dividing
@@ -581,6 +598,12 @@ fn path(
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
+            if state.signed
+                && bits.len() == state.width
+                && !matches_word(in l, widen_u64(inst.ty), state.width, true)
+            {
+                return Option::None;
+            }
         } else if inst.op == Op::Seq {
             let get = inst.n == self::slice_word::GET_WORDS;
             if (!get && (inst.n != self::slice_word::LENGTH_WORDS || inst.fallible != 0))
@@ -651,13 +674,19 @@ fn path(
                 bits = length;
             }
         } else if inst.op == Op::Const {
+            let mut value = l.program.op(first);
+            let high = l.program.op(wrapping_add(at, HIGH_WORD));
             if inst.n != LITERAL_WORDS
                 || (l.program.op(at) != Lit::Int && l.program.op(at) != Lit::WideInt)
-                || l.program.op(wrapping_add(at, HIGH_WORD)) != 0
+                || (high != 0
+                    && !(state.signed
+                        && high == self::affine_state::WORD_MAX
+                        && wrapping_shr_u64(value, wrapping_u32(wrapping_sub(state.width, 1)))
+                            == 1))
+                || (state.signed && !matches_word(in l, widen_u64(inst.ty), state.width, true))
             {
                 return Option::None;
             }
-            let mut value = l.program.op(first);
             for b in 0.. state.width {
                 bits.push(
                     if value & 1 == 0 {
@@ -669,6 +698,21 @@ fn path(
                 value = wrapping_shr_u64(value, 1);
             }
             if value != 0 {
+                return Option::None;
+            }
+        } else if inst.op == Op::Unary
+            && state.signed
+            && inst.n == UNARY_WORDS
+            && l.program.tag(at) == Tag::Name
+            && l.program.tag(first) == Tag::Value
+            && l.ctx.names.spells(symbol, in WIDEN_SIGNED.as_bytes())
+            && matches_word(in l, widen_u64(inst.ty), state.width, true)
+        {
+            bits = match ssa(in state.keys, in state.words, l.program.op(first)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if bits.len() != state.width {
                 return Option::None;
             }
         } else if inst.op == Op::Binary {
@@ -692,7 +736,7 @@ fn path(
             if a.len() != state.width || b.len() != state.width {
                 return Option::None;
             }
-            match comparison_wire(in l, sym, inout g, in a, in b) {
+            match comparison_wire(in l, sym, inout g, in a, in b, state.signed) {
                 Option::Some(wire) => {
                     bits.push(wire);
                     state.keys.push(widen_u64(inst.dest));
@@ -726,6 +770,15 @@ fn path(
             } else {
                 return Option::None;
             };
+            if state.signed
+                && (!matches_word(in l, widen_u64(inst.ty), state.width, true)
+                    || op == Operator::WordSaturatingAdd
+                    || op == Operator::WordSaturatingSub
+                    || op == Operator::WordShiftLeft
+                    || op == Operator::WordShiftRight)
+            {
+                return Option::None;
+            }
             bits = match combine(inout g, in a, in b, op) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
@@ -861,7 +914,8 @@ fn comparison_wire(
     sym: u32,
     inout g: Builder,
     in a: ChunkSeq[u64],
-    in b: ChunkSeq[u64]
+    in b: ChunkSeq[u64],
+    signed: bool
 ) -> Option[u64] {
     let lt = l.ctx.names.spells(sym, in LESS.as_bytes());
     let ge = l.ctx.names.spells(sym, in AT_LEAST.as_bytes());
@@ -869,9 +923,9 @@ fn comparison_wire(
     let le = l.ctx.names.spells(sym, in AT_MOST.as_bytes());
     let ne = l.ctx.names.spells(sym, in UNEQUAL.as_bytes());
     let value = if lt || ge {
-        predicate(inout g, in a, in b, true)
+        word_predicate(inout g, in a, in b, true, signed)
     } else if gt || le {
-        predicate(inout g, in b, in a, true)
+        word_predicate(inout g, in b, in a, true, signed)
     } else if ne || l.ctx.names.spells(sym, in EQUAL.as_bytes()) {
         predicate(inout g, in a, in b, false)
     } else {
