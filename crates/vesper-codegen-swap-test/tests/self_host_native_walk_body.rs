@@ -1765,6 +1765,84 @@ fn vesper_enum_words_match() {
 /// Vesper: `find` and `sign` on the optimize path, at least once each.
 const MIN_ENUM_WORD_RESULTS: u64 = 2;
 
+/// A `Result[Unit, E]` local over nested enums (prism-h3's
+/// `client_core_accept_uni`): the `Ok` payload is `Unit`, a scalar word
+/// no integer register covers. Recursion keeps `step` from being inlined.
+const UNIT_RESULT_SOURCE: &str = "
+enum Reason {
+    Short,
+    Long(u64),
+}
+enum Conn {
+    Frame { id: u64, why: Reason },
+    Gone,
+    Code(u64),
+}
+fn step(x: u64, depth: u32) -> Result[Unit, Conn] {
+    if depth > 0 {
+        step(x, wrapping_sub(depth, 1))
+    } else if x > 100 {
+        Result::Err(Conn::Frame { id: x, why: Reason::Long(x) })
+    } else if x > 50 {
+        Result::Err(Conn::Code(x))
+    } else if x > 20 {
+        Result::Err(Conn::Gone)
+    } else {
+        Result::Ok(())
+    }
+}
+fn quiet(x: u64) -> u64 {
+    let _r = step(x, 2);
+    wrapping_add(x, 1)
+}
+fn drive(x: u64) -> u64 {
+    let r = step(x, 2);
+    match r {
+        Result::Ok(_) => 1,
+        Result::Err(Conn::Code(c)) => c,
+        Result::Err(Conn::Frame { id, why }) => match why {
+            Reason::Short => id,
+            Reason::Long(n) => wrapping_add(id, n),
+        },
+        Result::Err(Conn::Gone) => 2,
+    }
+}
+fn main() -> u64 {
+    quiet(7) ^ drive(1) ^ drive(30) ^ drive(60) ^ drive(500)
+}
+";
+
+#[test]
+fn vesper_unit_result_words_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(UNIT_RESULT_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the unit result program does not build: {e}");
+        }
+        let emitted_before = EMITTED.load(Ordering::Relaxed);
+        let total = both("unit_result", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - emitted_before;
+        eprintln!(
+            "unit_result: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_UNIT_RESULT_FUNCTIONS,
+            "only {emitted} functions came from Vesper (expected >= {MIN_UNIT_RESULT_FUNCTIONS})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Bodies `vesper_unit_result_words_match` must see emitted from Vesper
+/// across both optimizer settings: `quiet` and `drive`, twice each.
+const MIN_UNIT_RESULT_FUNCTIONS: u64 = 4;
+
 /// Early `return`s (`Op::Exit`, `Codegen::exit_to`) of results that are
 /// not one register (#2832): a tuple and structs through the result
 /// pointer or, optimized, from their buffer in registers; a string; and
@@ -4061,6 +4139,12 @@ const FFI_VSYS: &str = r#"sys library Probe (
 "#;
 
 const FFI_SOURCE: &str = "
+copy struct Tag {
+    id: u32
+}
+fn tagged(t: Tag, b: u64) -> u32 eff [Ffi[Probe]] {
+    Probe::probe_sum(t.id, b)
+}
 fn sum(a: u32, b: u64) -> u32 eff [Ffi[Probe]] {
     Probe::probe_sum(a, b)
 }
@@ -4088,7 +4172,7 @@ fn peek(in c: Ctx) -> u64 eff [Ffi[Probe]] {
     Probe::probe_peek(in c)
 }
 fn close(sink c: Ctx) -> u64 eff [Ffi[Probe]] {
-    Probe::probe_free(c);
+    Probe::probe_free(sink c);
     0
 }
 fn blen(in b: Slice[u8]) -> u64 eff [Ffi[Probe]] {
@@ -4106,7 +4190,7 @@ fn fill(inout b: Slice[u8]) eff [Ffi[Probe]] {
 fn opened() -> bool eff [Ffi[Probe]] {
     match Probe::probe_new() {
         Some(c) => {
-            Probe::probe_free(c);
+            Probe::probe_free(sink c);
             true
         },
         None => false,
@@ -4176,6 +4260,7 @@ fn put_once(fd: i32, in data: Slice[u8]) -> i64 eff [Ffi[Probe]] {
 }
 fn main() -> u64 eff [Ffi[Probe]] {
     let _pt = put_once(2, in \"xy\".as_bytes());
+    let _tg = tagged(Tag { id: 7 }, 8);
     let _sa = stat_of(5);
     let _lk = looked();
     let _va = varied(1, 2);
@@ -4204,7 +4289,7 @@ fn main() -> u64 eff [Ffi[Probe]] {
             let mut c = c;
             let k = use_ctx(inout c, s);
             let p = peek(in c);
-            let _z = close(c);
+            let _z = close(sink c);
             wrapping_add(wrapping_add(t, u), wrapping_add(wrapping_add(p, l), widen_u64(wrapping_add(k, n))))
         },
         None => 0,
@@ -4501,7 +4586,7 @@ const MIN_FNPTRS_BODIES: u64 = 14;
 /// (a struct in its C layout lent `inout` and `in` to a pointer) and
 /// `put_once` (a sub-slice lent to C after the bounds check's branch, every
 /// argument read again before the call), at both optimizer settings.
-const MIN_FOREIGN_BODIES: u64 = 54;
+const MIN_FOREIGN_BODIES: u64 = 58;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
@@ -4640,6 +4725,14 @@ fn append_seq(inout s: ChunkSeq[u16], in t: ChunkSeq[u16]) -> u64 {
     s.extend(in t.as_slice());
     s.len()
 }
+fn reserve_more(inout s: ChunkSeq[u64], n: u64) -> u64 {
+    s.reserve(n);
+    s.len()
+}
+fn reserve_bytes(inout s: ChunkSeq[u8], n: u64) {
+    s.reserve(wrapping_add(wrapping_mul(n, 8), 1024));
+    s.push(1);
+}
 fn set_at(inout s: ChunkSeq[u64], i: u64, x: u64) -> bool {
     s.try_set(i, x)
 }
@@ -4739,7 +4832,7 @@ fn vesper_chunk_seq_bodies_match() {
 
 /// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
-const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
+const MIN_CHUNK_SEQ_EMITTED: u64 = 72;
 
 /// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls or from
 /// an `if` or `match` that joins several (a block parameter, #2909), freed
@@ -7587,6 +7680,13 @@ fn put(inout s: ChunkSeq[Cell], at: u64, a: u64) -> bool {
     s.try_set(at, Cell { a: a, b: 7 })
 }
 
+fn stamp(inout s: ChunkSeq[Cell], from: u64, to: u64) {
+    for i in from..to {
+        let c = Cell { a: i, b: 5 };
+        s.try_set(i, sink c);
+    }
+}
+
 fn local(n: u64) -> u64 {
     let mut s: ChunkSeq[Cell] = ChunkSeq::new[Cell]();
     for i in 0..n {
@@ -7595,7 +7695,7 @@ fn local(n: u64) -> u64 {
     let mut hits: u64 = 0;
     for i in 0..wrapping_add(n, 2) {
         let c = Cell { a: wrapping_add(i, 100), b: 2 };
-        if s.try_set(i, c) {
+        if s.try_set(i, sink c) {
             hits = wrapping_add(hits, 1);
         }
     }
@@ -7607,6 +7707,7 @@ fn main() -> i64 {
     s.push(Cell { a: 1, b: 2 });
     s.push(Cell { a: 3, b: 4 });
     let mut hits: u64 = local(4);
+    stamp(inout s, 0, 4);
     if put(inout s, 1, 5) {
         hits = wrapping_add(hits, 1);
     }
@@ -7651,7 +7752,7 @@ fn vesper_try_set_structs_match() {
 
 /// `TRY_SET_STRUCTS`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
-const MIN_TRY_SET_STRUCTS_EMITTED: u64 = 4;
+const MIN_TRY_SET_STRUCTS_EMITTED: u64 = 5;
 
 /// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
 /// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
@@ -9154,6 +9255,14 @@ fn chunk_at(in c: ChunkSeq[Chunk], i: u64) -> Chunk {
     }
 }
 
+fn peek(in c: ChunkSeq[Chunk], i: u64) -> Option[Chunk] {
+    c.try_get(i)
+}
+
+fn peek_slice(in s: Slice[Chunk], i: u64) -> Option[Chunk] {
+    s.try_get(i)
+}
+
 fn total(in s: Slice[Chunk]) -> u64 {
     let mut acc: u64 = 0;
     for i in 0..s.len() {
@@ -9173,7 +9282,22 @@ fn main() -> i64 {
     c.push(Chunk { id: false, sequence: 5, len: 6 });
     let k = chunk_at(in c, 1);
     let none = chunk_at(in c, 9);
-    wrapping_i64(k.sequence ^ none.len ^ total(in c.as_slice()))
+    let mut seen: u64 = 0;
+    match peek(in c, 0) {
+        Option::Some(p) => {
+            seen = wrapping_add(seen, p.len);
+        },
+        Option::None => (),
+    }
+    match peek_slice(in c.as_slice(), 7) {
+        Option::Some(p) => {
+            seen = wrapping_add(seen, p.len);
+        },
+        Option::None => {
+            seen = wrapping_add(seen, 100);
+        },
+    }
+    wrapping_i64(k.sequence ^ none.len ^ seen ^ total(in c.as_slice()))
 }
 ";
 
@@ -9209,7 +9333,7 @@ fn vesper_struct_try_gets_match() {
 /// `STRUCT_TRY_GETS`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host (6 locally, none
 /// before struct elements fused).
-const MIN_STRUCT_TRY_GETS_EMITTED: u64 = 6;
+const MIN_STRUCT_TRY_GETS_EMITTED: u64 = 8;
 
 /// Byte comparisons (`SeqOp::BytesEq`, `SeqOp::EqIgnoreAsciiCase`,
 /// `SeqOp::BytesCmp`, #2653): prism response's `eq_fold` folding case
@@ -9985,6 +10109,61 @@ fn vesper_handlers_with_drop_slots_match() {
             names.iter().any(|n| n == "guarded") && !names.iter().any(|n| n == "leaves"),
             "guarded alone should come from Vesper: {names:?}"
         );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `Box` allocation and patterns (the kit port's recursive tree): `grow`
+/// builds `Box::new(sink left)` nodes, `tree_sum` unpacks them.
+/// The functions of [`BOX_TREE`] the hook plans.
+const BOX_FUNCTIONS: [&str; 1] = ["grow"];
+
+const BOX_TREE: &str = "
+enum Tree {
+    Leaf(u64),
+    Node(Box[Tree], Box[Tree])
+}
+fn grow(depth: u64, at: u64) -> Tree {
+    if depth == 0 {
+        Tree::Leaf(at)
+    } else {
+        let left = grow(wrapping_sub(depth, 1), wrapping_mul(at, 2));
+        let right = grow(wrapping_sub(depth, 1), wrapping_add(wrapping_mul(at, 2), 1));
+        Tree::Node(Box::new(sink left), Box::new(sink right))
+    }
+}
+fn tree_sum(sink t: Tree) -> u64 {
+    match t {
+        Tree::Leaf(v) => v,
+        Tree::Node(l, r) => match l {
+            Box(a) => match r {
+                Box(b) => wrapping_add(tree_sum(sink a), tree_sum(sink b)),
+            },
+        },
+    }
+}
+fn main() -> u64 {
+    tree_sum(sink grow(3, 1))
+}
+";
+
+#[test]
+fn vesper_box_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(BOX_TREE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("box_tree", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("box_tree: {}; emitted {names:?}", total.summary());
+        for f in BOX_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
