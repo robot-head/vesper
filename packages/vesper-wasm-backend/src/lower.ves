@@ -11,7 +11,7 @@ use @vesper/check-data::names::{function_region_name};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{Code, ValTy, code_for, function_bytes, vt};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
-use self::handlers::{FxTypes, emit_pending_resumes, fx_types};
+use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
 use self::err::{WErr, werr, werr_syms};
 use self::region_ops::{REGION_STATE_BYTES};
 use self::ir::{FnInfo, pattern_end};
@@ -81,7 +81,7 @@ pub const OP_I64_EQZ: u8 = 80;
 pub const OP_I64_EQ: u8 = 81;
 pub const OP_I64_NE: u8 = 82;
 const OP_I64_LT_S: u8 = 83;
-const OP_I64_LT_U: u8 = 84;
+pub const OP_I64_LT_U: u8 = 84;
 const OP_I64_GT_S: u8 = 85;
 pub const OP_I64_GT_U: u8 = 86;
 const OP_I64_LE_S: u8 = 87;
@@ -232,6 +232,11 @@ const F_ARGS: u64 = 24;
 
 // A call starts with its callee, argument count, and the first argument's mode.
 const CALL_FIRST_VALUE: u64 = 3;
+
+const PATTERN_HEADER_WORDS: u64 = 3;
+const PATTERN_LITERAL_LOW: u64 = 4;
+const PATTERN_LITERAL_HIGH: u64 = 5;
+const INVALID_RANGE_PATTERN: u64 = 642;
 
 // Callable block slots.
 const C_EVIDENCE: u64 = 8;
@@ -517,10 +522,11 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
     let cps_points = prepare_cps(inout ctx.ir, in plan);
     let mut builder = builder_new();
     // Imports precede every declared function.
-    let host = host_new(inout builder, in plan.host, wide_heap(ctx.facts.max_pages));
+    let wide = wide_heap(ctx.facts.max_pages);
+    let host = host_new(inout builder, in plan.host, wide);
     let heap = builder.global(0);
     builder.set_heap_global(heap);
-    let abort = builder.global(0);
+    let abort = builder.address_global(wide);
     let cps = builder.global(0);
     let tail_mark = builder.global(0);
     let mut region_free = NONE32;
@@ -1375,6 +1381,7 @@ impl L {
             let shape = self.ctx.shape(field_ty);
             let node = self.ctx.types.node(field_ty);
             if shape.kind != SH_SCALAR
+                && shape.kind != SH_FUNCTION
                 && !(node.kind == TyKind::Named && node.name == self.ctx.known.region_box)
             {
                 let copy_idx = self.copy_fn(field_ty);
@@ -1421,6 +1428,10 @@ impl L {
         }
         for k in 0..sig.eff_count {
             let effect = self.ctx.facts.eff(add(sig.eff_start, k));
+            if self.ctx.facts.builtin_region && effect.name == self.ctx.known.region {
+                // A call may allocate through a caller's still-live region.
+                return false;
+            }
             if effect.name != self.ctx.syms.fail
                 && !self.ctx.facts.is_capability(effect.name)
                 && !self.host_effect(effect.name)
@@ -1884,9 +1895,7 @@ impl L {
         if !self.may_abort {
             return;
         }
-        self.cur_fn.code.global_get(self.abort);
-        self.cur_fn.code.i64_const(0);
-        self.cur_fn.code.op(OP_I64_NE);
+        abort_pending(inout self.cur_fn.code, self.abort);
         self.cur_fn.code.open(OP_IF);
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.op(OP_RETURN);
@@ -2373,6 +2382,7 @@ impl L {
         self.cur_fn.code.get(mark);
         self.cur_fn.code.op(OP_I64_NE);
         self.cur_fn.code.open(OP_IF);
+        self.prune_reclaimed_region_slots(mark);
         self.cur_fn.code.global_get(heap);
         self.cur_fn.code.tee(start);
         self.cur_fn.code.get(mark);
@@ -2458,6 +2468,54 @@ impl L {
 
     // ----- patterns --------------------------------------------------------
 
+    fn range_endpoint(inout self, at: u64) -> (u64, u64) eff [Fail[WErr]] {
+        let kind = self.ctx.ir.word(add(at, PATTERN_HEADER_WORDS));
+        if self.ctx.ir.word(at) != Pat::Literal || (kind != Lit::Int && kind != Lit::WideInt) {
+            Fail::raise(werr(K_INVALID, 0, INVALID_RANGE_PATTERN));
+        }
+        (
+            self.ctx.ir.word(add(at, PATTERN_LITERAL_LOW)),
+            self.ctx.ir.word(add(at, PATTERN_LITERAL_HIGH))
+        )
+    }
+
+    fn range_condition(inout self, at: u64, value: u32, ty: u32) eff [Fail[WErr]] {
+        let first = add(at, PATTERN_HEADER_WORDS);
+        let last = pattern_end(in self.ctx.ir.program.ops, first, 0);
+        let (low, low_hi) = self.range_endpoint(first);
+        let (high, high_hi) = self.range_endpoint(last);
+        if self.is_u128(ty) {
+            let signed = self.is_i128(ty);
+            self.wide_range(value, low, low_hi, high, high_hi, signed);
+            return;
+        }
+        let scalar = self.scalar_of(ty);
+        if !ik_signed(scalar) && !ik_unsigned(scalar) {
+            Fail::raise(werr(K_INVALID, 0, INVALID_RANGE_PATTERN));
+        }
+        let low_word = self.constant_bits(Lit::Int, low, low_hi, ty);
+        let high_word = self.constant_bits(Lit::Int, high, high_hi, ty);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.i64_const(low_word);
+        self.cur_fn.code.op(
+            if ik_signed(scalar) {
+                OP_I64_GE_S
+            } else {
+                OP_I64_GE_U
+            }
+        );
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.i64_const(high_word);
+        self.cur_fn.code.op(
+            if ik_signed(scalar) {
+                OP_I64_LE_S
+            } else {
+                OP_I64_LE_U
+            }
+        );
+        self.cur_fn.code.op(OP_I32_AND);
+    }
+
     // Push an i32 truth value: does the pattern at `ops[at]` match the
     // value in local `val` of type `ty`?
     fn condition(inout self, at: u64, val: u32, ty: u32) eff [Fail[WErr]] {
@@ -2507,6 +2565,8 @@ impl L {
                 self.cur_fn.code.i64_const(bits);
                 self.cur_fn.code.op(OP_I64_EQ);
             }
+        } else if kind == Pat::Range {
+            self.range_condition(at, val, ty);
         } else if kind == Pat::Tuple {
             let tuple_ty = self.ctx.default_ty(ty);
             if self.ctx.types.kind(tuple_ty) != TyKind::Tuple {
@@ -3771,7 +3831,7 @@ impl L {
         } else {
             n32(wrapping_sub(cap, 1))
         };
-        if ename == self.ctx.known.region {
+        if self.ctx.facts.builtin_region && ename == self.ctx.known.region {
             let result_ty = self.subst(instr.ty);
             let first_ty = if n_args == 0 {
                 self.infer()
@@ -4093,7 +4153,7 @@ impl L {
             if inst_global != NONE32 {
                 out.targets.push(inst_global);
             }
-            if eff_row.name == self.ctx.known.region {
+            if self.ctx.facts.builtin_region && eff_row.name == self.ctx.known.region {
                 let identity = function_region_name(inout self.ctx.names, base, i);
                 let key = prefixed_key(inout self.ctx, true, identity);
                 let region_global = self.env_global(key);
@@ -4311,18 +4371,14 @@ impl L {
             self.cur_fn.code.global_set(u32_at(in self.env_globals, n));
         }
         self.writeback_handler_cells(in cells, in cell_slots);
-        self.cur_fn.code.global_get(self.abort);
-        self.cur_fn.code.get(frame);
-        self.cur_fn.code.op(OP_I64_EQ);
+        abort_matches(inout self.cur_fn.code, self.abort, frame);
         self.cur_fn.code.open_result(OP_IF, vt(VT_I64));
-        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.addr_const(0);
         self.cur_fn.code.global_set(self.abort);
         self.cur_fn.code.get(frame);
         self.cur_fn.code.call(hfns.abort);
         self.cur_fn.code.op(OP_ELSE);
-        self.cur_fn.code.global_get(self.abort);
-        self.cur_fn.code.i64_const(0);
-        self.cur_fn.code.op(OP_I64_NE);
+        abort_pending(inout self.cur_fn.code, self.abort);
         self.cur_fn.code.open(OP_IF);
         self.cur_fn.code.i64_const(0);
         self.cur_fn.code.op(OP_RETURN);
