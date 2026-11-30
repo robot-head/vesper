@@ -21,7 +21,10 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-regions-seqs::regions::{box_label};
-use @vesper/check-data::types::{Types, Vars, default_type, substitute, vars_new, TyKind, TyPass};
+use @vesper/check-data::types::{
+    Types, Vars, default_type, substitute, vars_new, TyKind, TyPass, RESULT_NAME, RESULT_ARITY,
+    RESULT_ERROR_ARG, RESULT_OK_CTOR, RESULT_ERROR_CTOR
+};
 use @vesper/check-data::world::{Adt, Variant, constructor, field_step, set_by_symbol};
 use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program, program_new};
@@ -80,6 +83,10 @@ const I_FLOAT_NOT_UNARY: u64 = 32;
 
 // An `if` arm: an expression, a `bool` literal (`&&` and `||`), or none.
 const BR_EXPR: u8 = 0;
+const MATCH_ARM_WORDS: u64 = 2;
+const SCALAR_MATCH_ARMS: u64 = 2;
+const BOOL_TRUE_WORD: u64 = 1;
+const BOOL_FALSE_WORD: u64 = 0;
 const BR_LIT: u8 = 1;
 const BR_NONE: u8 = 2;
 
@@ -129,6 +136,7 @@ pub struct L {
     ctx: Ctx,
     ast: Ast,
     program: Program,
+    verification_matches: bool,
     // Symbols the rules compare against.
     and_sym: u32,
     or_sym: u32,
@@ -218,6 +226,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
     let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let empty_path = program.add_path(in empty);
     L {
+        verification_matches: false,
         and_sym: intern(inout ctx, "&&"),
         or_sym: intern(inout ctx, "||"),
         div_sym: intern(inout ctx, "/"),
@@ -1073,10 +1082,10 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_BINARY {
         let op = n32(ex.a);
         if op == l.and_sym {
-            return lower_if(inout l, ex.b, BR_EXPR, ex.c, BR_LIT, 0, ex.s0, ex.s1);
+            return lower_if(inout l, ex.b, BR_EXPR, ex.c, BR_LIT, BOOL_FALSE_WORD, ex.s0, ex.s1);
         }
         if op == l.or_sym {
-            return lower_if(inout l, ex.b, BR_LIT, 1, BR_EXPR, ex.c, ex.s0, ex.s1);
+            return lower_if(inout l, ex.b, BR_LIT, BOOL_TRUE_WORD, BR_EXPR, ex.c, ex.s0, ex.s1);
         }
         let lhs = operand(inout l, op, ex.b);
         let rhs = operand(inout l, op, ex.c);
@@ -1119,8 +1128,8 @@ pub fn expr(inout l: L, id: u64) -> u32 {
             return lower_try(inout l, ex, value, result, true);
         }
         let result = val_ty(in l, value);
-        if l.ctx.names.spells(l.ctx.types.name(result), in "Result".as_bytes())
-            && l.ctx.types.arity(result) == 2
+        if l.ctx.names.spells(l.ctx.types.name(result), in RESULT_NAME.as_bytes())
+            && l.ctx.types.arity(result) == RESULT_ARITY
         {
             return lower_try(inout l, ex, value, result, false);
         }
@@ -1287,6 +1296,19 @@ fn lower_if(
     s1: u64
 ) -> u32 {
     let condition = expr(inout l, cond_id);
+    lower_conditional(inout l, condition, then_kind, then_arm, else_kind, else_arm, s0, s1)
+}
+
+fn lower_conditional(
+    inout l: L,
+    condition: u32,
+    then_kind: u8,
+    then_arm: u64,
+    else_kind: u8,
+    else_arm: u64,
+    s0: u64,
+    s1: u64
+) -> u32 {
     let then_block = new_block(inout l);
     let else_block = new_block(inout l);
     let join = new_block(inout l);
@@ -1310,12 +1332,12 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
     let option = intern(inout l.ctx, "Option");
     let has_error = l.ctx.types.name(result) != option;
     let ok = if has_error {
-        intern(inout l.ctx, "Result::Ok")
+        intern(inout l.ctx, RESULT_OK_CTOR)
     } else {
         intern(inout l.ctx, "Option::Some")
     };
     let err = if has_error {
-        intern(inout l.ctx, "Result::Err")
+        intern(inout l.ctx, RESULT_ERROR_CTOR)
     } else {
         intern(inout l.ctx, "Option::None")
     };
@@ -1333,7 +1355,7 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
 
     l.cur_block = err_block;
     let payload = if has_error {
-        let err_ty = l.ctx.types.arg(result, 1);
+        let err_ty = l.ctx.types.arg(result, RESULT_ERROR_ARG);
         bind_try_payload(inout l, ex, value, err, field, err_ty)
     } else {
         NONE32
@@ -1360,7 +1382,7 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
         put(inout l, w(raise), Tag::Name);
         put_args(inout l, in args);
         put(inout l, 1, Tag::Raw);
-        put(inout l, w(l.ctx.types.arg(result, 1)), Tag::Type);
+        put(inout l, w(l.ctx.types.arg(result, RESULT_ERROR_ARG)), Tag::Type);
         put(inout l, 0, Tag::OptName);
         let _raise = emit_at(inout l, Op::Call, call_at, ex.s0, ex.s1, never);
     }
@@ -1564,6 +1586,61 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     result
 }
 
+fn scalar_match(inout l: L, ex: Ex) -> Option[u32] {
+    let scrutinee = l.ast.ex(ex.a);
+    let ty = span_type(in l, scrutinee.s0, scrutinee.s1);
+    let first = l.ast.pt(l.ast.x(ex.b));
+    let second_arm = wrapping_add(ex.b, MATCH_ARM_WORDS);
+    let second = l.ast.pt(l.ast.x(second_arm));
+    if first.kind != Pat::Literal || l.ctx.types.kind(ty) != TyKind::Named {
+        return Option::None;
+    }
+    let a = l.ast.match_body(ex, 0);
+    let b = l.ast.match_body(ex, 1);
+    let known = l.ctx.world.k;
+    let name = l.ctx.types.name(ty);
+    if name == known.bool_
+        && first.a == Lit::Bool
+        && first.c == 0
+        && (first.b == BOOL_TRUE_WORD || first.b == BOOL_FALSE_WORD)
+        && (
+            second.kind == Pat::Wild
+                || (
+                    second.kind == Pat::Literal
+                        && second.a == Lit::Bool
+                        && second.c == 0
+                        && second.b
+                            == (
+                                if first.b == BOOL_TRUE_WORD {
+                                    BOOL_FALSE_WORD
+                                } else {
+                                    BOOL_TRUE_WORD
+                                }
+                            )
+                )
+        )
+    {
+        let yes = if first.b == BOOL_TRUE_WORD { a } else { b };
+        let no = if first.b == BOOL_TRUE_WORD { b } else { a };
+        return Option::Some(lower_if(inout l, ex.a, BR_EXPR, yes, BR_EXPR, no, ex.s0, ex.s1));
+    }
+    let word = name == known.u8_
+        || name == known.u16_
+        || name == known.u32_
+        || name == known.u64_
+        || name == known.i64_;
+    if !word || (first.a != Lit::Int && first.a != Lit::WideInt) || second.kind != Pat::Wild {
+        return Option::None;
+    }
+    let actual = expr(inout l, ex.a);
+    let operands = l.operands.len();
+    put_literal(inout l, first.a, first.b, first.c);
+    let pattern = emit_at(inout l, Op::Const, operands, first.s0, first.s1, ty);
+    let bool_ = bool_type(inout l);
+    let equal = binary_at(inout l, l.eq_sym, actual, pattern, first.s0, bool_);
+    Option::Some(lower_conditional(inout l, equal, BR_EXPR, a, BR_EXPR, b, ex.s0, ex.s1))
+}
+
 fn lower_match(inout l: L, ex: Ex) -> u32 {
     let mut previous: u64 = NONE64;
     for i in 0..ex.n {
@@ -1572,6 +1649,12 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
             return lower_guarded_match(inout l, ex);
         }
         previous = body;
+    }
+    if l.verification_matches && ex.n == SCALAR_MATCH_ARMS {
+        match scalar_match(inout l, ex) {
+            Option::Some(v) => return v,
+            Option::None => {},
+        }
     }
     let value = expr(inout l, ex.a);
     let join = new_block(inout l);
@@ -1587,7 +1670,7 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
     put(inout l, w(value), Tag::Value);
     put(inout l, ex.n, Tag::Raw);
     for i in 0..ex.n {
-        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, 2))), 0, false);
+        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, MATCH_ARM_WORDS))), 0, false);
         put(inout l, add(first_arm, i), Tag::Block);
     }
     set_term(inout l, l.cur_block, Term::Match, ops_start);
@@ -1600,9 +1683,9 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
         restore(inout l, mark);
         let bind_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
-        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, 2))), value_ty, true);
+        pattern(inout l, l.ast.x(add(ex.b, wrapping_mul(i, MATCH_ARM_WORDS))), value_ty, true);
         let bind = emit(inout l, Op::Bind, bind_start, first_body.s0, first_body.s1);
-        let arm_value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(i, 2)))));
+        let arm_value = expr(inout l, l.ast.x(add(ex.b, inc(wrapping_mul(i, MATCH_ARM_WORDS)))));
         jump(inout l, l.cur_block, join, arm_value);
     }
     l.cur_block = join;
@@ -3223,6 +3306,7 @@ fn dummy_low() -> L {
     let ast = ast_empty();
     let program = program_new();
     L {
+        verification_matches: false,
         and_sym: 0,
         or_sym: 0,
         div_sym: 0,
@@ -3293,6 +3377,7 @@ fn rebuild_low(
     n_effs: u64
 ) -> (L, u64) {
     let L {
+        verification_matches,
         and_sym,
         or_sym,
         div_sym,
@@ -3366,6 +3451,7 @@ fn rebuild_low(
         stage2_heap_reset(heap_mark);
     }
     let r#out = L {
+        verification_matches: verification_matches,
         and_sym: and_sym,
         or_sym: or_sym,
         div_sym: div_sym,

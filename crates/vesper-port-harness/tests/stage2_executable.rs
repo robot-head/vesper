@@ -329,14 +329,7 @@ fn stage2_builds_the_rust_free_vesper() {
         return;
     }
     let exe = scratch.join("vesper");
-    checked(
-        Command::new(LINKER)
-            .arg(&object)
-            .arg("-o")
-            .arg(&exe)
-            .arg("-lm"),
-    )
-    .unwrap();
+    link(&object, &built.link, &scratch, &exe).unwrap();
     for args in CLI_ANSWERS {
         let ours = run(Command::new(&exe).args(*args)).unwrap();
         let theirs = run(Command::new(&compiler).args(*args)).unwrap();
@@ -599,6 +592,7 @@ fn rust_free_vesper_build_matches_rust() {
         "byte_literal_surface",
         "option_required_surface",
         "option_required_effect",
+        "projected_borrow_surface",
     ] {
         match cli_executable(&wasmtime, &cli, name, &scratch).and_then(|(_, exe)| outcome(&exe)) {
             Ok((Some(42), output)) if output.is_empty() => {}
