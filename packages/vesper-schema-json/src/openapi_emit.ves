@@ -33,6 +33,8 @@ const INT32_FORMAT: Str = "int32";
 const INT64_FORMAT: Str = "int64";
 const INT32_MIN: i64 = -2147483648;
 const INT32_MAX: i64 = 2147483647;
+const INT64_MIN: i64 = -9223372036854775808;
+const INT64_MAX: i64 = 9223372036854775807;
 
 copy enum IntegerWidth {
     Signed32,
@@ -80,7 +82,7 @@ fn tighter_maximum(current: Option[i64], candidate: i64) -> Option[i64] {
     }
 }
 
-fn integer_schema(in doc: Doc, in source: Slice[u8]) -> Option[IntegerSchema] {
+fn integer_schema(in doc: Doc, in source: Slice[u8], max_work: u64) -> Option[IntegerSchema] {
     let mut schema = IntegerSchema {
         width: IntegerWidth::Signed64,
         minimum: Option::None,
@@ -94,6 +96,10 @@ fn integer_schema(in doc: Doc, in source: Slice[u8]) -> Option[IntegerSchema] {
             Option::None => return Option::None,
         };
         let value = wrapping_add(member, 1);
+        let (unique, _) = lookup_checked(in doc, in source, ROOT, in key.as_slice(), max_work);
+        if !unique {
+            return Option::None;
+        }
         if key.as_slice().eq(in FORMAT_KEY.as_bytes()) {
             let format = match decoded_string(in doc, in source, value) {
                 Option::Some(value) => value,
@@ -234,7 +240,7 @@ fn parameter_type(
     if kind.as_slice().eq(in BOOLEAN_TYPE.as_bytes()) && root.next == SINGLE_MEMBER_OBJECT_TOKENS {
         Option::Some(ScalarParameter::Boolean)
     } else if allow_scalar && kind.as_slice().eq(in INTEGER_TYPE.as_bytes()) {
-        match integer_schema(in doc, in source) {
+        match integer_schema(in doc, in source, budget.max_work) {
             Option::Some(value) => Option::Some(ScalarParameter::Integer(value)),
             Option::None => Option::None,
         }
@@ -246,6 +252,91 @@ fn parameter_type(
     } else {
         Option::None
     }
+}
+
+// Audit the accepted values of one scalar parameter using the same supported
+// schema profile as emit_scalar_parameter_decoder.
+pub fn preserves_scalar_parameter_schema(
+    in baseline: Slice[u8],
+    baseline_schema: SourceRange,
+    in candidate: Slice[u8],
+    candidate_schema: SourceRange,
+    budget: JsonBudget
+) -> bool {
+    match (
+        parameter_type(in baseline, baseline_schema, budget, true),
+        parameter_type(in candidate, candidate_schema, budget, true)
+    ) {
+        (Option::Some(ScalarParameter::Boolean), Option::Some(ScalarParameter::Boolean)) => true,
+        (
+            Option::Some(ScalarParameter::Integer(old)),
+            Option::Some(ScalarParameter::Integer(new))
+        ) =>
+            handle Fail[RuntimeError] in {
+            preserves_integer_domain(old, new)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        },
+        (Option::Some(ScalarParameter::Text(old)), Option::Some(ScalarParameter::Text(new))) =>
+            new.minimum_length <= old.minimum_length
+                && match (old.maximum_length, new.maximum_length)
+        {
+            (_, Option::None) => true,
+            (Option::Some(old_max), Option::Some(new_max)) => old_max <= new_max,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn integer_domain(schema: IntegerSchema) -> (i64, i64, i64) {
+    let minimum = match schema.minimum {
+        Option::Some(value) => value,
+        Option::None => INT64_MIN,
+    };
+    let maximum = match schema.maximum {
+        Option::Some(value) => value,
+        Option::None => INT64_MAX,
+    };
+    let divisor = match schema.multiple_of {
+        Option::Some(value) => value,
+        Option::None => 1,
+    };
+    (minimum, maximum, divisor)
+}
+
+fn nonnegative_remainder(value: i64, divisor: i64) -> i64 eff [Fail[RuntimeError]] {
+    let remainder = value % divisor;
+    if remainder < 0 {
+        wrapping_add(remainder, divisor)
+    } else {
+        remainder
+    }
+}
+
+fn preserves_integer_domain(
+    old: IntegerSchema,
+    new: IntegerSchema
+) -> bool eff [Fail[RuntimeError]] {
+    let (minimum, maximum, step) = integer_domain(old);
+    let remainder = nonnegative_remainder(minimum, step);
+    let distance = if remainder == 0 {
+        0
+    } else {
+        wrapping_sub(step, remainder)
+    };
+    let first = wrapping_add(minimum, distance);
+    let last = wrapping_sub(maximum, nonnegative_remainder(maximum, step));
+    if first < minimum || last > maximum || first > last {
+        return true;
+    }
+    let (new_minimum, new_maximum, new_step) = integer_domain(new);
+    // The first value and the step determine divisibility of every value.
+    first >= new_minimum
+        && last <= new_maximum
+        && first % new_step == 0
+        && (first == last || step % new_step == 0)
 }
 
 // Generate the declaration only for unrefined Boolean parameters. Parameter
@@ -831,6 +922,128 @@ pub fn emit_status_obligation(
 
 test {
     use @vesper/serde::json::{JsonWrite, Value, json};
+
+    fn test_scalar_parameter_schema_preserves_integer_values() -> bool {
+        handle Fail[Error] in {
+            let old = json {
+                "type": "integer",
+                "exclusiveMinimum": -7,
+                "maximum": 7,
+                "multipleOf": 3
+            };
+            let wider = json {
+                "type": "integer",
+                "minimum": -6,
+                "maximum": 6
+            };
+            let narrower = json {
+                "type": "integer",
+                "minimum": -7,
+                "maximum": 7,
+                "multipleOf": 2
+            };
+            schema_preserves(in old, in wider)
+                && !schema_preserves(in wider, in old)
+                && !schema_preserves(in old, in narrower)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_parameter_schema_rejects_duplicate_constraints() -> bool {
+        let old = "{\"type\":\"integer\",\"maximum\":10}"; // json-literal-allow: use raw source for the duplicate-key comparison
+        let duplicate = "{\"type\":\"integer\",\"maximum\":10,\"max\\u0069mum\":100}"; // json-literal-allow: duplicate decoded constraint key
+        !preserves_scalar_parameter_schema(
+            in old.as_bytes(),
+            SourceRange { start: 0, end: old.len() },
+            in duplicate.as_bytes(),
+            SourceRange { start: 0, end: duplicate.len() },
+            budget()
+        )
+    }
+
+    fn test_scalar_parameter_schema_checks_integer_width_and_sparse_domains() -> bool {
+        handle Fail[Error] in {
+            let int32 = json {
+                "type": "integer",
+                "format": "int32"
+            };
+            let int64 = json {
+                "type": "integer",
+                "format": "int64"
+            };
+            let sparse = json {
+                "type": "integer",
+                "minimum": 5,
+                "maximum": 9,
+                "multipleOf": 3
+            };
+            let divisible = json {
+                "type": "integer",
+                "minimum": 6,
+                "maximum": 6,
+                "multipleOf": 2
+            };
+            let at_limit = json {
+                "type": "integer",
+                "minimum": 9223372036854775807,
+                "multipleOf": 2
+            };
+            schema_preserves(in int32, in int64)
+                && !schema_preserves(in int64, in int32)
+                && !schema_preserves(in sparse, in divisible)
+                && schema_preserves(in divisible, in sparse)
+                && schema_preserves(in at_limit, in int32)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_parameter_schema_preserves_string_lengths() -> bool {
+        handle Fail[Error] in {
+            let old = json {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 10
+            };
+            let wider = json {
+                "type": "string",
+                "minLength": 1
+            };
+            let shorter = json {
+                "type": "string",
+                "maxLength": 9
+            };
+            let boolean = json {
+                "type": "boolean"
+            };
+            schema_preserves(in old, in wider)
+                && !schema_preserves(in old, in shorter)
+                && !schema_preserves(in wider, in old)
+                && !schema_preserves(in boolean, in wider)
+                && schema_preserves(in boolean, in boolean)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn schema_preserves(in old: Value, in new: Value) -> bool eff [Fail[Error]] {
+        let mut baseline = ChunkSeq::new[u8]();
+        old.write_json(inout baseline);
+        let mut candidate = ChunkSeq::new[u8]();
+        new.write_json(inout candidate);
+        preserves_scalar_parameter_schema(
+            in baseline.as_slice(),
+            SourceRange { start: 0, end: baseline.len() },
+            in candidate.as_slice(),
+            SourceRange { start: 0, end: candidate.len() },
+            budget()
+        )
+    }
+
     fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
         if text.len() < fragment.len() {
             return false;
