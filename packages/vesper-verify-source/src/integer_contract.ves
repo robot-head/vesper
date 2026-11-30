@@ -693,6 +693,7 @@ fn scoped_assertions(
 }
 
 struct Measure {
+    present: bool,
     term: Endpoint,
     start: u64,
     end: u64
@@ -875,7 +876,12 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     let mut goals = ChunkSeq::new[Clause]();
     let mut products = ChunkSeq::new[Product]();
     let mut conditions = ChunkSeq::new[Edge]();
-    let mut decreases: Option[Measure] = Option::None;
+    let mut decreases = Measure {
+        present: false,
+        term: Endpoint { column: p.integer_origin, offset: zero() },
+        start: 0,
+        end: 0
+    };
     loop {
         let start = w32(in p.tokens.start, p.pos);
         let post = take_word(inout p, in src, in "ensures");
@@ -888,7 +894,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                     Option::Some(v) => v,
                     Option::None => return (name, invalid),
                 };
-                decreases = Option::Some(Measure { term: measure, start: start, end: p.last_end });
+                decreases = Measure { present: true, term: measure, start: start, end: p.last_end };
             }
             break;
         }
@@ -1052,7 +1058,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     }
     let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
     if spells(in p, in src, in IF) {
-        if products.len() != 0 {
+        if !decreases.present || products.len() != 0 {
             return (name, invalid);
         }
         for i in 0..p.params.len() {
@@ -1062,8 +1068,11 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 return (name, invalid);
             }
             match p.integer_domains.try_get(i) {
-                Option::Some(ScalarDomain::MathematicalInteger) => {},
-                _ => return (name, invalid),
+                Option::Some(domain) => match domain {
+                    ScalarDomain::MathematicalInteger => {},
+                    ScalarDomain::MachineInterval(_, _) => return (name, invalid),
+                },
+                Option::None => return (name, invalid),
             }
         }
     }
@@ -1072,10 +1081,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         if calls >= MAX_RECURSIVE_CALLS {
             return (name, invalid);
         }
-        let result = match decreases {
-            Option::Some(m) => guarded_call(inout p, in src, symbol, in m, in required, budget),
-            Option::None => return (name, invalid),
-        };
+        let result = guarded_call(inout p, in src, symbol, in decreases, in required, budget);
         if result.status != VERIFIED {
             return (name, result);
         }
@@ -1112,19 +1118,20 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
             return (name, Report { status: status, start: g.start, end: g.end });
         }
     }
-    match decreases {
-        Option::Some(m) => {
-            let origin = Endpoint { column: p.integer_origin, offset: zero() };
-            let nonnegative = at_most(in origin, in m.term);
-            let status = obligation(in p, in products, inout required, in nonnegative, budget);
-            if status != VERIFIED {
-                return (
-                    name,
-                    Report { status: measure_status(status), start: m.start, end: m.end }
-                );
-            }
-        },
-        Option::None => {},
+    if decreases.present {
+        let origin = Endpoint { column: p.integer_origin, offset: zero() };
+        let nonnegative = at_most(in origin, in decreases.term);
+        let status = obligation(in p, in products, inout required, in nonnegative, budget);
+        if status != VERIFIED {
+            return (
+                name,
+                Report {
+                    status: measure_status(status),
+                    start: decreases.start,
+                    end: decreases.end
+                }
+            );
+        }
     }
     (name, unlocated(VERIFIED))
 }
