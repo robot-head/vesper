@@ -478,6 +478,35 @@ fn cli() -> Result<(), String> {
                 || codegen.is_some(),
         });
     }
+    let previous_build = native_dependencies.as_ref().and_then(|deps| {
+        if entry != "main" {
+            return None;
+        }
+        script_commands::PackageBuild::open(&module, loaded.as_ref()?, deps)
+    });
+    if let Some(objects) = previous_build.as_ref().and_then(|build| build.load()) {
+        let path = output.unwrap_or_else(|| PathBuf::from("a.out"));
+        link_native_executable(&objects.paths, &path, &linker, None)?;
+        println!("built {}", path.display());
+        return Ok(());
+    }
+    let report_success = || {
+        if json {
+            println!("[]");
+        } else {
+            println!("checked {input}");
+        }
+        Ok(())
+    };
+    let check_cache = if command == "check" && loaded.is_some() && !lib.enabled && !lib.any_option()
+    {
+        script_commands::PackageCheck::open(&module, target.as_deref(), target_features.as_deref())
+    } else {
+        None
+    };
+    if check_cache.as_ref().is_some_and(|cache| cache.hit()) {
+        return report_success();
+    }
     let retain_ir = command == "emit" && matches!(format.as_str(), "ir" | "object" | "clif")
         || command == "build" && codegen.is_none() && !lib.enabled && !lib.any_option();
     let mut checked = check::CheckedCompilation::new(&module, retain_ir);
@@ -560,12 +589,10 @@ fn cli() -> Result<(), String> {
         return built;
     }
     if command == "check" {
-        if json {
-            println!("[]");
-        } else {
-            println!("checked {input}");
+        if let Some(cache) = check_cache {
+            cache.record();
         }
-        return Ok(());
+        return report_success();
     }
     if command == "emit" && format == "interface" {
         // A package directory exports under its manifest name by default.
@@ -678,10 +705,9 @@ fn cli() -> Result<(), String> {
                     &Default::default(),
                 )
             });
-            if let Some(objects) = partition
-                .as_ref()
-                .and_then(|p| script_commands::package_link_objects(p, &checked.world))
-            {
+            if let Some(objects) = partition.as_ref().and_then(|p| {
+                script_commands::package_link_objects(p, &checked.world, previous_build.as_ref())
+            }) {
                 link_native_executable(&objects.paths, &path, &linker, None)?;
             } else {
                 let object = path.with_extension("vesper.o");
