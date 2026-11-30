@@ -371,6 +371,34 @@ fn main() -> u64 {
 }
 
 #[test]
+fn checked_float_constants_keep_nonfinite_bits_in_serialized_ir() {
+    let source = "
+const NAN: f64 = 0.0 / 0.0;
+const INF: f32 = 1.0 / 0.0;
+const NEGATIVE: f64 = -NAN;
+fn main() -> u64 {
+    if NAN.to_bits() == 0x7ff8_0000_0000_0000u64
+        && NEGATIVE.to_bits() == 0xfff8_0000_0000_0000u64
+        && INF.to_bits() == 0x7f80_0000u32 {
+        42
+    } else {
+        0
+    }
+}
+";
+    let world = accepted(source).world;
+    let program = vesper::ir::lower_world(&world);
+    for name in ["NAN", "NEGATIVE", "INF"] {
+        assert!(!program.functions.contains_key(&format!("const${name}")));
+    }
+    let source_bits = serde_json::to_string(&program).unwrap();
+    let restored: vesper::ir::Program = serde_json::from_str(&source_bits).unwrap();
+    assert_eq!(serde_json::to_string(&restored).unwrap(), source_bits);
+    assert!(source_bits.contains("0xfff8000000000000"));
+    differential("constant-nonfinite-values", source, 42);
+}
+
+#[test]
 fn native_constant_tables_share_storage_and_keep_mutable_copies() {
     use object::{Object, ObjectSection};
 
