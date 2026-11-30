@@ -423,3 +423,19 @@ pub const N: u64 = seed +% 1;
         );
     }
 }
+
+#[test]
+fn constant_folding_keeps_declared_width_and_fixed_literal_kinds() {
+    differential(
+        "narrow_enum_wrap",
+        "enum Opcode: u8 { Wrapped = 255 +% 1, Next }
+fn main() -> u64 {
+    if Opcode::Next == 1 {
+        match 0u8 { Opcode::Wrapped => 42, _ => 0 }
+    } else { 0 }
+}",
+        42,
+    );
+    rejects("const X: u32 = b'a'; fn main() -> u32 { X }", "E0200");
+    rejects("const X: u8 = { 'a' }; fn main() -> u8 { X }", "E0200");
+}

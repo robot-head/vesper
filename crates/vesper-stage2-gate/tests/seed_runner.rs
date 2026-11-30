@@ -759,6 +759,22 @@ pub const N: u64 = seed +% 1;",
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let wrapped = build(
+            &compiler,
+            &dir,
+            "narrow-value-enum-wrap",
+            "enum Opcode: u8 { Wrapped = 255 +% 1, Next }
+             fn main() -> u64 {
+                 if Opcode::Next == 1 {
+                     match 0u8 { Opcode::Wrapped => 42, _ => 0 }
+                 } else { 0 }
+             }",
+        )
+        .unwrap();
+        assert_eq!(
+            support::run(&wrapped, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 

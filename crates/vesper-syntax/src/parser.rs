@@ -2023,14 +2023,15 @@ impl<'a> Parser<'a> {
                 let member = n.strip_prefix(name)?.strip_prefix("::")?;
                 u64::try_from(*known.get(member)?).ok()
             };
-            let value = match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, &earlier_member)
-            {
-                Some(n) => Expr {
-                    kind: ExprKind::Literal(Literal::Int(i128::from(n))),
-                    span: value.span.clone(),
-                },
-                None => value,
-            };
+            let value =
+                match fold_nonnegative_integer(&value, u64::MAX, u64::BITS, false, &earlier_member)
+                {
+                    Some(n) => Expr {
+                        kind: ExprKind::Literal(Literal::Int(i128::from(n))),
+                        span: value.span.clone(),
+                    },
+                    None => value,
+                };
             let n = int_value(&value);
             if let Some(n) = n {
                 known.insert(member.clone(), n);
@@ -4974,9 +4975,10 @@ fn fold_nonnegative_integer(
     e: &Expr,
     maximum: u64,
     width: u32,
+    wrapping: bool,
     name_value: &impl Fn(&str) -> Option<u64>,
 ) -> Option<u64> {
-    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, name_value);
+    let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, wrapping, name_value);
     let value = match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
         ExprKind::Name(n) => name_value(n),
@@ -5002,9 +5004,9 @@ fn fold_nonnegative_integer(
                 "+" => a.checked_add(b),
                 "-" => a.checked_sub(b),
                 "*" => a.checked_mul(b),
-                "+%" => Some(a.wrapping_add(b) & (u64::MAX >> (u64::BITS - width))),
-                "-%" => Some(a.wrapping_sub(b) & (u64::MAX >> (u64::BITS - width))),
-                "*%" => Some(a.wrapping_mul(b) & (u64::MAX >> (u64::BITS - width))),
+                "+%" if wrapping => Some(a.wrapping_add(b) & (u64::MAX >> (u64::BITS - width))),
+                "-%" if wrapping => Some(a.wrapping_sub(b) & (u64::MAX >> (u64::BITS - width))),
+                "*%" if wrapping => Some(a.wrapping_mul(b) & (u64::MAX >> (u64::BITS - width))),
                 "/" => a.checked_div(b),
                 "%" => a.checked_rem(b),
                 "&" => Some(a & b),
@@ -5057,8 +5059,13 @@ fn const_literal_with(f: &Function, lookup: &impl Fn(&str) -> Option<u64>) -> Op
     }
     if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(&f.result)
         && !kind.wide()
-        && let Some(n) =
-            fold_nonnegative_integer(body, u64::try_from(kind.max()).ok()?, kind.bits(), lookup)
+        && let Some(n) = fold_nonnegative_integer(
+            body,
+            u64::try_from(kind.max()).ok()?,
+            kind.bits(),
+            true,
+            lookup,
+        )
     {
         return Some(Literal::Int(i128::from(n)));
     }
@@ -5247,8 +5254,20 @@ pub fn fold_constant_body(f: &mut Function, literal: &Literal) {
     else {
         return;
     };
-    if statements.is_empty() {
+    if statements.is_empty() && computed_constant(tail) {
         tail.kind = ExprKind::Literal(literal.clone());
+    }
+}
+
+// A literal or its fixed-kind wrapper must still be checked as written.
+fn computed_constant(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Binary(..) => true,
+        ExprKind::Block {
+            statements,
+            tail: Some(tail),
+        } if statements.is_empty() => computed_constant(tail),
+        _ => false,
     }
 }
 

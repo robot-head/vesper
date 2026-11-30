@@ -30,7 +30,8 @@ use self::{
     TraitRefNode, WhereNode, AssocBindNode, ConfNode, ItemNode, ModelUseNode, BoundNode, UseNode,
     UseNameNode, list_len, list_at, expr_at, pat_at, type_at, lit_at, type_name, LIT_BYTE_STRING,
     LIT_INT, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL,
-    FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, PAT_RANGE
+    FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME, EX_BLOCK, EX_CALL, EX_BINARY,
+    PAT_RANGE
 };
 use self::text::{parse_float, parse_f32, decode_string};
 use self::effect_aliases::{expand_effect_aliases};
@@ -1849,7 +1850,8 @@ fn const_lit(inout l: L, value: u32) -> u32 {
 
 pub copy struct IntegerFoldBounds {
     maximum: u64,
-    width: u64
+    width: u64,
+    wrapping: bool
 }
 
 copy struct ConstantOperand {
@@ -1915,7 +1917,8 @@ pub fn integer_fold_bounds(in name: Str) -> Option[IntegerFoldBounds] {
     };
     Option::Some(IntegerFoldBounds {
         maximum: wrapping_shr_u64(MAX_U64, wrapping_u32(wrapping_sub(64, value_bits))),
-        width: width
+        width: width,
+        wrapping: true
     })
 }
 
@@ -1954,11 +1957,11 @@ fn fold_member(
     kind: u32
 ) -> (bool, u64) {
     let x = ex(in l, e);
-    if x.kind == 1 {
+    if x.kind == EX_LITERAL {
         let v = lit_at(in l.ast, x.a);
         return (v.kind == 1 && !v.neg && v.hi == 0 && v.bits <= bounds.maximum, v.bits);
     }
-    if x.kind == 2 {
+    if x.kind == EX_NAME {
         let mut i = known.len();
         while i != 0 {
             i = wrapping_sub(i, 1);
@@ -1979,10 +1982,10 @@ fn fold_member(
         }
         return (false, 0);
     }
-    if x.kind == 5 && x.a == 0 && x.b != none() {
+    if x.kind == EX_BLOCK && x.a == 0 && x.b != none() {
         return fold_member(in l, x.b, in ops, in known, bounds, kind);
     }
-    if x.kind != 11 {
+    if x.kind != EX_BINARY {
         return (false, 0);
     }
     let (oka, a) = fold_member(in l, x.b, in ops, in known, bounds, kind);
@@ -2037,7 +2040,9 @@ pub fn fold_integer_op(op: u64, a: u64, b: u64, bounds: IntegerFoldBounds) -> (b
         } else {
             None
         }
-    } else if op == FOLD_WRAP_ADD || op == FOLD_WRAP_SUB || op == FOLD_WRAP_MUL {
+    } else if bounds.wrapping
+        && (op == FOLD_WRAP_ADD || op == FOLD_WRAP_SUB || op == FOLD_WRAP_MUL)
+    {
         let value = if op == FOLD_WRAP_ADD {
             wrapping_add(a, b)
         } else if op == FOLD_WRAP_SUB {
@@ -2070,7 +2075,9 @@ fn value_enum(inout l: L, name: u32) -> u32 {
     };
     expect(inout l, k_l_brace());
     let ops = fold_operators(inout l.ast.names);
-    let bounds = IntegerFoldBounds { maximum: MAX_U64, width: 64 };
+    // The early enum fold has no representation width. Its wrapping
+    // operators wait for the typed constant pass.
+    let bounds = IntegerFoldBounds { maximum: MAX_U64, width: 64, wrapping: false };
     let mut earlier = ChunkSeq::new[ConstantOperand]();
     let mut first = none();
     let mut has_prev = false;
@@ -4737,11 +4744,18 @@ fn fold_local_constants(inout l: L) {
 // initializer expression is replaced by the folded value.
 pub fn fold_constant_body(inout ast: Ast, body: u32, literal: u32) {
     let block = expr_at(in ast, body);
-    if block.kind != 5 || list_len(in ast, block.a) != 0 || block.b == none() {
+    if block.kind != EX_BLOCK || list_len(in ast, block.a) != 0 || block.b == none() {
         return;
     }
     let mut tail = expr_at(in ast, block.b);
-    tail.kind = 1;
+    let mut original = tail;
+    while original.kind == EX_BLOCK && list_len(in ast, original.a) == 0 && original.b != none() {
+        original = expr_at(in ast, original.b);
+    }
+    if original.kind != EX_NAME && original.kind != EX_CALL && original.kind != EX_BINARY {
+        return;
+    }
+    tail.kind = EX_LITERAL;
     tail.a = literal;
     tail.b = none();
     tail.c = none();
