@@ -972,7 +972,7 @@ fn main() -> u64 { read(Item::Value(42)) }
 }
 
 #[test]
-fn stage2_tracks_slice_loans_while_evaluating_arguments() {
+fn stage2_tracks_indexed_loans_while_evaluating_arguments() {
     with_large_stack(|| {
         let dir = fresh("slice-argument-loans");
         let compiler = stage_a(&dir);
@@ -1018,6 +1018,24 @@ fn main() -> u64 {
             support::run(&program, &support::Ctx::default()).unwrap(),
             42
         );
+
+        let exclusive = r#"
+fn add(inout x: u64, y: u64) -> u64 { x = x +% y; x }
+fn main() -> u64 {
+    let mut values: [u64; 2] = [21, 0];
+    let result = add(inout values[0], { values[1] = 1; values[0] });
+    if values[0] == result && values[1] == 1 { result } else { 0 }
+}
+"#;
+        let program = build(&compiler, &dir, "exclusive-fixed-array-element", exclusive).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = exclusive.replace("values[1] = 1", "values[0] = 1");
+        let error =
+            build(&compiler, &dir, "overlapping-fixed-array-element", &invalid).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
     });
 }
 
