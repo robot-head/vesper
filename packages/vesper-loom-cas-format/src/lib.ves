@@ -1,0 +1,235 @@
+// Loom CAS v1 wire format shared by the store and host-independent clients.
+pub const DERIVATION_CONTEXT: Str = "vesper-loom-cas 2026-11 v1 derivation key";
+pub const INTERFACE: u8 = 2;
+pub const ARTIFACT: u8 = 3;
+pub const BLOB: u8 = 1;
+const SOURCE: u8 = 1;
+pub const OBJECT_ID_BYTES: u64 = 34;
+const LENGTH_BYTES: u64 = 4;
+const HEADER_BYTES: u64 = 18;
+const VERSION: u32 = 1;
+const MAGIC: Str = "VLDI";
+const SCHEMA_AT: u64 = 4;
+const DOMAIN_AT: u64 = 8;
+const FIRST_STRING: u64 = 9;
+const SPAN_WORDS: u64 = 2;
+const BUILDER_FIELDS: u64 = 2;
+const MAX_LENGTH: u64 = 4294967295;
+fn word(in s: Slice[u64], i: u64) -> u64 {
+    s.try_get(i).unwrap_or(0)
+}
+// `object_context`: "vesper-loom-cas 2026-11 v1 <domain> <kind>".
+pub fn context(domain: u8, kind: u8) -> Str {
+    if domain == SOURCE {
+        if kind == BLOB {
+            "vesper-loom-cas 2026-11 v1 source blob"
+        } else {
+            "vesper-loom-cas 2026-11 v1 source tree"
+        }
+    } else if domain == INTERFACE {
+        if kind == BLOB {
+            "vesper-loom-cas 2026-11 v1 interface blob"
+        } else {
+            "vesper-loom-cas 2026-11 v1 interface tree"
+        }
+    } else {
+        if kind == BLOB {
+            "vesper-loom-cas 2026-11 v1 artifact blob"
+        } else {
+            "vesper-loom-cas 2026-11 v1 artifact tree"
+        }
+    }
+}
+
+// The caller supplies validated labels and sorted map entries. Check all
+// lengths and ranges before allocating or slicing. Spans are (start,size)
+// pairs over the contiguous UTF-8 bytes in wire order.
+pub fn encode_spans(
+    domain: u8,
+    has_target: bool,
+    n_options: u64,
+    n_inputs: u64,
+    in strs: Slice[u8],
+    in spans: Slice[u64],
+    in ids: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
+    if n_options > MAX_LENGTH || n_inputs > MAX_LENGTH || strs.len() > MAX_LENGTH {
+        return Option::None;
+    }
+    let header = if has_target {
+        wrapping_add(BUILDER_FIELDS, 1)
+    } else {
+        BUILDER_FIELDS
+    };
+    let n_strs = wrapping_add(wrapping_add(header, wrapping_mul(n_options, 2)), n_inputs);
+    if spans.len() != wrapping_mul(n_strs, SPAN_WORDS)
+        || ids.len() != wrapping_mul(n_inputs, OBJECT_ID_BYTES)
+    {
+        return Option::None;
+    }
+    let mut end = 0u64;
+    for i in 0..n_strs {
+        let at = wrapping_mul(i, SPAN_WORDS);
+        let start = word(in spans, at);
+        let size = word(in spans, wrapping_add(at, 1));
+        if start != end || size > wrapping_sub(strs.len(), end) {
+            return Option::None;
+        }
+        end = wrapping_add(start, size);
+    }
+    if end != strs.len() {
+        return Option::None;
+    }
+    // The size of the encoding: 18 fixed bytes, a 4-byte length per string,
+    // the strings and a 34-byte id per input.
+    let total = wrapping_add(
+        wrapping_add(HEADER_BYTES, wrapping_mul(n_strs, LENGTH_BYTES)),
+        wrapping_add(strs.len(), wrapping_mul(n_inputs, OBJECT_ID_BYTES))
+    );
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](total);
+    r#out.resize(total, 0);
+    write_drv(
+        inout r#out.as_slice_mut(),
+        domain,
+        has_target,
+        n_options,
+        n_inputs,
+        in strs,
+        in spans,
+        in ids
+    );
+    Option::Some(r#out)
+}
+// Write string `i` (its u32 length, then its bytes) at `at`; the offset
+// after it.
+fn put_str(inout o: Slice[u8], in buf: Slice[u8], in spans: Slice[u64], i: u64, at: u64) -> u64 {
+    let from = word(in spans, wrapping_mul(i, SPAN_WORDS));
+    let n = word(in spans, wrapping_add(wrapping_mul(i, SPAN_WORDS), 1));
+    o.try_write_u32_le(at, wrapping_u32(n));
+    o.try_copy_from(wrapping_add(at, LENGTH_BYTES), in buf[from..wrapping_add(from, n)]);
+    wrapping_add(wrapping_add(at, LENGTH_BYTES), n)
+}
+
+fn write_drv(
+    inout o: Slice[u8],
+    domain: u8,
+    has_target: bool,
+    n_options: u64,
+    n_inputs: u64,
+    in strs: Slice[u8],
+    in spans: Slice[u64],
+    in ids: Slice[u8]
+) {
+    o.try_copy_from(0, in MAGIC.as_bytes());
+    o.try_write_u32_le(SCHEMA_AT, VERSION);
+    o.try_set(DOMAIN_AT, domain);
+    let mut at = put_str(inout o, in strs, in spans, 0, FIRST_STRING);
+    at = put_str(inout o, in strs, in spans, 1, at);
+    let mut base = BUILDER_FIELDS;
+    if has_target {
+        o.try_set(at, 1);
+        at = put_str(inout o, in strs, in spans, 2, wrapping_add(at, 1));
+        base = wrapping_add(BUILDER_FIELDS, 1);
+    } else {
+        o.try_set(at, 0);
+        at = wrapping_add(at, 1);
+    }
+    o.try_write_u32_le(at, wrapping_u32(n_options));
+    at = wrapping_add(at, LENGTH_BYTES);
+    let mut j: u64 = 0;
+    loop {
+        if j >= wrapping_mul(n_options, 2) {
+            break;
+        }
+        at = put_str(inout o, in strs, in spans, wrapping_add(base, j), at);
+        j = wrapping_add(j, 1);
+    }
+    let names = wrapping_add(base, wrapping_mul(n_options, 2));
+    o.try_write_u32_le(at, wrapping_u32(n_inputs));
+    at = wrapping_add(at, LENGTH_BYTES);
+    j = 0;
+    loop {
+        if j >= n_inputs {
+            break;
+        }
+        at = put_str(inout o, in strs, in spans, wrapping_add(names, j), at);
+        let id = wrapping_mul(j, OBJECT_ID_BYTES);
+        o.try_copy_from(at, in ids[id..wrapping_add(id, OBJECT_ID_BYTES)]);
+        at = wrapping_add(at, 34);
+        j = wrapping_add(j, 1);
+    }
+}
+test {
+    fn one_byte_fields(count: u64) -> ChunkSeq[u64] {
+        let mut spans = ChunkSeq::new[u64]();
+        for i in 0..count {
+            spans.push(i);
+            spans.push(1);
+        }
+        spans
+    }
+    fn test_schema_v1_layout() -> bool {
+        let spans = one_byte_fields(6);
+        let mut ids = ChunkSeq::new[u8]();
+        ids.resize(OBJECT_ID_BYTES, 0);
+        let ok = ids.try_set(0, INTERFACE);
+        let ok = ids.try_set(1, BLOB);
+        let encoded = match encode_spans(
+            ARTIFACT,
+            true,
+            1,
+            1,
+            in "bvtkvi".as_bytes(),
+            in spans.as_slice(),
+            in ids.as_slice()
+        ) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let bytes = encoded.as_slice();
+        bytes.len() == 82
+            && bytes[0..4].eq(in "VLDI".as_bytes())
+            && bytes.try_read_u32_le(4) == Option::Some(1)
+            && bytes.try_get(8) == Option::Some(ARTIFACT)
+            && bytes.try_get(13) == Option::Some(98)
+            && bytes.try_get(18) == Option::Some(118)
+            && bytes.try_get(19) == Option::Some(1)
+            && bytes.try_get(24) == Option::Some(116)
+            && bytes.try_read_u32_le(25) == Option::Some(1)
+            && bytes.try_get(33) == Option::Some(107)
+            && bytes.try_get(38) == Option::Some(118)
+            && bytes.try_read_u32_le(39) == Option::Some(1)
+            && bytes.try_get(47) == Option::Some(105)
+            && bytes[48..82].eq(in ids.as_slice())
+    }
+    fn test_reject_incomplete_id_and_overlapping_spans() -> bool {
+        let mut spans = one_byte_fields(3);
+        let mut ids = ChunkSeq::new[u8]();
+        match encode_spans(
+            ARTIFACT,
+            false,
+            0,
+            1,
+            in "bvi".as_bytes(),
+            in spans.as_slice(),
+            in ids.as_slice()
+        ) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        ids.resize(OBJECT_ID_BYTES, 0);
+        let ok = spans.try_set(2, 0);
+        match encode_spans(
+            ARTIFACT,
+            false,
+            0,
+            1,
+            in "bvi".as_bytes(),
+            in spans.as_slice(),
+            in ids.as_slice()
+        ) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+}
