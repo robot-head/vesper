@@ -1,5 +1,6 @@
 // Interpret the immutable word instructions of a checked, isolated function.
 // Each SSA entry holds a little-endian word of checked Boolean circuit wires.
+use @vesper/coma::contract::{INVARIANT_REFUTED, DECREASES_REFUTED, REFUTED};
 use @vesper/place-ir::{Op, Lit, Pat, Tag, Term};
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/place-ir-lower::lower::L;
@@ -38,6 +39,10 @@ const BRANCH_WORDS: u64 = 3;
 const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 struct State {
+    spec: Option[self::word_loop::Spec],
+    entered: bool,
+    initial_rank: ChunkSeq[u64],
+    returns: u64,
     mutable_bindings: ChunkSeq[u64],
     writable: ChunkSeq[bool],
     roots: ChunkSeq[u64],
@@ -91,6 +96,8 @@ pub fn result_word(
     base: u64,
     overflow_effect: bool,
     sink mutable_bindings: ChunkSeq[u64],
+    sink spec: Option[self::word_loop::Spec],
+    inout returns: u64,
     inout safety: ChunkSeq[Goal]
 ) -> Option[ChunkSeq[u64]] {
     if l.program.fn_count() != 1 {
@@ -127,6 +134,10 @@ pub fn result_word(
     let mut writable = ChunkSeq::new[bool]();
     writable.resize(arity, false);
     let mut state = State {
+        spec: spec,
+        entered: false,
+        initial_rank: ChunkSeq::new[u64](),
+        returns: falsity,
         mutable_bindings: mutable_bindings,
         writable: writable,
         roots: roots,
@@ -139,16 +150,123 @@ pub fn result_word(
         overflow_effect: overflow_effect,
         visits: 0
     };
-    path(in l, inout state, inout g, inout safety, 0, opposite(falsity))
+    let value = path(in l, inout state, inout g, inout safety, 0, opposite(falsity));
+    if state.spec.is_some() {
+        if !state.entered {
+            return Option::None;
+        }
+        returns = state.returns;
+    } else {
+        returns = opposite(falsity);
+    }
+    value
 }
+enum LoopStep {
+    Backedge(ChunkSeq[u64]),
+    ArbitraryHead(u64)
+}
+fn loop_step(
+    inout state: State,
+    inout g: Builder,
+    inout safety: ChunkSeq[Goal],
+    header: u64,
+    entry: u64
+) -> Option[LoopStep] {
+    let mut enabled = entry;
+    // The source descriptor and its sole writable local must both match
+    // the IR. The fresh word is independent of all formal parameters.
+    let spec = match state.spec {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if spec.header != header {
+        return Option::None;
+    }
+    let mut root_index = state.roots.len();
+    for j in 0.. state.roots.len() {
+        if state.writable.try_get(j) == Option::Some(true) {
+            root_index = j;
+            break;
+        }
+    }
+    if root_index == state.roots.len() {
+        return Option::None;
+    }
+    let root = state.roots.try_get(root_index).unwrap_or(0);
+    let current = match ssa(in state.roots, in state.slots, root) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if current.len() != state.width {
+        return Option::None;
+    }
+    for c in spec.invariants {
+        let wire = match self::word_loop::invariant(inout g, c, in current, state.falsity) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !obligation(inout g, inout safety, enabled, wire, c.start, c.end, INVARIANT_REFUTED) {
+            return Option::None;
+        }
+    }
+    if state.entered {
+        let next = match self::word_loop::word(spec.rank, in current, state.falsity) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        let falls = match predicate(inout g, in next, in state.initial_rank, true) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !obligation(
+            inout g,
+            inout safety,
+            enabled,
+            falls,
+            spec.rank_start,
+            spec.rank_end,
+            DECREASES_REFUTED
+        ) {
+            return Option::None;
+        }
+        // Backedges have no normal return. Their arbitrary result is
+        // masked by the disjunction of all actual return paths.
+        return Option::Some(LoopStep::Backedge(current));
+    }
+    state.entered = true;
+    let mut fresh = ChunkSeq::new[u64]();
+    for bit in 0.. state.width {
+        fresh.push(input_bit(wrapping_add(wrapping_sub(g.inputs, state.width), bit)));
+    }
+    for c in spec.invariants {
+        let wire = match self::word_loop::invariant(inout g, c, in fresh, state.falsity) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        enabled = match conjunction(inout g, enabled, wire) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+    }
+    state.initial_rank = match self::word_loop::word(spec.rank, in fresh, state.falsity) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    state.roots.push(root);
+    state.writable.push(true);
+    state.slots.push(sink fresh);
+    Option::Some(LoopStep::ArbitraryHead(enabled))
+}
+
 fn path(
     in l: L,
     inout state: State,
     inout g: Builder,
     inout safety: ChunkSeq[Goal],
     id: u64,
-    enabled: u64
+    input_path: u64
 ) -> Option[ChunkSeq[u64]] {
+    let mut enabled = input_path;
     let f = l.program.function(0);
     if id >= f.bc || state.visits >= MAX_BLOCK_VISITS {
         return Option::None;
@@ -160,6 +278,20 @@ fn path(
     }
     for i in block.i0..wrapping_add(block.i0, block.ic) {
         let inst = l.program.inst(i);
+        if inst.op == Op::Loop {
+            if i != block.i0 || inst.n != 0 || inst.fallible != 0 || inst.has_token != 0 {
+                return Option::None;
+            }
+            let header = wrapping_add(state.base, inst.s0);
+            match loop_step(inout state, inout g, inout safety, header, enabled) {
+                Option::Some(step) => match step {
+                    LoopStep::Backedge(unused) => return Option::Some(unused),
+                    LoopStep::ArbitraryHead(active) => enabled = active,
+                },
+                Option::None => return Option::None,
+            }
+            continue;
+        }
         let binary = inst.op == Op::Binary
             && inst.n == BINARY_WORDS
             && l.program.tag(inst.a) == Tag::Name;
@@ -250,6 +382,9 @@ fn path(
                     writable = true;
                     break;
                 }
+            }
+            if state.spec.is_some() && !writable {
+                return Option::None;
             }
             state.writable.push(writable);
             state.slots.push(sink value);
@@ -356,6 +491,7 @@ fn path(
                     Option::None => return Option::None,
                 };
                 safety.push(Goal {
+                    failure: REFUTED,
                     wire: opposite(active),
                     unconditional_wire: opposite(overflow),
                     start: wrapping_add(state.base, inst.s0),
@@ -372,6 +508,12 @@ fn path(
         state.words.push(sink bits);
     }
     if block.term == Term::Return && block.tn == 1 && l.program.tag(block.ta) == Tag::Value {
+        if state.spec.is_some() {
+            state.returns = match conjunction(inout g, opposite(state.returns), opposite(enabled)) {
+                Option::Some(v) => opposite(v),
+                Option::None => return Option::None,
+            };
+        }
         let value = match ssa(in state.keys, in state.words, l.program.op(block.ta)) {
             Option::Some(v) => v,
             Option::None => return Option::None,
@@ -414,7 +556,8 @@ fn path(
         }
         return path(in l, inout state, inout g, inout safety, target, enabled);
     }
-    if block.term != Term::Branch
+    if (state.spec.is_some() && !state.entered)
+        || block.term != Term::Branch
         || block.tn != BRANCH_WORDS
         || l.program.tag(block.ta) != Tag::Value
     {
@@ -498,4 +641,27 @@ fn comparison_wire(
         Option::Some(v) => Option::Some(if ge || le || ne { opposite(v) } else { v }),
         Option::None => Option::None,
     }
+}
+
+fn obligation(
+    inout g: Builder,
+    inout goals: ChunkSeq[Goal],
+    on_path: u64,
+    wire: u64,
+    start: u64,
+    end: u64,
+    failure: u64
+) -> bool {
+    let bad = match conjunction(inout g, on_path, opposite(wire)) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    goals.push(Goal {
+        failure: failure,
+        wire: opposite(bad),
+        unconditional_wire: wire,
+        start: start,
+        end: end
+    });
+    true
 }
