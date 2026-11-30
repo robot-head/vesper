@@ -1,7 +1,7 @@
 use @vesper/serde::{Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
-use self::schema_emit::{emit_record, required_property};
+use self::schema_emit::{emit_record, required_property, additional_properties_allowed};
 
 const ROOT: u64 = 0;
 const VALIDATION_RECORD_NAME: Str = "Validation";
@@ -14,8 +14,8 @@ pub copy struct BooleanMember {
     pub value: bool,
 }
 
-// Decode the exact boolean-only object subset accepted by emit_record. Unknown
-// data properties remain allowed, matching JSON Schema's default behavior.
+// Decode the boolean-only object subset accepted by emit_record, including
+// boolean additionalProperties and its default-true behavior.
 // This returns dynamic values, not a generated typed decoder or zero-alloc view.
 pub fn decode_boolean_record(
     in schema_input: Slice[u8],
@@ -74,6 +74,38 @@ pub fn decode_boolean_record(
         Option::None => return Option::None,
     };
     let props = tok(in schema_doc.tokens, props_index);
+    let allow_extra = match additional_properties_allowed(
+        in schema_doc,
+        in schema_input[schema.start..schema.end],
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !allow_extra {
+        let data_root = tok(in data_doc.tokens, ROOT);
+        let mut member = wrapping_add(ROOT, 1);
+        loop {
+            if member >= data_root.next {
+                break;
+            }
+            let name = match decoded_string(in data_doc, in data, member) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let (checked, found) = lookup_checked(
+                in schema_doc,
+                in schema_input[schema.start..schema.end],
+                props_index,
+                in name.as_slice(),
+                budget.max_work
+            );
+            if !checked || found == Option::None {
+                return Option::None;
+            }
+            member = tok(in data_doc.tokens, wrapping_add(member, 1)).next;
+        }
+    }
     let (required_checked, required) = lookup_checked(
         in schema_doc,
         in schema_input[schema.start..schema.end],
@@ -157,6 +189,52 @@ pub fn decode_boolean_record(
 }
 
 test {
+    fn test_additional_properties_policy() -> bool {
+        let closed = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"}},\"additionalProperties\":false}";
+        let open = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"}},\"additionalProperties\":true}";
+        let unsupported = "{\"type\":\"object\",\"properties\":{\"active\":{\"type\":\"boolean\"}},\"additionalProperties\":{\"type\":\"boolean\"}}";
+        let known = "{\"\\u0061ctive\":true}";
+        let extra = "{\"active\":true,\"extra\":false}";
+        let closed_range = SourceRange { start: 0, end: closed.len() };
+        let open_range = SourceRange { start: 0, end: open.len() };
+        let unsupported_range = SourceRange { start: 0, end: unsupported.len() };
+        decode_boolean_record(
+            in closed.as_bytes(),
+            closed_range,
+            in known.as_bytes(),
+            budget(),
+            1,
+            256
+        )
+            != Option::None
+            && decode_boolean_record(
+                in closed.as_bytes(),
+                closed_range,
+                in extra.as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                == Option::None
+            && decode_boolean_record(
+                in open.as_bytes(),
+                open_range,
+                in extra.as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                != Option::None
+            && decode_boolean_record(
+                in unsupported.as_bytes(),
+                unsupported_range,
+                in known.as_bytes(),
+                budget(),
+                1,
+                256
+            )
+                == Option::None
+    }
     fn budget() -> JsonBudget {
         JsonBudget {
             max_input_bytes: 2048,
