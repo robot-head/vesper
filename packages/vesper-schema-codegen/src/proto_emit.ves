@@ -209,6 +209,52 @@ pub fn emit_typed_mixed_codec(
     emit_typed_codec(in source, max_source_bytes, max_fields, max_output_bytes, true)
 }
 
+// Append a length-delimited typed decoder. The returned offset identifies the
+// unconsumed tail within the original input; it is not a linear tail value.
+pub fn emit_framed_typed_codec(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let codec = match emit_typed_mixed_codec(
+        in source,
+        max_source_bytes,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "use @vesper-codegen/core::proto_bytes::{read_delimited};\n".as_bytes());
+    output.extend(in codec.as_slice());
+    output.extend(in "\npub fn proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_decode_frame(in bytes: Slice[u8], start: u64, max_bytes: u64, max_fields: u64, max_items: u64) -> Option[(Proto"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in ", u64)] {\n    let frame = match read_delimited(in bytes, start, max_bytes, false) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n    let message = match proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_decode_typed(in bytes[frame.start..frame.end], max_bytes, max_fields, max_items) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n    Option::Some((message, frame.end))\n}\n"
+            .as_bytes()
+    );
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
 fn emit_typed_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
@@ -584,6 +630,25 @@ pub fn emit_with_origins(
 }
 
 test {
+    fn test_framed_typed_codec_emission() -> bool {
+        let source = "message M { repeated uint32 counts = 2; bool flag = 1; }";
+        let output = match emit_framed_typed_codec(in source.as_bytes(), 128, 2, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        includes(
+            in output.as_slice(),
+            in "read_delimited(in bytes, start, max_bytes, false)".as_bytes()
+        )
+            && includes(
+                in output.as_slice(),
+                in "proto_M_decode_typed(in bytes[frame.start..frame.end], max_bytes, max_fields, max_items)"
+                    .as_bytes()
+            )
+            && includes(in output.as_slice(), in "Option::Some((message, frame.end))".as_bytes())
+            && emit_framed_typed_codec(in source.as_bytes(), 128, 2, 1) == Option::None
+    }
+
     fn test_typed_mixed_codec_emission() -> bool {
         let source = "message M { repeated uint32 counts = 2; bool flag = 1; }";
         let output = match emit_typed_mixed_codec(in source.as_bytes(), 128, 2, 8192) {
