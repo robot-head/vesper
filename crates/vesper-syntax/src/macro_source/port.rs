@@ -118,6 +118,35 @@ fn token_at(tokens: &[Token], offset: usize) -> Result<usize, Error> {
         .map_err(|_| invalid_rows())
 }
 
+fn tokens(source: &str, words: &[u64]) -> Result<Vec<Token>, Error> {
+    let (&last, _) = words.split_last().ok_or_else(invalid_rows)?;
+    let eof = source.len();
+    if last != ((eof as u64) << 8) | K::Eof as u64
+        || words.first().is_none_or(|word| word >> 8 != 0)
+    {
+        return Err(invalid_rows());
+    }
+    let mut tokens = Vec::with_capacity(words.len());
+    for pair in words.windows(2) {
+        let start = as_usize(pair[0] >> 8)?;
+        let end = as_usize(pair[1] >> 8)?;
+        let kind = K::from_wire(pair[0] as u8).ok_or_else(invalid_rows)?;
+        // The first start is zero, and later starts are the previous end.
+        if start >= end || !source.is_char_boundary(end) || matches!(kind, K::Error | K::Eof) {
+            return Err(invalid_rows());
+        }
+        tokens.push(Token {
+            kind,
+            span: start..end,
+        });
+    }
+    tokens.push(Token {
+        kind: K::Eof,
+        span: eof..eof,
+    });
+    Ok(tokens)
+}
+
 fn decode(source: &str, limits: Limits, words: &[u64]) -> Result<MacroSource, Error> {
     let [
         0,
@@ -140,26 +169,14 @@ fn decode(source: &str, limits: Limits, words: &[u64]) -> Result<MacroSource, Er
     let names = take::<2>(&mut body, *name_count)?;
     let invs = take::<8>(&mut body, *inv_count)?;
     let args = take::<2>(&mut body, *arg_count)?;
+    let (token_words, body) = body
+        .split_at_checked(as_usize(*token_count)?)
+        .ok_or_else(invalid_rows)?;
     let (supports, rest) = body.as_chunks::<2>();
     if !rest.is_empty() {
         return Err(invalid_rows());
     }
-    let lexed = lexer::lex_with_limits(
-        source,
-        lexer::LexLimits {
-            max_source_bytes: limits.max_source_bytes,
-            max_tokens: limits.max_tokens,
-            max_diagnostics: 64,
-        },
-    )
-    .map_err(|_| invalid_rows())?;
-    if lexed.limit.is_some()
-        || !lexed.diagnostics.is_empty()
-        || lexed.tokens.len() != as_usize(*token_count)?
-    {
-        return Err(invalid_rows());
-    }
-    let tokens = lexed.tokens;
+    let tokens = tokens(source, token_words)?;
     let source_hash = *blake3::hash(source.as_bytes()).as_bytes();
 
     let mut definitions = Vec::with_capacity(defs.len());
@@ -183,6 +200,29 @@ fn decode(source: &str, limits: Limits, words: &[u64]) -> Result<MacroSource, Er
         });
     }
 
+    let mut support_items = Module::default();
+    for &[start, end] in supports {
+        let range = as_usize(start)?..as_usize(end)?;
+        if range.is_empty() || range.end >= tokens.len() {
+            return Err(invalid_rows());
+        }
+        let module = crate::parser::parse_source_item(source, &tokens, range, limits)?;
+        support_items.items.extend(module.items);
+        support_items.model_uses.extend(module.model_uses);
+        support_items.trait_bounds.extend(module.trait_bounds);
+    }
+
+    let mut ordinary = support_items
+        .items
+        .iter()
+        .filter_map(|item| {
+            if let crate::ast::Item::Function(f) = item {
+                Some(f)
+            } else {
+                None
+            }
+        })
+        .peekable();
     let mut functions = Vec::with_capacity(fns.len());
     let mut parameter_names = Vec::with_capacity(fns.len());
     for (index, &[fs, fe, bs, be, first_inv, inv_len, first_name, name_len]) in
@@ -192,8 +232,33 @@ fn decode(source: &str, limits: Limits, words: &[u64]) -> Result<MacroSource, Er
         let body_span = span(source, bs, be)?;
         let header_first = token_at(&tokens, source_span.start)?;
         let brace = token_at(&tokens, body_span.start)?;
-        let header =
-            crate::parser::parse_source_header(source, &tokens, header_first..brace + 1, limits)?;
+        // An ordinary function was already parsed with its whole body as a
+        // support item. Recover its header from that AST and the name token.
+        while ordinary
+            .peek()
+            .is_some_and(|f| f.span.start < source_span.start)
+        {
+            ordinary.next();
+        }
+        let header = if let Some(f) = ordinary.next_if(|f| f.span == source_span) {
+            let name_span = tokens
+                .get(header_first + 1..brace)
+                .and_then(|tokens| tokens.iter().find(|t| !t.kind.trivia()))
+                .ok_or_else(invalid_rows)?
+                .span
+                .clone();
+            FunctionHeader {
+                name: f.name.clone(),
+                name_span,
+                generics: f.generics.clone(),
+                params: f.params.clone(),
+                result: f.result.clone(),
+                effects: f.effects.clone(),
+                span: source_span.start..body_span.start,
+            }
+        } else {
+            crate::parser::parse_source_header(source, &tokens, header_first..brace + 1, limits)?
+        };
         select(invs, first_inv, inv_len)?;
         let first_inv = as_usize(first_inv)?;
         let invocations = (first_inv..first_inv + as_usize(inv_len)?)
@@ -230,18 +295,6 @@ fn decode(source: &str, limits: Limits, words: &[u64]) -> Result<MacroSource, Er
             span: span(source, start, end)?,
             arguments,
         });
-    }
-
-    let mut support_items = Module::default();
-    for &[start, end] in supports {
-        let range = as_usize(start)?..as_usize(end)?;
-        if range.is_empty() || range.end >= tokens.len() {
-            return Err(invalid_rows());
-        }
-        let module = crate::parser::parse_source_item(source, &tokens, range, limits)?;
-        support_items.items.extend(module.items);
-        support_items.model_uses.extend(module.model_uses);
-        support_items.trait_bounds.extend(module.trait_bounds);
     }
 
     Ok(MacroSource {
