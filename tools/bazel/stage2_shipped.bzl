@@ -4,7 +4,7 @@ Builds packages/vesper-cli into a native executable the way `vesper build`
 does, with no Rust compiler in the loop:
 
 1. `vesper-port-build --stage2-exe` copies the package's declared sources
-   (the same `.ves`, `.toml` and `.vsys` files as `stage2_port_builder`) into
+   (all of them, including package C sources, headers and objects) into
    the action's sandbox as regular files, for the WASI preopen.
 2. The Stage 2 exe builder (//:exe_builder, @vesper/exe-builder) writes the
    package's object under the pinned wasmtime CLI in the phases of
@@ -22,16 +22,12 @@ exe builder links @vesper/cli. Nothing builds it by default (`manual`).
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
-# These are the only file kinds Stage 2 reads while building a program.
-_READ = [".ves", ".toml", ".vsys"]
-
 def _stage2_shipped_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
-    files = [
-        f
-        for f in package.files.to_list()
-        if any([f.basename.endswith(e) for e in _READ])
-    ]
+    # Every declared package file, not only the sources Stage 2 reads: the
+    # link plan names package objects (the BLAKE3 C wrappers of
+    # @vesper-std/hash-sys) and their headers, which the link needs.
+    files = package.files.to_list()
     manifest = ctx.actions.declare_file(ctx.label.name + ".sources")
     ctx.actions.write(
         manifest,
