@@ -13,6 +13,7 @@ const TYPE_KEY: Str = "type";
 const OBJECT_TYPE: Str = "object";
 const STRING_TYPE: Str = "string";
 const CONST_KEY: Str = "const";
+const ENUM_KEY: Str = "enum";
 const PROPERTIES_KEY: Str = "properties";
 const REQUIRED_KEY: Str = "required";
 const TRUE_LITERAL: Str = "true";
@@ -23,7 +24,6 @@ const LINE_FEED: u8 = 10;
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
 const MIN_UNION_BRANCHES: u64 = 2;
-const STRING_TAG_SCHEMA_TOKENS: u64 = 5;
 const QUOTE: u8 = 34;
 const JSON_STRING_QUOTES: u64 = 2;
 const MEMBER_COLON_BYTES: u64 = 1;
@@ -209,21 +209,56 @@ fn string_branch_tag(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    if !declared_type(in doc, in input, branch, in OBJECT_TYPE, budget.max_work)
-        || !declared_type(in doc, in input, tag, in STRING_TYPE, budget.max_work)
-    {
+    if !declared_type(in doc, in input, branch, in OBJECT_TYPE, budget.max_work) {
         return Option::None;
     }
-    let (checked, value) = lookup_checked(
-        in doc,
-        in input,
-        tag,
-        in CONST_KEY.as_bytes(),
-        budget.max_work
-    );
-    match value {
-        Option::Some(index) if checked => decoded_string(in doc, in input, index),
-        _ => Option::None,
+    singleton_string_tag(in doc, in input, tag)
+}
+
+fn singleton_string_tag(in doc: Doc, in input: Slice[u8], index: u64) -> Option[ChunkSeq[u8]] {
+    let schema = tok(in doc.tokens, index);
+    if schema.kind != Kind::Object {
+        return Option::None;
+    }
+    let mut member = wrapping_add(index, 1);
+    let mut seen_type = false;
+    let mut tag: Option[u64] = Option::None;
+    while member < schema.next {
+        let key = match decoded_string(in doc, in input, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let value = wrapping_add(member, 1);
+        let token = tok(in doc.tokens, value);
+        if key.as_slice().eq(in TYPE_KEY.as_bytes()) {
+            if seen_type
+                || !matches_string_tag(in STRING_TYPE.as_bytes(), in input[token.start..token.end])
+            {
+                return Option::None;
+            }
+            seen_type = true;
+        } else {
+            if tag != Option::None {
+                return Option::None;
+            }
+            let tag_index = if key.as_slice().eq(in CONST_KEY.as_bytes()) {
+                value
+            } else if key.as_slice().eq(in ENUM_KEY.as_bytes()) && token.kind == Kind::Array {
+                let item = wrapping_add(value, 1);
+                if item == token.next || tok(in doc.tokens, item).next != token.next {
+                    return Option::None;
+                }
+                item
+            } else {
+                return Option::None;
+            };
+            tag = Option::Some(tag_index);
+        }
+        member = token.next;
+    }
+    match tag {
+        Option::Some(index) => decoded_string(in doc, in input, index),
+        Option::None => Option::None,
     }
 }
 
@@ -246,7 +281,7 @@ fn find_string_branch(
 }
 
 // Index an inline oneOf whose object branches declare distinct required
-// string constants as their discriminator. Ranges refer to the original input.
+// singleton string discriminators. Ranges refer to the original input.
 pub fn string_one_of_branches(
     in input: Slice[u8],
     schema: SourceRange,
@@ -400,14 +435,8 @@ fn project_tagged_members(
             member
         };
         let last = tok(in doc.tokens, value_index);
-        if name.as_slice().eq(in tag_name) {
-            if properties
-                && (last.kind != Kind::Object
-                    || last.next != wrapping_add(value_index, STRING_TAG_SCHEMA_TOKENS))
-            {
-                return false;
-            }
-        } else {
+        // Branch indexing already validated the omitted discriminator.
+        if !name.as_slice().eq(in tag_name) {
             if separator {
                 output.extend(in ",".as_bytes());
             }
@@ -671,7 +700,7 @@ fn write_string_choice(
 }
 
 // Generate a tagged enum decoder. Each inline branch has a required string
-// const tag and Boolean or nullable Boolean fields. The tag is represented by
+// singleton tag and Boolean or nullable Boolean fields. The tag is represented by
 // the enum variant. The selected decoder validates the original input bytes.
 pub fn emit_string_one_of_decoder(
     in input: Slice[u8],
@@ -1116,8 +1145,7 @@ test {
                             "type": "object",
                             "properties": {
                                 "kind": {
-                                    "type": "string",
-                                    "const": "b"
+                                    "enum": ["b"]
                                 }
                             },
                             "required": ["kind"]
@@ -1136,6 +1164,56 @@ test {
                 8192
             )
                 != Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_string_discriminator_rejects_unsupported_tag_schemas() -> bool {
+        handle Fail[Error] in {
+            let source = bytes(
+                in json {
+                    "emptyEnum": {
+                        "enum": []
+                    },
+                    "multipleValues": {
+                        "enum": ["a", "b"]
+                    },
+                    "nonString": {
+                        "enum": [false]
+                    },
+                    "incompatibleType": {
+                        "type": "boolean",
+                        "enum": ["a"]
+                    },
+                    "bothKeywords": {
+                        "const": "a",
+                        "enum": ["a"]
+                    },
+                    "unhandledConstraint": {
+                        "const": "a",
+                        "minLength": 2
+                    },
+                    "missingTag": {
+                        "type": "string"
+                    }
+                }
+            );
+            let mut doc = doc_new();
+            if !parsed(inout doc, in source.as_slice(), parser_limits(budget())) {
+                return false;
+            }
+            let mut member = wrapping_add(ROOT, 1);
+            let end = tok(in doc.tokens, ROOT).next;
+            while member < end {
+                let item = wrapping_add(member, 1);
+                if singleton_string_tag(in doc, in source.as_slice(), item) != Option::None {
+                    return false;
+                }
+                member = tok(in doc.tokens, item).next;
+            }
+            true
         } with {
             return result => result,
             raise(_error, _continuation) => false,
