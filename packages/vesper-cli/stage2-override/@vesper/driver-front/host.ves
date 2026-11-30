@@ -54,7 +54,8 @@ pub struct HostSession {
     fields: ChunkSeq[u8],
     file: ChunkSeq[u8],
     json: bool,
-    include_tests: bool
+    include_tests: bool,
+    ast_optimize: bool
 }
 
 // An empty session.
@@ -68,7 +69,8 @@ pub fn host_session_new() -> HostSession {
         fields: ChunkSeq::new[u8](),
         file: ChunkSeq::new[u8](),
         json: false,
-        include_tests: false
+        include_tests: false,
+        ast_optimize: true
     }
 }
 
@@ -110,6 +112,7 @@ pub fn dh_open(inout s: HostSession, in record: Slice[u8]) -> bool eff [Ffi[StdE
     s.file = value(in o, slot_input());
     s.json = o.json;
     s.include_tests = o.include_tests;
+    s.ast_optimize = o.ast_optimize;
     true
 }
 
@@ -196,59 +199,26 @@ const BYTE_MASK: u64 = 255;
 const STMT_LET: u8 = 1;
 // @vesper/ast type kind of an inferred type (`TypeNode`).
 const TYPE_INFER: u8 = 5;
-// The shipped compiler folds literal operations of the `wrapping_`
-// intrinsics (the AST optimizer) before it emits the module.
-const FOLDED_INTRINSICS: Str = "wrapping_";
 // The sugar origins that follow the `ast` section of `HirInput` when the
 // source expanded no sugar: their count, 0.
 const NO_SUGAR_ORIGINS: u64 = 0;
 
-// Whether `source` contains `word`.
-fn mentions(in source: Str, in word: Str) -> bool {
-    let b = source.as_bytes();
-    let w = word.as_bytes();
-    if b.len() < w.len() {
-        return false;
-    }
-    for at in 0..wrapping_add(wrapping_sub(b.len(), w.len()), 1) {
-        let mut same = true;
-        for k in 0..w.len() {
-            let x = match b.try_get(wrapping_add(at, k)) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            let y = match w.try_get(k) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            if x != y {
-                same = false;
-                break;
-            }
-        }
-        if same {
-            return true;
-        }
-    }
-    false
-}
-
 // `HirInput`: the module's `ast` section followed by its sugar origins, as
 // `hir_module_input` encodes the parse (@vesper/driver-front's `emit_hir`
-// reads it). The shipped compiler emits the checked module, whose `let`
-// bindings carry their inferred types, so a `let` without a type is
-// `NOT_YET`, as are a sugar expansion and the test blocks.
+// reads it). The shipped compiler runs the AST optimizer before it emits
+// the module (`optimize::rules` rewrites checked arithmetic, folds
+// `wrapping_` calls, ...), which this pass does not, so the pass answers
+// only under `--no-ast-opt` (or `--no-opt`). The module is the checked one,
+// whose `let` bindings carry their inferred types, so a `let` without a
+// type is `NOT_YET`, as are a sugar expansion and the test blocks.
 fn hir_input(inout s: HostSession) -> i64 {
-    if s.expansion.len() != 0 || s.include_tests {
+    if s.expansion.len() != 0 || s.include_tests || s.ast_optimize {
         return not_yet(inout s);
     }
     let text = match String::from_utf8(in s.source.as_slice()) {
         Option::Some(t) => t,
         Option::None => return not_yet(inout s),
     };
-    if mentions(in text.as_str(), FOLDED_INTRINSICS) {
-        return not_yet(inout s);
-    }
     let ast = lower_source(in text.as_str()).ast;
     for i in 0..ast.stmts.len() {
         let st = match ast.stmts.at(i) {
