@@ -1,6 +1,6 @@
 // A finite sequence can realize a set of in-bounds observations exactly when
 // its reads agree at equal indices. Unobserved positions can all be zero.
-use @vesper/sundance::difference::{Edge, Answer, solve};
+use @vesper/sundance::difference::{Edge, Answer, solve, copy_edge};
 use @vesper/sundance::product_difference::{Status, Product, classify};
 use @vesper/sundance::big_lia::MAX_COLUMNS;
 use @vesper-std/verify::{Int, zero, from_i64, from_u64, copy_int, add, subtract, compare};
@@ -68,33 +68,36 @@ fn potential(in values: ChunkSeq[Int], column: u64) -> Int {
         Option::None => zero(),
     }
 }
-struct Collision {
-    forward: Edge,
-    reverse: Edge,
-    x: u64,
-    y: u64
-}
-fn collision(in reads: ChunkSeq[Read], base: u64, in values: ChunkSeq[Int]) -> Option[Collision] {
+// Each branch supplies one way to restore the interpretation of a read.
+fn collision(
+    in reads: ChunkSeq[Read],
+    in ordered: ChunkSeq[bool],
+    base: u64,
+    in values: ChunkSeq[Int]
+) -> Option[ChunkSeq[Edge]] {
     let mut i: u64 = 0;
     for a in reads {
         let mut j: u64 = 0;
         for b in reads {
-            if i < j && a.receiver == b.receiver {
-                let x = wrapping_add(base, i);
-                let y = wrapping_add(base, j);
-                if compare(in potential(in values, x), in potential(in values, y)) != 0
-                    && compare(
-                        in add(in potential(in values, a.index.column), in a.index.offset),
-                        in add(in potential(in values, b.index.column), in b.index.offset)
-                    )
-                        == 0
-                {
-                    return Option::Some(Collision {
-                        forward: less(in a.index, in b.index),
-                        reverse: less(in b.index, in a.index),
-                        x: x,
-                        y: y
-                    });
+            let x = wrapping_add(base, i);
+            let y = wrapping_add(base, j);
+            if a.receiver == b.receiver
+                && i != j
+                && compare(in potential(in values, x), in potential(in values, y)) > 0
+            {
+                let sorted = ordered.try_get(a.receiver).unwrap_or(false);
+                let indices = compare(
+                    in add(in potential(in values, a.index.column), in a.index.offset),
+                    in add(in potential(in values, b.index.column), in b.index.offset)
+                );
+                if indices == 0 || (sorted && indices < 0) {
+                    let mut alternatives = ChunkSeq::new[Edge]();
+                    alternatives.push(less(in b.index, in a.index));
+                    if !sorted {
+                        alternatives.push(less(in a.index, in b.index));
+                    }
+                    alternatives.push(Edge { lhs: x, rhs: y, bound: zero() });
+                    return Option::Some(alternatives);
                 }
             }
             j = wrapping_add(j, 1);
@@ -105,6 +108,7 @@ fn collision(in reads: ChunkSeq[Read], base: u64, in values: ChunkSeq[Int]) -> O
 }
 fn search(
     in reads: ChunkSeq[Read],
+    in ordered: ChunkSeq[bool],
     base: u64,
     inout rows: ChunkSeq[Edge],
     budget: u64,
@@ -114,56 +118,37 @@ fn search(
         return Status::ProductUnknown;
     }
     remaining = wrapping_sub(remaining, 1);
-    let pair = match solve(wrapping_add(base, reads.len()), in rows, budget) {
+    let alternatives = match solve(wrapping_add(base, reads.len()), in rows, budget) {
         Answer::Unresolved => return Status::ProductUnknown,
         Answer::Inconsistent(_) => return Status::ProductConflict,
-        Answer::Feasible(values) => match collision(in reads, base, in values) {
+        Answer::Feasible(values) => match collision(in reads, in ordered, base, in values) {
             Option::Some(c) => c,
             Option::None => return Status::ProductModel,
         },
     };
-    // i < j, j < i, or equal observed values covers every concrete sequence.
     let count = rows.len();
     let mut unknown = false;
-    let x = pair.x;
-    let y = pair.y;
-    rows.push(pair.forward);
-    match search(in reads, base, inout rows, budget, inout remaining) {
-        Status::ProductModel => {
-            rows.truncate(count);
-            return Status::ProductModel;
-        },
-        Status::ProductUnknown => unknown = true,
-        Status::ProductConflict => {},
+    for edge in alternatives {
+        rows.push(copy_edge(in edge));
+        let result = search(in reads, in ordered, base, inout rows, budget, inout remaining);
+        rows.truncate(count);
+        match result {
+            Status::ProductModel => return Status::ProductModel,
+            Status::ProductUnknown => unknown = true,
+            Status::ProductConflict => {},
+        }
     }
-    rows.truncate(count);
-    rows.push(pair.reverse);
-    match search(in reads, base, inout rows, budget, inout remaining) {
-        Status::ProductModel => {
-            rows.truncate(count);
-            return Status::ProductModel;
-        },
-        Status::ProductUnknown => unknown = true,
-        Status::ProductConflict => {},
-    }
-    rows.truncate(count);
-    rows.push(Edge { lhs: x, rhs: y, bound: zero() });
-    rows.push(Edge { lhs: y, rhs: x, bound: zero() });
-    let result = search(in reads, base, inout rows, budget, inout remaining);
-    rows.truncate(count);
-    match result {
-        Status::ProductConflict => if unknown {
-            Status::ProductUnknown
-        } else {
-            Status::ProductConflict
-        },
-        other => other,
+    if unknown {
+        Status::ProductUnknown
+    } else {
+        Status::ProductConflict
     }
 }
 pub fn decide(
     params: u64,
     in products: ChunkSeq[Product],
     in reads: ChunkSeq[Read],
+    in ordered: ChunkSeq[bool],
     inout rows: ChunkSeq[Edge],
     budget: u64
 ) -> Status {
@@ -174,5 +159,5 @@ pub fn decide(
         return Status::ProductUnknown;
     }
     let mut remaining = MAX_ARRANGEMENTS;
-    search(in reads, wrapping_add(params, 1), inout rows, budget, inout remaining)
+    search(in reads, in ordered, wrapping_add(params, 1), inout rows, budget, inout remaining)
 }
