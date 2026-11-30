@@ -2,6 +2,7 @@ use self::{valid_proto_field_number, PROTO_MAX_FIELD_NUMBER};
 use self::proto_lexer::{valid_name};
 use self::proto_bytes::{ByteRange, LENGTH_WIRE_TYPE};
 use self::proto_interop::{scan, read_varint, RawField};
+use self::proto_scalar_codec::{int32_wire_encode};
 
 const SET_FILE: u64 = 1;
 const FILE_PACKAGE: u64 = 2;
@@ -1014,7 +1015,7 @@ fn descriptor_text(
     found
 }
 
-fn rpc_streaming(in bytes: Slice[u8], in record: Slice[RawField], number: u64) -> Option[bool] {
+fn descriptor_flag(in bytes: Slice[u8], in record: Slice[RawField], number: u64) -> Option[bool] {
     let mut found = false;
     let mut streaming = false;
     for field in record {
@@ -1068,11 +1069,11 @@ fn rpc_method(
         Option::Some(Option::Some(value)) => value,
         _ => return Option::None,
     };
-    let client = match rpc_streaming(in bytes, in record.as_slice(), METHOD_CLIENT_STREAMING) {
+    let client = match descriptor_flag(in bytes, in record.as_slice(), METHOD_CLIENT_STREAMING) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let server = match rpc_streaming(in bytes, in record.as_slice(), METHOD_SERVER_STREAMING) {
+    let server = match descriptor_flag(in bytes, in record.as_slice(), METHOD_SERVER_STREAMING) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -1215,8 +1216,407 @@ pub fn read_descriptor_services(
     Option::Some(services)
 }
 
+const FILE_ENUM: u64 = 5;
+const MESSAGE_ENUM: u64 = 4;
+const ENUM_NAME: u64 = 1;
+const ENUM_VALUE: u64 = 2;
+const ENUM_OPTIONS: u64 = 3;
+const ENUM_VALUE_NAME: u64 = 1;
+const ENUM_VALUE_NUMBER: u64 = 2;
+const ENUM_ALLOW_ALIAS: u64 = 2;
+
+pub copy struct DescriptorEnumValue {
+    // This range indexes the original descriptor bytes.
+    pub name: ByteRange,
+    pub number: i32,
+}
+
+pub struct DescriptorEnum {
+    // This range indexes DescriptorEnums.names.
+    pub name: ByteRange,
+    pub values: ChunkSeq[DescriptorEnumValue],
+}
+
+pub struct DescriptorEnums {
+    pub names: ChunkSeq[u8],
+    pub declarations: ChunkSeq[DescriptorEnum],
+}
+
+// Read top-level and nested enum names and values in declaration order.
+// The graph must have been read from the same descriptor set.
+pub fn read_descriptor_enums(
+    in data: Slice[u8],
+    in graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    max_enums: u64,
+    max_values: u64
+) -> Option[DescriptorEnums] {
+    let set = match fields(in data, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut result = DescriptorEnums {
+        names: ChunkSeq::new[u8](),
+        declarations: ChunkSeq::new[DescriptorEnum]()
+    };
+    let mut work = limits.max_name_lookups;
+    let mut values_left = max_values;
+    for item in set.as_slice() {
+        if item.number != SET_FILE {
+            continue;
+        }
+        let file = match payload(in data, item, 0) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let record = match fields(in data[file.start..file.end], limits) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let package = match file_package(in data, file, in record.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let mut prefix = ChunkSeq::new[u8]();
+        if package.start != package.end {
+            prefix.push(DOT);
+            prefix.extend(in data[package.start..package.end]);
+        }
+        if !append_enums(
+            in data,
+            file,
+            in record.as_slice(),
+            FILE_ENUM,
+            in prefix.as_slice(),
+            limits,
+            max_enums,
+            inout values_left,
+            inout work,
+            inout result
+        ) {
+            return Option::None;
+        }
+    }
+    for message in graph.messages.as_slice() {
+        let scope = message.descriptor;
+        let record = match fields(in data[scope.start..scope.end], limits) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !append_enums(
+            in data,
+            scope,
+            in record.as_slice(),
+            MESSAGE_ENUM,
+            in graph.names[message.name.start..message.name.end],
+            limits,
+            max_enums,
+            inout values_left,
+            inout work,
+            inout result
+        ) {
+            return Option::None;
+        }
+    }
+    for declaration in result.declarations {
+        let name = result.names[declaration.name.start..declaration.name.end];
+        if lookup(in graph, in name, inout work) != Option::Some(Option::None) {
+            return Option::None;
+        }
+    }
+    Option::Some(result)
+}
+
+fn append_enums(
+    in data: Slice[u8],
+    scope: ByteRange,
+    in record: Slice[RawField],
+    enum_field: u64,
+    in prefix: Slice[u8],
+    limits: DescriptorLimits,
+    max_enums: u64,
+    inout values_left: u64,
+    inout work: u64,
+    inout result: DescriptorEnums
+) -> bool {
+    for item in record {
+        if item.number != enum_field {
+            continue;
+        }
+        if result.declarations.len() >= max_enums {
+            return false;
+        }
+        let range = match payload(in data[scope.start..scope.end], item, scope.start) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let members = match fields(in data[range.start..range.end], limits) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let name = match descriptor_text(in data, in members.as_slice(), range, ENUM_NAME) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let simple_name = data[name.start..name.end];
+        if !valid_name(in simple_name, false) {
+            return false;
+        }
+        let name_size = wrapping_add(wrapping_add(prefix.len(), simple_name.len()), 1);
+        if name_size > wrapping_sub(limits.max_name_bytes, result.names.len()) {
+            return false;
+        }
+        let mut full = ChunkSeq::new[u8]();
+        full.extend(in prefix);
+        full.push(DOT);
+        full.extend(in simple_name);
+        for prior in result.declarations {
+            if work == 0 {
+                return false;
+            }
+            work = wrapping_sub(work, 1);
+            if result.names[prior.name.start..prior.name.end].eq(in full.as_slice()) {
+                return false;
+            }
+        }
+        let values = match read_enum_values(
+            in data,
+            range,
+            in members.as_slice(),
+            limits,
+            inout values_left,
+            inout work
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let start = result.names.len();
+        result.names.extend(in full.as_slice());
+        result.declarations.push(DescriptorEnum {
+            name: ByteRange { start: start, end: result.names.len() },
+            values: values
+        });
+    }
+    true
+}
+
+fn enum_allows_aliases(
+    in data: Slice[u8],
+    range: ByteRange,
+    in record: Slice[RawField],
+    limits: DescriptorLimits
+) -> Option[bool] {
+    let mut allowed: Option[bool] = Option::None;
+    for item in record {
+        if item.number != ENUM_OPTIONS {
+            continue;
+        }
+        if allowed != Option::None {
+            return Option::None;
+        }
+        let options = match payload(in data[range.start..range.end], item, range.start) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let bytes = data[options.start..options.end];
+        let fields = match fields(in bytes, limits) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        allowed = match descriptor_flag(in bytes, in fields.as_slice(), ENUM_ALLOW_ALIAS) {
+            Option::Some(value) => Option::Some(value),
+            Option::None => return Option::None,
+        };
+    }
+    match allowed {
+        Option::Some(value) => Option::Some(value),
+        Option::None => Option::Some(false),
+    }
+}
+
+fn read_enum_values(
+    in data: Slice[u8],
+    range: ByteRange,
+    in record: Slice[RawField],
+    limits: DescriptorLimits,
+    inout values_left: u64,
+    inout work: u64
+) -> Option[ChunkSeq[DescriptorEnumValue]] {
+    let aliases = match enum_allows_aliases(in data, range, in record, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut values = ChunkSeq::new[DescriptorEnumValue]();
+    for item in record {
+        if item.number != ENUM_VALUE {
+            continue;
+        }
+        if values_left == 0 {
+            return Option::None;
+        }
+        values_left = wrapping_sub(values_left, 1);
+        let span = match payload(in data[range.start..range.end], item, range.start) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let value = match read_enum_value(in data, span, limits) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        for prior in values.as_slice() {
+            if work == 0 {
+                return Option::None;
+            }
+            work = wrapping_sub(work, 1);
+            if (!aliases && prior.number == value.number)
+                || data[prior.name.start..prior.name.end]
+                    .eq(in data[value.name.start..value.name.end])
+            {
+                return Option::None;
+            }
+        }
+        values.push(value);
+    }
+    if values.len() == 0 {
+        Option::None
+    } else {
+        Option::Some(values)
+    }
+}
+
+fn read_enum_value(
+    in data: Slice[u8],
+    range: ByteRange,
+    limits: DescriptorLimits
+) -> Option[DescriptorEnumValue] {
+    let bytes = data[range.start..range.end];
+    let record = match fields(in bytes, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let name = match descriptor_text(in data, in record.as_slice(), range, ENUM_VALUE_NAME) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !valid_name(in data[name.start..name.end], false) {
+        return Option::None;
+    }
+    let mut number: Option[i32] = Option::None;
+    for item in record.as_slice() {
+        if item.number == ENUM_VALUE_NUMBER {
+            if number != Option::None {
+                return Option::None;
+            }
+            let raw = match scalar(in bytes, item) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            let signed = wrapping_i32(raw);
+            if int32_wire_encode(signed) != raw {
+                return Option::None;
+            }
+            number = Option::Some(signed);
+        }
+    }
+    match number {
+        Option::Some(value) => Option::Some(DescriptorEnumValue { name: name, number: value }),
+        Option::None => Option::None,
+    }
+}
+
 test {
     use self::proto_bytes::{write_field};
+    use self::proto_wire::{write_varint};
+
+    fn test_descriptor_enums_resolve_nested_names_and_signed_aliases() -> bool {
+        let negative_wire = write_varint(int32_wire_encode(-1));
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(
+            in "\x0a\x5f\x12\x01\x70\x2a\x3f\x0a\x05\x53\x74\x61\x74\x65\x12\x09\x0a\x05\x52\x45\x41\x44\x59\x10\x00\x12\x13\x0a\x06\x46\x41\x49\x4c\x45\x44\x10"
+                .as_bytes()
+        );
+        source.extend(in negative_wire.as_slice());
+        source.extend(in "\x12\x12\x0a\x05\x45\x52\x52\x4f\x52\x10".as_bytes());
+        source.extend(in negative_wire.as_slice());
+        source.extend(
+            in "\x1a\x02\x10\x01\x22\x19\x0a\x03\x4a\x6f\x62\x22\x12\x0a\x04\x4b\x69\x6e\x64\x12\x0a\x0a\x06\x41\x43\x54\x49\x56\x45\x10\x00"
+                .as_bytes()
+        );
+        let limits = enum_read_limits();
+        let graph = match read_descriptor_graph(in source.as_slice(), limits) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let enums = match read_descriptor_enums(in source.as_slice(), in graph, limits, 2, 4) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut saw_state = false;
+        let mut saw_kind = false;
+        for declaration in enums.declarations {
+            let name = enums.names[declaration.name.start..declaration.name.end];
+            if name.eq(in ".p.State".as_bytes()) {
+                let negative = match declaration.values.try_get(1) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                let alias_value = match declaration.values.try_get(2) {
+                    Option::Some(value) => value,
+                    Option::None => return false,
+                };
+                saw_state = declaration.values.len() == 3
+                    && negative.number == -1
+                    && alias_value.number == negative.number
+                    && enum_value_name_is(in source.as_slice(), alias_value, in "ERROR".as_bytes());
+            } else if name.eq(in ".p.Job.Kind".as_bytes()) {
+                saw_kind = declaration.values.len() == 1;
+            }
+        }
+        saw_state
+            && saw_kind
+            && read_descriptor_enums(in source.as_slice(), in graph, limits, 2, 3) == Option::None
+    }
+
+    fn enum_value_name_is(
+        in source: Slice[u8],
+        value: DescriptorEnumValue,
+        in expected: Slice[u8]
+    ) -> bool {
+        source[value.name.start..value.name.end].eq(in expected)
+    }
+
+    fn test_descriptor_enums_reject_unapproved_aliases_and_out_of_range_values() -> bool {
+        let alias_values = "\x0a\x23\x12\x01\x70\x2a\x1e\x0a\x05\x53\x74\x61\x74\x65\x12\x09\x0a\x05\x46\x49\x52\x53\x54\x10\x00\x12\x0a\x0a\x06\x53\x45\x43\x4f\x4e\x44\x10\x00";
+        let oversized = write_varint(4294967296);
+        let mut number = ChunkSeq::new[u8]();
+        number.extend(
+            in "\x0a\x1a\x12\x01\x70\x2a\x15\x0a\x05\x53\x74\x61\x74\x65\x12\x0c\x0a\x04\x57\x49\x44\x45\x10"
+                .as_bytes()
+        );
+        number.extend(in oversized.as_slice());
+        !enum_values_valid(in alias_values.as_bytes()) && !enum_values_valid(in number.as_slice())
+    }
+
+    fn enum_values_valid(in source: Slice[u8]) -> bool {
+        let limits = enum_read_limits();
+        let graph = match read_descriptor_graph(in source, limits) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        read_descriptor_enums(in source, in graph, limits, 2, 4) != Option::None
+    }
+
+    fn enum_read_limits() -> DescriptorLimits {
+        DescriptorLimits {
+            max_bytes: 256,
+            max_fields_per_record: 12,
+            max_messages: 4,
+            max_message_depth: 4,
+            max_references: 4,
+            max_name_bytes: 64,
+            max_name_lookups: 64
+        }
+    }
 
     fn valid_oneofs() -> ChunkSeq[u8] {
         let mut result = ChunkSeq::new[u8]();
