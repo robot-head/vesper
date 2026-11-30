@@ -39,6 +39,9 @@ const BRANCH_WORDS: u64 = 3;
 const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 struct State {
+    slice_roots: ChunkSeq[u64],
+    read_values: ChunkSeq[u64],
+    read_roots: ChunkSeq[u64],
     spec: self::word_loop::Spec,
     loop_roots: ChunkSeq[u64],
     entered: bool,
@@ -58,7 +61,7 @@ struct State {
     overflow_effect: bool,
     visits: u64
 }
-fn typed_width(in l: L, ty: u64) -> u64 {
+pub fn typed_width(in l: L, ty: u64) -> u64 {
     if ty >= l.ctx.types.nodes.len() {
         return 0;
     }
@@ -98,6 +101,7 @@ pub fn result_word(
     inout g: Builder,
     base: u64,
     overflow_effect: bool,
+    in slices: ChunkSeq[bool],
     sink mutable_bindings: ChunkSeq[u64],
     sink spec: self::word_loop::Spec,
     inout returns: u64,
@@ -118,13 +122,22 @@ pub fn result_word(
     }
     let mut roots = ChunkSeq::new[u64]();
     let mut slots = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut slice_roots = ChunkSeq::new[u64]();
     for i in 0..arity {
         let at = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
         if l.program.tag(at) != Tag::Name
             || l.program.op(wrapping_add(at, PARAM_PASS_OFFSET)) != TyPass::In
             || l.program.op(wrapping_add(at, PARAM_PROJECTIONS_OFFSET)) != 0
-            || typed_width(in l, l.program.op(wrapping_add(at, PARAM_TYPE_OFFSET))) != width
         {
+            return Option::None;
+        }
+        let ty = l.program.op(wrapping_add(at, PARAM_TYPE_OFFSET));
+        if slices.try_get(i) == Option::Some(true) {
+            if !self::slice_word::parameter(in l, ty, width) {
+                return Option::None;
+            }
+            slice_roots.push(l.program.op(at));
+        } else if typed_width(in l, ty) != width {
             return Option::None;
         }
         roots.push(l.program.op(at));
@@ -137,6 +150,9 @@ pub fn result_word(
     let mut writable = ChunkSeq::new[bool]();
     writable.resize(arity, false);
     let mut state = State {
+        slice_roots: slice_roots,
+        read_values: ChunkSeq::new[u64](),
+        read_roots: ChunkSeq::new[u64](),
         spec: spec,
         loop_roots: ChunkSeq::new[u64](),
         entered: false,
@@ -348,6 +364,7 @@ fn path(
             || (inst.has_token != 0
                 && !checked
                 && !dividing
+                && inst.op != Op::Seq
                 && inst.op != Op::Bind
                 && inst.op != Op::Write
                 && !(inst.op == Op::Read && inst.has_token == 1 && inst.tin == inst.tout))
@@ -450,7 +467,43 @@ fn path(
             if mode != TyPass::In && mode != TyPass::Sink {
                 return Option::None;
             }
+            let mut slice = false;
+            for root in state.slice_roots {
+                if root == l.program.op(at) {
+                    slice = true;
+                    break;
+                }
+            }
+            if slice {
+                if mode != TyPass::In
+                    || !self::slice_word::parameter(in l, widen_u64(inst.ty), state.width)
+                {
+                    return Option::None;
+                }
+                state.read_values.push(widen_u64(inst.dest));
+                state.read_roots.push(l.program.op(at));
+                continue;
+            }
             bits = match ssa(in state.roots, in state.slots, l.program.op(at)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+        } else if inst.op == Op::Seq {
+            if inst.n != self::slice_word::LENGTH_WORDS
+                || typed_width(in l, widen_u64(inst.ty)) != state.width
+            {
+                return Option::None;
+            }
+            let root = match self::slice_word::receiver(
+                in l,
+                at,
+                in state.read_values,
+                in state.read_roots
+            ) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            bits = match ssa(in state.roots, in state.slots, root) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
