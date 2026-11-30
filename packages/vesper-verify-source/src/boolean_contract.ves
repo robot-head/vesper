@@ -1,6 +1,7 @@
 use self::ghost_statements::{Steps, Local, lookup_local, read_steps, check_statements};
 use @vesper/coma::receipt_stream::{Receipts, disabled, bind_program};
 use @vesper/place-ir::dump_program;
+use @vesper/coma::loop_state::{Clause, Failure};
 use @vesper/sundance::big_lia::MAX_COLUMNS;
 // Parse Boolean function clauses, using the same token stream
 // as the self-hosted frontend. Only parsed contract tokens are erased from
@@ -9,8 +10,8 @@ use @vesper/front::Tokens;
 use @vesper/front::parse::{parse_surface_tokens, hard_depth};
 use @vesper-std/bytes::views::find;
 use @vesper/front::lex::{
-    lex_with_limits, max_source_bytes, max_tokens, max_diagnostics, token_end, token_sym,
-    trivia_kind
+    lex_with_limits, lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, token_end,
+    token_sym, trivia_kind
 };
 use @vesper/front::diag::diags_new;
 use @vesper/front::util::{byte, w32, shl as shift};
@@ -39,7 +40,7 @@ const SPACE: u8 = 32;
 const CR: u8 = 13;
 const LF: u8 = 10;
 
-fn erase_span(inout bytes: ChunkSeq[u8], start: u64, end: u64) {
+pub fn erase_span(inout bytes: ChunkSeq[u8], start: u64, end: u64) {
     for i in start..end {
         let current = bytes.try_get(i).unwrap_or(SPACE);
         if current != CR && current != LF {
@@ -62,6 +63,15 @@ pub struct Parser {
     pos: u64,
     last_end: u64,
     params: ChunkSeq[u32],
+    mutable_params: u64,
+    unit_result: bool,
+    sequence_params: ChunkSeq[bool],
+    word_elements: ChunkSeq[bool],
+    observed_reads: ChunkSeq[self::sequence_reads::Read],
+    integer_origin: u64,
+    ordered: ChunkSeq[bool],
+    sequence_aliases: ChunkSeq[u64],
+    order_laws: ChunkSeq[self::ordered_sequence::OrderLaw],
     integer_domains: ChunkSeq[self::scalar_view::ScalarDomain],
     declared: ChunkSeq[u32],
     imports: ChunkSeq[u32],
@@ -104,7 +114,7 @@ pub fn spells(in p: Parser, in src: Slice[u8], in word: Str) -> bool {
     token_spells(in p.tokens, p.pos, in src, in word)
 }
 
-fn token_spells(in tokens: Tokens, pos: u64, in src: Slice[u8], in word: Str) -> bool {
+pub fn token_spells(in tokens: Tokens, pos: u64, in src: Slice[u8], in word: Str) -> bool {
     let start = w32(in tokens.start, pos);
     let end = token_end(in tokens, pos);
     let bytes = word.as_bytes();
@@ -167,7 +177,7 @@ pub fn expression(
             return Option::None;
         }
         v
-    } else if post && take_word(inout p, in src, in RESULT) {
+    } else if post && !p.unit_result && take_word(inout p, in src, in RESULT) {
         shl(p.domain, p.rows)
     } else {
         if kind(in p) != k_lower() {
@@ -221,8 +231,13 @@ pub fn expression(
             for i in 0..p.params.len() {
                 if p.params.try_get(i).unwrap_or(0) == sym {
                     found = true;
+                    let index = if post && (p.mutable_params & shl(1, i)) != 0 {
+                        self::state_contract::post_index(p.params.len(), p.mutable_params, i)
+                    } else {
+                        i
+                    };
                     for row in 0..p.rows {
-                        if row & shl(1, i) != 0 {
+                        if row & shl(1, index) != 0 {
                             bits = bits | shl(1, row);
                         }
                     }
@@ -438,6 +453,9 @@ pub fn unlocated(status: u64) -> Report {
 }
 
 struct Contract {
+    loops: ChunkSeq[Clause],
+    mutable_params: u64,
+    unit_result: bool,
     name: String,
     arity: u64,
     rows: u64,
@@ -452,7 +470,23 @@ struct Contract {
 }
 
 pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool) -> Option[String] {
+    typed_signature(inout p, in src, proof, integer, 0)
+}
+pub fn typed_signature(
+    inout p: Parser,
+    in src: Slice[u8],
+    proof: bool,
+    integer: bool,
+    width: u64
+) -> Option[String] {
     p.params.truncate(0);
+    p.mutable_params = 0;
+    p.unit_result = false;
+    p.sequence_params.truncate(0);
+    p.word_elements.truncate(0);
+    p.observed_reads.truncate(0);
+    p.ordered.truncate(0);
+    p.sequence_aliases.truncate(0);
     p.integer_domains.truncate(0);
     let public = take_word(inout p, in src, in "pub");
     if !take(inout p, k_fn()) || kind(in p) != k_lower() {
@@ -461,6 +495,8 @@ pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool)
     if spells(in p, in src, in UNIVERSAL)
         || spells(in p, in src, in EXISTENTIAL)
         || spells(in p, in src, in PRE_STATE)
+        || spells(in p, in src, in self::word_contract::WRAPPING_ADD)
+        || spells(in p, in src, in self::word_contract::WRAPPING_SUB)
     {
         return Option::None;
     }
@@ -488,14 +524,18 @@ pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool)
     if !take(inout p, k_l_paren()) {
         return Option::None;
     }
-    let max_params = if integer {
+    let max_params = if integer || width != 0 {
         wrapping_sub(MAX_COLUMNS, 1)
     } else {
         MAX_BOOLEAN_PARAMETERS
     };
     if kind(in p) != k_r_paren() {
         loop {
-            let borrowed = take_word(inout p, in src, in "in");
+            if !proof && take_word(inout p, in src, in "inout") {
+                p.mutable_params = p.mutable_params | shl(1, p.params.len());
+            } else {
+                let borrowed = take_word(inout p, in src, in "in");
+            }
             if kind(in p) != k_lower()
                 || p.params.len() >= max_params
                 || spells(in p, in src, in RESULT)
@@ -513,8 +553,10 @@ pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool)
             if !take(inout p, k_colon()) {
                 return Option::None;
             }
-            let typed = if integer {
-                self::integer_contract::take_domain(inout p, in src)
+            let typed = if width != 0 {
+                self::word_contract::take_type(inout p, in src, width)
+            } else if integer {
+                self::integer_contract::parameter_type(inout p, in src)
             } else {
                 take_word(inout p, in src, in "bool")
             };
@@ -533,11 +575,33 @@ pub fn signature(inout p: Parser, in src: Slice[u8], proof: bool, integer: bool)
         if take(inout p, k_arrow()) && !take_word(inout p, in src, in "Unit") {
             return Option::None;
         }
-    } else if !take(inout p, k_arrow()) || !take_word(inout p, in src, in "bool") {
+    } else if take(inout p, k_arrow()) {
+        if p.mutable_params != 0 && take_word(inout p, in src, in "Unit") {
+            p.unit_result = true;
+        } else if !(
+            if width != 0 {
+                self::word_contract::take_type(inout p, in src, width)
+            } else {
+                take_word(inout p, in src, in "bool")
+            }
+        ) {
+            return Option::None;
+        }
+    } else if p.mutable_params != 0 {
+        p.unit_result = true;
+    } else {
         return Option::None;
     }
-    if !integer {
-        p.rows = shl(1, p.params.len());
+    if !integer && width == 0 {
+        let bits = self::state_contract::post_index(
+            p.params.len(),
+            p.mutable_params,
+            p.params.len()
+        );
+        if bits > MAX_BOOLEAN_PARAMETERS {
+            return Option::None;
+        }
+        p.rows = shl(1, bits);
         p.domain = wrapping_sub(shl(1, p.rows), 1);
     }
     Option::Some(name)
@@ -554,11 +618,14 @@ fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
             return false;
         }
     }
+    if self::integer_contract::has_integer(in p, in src) {
+        return self::ordered_sequence::define(inout p, in src);
+    }
     match signature(inout p, in src, false, false) {
         Option::Some(name) => {},
         Option::None => return false,
     }
-    if !take(inout p, k_l_brace()) {
+    if p.mutable_params != 0 || !take(inout p, k_l_brace()) {
         return false;
     }
     let table = match expression(inout p, in src, false, IMPLICATION_PRECEDENCE, 0) {
@@ -621,6 +688,7 @@ fn parse_contract(
     // Bodies are parsed and type checked by the regular frontend after
     // masking. Lexical braces in comments and strings are single tokens.
     advance(inout p);
+    let mut loops = ChunkSeq::new[Clause]();
     let ghost = match read_steps(inout p, in src, pre, proof) {
         Option::Some(v) => v,
         Option::None => return Option::None,
@@ -629,6 +697,12 @@ fn parse_contract(
     let mut braces: u64 = 1;
     while braces != 0 {
         let k = kind(in p);
+        if p.mutable_params != 0 && spells(in p, in src, in "while") {
+            if !self::loop_contract::annotations(inout p, in src, inout loops) {
+                return Option::None;
+            }
+            continue;
+        }
         if k == k_eof() {
             return Option::None;
         }
@@ -640,7 +714,13 @@ fn parse_contract(
         }
         advance(inout p);
     }
+    if loops.len() != 0 && !self::loop_contract::unshadowed(in p, in src, body_start, p.pos) {
+        return Option::None;
+    }
     Option::Some(Contract {
+        loops: loops,
+        mutable_params: p.mutable_params,
+        unit_result: p.unit_result,
         name: name,
         arity: p.params.len(),
         rows: p.rows,
@@ -661,8 +741,24 @@ fn verify(
     pre: u64,
     post: u64,
     budget: u64,
+    inout failure: Option[Failure],
     inout receipts: Receipts
 ) -> u64 {
+    if contract.mutable_params != 0 {
+        return self::state_contract::check(
+            in lowered,
+            in contract.name.as_str(),
+            contract.arity,
+            contract.mutable_params,
+            contract.unit_result,
+            contract.pre,
+            post,
+            in contract.loops,
+            inout failure,
+            budget,
+            inout receipts
+        );
+    }
     let need_true = pre & (post ^ ALL);
     let need_false = pre & (wrapping_shr_u64(post, wrapping_u32(contract.rows)) ^ ALL);
     let required = need_true | need_false;
@@ -730,7 +826,16 @@ fn explain_executable(
         if allow_false && allow_true {
             continue;
         }
-        let outcome = verify(in lowered, in contract, mask, post, budget, inout receipts);
+        let mut failure: Option[Failure] = Option::None;
+        let outcome = verify(
+            in lowered,
+            in contract,
+            mask,
+            post,
+            budget,
+            inout failure,
+            inout receipts
+        );
         if outcome == REFUTED {
             bad = bad | mask;
         } else if outcome != VERIFIED {
@@ -827,7 +932,7 @@ fn check_file(
 ) -> Report {
     let src = source.as_bytes();
     let mut d = diags_new();
-    let tokens = lex_with_limits(
+    let tokens = lex_spec_with_limits(
         in src,
         inout d,
         max_source_bytes(),
@@ -842,6 +947,15 @@ fn check_file(
         pos: 0,
         last_end: 0,
         params: ChunkSeq::new[u32](),
+        mutable_params: 0,
+        unit_result: false,
+        sequence_params: ChunkSeq::new[bool](),
+        word_elements: ChunkSeq::new[bool](),
+        observed_reads: ChunkSeq::new[self::sequence_reads::Read](),
+        integer_origin: 0,
+        ordered: ChunkSeq::new[bool](),
+        sequence_aliases: ChunkSeq::new[u64](),
+        order_laws: ChunkSeq::new[self::ordered_sequence::OrderLaw](),
         integer_domains: ChunkSeq::new[self::scalar_view::ScalarDomain](),
         declared: ChunkSeq::new[u32](),
         imports: ChunkSeq::new[u32](),
@@ -872,7 +986,19 @@ fn check_file(
         }
         if take_word(inout p, in src, in "@") {
             if take_word(inout p, in src, in "proof") {
-                let lemma_name = if self::integer_contract::has_integer(in p, in src) {
+                let width = self::word_contract::signature_width(in p, in src);
+                let lemma_name = if width != 0 {
+                    let (name, outcome) = self::word_contract::check(
+                        inout p,
+                        in src,
+                        width,
+                        budget
+                    );
+                    if outcome.status != VERIFIED {
+                        return outcome;
+                    }
+                    name
+                } else if self::integer_contract::has_integer(in p, in src) {
                     let (name, outcome) = self::integer_contract::check(inout p, in src, budget);
                     if outcome.status != VERIFIED {
                         return outcome;
@@ -943,6 +1069,24 @@ fn check_file(
             erase_span(inout erased, start, p.last_end);
             continue;
         }
+        let width = self::word_contract::signature_width(in p, in src);
+        if width != 0 {
+            let (function_name, report) = self::word_contract::verify(
+                inout p,
+                in src,
+                width,
+                budget,
+                false,
+                inout erased
+            );
+            if report.status != VERIFIED {
+                return report;
+            }
+            if all || same_name(in function_name.as_str(), in name) {
+                proved = true;
+            }
+            continue;
+        }
         match plain_function(inout p, in src) {
             Option::Some(body) => {
                 bodies.push(body);
@@ -960,6 +1104,9 @@ fn check_file(
         }
         erase_span(inout erased, contract.ghost.start, contract.ghost.end);
         erase_span(inout erased, contract.start, contract.end);
+        for c in contract.loops {
+            erase_span(inout erased, c.start, c.end);
+        }
         bodies.push(ExecutableBody { start: contract.body_start, end: contract.body_end });
         contracts.push(sink contract);
     }
@@ -968,7 +1115,7 @@ fn check_file(
             output.extend(in erased.as_slice());
         }
         return unlocated(
-            if proved || (all && p.logic.len() > 0) {
+            if proved || (all && (p.logic.len() > 0 || p.order_laws.len() > 0)) {
                 VERIFIED
             } else {
                 INVALID
@@ -1029,15 +1176,26 @@ fn check_file(
                     for j in 0..contract.posts.len() {
                         match contract.posts.try_get(j) {
                             Option::Some(post) => {
+                                let mut failure: Option[Failure] = Option::None;
                                 let status = verify(
                                     in lowered,
                                     in contract,
                                     contract.pre,
                                     post.table,
                                     budget,
+                                    inout failure,
                                     inout receipts
                                 );
                                 if status != VERIFIED {
+                                    match failure {
+                                        Option::Some(v) =>
+                                            return Report {
+                                                status: v.status,
+                                                start: v.start,
+                                                end: v.end
+                                            },
+                                        Option::None => {},
+                                    }
                                     if status == VACUOUS {
                                         self::premise_core::explain(
                                             in contract.requirements,
@@ -1188,7 +1346,7 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
         return false;
     }
     let mut diagnostics = diags_new();
-    let tokens = lex_with_limits(
+    let tokens = lex_spec_with_limits(
         in bytes,
         inout diagnostics,
         max_source_bytes(),
@@ -1211,11 +1369,16 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
                 && token_spells(in tokens, previous, in bytes, in "@")
                 && (token_spells(in tokens, i, in bytes, in "proof")
                     || token_spells(in tokens, i, in bytes, in "logic"));
-            let contract = earlier < tokens.kind.len()
+            let clause = token_spells(in tokens, i, in bytes, in REQUIRES)
+                || token_spells(in tokens, i, in bytes, in ENSURES);
+            let returned = earlier < tokens.kind.len()
                 && tokens.kind.try_get(earlier) == Option::Some(k_arrow())
-                && token_spells(in tokens, previous, in bytes, in "bool")
-                && (token_spells(in tokens, i, in bytes, in REQUIRES)
-                    || token_spells(in tokens, i, in bytes, in ENSURES));
+                && (token_spells(in tokens, previous, in bytes, in "bool")
+                    || token_spells(in tokens, previous, in bytes, in "Unit"));
+            let contract = clause
+                && (returned
+                    || tokens.kind.try_get(previous) == Option::Some(k_r_paren())
+                    || self::word_contract::after_word_type(in tokens, in bytes, previous));
             if attribute || contract {
                 marked = true;
                 break;
