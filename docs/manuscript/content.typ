@@ -449,7 +449,7 @@ HeaderExpr     ::= Expr ;   (* parsed in header mode: stops before '{' and HeadW
 
 HandleExpr     ::= 'handle' HandlerHead ( ',' HandlerHead )* 'in' Block
                    'with' '{' ( ReturnClause ','? )? OpClause* '}' ;
-HandlerHead    ::= (LowerIdent ':') Path TypeArgs? ( 'state' Pat '=' Expr )? ;
+HandlerHead    ::= (LowerIdent ':')? Path TypeArgs? ( 'state' Pat '=' Expr )? ;
 ModelScopeExpr ::= 'with' 'model' UpperIdent Block ;
 ReturnClause   ::= 'return' Pat '=>' Expr ;
 OpClause       ::= ( (Path | LowerIdent) '::' )? LowerIdent

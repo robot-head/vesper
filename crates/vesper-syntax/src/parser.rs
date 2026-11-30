@@ -3661,8 +3661,10 @@ impl<'a> Parser<'a> {
         while !self.at(K::RBrace) && !self.at(K::Eof) {
             let name = if self.at_path_root() {
                 self.qualified_path()
-            } else if self.at(K::Upper) && self.nth(1) == K::ColonColon {
-                let owner = self.upper();
+            } else if (self.at(K::Upper) || self.at_contextual_name())
+                && self.nth(1) == K::ColonColon
+            {
+                let owner = self.bump();
                 self.expect(K::ColonColon);
                 format!("{owner}::{}", self.lower())
             } else {
