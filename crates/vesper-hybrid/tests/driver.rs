@@ -799,12 +799,16 @@ const WASM_STATS_COMPONENTS: &str = " wasm components ";
 const WASM_STATS_NO_FALLBACK: &str = "wasm components in Vesper (0 fell back to Rust)";
 
 #[test]
-fn wasm_driver_reports_output_paths_without_a_file_name() {
+fn wasm_driver_reports_output_path_and_rename_errors() {
     let scratch =
         std::env::temp_dir().join(format!("vesper-wasm-no-filename-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let input = scratch.join("main.ves");
     std::fs::write(&input, "fn main() -> i64 { 42 }").unwrap();
+    let occupied = scratch.join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    let marker = occupied.join("keep");
+    std::fs::write(&marker, "preserve me").unwrap();
     let default = default_compiler();
     let hybrid = hybrid();
     let run = |compiler: &Path, path, stats| {
@@ -817,7 +821,12 @@ fn wasm_driver_reports_output_paths_without_a_file_name() {
             .output()
             .unwrap()
     };
-    for path in ["", ".", "..", "/", "child/.."] {
+    let paths = ["", ".", "..", "/", "child/..", "occupied"];
+    #[cfg(windows)]
+    let paths = paths
+        .into_iter()
+        .chain(["C:", "C:.", r"\\?\C:", r"\\server\share"]);
+    for path in paths {
         let rust = run(&default, path, "0");
         let vesper = run(&hybrid, path, "1");
         let report = String::from_utf8_lossy(&vesper.stderr);
@@ -834,6 +843,75 @@ fn wasm_driver_reports_output_paths_without_a_file_name() {
         assert_eq!(vesper.stdout, rust.stdout, "{path:?}");
         assert_eq!(stderr, rust.stderr, "{path:?}");
     }
+    assert_eq!(std::fs::read(&marker).unwrap(), b"preserve me");
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 2);
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn wasm_driver_reports_temporary_open_errors() {
+    use std::process::Stdio;
+
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-wasm-no-parent-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("main.ves");
+    std::fs::write(&input, "fn main() -> i64 { 42 }").unwrap();
+    let paths = [PathBuf::from("missing//./out.wasm")];
+    #[cfg(windows)]
+    let paths = paths.into_iter().chain([
+        scratch.join(r"missing\..\absent\out.wasm"),
+        PathBuf::from(format!(
+            r"{}\missing\.\out.wasm",
+            scratch.canonicalize().unwrap().display()
+        )),
+    ]);
+    let run = |compiler: &Path, path: &Path, stats| {
+        let child = Command::new(compiler)
+            .current_dir(&scratch)
+            .env_remove("VESPER_HYBRID_DRIVER_WASM")
+            .env("VESPER_HYBRID_STATS", stats)
+            .args(["build", "--target", "wasm32-wasip2", "-o"])
+            .arg(path)
+            .arg(&input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let name = format!(".vesper-tmp-{}-0", child.id());
+        (child.wait_with_output().unwrap(), name)
+    };
+    let default = default_compiler();
+    let hybrid = hybrid();
+    for path in paths {
+        let (rust, rust_temp) = run(&default, &path, "0");
+        let (vesper, vesper_temp) = run(&hybrid, &path, "1");
+        let report = String::from_utf8_lossy(&vesper.stderr);
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with(WASM_STATS_PREFIX)
+                    && line.ends_with(WASM_STATS_NO_FALLBACK)),
+            "{path:?}: {report}"
+        );
+        let (_, stderr) = stat(&vesper.stderr, WASM_STATS_PREFIX, WASM_STATS_COMPONENTS);
+        let expected = String::from_utf8_lossy(&rust.stderr);
+        let staged = path.parent().unwrap().join(&rust_temp);
+        assert!(
+            expected.contains(staged.to_string_lossy().as_ref()),
+            "{path:?}: {expected}"
+        );
+        assert!(!rust.status.success(), "{path:?}");
+        assert_eq!(vesper.status.code(), rust.status.code(), "{path:?}");
+        assert_eq!(vesper.stdout, rust.stdout, "{path:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&stderr).replace(&vesper_temp, "{temp}"),
+            expected.replace(&rust_temp, "{temp}"),
+            "{path:?}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
@@ -951,7 +1029,7 @@ const WASM_REGION_EVALUATOR_CASES: &[(&str, Option<&str>)] = &[
     ("tests/fixtures/verified_codegen/syntax_pages.ves", None),
 ];
 
-fn check_wasm_region_execution(
+fn check_wasm_execution(
     default: &Path,
     input: &Path,
     result: &WasmRun,
@@ -965,18 +1043,16 @@ fn check_wasm_region_execution(
         .output()
         .unwrap();
     let wasmtime = std::env::var_os("WASMTIME_BIN").unwrap_or_else(|| "wasmtime".into());
-    let bytes = result
-        .written
-        .as_ref()
-        .expect("region component was not written");
+    let bytes = result.written.as_ref().expect("component was not written");
     std::fs::write(&result.out, bytes).unwrap();
     let run = Command::new(wasmtime)
         .args(["run", "--invoke", "main()"])
         .arg(&result.out)
         .output();
     std::fs::remove_file(&result.out).unwrap();
-    let run =
-        run.expect("Wasmtime is required for region parity. Set WASMTIME_BIN or add it to PATH.");
+    let run = run.expect(
+        "Wasmtime is required for Wasm execution parity. Set WASMTIME_BIN or add it to PATH.",
+    );
     if let Some(fault) = fault {
         let diagnostic = String::from_utf8_lossy(&evaluator.stderr);
         assert!(
@@ -1019,8 +1095,8 @@ fn check_wasm_region_execution(
 /// - against the default compiler, the allowed differences are the two the
 ///   wasm swap already has: programs the port lowers and Rust refuses
 ///   (loops, wide integers; tests/self_host_wasm_backend.rs runs them) and
-///   the optimizer's accepted equal-cost ties. Selected region components
-///   also check execution against the Rust evaluator.
+///   the optimizer's accepted equal-cost ties. Selected components also check
+///   execution against the Rust evaluator.
 #[test]
 fn wasm_build_matches_the_rust_pass() {
     let root = repository();
@@ -1065,7 +1141,7 @@ fn wasm_build_matches_the_rust_pass() {
         files.push(path);
     }
     let (mut runs, mut built, mut in_vesper, mut extensions, mut ties) = (0, 0, 0, 0, 0);
-    let mut region_runs = 0;
+    let mut evaluator_runs = 0;
     let (mut rust_time, mut vesper_time) = (Duration::ZERO, Duration::ZERO);
     let mut mismatches = vec![];
     for (i, input) in files.iter().enumerate() {
@@ -1112,6 +1188,7 @@ fn wasm_build_matches_the_rust_pass() {
                     "tests/fixtures/integer_widths/kinds.ves"
                         | "tests/fixtures/lockstep/accept_continuation_alias.ves"
                         | "tests/fixtures/self_host_check/empty_constructor.ves"
+                        | "tests/fixtures/verified_codegen/region_unit.ves"
                 )
             {
                 let stats = String::from_utf8_lossy(&v.output.stderr);
@@ -1144,11 +1221,18 @@ fn wasm_build_matches_the_rust_pass() {
                 .iter()
                 .find(|&&(path, _)| path == relative)
             {
-                check_wasm_region_execution(&default, input, &v, fault, &tag);
-                region_runs += 1;
+                check_wasm_execution(&default, input, &v, fault, &tag);
+                evaluator_runs += 1;
                 if diff == ["component bytes"] {
                     continue;
                 }
+            }
+            if matches!(
+                relative.as_str(),
+                "tests/fixtures/loops/control.ves" | "tests/fixtures/strings/text.ves"
+            ) {
+                check_wasm_execution(&default, input, &v, None, &tag);
+                evaluator_runs += 1;
             }
             if diff.is_empty() {
                 continue;
@@ -1177,7 +1261,7 @@ fn wasm_build_matches_the_rust_pass() {
     let _ = std::fs::remove_dir_all(&scratch);
     eprintln!(
         "wasm build differential: {} programs, {runs} runs, {built} components, {in_vesper} built in the Vesper driver; \
-         vs default: {extensions} port extensions, {ties} optimizer ties, {region_runs} region executions checked against the evaluator; \
+         vs default: {extensions} port extensions, {ties} optimizer ties, {evaluator_runs} executions checked against the evaluator; \
          Rust pass {:.2} s, Vesper driver {:.2} s ({:.3}x); {} differ",
         files.len(),
         rust_time.as_secs_f64(),

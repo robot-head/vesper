@@ -378,7 +378,16 @@ pub fn state_action(i: &Instruction) -> bool {
 /// Give each CFG merge a state-token parameter and attach predecessor evidence.
 /// Reads observe a token; writes, ownership binds and calls produce fresh ones.
 pub fn thread_tokens(program: &mut Program) {
+    let _ = thread_tokens_canonical(program);
+}
+
+/// Whether the generated tokens need no additional evidence check. The
+/// numbering and incoming edges are canonical by construction, except when
+/// a read also changes state or the state-token ID space is exhausted.
+pub(crate) fn thread_tokens_canonical(program: &mut Program) -> bool {
+    let mut canonical = true;
     for f in program.functions.values_mut() {
+        canonical &= u32::try_from(f.blocks.len()).is_ok();
         let mut next = f.blocks.len() as u32;
         for (id, b) in f.blocks.iter_mut().enumerate() {
             b.entry_token = id as u32;
@@ -390,6 +399,7 @@ pub fn thread_tokens(program: &mut Program) {
                 i.token = if action {
                     let output = next;
                     next += 1;
+                    canonical &= !observation && next != 0;
                     let input = current;
                     current = output;
                     Some((input, output))
@@ -415,6 +425,7 @@ pub fn thread_tokens(program: &mut Program) {
             });
         }
     }
+    canonical
 }
 struct Lower<'a> {
     blocks: Vec<Block>,
@@ -453,6 +464,7 @@ impl Lower<'_> {
                             (Pass::Sink, vec![])
                         };
                         Param {
+                            projection_passes: vec![],
                             name,
                             ty: ty.clone(),
                             pass,
@@ -627,7 +639,8 @@ impl Lower<'_> {
                             if let PatternKind::Bind(n) = &p.kind
                                 && let Some(p) = ps.iter_mut().find(|p| &p.name == n)
                             {
-                                p.projections = param.projections.clone();
+                                p.projections.clone_from(&param.projections);
+                                p.projection_passes.clone_from(&param.projection_passes);
                             }
                         }
                         let mut index = sig.params.len();
@@ -1739,6 +1752,7 @@ fn pattern_params(world: &World, p: &Pattern, ty: &Type, pass: Pass, out: &mut V
             ty: ty.clone(),
             pass,
             projections: vec![],
+            projection_passes: vec![],
             span: p.span.clone(),
         }),
         PatternKind::Tuple(ps) => {

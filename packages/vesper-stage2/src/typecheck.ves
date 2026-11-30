@@ -24,13 +24,13 @@ use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
     substitute_row, vars_new
 };
-use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-data::util::{copy_seq, n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
     Known, SpanRow, World, bounds_new, constructor, field_step, mode_of, world_new
 };
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
-use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, Pm, Pt, MATCH_OR_LIMIT};
+use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, PathR, Pm, Pt, MATCH_OR_LIMIT};
 use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled};
 use @vesper/ast::{EXPLICIT_PASS_BASE};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
@@ -79,6 +79,7 @@ copy struct Binding {
     name: u32,
     ty: u32,
     pass: u8,
+    projected_param: u64,
     // The pattern of an open binding (a literal-initialized `let` or a
     // `for` over a literal range, typed from its uses as in
     // src/integer_widths/literal_typing.rs), or NONE64.
@@ -97,6 +98,7 @@ const LITERAL_PROBE_ROUNDS: u64 = 4;
 const LITERAL_RESERVE: u64 = 1024;
 // `fill(start, end, value)`, Rust's `FillRange`; `copy_within` takes as many.
 const SEQ_FILL_RANGE_ARGS: u64 = 3;
+const REPLACE_VALUE_ARG: u64 = 1;
 
 copy struct ConstantTypeFault {
     start: u64,
@@ -131,6 +133,21 @@ copy struct OrPatternFault {
     start: u64,
     end: u64,
     limit: bool
+}
+
+enum ProjectionError: _ {
+    Outside = 0,
+    ReadOnly = 1,
+    Moving = 2,
+    PlaceRequired = 3,
+    Overlapping = 4,
+    InvalidPath = 5,
+    DuplicatePath = 6
+}
+
+copy struct ProjectionFault {
+    span: Ex,
+    kind: u8
 }
 
 struct Tc {
@@ -172,6 +189,10 @@ struct Tc {
     unary_fault: Option[UnaryFault],
     or_pattern_fault: Option[OrPatternFault],
     receiver_mode_fault: Option[Ex],
+    callable_fault: Option[Ex],
+    projection_fault: Option[ProjectionFault],
+    projection_child: u64,
+    projected_methods: ChunkSeq[bool],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
     // The trait frontend (traits.ves): its tables, the function being
@@ -251,6 +272,10 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         unary_fault: Option::None,
         or_pattern_fault: Option::None,
         receiver_mode_fault: Option::None,
+        callable_fault: Option::None,
+        projection_fault: Option::None,
+        projection_child: NONE64,
+        projected_methods: ChunkSeq::new[bool](),
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -317,7 +342,13 @@ fn match_bindings_agree(in tc: Tc, base: u64, in first: ChunkSeq[Binding]) -> bo
 }
 
 fn bind_var(inout tc: Tc, name: u32, ty: u32) {
-    tc.env.push(Binding { name: name, ty: ty, pass: TyPass::Sink, open: NONE64 });
+    tc.env.push(Binding {
+        name: name,
+        ty: ty,
+        pass: TyPass::Sink,
+        projected_param: NONE64,
+        open: NONE64
+    });
 }
 
 // The open pattern of the binding `name` reads, or NONE64.
@@ -348,8 +379,16 @@ fn open_last(inout tc: Tc, pid: u64) {
     let top = wrapping_sub(tc.env.len(), 1);
     match tc.env.try_get(top) {
         Option::Some(b) => {
-            let _ = tc.env
-                .try_set(top, Binding { name: b.name, ty: b.ty, pass: b.pass, open: pid });
+            let _ = tc.env.try_set(
+                top,
+                Binding {
+                    name: b.name,
+                    ty: b.ty,
+                    pass: b.pass,
+                    projected_param: b.projected_param,
+                    open: pid
+                }
+            );
             tc.lit_open.push(pid);
         },
         Option::None => {},
@@ -1290,6 +1329,9 @@ fn observe_region_call(inout tc: Tc, row_id: u32, resolved: bool) {
 }
 
 fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
+    let ordinary_signature = !tc.region_active && tc.types.kind(expected) == TyKind::Fn;
+    let signature = tc.types.node(expected);
+    let mut signature_fault = ordinary_signature && e.n != w(signature.n);
     let outer_closure = tc.region_closure;
     let outer_region_in_body = tc.region_in_closure_body;
     let outer_observed = tc.region_observed;
@@ -1302,21 +1344,48 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let mut passes = ChunkSeq::new[u8]();
     for i in 0..e.n {
         let pm = a.param(wrapping_add(e.b, i));
-        let ty = if pm.ty == 0
+        let annotation = region_annotation(inout tc, pm.ty);
+        let ty = if tc.types.kind(annotation) == TyKind::Infer
             && tc.types.kind(expected) == TyKind::Fn
             && i < tc.types.arity(expected)
         {
             tc.types.arg(expected, i)
         } else {
-            region_annotation(inout tc, pm.ty)
+            annotation
         };
         params.push(ty);
         passes.push(pm.pass);
-        tc.env.push(Binding { name: pm.name, ty: ty, pass: pm.pass, open: NONE64 });
+        if ordinary_signature && i < w(signature.n) {
+            let param = tc.types.arg(expected, i);
+            signature_fault = signature_fault
+                || pm.pass != tc.types.param_pass(expected, i)
+                || !compatible(in tc.types, tc.world.k, ty, param);
+        }
+        tc.env.push(Binding {
+            name: pm.name,
+            ty: ty,
+            pass: pm.pass,
+            projected_param: NONE64,
+            open: NONE64
+        });
     }
     let result = region_annotation(inout tc, n32(a.x(e.x)));
-    tc.ret_ty = result;
-    let body = check_owned_expr(inout tc, in a, e.c, result);
+    let goal = if ordinary_signature && tc.types.kind(result) == TyKind::Infer {
+        signature.r
+    } else {
+        result
+    };
+    tc.ret_ty = goal;
+    let mut body = check_owned_expr(inout tc, in a, e.c, goal);
+    if ordinary_signature {
+        body = contextual_callable_type(inout tc, in a, e.c, goal, body);
+        signature_fault = signature_fault
+            || !compatible(in tc.types, tc.world.k, signature.r, result)
+            || !compatible(in tc.types, tc.world.k, signature.r, body);
+        if signature_fault {
+            note_callable_fault(inout tc, e);
+        }
+    }
     let result = if tc.types.kind(result) == TyKind::Infer {
         default_type(inout tc.types, body)
     } else {
@@ -1853,16 +1922,41 @@ fn check_sugar_call_access(
 // function type still specifies the actual row and parameter passes.
 // A call of a local function value: the callee reads as the function and
 // the call has its signature's result (`apply` of a value callee).
+fn note_callable_fault(inout tc: Tc, site: Ex) {
+    if tc.callable_fault.is_none() {
+        tc.callable_fault = Option::Some(site);
+    }
+}
+
 fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
     let signature = tc.types.node(callable);
+    let indexed = a.ex(e.a).kind == X_INDEX;
+    if indexed {
+        observe_region_call(inout tc, signature.r2, true);
+        check_region_call_row(inout tc, signature.r2, e);
+        if e.n != w(signature.n) {
+            note_callable_fault(inout tc, e);
+        }
+    }
     let _ct = check_expr(inout tc, in a, e.a, callable);
     for i in 0..e.n {
+        let arg = call_arg_expr(in a, e, i);
         let want = if i < w(signature.n) {
             tc.types.arg(callable, i)
         } else {
             tc.infer_ty
         };
-        let _actual = check_expr(inout tc, in a, call_arg_expr(in a, e, i), want);
+        let mut actual = check_expr(inout tc, in a, arg, want);
+        if i < w(signature.n) {
+            if indexed {
+                actual = contextual_callable_type(inout tc, in a, arg, want, actual);
+                if !compatible(in tc.types, tc.world.k, want, actual) {
+                    note_callable_fault(inout tc, a.ex(arg));
+                }
+            }
+            let pass = tc.types.param_pass(callable, i);
+            check_projected_value_argument(inout tc, in a, arg, pass, actual);
+        }
     }
     record_span(inout tc, e.s0, e.s1, signature.r);
     signature.r
@@ -1885,7 +1979,11 @@ fn check_sugar_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, ce: Ex)
         } else {
             tc.infer_ty
         };
-        let _actual = check_expr(inout tc, in a, arg, want);
+        let actual = check_expr(inout tc, in a, arg, want);
+        if i < w(signature.n) {
+            let pass = tc.types.param_pass(callable, i);
+            check_projected_value_argument(inout tc, in a, arg, pass, actual);
+        }
     }
     record_span(inout tc, ce.s0, ce.s1, callable);
     record_span(inout tc, e.s0, e.s1, signature.r);
@@ -2023,24 +2121,444 @@ fn sequence_place(in a: Ast, id: u64, indexed: bool, inout fields: ChunkSeq[u32]
     }
 }
 
-fn sequence_place_overlaps(in a: Ast, id: u64, root: u32, in fields: ChunkSeq[u32]) -> bool {
-    let mut other = ChunkSeq::new[u32]();
-    if sequence_place(in a, id, true, inout other) != root {
-        return false;
-    }
-    let count = if fields.len() < other.len() {
+fn sequence_paths_overlap(
+    in a: Ast,
+    in fields: ChunkSeq[u32],
+    in other: ChunkSeq[u32],
+    suffix: PathR
+) -> bool {
+    let other_len = wrapping_add(other.len(), suffix.n);
+    let count = if fields.len() < other_len {
         fields.len()
     } else {
-        other.len()
+        other_len
     };
     for i in 0..count {
         let left = wrapping_sub(wrapping_sub(fields.len(), 1), i);
-        let right = wrapping_sub(wrapping_sub(other.len(), 1), i);
-        if u32_at(in fields, left) != u32_at(in other, right) {
+        let field = if i < other.len() {
+            u32_at(in other, wrapping_sub(wrapping_sub(other.len(), 1), i))
+        } else {
+            a.psym(wrapping_add(suffix.a, wrapping_sub(i, other.len())))
+        };
+        if u32_at(in fields, left) != field {
             return false;
         }
     }
     true
+}
+
+fn sequence_view_overlaps(
+    in a: Ast,
+    id: u64,
+    param: Pm,
+    shared_arg: bool,
+    root: u32,
+    in fields: ChunkSeq[u32]
+) -> bool {
+    let mut other = ChunkSeq::new[u32]();
+    if sequence_place(in a, id, true, inout other) != root {
+        return false;
+    }
+    if param.proj_count == 0 {
+        return (param.pass != TyPass::In || !shared_arg)
+            && sequence_paths_overlap(in a, in fields, in other, PathR { a: 0, n: 0 });
+    }
+    for i in 0..param.proj_count {
+        let branch = wrapping_add(param.proj_start, i);
+        let suffix = a.path(a.proj(branch));
+        if a.projection_pass(branch, param.pass) != TyPass::In
+            && sequence_paths_overlap(in a, in fields, in other, suffix)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The first lexical binding named root determines whether it is a
+// projected parameter, even underneath a shadowing local declaration.
+fn projection_param(in tc: Tc, root: u32) -> u64 {
+    let mut i = tc.env.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        if let Option::Some(binding) = tc.env.try_get(i) {
+            if binding.name == root {
+                return binding.projected_param;
+            }
+        }
+    }
+    NONE64
+}
+
+fn projection_fault(inout tc: Tc, span: Ex, kind: u8) {
+    if tc.projection_fault.is_none() {
+        tc.projection_fault = Option::Some(ProjectionFault { span: span, kind: kind });
+    }
+}
+
+fn projection_fields(in a: Ast, id: u64) -> (u32, ChunkSeq[u32]) {
+    let mut reverse = ChunkSeq::new[u32]();
+    let root = sequence_place(in a, id, true, inout reverse);
+    let mut forward = ChunkSeq::with_capacity[u32](reverse.len());
+    for i in 0..reverse.len() {
+        forward.push(u32_at(in reverse, wrapping_sub(wrapping_sub(reverse.len(), 1), i)));
+    }
+    (root, forward)
+}
+
+fn projection_path_prefix(in a: Ast, first: PathR, second: PathR) -> bool {
+    if first.n > second.n {
+        return false;
+    }
+    for i in 0..first.n {
+        if a.psym(wrapping_add(first.a, i)) != a.psym(wrapping_add(second.a, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_projection_declaration(inout tc: Tc, in a: Ast, pm: Pm, ty: u32, body: Ex) {
+    for i in 0..pm.proj_count {
+        let path = a.path(a.proj(wrapping_add(pm.proj_start, i)));
+        let mut current = ty;
+        for j in 0..path.n {
+            let field = a.psym(wrapping_add(path.a, j));
+            current = field_step(
+                inout tc.types,
+                inout tc.names,
+                in tc.world,
+                current,
+                field,
+                false
+            );
+            if current == NONE32 {
+                projection_fault(inout tc, body, ProjectionError::InvalidPath);
+                return;
+            }
+        }
+        for j in 0..i {
+            let previous = a.path(a.proj(wrapping_add(pm.proj_start, j)));
+            if projection_path_prefix(in a, path, previous)
+                || projection_path_prefix(in a, previous, path)
+            {
+                projection_fault(inout tc, body, ProjectionError::DuplicatePath);
+                return;
+            }
+        }
+    }
+}
+
+fn projection_permission(
+    in tc: Tc,
+    in a: Ast,
+    root: u32,
+    in fields: ChunkSeq[u32],
+    fallback: u8
+) -> Option[u8] {
+    let pi = projection_param(in tc, root);
+    if pi == NONE64 {
+        return Option::Some(fallback);
+    }
+    let pm = a.param(pi);
+    if pm.proj_count == 0 {
+        return Option::Some(fallback);
+    }
+    for i in 0..pm.proj_count {
+        let branch = wrapping_add(pm.proj_start, i);
+        let declared = a.path(a.proj(branch));
+        if declared.n > fields.len() {
+            continue;
+        }
+        let mut prefix = true;
+        for j in 0..declared.n {
+            if a.psym(wrapping_add(declared.a, j)) != u32_at(in fields, j) {
+                prefix = false;
+                break;
+            }
+        }
+        if prefix {
+            return Option::Some(a.projection_pass(branch, pm.pass));
+        }
+    }
+    Option::None
+}
+
+fn check_projection_fields(
+    inout tc: Tc,
+    in a: Ast,
+    root: u32,
+    in fields: ChunkSeq[u32],
+    pass: u8,
+    span: Ex
+) {
+    match projection_permission(in tc, in a, root, in fields, TyPass::Sink) {
+        Option::Some(permission) => {
+            if pass == TyPass::Sink && permission != TyPass::Sink {
+                projection_fault(inout tc, span, ProjectionError::Moving);
+            } else if pass == TyPass::Inout && permission == TyPass::In {
+                projection_fault(inout tc, span, ProjectionError::ReadOnly);
+            }
+        },
+        Option::None => projection_fault(inout tc, span, ProjectionError::Outside),
+    }
+}
+
+fn check_projection_access(inout tc: Tc, in a: Ast, id: u64, pass: u8) {
+    if a.projs.len() == 0 || tc.projection_fault.is_some() || id == tc.projection_child {
+        return;
+    }
+    let (root, fields) = projection_fields(in a, id);
+    if root != NONE32 {
+        check_projection_fields(inout tc, in a, root, in fields, pass, a.ex(id));
+    }
+}
+
+// Builtin method modes are available after the typed spans have been installed.
+fn record_projected_method(inout tc: Tc, in a: Ast, id: u64, callee: Ex) {
+    if tc.projected_methods.len() == 0 || tc.projection_fault.is_some() || tc.lit_probe {
+        return;
+    }
+    let (root, fields) = projection_fields(in a, callee.a);
+    if root == NONE32 {
+        return;
+    }
+    match projection_permission(in tc, in a, root, in fields, TyPass::Sink) {
+        Option::Some(cap) => {
+            if cap == TyPass::In {
+                let marked = tc.projected_methods.try_set(id, true);
+            }
+        },
+        Option::None => projection_fault(inout tc, a.ex(callee.a), ProjectionError::Outside),
+    }
+}
+
+fn validate_projected_methods(
+    inout context: Ctx,
+    in a: Ast,
+    in methods: ChunkSeq[bool],
+    inout output: ChunkSeq[u8]
+) {
+    for i in 0..methods.len() {
+        if methods.try_get(i).unwrap_or(false) {
+            let call = a.ex(i);
+            let callee = a.ex(call.a);
+            let name = n32(callee.b);
+            let seq = resolve_seq_call(inout context, in a, call, callee, false);
+            let pass = if seq.matched && seq.has_receiver {
+                if context.names.spells(name, in "try_get_mut".as_bytes())
+                    || context.names.spells(name, in "as_slice_mut".as_bytes())
+                {
+                    TyPass::Inout
+                } else {
+                    seq.receiver_pass
+                }
+            } else {
+                let tiled = resolve_tiled(inout context, in a, call, name, callee.a);
+                if tiled.matched {
+                    tiled.receiver_pass
+                } else {
+                    TyPass::In
+                }
+            };
+            if pass != TyPass::In {
+                output.extend(in "E0307 cannot mutate a shared projected field at ".as_bytes());
+                let base = a.ex(callee.a);
+                push_decimal(inout output, base.s0);
+                output.extend(in "..".as_bytes());
+                push_decimal(inout output, base.s1);
+                output.extend(in "\n".as_bytes());
+            }
+        }
+    }
+}
+
+// The prefix of a larger place is read for its type, not borrowed as a whole.
+fn check_projection_prefix(inout tc: Tc, in a: Ast, id: u64, expected: u32) -> u32 {
+    if a.projs.len() == 0 {
+        return check_expr(inout tc, in a, id, expected);
+    }
+    let outer = tc.projection_child;
+    tc.projection_child = id;
+    let result = check_expr(inout tc, in a, id, expected);
+    tc.projection_child = outer;
+    result
+}
+
+copy struct ProjectionLoan {
+    root: u32,
+    start: u64,
+    count: u64,
+    pass: u8,
+    copied: bool
+}
+
+fn projection_loan_overlap(
+    in left: ProjectionLoan,
+    in right: ProjectionLoan,
+    in fields: ChunkSeq[u32]
+) -> bool {
+    if left.root != right.root
+        || (left.pass == TyPass::In && right.pass == TyPass::In)
+        || left.copied
+        || right.copied
+    {
+        return false;
+    }
+    let length = if left.count < right.count {
+        left.count
+    } else {
+        right.count
+    };
+    for i in 0..length {
+        if u32_at(in fields, wrapping_add(left.start, i))
+            != u32_at(in fields, wrapping_add(right.start, i))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// A sink argument needs ownership only when its actual type cannot be copied.
+fn projected_argument_pass(inout tc: Tc, in a: Ast, pass: u8, ty: u32) -> u8 {
+    if pass != TyPass::Sink || ty == NONE32 || tc.types.kind(ty) == TyKind::Infer {
+        return pass;
+    }
+    let mut bounds = bounds_new();
+    for i in 0..tc.sugar_generic_count {
+        let generic = a.generic(wrapping_add(tc.sugar_generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
+    if mode_of(inout tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Copy {
+        TyPass::In
+    } else {
+        pass
+    }
+}
+
+fn check_projected_value_argument(inout tc: Tc, in a: Ast, id: u64, pass: u8, ty: u32) {
+    if a.projs.len() != 0 && tc.projection_fault.is_none() {
+        let access = projected_argument_pass(inout tc, in a, pass, ty);
+        check_projection_access(inout tc, in a, id, access);
+    }
+}
+
+fn check_projected_call(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    receiver: u64,
+    receiver_ty: u32,
+    call: Ex,
+    in arg_types: ChunkSeq[u32]
+) {
+    if a.projs.len() == 0 || tc.projection_fault.is_some() {
+        return;
+    }
+    let offset: u64 = if receiver == NONE64 { 0 } else { 1 };
+    let supplied = wrapping_add(call.n, offset);
+    let count = if supplied < f.param_count {
+        supplied
+    } else {
+        f.param_count
+    };
+    let mut split = false;
+    for i in 0..count {
+        let p = a.param(wrapping_add(f.param_start, i));
+        split = split || p.proj_count != 0;
+    }
+    let mut loans = ChunkSeq::new[ProjectionLoan]();
+    let mut paths = ChunkSeq::new[u32]();
+    for i in 0..count {
+        let id = if i < offset {
+            receiver
+        } else {
+            call_arg_expr(in a, call, wrapping_sub(i, offset))
+        };
+        let pm = a.param(wrapping_add(f.param_start, i));
+        let (root, base) = projection_fields(in a, id);
+        let span = a.ex(id);
+        if root == NONE32 {
+            if pm.proj_count != 0 {
+                projection_fault(inout tc, span, ProjectionError::PlaceRequired);
+            }
+            continue;
+        }
+        let width = if pm.proj_count == 0 { 1 } else { pm.proj_count };
+        let actual = if i < offset {
+            receiver_ty
+        } else {
+            u32_at(in arg_types, wrapping_sub(i, offset))
+        };
+        let ty = if tc.types.kind(actual) == TyKind::Infer {
+            pm.ty
+        } else {
+            actual
+        };
+        let type_name = tc.types.name(ty);
+        let copied = pm.proj_count == 0
+            && pm.pass != TyPass::Inout
+            && (tc.world.k.is_integer(type_name) || ty == tc.bool_ty || is_float_type(in tc, ty));
+        let whole_pass = projected_argument_pass(inout tc, in a, pm.pass, ty);
+        for j in 0..width {
+            let mut fields = copy_seq[u32](in base);
+            let pass = if pm.proj_count == 0 {
+                whole_pass
+            } else {
+                let branch = wrapping_add(pm.proj_start, j);
+                let path = a.path(a.proj(branch));
+                let mode = a.projection_pass(branch, pm.pass);
+                let mut leaf = ty;
+                for k in 0..path.n {
+                    let field = a.psym(wrapping_add(path.a, k));
+                    fields.push(field);
+                    if mode == TyPass::Sink && leaf != NONE32 {
+                        leaf = field_step(
+                            inout tc.types,
+                            inout tc.names,
+                            in tc.world,
+                            leaf,
+                            field,
+                            false
+                        );
+                    }
+                }
+                projected_argument_pass(inout tc, in a, mode, leaf)
+            };
+            check_projection_fields(inout tc, in a, root, in fields, pass, span);
+            if !split {
+                continue;
+            }
+            let start = paths.len();
+            paths.extend(in fields.as_slice());
+            let loan = ProjectionLoan {
+                root: root,
+                start: start,
+                count: fields.len(),
+                pass: pass,
+                copied: copied
+            };
+            for k in 0..loans.len() {
+                if let Option::Some(previous) = loans.try_get(k) {
+                    if projection_loan_overlap(in loan, in previous, in paths) {
+                        projection_fault(inout tc, span, ProjectionError::Overlapping);
+                    }
+                }
+            }
+            loans.push(loan);
+        }
+    }
+}
+
+fn check_projected_argument(inout tc: Tc, in a: Ast, id: u64, expected: u32, param: Pm) -> u32 {
+    if param.proj_count == 0 {
+        check_expr(inout tc, in a, id, expected)
+    } else {
+        check_projection_prefix(inout tc, in a, id, expected)
+    }
 }
 
 fn is_sequence_view(in tc: Tc, wanted: u32, actual: u32) -> bool {
@@ -2081,15 +2599,27 @@ fn check_sequence_view(
     } else {
         let offset: u64 = if receiver == NONE64 { 0 } else { 1 };
         let mut overlap = receiver != NONE64
-            && a.param(f.param_start).pass != TyPass::In
-            && sequence_place_overlaps(in a, receiver, root, in fields);
+            && f.param_count != 0
+            && sequence_view_overlaps(
+                in a,
+                receiver,
+                a.param(f.param_start),
+                true,
+                root,
+                in fields
+            );
         for i in 0..e.n {
             let index = wrapping_add(i, offset);
             if i != ai && index < f.param_count {
                 let other = a.param(wrapping_add(f.param_start, index));
-                if (other.pass != TyPass::In || !call_arg_is_shared(in a, e, i))
-                    && sequence_place_overlaps(in a, call_arg_expr(in a, e, i), root, in fields)
-                {
+                if sequence_view_overlaps(
+                    in a,
+                    call_arg_expr(in a, e, i),
+                    other,
+                    call_arg_is_shared(in a, e, i),
+                    root,
+                    in fields
+                ) {
                     overlap = true;
                     break;
                 }
@@ -2156,6 +2686,8 @@ fn check_fn_call(
         e,
         ce
     );
+    let check_projections = a.projs.len() != 0;
+    let mut arg_types = ChunkSeq::new[u32]();
     if f.generic_count == 0 {
         check_sugar_call_row(inout tc, e, f.effects);
         let p_off: u64 = if receiver_ty != NONE32 { 1 } else { 0 };
@@ -2164,7 +2696,10 @@ fn check_fn_call(
             let pi = wrapping_add(ai, p_off);
             if pi < f.param_count {
                 let pm = a.param(wrapping_add(f.param_start, pi));
-                let at = check_expr(inout tc, in a, av, pm.ty);
+                let at = check_projected_argument(inout tc, in a, av, pm.ty, pm);
+                if check_projections {
+                    arg_types.push(at);
+                }
                 check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, pm.ty, at);
                 check_region_call_argument(inout tc, pm.ty, at, a.ex(av));
                 constrain_literals(inout tc, in a, av, pm.ty);
@@ -2172,6 +2707,7 @@ fn check_fn_call(
                 let _at = check_expr(inout tc, in a, av, tc.infer_ty);
             }
         }
+        check_projected_call(inout tc, in a, f, receiver, receiver_ty, e, in arg_types);
         record_span(inout tc, ce.s0, ce.s1, f.result);
         record_span(inout tc, e.s0, e.s1, f.result);
         return f.result;
@@ -2214,7 +2750,10 @@ fn check_fn_call(
             match a.pms.try_get(wrapping_add(f.param_start, pi)) {
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
-                    let at = check_expr(inout tc, in a, av, pt);
+                    let at = check_projected_argument(inout tc, in a, av, pt, pm);
+                    if check_projections {
+                        arg_types.push(at);
+                    }
                     if f.generic_count > 0 && e.m == 0 {
                         let inferred = if is_sequence_view(in tc, pt, at) {
                             let name = tc.world.k.slice;
@@ -2238,6 +2777,7 @@ fn check_fn_call(
             let _at = check_expr(inout tc, in a, av, pt);
         }
     }
+    check_projected_call(inout tc, in a, f, receiver, receiver_ty, e, in arg_types);
     if f.generic_count > 0 {
         let v0 = tc.pairs.len();
         let mut vn: u64 = 0;
@@ -2451,6 +2991,18 @@ fn constrain_literals(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
     {
         retype_span(inout tc, e.s0, e.s1, target);
     }
+}
+
+// Callable type checks interpret compound literals after their component
+// types take the signature's context.
+fn contextual_callable_type(inout tc: Tc, in a: Ast, id: u64, target: u32, actual: u32) -> u32 {
+    if tc.types.kind(target) != TyKind::Tuple {
+        return actual;
+    }
+    constrain_literals(inout tc, in a, id, target);
+    let expr = a.ex(id);
+    let settled = span_ty(in tc, expr.s0, expr.s1);
+    if settled == NONE32 { actual } else { settled }
 }
 
 // Whether each branch of the block, `if` or `match` `e` (its tail, both
@@ -3097,6 +3649,15 @@ fn total_named_builtin(in tc: Tc, name: u32, conv: u32, argc: u64) -> bool {
 fn check_owned_expr(inout tc: Tc, in a: Ast, id: u64, expected: u32) -> u32 {
     let ty = check_expr(inout tc, in a, id, expected);
     check_value_place(inout tc, in a, id, ty, true);
+    if a.projs.len() != 0 && tc.projection_fault.is_none() && id != NONE64 {
+        let expr = a.ex(id);
+        if (expr.kind == X_NAME || expr.kind == X_FIELD || expr.kind == X_INDEX)
+            && mode_of(inout tc.types, in tc.names, in tc.world, ty, in bounds_new())
+                != TyMode::Copy
+        {
+            check_projection_access(inout tc, in a, id, TyPass::Sink);
+        }
+    }
     ty
 }
 
@@ -3277,6 +3838,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         Option::Some(v) => v,
         Option::None => return tc.unit_ty,
     };
+    if e.kind == X_NAME || e.kind == X_FIELD || e.kind == X_INDEX {
+        check_projection_access(inout tc, in a, eid, TyPass::In);
+    }
     let ty = if e.kind == X_LITERAL {
         if e.a == Lit::Bool {
             tc.bool_ty
@@ -3361,7 +3925,11 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                 let bare_ctor = a.ex(sub).kind == X_NAME
                     && tc.types.kind(et) == TyKind::Named
                     && tc.types.arity(et) > 0;
-                if float || tc.types.kind(et) == TyKind::Tuple || bare_ctor {
+                if float
+                    || tc.types.kind(et) == TyKind::Tuple
+                    || tc.types.kind(et) == TyKind::Fn
+                    || bare_ctor
+                {
                     et
                 } else {
                     tc.infer_ty
@@ -3409,11 +3977,11 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         if e.c != 0 && tc.receiver_mode_fault.is_none() {
             tc.receiver_mode_fault = Option::Some(e);
         }
-        let bt = check_expr(inout tc, in a, e.a, tc.infer_ty);
+        let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
         let ft = field_step(inout tc.types, inout tc.names, in tc.world, bt, n32(e.b), false);
         if ft == NONE32 { expected } else { ft }
     } else if e.kind == X_INDEX {
-        let bt = check_expr(inout tc, in a, e.a, tc.infer_ty);
+        let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
         // A sequence or slice element index is a `u64` (`seq_index`).
         let seq_base = tc.types.kind(bt) == TyKind::Named
             && (tc.types.name(bt) == tc.world.k.chunk_seq || tc.types.name(bt) == tc.world.k.slice);
@@ -3521,6 +4089,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             }
         }
     } else if e.kind == X_ASSIGN && assigns_open(in tc, in a, e) {
+        check_projection_access(inout tc, in a, e.b, TyPass::Inout);
         // In a probe run, a value assigned to an open binding is one of its
         // uses, typed from its own operands (`literal_assignment`).
         let pid = match a.exs.try_get(e.b) {
@@ -3532,6 +4101,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         note_lit_use(inout tc, pid, rt);
         tc.unit_ty
     } else if e.kind == X_ASSIGN {
+        check_projection_access(inout tc, in a, e.b, TyPass::Inout);
         let op = n32(e.a);
         let lt = check_expr(inout tc, in a, e.b, tc.infer_ty);
         let rhs_exp = if tc.names.has_prefix(op, in "[]".as_bytes()) {
@@ -3957,7 +4527,14 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         tc.never_ty
     } else if e.kind == X_RETURN {
         if e.a != NONE64 {
-            let _vt = check_owned_expr(inout tc, in a, e.a, tc.ret_ty);
+            let vt = check_owned_expr(inout tc, in a, e.a, tc.ret_ty);
+            if tc.region_closure && !tc.region_active {
+                let goal = tc.ret_ty;
+                let result = contextual_callable_type(inout tc, in a, e.a, goal, vt);
+                if !compatible(in tc.types, tc.world.k, goal, result) {
+                    note_callable_fault(inout tc, e);
+                }
+            }
             // `return_expr`: the value's literals take the result type.
             if tc.types.kind(tc.ret_ty) != TyKind::Infer {
                 constrain_literals(inout tc, in a, e.a, tc.ret_ty);
@@ -3966,7 +4543,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         tc.never_ty
     } else if e.kind == X_CONTINUE {
         tc.never_ty
-    } else if e.kind == X_CLOSURE && tc.region_active {
+    } else if e.kind == X_CLOSURE && (tc.region_active || tc.types.kind(expected) == TyKind::Fn) {
         type_region_closure(inout tc, in a, e, expected)
     } else if e.kind == X_HANDLE {
         match a.hds.try_get(e.a) {
@@ -4222,6 +4799,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 let av0 = call_arg_expr(in a, e, 0);
                                 arg0_ty = check_expr(inout tc, in a, av0, at1);
                             } else {
+                                let finish = is_op(in tc, cname, in "ChunkSeq::finish");
+                                let replace = is_op(in tc, cname, in "replace");
                                 for ai in 0..e.n {
                                     let av = call_arg_expr(in a, e, ai);
                                     let mut pt = tc.infer_ty;
@@ -4263,7 +4842,21 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                             pt = substitute(inout tc.types, f.ty, in vars);
                                         }
                                     }
-                                    let at = check_expr(inout tc, in a, av, pt);
+                                    let raw_pass = a.x(wrapping_add(
+                                        e.b,
+                                        wrapping_mul(ai, CALL_ARG_STRIDE)
+                                    ));
+                                    if raw_pass == widen_u64(TyPass::Inout) {
+                                        check_projection_access(inout tc, in a, av, TyPass::Inout);
+                                    }
+                                    let consumes = adt != NONE32
+                                        || (finish && ai == 0)
+                                        || (replace && ai == REPLACE_VALUE_ARG);
+                                    let at = if consumes {
+                                        check_owned_expr(inout tc, in a, av, pt)
+                                    } else {
+                                        check_expr(inout tc, in a, av, pt)
+                                    };
                                     if ai == 0 {
                                         arg0_ty = at;
                                     }
@@ -4361,7 +4954,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                         },
                         Option::None => {},
                     }
-                    let bt = check_expr(inout tc, in a, ce.a, tc.infer_ty);
+                    let bt = check_projection_prefix(inout tc, in a, ce.a, tc.infer_ty);
                     let mname = n32(ce.b);
                     let tname = tc.types.name(bt);
                     if e.n == 0
@@ -4387,6 +4980,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             return check_fn_call(inout tc, in a, f, bt, e, ce, expected);
                         },
                         Option::None => {
+                            record_projected_method(inout tc, in a, eid, ce);
                             if tc.tr.active {
                                 match trait_call(
                                     inout tc,
@@ -4421,6 +5015,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 && array_element(in tc, bt) != NONE32
                             {
                                 check_receiver_mode(inout tc, ce, TyPass::Inout);
+                                check_projection_access(inout tc, in a, ce.a, TyPass::Inout);
                                 return check_array_set(
                                     inout tc,
                                     in a,
@@ -4551,13 +5146,18 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             return rty;
                         },
                     }
-                } else if sugar_applies(inout tc, e) {
+                } else if ce.kind == X_INDEX || sugar_applies(inout tc, e) {
                     let callable = check_expr(inout tc, in a, e.a, tc.infer_ty);
                     if tc.types.kind(callable) == TyKind::Fn {
-                        certify_sugar_call(inout tc, eid);
-                        return check_sugar_value_call(inout tc, in a, callable, e, ce);
+                        if sugar_applies(inout tc, e) {
+                            certify_sugar_call(inout tc, eid);
+                            return check_sugar_value_call(inout tc, in a, callable, e, ce);
+                        }
+                        return check_value_call(inout tc, in a, callable, e);
                     }
-                    note_sugar_violation(inout tc, POLICY_BAD_METADATA);
+                    if sugar_applies(inout tc, e) {
+                        note_sugar_violation(inout tc, POLICY_BAD_METADATA);
+                    }
                 }
             },
             Option::None => {},
@@ -4783,7 +5383,14 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
         match a.pms.try_get(wrapping_add(f.param_start, pi)) {
             Option::Some(pm) => {
                 let ty = region_annotation(inout tc, pm.ty);
-                tc.env.push(Binding { name: pm.name, ty: ty, pass: pm.pass, open: NONE64 });
+                check_projection_declaration(inout tc, in a, pm, ty, a.ex(f.body));
+                tc.env.push(Binding {
+                    name: pm.name,
+                    ty: ty,
+                    pass: pm.pass,
+                    projected_param: wrapping_add(f.param_start, pi),
+                    open: NONE64
+                });
             },
             Option::None => {},
         }
@@ -4849,6 +5456,8 @@ fn check_fn_with_literal_typing(
     let unary_fault = tc.unary_fault;
     let or_pattern_fault = tc.or_pattern_fault;
     let receiver_mode_fault = tc.receiver_mode_fault;
+    let callable_fault = tc.callable_fault;
+    let projection_fault = tc.projection_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -4874,6 +5483,8 @@ fn check_fn_with_literal_typing(
         tc.unary_fault = unary_fault;
         tc.or_pattern_fault = or_pattern_fault;
         tc.receiver_mode_fault = receiver_mode_fault;
+        tc.callable_fault = callable_fault;
+        tc.projection_fault = projection_fault;
         check_fn_body(inout tc, in a, f);
         if !settle_lit_hints(inout tc) {
             break;
@@ -4892,6 +5503,8 @@ fn check_fn_with_literal_typing(
     tc.unary_fault = unary_fault;
     tc.or_pattern_fault = or_pattern_fault;
     tc.receiver_mode_fault = receiver_mode_fault;
+    tc.callable_fault = callable_fault;
+    tc.projection_fault = projection_fault;
     check_fn_body(inout tc, in a, f);
     tc.lit_hints.clear();
 }
@@ -4939,6 +5552,10 @@ fn dummy_tc(k: Known) -> Tc {
         unary_fault: Option::None,
         or_pattern_fault: Option::None,
         receiver_mode_fault: Option::None,
+        callable_fault: Option::None,
+        projection_fault: Option::None,
+        projection_child: NONE64,
+        projected_methods: ChunkSeq::new[bool](),
         sugar_generic_start: 0,
         sugar_generic_count: 0,
         tr: trait_info_new(false),
@@ -5007,6 +5624,10 @@ fn rebuild_tc(
         unary_fault: tc_unary_fault,
         or_pattern_fault: tc_or_pattern_fault,
         receiver_mode_fault: tc_receiver_mode_fault,
+        callable_fault: tc_callable_fault,
+        projection_fault: tc_projection_fault,
+        projection_child: tc_projection_child,
+        projected_methods: tc_projected_methods,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -5118,6 +5739,10 @@ fn rebuild_tc(
         unary_fault: tc_unary_fault,
         or_pattern_fault: tc_or_pattern_fault,
         receiver_mode_fault: tc_receiver_mode_fault,
+        callable_fault: tc_callable_fault,
+        projection_fault: tc_projection_fault,
+        projection_child: tc_projection_child,
+        projected_methods: tc_projected_methods,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
         tr: tc_tr,
@@ -5208,6 +5833,10 @@ pub fn typecheck_ast_traits(
 ) {
     check_handler_groups(in a, inout region_errors);
     let mut tc = tc_new(sink names, sink types, sink world, sink sugar);
+    if a.projs.len() != 0 {
+        // Keep the fixed bitmap in the permanent arena while calls are checked.
+        tc.projected_methods.resize(a.exs.len(), false);
+    }
     tc.tr = tr;
     tc.region_active = builtin_region(in a, in tc.names, tc.world.k.region);
     if tc.sugar.policies.regions.len() != 0 {
@@ -5273,6 +5902,8 @@ pub fn typecheck_ast_traits(
             || tc.unary_fault.is_some()
             || tc.or_pattern_fault.is_some()
             || tc.receiver_mode_fault.is_some()
+            || tc.callable_fault.is_some()
+            || tc.projection_fault.is_some()
         {
             // The diagnostic payload was allocated during this function.
             // Keep it until the error is rendered below.
@@ -5401,6 +6032,29 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.end);
         region_errors.push(10);
     }
+    validate_projected_methods(inout context, in a, in tc.projected_methods, inout region_errors);
+    if let Option::Some(fault) = tc.projection_fault {
+        let message = if fault.kind == ProjectionError::ReadOnly {
+            "E0307 cannot mutate a shared projected field at "
+        } else if fault.kind == ProjectionError::Moving {
+            "E0305 cannot move from a projected borrow at "
+        } else if fault.kind == ProjectionError::PlaceRequired {
+            "E0300 a projected parameter requires a place at "
+        } else if fault.kind == ProjectionError::Overlapping {
+            "E0301 overlapping projected argument loans at "
+        } else if fault.kind == ProjectionError::InvalidPath {
+            "E0300 invalid projected parameter field at "
+        } else if fault.kind == ProjectionError::DuplicatePath {
+            "E0301 overlapping projected parameter fields at "
+        } else {
+            "E0304 place is outside the declared parameter projections at "
+        };
+        region_errors.extend(in message.as_bytes());
+        push_decimal(inout region_errors, fault.span.s0);
+        region_errors.extend(in "..".as_bytes());
+        push_decimal(inout region_errors, fault.span.s1);
+        region_errors.extend(in "\n".as_bytes());
+    }
     if let Option::Some(fault) = tc.unary_fault {
         let message = if fault.require_bool {
             "E0200 prefix '!' requires a Boolean operand at "
@@ -5411,6 +6065,14 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.start);
         region_errors.extend(in "..".as_bytes());
         push_decimal(inout region_errors, fault.end);
+        region_errors.push(10);
+    }
+    if let Option::Some(fault) = tc.callable_fault {
+        region_errors
+            .extend(in "E0200 expression does not match the callable signature at ".as_bytes());
+        push_decimal(inout region_errors, fault.s0);
+        region_errors.extend(in "..".as_bytes());
+        push_decimal(inout region_errors, fault.s1);
         region_errors.push(10);
     }
     if let Option::Some(fault) = tc.receiver_mode_fault {

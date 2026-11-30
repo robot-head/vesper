@@ -271,6 +271,8 @@ fn reserved_kind(k: K) -> bool {
         k,
         K::Mod
             | K::In
+            | K::Inout
+            | K::Sink
             | K::Return
             | K::Match
             | K::If
@@ -286,16 +288,7 @@ fn reserved_kind(k: K) -> bool {
 fn contextual_kind(k: K) -> bool {
     matches!(
         k,
-        K::State
-            | K::Linear
-            | K::Copy
-            | K::Affine
-            | K::With
-            | K::Eff
-            | K::Effect
-            | K::Handle
-            | K::Sink
-            | K::Inout
+        K::State | K::Linear | K::Copy | K::Affine | K::With | K::Eff | K::Effect | K::Handle
     )
 }
 
@@ -573,7 +566,8 @@ fn parse_module_profile(
         && (source.contains('!') || source.contains("macro"))
     {
         let syntax = SyntaxNode::new_root(green.clone());
-        if let Err(error) = crate::macro_source::validate_surface(source, p.tokens, &syntax, macros)
+        if let Err(error) =
+            crate::macro_source::validate_surface(source, p.tokens, &syntax, &module.uses, macros)
         {
             p.diagnostics.push(Diagnostic::new(
                 "E0002",
@@ -737,7 +731,13 @@ impl<'a> Parser<'a> {
         }
     }
     fn bump(&mut self) -> String {
-        self.bump_token().to_owned()
+        let kind = self.kind();
+        let text = self.bump_token();
+        if kind == K::Lower {
+            lexer::lower_name(text).to_owned()
+        } else {
+            text.to_owned()
+        }
     }
     fn bump_token(&mut self) -> &'a str {
         self.trivia();
@@ -994,10 +994,8 @@ impl<'a> Parser<'a> {
     /// "Contextual keywords"). `eff` opens an effect row only after a
     /// signature (`Self::effects`) and as the `e: eff` row bound.
     ///
-    /// `effect`, `handle`, `sink` and `inout` are contextual too: `effect`
-    /// starts only an item, `handle` starts an expression only before an
-    /// effect (`Self::handle_starts`), and the pass modes are modes only
-    /// before an operand (`Self::pass_word_is_mode`).
+    /// `effect` and `handle` are contextual as well. `effect` starts an item
+    /// and `handle` starts a handler before its effect or label.
     fn at_contextual_name(&self) -> bool {
         contextual_kind(self.kind()) && !(self.at(K::Handle) && self.handle_starts())
     }
@@ -1012,55 +1010,6 @@ impl<'a> Parser<'a> {
                 (k == K::Lower || contextual_kind(k))
                     && matches!(self.nth(2), K::Colon | K::ColonColon)
             }
-        }
-    }
-    /// Whether the `sink` or `inout` at the cursor is a pass mode. In an
-    /// argument list it is a mode only before a token that starts an operand
-    /// and cannot continue a value named `sink`: `f(sink x)` sinks `x`, while
-    /// `f(sink)`, `f(sink.a)`, `f(sink(x))`, `f(sink[i])` and `f(sink - 1)`
-    /// use a value named `sink`; before a closure (`|` or `||`) it is a mode.
-    /// In a parameter list it is a mode before the
-    /// parameter's name (`sink x: T`), and a name before `:` (`sink: T`).
-    fn pass_word_is_mode(&self, params: bool) -> bool {
-        let next = self.nth(1);
-        if params {
-            return next == K::Lower || next == K::SelfKw || contextual_kind(next);
-        }
-        match next {
-            K::Lower => self.text(1) != "as",
-            K::Upper
-            | K::SelfKw
-            | K::At
-            | K::Int
-            | K::Float
-            | K::String
-            | K::Character
-            | K::Byte
-            | K::ByteString
-            | K::SuffixedInt
-            | K::SuffixedFloat
-            | K::True
-            | K::False
-            | K::LBrace
-            | K::Bang
-            | K::Tilde
-            // A closure (`sink |x| e`, `sink || e`): a value named `sink`
-            // is not or-ed (`(sink) | x` writes that).
-            | K::Pipe
-            | K::Or
-            | K::Match
-            | K::If
-            | K::State
-            | K::Linear
-            | K::Copy
-            | K::Affine
-            | K::With
-            | K::Eff
-            | K::Effect
-            | K::Handle
-            | K::Sink
-            | K::Inout => true,
-            _ => false,
         }
     }
     /// At the root of a qualified path: `self::`, `super::` or
@@ -1106,7 +1055,7 @@ impl<'a> Parser<'a> {
         {
             self.bump_token();
             path.push_str("::");
-            path.push_str(self.bump_token());
+            path.push_str(&self.bump());
         }
         path
     }
@@ -1136,24 +1085,14 @@ impl<'a> Parser<'a> {
     fn at_mode(&self, offset: usize) -> bool {
         matches!(self.nth(offset), K::Copy | K::Affine | K::Linear)
     }
-    /// A pass mode (`in`, `inout`, `sink`) in a function type, where one is
-    /// always a mode.
+    /// Read a pass marker, defaulting to shared access.
     fn pass(&mut self) -> (Pass, bool) {
-        self.pass_in(None)
-    }
-    /// A pass mode in a parameter (`Some(true)`) or argument (`Some(false)`)
-    /// list, where `inout` and `sink` may also be names
-    /// (`Self::pass_word_is_mode`).
-    fn pass_in(&mut self, list: Option<bool>) -> (Pass, bool) {
         let pass = match self.kind() {
             K::In => Pass::In,
             K::Inout => Pass::Inout,
             K::Sink => Pass::Sink,
             _ => return (Pass::In, false),
         };
-        if pass != Pass::In && list.is_some_and(|params| !self.pass_word_is_mode(params)) {
-            return (Pass::In, false);
-        }
         self.bump_token();
         (pass, true)
     }
@@ -2116,12 +2055,29 @@ impl<'a> Parser<'a> {
         let mut out = vec![];
         while !self.at(end) && !self.at(K::Eof) {
             let start = self.start();
-            let (pass, _) = self.pass_in(Some(true));
+            let (outer_pass, outer_explicit) = self.pass();
             let name = self.lower();
-            let projections = if self.eat(K::Dot) {
-                self.place_tree()
+            let leaves = if self.eat(K::Dot) {
+                self.place_tree(None)
             } else {
                 vec![]
+            };
+            let per_branch = leaves.iter().any(|(_, pass)| pass.is_some());
+            if per_branch && outer_explicit {
+                self.error("put pass modes on the parameter or its projection branches");
+            }
+            let (projections, projection_passes): (_, Vec<_>) = if per_branch {
+                leaves
+                    .into_iter()
+                    .map(|(path, pass)| (path, pass.unwrap_or_default()))
+                    .unzip()
+            } else {
+                (leaves.into_iter().map(|(path, _)| path).collect(), vec![])
+            };
+            let pass = if projection_passes.contains(&Pass::Inout) {
+                Pass::Inout
+            } else {
+                outer_pass
             };
             let ty = if self.eat(K::Colon) {
                 self.ty()
@@ -2132,6 +2088,7 @@ impl<'a> Parser<'a> {
                 name,
                 pass,
                 projections,
+                projection_passes,
                 ty,
                 span: start..self.end(),
             });
@@ -2141,20 +2098,25 @@ impl<'a> Parser<'a> {
         }
         out
     }
-    fn place_tree(&mut self) -> Vec<Vec<String>> {
+    fn place_tree(&mut self, inherited: Option<Pass>) -> Vec<(Vec<String>, Option<Pass>)> {
         let previous = self.depth;
         if !self.enter() {
             return vec![];
         }
-        let result = self.place_tree_inner();
+        let (pass, explicit) = self.pass();
+        if explicit && pass == Pass::Sink {
+            self.error("a projection branch must use in or inout");
+        }
+        let mode = if explicit { Some(pass) } else { inherited };
+        let result = self.place_tree_inner(mode);
         self.depth = previous;
         result
     }
-    fn place_tree_inner(&mut self) -> Vec<Vec<String>> {
+    fn place_tree_inner(&mut self, mode: Option<Pass>) -> Vec<(Vec<String>, Option<Pass>)> {
         if self.eat(K::LBrace) {
             let mut out = vec![];
             while !self.at(K::RBrace) && !self.at(K::Eof) {
-                out.extend(self.place_tree());
+                out.extend(self.place_tree(mode));
                 if !self.eat(K::Comma) {
                     break;
                 }
@@ -2164,15 +2126,15 @@ impl<'a> Parser<'a> {
         } else {
             let name = self.lower();
             if self.eat(K::Dot) {
-                self.place_tree()
+                self.place_tree(mode)
                     .into_iter()
-                    .map(|mut p| {
-                        p.insert(0, name.clone());
-                        p
+                    .map(|(mut path, pass)| {
+                        path.insert(0, name.clone());
+                        (path, pass)
                     })
                     .collect()
             } else {
-                vec![vec![name]]
+                vec![(vec![name], mode)]
             }
         }
     }
@@ -4143,7 +4105,7 @@ impl<'a> Parser<'a> {
     fn args(&mut self, pipeline_rhs: bool) -> Vec<Arg> {
         let mut args = vec![];
         while !self.at(K::RParen) && !self.at(K::Eof) {
-            let (pass, explicit) = self.pass_in(Some(false));
+            let (pass, explicit) = self.pass();
             let expr = if pipeline_rhs
                 && !explicit
                 && self.at_word(0, "_")
@@ -4322,12 +4284,8 @@ impl<'a> Parser<'a> {
                 }
                 K::LParen => {
                     self.bump_token();
-                    if self.at(K::In)
-                        || matches!(self.kind(), K::Inout | K::Sink)
-                            && self.pass_word_is_mode(false)
-                            && !matches!(self.nth(1), K::Pipe | K::Or)
-                    {
-                        let (pass, _) = self.pass();
+                    let (pass, explicit) = self.pass();
+                    if explicit {
                         let operand = self.delimited_expr();
                         self.expect(K::RParen);
                         if !self.at(K::Dot) {

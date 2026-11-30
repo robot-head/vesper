@@ -1,0 +1,328 @@
+use self::proto_lexer::{tokenize, ProtoToken, ProtoTokenKind};
+use self::proto_message::{Syntax};
+use self::proto_numbers::{parse_unsigned};
+
+const I32_MAX_MAGNITUDE: u64 = 2147483647;
+const I32_MIN_MAGNITUDE: u64 = 2147483648;
+const DIRECTIVE_VALUE_OFFSET: u64 = 2;
+const OPTION_EQUALS_OFFSET: u64 = 2;
+const OPTION_VALUE_OFFSET: u64 = 3;
+const SYNTAX: Str = "syntax";
+const EDITION: Str = "edition";
+const PROTO2_DOUBLE: Str = "\"proto2\"";
+const PROTO2_SINGLE: Str = "'proto2'";
+const PROTO3_DOUBLE: Str = "\"proto3\"";
+const PROTO3_SINGLE: Str = "'proto3'";
+const EDITION_2023_DOUBLE: Str = "\"2023\"";
+const EDITION_2023_SINGLE: Str = "'2023'";
+const EDITION_2024_DOUBLE: Str = "\"2024\"";
+const EDITION_2024_SINGLE: Str = "'2024'";
+const ENUM: Str = "enum";
+const OPTION: Str = "option";
+const ALLOW_ALIAS: Str = "allow_alias";
+const TRUE: Str = "true";
+const FALSE: Str = "false";
+const EQUALS: Str = "=";
+const SEMICOLON: Str = ";";
+const OPEN_BRACE: Str = "{";
+const CLOSE_BRACE: Str = "}";
+const MINUS: Str = "-";
+
+pub copy struct EnumMember {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub number: i32,
+}
+
+pub struct EnumDeclaration {
+    pub syntax: Syntax,
+    pub name_start: u64,
+    pub name_end: u64,
+    pub allow_alias: bool,
+    pub members: ChunkSeq[EnumMember],
+}
+
+fn at(in tokens: ChunkSeq[ProtoToken], pos: u64) -> Option[ProtoToken] {
+    tokens.try_get(pos)
+}
+
+fn word(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    pos: u64,
+    in text: Slice[u8]
+) -> bool {
+    match at(in tokens, pos) {
+        Option::Some(token) => source[token.start..token.end].eq(in text),
+        Option::None => false,
+    }
+}
+
+fn identifier(token: ProtoToken) -> bool {
+    match token.kind {
+        ProtoTokenKind::Identifier => true,
+        _ => false,
+    }
+}
+
+// Parses one standalone enum declaration and retains source spans for maps.
+// Unsupported options and declarations are rejected instead of being skipped.
+pub fn parse(in source: Slice[u8], max_members: u64) -> Option[EnumDeclaration] {
+    parse_with_enum_feature(in source, max_members, false)
+}
+
+// The caller has resolved the Editions enum_type feature. Proto3 still
+// requires a zero first value regardless of this setting.
+pub fn parse_with_enum_feature(
+    in source: Slice[u8],
+    max_members: u64,
+    closed_edition: bool
+) -> Option[EnumDeclaration] {
+    let tokens = match tokenize(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut pos: u64 = 0;
+    let mut syntax = Syntax::Fragment;
+    if word(in source, in tokens, pos, in SYNTAX.as_bytes())
+        || word(in source, in tokens, pos, in EDITION.as_bytes())
+    {
+        let edition = word(in source, in tokens, pos, in EDITION.as_bytes());
+        if !word(in source, in tokens, wrapping_add(pos, 1), in EQUALS.as_bytes()) {
+            return Option::None;
+        }
+        pos = wrapping_add(pos, DIRECTIVE_VALUE_OFFSET);
+        let proto2 = word(in source, in tokens, pos, in PROTO2_DOUBLE.as_bytes())
+            || word(in source, in tokens, pos, in PROTO2_SINGLE.as_bytes());
+        let proto3 = word(in source, in tokens, pos, in PROTO3_DOUBLE.as_bytes())
+            || word(in source, in tokens, pos, in PROTO3_SINGLE.as_bytes());
+        let supported_edition = word(in source, in tokens, pos, in EDITION_2023_DOUBLE.as_bytes())
+            || word(in source, in tokens, pos, in EDITION_2023_SINGLE.as_bytes())
+            || word(in source, in tokens, pos, in EDITION_2024_DOUBLE.as_bytes())
+            || word(in source, in tokens, pos, in EDITION_2024_SINGLE.as_bytes());
+        if (edition && !supported_edition) || (!edition && !proto2 && !proto3) {
+            return Option::None;
+        }
+        syntax = if edition {
+            if word(in source, in tokens, pos, in EDITION_2024_DOUBLE.as_bytes())
+                || word(in source, in tokens, pos, in EDITION_2024_SINGLE.as_bytes())
+            {
+                Syntax::Editions2024
+            } else {
+                Syntax::Editions
+            }
+        } else if proto3 {
+            Syntax::Proto3
+        } else {
+            Syntax::Proto2
+        };
+        pos = wrapping_add(pos, 1);
+        if !word(in source, in tokens, pos, in SEMICOLON.as_bytes()) {
+            return Option::None;
+        }
+        pos = wrapping_add(pos, 1);
+    }
+    let first_zero = match syntax {
+        Syntax::Proto3 => true,
+        Syntax::Editions | Syntax::Editions2024 => !closed_edition,
+        Syntax::Proto2 | Syntax::Fragment => false,
+    };
+    if !word(in source, in tokens, pos, in ENUM.as_bytes()) {
+        return Option::None;
+    }
+    pos = wrapping_add(pos, 1);
+    let name = match at(in tokens, pos) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !identifier(name) {
+        return Option::None;
+    }
+    pos = wrapping_add(pos, 1);
+    if !word(in source, in tokens, pos, in OPEN_BRACE.as_bytes()) {
+        return Option::None;
+    }
+    pos = wrapping_add(pos, 1);
+    let mut members = ChunkSeq::new[EnumMember]();
+    let mut alias = false;
+    let mut alias_seen = false;
+    loop {
+        if word(in source, in tokens, pos, in CLOSE_BRACE.as_bytes()) {
+            pos = wrapping_add(pos, 1);
+            break;
+        }
+        if word(in source, in tokens, pos, in OPTION.as_bytes()) {
+            if alias_seen
+                || !word(in source, in tokens, wrapping_add(pos, 1), in ALLOW_ALIAS.as_bytes())
+                || !word(
+                    in source,
+                    in tokens,
+                    wrapping_add(pos, OPTION_EQUALS_OFFSET),
+                    in EQUALS.as_bytes()
+                )
+            {
+                return Option::None;
+            }
+            pos = wrapping_add(pos, OPTION_VALUE_OFFSET);
+            alias = if word(in source, in tokens, pos, in TRUE.as_bytes()) {
+                true
+            } else if word(in source, in tokens, pos, in FALSE.as_bytes()) {
+                false
+            } else {
+                return Option::None;
+            };
+            alias_seen = true;
+            pos = wrapping_add(pos, 1);
+            if !word(in source, in tokens, pos, in SEMICOLON.as_bytes()) {
+                return Option::None;
+            }
+            pos = wrapping_add(pos, 1);
+            continue;
+        }
+        if members.len() >= max_members {
+            return Option::None;
+        }
+        let member = match at(in tokens, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if !identifier(member) {
+            return Option::None;
+        }
+        pos = wrapping_add(pos, 1);
+        if !word(in source, in tokens, pos, in EQUALS.as_bytes()) {
+            return Option::None;
+        }
+        pos = wrapping_add(pos, 1);
+        let negative = word(in source, in tokens, pos, in MINUS.as_bytes());
+        if negative {
+            pos = wrapping_add(pos, 1);
+        }
+        let literal = match at(in tokens, pos) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        match literal.kind {
+            ProtoTokenKind::Number => {},
+            _ => return Option::None,
+        }
+        let magnitude = match parse_unsigned(in source[literal.start..literal.end]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if (negative && magnitude > I32_MIN_MAGNITUDE)
+            || (!negative && magnitude > I32_MAX_MAGNITUDE)
+        {
+            return Option::None;
+        }
+        let number = if negative {
+            wrapping_i32(wrapping_sub(0, magnitude))
+        } else {
+            wrapping_i32(magnitude)
+        };
+        if first_zero && members.len() == 0 && number != 0 {
+            return Option::None;
+        }
+        for previous in members.as_slice() {
+            if source[previous.name_start..previous.name_end]
+                .eq(in source[member.start..member.end])
+            {
+                return Option::None;
+            }
+        }
+        members.push(EnumMember { name_start: member.start, name_end: member.end, number: number });
+        pos = wrapping_add(pos, 1);
+        if !word(in source, in tokens, pos, in SEMICOLON.as_bytes()) {
+            return Option::None;
+        }
+        pos = wrapping_add(pos, 1);
+    }
+    if members.len() == 0 {
+        return Option::None;
+    }
+    let mut duplicate_number = false;
+    for left in 0..members.len() {
+        for right in wrapping_add(left, 1)..members.len() {
+            match (members.try_get(left), members.try_get(right)) {
+                (Option::Some(a), Option::Some(b)) => if a.number == b.number {
+                    duplicate_number = true;
+                },
+                _ => return Option::None,
+            }
+        }
+    }
+    if duplicate_number != alias {
+        return Option::None;
+    }
+    if word(in source, in tokens, pos, in SEMICOLON.as_bytes()) {
+        pos = wrapping_add(pos, 1);
+    }
+    if pos != tokens.len() {
+        return Option::None;
+    }
+    Option::Some(EnumDeclaration {
+        syntax: syntax,
+        name_start: name.start,
+        name_end: name.end,
+        allow_alias: alias,
+        members: members
+    })
+}
+
+test {
+    fn member_name_is_min(in source: Slice[u8], member: EnumMember) -> bool {
+        source[member.name_start..member.name_end].eq(in "MIN".as_bytes())
+    }
+
+    fn test_signed_bases_and_spans() -> bool {
+        let source = "syntax = \"proto3\"; enum State { ZERO = 0; MIN = -0x80000000; MAX = 017777777777; }";
+        match parse(in source.as_bytes(), 3) {
+            Option::Some(result) => match result.members.try_get(1) {
+                Option::Some(member) =>
+                    member.number == -2147483648
+                        && member_name_is_min(in source.as_bytes(), member),
+                Option::None => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_alias_option_applies_to_prior_values() -> bool {
+        let source = "enum E { A = 1; B = 1; option allow_alias = true; }";
+        match parse(in source.as_bytes(), 2) {
+            Option::Some(result) => result.allow_alias && result.members.len() == 2,
+            Option::None => false,
+        }
+    }
+
+    fn test_alias_option_requires_duplicate_values() -> bool {
+        let unused = "syntax = \"proto3\"; enum E { A = 0; option allow_alias = true; }";
+        let explicit_false = "enum E { A = 1; B = 2; option allow_alias = false; }";
+        let false_duplicate = "enum E { A = 1; B = 1; option allow_alias = false; }";
+        let valid = "syntax = \"proto3\"; enum E { A = 0; B = 0; option allow_alias = true; }";
+        parse(in unused.as_bytes(), 1) == Option::None
+            && parse(in explicit_false.as_bytes(), 2) != Option::None
+            && parse(in false_duplicate.as_bytes(), 2) == Option::None
+            && parse(in valid.as_bytes(), 2) != Option::None
+    }
+
+    fn test_reject_invalid_declarations() -> bool {
+        let duplicate = "enum E { A = 1; B = 1; }";
+        let bad_first = "syntax = \"proto3\"; enum E { A = 1; }";
+        let out_of_range = "enum E { A = -2147483649; }";
+        let repeated_name = "enum E { A = 1; A = 2; }";
+        let unsupported = "enum E { A = 0 [deprecated = true]; }";
+        parse(in duplicate.as_bytes(), 2) == Option::None
+            && parse(in bad_first.as_bytes(), 1) == Option::None
+            && parse(in out_of_range.as_bytes(), 1) == Option::None
+            && parse(in repeated_name.as_bytes(), 2) == Option::None
+            && parse(in unsupported.as_bytes(), 1) == Option::None
+    }
+
+    fn test_member_bound_and_nonempty() -> bool {
+        let source = "enum E { A = 0; B = 1; }";
+        let empty = "enum E {}";
+        parse(in source.as_bytes(), 1) == Option::None
+            && parse(in empty.as_bytes(), 1) == Option::None
+    }
+}
