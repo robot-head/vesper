@@ -1,4 +1,5 @@
 use self::keys::{artifact_blob_digest};
+use self::plan::{Plan, read_plan};
 
 const WASM_MAGIC: Str = "\0asm";
 const HEADER_BYTES: u64 = 8;
@@ -37,7 +38,64 @@ pub fn component_id(in bytes: Slice[u8], max_component_bytes: u64) -> Option[Chu
     Option::Some(id)
 }
 
+// Bind a step to an exact component Artifact Blob ID supplied by a trusted
+// resolver. This does not itself parse a lockfile, verify source provenance,
+// validate Wasm sections, or authorize execution.
+pub fn matches_resolved_component(
+    in plan: Plan,
+    step_index: u64,
+    in resolved_plugin: Slice[u8],
+    in expected_id: Slice[u8],
+    in bytes: Slice[u8],
+    max_component_bytes: u64
+) -> bool {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if step.plugin.start > step.plugin.end || step.plugin.end > plan.text.len() {
+        return false;
+    }
+    if !plan.text[step.plugin.start..step.plugin.end].eq(in resolved_plugin) {
+        return false;
+    }
+    let actual = match component_id(in bytes, max_component_bytes) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    actual.as_slice().eq(in expected_id)
+}
+
 test {
+    fn test_resolved_component_binds_plugin_and_artifact() -> bool {
+        let source = "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@v/p\"\nentry=\"e\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[]\n";
+        let plan = match read_plan(in source.as_bytes(), 512, 1, 4, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let bytes = "\0asm\x0d\0\x01\0";
+        let expected = match component_id(in bytes.as_bytes(), 8) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        matches_resolved_component(
+            in plan,
+            0,
+            in "@v/p".as_bytes(),
+            in expected.as_slice(),
+            in bytes.as_bytes(),
+            8
+        )
+            && !matches_resolved_component(
+                in plan,
+                0,
+                in "@v/other".as_bytes(),
+                in expected.as_slice(),
+                in bytes.as_bytes(),
+                8
+            )
+    }
+
     fn test_distinguishes_wasm_headers() -> bool {
         let component = "\0asm\x0d\0\x01\0";
         let core = "\0asm\x01\0\0\0";
