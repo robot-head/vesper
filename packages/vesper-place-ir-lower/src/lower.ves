@@ -30,8 +30,8 @@ use self::ast::{
     hd_out_ty
 };
 use self::ops::{
-    SeqRes, TiledRes, VecRes, is_seq_type, is_slice_type, resolve_seq_call, resolve_tiled,
-    resolve_vector, seq_arg_pass
+    SeqRes, TiledRes, VecRes, is_seq_type, is_slice_type, resolve_seq_call,
+    resolve_seq_call_with_receiver, resolve_tiled, resolve_vector, seq_arg_pass
 };
 
 const NONE32: u32 = 4294967295;
@@ -668,6 +668,11 @@ fn read_paths(
     s1: u64
 ) -> u32 {
     let ops_start = l.operands.len();
+    put_read(inout l, root, path, pass, in proj_paths);
+    emit(inout l, Op::Read, ops_start, s0, s1)
+}
+
+fn put_read(inout l: L, root: u32, path: u64, pass: u8, in proj_paths: ChunkSeq[u64]) {
     put(inout l, w(root), Tag::Name);
     put(inout l, path, Tag::Path);
     put(inout l, widen_u64(pass), Tag::Raw);
@@ -676,7 +681,6 @@ fn read_paths(
     for i in 0..proj_count {
         put(inout l, u64_at(in proj_paths, i), Tag::Path);
     }
-    emit(inout l, Op::Read, ops_start, s0, s1)
 }
 
 // A `Read` of root `root` and program path `path`; projections are input
@@ -1111,7 +1115,14 @@ pub fn expr(inout l: L, id: u64) -> u32 {
     if kind == X_TRY {
         let value = expr(inout l, ex.a);
         if ex.b != 0 {
-            return lower_try_return(inout l, ex, value);
+            let result = n32(wrapping_sub(ex.b, 1));
+            return lower_try(inout l, ex, value, result, true);
+        }
+        let result = val_ty(in l, value);
+        if l.ctx.names.spells(l.ctx.types.name(result), in "Result".as_bytes())
+            && l.ctx.types.arity(result) == 2
+        {
+            return lower_try(inout l, ex, value, result, false);
         }
         let ops_start = l.operands.len();
         put(inout l, w(value), Tag::Value);
@@ -1295,8 +1306,7 @@ fn lower_if(
 }
 
 // Only the Some or Ok arm continues. None exits without an error payload.
-fn lower_try_return(inout l: L, ex: Ex, value: u32) -> u32 {
-    let result = n32(wrapping_sub(ex.b, 1));
+fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) -> u32 {
     let option = intern(inout l.ctx, "Option");
     let has_error = l.ctx.types.name(result) != option;
     let ok = if has_error {
@@ -1328,19 +1338,32 @@ fn lower_try_return(inout l: L, ex: Ex, value: u32) -> u32 {
     } else {
         NONE32
     };
-    let data_at = l.operands.len();
-    put(inout l, w(err), Tag::Name);
-    put(inout l, if has_error { 1 } else { 0 }, Tag::Raw);
-    if has_error {
-        put(inout l, w(field), Tag::Name);
-        put(inout l, w(payload), Tag::Value);
-    }
-    let wrapped = emit_at(inout l, Op::Data, data_at, ex.s0, ex.s1, result);
-    let exit_at = l.operands.len();
-    put(inout l, w(wrapped), Tag::Value);
-    put(inout l, w(l.owner), Tag::Name);
     let never = l.ctx.types.named0(l.ctx.world.k.never);
-    let _exit = emit_at(inout l, Op::Exit, exit_at, ex.s0, ex.s1, never);
+    if early_return {
+        let data_at = l.operands.len();
+        put(inout l, w(err), Tag::Name);
+        put(inout l, if has_error { 1 } else { 0 }, Tag::Raw);
+        if has_error {
+            put(inout l, w(field), Tag::Name);
+            put(inout l, w(payload), Tag::Value);
+        }
+        let wrapped = emit_at(inout l, Op::Data, data_at, ex.s0, ex.s1, result);
+        let exit_at = l.operands.len();
+        put(inout l, w(wrapped), Tag::Value);
+        put(inout l, w(l.owner), Tag::Name);
+        let _exit = emit_at(inout l, Op::Exit, exit_at, ex.s0, ex.s1, never);
+    } else {
+        let raise = intern(inout l.ctx, "Fail::raise");
+        let mut args = ChunkSeq::new[Arg]();
+        args.push(Arg { pass: TyPass::Sink, value: payload, root: 0, path: 0 });
+        let call_at = l.operands.len();
+        put(inout l, w(raise), Tag::Name);
+        put_args(inout l, in args);
+        put(inout l, 1, Tag::Raw);
+        put(inout l, w(l.ctx.types.arg(result, 1)), Tag::Type);
+        put(inout l, 0, Tag::OptName);
+        let _raise = emit_at(inout l, Op::Call, call_at, ex.s0, ex.s1, never);
+    }
     set_term(inout l, l.cur_block, Term::Unreachable, l.operands.len());
 
     l.cur_block = ok_block;
@@ -1385,7 +1408,11 @@ fn bind_try_payload(
     put(inout l, w(scrutinee), Tag::Value);
     try_pattern(inout l, ex, constructor, field, local);
     let _bound = emit_at(inout l, Op::Bind, bind_at, ex.s0, ex.s1, l.ctx.types.unit);
-    read(inout l, local, 0, TyPass::Sink, 0, 0, ex.s0, ex.s1)
+    // A synthetic error read shares the Try span with the success value.
+    let projections = ChunkSeq::new[u64]();
+    let read_at = l.operands.len();
+    put_read(inout l, local, 0, TyPass::Sink, in projections);
+    emit_at(inout l, Op::Read, read_at, ex.s0, ex.s1, ty)
 }
 
 fn guard_match_read(inout l: L, slot: u32, value: u32, pass: u8, source: Ex) -> u32 {
@@ -1589,21 +1616,18 @@ fn block(inout l: L, ex: Ex) -> u32 {
         let stmt_at = add(ex.a, wrapping_mul(i, 3));
         let is_let = l.ast.x(stmt_at) == 1;
         let stmt_id = l.ast.x(add(stmt_at, 2));
+        let stmt_value = expr(inout l, stmt_id);
+        let stmt_ex = l.ast.ex(stmt_id);
+        if is_never(in l, l.ctx.world.expr_type(stmt_ex.s0, stmt_ex.s1)) {
+            restore(inout l, mark);
+            return unit(inout l, ex.s0, ex.s1);
+        }
         if is_let {
-            let stmt_value = expr(inout l, stmt_id);
             let stmt_ty = val_ty(in l, stmt_value);
             let ops_start = l.operands.len();
             put(inout l, w(stmt_value), Tag::Value);
             pattern(inout l, l.ast.x(inc(stmt_at)), stmt_ty, true);
-            let stmt_ex = l.ast.ex(stmt_id);
             let bind = emit(inout l, Op::Bind, ops_start, stmt_ex.s0, stmt_ex.s1);
-        } else {
-            let stmt_value = expr(inout l, stmt_id);
-            let stmt_ex = l.ast.ex(stmt_id);
-            if is_never(in l, l.ctx.world.expr_type(stmt_ex.s0, stmt_ex.s1)) {
-                restore(inout l, mark);
-                return unit(inout l, ex.s0, ex.s1);
-            }
         }
     }
     let value = if ex.b == NONE64 {
@@ -1802,6 +1826,28 @@ fn call(inout l: L, ex: Ex) -> u32 {
     let seq_res = resolve_seq_call(inout l.ctx, in l.ast, ex, callee, local_alias);
     if seq_res.matched {
         return lower_seq_call(inout l, ex, callee.a, seq_res);
+    }
+    // The declared type of a local remains available when the receiver's
+    // span does not identify a sequence primitive.
+    if callee.kind == X_FIELD {
+        let base = l.ast.ex(callee.a);
+        if base.kind == X_NAME {
+            let local = alias_of(in l, n32(base.a));
+            let ty = local_of(in l, local);
+            if ty != NONE32 {
+                let declared = resolve_seq_call_with_receiver(
+                    inout l.ctx,
+                    in l.ast,
+                    ex,
+                    callee,
+                    local_alias,
+                    ty
+                );
+                if declared.matched {
+                    return lower_seq_call(inout l, ex, callee.a, declared);
+                }
+            }
+        }
     }
     let mut receiver = NONE64;
     let mut capability: u32 = 0;

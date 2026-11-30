@@ -145,6 +145,79 @@ pub fn check_add(
     true
 }
 
+// A multiplication row adds the multiplicand shifted by its multiplier
+// bit index. Lower bits stay unchanged and the high carry is discarded.
+// The trace contains one full-width accumulator per multiplier bit.
+pub fn check_wrapping_product(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    in trace: ChunkSeq[u64],
+    in output: ChunkSeq[u64]
+) -> bool {
+    let width = a.len();
+    if !valid_words(inputs, in left, in right, in a, in b, in output)
+        || trace.len() != wrapping_mul(width, width)
+    {
+        return false;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let one = negate(zero);
+    let mut prior = ChunkSeq::new[u64]();
+    prior.resize(width, zero);
+    let mut started = false;
+    for row in 0..width {
+        let offset = wrapping_mul(row, width);
+        let selector = at(in b, row);
+        let mut next = ChunkSeq::new[u64]();
+        for i in 0..width {
+            let bit = at(in trace, wrapping_add(offset, i));
+            if (i < row || selector == zero) && bit != at(in prior, i) {
+                return false;
+            }
+            next.push(bit);
+        }
+        if selector == zero {
+            continue;
+        }
+        let mut old_suffix = ChunkSeq::new[u64]();
+        let mut partial = ChunkSeq::new[u64]();
+        let mut sum = ChunkSeq::new[u64]();
+        for i in row..width {
+            let x = at(in a, wrapping_sub(i, row));
+            let bit = if x == zero || selector == one {
+                x
+            } else if x == one {
+                selector
+            } else {
+                and_gate(inputs, in left, in right, x, selector)
+            };
+            if bit == 0 || (!started && at(in next, i) != bit) {
+                return false;
+            }
+            old_suffix.push(at(in prior, i));
+            partial.push(bit);
+            sum.push(at(in next, i));
+        }
+        if started && !check_add(inputs, in left, in right, in old_suffix, in partial, in sum) {
+            return false;
+        }
+        prior = next;
+        started = true;
+    }
+    for i in 0..width {
+        if at(in prior, i) != at(in output, i) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn check_bitwise(
     inputs: u64,
     in left: ChunkSeq[u64],
@@ -278,6 +351,43 @@ pub fn check_equal(
     negate(different) == output
 }
 
+// Check word selection using the exact selector and both alternatives.
+pub fn check_select(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    choice: u64,
+    in yes: ChunkSeq[u64],
+    in no: ChunkSeq[u64],
+    in output: ChunkSeq[u64]
+) -> bool {
+    if !valid_words(inputs, in left, in right, in yes, in no, in output)
+        || choice < 2
+        || choice / 2 > wrapping_add(inputs, left.len())
+    {
+        return false;
+    }
+    for i in 0..output.len() {
+        let y = at(in yes, i);
+        let n = at(in no, i);
+        if y == n {
+            if at(in output, i) != y {
+                return false;
+            }
+            continue;
+        }
+        let a = and_gate(inputs, in left, in right, choice, y);
+        let b = and_gate(inputs, in left, in right, negate(choice), n);
+        if a == 0 || b == 0 {
+            return false;
+        }
+        let expected = or_gate(inputs, in left, in right, a, b);
+        if expected == 0 || at(in output, i) != expected {
+            return false;
+        }
+    }
+    true
+}
 // A complementary pair at the first AND gate supplies a checked constant.
 pub fn false_wire(inputs: u64, in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> Option[u64] {
     if left.len() == 0 || (at(in left, 0) ^ 1) != at(in right, 0) {
@@ -610,4 +720,64 @@ test {
         reflexive_predicate(1, in left, in right, in word, in word, false) == Option::None
             && rewrite_bitwise(1, in left, in right, in word, in word, BIT_XOR) == Option::None
     }
+}
+
+// Check the stages of a barrel shifter. A wrapping count is reduced modulo
+// the word width, so each retained count bit selects one power-of-two step.
+pub fn check_wrapping_shift(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in value: ChunkSeq[u64],
+    in count: ChunkSeq[u64],
+    leftward: bool,
+    in output: ChunkSeq[u64]
+) -> bool {
+    let width = value.len();
+    if !valid_words(inputs, in left, in right, in value, in count, in output)
+        || (width & wrapping_sub(width, 1)) != 0
+    {
+        return false;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut stage = ChunkSeq::new[u64]();
+    stage.extend(in value.as_slice());
+    let mut step = 1u64;
+    let mut bit = 0u64;
+    while step < width {
+        let control = at(in count, bit);
+        let mut next = ChunkSeq::new[u64]();
+        for position in 0..width {
+            let from = if leftward {
+                wrapping_sub(position, step)
+            } else {
+                wrapping_add(position, step)
+            };
+            let shifted = stage.try_get(from).unwrap_or(zero);
+            let previous = at(in stage, position);
+            let wire = if previous == shifted || control == zero {
+                previous
+            } else if control == negate(zero) {
+                shifted
+            } else {
+                let old = and_gate(inputs, in left, in right, negate(control), previous);
+                let new = and_gate(inputs, in left, in right, control, shifted);
+                if old == 0 || new == 0 {
+                    return false;
+                }
+                or_gate(inputs, in left, in right, old, new)
+            };
+            if wire == 0 {
+                return false;
+            }
+            next.push(wire);
+        }
+        stage = next;
+        step = wrapping_add(step, step);
+        bit = wrapping_add(bit, 1);
+    }
+    self::word_range::same(in stage, in output)
 }

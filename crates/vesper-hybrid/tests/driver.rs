@@ -1172,6 +1172,7 @@ fn wasm_build_matches_the_rust_pass() {
         ("generic-entry.ves", "fn main[T](in x: T) -> i64 { 42 }"),
         ("inout-entry.ves", "fn main(inout x: i64) -> i64 { x }"),
         ("float32-export.ves", "fn main(x: f32) -> f32 { x }"),
+        ("str-export.ves", "fn main(x: Str) -> i64 { 42 }"),
         (
             "function-export.ves",
             "fn main(x: fn(i64) -> i64) -> i64 { x(42) }",
@@ -1270,23 +1271,18 @@ fn wasm_build_matches_the_rust_pass() {
                 let v = driver("v.wasm");
                 (rust_pass("r.wasm"), v)
             };
-            if v.output.status.success()
+            if input.starts_with(&root)
+                || v.output.status.success()
                 || relative.ends_with("-inout-effect-argument.ves")
                 || relative.ends_with("/generic-effect-handler.ves")
                 || relative.ends_with("/unit-export.ves")
                 || relative.ends_with("/never-export.ves")
                 || relative.ends_with("/reachable-function-limit.ves")
                 || relative.ends_with("/float32-export.ves")
+                || relative.ends_with("/str-export.ves")
                 || relative.ends_with("/generic-empty-export.ves")
                 || relative.ends_with("/function-export.ves")
                 || relative.ends_with("/slice-export.ves")
-                || matches!(
-                    relative.as_str(),
-                    "tests/fixtures/integer_widths/kinds.ves"
-                        | "tests/fixtures/lockstep/accept_continuation_alias.ves"
-                        | "tests/fixtures/self_host_check/empty_constructor.ves"
-                        | "tests/fixtures/verified_codegen/region_unit.ves"
-                )
             {
                 let stats = String::from_utf8_lossy(&v.output.stderr);
                 assert!(

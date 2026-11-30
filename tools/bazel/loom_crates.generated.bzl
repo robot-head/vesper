@@ -548,9 +548,18 @@ LOOM_CRATES = {
     ],
     "crates/vesper-loom-cas": [
         struct(
+            name = "codec_package",
+            directory = "codec",
+            deps = [
+                "//packages/vesper-std/hash/sys:package",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
             name = "port_package",
             directory = "vesper",
             deps = [
+                "//crates/vesper-loom-cas:codec_package",
                 "//packages/vesper-std/hash/sys:package",
                 "//packages/vesper-std/hash:package",
             ],

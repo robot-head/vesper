@@ -163,9 +163,10 @@ const INST_INOUT_CALL: u64 = 48;
 const ARG_IN: u64 = 0;
 const ARG_INOUT: u64 = 1;
 const ARG_PLACE: u64 = 2;
-// A slice view with no place lent `inout` (#2653): its `ir_temp` copied
-// into fresh storage.
-const ARG_VIEW: u64 = 3;
+// An argument passed from its `ir_temp` copied into fresh storage: a
+// slice view with no place lent `inout` (#2653), or a struct handed on
+// `sink`.
+const ARG_COPY: u64 = 3;
 // `codegen_swap::body::FAIL_CALL` and `STATUS_CALL`, the flags of a callee
 // word above its 32-bit `FuncId`.
 const FAIL_CALL: u64 = 4294967296;
@@ -242,6 +243,7 @@ const FUSED_WORDS: u64 = 3;
 const FUSED_VALID: u64 = 1;
 const FUSED_ADDR: u64 = 2;
 const SEQ_LITERAL: u64 = 8;
+const SEQ_BYTE_LITERAL: u64 = 63;
 // A `ChunkSeq` (#2750): a checked element, and the slice view of the
 // whole sequence (`as_slice`).
 const SEQ_CHUNK_GET: u64 = 32;
@@ -433,7 +435,7 @@ const INST_READ_COPY: u64 = 35;
 const INST_READ_COPY_MOVED: u64 = 128;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
-const INST_RANGE_CAST: u64 = 38;
+const INST_RANGE_CAST: u64 = 132;
 // Split struct locals (@vesper/codegen-scalar splits.ves, #2924).
 const INST_SPLIT_WORD: u64 = 38;
 const INST_SPLIT_READ: u64 = 39;
@@ -3066,10 +3068,18 @@ impl Body {
         if form == SEQ_SAME {
             return x;
         }
-        if form == SEQ_AS_BYTES {
-            // `str_value(s, 0, len)`: the view `{s, 0, len}` in fresh
-            // zeroed storage (`Codegen::alloc`).
-            let len = ins_load(inout b, ty_i64(), PLAIN, x, STR_LEN);
+        if form == SEQ_AS_BYTES || form == SEQ_BYTE_LITERAL {
+            // A byte literal uses a zero-capacity header over read-only
+            // data. Both forms return the view `{handle, 0, len}`.
+            let handle = if form == SEQ_BYTE_LITERAL {
+                self.literal(inout b, inout m, inout w)
+            } else {
+                x
+            };
+            if is_invalid(handle) {
+                return handle;
+            }
+            let len = ins_load(inout b, ty_i64(), PLAIN, handle, STR_LEN);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let slot = create_stack_slot(inout b, VIEW_BYTES, SLOT_ALIGN_SHIFT);
             let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
@@ -3082,7 +3092,7 @@ impl Body {
                 ins_store(inout b, PLAIN, z, ptr, wrapping_i32(offset));
                 offset = wrapping_add(offset, WORD_BYTES);
             }
-            ins_store(inout b, PLAIN, x, ptr, VIEW_HANDLE);
+            ins_store(inout b, PLAIN, handle, ptr, VIEW_HANDLE);
             ins_store(inout b, PLAIN, zero, ptr, VIEW_START);
             ins_store(inout b, PLAIN, len, ptr, VIEW_LEN);
             return ptr;
@@ -4775,7 +4785,7 @@ impl Body {
                     lent_ptrs.push(ptr.id);
                     lent_lanes.push(lane);
                     args.push(ptr.id);
-                } else if tag == ARG_VIEW {
+                } else if tag == ARG_COPY {
                     let copied = w.next();
                     if ti >= n {
                         return false;
