@@ -298,6 +298,8 @@ impl Session {
     /// `build --lib` (and any library option): the export path, as in
     /// `cli()`.
     fn lib_build(&mut self) -> Result<(), String> {
+        // The driver's preliminary check is complete. Export builds its own world.
+        self.checked = None;
         let o = &self.o;
         let parsed = self.parsed.take().ok_or("driver: no parse yet")?;
         let loaded = &self.loaded;
@@ -321,7 +323,7 @@ impl Session {
             None => self.source.clone(),
         };
         let foreign =
-            loaded.is_some() && lib.needs_module(|| &self.source, !package_vsys.is_empty());
+            loaded.is_some() && lib.needs_module(|| self.source(), !package_vsys.is_empty());
         let module = foreign.then(|| parsed.module.clone());
         let built = lib.build(
             o.command,
@@ -374,7 +376,7 @@ impl Session {
             .any(|d| matches!(d.code.as_str(), "E0143" | "E0144"));
         if checked.diagnostics.is_empty()
             || !(sugar_rejection
-                || !lib.needs_module(|| &self.source, !self.package_vsys().is_empty()))
+                || !lib.needs_module(|| self.source(), !self.package_vsys().is_empty()))
         {
             return Ok(0);
         }

@@ -686,11 +686,23 @@ pub fn typed_signature(
     Option::Some(name)
 }
 
-fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
+pub struct Export {
+    pub name: String,
+    pub arity: u64,
+    pub table: u64
+}
+fn parse_logic(
+    inout p: Parser,
+    in src: Slice[u8],
+    collect: bool,
+    inout exports: ChunkSeq[Export]
+) -> bool {
     if !take_word(inout p, in src, in "logic") {
         return false;
     }
+    let mut opened = false;
     if take(inout p, k_l_paren()) {
+        opened = spells(in p, in src, in "open");
         if !(take_word(inout p, in src, in "open") || take_word(inout p, in src, in "closed"))
             || !take(inout p, k_r_paren())
         {
@@ -700,10 +712,11 @@ fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
     if self::integer_contract::has_integer(in p, in src) {
         return self::ordered_sequence::define(inout p, in src);
     }
-    match signature(inout p, in src, false, false) {
-        Option::Some(name) => {},
+    let visible = opened && spells(in p, in src, in "pub");
+    let name = match signature(inout p, in src, false, false) {
+        Option::Some(name) => name,
         Option::None => return false,
-    }
+    };
     if p.mutable_params != 0 || !take(inout p, k_l_brace()) {
         return false;
     }
@@ -717,6 +730,9 @@ fn parse_logic(inout p: Parser, in src: Slice[u8]) -> bool {
     let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
     p.ghost_names.push(symbol);
     p.logic.push(Logic { symbol: symbol, arity: p.params.len(), table: table & p.domain });
+    if collect && visible {
+        exports.push(Export { name: name, arity: p.params.len(), table: table & p.domain });
+    }
     true
 }
 
@@ -904,6 +920,86 @@ pub fn verify_relation(
     )
 }
 
+const MAX_BRANCH_PROBES: u64 = 8;
+const MAX_BRANCH_PROBE_BUDGET: u64 = 1024;
+fn explain_guards(
+    in lowered: L,
+    in contract: Contract,
+    post: u64,
+    budget: u64,
+    inout evidence: self::premise_core::Premises
+) {
+    if !evidence.enabled || contract.mutable_params != 0 {
+        return;
+    }
+    let need_true = contract.pre & (post ^ ALL);
+    let need_false = contract.pre & (wrapping_shr_u64(post, wrapping_u32(contract.rows)) ^ ALL);
+    let required = need_true | need_false;
+    if required == 0 {
+        return;
+    }
+    let mut remaining = MAX_BRANCH_PROBES;
+    let probe_budget = if budget < MAX_BRANCH_PROBE_BUDGET {
+        budget
+    } else {
+        MAX_BRANCH_PROBE_BUDGET
+    };
+    for i in 0..lowered.program.fn_count() {
+        let f = lowered.program.function(i);
+        if !lowered.ctx.names.spells(f.name, in contract.name.as_bytes()) {
+            continue;
+        }
+        for branch in 0..f.bc {
+            let block = lowered.program.block(wrapping_add(f.b0, branch));
+            if block.term != @vesper/place-ir::Term::Branch || block.ic == 0 {
+                continue;
+            }
+            if remaining == 0 {
+                return;
+            }
+            remaining = wrapping_sub(remaining, 1);
+            let condition = lowered.program.op(block.ta);
+            for j in block.i0..wrapping_add(block.i0, block.ic) {
+                let inst = lowered.program.inst(j);
+                if widen_u64(inst.dest) != condition || inst.s0 >= inst.s1 {
+                    continue;
+                }
+                let status = self::check_branch_relaxed(
+                    in lowered,
+                    in contract.name.as_str(),
+                    contract.arity,
+                    need_true,
+                    required,
+                    probe_budget,
+                    branch
+                );
+                let overlap = need_true & need_false;
+                if status == REFUTED
+                    || (overlap != 0
+                        && self::check_branch_relaxed(
+                            in lowered,
+                            in contract.name.as_str(),
+                            contract.arity,
+                            0,
+                            overlap,
+                            probe_budget,
+                            branch
+                        )
+                            == REFUTED)
+                {
+                    let span = self::premise_core::GuardSpan {
+                        start: widen_u64(inst.s0),
+                        end: widen_u64(inst.s1)
+                    };
+                    self::premise_core::guard(inout evidence, span);
+                }
+                break;
+            }
+        }
+        return;
+    }
+}
+
 fn explain_executable(
     in lowered: L,
     in contract: Contract,
@@ -911,6 +1007,7 @@ fn explain_executable(
     budget: u64,
     inout evidence: self::premise_core::Premises
 ) {
+    explain_guards(in lowered, in contract, post, budget, inout evidence);
     if !evidence.enabled || contract.requirements.len() == 0 {
         return;
     }
@@ -1058,6 +1155,130 @@ fn check_file_components(
     inout evidence: self::premise_core::Premises,
     inout batch: self::component_cache::Batch
 ) -> Report {
+    let mut exports = ChunkSeq::new[Export]();
+    check_file_collect(
+        in source,
+        in name,
+        all,
+        budget,
+        emit,
+        inout output,
+        inout receipts,
+        inout capture,
+        inout evidence,
+        false,
+        inout exports,
+        inout batch
+    )
+}
+pub fn checked_exports(in source: Str, budget: u64) -> Option[ChunkSeq[Export]] {
+    let mut exports = ChunkSeq::new[Export]();
+    let mut output = ChunkSeq::new[u8]();
+    let mut receipts = disabled();
+    let mut capture = Capture::Disabled;
+    let mut evidence = self::premise_core::premises(false);
+    let mut batch = self::component_cache::empty();
+    let outcome = check_file_collect(
+        in source,
+        in "",
+        true,
+        budget,
+        false,
+        inout output,
+        inout receipts,
+        inout capture,
+        inout evidence,
+        true,
+        inout exports,
+        inout batch
+    );
+    if outcome.status == VERIFIED {
+        Option::Some(exports)
+    } else {
+        Option::None
+    }
+}
+fn check_file_collect(
+    in source: Str,
+    in name: Str,
+    all: bool,
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises,
+    collect: bool,
+    inout exports: ChunkSeq[Export],
+    inout batch: self::component_cache::Batch
+) -> Report {
+    let bytes = source.as_bytes();
+    if find(in bytes, in "ghost".as_bytes()) != Option::None
+        && find(in bytes, in "linear".as_bytes()) != Option::None
+    {
+        match self::ghost_linear::split(in bytes, in name, all) {
+            self::ghost_linear::Module::InvalidGhostModule => return unlocated(INVALID),
+            self::ghost_linear::Module::Erased(projected, selected) => {
+                let text = match String::from_utf8(in projected.as_slice()) {
+                    Option::Some(v) => v,
+                    Option::None => return unlocated(INVALID),
+                };
+                if has_contract(in projected.as_slice()) {
+                    return check_executable_file(
+                        in text.as_str(),
+                        in name,
+                        all || selected,
+                        budget,
+                        emit,
+                        inout output,
+                        inout receipts,
+                        inout capture,
+                        inout evidence,
+                        collect,
+                        inout exports,
+                        inout batch
+                    );
+                }
+                if !selected || !self::ghost_linear::ordinary_checked(in text.as_str()) {
+                    return unlocated(INVALID);
+                }
+                if emit {
+                    output.extend(in projected.as_slice());
+                }
+                return unlocated(VERIFIED);
+            },
+            self::ghost_linear::Module::Ordinary => {},
+        }
+    }
+    check_executable_file(
+        in source,
+        in name,
+        all,
+        budget,
+        emit,
+        inout output,
+        inout receipts,
+        inout capture,
+        inout evidence,
+        collect,
+        inout exports,
+        inout batch
+    )
+}
+fn check_executable_file(
+    in source: Str,
+    in name: Str,
+    all: bool,
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises,
+    collect: bool,
+    inout exports: ChunkSeq[Export],
+    inout batch: self::component_cache::Batch
+) -> Report {
     let src = source.as_bytes();
     let mut d = diags_new();
     let tokens = lex_spec_with_limits(
@@ -1127,6 +1348,7 @@ fn check_file_components(
             inout receipts
         );
     }
+    let mut shapes = ChunkSeq::new[self::record_layout::Shape]();
     let mut pact = self::pact_contract::items();
     let mut contracts = ChunkSeq::new[Contract]();
     let mut bodies = ChunkSeq::new[ExecutableBody]();
@@ -1186,7 +1408,8 @@ fn check_file_components(
                         inout p,
                         in src,
                         width,
-                        budget
+                        budget,
+                        receipts.seed
                     );
                     if outcome.status != VERIFIED {
                         return outcome;
@@ -1257,10 +1480,38 @@ fn check_file_components(
                 if all || same_name(in lemma_name.as_str(), in name) {
                     proved = true;
                 }
-            } else if !parse_logic(inout p, in src) {
+            } else if !parse_logic(inout p, in src, collect, inout exports) {
                 return unlocated(INVALID);
             }
             erase_span(inout erased, start, p.last_end);
+            continue;
+        }
+        if self::record_layout::starts(inout p, in src) {
+            if !self::record_layout::declaration(inout p, in src, inout shapes) {
+                return unlocated(INVALID);
+            }
+            continue;
+        }
+        if self::record_layout::has_contract(inout p, in src, in shapes) {
+            let mut fn_name = ChunkSeq::new[u8]();
+            let result = self::record_contract::verify(
+                inout p,
+                in src,
+                in shapes,
+                budget,
+                inout erased,
+                inout fn_name
+            );
+            if result.status != VERIFIED {
+                return result;
+            }
+            let spelling = match String::from_utf8(in fn_name.as_slice()) {
+                Option::Some(v) => v,
+                Option::None => return unlocated(INVALID),
+            };
+            if all || same_name(in spelling.as_str(), in name) {
+                proved = true;
+            }
             continue;
         }
         let width = self::word_contract::signature_width(in p, in src);
@@ -1270,6 +1521,7 @@ fn check_file_components(
                 in src,
                 width,
                 budget,
+                receipts.seed,
                 false,
                 inout erased
             );
@@ -1587,6 +1839,7 @@ pub fn file_premises(
     inout evidence: self::premise_core::Premises
 ) -> Report {
     evidence.clauses.truncate(0);
+    evidence.guards.truncate(0);
     evidence.vacuous = false;
     let mut output = ChunkSeq::new[u8]();
     let mut receipts = disabled();
@@ -1602,6 +1855,9 @@ pub fn file_premises(
         inout capture,
         inout evidence
     );
+    if report.status != VERIFIED {
+        evidence.guards.truncate(0);
+    }
     if report.status != VERIFIED && !(report.status == VACUOUS && evidence.vacuous) {
         evidence.clauses.truncate(0);
     }
@@ -1669,7 +1925,8 @@ pub fn ordinary_module(in source: Str) -> bool {
 }
 
 pub fn has_contract(in bytes: Slice[u8]) -> bool {
-    if find(in bytes, in "quotient".as_bytes()) == Option::None
+    if find(in bytes, in self::scoped_assertion::GHOST.as_bytes()) == Option::None
+        && find(in bytes, in "quotient".as_bytes()) == Option::None
         && find(in bytes, in self::type_invariant::TRAIT.as_bytes()) == Option::None
         && find(in bytes, in "logic".as_bytes()) == Option::None
         && find(in bytes, in "proof".as_bytes()) == Option::None
@@ -1699,6 +1956,11 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
         if trivia_kind(k) {
             continue;
         }
+        if self::ghost_linear::marker(in tokens, in bytes, i)
+            || self::scoped_assertion::executable_marker(in tokens, in bytes, i)
+        {
+            return true;
+        }
         if previous < tokens.kind.len() && k == k_lower() {
             let item_start = earlier == tokens.kind.len()
                 || tokens.kind.try_get(earlier) == Option::Some(k_r_brace())
@@ -1708,7 +1970,8 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
                 && (token_spells(in tokens, i, in bytes, in "proof")
                     || token_spells(in tokens, i, in bytes, in "logic"));
             let clause = token_spells(in tokens, i, in bytes, in REQUIRES)
-                || token_spells(in tokens, i, in bytes, in ENSURES);
+                || token_spells(in tokens, i, in bytes, in ENSURES)
+                || token_spells(in tokens, i, in bytes, in "try_ensures");
             let returned = earlier < tokens.kind.len()
                 && tokens.kind.try_get(earlier) == Option::Some(k_arrow())
                 && (token_spells(in tokens, previous, in bytes, in "bool")
