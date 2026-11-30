@@ -58,6 +58,7 @@ mod native_vector;
 #[path = "native_parallel.rs"]
 mod parallel;
 pub(crate) use native_vector::registers as vector_registers;
+pub use parallel::compile_packages;
 /// Source Strata region blocks lowered to `vesper_region_*` runtime calls.
 #[path = "regions/native.rs"]
 mod regions;
@@ -191,6 +192,10 @@ fn instance_key(name: &str, vars: &BTreeMap<String, Type>) -> String {
 /// top-level function ([`function_arguments`]): `"$fn:<param>"` maps to
 /// `Type::Named(<function>, [])`. `$` never starts a generic name, so
 /// substitution ignores these entries.
+/// The user trap code of code the walk proves unreachable: the end of a
+/// match with no arm taken, an `Unreachable` terminator, and the return of a
+/// call whose result type is `Never`.
+const UNREACHABLE_TRAP_CODE: u8 = 1;
 const FN_ARG: &str = "$fn:";
 /// Stack the native lowering keeps free before it recurses into a nested
 /// graph or expression; below it, the recursion moves to a new segment of
@@ -6196,6 +6201,21 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
                 values.insert(inst.dest, value);
                 self.def_var(registers[&inst.dest], value);
+                // A call that returns `Never` does not come back: what follows
+                // is unreachable. Without the trap the failure helper's
+                // return edge rejoins the code after it, and every value
+                // live there is live across the call, which costs the hot
+                // path callee-saved registers and frame spills.
+                if inst.ty.name() == "Never"
+                    && matches!(inst.op, crate::ir::Op::Call { .. })
+                    && self.abi.optimize
+                {
+                    self.b
+                        .ins()
+                        .trap(ir::TrapCode::unwrap_user(UNREACHABLE_TRAP_CODE));
+                    let dead = self.b.create_block();
+                    self.b.switch_to_block(dead);
+                }
                 if inst.ty.name() != "Never" {
                     self.drop_temporaries(&temporaries, f, i, inst_idx, &values)?;
                 }
@@ -6404,11 +6424,15 @@ impl<M: Module> Codegen<'_, '_, M> {
                         self.b.switch_to_block(next);
                     }
                     if !closed {
-                        self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+                        self.b
+                            .ins()
+                            .trap(ir::TrapCode::unwrap_user(UNREACHABLE_TRAP_CODE));
                     }
                 }
                 Terminator::Unreachable => {
-                    self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+                    self.b
+                        .ins()
+                        .trap(ir::TrapCode::unwrap_user(UNREACHABLE_TRAP_CODE));
                 }
             }
         }
@@ -8427,7 +8451,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                     self.local_types = type_scope.clone();
                     self.b.switch_to_block(no);
                 }
-                self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+                self.b
+                    .ins()
+                    .trap(ir::TrapCode::unwrap_user(UNREACHABLE_TRAP_CODE));
                 if result_ty.is_none() {
                     return Err("native empty match has no reachable result".into());
                 }

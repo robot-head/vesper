@@ -1,5 +1,5 @@
 //! Stage 2 builds @vesper/stage2-native and checks the architecture,
-//! symbols and relocations of its ELF and Mach-O objects. A C caller
+//! symbols and relocations of its ELF, Mach-O, and COFF objects. A C caller
 //! links and exercises the x86-64 Linux entries (SH7, #2209).
 use super::support::*;
 use std::path::Path;
@@ -259,7 +259,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              let mut value = seed;\n\
              let prior = value;\n\
              let done = apply_delta(inout value, (), delta, active);\n\
-             apply_delta(value, done, 1, true);\n\
+             apply_delta(inout value, done, 1, true);\n\
              wrapping_add(wrapping_mul(prior, 3), value)\n\
          }\n\
          fn tuple_tick(inout state: i64) -> i64 {\n\
@@ -270,12 +270,15 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          fn twice_field(value: i64) -> i64 { wrapping_mul(value, 2) }\n\
          pub fn tuple_value(a: i64, b: i64, flag: bool) -> i64 {\n\
              let mut state = a;\n\
-             let tuple = (tuple_tick(state), b, tuple_tick(state));\n\
+             let tuple = (tuple_tick(inout state), b, tuple_tick(inout state));\n\
              let alias = tuple;\n\
              if flag {\n\
                  let (first, _, last) = alias;\n\
                  wrapping_add(wrapping_mul(first, 5), last)\n\
-             } else { wrapping_sub(twice_field(alias.1), state) }\n\
+             } else {\n\
+                 let (_, middle, _) = alias;\n\
+                 wrapping_sub(twice_field(middle), state)\n\
+             }\n\
          }\n\
          copy struct FieldValues { left: i64, right: i64, bias: i64 }\n\
          linear struct NativeTicket { id: i64 }\n\
@@ -285,7 +288,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          }\n\
          pub fn record_value(a: i64, b: i64, flag: bool) -> i64 {\n\
              let mut state = consume_ticket(sink NativeTicket { id: a });\n\
-             let record = FieldValues { right: tuple_tick(state), bias: b, left: tuple_tick(state) };\n\
+             let record = FieldValues { right: tuple_tick(inout state), bias: b, left: tuple_tick(inout state) };\n\
              let alias = record;\n\
              if flag { wrapping_add(twice_field(alias.left), alias.bias) }\n\
              else { wrapping_sub(alias.right, alias.left) }\n\
@@ -303,12 +306,12 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              double = double * scale;\n\
          }\n\
          pub fn scalar_inout(inout byte: i8, inout active: bool, inout single: f32, inout double: f64, step: f32, scale: f64, change: bool) -> u64 {\n\
-             if change { step_scalars(byte, active, single, double, step, scale); };\n\
+             if change { step_scalars(inout byte, inout active, inout single, inout double, step, scale); };\n\
              let mut local = byte;\n\
              let mut flipped = active;\n\
              let mut s = single;\n\
              let mut d = double;\n\
-             step_scalars(local, flipped, s, d, step, scale);\n\
+             step_scalars(inout local, inout flipped, inout s, inout d, step, scale);\n\
              if flipped { to_bits_f64(d) } else {\n\
                  let bits: u32 = to_bits_f32(s);\n\
                  wrapping_add(widen_u64(bits), wrapping_u64(widen_i64(local)))\n\
@@ -364,9 +367,9 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          }\n\
          pub fn aggregate_calls(seed: i64, choose: bool, sample: f32) -> u64 {\n\
              let mut state = seed;\n\
-             let first = sample_cells(state, 2, sample, choose);\n\
-             let (short, changed) = pair_cells(state, 5);\n\
-             let last = sample_cells(state, 19, sample, !choose);\n\
+             let first = sample_cells(inout state, 2, sample, choose);\n\
+             let (short, changed) = pair_cells(inout state, 5);\n\
+             let last = sample_cells(inout state, 19, sample, !choose);\n\
              if first.active {\n\
                  let bits: u32 = to_bits_f32(first.sample);\n\
                  wrapping_add(widen_u64(bits), wrapping_u64(widen_i64(last.tag)))\n\
@@ -487,6 +490,27 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          pub fn short_circuit_fault() -> bool { false && 1 / 0 == 1 }\n\
          fn checked_product(a: i64, b: i64) -> Result[i64, i64] eff [Fail[ArithOverflow]] {\n\
              if a == 0 { Err(-1) } else { Ok(a * b) }\n\
+         }\n\
+         copy enum NestedPayload {\n\
+             Empty,\n\
+             Fields { inner: Option[Option[i64]], middle: i64, flag: Option[u8] }\n\
+         }\n\
+         fn nested_depth(value: Option[Option[i64]]) -> i64 {\n\
+             match value { Some(Some(n)) => n, Some(None) => -1, None => -2 }\n\
+         }\n\
+         fn inspect_nested(value: NestedPayload) -> i64 {\n\
+             match value {\n\
+                 NestedPayload::Fields { inner: Some(Some(7)), middle, flag: None } => middle,\n\
+                 NestedPayload::Fields { inner, middle, flag: Some(5) } => wrapping_add(nested_depth(inner), middle),\n\
+                 NestedPayload::Fields { inner: _, middle: _, flag: _ } => -3,\n\
+                 NestedPayload::Empty => -4,\n\
+             }\n\
+         }\n\
+         pub fn nested_payloads(value: i64) -> (Option[Option[i64]], i64, i64, i64) {\n\
+             let inner = Some(Some(value));\n\
+             let a = inspect_nested(NestedPayload::Fields { middle: 19, inner, flag: None });\n\
+             let b = inspect_nested(NestedPayload::Fields { inner, middle: 20, flag: Some(5) });\n\
+             (inner, a, b, nested_depth(Some(None)))\n\
          }\n\
          pub fn handle_product(a: i64, b: i64) -> i64 {\n\
              handle Fail[ArithOverflow] in {\n\
@@ -763,6 +787,74 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
             ..
         }
     )));
+    let arm_target = "aarch64-apple-darwin";
+    assert_eq!(compile_with(&["calls", "--target", arm_target]), 0);
+    let mac_bytes = std::fs::read(&object).unwrap();
+    let mac = object::File::parse(mac_bytes.as_slice()).unwrap();
+    assert_eq!(mac.format(), object::BinaryFormat::MachO);
+    assert_eq!(mac.architecture(), object::Architecture::Aarch64);
+    assert!(mac.symbol_by_name("_calls").unwrap().is_global());
+    let text = mac.section_by_name("__text").unwrap();
+    assert_eq!(text.align(), 4);
+    assert_eq!(text.relocations().count(), 4);
+    assert!(text.relocations().all(|(_, reloc)| matches!(
+        reloc.flags(),
+        object::RelocationFlags::MachO {
+            r_type: object::macho::ARM64_RELOC_BRANCH26,
+            r_pcrel: true,
+            r_length: 2,
+        }
+    )));
+    assert_eq!(
+        compile_with(&["mixed_stack_call", "--target", arm_target]),
+        0
+    );
+    assert_eq!(compile_with(&["mixed_stack", "--target", arm_target]), 0);
+    assert_eq!(compile_with(&["add_one", "--target", arm_target]), 0);
+    let mac_bytes = std::fs::read(&object).unwrap();
+    let mac = object::File::parse(mac_bytes.as_slice()).unwrap();
+    let text = mac.section_by_name("__text").unwrap();
+    for (kind, pc_relative) in [
+        (object::macho::ARM64_RELOC_GOT_LOAD_PAGE21, true),
+        (object::macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12, false),
+    ] {
+        assert!(text.relocations().any(|(_, reloc)| {
+            reloc.flags()
+                == object::RelocationFlags::MachO {
+                    r_type: kind,
+                    r_pcrel: pc_relative,
+                    r_length: 2,
+                }
+        }));
+    }
+    let windows_target = "x86_64-pc-windows-msvc";
+    assert_eq!(compile_with(&["calls", "--target", windows_target]), 0);
+    let coff_bytes = std::fs::read(&object).unwrap();
+    let coff = object::File::parse(coff_bytes.as_slice()).unwrap();
+    assert_eq!(coff.format(), object::BinaryFormat::Coff);
+    assert_eq!(coff.architecture(), object::Architecture::X86_64);
+    assert!(coff.symbol_by_name("calls").unwrap().is_global());
+    let text = coff.section_by_name(".text").unwrap();
+    assert_eq!(text.relocations().count(), 4);
+    assert!(text.relocations().all(|(_, reloc)| reloc.flags()
+        == object::RelocationFlags::Coff {
+            typ: object::pe::IMAGE_REL_AMD64_REL32
+        }));
+    let pdata = coff.section_by_name(".pdata").unwrap();
+    assert_eq!(pdata.relocations().count(), 6);
+    assert!(pdata.relocations().all(|(_, reloc)| reloc.flags()
+        == object::RelocationFlags::Coff {
+            typ: object::pe::IMAGE_REL_AMD64_ADDR32NB
+        }));
+    assert!(coff.section_by_name(".xdata").unwrap().size() > 0);
+    assert_eq!(
+        compile_with(&["mixed_stack_call", "--target", windows_target]),
+        0
+    );
+    assert_eq!(
+        compile_with(&["apply_callback", "--target", windows_target]),
+        0
+    );
     assert_eq!(
         compile("stack_args"),
         0,
@@ -913,6 +1005,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
         "mixed_stack_call",
         "borrowed_fields",
         "handle_product",
+        "nested_payloads",
     ] {
         assert_eq!(
             compile(entry),
@@ -1264,6 +1357,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          extern uint64_t mixed_stack_call(void);\n\
          extern void borrowed_fields(int64_t *, int64_t *, bool);\n\
          extern int64_t handle_product(int64_t, int64_t);\n\
+         extern void nested_payloads(int64_t *, int64_t);\n\
          extern uint64_t enum_pipeline(uint64_t, int8_t, float, bool);\n\
          extern uint64_t forwarded_results(uint64_t *, int8_t, float);\n\
          extern uint64_t generic_enum_pipeline(bool, float, int8_t);\n\
@@ -1484,6 +1578,13 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              borrowed_fields(observed_row, borrowed_row, false);\n\
              if (observed_row[0] != 16 || borrowed_row[0] != 11 || borrowed_row[1] != 17) return 70;\n\
              if (handle_product(2, 3) != 14 || handle_product(0, 5) != -2 || handle_product(INT64_MAX, 2) != -5) return 71;\n\
+             int64_t nested_cells[] = {77, 0, 0, 0, 0, 0, 0, 99};\n\
+             nested_payloads(nested_cells + 1, 7);\n\
+             if (nested_cells[1] != 1 || nested_cells[2] != 1 || nested_cells[3] != 7 || nested_cells[4] != 19\n\
+                 || nested_cells[5] != 27 || nested_cells[6] != -1) return 72;\n\
+             nested_payloads(nested_cells + 1, 3);\n\
+             if (nested_cells[0] != 77 || nested_cells[3] != 3 || nested_cells[4] != -3 || nested_cells[5] != 23\n\
+                 || nested_cells[7] != 99) return 72;\n\
              if (labeled_failure(42, false) != 42 || labeled_failure(42, true) != 49) return 72;\n\
              if (mixed_stack_call() != 65) return 73;\n\
              if (nested_arithmetic(12, 3) != 15 || nested_arithmetic(1, 0) != -2 || nested_arithmetic(INT64_MIN, -1) != -1 || nested_arithmetic(INT64_MAX, 1) != -1) return 66;\n\
@@ -1577,7 +1678,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          pub fn early(flag: bool) -> i64 {\n\
              let ticket = Ticket { id: 1 };\n\
              if flag { return 0; }\n\
-             consume(ticket)\n\
+             consume(sink ticket)\n\
          }\n",
     )
     .unwrap();
@@ -1648,4 +1749,12 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
     .unwrap();
     assert_ne!(compile("main"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("E0615"));
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "pub fn partial(value: Option[Option[i64]]) -> i64 {\n\
+             match value { Some(Some(n)) => n, None => 0 }\n\
+         }\n",
+    )
+    .unwrap();
+    assert_ne!(compile("partial"), 0);
 }

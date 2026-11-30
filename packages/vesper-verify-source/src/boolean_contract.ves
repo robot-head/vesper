@@ -66,6 +66,9 @@ pub struct Parser {
     signature_name_start: u64,
     params: ChunkSeq[u32],
     mutable_params: u64,
+    option_result: bool,
+    pact_receiver: bool,
+    law_methods: ChunkSeq[Logic],
     unit_result: bool,
     sequence_params: ChunkSeq[bool],
     word_elements: ChunkSeq[bool],
@@ -182,15 +185,56 @@ pub fn expression(
     } else if post && !p.unit_result && take_word(inout p, in src, in RESULT) {
         shl(p.domain, p.rows)
     } else {
-        if kind(in p) != k_lower() {
+        let receiver = p.pact_receiver && kind(in p) == @vesper/front::kinds::k_self_kw();
+        if kind(in p) != k_lower() && !receiver {
             return Option::None;
         }
-        let sym = token_sym(in p.tokens, p.pos);
+        let sym = if receiver {
+            self::pact_contract::SELF_SYMBOL
+        } else {
+            token_sym(in p.tokens, p.pos)
+        };
         let universal = spells(in p, in src, in UNIVERSAL);
         let existential = spells(in p, in src, in EXISTENTIAL);
         let old = spells(in p, in src, in PRE_STATE);
         advance(inout p);
-        if take(inout p, k_l_paren()) {
+        if take(inout p, @vesper/front::kinds::k_dot()) {
+            let method = match self::pact_contract::symbol(inout p, k_lower()) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            let mut index = p.params.len();
+            for i in 0..p.params.len() {
+                if p.params.try_get(i) == Option::Some(sym) {
+                    index = i;
+                    break;
+                }
+            }
+            if index >= p.params.len() || !take(inout p, k_l_paren()) {
+                return Option::None;
+            }
+            let mut bits = 0u64;
+            for row in 0..wrapping_mul(p.rows, 2) {
+                if (row & shl(1, index)) != 0 {
+                    bits = bits | shl(1, row);
+                }
+            }
+            let mut target: Option[Logic] = Option::None;
+            for d in p.law_methods {
+                if d.symbol == method {
+                    target = Option::Some(d);
+                    break;
+                }
+            }
+            let def = match target {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            match apply_with_receiver(inout p, in src, post, next, def, Option::Some(bits)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            }
+        } else if take(inout p, k_l_paren()) {
             for i in 0..p.params.len() {
                 if p.params.try_get(i) == Option::Some(sym) {
                     return Option::None;
@@ -409,9 +453,24 @@ pub fn apply_table(
     depth: u64,
     def: Logic
 ) -> Option[u64] {
+    apply_with_receiver(inout p, in src, post, depth, def, Option::None)
+}
+fn apply_with_receiver(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    depth: u64,
+    def: Logic,
+    receiver: Option[u64]
+) -> Option[u64] {
     let mut args = ChunkSeq::new[u64]();
-    for i in 0..def.arity {
-        if i > 0 && !take(inout p, k_comma()) {
+    match receiver {
+        Option::Some(v) => args.push(v),
+        Option::None => {},
+    }
+    let first = args.len();
+    for i in first..def.arity {
+        if i > first && !take(inout p, k_comma()) {
             return Option::None;
         }
         match expression(inout p, in src, post, IMPLICATION_PRECEDENCE, depth) {
@@ -484,6 +543,7 @@ pub fn typed_signature(
 ) -> Option[String] {
     p.params.truncate(0);
     p.mutable_params = 0;
+    p.option_result = false;
     p.unit_result = false;
     p.sequence_params.truncate(0);
     p.word_elements.truncate(0);
@@ -588,18 +648,25 @@ pub fn typed_signature(
             return Option::None;
         }
     } else if take(inout p, k_arrow()) {
-        if p.mutable_params != 0 && take_word(inout p, in src, in "Unit") {
+        if !integer && width == 0 && take_word(inout p, in src, in "Unit") {
             p.unit_result = true;
         } else if !(
             if width != 0 {
-                self::word_contract::take_type(inout p, in src, width)
+                p.option_result = take_word(inout p, in src, in self::word_option::OPTION);
+                if p.option_result {
+                    take(inout p, @vesper/front::kinds::k_l_bracket())
+                        && self::word_contract::take_type(inout p, in src, width)
+                        && take(inout p, @vesper/front::kinds::k_r_bracket())
+                } else {
+                    self::word_contract::take_type(inout p, in src, width)
+                }
             } else {
                 take_word(inout p, in src, in "bool")
             }
         ) {
             return Option::None;
         }
-    } else if p.mutable_params != 0 {
+    } else if !integer && width == 0 {
         p.unit_result = true;
     } else {
         return Option::None;
@@ -709,7 +776,7 @@ fn parse_contract(
     let mut braces: u64 = 1;
     while braces != 0 {
         let k = kind(in p);
-        if p.mutable_params != 0 && spells(in p, in src, in "while") {
+        if !proof && spells(in p, in src, in "while") {
             if !self::loop_contract::annotations(inout p, in src, inout loops) {
                 return Option::None;
             }
@@ -757,7 +824,7 @@ fn verify(
     inout failure: Option[Failure],
     inout receipts: Receipts
 ) -> u64 {
-    if contract.mutable_params != 0 {
+    if contract.mutable_params != 0 || contract.unit_result || contract.loops.len() != 0 {
         return self::state_contract::check(
             in lowered,
             in contract.name.as_str(),
@@ -772,13 +839,34 @@ fn verify(
             inout receipts
         );
     }
-    let need_true = pre & (post ^ ALL);
-    let need_false = pre & (wrapping_shr_u64(post, wrapping_u32(contract.rows)) ^ ALL);
-    let required = need_true | need_false;
-    let primary = check_lowered_table_with_receipts(
+    verify_relation(
         in lowered,
         in contract.name.as_str(),
         contract.arity,
+        contract.rows,
+        pre,
+        post,
+        budget,
+        inout receipts
+    )
+}
+pub fn verify_relation(
+    in lowered: L,
+    in name: Str,
+    arity: u64,
+    rows: u64,
+    pre: u64,
+    post: u64,
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    let need_true = pre & (post ^ ALL);
+    let need_false = pre & (wrapping_shr_u64(post, wrapping_u32(rows)) ^ ALL);
+    let required = need_true | need_false;
+    let primary = check_lowered_table_with_receipts(
+        in lowered,
+        in name,
+        arity,
         need_true,
         required,
         true,
@@ -806,8 +894,8 @@ fn verify(
     }
     check_lowered_table_with_receipts(
         in lowered,
-        in contract.name.as_str(),
-        contract.arity,
+        in name,
+        arity,
         0,
         overlap,
         true,
@@ -944,6 +1032,32 @@ fn check_file(
     inout capture: Capture,
     inout evidence: self::premise_core::Premises
 ) -> Report {
+    let mut batch = self::component_cache::empty();
+    check_file_components(
+        in source,
+        in name,
+        all,
+        budget,
+        emit,
+        inout output,
+        inout receipts,
+        inout capture,
+        inout evidence,
+        inout batch
+    )
+}
+fn check_file_components(
+    in source: Str,
+    in name: Str,
+    all: bool,
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises,
+    inout batch: self::component_cache::Batch
+) -> Report {
     let src = source.as_bytes();
     let mut d = diags_new();
     let tokens = lex_spec_with_limits(
@@ -963,6 +1077,9 @@ fn check_file(
         signature_name_start: 0,
         params: ChunkSeq::new[u32](),
         mutable_params: 0,
+        option_result: false,
+        pact_receiver: false,
+        law_methods: ChunkSeq::new[Logic](),
         unit_result: false,
         sequence_params: ChunkSeq::new[bool](),
         word_elements: ChunkSeq::new[bool](),
@@ -985,6 +1102,32 @@ fn check_file(
         domain: 1
     };
     skip(inout p);
+    if self::quotient_module::detected(in p.tokens, in src) {
+        if !all {
+            return unlocated(INVALID);
+        }
+        return self::quotient_module::check(
+            inout p,
+            in src,
+            budget,
+            emit,
+            inout output,
+            inout receipts
+        );
+    }
+    if self::type_invariant::detected(in p.tokens, in src) {
+        return self::type_invariant::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            budget,
+            emit,
+            inout output,
+            inout receipts
+        );
+    }
+    let mut pact = self::pact_contract::items();
     let mut contracts = ChunkSeq::new[Contract]();
     let mut bodies = ChunkSeq::new[ExecutableBody]();
     let mut erased = ChunkSeq::new[u8]();
@@ -992,6 +1135,42 @@ fn check_file(
     let mut proved = false;
     while kind(in p) != k_eof() {
         let start = w32(in p.tokens.start, p.pos);
+        if self::pact_contract::starts(inout p, in src) {
+            let report = self::pact_contract::read(
+                inout p,
+                in src,
+                inout pact,
+                budget,
+                inout erased,
+                inout receipts
+            );
+            if report.status != VERIFIED {
+                return report;
+            }
+            if all {
+                proved = true;
+            }
+            continue;
+        }
+        if self::pact_call::starts(inout p, in src, in pact) {
+            let mut spelling = ChunkSeq::new[u8]();
+            let outcome = self::pact_call::read(
+                inout p,
+                in src,
+                in pact,
+                budget,
+                inout erased,
+                inout receipts,
+                inout spelling
+            );
+            if outcome.status != VERIFIED {
+                return outcome;
+            }
+            if all || spelling.as_slice().eq(in name.as_bytes()) {
+                proved = true;
+            }
+            continue;
+        }
         if take_word(inout p, in src, in "use") {
             if !self::standard_import::read(inout p, in src) {
                 return unlocated(INVALID);
@@ -1126,6 +1305,14 @@ fn check_file(
         contracts.push(sink contract);
     }
     if bodies.len() == 0 {
+        if pact.owners.len() > 0 {
+            match String::from_utf8(in erased.as_slice()) {
+                Option::Some(v) => if !ordinary_module(in v.as_str()) {
+                    return unlocated(INVALID);
+                },
+                Option::None => return unlocated(INVALID),
+            }
+        }
         if emit {
             output.extend(in erased.as_slice());
         }
@@ -1183,85 +1370,67 @@ fn check_file(
         dump_program(in lowered.program, in lowered.ctx.types, in lowered.ctx.names, inout ir);
         bind_program(inout receipts, in ir.as_slice());
     }
+    self::component_cache::bind(inout batch, in erased);
+    let mut required = ChunkSeq::new[self::transparent_call::Requirement]();
+    for c in contracts {
+        let domain = wrapping_sub(shl(1, c.rows), 1);
+        if (c.pre & domain) != domain {
+            required.push(
+                self::transparent_call::Requirement {
+                    name: self::transparent_call::named(in lowered, in c.name.as_str()),
+                    arity: c.arity,
+                    pre: c.pre
+                }
+            );
+        }
+    }
+    let marked = self::transparent_call::affected(in lowered, in required);
     let mut found = proved || (all && p.logic.len() > 0);
     for i in 0..contracts.len() {
         match contracts.try_get(i) {
             Option::Some(contract) => {
                 if all || same_name(in contract.name.as_str(), in name) {
-                    for j in 0..contract.posts.len() {
-                        match contract.posts.try_get(j) {
-                            Option::Some(post) => {
-                                let mut failure: Option[Failure] = Option::None;
-                                let status = verify(
-                                    in lowered,
-                                    in contract,
-                                    contract.pre,
-                                    post.table,
-                                    budget,
-                                    inout failure,
-                                    inout receipts
-                                );
-                                if status != VERIFIED {
-                                    if status == REFUTED {
-                                        match capture {
-                                            Capture::Requested => {
-                                                match self::replay::find(
-                                                    in lowered,
-                                                    in contract.name.as_str(),
-                                                    contract.arity,
-                                                    contract.pre,
-                                                    post.table,
-                                                    budget
-                                                ) {
-                                                    Option::Some(w) => {
-                                                        let mut witness = w;
-                                                        witness.name_start = contract.name_start;
-                                                        witness
-                                                            .name_end = wrapping_add(
-                                                                contract.name_start,
-                                                                contract.name.len()
-                                                            );
-                                                        capture = Capture::Recorded(witness);
-                                                    },
-                                                    Option::None => {},
-                                                }
-                                            },
-                                            _ => {},
-                                        }
-                                    }
-                                    match failure {
-                                        Option::Some(v) =>
-                                            return Report {
-                                                status: v.status,
-                                                start: v.start,
-                                                end: v.end
-                                            },
-                                        Option::None => {},
-                                    }
-                                    if status == VACUOUS {
-                                        self::premise_core::explain(
-                                            in contract.requirements,
-                                            contract.rows,
-                                            budget,
-                                            inout evidence
-                                        );
-                                    }
-                                    return Report {
-                                        status: status,
-                                        start: post.start,
-                                        end: post.end
-                                    };
-                                }
-                                explain_executable(
-                                    in lowered,
-                                    in contract,
-                                    post.table,
-                                    budget,
-                                    inout evidence
-                                );
-                            },
-                            Option::None => return unlocated(INVALID),
-                        }
+                    self::component_cache::exchange(
+                        inout batch,
+                        contract.name_start,
+                        true,
+                        inout receipts
+                    );
+                    let calls = self::transparent_call::check_requirements(
+                        in lowered,
+                        in contract.name.as_str(),
+                        contract.arity,
+                        contract.pre,
+                        in marked,
+                        in required,
+                        budget,
+                        inout receipts
+                    );
+                    if calls.status != VERIFIED {
+                        self::component_cache::exchange(
+                            inout batch,
+                            contract.name_start,
+                            false,
+                            inout receipts
+                        );
+                        return calls;
+                    }
+                    let report = check_posts(
+                        in lowered,
+                        in contract,
+                        budget,
+                        inout receipts,
+                        inout capture,
+                        inout evidence
+                    );
+                    self::component_cache::exchange(
+                        inout batch,
+                        contract.name_start,
+                        false,
+                        inout receipts
+                    );
+                    if report.status != VERIFIED {
+                        return report;
                     }
                     found = true;
                 }
@@ -1275,6 +1444,77 @@ fn check_file(
     unlocated(if found { VERIFIED } else { INVALID })
 }
 
+fn check_posts(
+    in lowered: L,
+    in contract: Contract,
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises
+) -> Report {
+    for j in 0..contract.posts.len() {
+        match contract.posts.try_get(j) {
+            Option::Some(post) => {
+                let mut failure: Option[Failure] = Option::None;
+                let status = verify(
+                    in lowered,
+                    in contract,
+                    contract.pre,
+                    post.table,
+                    budget,
+                    inout failure,
+                    inout receipts
+                );
+                if status != VERIFIED {
+                    if status == REFUTED {
+                        match capture {
+                            Capture::Requested => {
+                                match self::replay::find(
+                                    in lowered,
+                                    in contract.name.as_str(),
+                                    contract.arity,
+                                    contract.pre,
+                                    post.table,
+                                    budget
+                                ) {
+                                    Option::Some(w) => {
+                                        let mut witness = w;
+                                        witness.name_start = contract.name_start;
+                                        witness
+                                            .name_end = wrapping_add(
+                                                contract.name_start,
+                                                contract.name.len()
+                                            );
+                                        capture = Capture::Recorded(witness);
+                                    },
+                                    Option::None => {},
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    match failure {
+                        Option::Some(v) =>
+                            return Report { status: v.status, start: v.start, end: v.end },
+                        Option::None => {},
+                    }
+                    if status == VACUOUS {
+                        self::premise_core::explain(
+                            in contract.requirements,
+                            contract.rows,
+                            budget,
+                            inout evidence
+                        );
+                    }
+                    return Report { status: status, start: post.start, end: post.end };
+                }
+                explain_executable(in lowered, in contract, post.table, budget, inout evidence);
+            },
+            Option::None => return unlocated(INVALID),
+        }
+    }
+    unlocated(VERIFIED)
+}
 pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
     let mut r#out = ChunkSeq::new[u8]();
     let mut receipts = disabled();
@@ -1312,13 +1552,23 @@ pub fn file_report_with_replay(
     inout receipts: Receipts,
     inout capture: Capture
 ) -> Report {
+    let mut batch = self::component_cache::empty();
+    file_report_with_batch(in source, budget, inout receipts, inout capture, inout batch)
+}
+pub fn file_report_with_batch(
+    in source: Str,
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout batch: self::component_cache::Batch
+) -> Report {
     match capture {
         Capture::Recorded(_) => capture = Capture::Requested,
         _ => {},
     }
     let mut r#out = ChunkSeq::new[u8]();
     let mut evidence = self::premise_core::premises(false);
-    check_file(
+    check_file_components(
         in source,
         in "",
         true,
@@ -1327,7 +1577,8 @@ pub fn file_report_with_replay(
         inout r#out,
         inout receipts,
         inout capture,
-        inout evidence
+        inout evidence,
+        inout batch
     )
 }
 pub fn file_premises(
@@ -1418,7 +1669,9 @@ pub fn ordinary_module(in source: Str) -> bool {
 }
 
 pub fn has_contract(in bytes: Slice[u8]) -> bool {
-    if find(in bytes, in "logic".as_bytes()) == Option::None
+    if find(in bytes, in "quotient".as_bytes()) == Option::None
+        && find(in bytes, in self::type_invariant::TRAIT.as_bytes()) == Option::None
+        && find(in bytes, in "logic".as_bytes()) == Option::None
         && find(in bytes, in "proof".as_bytes()) == Option::None
         && find(in bytes, in REQUIRES.as_bytes()) == Option::None
         && find(in bytes, in ENSURES.as_bytes()) == Option::None
@@ -1433,6 +1686,11 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
         max_tokens(),
         max_diagnostics()
     );
+    if self::quotient_module::detected(in tokens, in bytes)
+        || self::type_invariant::detected(in tokens, in bytes)
+    {
+        return true;
+    }
     let mut previous = tokens.kind.len();
     let mut earlier = tokens.kind.len();
     let mut marked = false;
