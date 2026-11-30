@@ -1,5 +1,6 @@
 use self::proto_message::{parse_message};
-use self::proto_compile::{compile_scalar_schema, compile_mixed_schema};
+use self::proto_compile::{compile_scalar_schema, compile_mixed_schema, compile_dynamic_schema};
+use self::proto_dynamic::{Kind as DynamicKind};
 use self::proto_scalar_codec::{ScalarKind, ScalarField, ScalarValue, encode, decode};
 
 const NEWLINE: u8 = 10;
@@ -180,6 +181,79 @@ pub fn emit_mixed_codec(
     output.extend(in source[message.name_start..message.name_end]);
     output.extend(
         in "_schema();\n    decode(in fields.as_slice(), in bytes, max_bytes, max_fields, max_items)\n}\n"
+            .as_bytes()
+    );
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+// Emit a dynamic codec for flat scalar, string, and bytes fields. String and
+// byte values are ranges in the caller's input or supplied data buffer.
+pub fn emit_dynamic_codec(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let schema = match compile_dynamic_schema(in source, max_source_bytes, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind};\nuse @vesper-codegen/core::proto_dynamic::{Field, Kind, Value, encode, decode};\n\nfn proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_schema() -> ChunkSeq[Field] {\n    let mut fields = ChunkSeq::new[Field]();\n"
+            .as_bytes()
+    );
+    for field in schema.as_slice() {
+        output.extend(in "    fields.push(Field { number: ".as_bytes());
+        emit_decimal(inout output, field.number);
+        output.extend(in ", kind: ".as_bytes());
+        match field.kind {
+            DynamicKind::Bytes => output.extend(in "Kind::Bytes".as_bytes()),
+            DynamicKind::Text => output.extend(in "Kind::Text".as_bytes()),
+            DynamicKind::Scalar(kind) => {
+                output.extend(in "Kind::Scalar(ScalarKind::".as_bytes());
+                let variant = scalar_variant(kind);
+                output.extend(in variant.as_bytes());
+                output.extend(in ")".as_bytes());
+            },
+        }
+        if field.repeated {
+            output.extend(in ", repeated: true });\n".as_bytes());
+        } else {
+            output.extend(in ", repeated: false });\n".as_bytes());
+        }
+    }
+    output.extend(in "    fields\n}\n\npub fn proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_encode(in values: Slice[Value], in data: Slice[u8], max_bytes: u64, max_fields: u64, max_values: u64) -> Option[ChunkSeq[u8]] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_schema();\n    encode(in fields.as_slice(), in values, in data, max_bytes, max_fields, max_values)\n}\n\npub fn proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_decode(in bytes: Slice[u8], max_bytes: u64, max_fields: u64, max_values: u64) -> Option[ChunkSeq[Value]] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_schema();\n    decode(in fields.as_slice(), in bytes, max_bytes, max_fields, max_values)\n}\n"
             .as_bytes()
     );
     if output.len() > max_output_bytes {
@@ -647,6 +721,31 @@ pub fn emit_with_origins(
 }
 
 test {
+    fn test_dynamic_codec_emission() -> bool {
+        let source = "message M { repeated string names = 3; bytes id = 2; bool flag = 1; }";
+        let output = match emit_dynamic_codec(in source.as_bytes(), 128, 3, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        includes(
+            in output.as_slice(),
+            in "number: 1, kind: Kind::Scalar(ScalarKind::Bool), repeated: false".as_bytes()
+        )
+            && includes(
+                in output.as_slice(),
+                in "number: 2, kind: Kind::Bytes, repeated: false".as_bytes()
+            )
+            && includes(
+                in output.as_slice(),
+                in "number: 3, kind: Kind::Text, repeated: true".as_bytes()
+            )
+            && includes(
+                in output.as_slice(),
+                in "in values, in data, max_bytes, max_fields, max_values".as_bytes()
+            )
+            && emit_dynamic_codec(in source.as_bytes(), 128, 3, 1) == Option::None
+    }
+
     fn test_framed_typed_codec_emission() -> bool {
         let source = "message M { repeated uint32 counts = 2; bool flag = 1; }";
         let output = match emit_framed_typed_codec(in source.as_bytes(), 128, 2, 8192) {
