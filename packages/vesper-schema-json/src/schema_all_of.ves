@@ -10,6 +10,8 @@ const OBJECT_TYPE: Str = "object";
 const ALL_OF_KEY: Str = "allOf";
 const PROPERTIES_KEY: Str = "properties";
 const REQUIRED_KEY: Str = "required";
+const ADDITIONAL_PROPERTIES_KEY: Str = "additionalProperties";
+const JSON_FALSE: Str = "false";
 const VALIDATION_NAME: Str = "Branch";
 const COMMA: u8 = 44;
 const QUOTE: u8 = 34;
@@ -18,6 +20,7 @@ const MAX_OUTPUT_UNLIMITED: u64 = 18446744073709551615;
 copy struct Property {
     name: SourceRange,
     branch: u64,
+    closed_declarations: u64,
     required: bool,
     nullable: bool,
     allow_false: bool,
@@ -29,6 +32,7 @@ struct Properties {
     names: ChunkSeq[u8],
     fields: ChunkSeq[Property],
     remaining_comparison_work: u64,
+    closed_branches: u64,
 }
 
 copy struct CompositionFrame {
@@ -36,8 +40,8 @@ copy struct CompositionFrame {
     end: u64,
 }
 
-// Only accept keywords whose semantics survive flattening. In particular,
-// branch-local additionalProperties cannot be applied to the combined record.
+// Composition nodes carry only their children and optional object type.
+// Leaf branches can additionally restrict the set of permitted properties.
 fn allowed_object(in doc: Doc, in source: Slice[u8], index: u64, composition: bool) -> bool {
     let object = tok(in doc.tokens, index);
     if object.kind != Kind::Object {
@@ -66,6 +70,7 @@ fn allowed_object(in doc: Doc, in source: Slice[u8], index: u64, composition: bo
             }
         } else if !key.as_slice().eq(in PROPERTIES_KEY.as_bytes())
             && !key.as_slice().eq(in REQUIRED_KEY.as_bytes())
+            && !key.as_slice().eq(in ADDITIONAL_PROPERTIES_KEY.as_bytes())
         {
             return false;
         }
@@ -99,14 +104,14 @@ fn merge_property(
         let combined = Property {
             name: prior.name,
             branch: field.branch,
+            closed_declarations: wrapping_add(prior.closed_declarations, field.closed_declarations),
             required: prior.required || field.required,
             nullable: prior.nullable && field.nullable,
             allow_false: prior.allow_false && field.allow_false,
             allow_true: prior.allow_true && field.allow_true,
             allow_null: prior.allow_null && field.allow_null,
         };
-        return (combined.allow_false || combined.allow_true || combined.allow_null)
-            && merged.fields.try_set(index, combined);
+        return merged.fields.try_set(index, combined);
     }
     if merged.fields.len() == max_fields {
         return false;
@@ -165,6 +170,26 @@ fn merge_branch(
     if !checked {
         return false;
     }
+    let (checked, additional) = lookup_checked(
+        in doc,
+        in source,
+        branch,
+        in ADDITIONAL_PROPERTIES_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return false;
+    }
+    // emit_record already checked that an explicit value is Boolean.
+    let closed = match additional {
+        Option::Some(index) => {
+            let token = tok(in doc.tokens, index);
+            source[token.start..token.end].eq(in JSON_FALSE.as_bytes())
+        },
+        Option::None => false,
+    };
+    let closed_declarations = if closed { 1 } else { 0 };
+    merged.closed_branches = wrapping_add(merged.closed_branches, closed_declarations);
     let object = tok(in doc.tokens, properties);
     let mut member = wrapping_add(properties, 1);
     while member < object.next {
@@ -199,15 +224,14 @@ fn merge_branch(
         let field = Property {
             name: SourceRange { start: 0, end: 0 },
             branch,
+            closed_declarations,
             required: field_required,
             nullable,
             allow_false,
             allow_true,
             allow_null: allow_null && nullable,
         };
-        if !(field.allow_false || field.allow_true || field.allow_null)
-            || !merge_property(inout merged, in name.as_slice(), field, max_fields)
-        {
+        if !merge_property(inout merged, in name.as_slice(), field, max_fields) {
             return false;
         }
         member = tok(in doc.tokens, property).next;
@@ -250,6 +274,15 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
     output.extend(in "{\"type\":\"object\",\"properties\":{".as_bytes());
     let mut separator = false;
     for field in merged.fields.as_slice() {
+        if field.closed_declarations != merged.closed_branches {
+            if field.required {
+                return Option::None;
+            }
+            continue;
+        }
+        if !(field.allow_false || field.allow_true || field.allow_null) {
+            return Option::None;
+        }
         if separator {
             output.push(COMMA);
         }
@@ -274,7 +307,11 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
             return Option::None;
         }
     }
-    output.extend(in "]}".as_bytes());
+    output.extend(in "]".as_bytes());
+    if merged.closed_branches != 0 {
+        output.extend(in ",\"additionalProperties\":false".as_bytes());
+    }
+    output.extend(in "}".as_bytes());
     if output.len() > max_bytes {
         return Option::None;
     }
@@ -298,9 +335,9 @@ fn composition_frame(
     Option::Some(CompositionFrame { next_branch: first, end: token.next })
 }
 
-// Flatten nonempty allOf compositions of open Boolean record schemas.
+// Flatten nonempty allOf compositions of Boolean record schemas.
 // Every branch declares its own required properties, and duplicate fields
-// intersect their Boolean/null domains.
+// intersect their Boolean/null domains. Closed branches intersect allowed names.
 pub fn flatten_boolean_all_of(
     in input: Slice[u8],
     schema: SourceRange,
@@ -343,7 +380,8 @@ pub fn flatten_boolean_all_of(
     let mut merged = Properties {
         names: ChunkSeq::new[u8](),
         fields: ChunkSeq::new[Property](),
-        remaining_comparison_work: budget.max_work
+        remaining_comparison_work: budget.max_work,
+        closed_branches: 0,
     };
     loop {
         if frame.next_branch >= frame.end {
@@ -616,7 +654,96 @@ test {
         }
     }
 
-    fn test_flatten_rejects_closed_and_incompatible_branches() -> bool {
+    fn test_closed_branches_intersect_allowed_names() -> bool {
+        handle Fail[Error] in {
+            let schema = bytes(
+                in json {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "shared": {
+                                    "type": "boolean"
+                                },
+                                "left": {
+                                    "type": "boolean"
+                                }
+                            },
+                            "required": ["shared"],
+                            "additionalProperties": false
+                        },
+                         {
+                            "type": "object",
+                            "properties": {
+                                "shared": {
+                                    "type": "boolean",
+                                    "const": true
+                                },
+                                "right": {
+                                    "type": "boolean"
+                                }
+                            },
+                            "additionalProperties": false
+                        }
+                    ]
+                }
+            );
+            let span = SourceRange { start: 0, end: schema.len() };
+            let flat = match flatten_boolean_all_of(in schema.as_slice(), span, budget(), 3) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let flat_span = SourceRange { start: 0, end: flat.len() };
+            let allowed = bytes(
+                in json {
+                    "shared": true
+                }
+            );
+            let excluded = bytes(
+                in json {
+                    "shared": true,
+                    "left": false
+                }
+            );
+            let invalid = bytes(
+                in json {
+                    "shared": false
+                }
+            );
+            decode_boolean_record(
+                in flat.as_slice(),
+                flat_span,
+                in allowed.as_slice(),
+                budget(),
+                3,
+                4096
+            )
+                != Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_span,
+                    in excluded.as_slice(),
+                    budget(),
+                    3,
+                    4096
+                )
+                    == Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_span,
+                    in invalid.as_slice(),
+                    budget(),
+                    3,
+                    4096
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_flatten_rejects_forbidden_required_fields_and_incompatible_domains() -> bool {
         handle Fail[Error] in {
             let closed = bytes(
                 in json {
@@ -625,6 +752,15 @@ test {
                             "type": "object",
                             "properties": {},
                             "additionalProperties": false
+                        },
+                         {
+                            "type": "object",
+                            "properties": {
+                                "flag": {
+                                    "type": "boolean"
+                                }
+                            },
+                            "required": ["flag"]
                         }
                     ]
                 }
