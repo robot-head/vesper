@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_valid_name(name: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_validate_limits(metadata_file_bytes: i64, metadata_total_bytes: i64, target_bytes: i64, targets_total_bytes: i64, files: i64, directory_depth: i64, json_depth: i64, roles: i64, root_updates: i64, checkpoint_bytes: i64) -> i64;
     fn vesper_loom_tuf_tuf_verify_ed25519_quorum(payload: i64, role_keyids: i64, threshold: i64, pubkeys: i64, sigs: i64) -> i64;
+    fn vesper_loom_tuf_tuf_verify_role_quorum(payload: i64, role_keyids: i64, threshold: i64, key_ids: i64, key_kinds: i64, key_flat: i64, key_lens: i64, sig_ids: i64, sig_flat: i64, sig_lens: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `loom_tuf`.
@@ -161,5 +162,14 @@ pub fn tuf_verify_ed25519_quorum(payload: &[u8], role_keyids: &[u8], threshold: 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(payload, |seq_payload| vesper_port_abi::with_seq(role_keyids, |seq_role_keyids| vesper_port_abi::with_seq(pubkeys, |seq_pubkeys| vesper_port_abi::with_seq(sigs, |seq_sigs| unsafe { vesper_loom_tuf_tuf_verify_ed25519_quorum(seq_payload as i64, seq_role_keyids as i64, threshold as i64, seq_pubkeys as i64, seq_sigs as i64) }))));
+    raw as u64
+}
+
+/// Calls `tuf_verify_role_quorum` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_verify_role_quorum`).
+pub fn tuf_verify_role_quorum(payload: &[u8], role_keyids: &[u8], threshold: u64, key_ids: &[u8], key_kinds: &[u64], key_flat: &[u8], key_lens: &[u64], sig_ids: &[u8], sig_flat: &[u8], sig_lens: &[u64]) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_verify_role_quorum` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(payload, |seq_payload| vesper_port_abi::with_seq(role_keyids, |seq_role_keyids| vesper_port_abi::with_seq(key_ids, |seq_key_ids| vesper_port_abi::with_seq(key_kinds, |seq_key_kinds| vesper_port_abi::with_seq(key_flat, |seq_key_flat| vesper_port_abi::with_seq(key_lens, |seq_key_lens| vesper_port_abi::with_seq(sig_ids, |seq_sig_ids| vesper_port_abi::with_seq(sig_flat, |seq_sig_flat| vesper_port_abi::with_seq(sig_lens, |seq_sig_lens| unsafe { vesper_loom_tuf_tuf_verify_role_quorum(seq_payload as i64, seq_role_keyids as i64, threshold as i64, seq_key_ids as i64, seq_key_kinds as i64, seq_key_flat as i64, seq_key_lens as i64, seq_sig_ids as i64, seq_sig_flat as i64, seq_sig_lens as i64) })))))))));
     raw as u64
 }

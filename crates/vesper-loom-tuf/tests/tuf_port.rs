@@ -1,13 +1,19 @@
 //! Differential and ABBA flip-gate tests for `@vesper/loom-tuf`
 //! (Rust-exit SH6 lane 16, #1411 / #2295).
-use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::rsa::KeySize;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ED25519, EcdsaKeyPair, Ed25519KeyPair,
+    KeyPair, RSA_PSS_2048_8192_SHA256, RSA_PSS_SHA256, RsaKeyPair, UnparsedPublicKey,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
 use std::time::Instant;
 use vesper_loom_tuf::{
-    Limits, is_valid_target_name, percent_decode_role, percent_encode_role, sha256_hex,
-    validate_delegation_graph, validate_json_bounds, verify_ed25519_quorum,
+    Limits, RoleKey, RoleKeyKind, RoleSignature, is_valid_target_name, percent_decode_role,
+    percent_encode_role, sha256_hex, validate_delegation_graph, validate_json_bounds,
+    verify_ed25519_quorum, verify_role_quorum,
 };
 
 const ABBA_WARMUP_EPOCHS: usize = 2;
@@ -175,6 +181,42 @@ mod reference {
         }
         Err("role signature threshold not met")
     }
+    pub fn verify_role_quorum(
+        payload: &[u8],
+        role_keyids: &[[u8; 32]],
+        threshold: u64,
+        keys: &[RoleKey<'_>],
+        signatures: &[RoleSignature<'_>],
+    ) -> Result<(), &'static str> {
+        if threshold == 0 {
+            return Err("invalid role threshold");
+        }
+        let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut valid = 0u64;
+        for s in signatures {
+            if !seen.insert(s.keyid) {
+                return Err("duplicate signature keyid");
+            }
+            if !role_keyids.contains(&s.keyid) {
+                continue;
+            }
+            if let Some(k) = keys.iter().find(|k| k.id == s.keyid) {
+                let alg: &dyn aws_lc_rs::signature::VerificationAlgorithm = match k.kind {
+                    RoleKeyKind::Ed25519 => &ED25519,
+                    RoleKeyKind::EcdsaP256 => &ECDSA_P256_SHA256_ASN1,
+                    RoleKeyKind::RsaPssSha256 => &RSA_PSS_2048_8192_SHA256,
+                };
+                if alg.verify_sig(k.public, payload, s.sig).is_ok() {
+                    valid += 1;
+                }
+            }
+        }
+        if valid >= threshold {
+            Ok(())
+        } else {
+            Err("role signature threshold not met")
+        }
+    }
 }
 
 fn make_keypair(seed: u8) -> (Ed25519KeyPair, [u8; KEYID_LEN], [u8; PUBKEY_LEN]) {
@@ -182,6 +224,146 @@ fn make_keypair(seed: u8) -> (Ed25519KeyPair, [u8; KEYID_LEN], [u8; PUBKEY_LEN])
     let pk: [u8; PUBKEY_LEN] = kp.public_key().as_ref().try_into().unwrap();
     let kid: [u8; KEYID_LEN] = Sha256::digest(pk).into();
     (kp, kid, pk)
+}
+
+type SignFn = Box<dyn Fn(&[u8]) -> Vec<u8>>;
+
+struct TypedKey {
+    id: [u8; KEYID_LEN],
+    kind: RoleKeyKind,
+    public: Vec<u8>,
+    sign: SignFn,
+}
+
+fn typed_keys() -> Vec<TypedKey> {
+    let rng = SystemRandom::new();
+    let mut keys = Vec::new();
+    for seed in [11u8, 12] {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let public = kp.public_key().as_ref().to_vec();
+        keys.push(TypedKey {
+            id: Sha256::digest(&public).into(),
+            kind: RoleKeyKind::Ed25519,
+            public,
+            sign: Box::new(move |m| kp.sign(m).as_ref().to_vec()),
+        });
+    }
+    for _ in 0..2 {
+        let kp = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        let public = kp.public_key().as_ref().to_vec();
+        let rng = SystemRandom::new();
+        keys.push(TypedKey {
+            id: Sha256::digest(&public).into(),
+            kind: RoleKeyKind::EcdsaP256,
+            public,
+            sign: Box::new(move |m| kp.sign(&rng, m).unwrap().as_ref().to_vec()),
+        });
+    }
+    let kp = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+    let public = kp.public_key().as_ref().to_vec();
+    keys.push(TypedKey {
+        id: Sha256::digest(&public).into(),
+        kind: RoleKeyKind::RsaPssSha256,
+        public,
+        sign: Box::new(move |m| {
+            let mut sig = vec![0u8; kp.public_modulus_len()];
+            kp.sign(&RSA_PSS_SHA256, &rng, m, &mut sig).unwrap();
+            sig
+        }),
+    });
+    keys
+}
+
+#[test]
+fn role_quorum_matches_tough_reference() {
+    let keys = typed_keys();
+    let role_keys: Vec<RoleKey<'_>> = keys
+        .iter()
+        .map(|k| RoleKey {
+            id: k.id,
+            kind: k.kind,
+            public: &k.public,
+        })
+        .collect();
+    let payload = br#"{"_type":"targets","spec_version":"1.0.0","version":7}"#;
+    let other = br#"{"_type":"targets","spec_version":"1.0.0","version":8}"#;
+    let good: Vec<Vec<u8>> = keys.iter().map(|k| (k.sign)(payload)).collect();
+    let stale: Vec<Vec<u8>> = keys.iter().map(|k| (k.sign)(other)).collect();
+    let mut truncated = good[2].clone();
+    truncated.truncate(truncated.len() - 1);
+    let mut flipped = good[4].clone();
+    flipped[10] ^= 1;
+    let authorized: Vec<[u8; 32]> = keys.iter().take(4).map(|k| k.id).collect();
+    let all: Vec<[u8; 32]> = keys.iter().map(|k| k.id).collect();
+    fn sig_of<'a>(keys: &[TypedKey], i: usize, bytes: &'a [u8]) -> RoleSignature<'a> {
+        RoleSignature {
+            keyid: keys[i].id,
+            sig: bytes,
+        }
+    }
+    macro_rules! sig {
+        ($i:expr, $b:expr) => {
+            sig_of(&keys, $i, $b)
+        };
+    }
+    let mut cases = 0;
+    let signature_sets: Vec<Vec<RoleSignature<'_>>> = vec![
+        vec![],
+        vec![sig!(0, &good[0])],
+        vec![sig!(0, &good[0]), sig!(2, &good[2])],
+        vec![
+            sig!(0, &good[0]),
+            sig!(1, &good[1]),
+            sig!(2, &good[2]),
+            sig!(3, &good[3]),
+        ],
+        vec![sig!(4, &good[4])],
+        vec![sig!(4, &good[4]), sig!(0, &good[0])],
+        vec![sig!(0, &good[0]), sig!(0, &good[0])],
+        vec![sig!(0, &stale[0]), sig!(2, &stale[2])],
+        vec![sig!(2, &truncated), sig!(3, &good[3])],
+        vec![sig!(4, &flipped), sig!(3, &good[3])],
+        vec![sig!(0, &good[2]), sig!(2, &good[0])],
+        vec![sig!(0, &good[0]), sig!(2, &good[2]), sig!(0, &good[0])],
+        vec![
+            RoleSignature {
+                keyid: [9; 32],
+                sig: &good[0],
+            },
+            sig!(1, &good[1]),
+        ],
+        vec![sig!(0, &[]), sig!(4, &[])],
+    ];
+    for role in [&authorized, &all, &Vec::new()] {
+        for threshold in [0u64, 1, 2, 3, 5] {
+            for sigs in &signature_sets {
+                for payload in [&payload[..], &other[..]] {
+                    assert_eq!(
+                        verify_role_quorum(payload, role, threshold, &role_keys, sigs)
+                            .map_err(|e| e.to_string()),
+                        reference::verify_role_quorum(payload, role, threshold, &role_keys, sigs)
+                            .map_err(str::to_owned),
+                        "threshold={threshold} role={} sigs={}",
+                        role.len(),
+                        sigs.len()
+                    );
+                    cases += 1;
+                }
+            }
+        }
+    }
+    // A key that does not decode never verifies.
+    let bad_keys = [RoleKey {
+        id: keys[2].id,
+        kind: RoleKeyKind::EcdsaP256,
+        public: &[0u8; 5],
+    }];
+    let sigs = [sig!(2, &good[2])];
+    assert_eq!(
+        verify_role_quorum(payload, &authorized, 1, &bad_keys, &sigs).is_ok(),
+        reference::verify_role_quorum(payload, &authorized, 1, &bad_keys, &sigs).is_ok()
+    );
+    println!("role quorum cases {cases}");
 }
 
 #[test]
@@ -718,4 +900,81 @@ fn abba_tuf() {
         enc_pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
     }
     println!("flip-gate pairs checkpoint_encode {}", enc_pairs.join(" "));
+}
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_role_quorum() {
+    let keys = typed_keys();
+    let role_keys: Vec<RoleKey<'_>> = keys
+        .iter()
+        .map(|k| RoleKey {
+            id: k.id,
+            kind: k.kind,
+            public: &k.public,
+        })
+        .collect();
+    let payload = vec![b'{'; 2048];
+    let sigs_bytes: Vec<Vec<u8>> = keys.iter().map(|k| (k.sign)(&payload)).collect();
+    let signatures: Vec<RoleSignature<'_>> = keys
+        .iter()
+        .zip(&sigs_bytes)
+        .map(|(k, s)| RoleSignature {
+            keyid: k.id,
+            sig: s,
+        })
+        .collect();
+    let role: Vec<[u8; 32]> = keys.iter().map(|k| k.id).collect();
+    let threshold = keys.len() as u64;
+    let run_rust = || {
+        for _ in 0..ABBA_QUORUM_OPS {
+            assert!(
+                reference::verify_role_quorum(
+                    black_box(&payload),
+                    black_box(&role),
+                    threshold,
+                    black_box(&role_keys),
+                    black_box(&signatures)
+                )
+                .is_ok()
+            );
+        }
+    };
+    let run_vesper = || {
+        for _ in 0..ABBA_QUORUM_OPS {
+            assert!(
+                verify_role_quorum(
+                    black_box(&payload),
+                    black_box(&role),
+                    threshold,
+                    black_box(&role_keys),
+                    black_box(&signatures)
+                )
+                .is_ok()
+            );
+        }
+    };
+    for _ in 0..ABBA_WARMUP_EPOCHS {
+        run_rust();
+        run_vesper();
+        run_vesper();
+        run_rust();
+    }
+    let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+    for _ in 0..ABBA_EPOCHS {
+        let t0 = Instant::now();
+        run_rust();
+        let a1 = t0.elapsed().as_nanos().max(1);
+        let t1 = Instant::now();
+        run_vesper();
+        let b1 = t1.elapsed().as_nanos().max(1);
+        let t2 = Instant::now();
+        run_vesper();
+        let b2 = t2.elapsed().as_nanos().max(1);
+        let t3 = Instant::now();
+        run_rust();
+        let a2 = t3.elapsed().as_nanos().max(1);
+        pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+    }
+    println!("flip-gate pairs role_quorum {}", pairs.join(" "));
 }

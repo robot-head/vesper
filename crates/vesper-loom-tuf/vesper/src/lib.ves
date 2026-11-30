@@ -4,7 +4,9 @@
 //
 // @export abi 4 options
 use self::checkpoint::parse_checkpoint_json as parse_checkpoint_json_impl;
-use @vesper/crypto::{CryptoError, HashAlg, ed25519_verify, hash};
+use @vesper/crypto::{
+    CryptoError, EcdsaAlg, HashAlg, RsaAlg, ecdsa_verify, ed25519_verify, hash, rsa_verify
+};
 
 // ---------------------------------------------------------------------------
 // Named protocol, ASCII, UTF-8, and limit constants.
@@ -102,6 +104,12 @@ const QUORUM_OK: u64 = 0;
 const QUORUM_INSUFFICIENT: u64 = 1;
 const QUORUM_INVALID_THRESHOLD: u64 = 2;
 const QUORUM_BAD_INPUT: u64 = 3;
+const QUORUM_DUPLICATE_KEYID: u64 = 4;
+
+// Key kinds of `tuf_verify_role_quorum` (TUF key type with its one scheme).
+const KEY_KIND_ED25519: u64 = 1;
+const KEY_KIND_ECDSA_P256: u64 = 2;
+const KEY_KIND_RSA_PSS_SHA256: u64 = 3;
 
 // Hex encoding constants.
 const HEX_NIBBLE_MASK: u8 = 15;
@@ -877,6 +885,138 @@ pub fn tuf_verify_ed25519_quorum(
             }
         }
         si = wrapping_add(si, 1);
+    }
+    QUORUM_INSUFFICIENT
+}
+
+// Start of entry `index` in a flat buffer whose entry lengths are `lens`.
+fn entry_offset(in lens: ChunkSeq[u64], index: u64) -> u64 {
+    let mut off: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= index {
+            break;
+        }
+        off = wrapping_add(off, at_u64(in lens, i));
+        i = wrapping_add(i, 1);
+    }
+    off
+}
+
+fn sum_lens(in lens: ChunkSeq[u64]) -> u64 {
+    entry_offset(in lens, lens.len())
+}
+
+fn find_keyid(in ids: ChunkSeq[u8], count: u64, in sig_ids: ChunkSeq[u8], sig_index: u64) -> u64 {
+    let sig_off = wrapping_mul(sig_index, KEYID_BYTES);
+    let mut k: u64 = 0;
+    loop {
+        if k >= count {
+            return count;
+        }
+        if bytes_eq_at(in ids, wrapping_mul(k, KEYID_BYTES), in sig_ids, sig_off, KEYID_BYTES) {
+            return k;
+        }
+        k = wrapping_add(k, 1);
+    }
+}
+
+fn verify_with_key(
+    kind: u64,
+    in key: Slice[u8],
+    in payload: Slice[u8],
+    in sig: Slice[u8]
+) -> bool eff [Ffi[Crypto]] {
+    if kind == KEY_KIND_ED25519 {
+        return ed25519_verify(in key, in payload, in sig);
+    }
+    if kind == KEY_KIND_ECDSA_P256 {
+        return ecdsa_verify(EcdsaAlg::P256Sha256Asn1, in key, in payload, in sig);
+    }
+    if kind == KEY_KIND_RSA_PSS_SHA256 {
+        return rsa_verify(RsaAlg::PssSha256, in key, in payload, in sig);
+    }
+    false
+}
+
+// TUF role threshold check over typed keys, as `tough`'s `Root::verify_role`:
+// a repeated signature keyid is an error; a signature counts when its keyid
+// is authorized for the role, names a known key and verifies; the count must
+// reach the threshold.
+pub fn tuf_verify_role_quorum(
+    in payload: ChunkSeq[u8],
+    in role_keyids: ChunkSeq[u8],
+    threshold: u64,
+    in key_ids: ChunkSeq[u8],
+    in key_kinds: ChunkSeq[u64],
+    in key_flat: ChunkSeq[u8],
+    in key_lens: ChunkSeq[u64],
+    in sig_ids: ChunkSeq[u8],
+    in sig_flat: ChunkSeq[u8],
+    in sig_lens: ChunkSeq[u64]
+) -> u64 eff [Ffi[Crypto]] {
+    if threshold == 0 {
+        return QUORUM_INVALID_THRESHOLD;
+    }
+    let key_count = key_ids.len() >> KEYID_SHIFT;
+    let sig_count = sig_ids.len() >> KEYID_SHIFT;
+    let role_count = role_keyids.len() >> KEYID_SHIFT;
+    if (role_keyids.len() & KEYID_MASK) != 0
+        || (key_ids.len() & KEYID_MASK) != 0
+        || (sig_ids.len() & KEYID_MASK) != 0
+        || key_kinds.len() != key_count
+        || key_lens.len() != key_count
+        || sig_lens.len() != sig_count
+        || sum_lens(in key_lens) != key_flat.len()
+        || sum_lens(in sig_lens) != sig_flat.len()
+    {
+        return QUORUM_BAD_INPUT;
+    }
+    let mut valid: u64 = 0;
+    let mut si: u64 = 0;
+    loop {
+        if si >= sig_count {
+            break;
+        }
+        // A keyid repeated among the signatures fails the whole role.
+        let mut prev: u64 = 0;
+        loop {
+            if prev >= si {
+                break;
+            }
+            if bytes_eq_at(
+                in sig_ids,
+                wrapping_mul(prev, KEYID_BYTES),
+                in sig_ids,
+                wrapping_mul(si, KEYID_BYTES),
+                KEYID_BYTES
+            ) {
+                return QUORUM_DUPLICATE_KEYID;
+            }
+            prev = wrapping_add(prev, 1);
+        }
+        let authorized = find_keyid(in role_keyids, role_count, in sig_ids, si) < role_count;
+        if authorized {
+            let ki = find_keyid(in key_ids, key_count, in sig_ids, si);
+            if ki < key_count {
+                let k_start = entry_offset(in key_lens, ki);
+                let k_end = wrapping_add(k_start, at_u64(in key_lens, ki));
+                let s_start = entry_offset(in sig_lens, si);
+                let s_end = wrapping_add(s_start, at_u64(in sig_lens, si));
+                if verify_with_key(
+                    at_u64(in key_kinds, ki),
+                    in key_flat[k_start..k_end],
+                    in payload.as_slice(),
+                    in sig_flat[s_start..s_end]
+                ) {
+                    valid = wrapping_add(valid, 1);
+                }
+            }
+        }
+        si = wrapping_add(si, 1);
+    }
+    if valid >= threshold {
+        return QUORUM_OK;
     }
     QUORUM_INSUFFICIENT
 }
