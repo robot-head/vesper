@@ -27,18 +27,21 @@ is left except the bare minimum that is impossible to get rid of."
 
 ## The flip bar
 
-**Owner, 2026-11-21:** a module's Rust may be deleted once its Vesper port has
-full function and is within 1.5x of Rust's speed; optimization can come later.
+**Owner, 2026-11-30 (supersedes 2026-11-21's 1.5x bar):** a module's Rust may
+be deleted once its Vesper port has full function and 0 differences, at any
+speed. The ABBA number is recorded, not enforced: put it in the flip PR and in
+the crate's STATUS in `.aspect/rust-census.axl`, and keep one speed follow-up
+issue open per flipped crate. Optimization comes later.
 
 In practice, a crate or compiler module flips when:
 
 1. The differential shows 0 differences over the crate's tests (or, for a
    compiler module, the full suite and the bootstrap corpus), and every test
    of the crate passes against the Vesper build.
-2. The ABBA benchmark's 95% interval has its upper end at or below 1.5x of
-   Rust's time (release builds, the port-compiler profile, the same host).
-   For a compiler module, the whole-compiler build time with the swap is
-   also within 1.5x.
+2. The ABBA benchmark is run and its ratio recorded (release builds, the
+   port-compiler profile, the same host). The reference is 1.5x of Rust's
+   time; a ratio above it does not block the flip and gets a speed
+   follow-up issue.
 3. The crate's Rust tests are converted or kept as a differential against the
    last Rust commit.
 
@@ -82,11 +85,10 @@ flips and deletes without asking the owner.
    row; D must be 0.
 4. **Run it** with `VESPER_PORT_COMPILER=<prebuilt vesper> aspect ci flip-gate -- <crate>`.
    Exit 0 is PASS (every test and the
-   differential pass, and every workload's 95% interval has its upper end at
-   or below 1.5x), 1 is FAIL (a failing test, a difference, or a lower end
-   above 1.5x), 2 is INCONCLUSIVE (an interval crosses 1.5x: rerun on a
-   quieter host or with more epochs, `--epochs 60`), 3 a configuration
-   error. The interval is vesper-bench's exact binomial median interval
+   differential pass and every workload's ratio was recorded; a ratio over
+   1.5x does not fail), 1 is FAIL (a failing test, a difference, or a
+   benchmark that could not run), 2 is INCONCLUSIVE (a check was skipped, a
+   dry run, or too few epochs for an interval), 3 a configuration error. The interval is vesper-bench's exact binomial median interval
    (`analyze_pairs`), computed on exact ratios.
 5. **Flip.** On PASS: make Vesper the only build (a crate outside the
    compiler's closure deletes its Rust; a crate the compiler links moves
@@ -313,6 +315,7 @@ the Rust lines deleted.
 | `doc` (PASS; compiler module, the renderers of `crates/vesper-doc` go at the retirement) | SH5-15 | 0 differences; tests 1/1 pass | render 0.94x [0.93x, 0.97x] n=12 | 0 (1,969 at the retirement) | #2207 |
 | `tensor-check` (PASS; compiler module: the swap answers the diagnostics, while `analyze` for an accepted module and `wire::check` still run in Rust; `src/tensor_types` goes at the retirement) | SH2-14 | 0 differences on 1,518 cases; tests 1/1 pass | all 0.99x [0.96x, 1.08x] n=12; tensor 0.88x [0.81x, 0.91x] n=12 | 0 (5,084 at the retirement) | #2289 |
 | `ir-check` (PASS; compiler module, `src/ir_check.rs` goes at the retirement) | SH5-10 | 0 differences over every corpus world and its mutants; tests 1/1 pass | ir-check-per-call-encode-vesper-decode 0.80x [0.77x, 0.82x] n=12 | 0 (1,210 at the retirement) | #2289 |
+| `word-layout` (PASS; hybrid word arithmetic) | SH0-1 | 0 differences on 4,500 cases; Linux kernel tests 5/5 pass | swap path 1.443x [1.416x, 1.477x] n=120 | 0 | #4254 |
 | `ir-opt` (PASS; compiler module: the swap answers `ir_opt_policy::optimize`, the default `opt` path, with Rust's policy where the package refuses; `src/ir_opt.rs` and `src/ir_opt_policy.rs` go at the retirement) | SH3-4 | 0 differences over every corpus world and its mutants; tests 1/1 pass | ir-opt-swap 0.88x [0.85x, 0.91x] n=12 | 0 (1,475 at the retirement) | #2289 |
 | `inline` (PASS; compiler module: the swap answers `ir_inline::inline` for the native path; `src/ir_inline.rs` and `src/ir_inline/site.rs` go at the retirement) | SH3-11 | 0 differences over every corpus world, tight budgets too; tests pass | inline-program 0.50x [0.48x, 0.50x] n=12 | 0 (2,033 at the retirement) | #2289 |
 | `test-report` (PASS; compiler module: the swap renders the text reports of `vesper test` and `vesper test --doc`; `src/test_report.rs` goes at the retirement) | SH5-14 | 0 differences over every repository `.ves` file; tests 1/1 pass | test-report-end-to-end 1.38x [1.34x, 1.42x] n=12 | 0 (260 at the retirement) | #2684 |

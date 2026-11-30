@@ -595,6 +595,10 @@ fn rust_free_vesper_build_matches_rust() {
         "word_surface",
         "cast_surface",
         "let_else_surface",
+        "text_literal_surface",
+        "byte_literal_surface",
+        "option_required_surface",
+        "option_required_effect",
     ] {
         match cli_executable(&wasmtime, &cli, name, &scratch).and_then(|(_, exe)| outcome(&exe)) {
             Ok((Some(42), output)) if output.is_empty() => {}
