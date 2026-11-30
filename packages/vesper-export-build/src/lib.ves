@@ -24,15 +24,17 @@
 
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, display, substitute, substitute_row, vars_new};
-use @vesper/check-data::util::{add, inc, inc32, n32, put_text_words, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, inc, inc32, n32, put_text_words, stage2_heap_mark, u32_at, u64_at, u8_at, w
+};
 use @vesper/check-data::world::{
     Adt, Field, Generic, Variant, World, bounds_new, mode_of, set_by_symbol
 };
 use @vesper/check-collect::boxes::{needs_box};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, L_SCALAR, Layouts, layout_of, layouts_new};
 use @vesper/check-names-packages::{
-    AssembledModule, assemble_next_bytes, assembly_begin_bytes, assembly_metadata,
-    assembly_parse_errors
+    AssembledModule, assembly_has_diagnostics, assembly_has_sugar_policy, assembly_parse_errors,
+    assembly_public_names
 };
 use @vesper/codegen-export::{export_plan_bytes, render_export_files};
 use @vesper/codegen-export::handoff::{binding_input_of_plan};
@@ -41,15 +43,14 @@ use @vesper/stage2::collect::{CollectedProgram, FnInfo, ParamInfo, collect_progr
 use @vesper/vsys::{parse_and_encode};
 use @vesper/vsys::lexer::{VsysError};
 use @vesper/stage2::{
-    ForeignSource, discover_graph_compact, encode_discovered_graph_compact, foreign_source,
-    sugar_policy_exports_valid
+    ForeignSource, assemble_library_front, discover_graph_compact, foreign_source,
+    library_declarations_shared, load_library_export_graph, sugar_policy_exports_valid
 };
-use @vesper/stage2::loader::{
-    NativePackage, PackageGraph, discover_package_graph, discovered_native_packages,
-    discovered_vsys_paths
-};
+pub use @vesper/stage2::{LibraryFront, Lowered, stage2_lower_library_front};
+use @vesper/stage2::loader::{NativePackage, discovered_native_packages, discovered_vsys_paths};
 use @vesper-std/fs::{IoError, is_file_path, read_path};
-use @vesper-std/intern::{symbol_from_id};
+
+pub use @vesper/stage2::loader::{PackageGraph, discover_package_graph};
 
 const NONE32: u32 = 4294967295;
 const NO_ADT: u32 = 4294967295;
@@ -222,6 +223,54 @@ pub struct ExportFiles {
     // with when the library is compiled (`PlanInput.wrappers`)
     wrappers: ChunkSeq[u8],
     discovery: Option[PackageGraph],
+}
+
+pub struct ExportReuse {
+    enabled: bool,
+    retained: bool,
+    scratch: u64,
+    front: Option[LibraryFront],
+}
+
+pub fn export_reuse(enabled: bool) -> ExportReuse {
+    ExportReuse { enabled: enabled, retained: false, scratch: 0, front: Option::None }
+}
+
+struct ExportDeclarations {
+    names: Names,
+    types: Types,
+    world: World,
+    fns: ChunkSeq[FnInfo],
+    params: ChunkSeq[ParamInfo],
+    fn_generics: ChunkSeq[Generic],
+}
+
+fn export_declarations(sink cp: CollectedProgram) -> ExportDeclarations {
+    ExportDeclarations {
+        names: cp.names,
+        types: cp.types,
+        world: cp.world,
+        fns: cp.fns,
+        params: cp.params,
+        fn_generics: cp.fn_generics
+    }
+}
+
+fn copy_export_declarations(in cp: CollectedProgram) -> ExportDeclarations {
+    let mut fns = ChunkSeq::new[FnInfo]();
+    fns.extend(in cp.fns.as_slice());
+    let mut params = ChunkSeq::new[ParamInfo]();
+    params.extend(in cp.params.as_slice());
+    let mut fn_generics = ChunkSeq::new[Generic]();
+    fn_generics.extend(in cp.fn_generics.as_slice());
+    ExportDeclarations {
+        names: cp.names.deep_clone_in_heap(),
+        types: cp.types.deep_clone_in_heap(),
+        world: cp.world.deep_clone_in_heap(),
+        fns: fns,
+        params: params,
+        fn_generics: fn_generics
+    }
 }
 
 fn declined(why: u8) -> PlanInput {
@@ -1353,7 +1402,7 @@ fn is_plain(in types: Types, t: u32, top: bool) -> bool {
 // over the substituted parameters `cp.params[pa..pa+pn]`, keeping each
 // parameter's passing mode (a `sink` argument is passed bare).
 fn put_wrapper(
-    in cp: CollectedProgram,
+    in cp: ExportDeclarations,
     in ins: Inst,
     pa: u32,
     pn: u32,
@@ -1466,7 +1515,7 @@ const PASS_SINK: u8 = 2;
 // Adds instance `ins`'s wrapper to the collected functions and to
 // `exported` (Rust `instance_wrappers`), or false where Rust refuses it.
 fn add_instance(
-    inout cp: CollectedProgram,
+    inout cp: ExportDeclarations,
     in public: ChunkSeq[bool],
     inout exported: ChunkSeq[u64],
     in ins: Inst,
@@ -2098,6 +2147,28 @@ pub fn export_plan_input(
     in library: Slice[u8],
     in triple: Slice[u8]
 ) -> PlanInput eff [Ffi[StdFs]] {
+    let discovery = discover_graph_compact(in root_dir);
+    let mut reuse = export_reuse(false);
+    let mut plan = export_plan_input_discovered(
+        in root_dir,
+        in library,
+        in triple,
+        in discovery,
+        inout reuse
+    );
+    if plan.declined == DECLINE_NONE {
+        plan.discovery = discovery;
+    }
+    plan
+}
+
+fn export_plan_input_discovered(
+    in root_dir: Slice[u8],
+    in library: Slice[u8],
+    in triple: Slice[u8],
+    in discovery: Option[PackageGraph],
+    inout reuse: ExportReuse
+) -> PlanInput eff [Ffi[StdFs]] {
     let target = match target_of(in triple) {
         Option::Some(t) => t,
         Option::None => {
@@ -2136,11 +2207,10 @@ pub fn export_plan_input(
             Option::None => {},
         }
     }
-    let graph = match discover_graph_compact(in root_dir) {
-        Option::Some(graph) => graph,
+    let vsys_paths = match discovery {
+        Option::Some(graph) => discovered_vsys_paths(in graph),
         Option::None => return declined(DECLINE_LOAD),
     };
-    let vsys_paths = discovered_vsys_paths(in graph);
     for vi in 0..vsys_paths.len() {
         let path = expand_path(in token(in vsys_paths, vi), in target);
         let text = match read_file(in path.as_slice()) {
@@ -2191,51 +2261,50 @@ pub fn export_plan_input(
             Option::None => {},
         }
     }
-    let encoded = match encode_discovered_graph_compact(
-        in graph,
-        in "".as_bytes(),
-        in "".as_bytes(),
-        false
-    ) {
-        Option::Some(b) => b,
-        Option::None => {
-            return declined(DECLINE_LOAD);
+    let mut share = reuse.enabled && imports.len() == 0 && plain.instances.len() == 0;
+    let encoded = match discovery {
+        Option::Some(graph) =>
+            match load_library_export_graph(in graph, in target.os.as_slice(), inout share)
+        {
+            Option::Some(b) => b,
+            Option::None => return declined(DECLINE_LOAD),
         },
+        Option::None => return declined(DECLINE_LOAD),
     };
-    let mut a = assembly_begin_bytes(in encoded.as_slice());
-    let mut mods = ChunkSeq::new[AssembledModule]();
-    loop {
-        match assemble_next_bytes(inout a, in encoded.as_slice()) {
-            Option::Some(m) => mods.push(sink m),
-            Option::None => break,
-        }
-    }
-    if assembly_parse_errors(in a) != 0 {
+    let mut front = assemble_library_front(in encoded.as_slice(), share);
+    if assembly_parse_errors(in front.assembly) != 0 {
         return declined(DECLINE_DIAGNOSTICS);
     }
-    if !sugar_policy_exports_valid(inout a, in mods) {
+    if !sugar_policy_exports_valid(inout front.assembly, in front.modules) {
         return declined(DECLINE_DIAGNOSTICS);
     }
-    let meta = assembly_metadata(sink a);
     // The Rust CLI rejects a package with syntax or assembly errors.
-    if meta.diagnostics.len() > 0 {
+    if assembly_has_diagnostics(in front.assembly) {
         return declined(DECLINE_DIAGNOSTICS);
     }
-    let mut cp = collect_program(in mods);
-    add_box_prelude(inout cp.world, inout cp.names, inout cp.types, in mods);
+    share = share && !assembly_has_sugar_policy(in front.assembly);
+    let mut keep = stage2_heap_mark();
+    let collected = collect_program(in front.modules);
+    let mut cp = if share && library_declarations_shared(in front) {
+        keep = stage2_heap_mark();
+        let planning = copy_export_declarations(in collected);
+        front.declarations = Option::Some(sink collected);
+        planning
+    } else {
+        export_declarations(sink collected)
+    };
+    // The export projection installs ABI-only declarations into its tables.
+    // Shared native declarations always use the original tables.
+    add_box_prelude(inout cp.world, inout cp.names, inout cp.types, in front.modules);
     add_handle_types(inout cp.world, inout cp.names, inout cp.types, in imports);
     // The root module's public names (not qualified), as collected symbols.
+    let names = assembly_public_names(in front.assembly);
     let mut public = ChunkSeq::new[bool]();
-    for i in 0..meta.public_items.len() {
-        let item = u32_at(in meta.public_items, i);
-        if meta.qualified.contains_key(item) {
-            continue;
-        }
-        let mut text = String::new();
-        if !meta.names.resolve_into(symbol_from_id(item), inout text) {
-            continue;
-        }
-        let sym = cp.names.lookup(in text.as_bytes());
+    for i in 0..names.len() {
+        let sym = match names.try_get(i) {
+            Option::Some(text) => cp.names.lookup(in text.as_bytes()),
+            Option::None => continue,
+        };
         if sym == NONE32 {
             continue;
         }
@@ -2423,12 +2492,12 @@ pub fn export_plan_input(
             )));
         }
     }
-    PlanInput {
-        declined: DECLINE_NONE,
-        wrappers: wrappers,
-        bytes: bytes,
-        discovery: Option::Some(graph)
+    if share {
+        reuse.scratch = keep;
+        reuse.front = Option::Some(sink front);
+        reuse.retained = true;
     }
+    PlanInput { declined: DECLINE_NONE, wrappers: wrappers, bytes: bytes, discovery: Option::None }
 }
 
 // The planner's answer (plan.ves `write_plan`) for the package at
@@ -2490,14 +2559,47 @@ pub fn export_selected_files_dir(
     write_interface: bool,
     write_binding: bool
 ) -> ExportFiles eff [Ffi[StdFs]] {
-    let (why, answer, wrappers, discovery) = export_plan_wrappers_dir(
+    let discovery = discover_graph_compact(in root_dir);
+    let mut reuse = export_reuse(false);
+    let mut files = export_selected_files_discovered(
         in root_dir,
         in library,
-        in triple
+        in triple,
+        has_types_path,
+        in types_path,
+        write_interface,
+        write_binding,
+        in discovery,
+        inout reuse
     );
-    if why != DECLINE_NONE {
-        return declined_files(why);
+    if files.declined == DECLINE_NONE {
+        files.discovery = discovery;
     }
+    files
+}
+
+pub fn export_selected_files_discovered(
+    in root_dir: Slice[u8],
+    in library: Slice[u8],
+    in triple: Slice[u8],
+    has_types_path: bool,
+    in types_path: Slice[u8],
+    write_interface: bool,
+    write_binding: bool,
+    in discovery: Option[PackageGraph],
+    inout reuse: ExportReuse
+) -> ExportFiles eff [Ffi[StdFs]] {
+    let plan = export_plan_input_discovered(
+        in root_dir,
+        in library,
+        in triple,
+        in discovery,
+        inout reuse
+    );
+    if plan.declined != DECLINE_NONE {
+        return declined_files(plan.declined);
+    }
+    let answer = export_plan_bytes(in plan.bytes.as_slice());
     let native = match binding_input_of_plan(in answer, false, in NO_TYPES_PATH.as_bytes()) {
         Option::Some(bytes) => bytes,
         Option::None => {
@@ -2517,8 +2619,8 @@ pub fn export_selected_files_dir(
         interface: interface,
         binding: binding,
         native: native,
-        wrappers: wrappers,
-        discovery: discovery
+        wrappers: plan.wrappers,
+        discovery: Option::None
     }
 }
 
