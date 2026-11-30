@@ -1676,8 +1676,15 @@ impl Loader<'_> {
                 }
             }
         }
-        let literals = crate::parser::constant_values(&constants, |name, dependency| {
-            let (package, module) = scopes[name];
+        let literals = crate::parser::constant_values(&constants, |name, dependency, span| {
+            let (mut package, mut module) = scopes[name];
+            if let Some((p, path)) =
+                sugar_definition(&module.parsed.sugar_origins, &module.sugar, span)
+                && (*p != package || *path != module.path)
+            {
+                package = *p;
+                module = packages[package].modules.iter().find(|m| m.path == *path)?;
+            }
             resolver.constant_dependency(package, module, dependency)
         });
         let mut out = Module::default();
@@ -2764,24 +2771,32 @@ struct Renamer<'a> {
     array_nodes_remaining: usize,
     diagnostics: Vec<Diagnostic>,
 }
+fn sugar_definition<'a>(
+    regions: &[SugarEffectRegion],
+    sugar: &'a sugar::ModuleSugar,
+    span: &Span,
+) -> Option<&'a ModuleKey> {
+    regions
+        .iter()
+        .zip(&sugar.origins)
+        .rev()
+        .filter(|(r, _)| {
+            r.expanded.start <= span.start
+                && span.end <= r.expanded.end
+                && !r
+                    .holes
+                    .iter()
+                    .any(|h| h.start <= span.start && span.end <= h.end)
+        })
+        .min_by_key(|(r, _)| r.expanded.len())
+        .map(|(_, (scope, _))| scope)
+}
+
 impl Renamer<'_> {
     fn definition(&self, span: &Span) -> Option<&ModuleKey> {
-        let scope = self.effect_scope.or_else(|| {
-            self.regions
-                .iter()
-                .zip(&self.sugar.origins)
-                .rev()
-                .filter(|(r, _)| {
-                    r.expanded.start <= span.start
-                        && span.end <= r.expanded.end
-                        && !r
-                            .holes
-                            .iter()
-                            .any(|h| h.start <= span.start && span.end <= h.end)
-                })
-                .min_by_key(|(r, _)| r.expanded.len())
-                .map(|(_, (scope, _))| scope)
-        })?;
+        let scope = self
+            .effect_scope
+            .or_else(|| sugar_definition(self.regions, self.sugar, span))?;
         (scope.0 != self.package || scope.1 != self.module).then_some(scope)
     }
     fn span(&self, s: &mut Span) {
@@ -2912,6 +2927,28 @@ impl Renamer<'_> {
             };
         }
     }
+    fn local_constant(&mut self, name: &str, span: &Span) -> Option<String> {
+        if !name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+            return None;
+        }
+        let synthetic = format!("{CONST_PREFIX}{name}");
+        let (target, imported) = if let Some(scope) = self.definition(span) {
+            (
+                self.resolver.sugar_name(scope, &synthetic, Kind::Value)?,
+                true,
+            )
+        } else {
+            (
+                self.names.get(&synthetic)?.0.clone(),
+                !self.own.contains_key(&synthetic),
+            )
+        };
+        if imported {
+            self.audit_package_reference(name, span);
+        }
+        Some(target)
+    }
+
     fn value_name(&mut self, n: &mut String, span: &Span) {
         if n.contains("::") {
             self.type_name(n, span);
@@ -3252,7 +3289,11 @@ impl Renamer<'_> {
             ExprKind::Literal(_) => {}
             ExprKind::Name(n) => {
                 let written = n.contains(CONST_PREFIX);
-                self.value_name(n, &span);
+                if let Some(target) = self.local_constant(n, &span) {
+                    *n = target;
+                } else {
+                    self.value_name(n, &span);
+                }
                 // An imported constant or a path to one is a call of its
                 // function, as the parser makes a module's own (empty
                 // callee span: see `parser::lower_const_names`).

@@ -1,6 +1,8 @@
 //! Literal values of constant declarations with known dependencies.
 
-use super::{CONST_PREFIX, Expr, ExprKind, Function, Item, Literal, Type, const_literal_with};
+use super::{
+    CONST_PREFIX, Expr, ExprKind, Function, Item, Literal, Span, Type, const_literal_with,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Resolves every foldable local constant in a syntax module.
@@ -19,7 +21,7 @@ pub fn local_constant_values(items: &[Item]) -> BTreeMap<String, Literal> {
                 .then(|| (f.name.clone(), f.as_ref()))
         })
         .collect();
-    constant_values(&definitions, |_, written| {
+    constant_values(&definitions, |_, written, _| {
         let target = if written.starts_with(CONST_PREFIX) {
             written.to_owned()
         } else {
@@ -34,20 +36,20 @@ pub fn local_constant_values(items: &[Item]) -> BTreeMap<String, Literal> {
 /// Cycles are left to the ordinary constant checker.
 pub fn constant_values(
     definitions: &BTreeMap<String, &Function>,
-    resolve: impl Fn(&str, &str) -> Option<String>,
+    resolve: impl Fn(&str, &str, &Span) -> Option<String>,
 ) -> BTreeMap<String, Literal> {
     let mut ready = VecDeque::new();
     let mut pending = BTreeMap::new();
     let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (name, definition) in definitions {
-        let mut references = BTreeSet::new();
+        let mut references = Vec::new();
         if let Some(body) = &definition.body {
             dependencies(body, &mut references);
         }
         let edges: BTreeSet<_> = references
             .into_iter()
-            .filter_map(|reference| {
-                let resolved = resolve(name, reference)?;
+            .filter_map(|(reference, span)| {
+                let resolved = resolve(name, reference, span)?;
                 let (target, other) = definitions.get_key_value(&resolved)?;
                 (other.result == definition.result || other.result == Type::Infer)
                     .then_some(target.as_str())
@@ -66,8 +68,8 @@ pub fn constant_values(
     let mut values = BTreeMap::new();
     while let Some(name) = ready.pop_front() {
         let definition = definitions[name];
-        let lookup = |reference: &str| {
-            let target = resolve(name, reference)?;
+        let lookup = |reference: &str, span: &Span| {
+            let target = resolve(name, reference, span)?;
             let other = definitions.get(&target)?;
             if other.result != definition.result && other.result != Type::Infer {
                 return None;
@@ -91,10 +93,10 @@ pub fn constant_values(
     values
 }
 
-fn dependencies<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
+fn dependencies<'a>(expr: &'a Expr, names: &mut Vec<(&'a str, &'a Span)>) {
     match &expr.kind {
         ExprKind::Name(n) => {
-            names.insert(n);
+            names.push((n, &expr.span));
         }
         ExprKind::Call {
             callee,
@@ -106,7 +108,7 @@ fn dependencies<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
             && let ExprKind::Name(n) = &callee.kind
             && n.starts_with(CONST_PREFIX) =>
         {
-            names.insert(n);
+            names.push((n, &expr.span));
         }
         ExprKind::Binary(_, left, right) => {
             dependencies(left, names);

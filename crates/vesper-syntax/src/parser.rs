@@ -352,6 +352,12 @@ pub fn parse_for_compilation(source: &str, include_tests: bool) -> Parse {
     parse_module(source, include_tests, SyntaxMode::Compilation)
 }
 
+/// Keep names and patterns for the package resolver to interpret using
+/// the definition scopes of expanded sugar.
+pub fn parse_expanded_package(source: &str, include_tests: bool) -> Parse {
+    parse_module(source, include_tests, SyntaxMode::ExpandedPackage)
+}
+
 fn parse_module(source: &str, include_tests: bool, syntax: SyntaxMode) -> Parse {
     let limits = ParseLimits::default();
     match parse_module_profile(source, limits, include_tests, false, None, false, syntax) {
@@ -488,6 +494,7 @@ fn parse_module_profile(
     };
     let mut p = Parser {
         surface,
+        defer_constants: syntax == SyntaxMode::ExpandedPackage,
         template_scopes,
         group_ends,
         before_handler_in: false,
@@ -552,7 +559,9 @@ fn parse_module_profile(
         module = Module::default();
     }
     if !surface {
-        lower_const_uses(&mut module);
+        if syntax != SyntaxMode::ExpandedPackage {
+            lower_const_uses(&mut module);
+        }
         if !p.halted
             && !p.effect_aliases.is_empty()
             && let Err(diagnostic) =
@@ -593,13 +602,14 @@ enum BracketType {
 enum SyntaxMode {
     Lossless,
     Compilation,
+    ExpandedPackage,
 }
 
 struct SyntaxBuilder(Option<GreenNodeBuilder<'static>>);
 
 impl SyntaxBuilder {
     fn new(mode: SyntaxMode) -> Self {
-        Self((mode == SyntaxMode::Lossless).then(GreenNodeBuilder::new))
+        Self((mode != SyntaxMode::Compilation).then(GreenNodeBuilder::new))
     }
 
     fn start_node(&mut self, kind: SyntaxKind) {
@@ -640,6 +650,7 @@ impl SyntaxBuilder {
 
 struct Parser<'a> {
     surface: bool,
+    defer_constants: bool,
     template_scopes: bool,
     group_ends: Vec<usize>,
     before_handler_in: bool,
@@ -2019,7 +2030,10 @@ impl<'a> Parser<'a> {
             };
             // A value built from literals and earlier members by operators
             // is folded to its literal, so every use is free and a pattern.
-            let earlier_member = |n: &str| {
+            let earlier_member = |n: &str, _: &Span| {
+                if self.defer_constants {
+                    return None;
+                }
                 let member = n.strip_prefix(name)?.strip_prefix("::")?;
                 u64::try_from(*known.get(member)?).ok()
             };
@@ -4976,12 +4990,12 @@ fn fold_nonnegative_integer(
     maximum: u64,
     width: u32,
     wrapping: bool,
-    name_value: &impl Fn(&str) -> Option<u64>,
+    name_value: &impl Fn(&str, &Span) -> Option<u64>,
 ) -> Option<u64> {
     let fold = |e: &Expr| fold_nonnegative_integer(e, maximum, width, wrapping, name_value);
     let value = match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => u64::try_from(*n).ok(),
-        ExprKind::Name(n) => name_value(n),
+        ExprKind::Name(n) => name_value(n, &e.span),
         ExprKind::Call {
             callee,
             types,
@@ -4992,7 +5006,7 @@ fn fold_nonnegative_integer(
             && let ExprKind::Name(name) = &callee.kind
             && name.starts_with(CONST_PREFIX) =>
         {
-            name_value(name)
+            name_value(name, &e.span)
         }
         ExprKind::Block {
             statements,
@@ -5049,10 +5063,13 @@ fn int_value(e: &Expr) -> Option<i128> {
 /// The literal value of a module constant's function, for use in patterns.
 /// Includes checked nonnegative integer expressions on one-word kinds.
 pub fn const_literal(f: &Function) -> Option<Literal> {
-    const_literal_with(f, &|_| None)
+    const_literal_with(f, &|_, _| None)
 }
 
-fn const_literal_with(f: &Function, lookup: &impl Fn(&str) -> Option<u64>) -> Option<Literal> {
+fn const_literal_with(
+    f: &Function,
+    lookup: &impl Fn(&str, &Span) -> Option<u64>,
+) -> Option<Literal> {
     let body = f.body.as_ref()?;
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));

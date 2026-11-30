@@ -65,7 +65,8 @@ fn finish_compiler_input(
     }
     match expand_sugar_for_execution(source, include_tests)? {
         Some(expanded) => {
-            let (bytes, parsed, map) = parse_resolved(expanded, include_tests, Some(source))?;
+            let (bytes, parsed, map) =
+                parse_resolved(expanded, include_tests, Some(source), false)?;
             Ok((bytes.into(), parsed, map))
         }
         None => Ok((source.into(), parsed, Vec::new())),
@@ -128,7 +129,7 @@ pub fn parse_expanded_sugar(
     expanded: ExpandedSugar,
     include_tests: bool,
 ) -> Result<(String, parser::Parse), Diagnostic> {
-    let (source, parsed, _) = parse_resolved(expanded, include_tests, None)?;
+    let (source, parsed, _) = parse_resolved(expanded, include_tests, None, false)?;
     Ok((source, parsed))
 }
 
@@ -207,15 +208,20 @@ pub(crate) fn parse_package_sugar(
     expanded: ExpandedSugar,
     include_tests: bool,
 ) -> Result<(String, parser::Parse, Vec<SourceMapSegment>), Diagnostic> {
-    parse_resolved(expanded, include_tests, None)
+    parse_resolved(expanded, include_tests, None, true)
 }
 
 fn parse_resolved(
     expanded: ExpandedSugar,
     include_tests: bool,
     original: Option<&str>,
+    package: bool,
 ) -> Result<(String, parser::Parse, Vec<SourceMapSegment>), Diagnostic> {
-    let mut parsed = parse(&expanded.source, include_tests);
+    let mut parsed = if package {
+        parser::parse_expanded_package(&expanded.source, include_tests)
+    } else {
+        parse(&expanded.source, include_tests)
+    };
     if !parsed.diagnostics.is_empty() && has_macro_declaration(&expanded.source) {
         let input = macro_test_input(&expanded.source, include_tests);
         let artifact = compile_macros(

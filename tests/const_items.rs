@@ -425,6 +425,45 @@ pub const N: u64 = seed +% 1;
 }
 
 #[test]
+fn constant_initializers_resolve_sugar_names_at_the_definition_site() {
+    let temp = Temp::new();
+    let dir = &temp.0;
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Loom.toml"),
+        "[package]\nname = \"@demo/constant-sugar\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.ves"),
+        r#"use self::rules::builtin_limit;
+const LIMIT: u64 = 99;
+const INITIAL: u64 = builtin_limit {};
+const ANSWER: u64 = INITIAL + 35;
+fn main() -> u64 {
+    match 42u64 { ANSWER => ANSWER, _ => LIMIT }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/rules.ves"),
+        r#"const LIMIT: u64 = 7;
+pub sugar builtin_limit: expr {
+    rule (builtin_limit $body:block) => { LIMIT }
+}
+"#,
+    )
+    .unwrap();
+    let assembled = vesper::packages::load(dir).unwrap();
+    assert!(assembled.ok(), "{:?}", assembled.diagnostics);
+    let checked = check::check(&assembled.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut runtime = Runtime::new(&checked.world);
+    assert_eq!(runtime.run("main", vec![]).unwrap().to_string(), "42");
+}
+
+#[test]
 fn constant_folding_keeps_declared_width_and_fixed_literal_kinds() {
     differential(
         "narrow_enum_wrap",

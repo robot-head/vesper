@@ -3,8 +3,8 @@
 // values to patterns and symbolic array types before modules are renamed.
 
 use @vesper/ast::{
-    Ast, Lit, LIT_INT, expr_at, lit_at, list_len, type_name, EX_LITERAL, EX_NAME, EX_BLOCK, EX_CALL,
-    EX_BINARY
+    Ast, Lit, LIT_INT, LIT_UNRESOLVED, expr_at, lit_at, list_len, type_name, EX_LITERAL, EX_NAME,
+    EX_BLOCK, EX_CALL, EX_BINARY
 };
 use @vesper/ast::lower::{
     FOLD_UNKNOWN, IntegerFoldBounds, L, fold_integer_op, fold_operator, fold_operators,
@@ -12,10 +12,11 @@ use @vesper/ast::lower::{
 };
 use self::{bind};
 use self::load::{fn_at, tr};
-use self::resolve::{qualified};
+use self::rename::{constant_definition};
+use self::resolve::{qualified, sugar_name};
 use self::state::{
-    St, at8, at32, at64, const_of, const_prefix, inc, lo, n32, none, pair, push_sym, sym_len,
-    sym_path_split, sym_slice, sym_starts, w
+    St, at8, at32, at64, const_of, const_prefix, inc, kind_value, lo, n32, none, pair, push_sym,
+    sym_len, sym_path_split, sym_slice, sym_starts, w
 };
 
 const STEP_LITERAL: u8 = 1;
@@ -32,7 +33,8 @@ pub copy struct ConstantPlan {
 
 pub copy struct ConstantStep {
     kind: u8,
-    value: u64
+    value: u64,
+    definition: u32
 }
 
 copy struct Dependent {
@@ -47,7 +49,8 @@ fn expression(
     in ast: Ast,
     id: u32,
     in ops: ChunkSeq[u32],
-    bounds: IntegerFoldBounds
+    bounds: IntegerFoldBounds,
+    module: u32
 ) -> bool {
     let node = expr_at(in ast, id);
     if node.kind == EX_LITERAL {
@@ -55,22 +58,26 @@ fn expression(
         if lit.kind != LIT_INT || lit.neg || lit.hi != 0 || lit.bits > bounds.maximum {
             return false;
         }
-        loader.constant_steps.push(ConstantStep { kind: STEP_LITERAL, value: lit.bits });
+        loader
+            .constant_steps
+            .push(ConstantStep { kind: STEP_LITERAL, value: lit.bits, definition: none() });
         return true;
     }
     if node.kind == EX_BLOCK && list_len(in ast, node.a) == 0 && node.b != none() {
-        return expression(inout loader, in ast, node.b, in ops, bounds);
+        return expression(inout loader, in ast, node.b, in ops, bounds, module);
     }
     if node.kind == EX_BINARY {
         let name = tr(inout loader, in ast, node.a);
         let op = fold_operator(in ops, name);
         if op == FOLD_UNKNOWN
-            || !expression(inout loader, in ast, node.b, in ops, bounds)
-            || !expression(inout loader, in ast, node.c, in ops, bounds)
+            || !expression(inout loader, in ast, node.b, in ops, bounds, module)
+            || !expression(inout loader, in ast, node.c, in ops, bounds, module)
         {
             return false;
         }
-        loader.constant_steps.push(ConstantStep { kind: STEP_BINARY, value: op });
+        loader
+            .constant_steps
+            .push(ConstantStep { kind: STEP_BINARY, value: op, definition: none() });
         return true;
     }
     let mut name = if node.kind == EX_NAME {
@@ -90,7 +97,10 @@ fn expression(
     } else if node.kind == EX_CALL {
         return false;
     }
-    loader.constant_steps.push(ConstantStep { kind: STEP_REFERENCE, value: w(name) });
+    let definition = constant_definition(in loader, module, node.start, node.end);
+    loader
+        .constant_steps
+        .push(ConstantStep { kind: STEP_REFERENCE, value: w(name), definition: definition });
     true
 }
 
@@ -123,8 +133,11 @@ pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
                 operators = fold_operators(inout loader.interner);
             }
             let first = loader.constant_steps.len();
-            if !expression(inout loader, in lowered.ast, f.body, in operators, bounds) {
-                loader.constant_steps.resize(first, ConstantStep { kind: 0, value: 0 });
+            if !expression(inout loader, in lowered.ast, f.body, in operators, bounds, module) {
+                loader.constant_steps.resize(
+                    first,
+                    ConstantStep { kind: STEP_LITERAL, value: 0, definition: none() }
+                );
                 continue;
             }
             loader.constant_plans.push(ConstantPlan {
@@ -134,7 +147,7 @@ pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
                 end: loader.constant_steps.len(),
                 bounds: bounds
             });
-            Lit { kind: 0, neg: false, bits: 0, hi: 0 }
+            Lit { kind: LIT_UNRESOLVED, neg: false, bits: 0, hi: 0 }
         };
         loader.lit_module.push(module);
         loader.lit_func.push(name);
@@ -148,27 +161,43 @@ pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
 }
 
 // Resolve in the same module scope used by the renamer.
-fn reference(inout loader: St, module: u32, name: u32) -> u32 {
+fn reference(inout loader: St, module: u32, name: u32, definition: u32) -> u32 {
     let local = const_of(inout loader, name);
-    match loader.names.get(local) {
-        Option::Some(binding) => return lo(binding),
-        Option::None => {},
-    }
-    match loader.names.get(name) {
-        Option::Some(binding) => return lo(binding),
-        Option::None => {},
+    let scope = if definition == none() {
+        module
+    } else {
+        definition
+    };
+    if definition == none() {
+        match loader.names.get(local) {
+            Option::Some(binding) => return lo(binding),
+            Option::None => {},
+        }
+        match loader.names.get(name) {
+            Option::Some(binding) => return lo(binding),
+            Option::None => {},
+        }
+    } else {
+        let target = sugar_name(inout loader, scope, local, kind_value());
+        if target != none() {
+            return target;
+        }
+        let target = sugar_name(inout loader, scope, name, kind_value());
+        if target != none() {
+            return target;
+        }
     }
     let cut = sym_path_split(in loader, name);
     if cut >= sym_len(in loader, name) {
         return none();
     }
     let head = sym_slice(inout loader, name, 0, cut);
-    if loader.module_aliases.contains_key(pair(module, head))
+    if loader.module_aliases.contains_key(pair(scope, head))
         || sym_starts(in loader, name, in "self::")
         || sym_starts(in loader, name, in "super::")
         || sym_starts(in loader, name, in "@")
     {
-        return qualified(inout loader, module, name, 0, 0);
+        return qualified(inout loader, scope, name, 0, 0);
     }
     none()
 }
@@ -251,7 +280,7 @@ pub fn fold_package_constants(inout loader: St) {
                 if step.kind != STEP_REFERENCE {
                     continue;
                 }
-                let target = reference(inout loader, module, n32(step.value));
+                let target = reference(inout loader, module, n32(step.value), step.definition);
                 let row = match loader.lit_row.get(target) {
                     Option::Some(row) => row,
                     Option::None => none(),
@@ -263,7 +292,8 @@ pub fn fold_package_constants(inout loader: St) {
                     j,
                     ConstantStep {
                         kind: STEP_REFERENCE,
-                        value: w(if compatible { row } else { none() })
+                        value: w(if compatible { row } else { none() }),
+                        definition: none()
                     }
                 );
                 if compatible {

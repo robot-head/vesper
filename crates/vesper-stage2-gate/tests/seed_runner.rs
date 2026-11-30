@@ -759,6 +759,20 @@ pub const N: u64 = seed +% 1;",
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+
+        use std::fmt::Write;
+        let mut chain = String::new();
+        let length = 1024;
+        for i in 0..length {
+            writeln!(chain, "const C{i}: u64 = C{};", i + 1).unwrap();
+        }
+        writeln!(chain, "const C{length}: u64 = 42;").unwrap();
+        chain.push_str("fn main() -> u64 { match 42 { C0 => C0, _ => 0 } }");
+        let component = build(&compiler, &dir, "constant-chain", &chain).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
         let wrapped = build(
             &compiler,
             &dir,
