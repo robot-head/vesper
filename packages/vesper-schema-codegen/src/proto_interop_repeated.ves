@@ -1,8 +1,15 @@
 use self::{valid_proto_field_number};
 use self::proto_interop::{scan, read_varint};
+use self::proto_wire::{write_varint};
 
 const WIRE_VARINT: u64 = 0;
 const WIRE_LENGTH: u64 = 2;
+const FIELD_KEY_SHIFT: u32 = 3;
+
+pub copy enum RepeatedEncoding {
+    PackedValues,
+    UnpackedValues
+}
 
 // Decode a single repeated uint64 field, accepting both unpacked occurrences
 // and any number of packed segments in their original order. Unknown fields
@@ -89,7 +96,189 @@ pub fn decode_u64(
     Option::Some(RepeatedU64 { values: values, unknown: unknown })
 }
 
+fn append(inout output: ChunkSeq[u8], in bytes: Slice[u8], max_bytes: u64) -> bool {
+    if output.len() > max_bytes || bytes.len() > wrapping_sub(max_bytes, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+// Encode packed or unpacked occurrences and append validated unknown bytes.
+// Unknown occurrences using either recognized wire type for this field are
+// rejected because they would silently add values when decoded again.
+pub fn encode_u64(
+    in values: Slice[u64],
+    number: u64,
+    encoding: RepeatedEncoding,
+    in unknown: Slice[u8],
+    max_bytes: u64,
+    max_fields: u64,
+    max_values: u64
+) -> Option[ChunkSeq[u8]] {
+    if !valid_proto_field_number(number) || values.len() > max_values {
+        return Option::None;
+    }
+    let mut payload = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    let unpacked_key = write_varint(wrapping_shl_u64(number, FIELD_KEY_SHIFT));
+    for value in values {
+        match encoding {
+            RepeatedEncoding::UnpackedValues => {
+                if count >= max_fields
+                    || !append(inout payload, in unpacked_key.as_slice(), max_bytes)
+                {
+                    return Option::None;
+                }
+                count = wrapping_add(count, 1);
+            },
+            RepeatedEncoding::PackedValues => {},
+        }
+        let item = write_varint(value);
+        if !append(inout payload, in item.as_slice(), max_bytes) {
+            return Option::None;
+        }
+    }
+    let mut output = ChunkSeq::new[u8]();
+    match encoding {
+        RepeatedEncoding::PackedValues => if values.len() > 0 {
+            if max_fields == 0 {
+                return Option::None;
+            }
+            count = 1;
+            let key = write_varint(wrapping_shl_u64(number, FIELD_KEY_SHIFT) | WIRE_LENGTH);
+            let length = write_varint(payload.len());
+            if !append(inout output, in key.as_slice(), max_bytes)
+                || !append(inout output, in length.as_slice(), max_bytes)
+            {
+                return Option::None;
+            }
+        },
+        RepeatedEncoding::UnpackedValues => {},
+    }
+    if !append(inout output, in payload.as_slice(), max_bytes) {
+        return Option::None;
+    }
+    let mut descriptor = ChunkSeq::new[u64]();
+    descriptor.push(number);
+    let extra = match scan(
+        in unknown,
+        in descriptor.as_slice(),
+        max_bytes,
+        wrapping_sub(max_fields, count),
+        1
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for field in extra.as_slice() {
+        if field.known && (field.wire_type == WIRE_VARINT || field.wire_type == WIRE_LENGTH) {
+            return Option::None;
+        }
+    }
+    if !append(inout output, in unknown, max_bytes) {
+        return Option::None;
+    }
+    // Re-scan the complete output to enforce the scanner's total wire limit.
+    if scan(in output.as_slice(), in descriptor.as_slice(), max_bytes, max_fields, 1)
+        == Option::None
+    {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
 test {
+    fn test_encode_both_modes_and_preserve_unknown() -> bool {
+        let mut values = ChunkSeq::new[u64]();
+        values.push(0);
+        values.push(150);
+        let mut unknown = ChunkSeq::new[u8]();
+        unknown.push(16);
+        unknown.push(1);
+        let packed = match encode_u64(
+            in values.as_slice(),
+            1,
+            RepeatedEncoding::PackedValues,
+            in unknown.as_slice(),
+            16,
+            2,
+            2
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let unpacked = match encode_u64(
+            in values.as_slice(),
+            1,
+            RepeatedEncoding::UnpackedValues,
+            in unknown.as_slice(),
+            16,
+            3,
+            2
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let a = match decode_u64(in packed.as_slice(), 1, 16, 2, 2, 2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match decode_u64(in unpacked.as_slice(), 1, 16, 3, 2, 2) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        a.values.len() == 2
+            && a.values.try_get(0) == Option::Some(0)
+            && a.values.try_get(1) == Option::Some(150)
+            && b.values.len() == 2
+            && b.values.try_get(0) == Option::Some(0)
+            && b.values.try_get(1) == Option::Some(150)
+            && a.unknown.as_slice().eq(in unknown.as_slice())
+            && b.unknown.as_slice().eq(in unknown.as_slice())
+    }
+
+    fn test_encode_rejects_smuggled_values_and_limits() -> bool {
+        let mut values = ChunkSeq::new[u64]();
+        values.push(1);
+        let mut unknown = ChunkSeq::new[u8]();
+        unknown.push(8);
+        unknown.push(2);
+        if encode_u64(
+            in values.as_slice(),
+            1,
+            RepeatedEncoding::PackedValues,
+            in unknown.as_slice(),
+            8,
+            2,
+            1
+        )
+            != Option::None
+        {
+            return false;
+        }
+        unknown.clear();
+        encode_u64(
+            in values.as_slice(),
+            1,
+            RepeatedEncoding::PackedValues,
+            in unknown.as_slice(),
+            2,
+            1,
+            1
+        )
+            == Option::None
+            && encode_u64(
+                in values.as_slice(),
+                1,
+                RepeatedEncoding::UnpackedValues,
+                in unknown.as_slice(),
+                8,
+                0,
+                1
+            )
+                == Option::None
+    }
     fn test_mixed_unpacked_and_packed_segments() -> bool {
         let mut input = ChunkSeq::new[u8]();
         input.push(8);
