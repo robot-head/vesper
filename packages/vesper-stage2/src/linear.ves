@@ -106,7 +106,7 @@ pub enum LinearCode: _ {
     Reused = 2,
     // E0309: branches disagree on whether a linear value is consumed.
     Merged = 3,
-    RegionMovedPlace = 4,
+    MovedPlace = 4,
     RegionRewindLive = 5,
     GuardAccess = 6,
     ArgumentLoan = 7,
@@ -156,12 +156,19 @@ enum LoanStepKind: _ {
     Field = 0,
     Interval = 1,
     UnknownIndex = 2,
+    // A range whose bounds are not both literals; names shared between one
+    // range's end and another's start still prove the two disjoint (§13).
+    NamedInterval = 3,
 }
 
 copy struct LoanStep {
     kind: u8,
     start: u64,
     end: u64,
+    // For `NamedInterval`: the name symbol of each bound, or NONE64 when the
+    // bound is not a bare name. `start`/`end` hold literal bounds or NONE64.
+    start_name: u64,
+    end_name: u64,
 }
 
 copy struct CatchFrame {
@@ -410,7 +417,11 @@ fn pop_to(inout lc: Lc, mark: u64) {
 
 fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u64) {
     let region = lc.region_active && ty != NONE32 && has_region(in c.types, c.world.k, ty);
-    let mode = if owned && region {
+    let named_record = owned
+        && ty != NONE32
+        && c.types.kind(ty) == TyKind::Named
+        && has_name(in lc.handles, c.types.name(ty));
+    let mode = if owned && (region || named_record) {
         mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds)
     } else if owned && is_linear(inout c, in lc, ty) {
         TyMode::Linear
@@ -493,10 +504,10 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         return;
     }
     if b.state == Own::Moved {
-        if b.region {
+        if b.region || !b.required {
             b.s0 = e.s0;
             b.s1 = e.s1;
-            report(inout lc, LinearCode::RegionMovedPlace, b);
+            report(inout lc, LinearCode::MovedPlace, b);
         } else {
             report(inout lc, LinearCode::Reused, b);
         }
@@ -532,7 +543,13 @@ fn place_root(in a: Ast, id: u64) -> u32 {
 }
 
 fn loan_field(symbol: u32) -> LoanStep {
-    LoanStep { kind: LoanStepKind::Field, start: w(symbol), end: 0 }
+    LoanStep {
+        kind: LoanStepKind::Field,
+        start: w(symbol),
+        end: 0,
+        start_name: NONE64,
+        end_name: NONE64
+    }
 }
 
 fn literal_index(value: Ex) -> u64 {
@@ -543,20 +560,59 @@ fn literal_index(value: Ex) -> u64 {
     }
 }
 
+fn bound_name(value: Ex) -> u64 {
+    if value.kind == X_NAME {
+        w(n32(value.a))
+    } else {
+        NONE64
+    }
+}
+
 fn loan_index(in names: Names, in a: Ast, value: Ex) -> LoanStep {
     if value.kind == X_BINARY && names.spells(n32(value.a), in "..".as_bytes()) {
-        let start = literal_index(a.ex(value.b));
-        let end = literal_index(a.ex(value.c));
+        let low = a.ex(value.b);
+        let high = a.ex(value.c);
+        let start = literal_index(low);
+        let end = literal_index(high);
         if start < end && end != NONE64 {
-            return LoanStep { kind: LoanStepKind::Interval, start: start, end: end };
+            return LoanStep {
+                kind: LoanStepKind::Interval,
+                start: start,
+                end: end,
+                start_name: NONE64,
+                end_name: NONE64
+            };
+        }
+        let start_name = bound_name(low);
+        let end_name = bound_name(high);
+        if start_name != NONE64 || end_name != NONE64 {
+            return LoanStep {
+                kind: LoanStepKind::NamedInterval,
+                start: start,
+                end: end,
+                start_name: start_name,
+                end_name: end_name
+            };
         }
     } else {
         let index = literal_index(value);
         if index != NONE64 {
-            return LoanStep { kind: LoanStepKind::Interval, start: index, end: inc(index) };
+            return LoanStep {
+                kind: LoanStepKind::Interval,
+                start: index,
+                end: inc(index),
+                start_name: NONE64,
+                end_name: NONE64
+            };
         }
     }
-    LoanStep { kind: LoanStepKind::UnknownIndex, start: 0, end: 0 }
+    LoanStep {
+        kind: LoanStepKind::UnknownIndex,
+        start: 0,
+        end: 0,
+        start_name: NONE64,
+        end_name: NONE64
+    }
 }
 
 fn argument_place(in names: Names, in a: Ast, id: u64, inout path: ChunkSeq[LoanStep]) -> u32 {
@@ -592,6 +648,24 @@ fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write
     }
 }
 
+// Whether `first` ends where `second` starts or before: a shared bound name
+// (`s[lo..mid]` and `s[mid..hi]`) or literal bounds that are in order.
+fn named_ends_before(first: LoanStep, second: LoanStep) -> bool {
+    (first.end_name != NONE64 && first.end_name == second.start_name)
+        || (first.end != NONE64 && second.start != NONE64 && first.end <= second.start)
+}
+
+// The same range: each bound is known (a literal or a name) and equal.
+fn same_named_interval(left: LoanStep, right: LoanStep) -> bool {
+    let known = (left.start != NONE64 || left.start_name != NONE64)
+        && (left.end != NONE64 || left.end_name != NONE64);
+    known
+        && left.start == right.start
+        && left.end == right.end
+        && left.start_name == right.start_name
+        && left.end_name == right.end_name
+}
+
 fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]) -> bool {
     let count = if path.len() < loan.count {
         path.len()
@@ -609,6 +683,13 @@ fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]
             if left.kind == LoanStepKind::Field {
                 if left.start != right.start {
                     return false;
+                }
+            } else if left.kind == LoanStepKind::NamedInterval {
+                if named_ends_before(left, right) || named_ends_before(right, left) {
+                    return false;
+                }
+                if !same_named_interval(left, right) {
+                    return true;
                 }
             } else {
                 if left.end <= right.start || right.end <= left.start {
@@ -1540,7 +1621,15 @@ fn leave_loop(inout lc: Lc, to_exit: bool) {
                         && frame.head.try_get(i).unwrap_or(Own::Unknown) == Own::Live
                         && now.try_get(i).unwrap_or(Own::Unknown) == Own::Moved
                     {
-                        report(inout lc, LinearCode::Reused, b);
+                        report(
+                            inout lc,
+                            if b.required {
+                                LinearCode::Reused
+                            } else {
+                                LinearCode::MovedPlace
+                            },
+                            b
+                        );
                     }
                 }
             }
@@ -1698,6 +1787,14 @@ pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
     check_functions(in a, inout c, in handles, region_active)
 }
 
+/// Check ownership of the source record types a native backend can lower.
+pub fn check_owned_records(in a: Ast, inout c: Ctx, in names: ChunkSeq[u32]) -> LinearFault {
+    if names.len() == 0 {
+        return no_fault();
+    }
+    check_functions(in a, inout c, in names, false)
+}
+
 // The library path needs the region ownership rules, independently of the
 // Cranelift handles checked by the Wasm entry point.
 pub fn check_region_linear(in a: Ast, inout c: Ctx) -> LinearFault {
@@ -1757,7 +1854,7 @@ fn check_functions(
 
 // The fault as `E0302: ...` text.
 pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: ChunkSeq[u8]) {
-    if fault.code == LinearCode::RegionMovedPlace {
+    if fault.code == LinearCode::MovedPlace {
         r#out.extend(in "E0303: use of moved place '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
