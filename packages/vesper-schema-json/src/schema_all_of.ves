@@ -31,6 +31,11 @@ struct Properties {
     remaining_comparison_work: u64,
 }
 
+copy struct CompositionFrame {
+    next_branch: u64,
+    end: u64,
+}
+
 // Only accept keywords whose semantics survive flattening. In particular,
 // branch-local additionalProperties cannot be applied to the combined record.
 fn allowed_object(in doc: Doc, in source: Slice[u8], index: u64, composition: bool) -> bool {
@@ -276,7 +281,24 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
     Option::Some(output)
 }
 
-// Flatten a nonempty, one-level allOf of open Boolean record schemas.
+fn composition_frame(
+    in doc: Doc,
+    in source: Slice[u8],
+    object: u64,
+    array: u64
+) -> Option[CompositionFrame] {
+    let token = tok(in doc.tokens, array);
+    let first = wrapping_add(array, 1);
+    if token.kind != Kind::Array
+        || first >= token.next
+        || !allowed_object(in doc, in source, object, true)
+    {
+        return Option::None;
+    }
+    Option::Some(CompositionFrame { next_branch: first, end: token.next })
+}
+
+// Flatten nonempty allOf compositions of open Boolean record schemas.
 // Every branch declares its own required properties, and duplicate fields
 // intersect their Boolean/null domains.
 pub fn flatten_boolean_all_of(
@@ -299,7 +321,7 @@ pub fn flatten_boolean_all_of(
         max_work: budget.max_work,
         max_index_bytes: budget.max_index_bytes
     };
-    if !parsed(inout doc, in source, limits) || !allowed_object(in doc, in source, ROOT, true) {
+    if !parsed(inout doc, in source, limits) || tok(in doc.tokens, ROOT).kind != Kind::Object {
         return Option::None;
     }
     let (checked, index) = lookup_checked(
@@ -313,21 +335,55 @@ pub fn flatten_boolean_all_of(
         Option::Some(value) if checked => value,
         _ => return Option::None,
     };
-    let array = tok(in doc.tokens, index);
-    let mut branch = wrapping_add(index, 1);
-    if array.kind != Kind::Array || branch >= array.next {
-        return Option::None;
-    }
+    let mut frame = match composition_frame(in doc, in source, ROOT, index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut parents = ChunkSeq::new[CompositionFrame]();
     let mut merged = Properties {
         names: ChunkSeq::new[u8](),
         fields: ChunkSeq::new[Property](),
         remaining_comparison_work: budget.max_work
     };
-    while branch < array.next {
-        if !merge_branch(inout merged, in doc, in source, branch, budget, max_fields) {
+    loop {
+        if frame.next_branch >= frame.end {
+            frame = match parents.pop() {
+                Option::Some(value) => value,
+                Option::None => break,
+            };
+            continue;
+        }
+        let branch = frame.next_branch;
+        let token = tok(in doc.tokens, branch);
+        if token.kind != Kind::Object {
             return Option::None;
         }
-        branch = tok(in doc.tokens, branch).next;
+        frame.next_branch = token.next;
+        let (checked, nested) = lookup_checked(
+            in doc,
+            in source,
+            branch,
+            in ALL_OF_KEY.as_bytes(),
+            budget.max_work
+        );
+        if !checked {
+            return Option::None;
+        }
+        match nested {
+            Option::Some(array) => {
+                let child = match composition_frame(in doc, in source, branch, array) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                parents.push(frame);
+                frame = child;
+            },
+            Option::None => {
+                if !merge_branch(inout merged, in doc, in source, branch, budget, max_fields) {
+                    return Option::None;
+                }
+            },
+        }
     }
     write_schema(in merged, budget.max_input_bytes)
 }
@@ -458,6 +514,102 @@ test {
                 )
                     == Option::None
                 && flatten_boolean_all_of(in schema.as_slice(), span, budget(), 1) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_nested_all_of_preserves_leaf_order_and_honors_depth_limit() -> bool {
+        handle Fail[Error] in {
+            let first = json {
+                "type": "object",
+                "properties": {
+                    "first": {
+                        "type": "boolean"
+                    }
+                },
+                "required": ["first"]
+            };
+            let second = json {
+                "type": "object",
+                "properties": {
+                    "second": {
+                        "type": "boolean",
+                        "const": true
+                    }
+                }
+            };
+            let last = json {
+                "type": "object",
+                "properties": {
+                    "last": {
+                        "type": "boolean"
+                    }
+                },
+                "required": ["last"]
+            };
+            let shallow = bytes(
+                in json {
+                    "allOf": [first, second, last]
+                }
+            );
+            let nested = bytes(
+                in json {
+                    "allOf": [
+                        {
+                            "allOf": [
+                                first,
+                                 {
+                                    "type": "object",
+                                    "allOf": [second]
+                                }
+                            ],
+                            "type": "object"
+                        },
+                        last
+                    ]
+                }
+            );
+            let empty = bytes(
+                in json {
+                    "allOf": [
+                        {
+                            "allOf": []
+                        },
+                        first
+                    ]
+                }
+            );
+            let shallow_span = SourceRange { start: 0, end: shallow.len() };
+            let nested_span = SourceRange { start: 0, end: nested.len() };
+            let empty_span = SourceRange { start: 0, end: empty.len() };
+            let depth_budget = budget();
+            let mut restricted = depth_budget;
+            restricted.max_depth = 6;
+            let expected = match flatten_boolean_all_of(
+                in shallow.as_slice(),
+                shallow_span,
+                restricted,
+                3
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let actual = match flatten_boolean_all_of(
+                in nested.as_slice(),
+                nested_span,
+                depth_budget,
+                3
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            actual.as_slice().eq(in expected.as_slice())
+                && flatten_boolean_all_of(in nested.as_slice(), nested_span, restricted, 3)
+                    == Option::None
+                && flatten_boolean_all_of(in empty.as_slice(), empty_span, depth_budget, 3)
+                    == Option::None
         } with {
             return result => result,
             raise(_error, _continuation) => false,
