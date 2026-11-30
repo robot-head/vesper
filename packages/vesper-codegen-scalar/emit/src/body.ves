@@ -281,6 +281,9 @@ const GUARD_TERMS_AT: u64 = 3;
 const TAIL_PUSH: u64 = 0;
 const TAIL_RESIZE: u64 = 1;
 const TAIL_EXTEND: u64 = 2;
+const TAIL_RESERVE: u64 = 3;
+// A `ChunkSeq`'s `reserve` (`seq_reserve_then` with no tail).
+const SEQ_RESERVE: u64 = 63;
 // A `String`'s `reserve` (#2653), and the byte stride its growth takes.
 const SEQ_STR_RESERVE: u64 = 40;
 const BYTE_STRIDE: i64 = 1;
@@ -351,6 +354,12 @@ const SATURATED_LEN: i64 = -1;
 // (`RUNTIME_FREES`).
 const RUNTIME_GROWS: u64 = 1;
 const RUNTIME_EMPTY_HEADER: u64 = 2;
+// The body allocates a `Box` (#3987): `vesper_box_alloc`, which the walk
+// imports in a JIT and defines in a hosted object.
+const RUNTIME_BOX: u64 = 8;
+const BOX_ALLOC: Str = "vesper_box_alloc";
+// `Codegen::fip_box_alloc`'s least block size.
+const BOX_MIN_SIZE: u64 = 8;
 // The bits of a literal byte, and the bytes of a literal word.
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
@@ -433,6 +442,7 @@ const INST_READ_COPY: u64 = 35;
 // A struct drop slot moved out: its copy, then the slot left empty
 // (`seq_drop_moved`'s `DROP_MOVED_CLEAR`).
 const INST_READ_COPY_MOVED: u64 = 128;
+const INST_BOX_NEW: u64 = 132;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 const INST_RANGE_CAST: u64 = 132;
@@ -1442,6 +1452,33 @@ impl Body {
         switch_to_block(inout b, done);
     }
 
+    // `Codegen::fip_box_alloc` (#3987): a call of `vesper_box_alloc` for a
+    // block of `size` bytes (at least a word), imported in a JIT and
+    // looked up in a hosted object, which the walk defined first (the body
+    // is declined upfront otherwise). Its result, or the
+    // invalid value when the module has no such function.
+    fn box_alloc(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        size: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let reference = if module_kind(in m) == module_jit() {
+            self.libc(inout b, inout m, in BOX_ALLOC, 1, true)
+        } else {
+            match module_get_function(inout m, in BOX_ALLOC.as_bytes()) {
+                Some(id) => import_function(inout b, inout m, id),
+                None => return Value { id: invalid() },
+            }
+        };
+        let bytes = if size < BOX_MIN_SIZE { BOX_MIN_SIZE } else { size };
+        let size_value = ins_iconst(inout b, ty_i64(), wrapping_i64(bytes));
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        args.push(size_value.id);
+        let _ = ins_call(inout b, reference, in args.as_slice());
+        inst_result(inout b, 0)
+    }
+
     // `seq_ensure_runtime_if_hosted`: the object's runtime, defined where
     // the walk defines it, before its first free.
     fn ensure_runtime(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
@@ -1916,13 +1953,17 @@ impl Body {
                 // is copied first (`expr`, `foreign_word`).
                 let l = w.next();
                 let off = w.next();
+                // A narrow integer field's kind, coerced after its word is
+                // loaded (0 for a full word).
+                let read = if source == FOREIGN_SOURCE_FIELD { w.next() } else { 0 };
                 if l >= self.locals.len() {
                     return Value { id: invalid() };
                 }
                 let base = self.use_local(inout b, l);
                 let at = ins_iadd_imm(inout b, base, wrapping_i64(off));
                 if source == FOREIGN_SOURCE_FIELD {
-                    ins_load(inout b, ty_i64(), PLAIN, at, 0)
+                    let raw = ins_load(inout b, ty_i64(), PLAIN, at, 0);
+                    body_coerce(inout b, raw, read, self.optimize)
                 } else {
                     // A field's copy is zeroed on either path (`Codegen::alloc`).
                     let copy = self.zeroed(inout b, in m, widen_u64(WORD_BYTES));
@@ -2975,6 +3016,10 @@ impl Body {
             self.ensure_runtime(inout b, inout m);
             return self.seq_extend(inout b, inout m, inout w, x, y);
         }
+        if form == SEQ_RESERVE {
+            self.ensure_runtime(inout b, inout m);
+            return self.seq_reserve(inout b, inout m, inout w, x, y);
+        }
         if form == SEQ_WITH_CAPACITY {
             let stride = w.next();
             self.ensure_runtime(inout b, inout m);
@@ -3305,7 +3350,19 @@ impl Body {
                 return o.r#out;
             }
             let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
-            let value = load_elem(inout b, addr, stride, lane);
+            let value = if lane == LANE_PRODUCT {
+                // `seq_elem_for_store`: the element's address on the
+                // optimize path, else a copy (`seq_load_elem`).
+                if self.optimize {
+                    addr
+                } else {
+                    let copy = self.storage(inout b, in m, stride);
+                    self.copy_words(inout b, addr, copy, stride);
+                    copy
+                }
+            } else {
+                load_elem(inout b, addr, stride, lane)
+            };
             return self.option_close(inout b, inout w, in o, value);
         }
         Value { id: invalid() }
@@ -3570,8 +3627,13 @@ impl Body {
             }
         }
         let slot = ins_iadd_imm(inout b, r#out, wrapping_i64(o.payload));
-        let stored = body_coerce(inout b, value, o.store, self.optimize);
-        ins_store(inout b, PLAIN, stored, slot, 0);
+        if o.store == PUSH_KIND_PRODUCT {
+            // A struct or enum payload: its words copied in (`store`).
+            self.copy_words(inout b, value, slot, wrapping_sub(o.end, o.payload));
+        } else {
+            let stored = body_coerce(inout b, value, o.store, self.optimize);
+            ins_store(inout b, PLAIN, stored, slot, 0);
+        }
         let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_jump(inout b, o.done, in empty.as_slice());
         switch_to_block(inout b, o.done);
@@ -3976,6 +4038,41 @@ impl Body {
         seq_move(inout b, in m, dst, src, bytes);
     }
 
+    // `reserve` of `y` more elements: the length plus `y`, saturated at
+    // the address space, then `seq_reserve_then` with nothing to store.
+    fn seq_reserve(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let stride = w.next();
+        let local = w.next();
+        let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..w.next() {
+            steps.push(w.next());
+        }
+        let len = self.seq_word(inout b, x, HEADER_LEN);
+        let sum = ins_overflow(inout b, Overflow::UaddOverflow, len, y);
+        let over = inst_result(inout b, 1);
+        let max = ins_iconst(inout b, ty_i64(), SATURATED_LEN);
+        let needed = ins_select(inout b, over, max, sum);
+        let t = Tail {
+            form: TAIL_RESERVE,
+            len: len,
+            to: needed,
+            value: y,
+            stride: stride,
+            kind: 0,
+            desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+            source: (x, x, x),
+        };
+        self.reserve_then(inout b, inout m, x, needed, local, in steps, t);
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
     fn seq_extend(
         inout self,
         inout b: Builder,
@@ -4074,6 +4171,8 @@ impl Body {
                 false
             );
             ins_store(inout b, PLAIN, t.to, h, HEADER_LEN);
+        } else if t.form == TAIL_RESERVE {
+            // The room is all `reserve` makes.
         } else {
             // `SEQ_EXTEND_TAIL`
             let (sh, sstart, slen) = t.source;
@@ -4711,7 +4810,7 @@ impl Body {
             } else {
                 read_back
             };
-            if index >= HANDLER_BASE {
+            let raised = if index >= HANDLER_BASE {
                 let depth = wrapping_sub(index, HANDLER_BASE);
                 let resumed = self.perform(inout b, inout m, inout w, depth, error);
                 if is_invalid(resumed) {
@@ -4722,7 +4821,15 @@ impl Body {
                 self.fail_exit(inout b, inout m, index, error, size)
             } else {
                 self.fail_exit_scalar(inout b, inout m, index, error, scalar_kind)
+            };
+            if self.optimize {
+                // The call returns `Never`: optimized code traps after it
+                // and goes on in a block nothing reaches (#4048).
+                ins_trap(inout b, trap_user(UNREACHABLE_TRAP));
+                let dead = create_block(inout b);
+                switch_to_block(inout b, dead);
             }
+            raised
         } else if kind == INST_INOUT_CALL {
             // A pure callee that borrows scalar locals `inout` (#2563):
             // `ir_temp` of each `in` argument, then in argument order each
@@ -5296,6 +5403,8 @@ impl Body {
             if self.sret != invalid() || nw != self.result_words {
                 return false;
             }
+            // `exit_to` frees the drop slots before it reads the words.
+            self.drop_exit(inout b, inout m);
             self.return_shape_words(inout b, x, in offsets);
             let dead = create_block(inout b);
             switch_to_block(inout b, dead);
@@ -5504,6 +5613,34 @@ impl Body {
                     let stored = body_coerce(inout b, value, store, self.optimize);
                     ins_store(inout b, PLAIN, stored, field, 0);
                 }
+            }
+            ptr
+        } else if kind == INST_BOX_NEW {
+            // `Codegen::fip_op` of `Box::new` (#3987): the value, the
+            // block's address from `vesper_box_alloc`, then `store` of the
+            // value in it (the words of a struct or enum kept in memory,
+            // else the coerced word).
+            let size = w.next();
+            let store = w.next();
+            let value = self.value(at64(in ops, 0));
+            let ptr = self.box_alloc(inout b, inout m, size);
+            if is_invalid(ptr) {
+                return false;
+            }
+            if store >= STORE_AGGREGATE {
+                let bytes = wrapping_sub(store, STORE_AGGREGATE);
+                let mut off: u64 = 0;
+                loop {
+                    if off >= bytes {
+                        break;
+                    }
+                    let word = ins_load(inout b, ty_i64(), PLAIN, value, wrapping_i32(off));
+                    ins_store(inout b, PLAIN, word, ptr, wrapping_i32(off));
+                    off = wrapping_add(off, widen_u64(WORD_BYTES));
+                }
+            } else {
+                let stored = body_coerce(inout b, value, store, self.optimize);
+                ins_store(inout b, PLAIN, stored, ptr, 0);
             }
             ptr
         } else if kind == INST_PROJECT {
@@ -6851,6 +6988,17 @@ pub fn emit_body_words(
             return DECLINED;
         }
     }
+    // `fip_box_alloc` declines a freestanding image (no box runtime).
+    // `fip_box_alloc` declines a freestanding image (no box runtime), and a
+    // hosted object defines its runtime in the first function that
+    // allocates a box: the walk does, so this body waits for it.
+    if (runtime & RUNTIME_BOX) != 0
+        && !jit
+        && (module_kind(in m) == module_freestanding()
+            || box_runtime_missing(inout m))
+    {
+        return DECLINED;
+    }
     if (runtime & RUNTIME_GROWS) != 0 && !jit {
         if module_kind(in m) == module_freestanding() {
             return DECLINED;
@@ -7262,4 +7410,12 @@ fn push_header_word(inout words: ChunkSeq[u64], ptr: Value, offset: i32, word: V
     words.push(widen_u64(ptr.id));
     words.push(wrapping_u64(widen_i64(offset)));
     words.push(widen_u64(word.id));
+}
+
+// Whether the module has no `vesper_box_alloc` yet.
+fn box_runtime_missing(inout m: Module) -> bool eff [Ffi[Cranelift]] {
+    match module_get_function(inout m, in BOX_ALLOC.as_bytes()) {
+        Some(_) => false,
+        None => true,
+    }
 }
