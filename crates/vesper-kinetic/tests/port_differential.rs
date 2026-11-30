@@ -1865,6 +1865,7 @@ fn abba_couple() {
     );
 }
 
+#[cfg(feature = "vesper-articulation-port")]
 /// A random articulation tree in either crate: revolute and prismatic
 /// joints, random offsets and inertias, damping, Coulomb friction and PD
 /// drives (some saturating, some infinitely strong).
@@ -1955,6 +1956,7 @@ macro_rules! articulation_scene {
     }};
 }
 
+#[cfg(feature = "vesper-articulation-port")]
 /// Mid-run changes to either crate's articulation: a drive replaced or
 /// removed, a held torque or a state reset.
 macro_rules! articulation_poke {
@@ -1989,6 +1991,7 @@ macro_rules! articulation_poke {
 /// hash and every q, q̇, q̈ and friction torque after each tick of random
 /// trees with drives, damping, friction and mid-run changes (SH6 lane 9,
 /// #1404).
+#[cfg(feature = "vesper-articulation-port")]
 #[test]
 fn articulation_step_matches_the_rust_build() {
     let mut differences = 0usize;
