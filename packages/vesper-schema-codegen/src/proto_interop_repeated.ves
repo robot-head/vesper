@@ -13,6 +13,15 @@ const PACKED_VALUE_OFFSET: u64 = 3;
 const PACKED_CLOSE_OFFSET: u64 = 4;
 const PACKED_NEXT_OFFSET: u64 = 5;
 const FEATURE_EXTRA_TOKENS: u64 = 2;
+const OPTION_FEATURE_OFFSET: u64 = 1;
+const OPTION_DOT_OFFSET: u64 = 2;
+const OPTION_NAME_OFFSET: u64 = 3;
+const OPTION_EQUALS_OFFSET: u64 = 4;
+const OPTION_VALUE_OFFSET: u64 = 5;
+const OPTION_END_OFFSET: u64 = 6;
+const OPTION_TOKEN_COUNT: u64 = 7;
+const MESSAGE_SCOPE: u64 = 1;
+const EDITION_HEADER_TOKENS: u64 = 4;
 
 pub copy enum RepeatedEncoding {
     PackedValues,
@@ -28,6 +37,8 @@ struct NormalizedSchema {
     source: ChunkSeq[u8],
     packed: Option[bool],
     feature: bool,
+    file_feature: Option[bool],
+    message_feature: Option[bool],
 }
 
 // Strip exactly one supported option before the narrow message parser runs.
@@ -41,6 +52,9 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
     let mut result = ChunkSeq::new[u8]();
     let mut packed: Option[bool] = Option::None;
     let mut feature = false;
+    let mut file_feature: Option[bool] = Option::None;
+    let mut message_feature: Option[bool] = Option::None;
+    let mut depth: u64 = 0;
     let mut start: u64 = 0;
     let mut index: u64 = 0;
     loop {
@@ -51,7 +65,85 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
             Option::Some(value) => value,
             Option::None => return Option::None
         };
-        if source[token.start..token.end].eq(in "[".as_bytes()) {
+        let prior_boundary = if index == 0 {
+            false
+        } else {
+            match tokens.try_get(wrapping_sub(index, 1)) {
+                Option::Some(value) =>
+                    source[value.start..value.end].eq(in ";".as_bytes())
+                        || source[value.start..value.end].eq(in "{".as_bytes()),
+                Option::None => false,
+            }
+        };
+        if prior_boundary && source[token.start..token.end].eq(in "option".as_bytes()) {
+            if depth > MESSAGE_SCOPE {
+                return Option::None;
+            }
+            if depth == 0 {
+                let first = match tokens.try_get(0) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None
+                };
+                if index < EDITION_HEADER_TOKENS
+                    || !source[first.start..first.end].eq(in "edition".as_bytes())
+                {
+                    return Option::None;
+                }
+            }
+            let name = match tokens.try_get(wrapping_add(index, OPTION_FEATURE_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let dot = match tokens.try_get(wrapping_add(index, OPTION_DOT_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let member = match tokens.try_get(wrapping_add(index, OPTION_NAME_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let equals = match tokens.try_get(wrapping_add(index, OPTION_EQUALS_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let value = match tokens.try_get(wrapping_add(index, OPTION_VALUE_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let end = match tokens.try_get(wrapping_add(index, OPTION_END_OFFSET)) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if !source[name.start..name.end].eq(in "features".as_bytes())
+                || !source[dot.start..dot.end].eq(in ".".as_bytes())
+                || !source[member.start..member.end].eq(in "repeated_field_encoding".as_bytes())
+                || !source[equals.start..equals.end].eq(in "=".as_bytes())
+                || !source[end.start..end.end].eq(in ";".as_bytes())
+            {
+                return Option::None;
+            }
+            let setting = if source[value.start..value.end].eq(in "PACKED".as_bytes()) {
+                true
+            } else if source[value.start..value.end].eq(in "EXPANDED".as_bytes()) {
+                false
+            } else {
+                return Option::None;
+            };
+            if depth == 0 {
+                if file_feature != Option::None {
+                    return Option::None;
+                }
+                file_feature = Option::Some(setting);
+            } else {
+                if message_feature != Option::None {
+                    return Option::None;
+                }
+                message_feature = Option::Some(setting);
+            }
+            result.extend(in source[start..token.start]);
+            start = end.end;
+            index = wrapping_add(index, OPTION_TOKEN_COUNT);
+        } else if source[token.start..token.end].eq(in "[".as_bytes()) {
             if packed != Option::None || index < PACKED_EQUALS_OFFSET {
                 return Option::None;
             }
@@ -133,11 +225,25 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
             start = close.end;
             index = wrapping_add(wrapping_add(index, PACKED_NEXT_OFFSET), extra);
         } else {
+            if source[token.start..token.end].eq(in "{".as_bytes()) {
+                depth = wrapping_add(depth, 1);
+            } else if source[token.start..token.end].eq(in "}".as_bytes()) {
+                if depth == 0 {
+                    return Option::None;
+                }
+                depth = wrapping_sub(depth, 1);
+            }
             index = wrapping_add(index, 1);
         }
     }
     result.extend(in source[start..source.len()]);
-    Option::Some(NormalizedSchema { source: result, packed: packed, feature: feature })
+    Option::Some(NormalizedSchema {
+        source: result,
+        packed: packed,
+        feature: feature,
+        file_feature: file_feature,
+        message_feature: message_feature
+    })
 }
 
 fn is_uint64(in source: Slice[u8], start: u64, end: u64) -> bool {
@@ -175,6 +281,28 @@ pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[Rep
         Syntax::Proto2 => RepeatedEncoding::UnpackedValues,
         Syntax::Proto3 | Syntax::Editions | Syntax::Editions2024 => RepeatedEncoding::PackedValues,
         Syntax::Fragment => return Option::None,
+    };
+    if (normalized.file_feature != Option::None || normalized.message_feature != Option::None)
+        && message.syntax != Syntax::Editions
+        && message.syntax != Syntax::Editions2024
+    {
+        return Option::None;
+    }
+    let encoding = match normalized.file_feature {
+        Option::Some(value) => if value {
+            RepeatedEncoding::PackedValues
+        } else {
+            RepeatedEncoding::UnpackedValues
+        },
+        Option::None => encoding,
+    };
+    let encoding = match normalized.message_feature {
+        Option::Some(value) => if value {
+            RepeatedEncoding::PackedValues
+        } else {
+            RepeatedEncoding::UnpackedValues
+        },
+        Option::None => encoding,
     };
     let encoding = match normalized.packed {
         Option::Some(value) => {
@@ -376,6 +504,28 @@ pub fn encode_u64(
 }
 
 test {
+    fn test_editions_feature_scopes_and_precedence() -> bool {
+        let inherited = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { repeated uint64 x = 1; }";
+        let message = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 x = 1; }";
+        let field = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 x = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let wrong = "syntax = \"proto3\"; option features.repeated_field_encoding = EXPANDED; message M { repeated uint64 x = 1; }";
+        let a = match compile_schema(in inherited.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match compile_schema(in message.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let c = match compile_schema(in field.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        a.encoding == RepeatedEncoding::UnpackedValues
+            && b.encoding == RepeatedEncoding::PackedValues
+            && c.encoding == RepeatedEncoding::UnpackedValues
+            && compile_schema(in wrong.as_bytes(), 256) == Option::None
+    }
     fn test_editions_repeated_encoding_feature() -> bool {
         let expanded = "edition = \"2024\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = EXPANDED]; }";
         let packed = "edition = \"2023\"; message M { repeated uint64 x = 1 [features.repeated_field_encoding = PACKED]; }";
