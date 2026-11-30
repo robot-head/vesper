@@ -1163,6 +1163,10 @@ fn wasm_build_matches_the_rust_pass() {
     std::fs::create_dir_all(&scratch).unwrap();
     for (name, source) in [
         ("missing-entry.ves", "fn other() -> i64 { 42 }"),
+        (
+            "generic-empty-export.ves",
+            "struct Holder[T] {} fn main(x: Holder[i64]) -> i64 { 42 }",
+        ),
         ("unit-export.ves", "fn main() -> (Unit, i64) { ((), 42) }"),
         ("never-export.ves", "fn main(x: (Never, i64)) -> i64 { 42 }"),
         ("generic-entry.ves", "fn main[T](in x: T) -> i64 { 42 }"),
@@ -1273,6 +1277,7 @@ fn wasm_build_matches_the_rust_pass() {
                 || relative.ends_with("/never-export.ves")
                 || relative.ends_with("/reachable-function-limit.ves")
                 || relative.ends_with("/float32-export.ves")
+                || relative.ends_with("/generic-empty-export.ves")
                 || relative.ends_with("/function-export.ves")
                 || relative.ends_with("/slice-export.ves")
                 || matches!(
