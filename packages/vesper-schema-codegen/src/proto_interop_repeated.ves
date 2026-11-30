@@ -1,6 +1,7 @@
 use self::{valid_proto_field_number};
 use self::proto_interop::{scan, read_varint};
 use self::proto_wire::{write_varint};
+use self::proto_message::{parse_message, Syntax};
 
 const WIRE_VARINT: u64 = 0;
 const WIRE_LENGTH: u64 = 2;
@@ -9,6 +10,40 @@ const FIELD_KEY_SHIFT: u32 = 3;
 pub copy enum RepeatedEncoding {
     PackedValues,
     UnpackedValues
+}
+
+pub copy struct RepeatedU64Schema {
+    pub number: u64,
+    pub encoding: RepeatedEncoding,
+}
+
+// Derive the default wire encoding only for a complete, single-field schema.
+// The parser rejects field options and feature overrides, so they cannot be
+// silently ignored; fragments have no dialect from which to infer a default.
+pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[RepeatedU64Schema] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if message.fields.len() != 1 {
+        return Option::None;
+    }
+    let field = match message.fields.try_get(0) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !field.repeated || !source[field.type_start..field.type_end].eq(in "uint64".as_bytes()) {
+        return Option::None;
+    }
+    let encoding = match message.syntax {
+        Syntax::Proto2 => RepeatedEncoding::UnpackedValues,
+        Syntax::Proto3 | Syntax::Editions | Syntax::Editions2024 => RepeatedEncoding::PackedValues,
+        Syntax::Fragment => return Option::None,
+    };
+    Option::Some(RepeatedU64Schema { number: field.number, encoding: encoding })
 }
 
 // Decode a single repeated uint64 field, accepting both unpacked occurrences
@@ -189,6 +224,33 @@ pub fn encode_u64(
 }
 
 test {
+    fn test_compile_schema_uses_dialect_defaults() -> bool {
+        let proto2 = "syntax = \"proto2\"; message M { repeated uint64 values = 3; }";
+        let proto3 = "syntax = \"proto3\"; message M { repeated uint64 values = 3; }";
+        let edition = "edition = \"2024\"; message M { repeated uint64 values = 3; }";
+        let fragment = "message M { repeated uint64 values = 3; }";
+        let unsupported = "syntax = \"proto3\"; message M { repeated uint32 values = 3; }";
+        let a = match compile_schema(in proto2.as_bytes(), 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let b = match compile_schema(in proto3.as_bytes(), 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let c = match compile_schema(in edition.as_bytes(), 128) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        a.number == 3
+            && a.encoding == RepeatedEncoding::UnpackedValues
+            && b.number == 3
+            && b.encoding == RepeatedEncoding::PackedValues
+            && c.encoding == RepeatedEncoding::PackedValues
+            && compile_schema(in fragment.as_bytes(), 128) == Option::None
+            && compile_schema(in unsupported.as_bytes(), 128) == Option::None
+            && compile_schema(in proto2.as_bytes(), 1) == Option::None
+    }
     fn test_encode_both_modes_and_preserve_unknown() -> bool {
         let mut values = ChunkSeq::new[u64]();
         values.push(0);
