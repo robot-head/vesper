@@ -9141,3 +9141,47 @@ fn vesper_fused_reads_around_handler_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A narrow field projected out of a call's struct result (lint `act_path`,
+/// #3985): the walk coerces it once more where it is used, so the Vesper
+/// plan does too, with 0 CLIF/object/run differences.
+const NARROW_CALL_PROJECT: &str = "
+struct Row {
+    kind: u8,
+    a: u32,
+    b: u32,
+}
+fn row_at(i: u64) -> Row {
+    Row { kind: 1, a: 7, b: 9 }
+}
+fn row_path(first: u64, k: u32) -> u32 {
+    row_at(wrapping_add(first, widen_u64(k))).b
+}
+fn main() -> i64 {
+    widen_i64(row_path(3, 4))
+}
+";
+
+#[test]
+fn vesper_narrow_call_result_projections_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(NARROW_CALL_PROJECT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the narrow call projection program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("narrow_call_project", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "narrow_call_project: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(emitted >= 2, "row_path should come from Vesper (got {emitted})");
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
