@@ -495,14 +495,14 @@ pub struct Articulation {
     scratch: Vec<Scratch>,
     saved: Vec<(f64, f64)>,
     tick: u64,
-    #[cfg(vesper_port)]
+    #[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
     port: PortState,
 }
 
 /// The port's lanes (`@vesper/kinetic::articulation` has the layouts): the
 /// links packed once (drives repacked by [`Articulation::set_drive`]) and
 /// the pass scratch.
-#[cfg(vesper_port)]
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
 #[derive(Debug, Clone)]
 struct PortState {
     lu: Vec<u64>,
@@ -510,14 +510,31 @@ struct PortState {
     sc: Vec<f64>,
 }
 
-#[cfg(vesper_port)]
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
 const PORT_LF: usize = 56;
-#[cfg(vesper_port)]
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
 const PORT_SC: usize = 116;
-#[cfg(vesper_port)]
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
 const PORT_DRIVE: usize = 50;
+/// Lane offsets inside a link's record (mirrors `L_*` in
+/// vesper/src/articulation.ves).
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
+const PORT_AXIS: usize = 0;
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
+const PORT_OFFSET: usize = 3;
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
+const PORT_INERTIA: usize = 6;
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
+const PORT_DAMPING: usize = 42;
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
+const PORT_FRICTION: usize = 43;
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
+const PORT_S: usize = 44;
+/// The spatial inertia is a 6 x 6 matrix, one row per lane group.
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
+const PORT_SPATIAL_DIM: usize = 6;
 
-#[cfg(vesper_port)]
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
 fn port_drive(lanes: &mut [f64], drive: Option<ArticulationDrive>) {
     lanes.copy_from_slice(&match drive {
         Some(d) => [
@@ -532,21 +549,22 @@ fn port_drive(lanes: &mut [f64], drive: Option<ArticulationDrive>) {
     });
 }
 
-#[cfg(vesper_port)]
+#[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
 impl PortState {
     fn new(links: &[Link]) -> Self {
         let mut lu = Vec::with_capacity(2 * links.len());
         let mut lf = vec![0.0; PORT_LF * links.len()];
         for (l, f) in links.iter().zip(lf.as_chunks_mut::<PORT_LF>().0.iter_mut()) {
             lu.extend([l.parent.map_or(0, |p| p as u64 + 1), u64::from(l.revolute)]);
-            f[0..3].copy_from_slice(&l.axis);
-            f[3..6].copy_from_slice(&l.offset);
+            f[PORT_AXIS..PORT_AXIS + l.axis.len()].copy_from_slice(&l.axis);
+            f[PORT_OFFSET..PORT_OFFSET + l.offset.len()].copy_from_slice(&l.offset);
             for (r, row) in l.inertia.iter().enumerate() {
-                f[6 + 6 * r..12 + 6 * r].copy_from_slice(row);
+                let at = PORT_INERTIA + PORT_SPATIAL_DIM * r;
+                f[at..at + PORT_SPATIAL_DIM].copy_from_slice(row);
             }
-            f[42] = l.damping;
-            f[43] = l.friction;
-            f[44..50].copy_from_slice(&l.s);
+            f[PORT_DAMPING] = l.damping;
+            f[PORT_FRICTION] = l.friction;
+            f[PORT_S..PORT_S + PORT_SPATIAL_DIM].copy_from_slice(&l.s);
             port_drive(&mut f[PORT_DRIVE..PORT_LF], l.drive);
         }
         Self {
@@ -680,7 +698,7 @@ impl Articulation {
             scratch: vec![ZERO_SCRATCH; n],
             saved: vec![(0.0, 0.0); n],
             tick: 0,
-            #[cfg(vesper_port)]
+            #[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
             port: PortState::new(&out),
             links: out,
         })
@@ -770,7 +788,7 @@ impl Articulation {
             });
         }
         self.links[link].drive = drive;
-        #[cfg(vesper_port)]
+        #[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
         port_drive(
             &mut self.port.lf[PORT_LF * link + PORT_DRIVE..PORT_LF * (link + 1)],
             drive,
@@ -993,9 +1011,9 @@ impl Articulation {
         for i in 0..self.q.len() {
             self.saved[i] = (self.q[i], self.qd[i]);
         }
-        #[cfg(vesper_port)]
+        #[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
         let result = self.substeps_port();
-        #[cfg(not(vesper_port))]
+        #[cfg(not(all(vesper_port, feature = "vesper-articulation-port")))]
         let result = self.substeps_rust();
         if let Err(e) = result {
             for i in 0..self.q.len() {
@@ -1009,7 +1027,7 @@ impl Articulation {
 
     /// The substeps in the port (`@vesper/kinetic::articulation`), which
     /// reads and writes the joint vectors in place.
-    #[cfg(vesper_port)]
+    #[cfg(all(vesper_port, feature = "vesper-articulation-port"))]
     fn substeps_port(&mut self) -> Result<(), ArticulationError> {
         let p = &mut self.port;
         let r = crate::port::articulation_step(

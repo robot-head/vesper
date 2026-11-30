@@ -38,7 +38,8 @@
 //!   dropped on a frictional ground: 12 ticks.
 //! - `articulation-step`: a 32-link tree of revolute and prismatic joints
 //!   with servos, saturating motors, damping and joint friction, 8
-//!   substeps: 40 ticks.
+//!   substeps: 40 ticks. Needs `--features vesper-articulation-port`;
+//!   without it both arms run the Rust build.
 
 use std::time::Instant;
 use vesper_bench::{PairedSample, analyze_pairs};
