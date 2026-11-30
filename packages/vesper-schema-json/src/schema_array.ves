@@ -1,0 +1,427 @@
+use @vesper/serde::{Doc, Error, Kind, Limits, doc_new, doc_u64};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
+use self::schema_emit::{identifier};
+
+const ROOT: u64 = 0;
+const ROOT_TYPE_KEY: Str = "type";
+const ARRAY_TYPE: Str = "array";
+const BOOLEAN_TYPE: Str = "boolean";
+const ITEMS_KEY: Str = "items";
+const MIN_ITEMS_KEY: Str = "minItems";
+const MAX_ITEMS_KEY: Str = "maxItems";
+const SINGLE_MEMBER_OBJECT_TOKENS: u64 = 3;
+const TRUE_LITERAL: Str = "true";
+const FALSE_LITERAL: Str = "false";
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const COMMA: u8 = 44;
+const BRACKET_BYTES: u64 = 2;
+const COMMA_BYTES: u64 = 1;
+const U64_MAX: u64 = 18446744073709551615;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+
+pub copy struct ArrayBounds {
+    pub minimum: u64,
+    pub maximum: u64,
+}
+
+fn parse_array_input(inout doc: Doc, in input: Slice[u8], budget: JsonBudget) -> bool {
+    parsed(
+        inout doc,
+        in input,
+        Limits {
+            max_input_bytes: budget.max_input_bytes,
+            max_depth: budget.max_depth,
+            max_tokens: budget.max_tokens,
+            max_string_bytes: budget.max_string_bytes,
+            max_total_string_bytes: budget.max_total_string_bytes,
+            max_work: budget.max_work,
+            max_index_bytes: budget.max_index_bytes
+        }
+    )
+}
+
+fn boolean_items(in doc: Doc, in input: Slice[u8], index: u64, max_work: u64) -> bool {
+    let items = tok(in doc.tokens, index);
+    if items.kind != Kind::Object
+        || items.next != wrapping_add(index, SINGLE_MEMBER_OBJECT_TOKENS)
+    {
+        return false;
+    }
+    let (checked, field) = lookup_checked(
+        in doc,
+        in input,
+        index,
+        in ROOT_TYPE_KEY.as_bytes(),
+        max_work
+    );
+    if !checked {
+        return false;
+    }
+    match field {
+        Option::Some(value) => string_value_is(in doc, in input, value, in BOOLEAN_TYPE.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn string_value_is(in doc: Doc, in input: Slice[u8], index: u64, in expected: Slice[u8]) -> bool {
+    match decoded_string(in doc, in input, index) {
+        Option::Some(value) => value.as_slice().eq(in expected),
+        Option::None => false,
+    }
+}
+
+fn item_count(in doc: Doc, in input: Slice[u8], index: u64) -> Option[u64] {
+    handle Fail[Error] in {
+        Option::Some(doc_u64(in doc, in input, index))
+    } with {
+        return value => value,
+        raise(_error, _continuation) => Option::None,
+    }
+}
+
+fn array_bounds(in input: Slice[u8], budget: JsonBudget) -> Option[ArrayBounds] {
+    let mut doc = doc_new();
+    if !parse_array_input(inout doc, in input, budget) {
+        return Option::None;
+    }
+    let root = tok(in doc.tokens, ROOT);
+    if root.kind != Kind::Object {
+        return Option::None;
+    }
+    let mut saw_type = false;
+    let mut saw_items = false;
+    let mut min_items: Option[u64] = Option::None;
+    let mut max_items: Option[u64] = Option::None;
+    let mut member: u64 = 1;
+    while member < root.next {
+        let key = match decoded_string(in doc, in input, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let index = wrapping_add(member, 1);
+        if key.as_slice().eq(in ROOT_TYPE_KEY.as_bytes()) && !saw_type {
+            if !string_value_is(in doc, in input, index, in ARRAY_TYPE.as_bytes()) {
+                return Option::None;
+            }
+            saw_type = true;
+        } else if key.as_slice().eq(in ITEMS_KEY.as_bytes()) && !saw_items {
+            if !boolean_items(in doc, in input, index, budget.max_work) {
+                return Option::None;
+            }
+            saw_items = true;
+        } else if key.as_slice().eq(in MIN_ITEMS_KEY.as_bytes()) && min_items == Option::None {
+            min_items = item_count(in doc, in input, index);
+            if min_items == Option::None {
+                return Option::None;
+            }
+        } else if key.as_slice().eq(in MAX_ITEMS_KEY.as_bytes()) && max_items == Option::None {
+            max_items = item_count(in doc, in input, index);
+            if max_items == Option::None {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+        member = tok(in doc.tokens, index).next;
+    }
+    let minimum = match min_items {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    match max_items {
+        Option::Some(maximum) if saw_type && saw_items && minimum <= maximum =>
+            Option::Some(ArrayBounds { minimum, maximum }),
+        _ => Option::None,
+    }
+}
+
+// Decode a bounded JSON array of Boolean values under the caller's JSON budget.
+pub fn decode_boolean_array(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    bounds: ArrayBounds
+) -> Option[ChunkSeq[bool]] {
+    let mut doc = doc_new();
+    if bounds.minimum > bounds.maximum || !parse_array_input(inout doc, in input, budget) {
+        return Option::None;
+    }
+    let root = tok(in doc.tokens, ROOT);
+    if root.kind != Kind::Array {
+        return Option::None;
+    }
+    let mut values = ChunkSeq::new[bool]();
+    let mut index: u64 = 1;
+    while index < root.next {
+        let token = tok(in doc.tokens, index);
+        if token.kind != Kind::Bool || values.len() == bounds.maximum {
+            return Option::None;
+        }
+        values.push(input[token.start..token.end].eq(in TRUE_LITERAL.as_bytes()));
+        index = token.next;
+    }
+    if values.len() < bounds.minimum {
+        return Option::None;
+    }
+    Option::Some(values)
+}
+
+pub fn encode_boolean_array(
+    in values: Slice[bool],
+    bounds: ArrayBounds,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if values.len() < bounds.minimum
+        || values.len() > bounds.maximum
+        || max_output_bytes < BRACKET_BYTES
+    {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.push(OPEN_BRACKET);
+    let mut remaining = wrapping_sub(max_output_bytes, BRACKET_BYTES);
+    let mut separator: u64 = 0;
+    for value in values {
+        let literal = if value { TRUE_LITERAL } else { FALSE_LITERAL };
+        let bytes = wrapping_add(literal.len(), separator);
+        if bytes > remaining {
+            return Option::None;
+        }
+        remaining = wrapping_sub(remaining, bytes);
+        if separator != 0 {
+            output.push(COMMA);
+        }
+        output.extend(in literal.as_bytes());
+        separator = COMMA_BYTES;
+    }
+    output.push(CLOSE_BRACKET);
+    Option::Some(output)
+}
+
+fn boolean_array_size_bound(max_items: u64) -> Option[u64] {
+    if max_items == 0 {
+        return Option::Some(BRACKET_BYTES);
+    }
+    let bytes_per_item = wrapping_add(FALSE_LITERAL.len(), COMMA_BYTES);
+    let overhead = wrapping_sub(BRACKET_BYTES, COMMA_BYTES);
+    let (bytes, overflow) = mul_wide(max_items, bytes_per_item);
+    if overflow != 0 || bytes > wrapping_sub(U64_MAX, overhead) {
+        return Option::None;
+    }
+    Option::Some(wrapping_add(bytes, overhead))
+}
+
+fn put_decimal(inout output: ChunkSeq[u8], number: u64) {
+    if number >= DECIMAL_BASE {
+        put_decimal(inout output, number / DECIMAL_BASE);
+    }
+    output.push(wrapping_add(DIGIT_ZERO, wrapping_u8(number % DECIMAL_BASE)));
+}
+
+// Emit a typed codec and maximum encoded byte count for a JSON Schema array
+// with Boolean items and an explicit maxItems. The generated code embeds the
+// validated cardinality bounds and parses the payload only.
+pub fn emit_boolean_array_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if schema.start > schema.end
+        || schema.end > input.len()
+        || name.len() > max_output_bytes
+        || !identifier(in name)
+    {
+        return Option::None;
+    }
+    let bounds = match array_bounds(in input[schema.start..schema.end], budget) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let size = match boolean_array_size_bound(bounds.maximum) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "use @vesper-codegen/schema-json::{JsonBudget};\n".as_bytes());
+    output.extend(
+        in "use @vesper-codegen/schema-json::schema_array::{ArrayBounds, decode_boolean_array, encode_boolean_array};\n\n"
+            .as_bytes()
+    );
+    output.extend(in "pub const JSON_SIZE_BOUND_".as_bytes());
+    output.extend(in name);
+    output.extend(in ": u64 = ".as_bytes());
+    put_decimal(inout output, size);
+    output.extend(in ";\n\nfn bounds_".as_bytes());
+    output.extend(in name);
+    output.extend(in "() -> ArrayBounds {\n    ArrayBounds { minimum: ".as_bytes());
+    put_decimal(inout output, bounds.minimum);
+    output.extend(in ", maximum: ".as_bytes());
+    put_decimal(inout output, bounds.maximum);
+    output.extend(in " }\n}\n\npub fn decode_".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "(in data: Slice[u8], budget: JsonBudget) -> Option[ChunkSeq[bool]] {\n    decode_boolean_array(in data, budget, bounds_"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(in "())\n}\n\npub fn encode_".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "(in values: Slice[bool], max_output_bytes: u64) -> Option[ChunkSeq[u8]] {\n    encode_boolean_array(in values, bounds_"
+            .as_bytes()
+    );
+    output.extend(in name);
+    output.extend(in "(), max_output_bytes)\n}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    use @vesper/serde::json::{JsonWrite, Value, json};
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 1024,
+            max_depth: 8,
+            max_tokens: 128,
+            max_string_bytes: 128,
+            max_total_string_bytes: 512,
+            max_work: 10000,
+            max_index_bytes: 16384
+        }
+    }
+
+    fn json_bytes(in value: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let mut output = ChunkSeq::new[u8]();
+        value.write_json(inout output);
+        output
+    }
+
+    fn test_boolean_array_codec_enforces_cardinality_and_byte_ceiling() -> bool {
+        handle Fail[Error] in {
+            let bounds = ArrayBounds { minimum: 1, maximum: 2 };
+            let valid = json_bytes(
+                in json {
+                    [false, true]
+                }
+            );
+            let empty = json_bytes(
+                in json {
+                    []
+                }
+            );
+            let too_many = json_bytes(
+                in json {
+                    [false, true, false]
+                }
+            );
+            let bad_element = json_bytes(
+                in json {
+                    [false, 0]
+                }
+            );
+            let decoded = match decode_boolean_array(in valid.as_slice(), budget(), bounds) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let encoded = match encode_boolean_array(in decoded.as_slice(), bounds, valid.len()) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let empty_bounds = ArrayBounds { minimum: 0, maximum: 0 };
+            decoded.try_get(0) == Option::Some(false)
+                && decoded.try_get(1) == Option::Some(true)
+                && encoded.as_slice().eq(in valid.as_slice())
+                && encode_boolean_array(in decoded.as_slice(), bounds, wrapping_sub(valid.len(), 1))
+                    == Option::None
+                && decode_boolean_array(in empty.as_slice(), budget(), bounds) == Option::None
+                && decode_boolean_array(in too_many.as_slice(), budget(), bounds) == Option::None
+                && decode_boolean_array(in bad_element.as_slice(), budget(), bounds) == Option::None
+                && decode_boolean_array(in empty.as_slice(), budget(), empty_bounds)
+                    == Option::Some(ChunkSeq::new[bool]())
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_boolean_array_codegen_rejects_unsupported_and_unbounded_schemas() -> bool {
+        handle Fail[Error] in {
+            let overflow_count = U64_MAX;
+            let valid = json {
+                "type": "array",
+                "items": {
+                    "type": "boolean"
+                },
+                "minItems": 1,
+                "maxItems": 2
+            };
+            let unbounded = json {
+                "type": "array",
+                "items": {
+                    "type": "boolean"
+                }
+            };
+            let unknown = json {
+                "type": "array",
+                "items": {
+                    "type": "boolean"
+                },
+                "maxItems": 2,
+                "uniqueItems": true
+            };
+            let contradictory = json {
+                "type": "array",
+                "items": {
+                    "type": "boolean"
+                },
+                "minItems": 3,
+                "maxItems": 2
+            };
+            let overflowing = json {
+                "type": "array",
+                "items": {
+                    "type": "boolean"
+                },
+                "maxItems": overflow_count
+            };
+            let valid = json_bytes(in valid);
+            let unbounded = json_bytes(in unbounded);
+            let unknown = json_bytes(in unknown);
+            let contradictory = json_bytes(in contradictory);
+            let overflowing = json_bytes(in overflowing);
+            let bounds = ArrayBounds { minimum: 1, maximum: 2 };
+            array_bounds(in valid.as_slice(), budget()) == Option::Some(bounds)
+                && boolean_array_size_bound(bounds.maximum) == Option::Some(13)
+                && boolean_array_size_bound(0) == Option::Some(2)
+                && array_bounds(in unbounded.as_slice(), budget()) == Option::None
+                && array_bounds(in unknown.as_slice(), budget()) == Option::None
+                && array_bounds(in contradictory.as_slice(), budget()) == Option::None
+                && emit_boolean_array_codec(
+                    in overflowing.as_slice(),
+                    SourceRange { start: 0, end: overflowing.len() },
+                    in "Flags".as_bytes(),
+                    budget(),
+                    4096
+                )
+                    == Option::None
+                && emit_boolean_array_codec(
+                    in valid.as_slice(),
+                    SourceRange { start: 0, end: valid.len() },
+                    in "Flags".as_bytes(),
+                    budget(),
+                    64
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}
