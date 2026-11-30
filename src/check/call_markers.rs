@@ -1,5 +1,5 @@
 //! Resolved missing passing markers from the ordinary checker.
-use super::{Checked, Checker, Place};
+use super::{Checked, Checker, Env, Place};
 use crate::ast::{Diagnostic, Expr, Mode, Pass, Span, Type};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -73,6 +73,31 @@ pub(super) fn require(check: impl FnOnce() -> Checked) -> Checked {
     checked
 }
 
+/// Retain the source coordinates of an elaborated call or discard a compiler builtin.
+pub(crate) fn relocate(resolve: impl Fn(&Span) -> Option<Span>) {
+    MARKERS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(markers) = slot.as_mut() else {
+            return;
+        };
+        for ((start, end, call_start, call_end), pass) in std::mem::take(markers) {
+            let (Some(argument), Some(call)) =
+                (resolve(&(start..end)), resolve(&(call_start..call_end)))
+            else {
+                continue;
+            };
+            markers
+                .entry((argument.start, argument.end, call.start, call.end))
+                .and_modify(|previous| {
+                    if *previous != pass {
+                        *previous = None;
+                    }
+                })
+                .or_insert(pass);
+        }
+    });
+}
+
 // Pact lowers a dot receiver into the first argument of a direct call.
 pub(crate) fn exclude_receiver(call: (usize, usize), receiver: &Span) {
     MARKERS.with(|slot| {
@@ -83,8 +108,17 @@ pub(crate) fn exclude_receiver(call: (usize, usize), receiver: &Span) {
 }
 
 impl Checker<'_> {
-    pub(super) fn record_place_marker(&self, expr: &Expr, call: &Span, pass: Pass, ty: &Type) {
-        self.record_call_marker(expr, call, pass, ty, Place::from_expr(expr).is_some());
+    pub(super) fn record_place_marker(
+        &self,
+        expr: &Expr,
+        call: &Span,
+        pass: Pass,
+        ty: &Type,
+        env: &Env,
+    ) {
+        let place =
+            Place::from_expr(expr).is_some_and(|place| env.bindings.contains_key(&place.root));
+        self.record_call_marker(expr, call, pass, ty, place);
     }
 
     pub(super) fn record_call_marker(

@@ -353,6 +353,9 @@ fn check_lowered_package(
         }
     };
     let (mut checked, _) = check::check_core(&pass2, None);
+    check::call_markers::relocate(|span| {
+        (!fe.spans.is_builtin(span)).then(|| fe.spans.source_span(span))
+    });
     // Vtable stubs stay declarations in the World.
     fe.spans.drop_stub_errors(&mut checked.diagnostics);
     fe.spans.relocate(&mut checked.diagnostics);

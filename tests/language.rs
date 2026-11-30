@@ -57,6 +57,38 @@ fn main() -> u64 {
 }
 
 #[test]
+fn nullary_constructor_supplies_a_fresh_value_to_sink() {
+    let source = r#"
+linear enum Packet { Empty, Data(u64) }
+fn consume(sink packet: Packet) -> u64 {
+    match packet {
+        Packet::Empty => 42,
+        Packet::Data(value) => value,
+    }
+}
+fn main() -> u64 { consume(Packet::Empty) }
+"#;
+    assert_eq!(run(source), "42");
+}
+
+#[test]
+fn generic_receivers_keep_their_optional_source_marker() {
+    let source = r#"
+copy struct Counter[T: copy] { value: T }
+impl [T: copy] Counter[T] {
+    fn set(inout self, value: T) { self.value = value; }
+}
+fn main() -> u64 {
+    let mut counter = Counter { value: 1u64 };
+    counter.set(20);
+    (inout counter).set(42);
+    counter.value
+}
+"#;
+    assert_eq!(run(source), "42");
+}
+
+#[test]
 fn precedence_and_functions() {
     assert_eq!(
         run(
