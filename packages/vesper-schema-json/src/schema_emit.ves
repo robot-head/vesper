@@ -10,6 +10,9 @@ const LOWER_Z: u8 = 122;
 const ZERO: u8 = 48;
 const NINE: u8 = 57;
 const UNDERSCORE: u8 = 95;
+const DECIMAL_BASE: u64 = 10;
+const MAX_U64_DIV_TEN: u64 = 1844674407370955161;
+const MAX_U64_LAST_DIGIT: u64 = 5;
 
 fn identifier(in text: Slice[u8]) -> bool {
     if text.len() == 0 {
@@ -116,6 +119,67 @@ pub fn additional_properties_allowed(
             }
         },
     }
+}
+
+// Accept canonical nonnegative integer literals that fit u64. Other JSON
+// numeric spellings and larger values fail closed in this bounded subset.
+fn property_count(in doc: Doc, in input: Slice[u8], index: u64) -> Option[u64] {
+    let token = tok(in doc.tokens, index);
+    match token.kind {
+        Kind::Number => {},
+        _ => return Option::None
+    };
+    let mut result: u64 = 0;
+    for byte in input[token.start..token.end] {
+        if byte < ZERO || byte > NINE {
+            return Option::None;
+        }
+        let digit = widen_u64(wrapping_sub(byte, ZERO));
+        if result > MAX_U64_DIV_TEN || (result == MAX_U64_DIV_TEN && digit > MAX_U64_LAST_DIGIT) {
+            return Option::None;
+        }
+        result = wrapping_add(wrapping_mul(result, DECIMAL_BASE), digit);
+    }
+    Option::Some(result)
+}
+
+pub fn property_bounds(
+    in doc: Doc,
+    in input: Slice[u8],
+    budget: JsonBudget
+) -> Option[(Option[u64], Option[u64])] {
+    let (min_ok, min_index) = object_member(
+        in doc,
+        in input,
+        ROOT,
+        in "minProperties".as_bytes(),
+        budget
+    );
+    let (max_ok, max_index) = object_member(
+        in doc,
+        in input,
+        ROOT,
+        in "maxProperties".as_bytes(),
+        budget
+    );
+    if !min_ok || !max_ok {
+        return Option::None;
+    }
+    let min = match min_index {
+        Option::None => Option::None,
+        Option::Some(index) => match property_count(in doc, in input, index) {
+            Option::Some(value) => Option::Some(value),
+            Option::None => return Option::None,
+        },
+    };
+    let max = match max_index {
+        Option::None => Option::None,
+        Option::Some(index) => match property_count(in doc, in input, index) {
+            Option::Some(value) => Option::Some(value),
+            Option::None => return Option::None,
+        },
+    };
+    Option::Some((min, max))
 }
 
 fn bool_token(in doc: Doc, in input: Slice[u8], index: u64) -> Option[bool] {
@@ -287,6 +351,8 @@ fn emit_record_mode(
             && !key.as_slice().eq(in "properties".as_bytes())
             && !key.as_slice().eq(in "required".as_bytes())
             && !key.as_slice().eq(in "additionalProperties".as_bytes())
+            && !key.as_slice().eq(in "minProperties".as_bytes())
+            && !key.as_slice().eq(in "maxProperties".as_bytes())
         {
             return Option::None;
         }
@@ -295,6 +361,9 @@ fn emit_record_mode(
     if additional_properties_allowed(in doc, in input[schema.start..schema.end], budget)
         == Option::None
     {
+        return Option::None;
+    }
+    if property_bounds(in doc, in input[schema.start..schema.end], budget) == Option::None {
         return Option::None;
     }
     let (type_ok, type_index) = object_member(
