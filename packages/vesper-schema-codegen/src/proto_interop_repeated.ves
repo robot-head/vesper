@@ -3,6 +3,7 @@ use self::proto_interop::{scan, read_varint};
 use self::proto_wire::{write_varint};
 use self::proto_message::{parse_message, Syntax};
 use self::proto_lexer::{tokenize};
+use self::proto_emit::{emit_decimal};
 
 const WIRE_VARINT: u64 = 0;
 const WIRE_LENGTH: u64 = 2;
@@ -34,6 +35,8 @@ pub copy struct RepeatedU64Schema {
     pub encoding: RepeatedEncoding,
     pub name_start: u64,
     pub name_end: u64,
+    pub message_start: u64,
+    pub message_end: u64,
 }
 
 struct NormalizedSchema {
@@ -337,8 +340,58 @@ pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[Rep
         number: field.number,
         encoding: encoding,
         name_start: field.name_start,
-        name_end: field.name_end
+        name_end: field.name_end,
+        message_start: message.name_start,
+        message_end: message.name_end
     })
+}
+
+// Generate callable Vesper codec entry points for the supported schema
+// subset. The result embeds the resolved field number and encoding choice.
+pub fn emit_codec(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let schema = match compile_schema(in source, max_source_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/core::proto_interop_repeated::{decode_u64, encode_u64, RepeatedU64, RepeatedEncoding};\n\npub const PROTO_"
+            .as_bytes()
+    );
+    output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(in "_FIELD_NUMBER: u64 = ".as_bytes());
+    emit_decimal(inout output, schema.number);
+    output.extend(in ";\n\npub fn proto_".as_bytes());
+    output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(
+        in "_decode(in bytes: Slice[u8], max_bytes: u64, max_fields: u64, max_values: u64, max_unknown_bytes: u64) -> Option[RepeatedU64] {\n    decode_u64(in bytes, PROTO_"
+            .as_bytes()
+    );
+    output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(
+        in "_FIELD_NUMBER, max_bytes, max_fields, max_values, max_unknown_bytes)\n}\n\npub fn proto_"
+            .as_bytes()
+    );
+    output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(
+        in "_encode(in values: Slice[u64], in unknown: Slice[u8], max_bytes: u64, max_fields: u64, max_values: u64) -> Option[ChunkSeq[u8]] {\n    encode_u64(in values, PROTO_"
+            .as_bytes()
+    );
+    output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(in "_FIELD_NUMBER, RepeatedEncoding::".as_bytes());
+    match schema.encoding {
+        RepeatedEncoding::PackedValues => output.extend(in "PackedValues".as_bytes()),
+        RepeatedEncoding::UnpackedValues => output.extend(in "UnpackedValues".as_bytes()),
+    }
+    output.extend(in ", in unknown, max_bytes, max_fields, max_values)\n}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
 }
 
 // Decode a single repeated uint64 field, accepting both unpacked occurrences
@@ -519,6 +572,33 @@ pub fn encode_u64(
 }
 
 test {
+    fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+        if part.len() > text.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), part.len()), 1) {
+            if text[index..wrapping_add(index, part.len())].eq(in part) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_emit_codec_reflects_schema() -> bool {
+        let source = "syntax = \"proto2\"; message Reading { repeated uint64 values = 12 [packed = true]; }";
+        let output = match emit_codec(in source.as_bytes(), 128, 4096) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        contains(
+            in output.as_slice(),
+            in "pub const PROTO_Reading_FIELD_NUMBER: u64 = 12;".as_bytes()
+        )
+            && contains(in output.as_slice(), in "pub fn proto_Reading_decode".as_bytes())
+            && contains(in output.as_slice(), in "pub fn proto_Reading_encode".as_bytes())
+            && contains(in output.as_slice(), in "RepeatedEncoding::PackedValues".as_bytes())
+            && emit_codec(in source.as_bytes(), 128, 1) == Option::None
+    }
     fn has_readings_name(in source: Slice[u8], schema: RepeatedU64Schema) -> bool {
         source[schema.name_start..schema.name_end].eq(in "readings".as_bytes())
     }
