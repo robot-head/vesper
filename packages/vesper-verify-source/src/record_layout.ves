@@ -26,6 +26,7 @@ pub copy struct Slot {
 pub struct Layout {
     pub slots: ChunkSeq[Slot],
     pub marker: Option[Name],
+    pub scalar_error: bool,
     pub signature_end: u64
 }
 pub fn name(inout p: Parser, k: u8) -> Option[Name] {
@@ -185,6 +186,7 @@ pub fn signature(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shape])
         return Option::Some(Layout {
             slots: slots,
             marker: Option::None,
+            scalar_error: false,
             signature_end: signature_end
         });
     }
@@ -194,15 +196,18 @@ pub fn signature(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shape])
     {
         return Option::None;
     }
-    let marker = match name(inout p, k_upper()) {
+    let scalar_error = self::boolean_contract::spells(in p, in src, in "u64");
+    let marker = match name(inout p, if scalar_error { k_lower() } else { k_upper() }) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    match shapes.try_get(shape_index(in shapes, marker.sym)) {
-        Option::Some(s) => if s.fields.len() != 0 {
-            return Option::None;
-        },
-        Option::None => return Option::None,
+    if !scalar_error {
+        match shapes.try_get(shape_index(in shapes, marker.sym)) {
+            Option::Some(s) => if s.fields.len() != 0 {
+                return Option::None;
+            },
+            Option::None => return Option::None,
+        }
     }
     if !take_word(inout p, in src, in "]") || !take_word(inout p, in src, in "]") {
         return Option::None;
@@ -210,23 +215,29 @@ pub fn signature(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shape])
     Option::Some(Layout {
         slots: slots,
         marker: Option::Some(marker),
+        scalar_error: scalar_error,
         signature_end: signature_end
     })
 }
 
-// Dispatch annotated record functions and mutable Unit functions with lexical handlers.
+// Recognize projected record contracts, scalar exceptional frames, and
+// mutable Unit functions with lexical Fail handlers.
 pub fn has_contract(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shape]) -> bool {
     let start = p.pos;
     let end = p.last_end;
     let public = take_word(inout p, in src, in "pub");
     let mut record = false;
+    let mut normal = false;
+    let mut exceptional = false;
+    let mut scalar_error = false;
     let mut writable = false;
     let mut unit = false;
-    let mut annotated = false;
     let mut handler = false;
     if take_word(inout p, in src, in "fn") {
         loop {
-            if kind(in p) == @vesper/front::kinds::k_eof() || take_word(inout p, in src, in "{") {
+            if kind(in p) == @vesper/front::kinds::k_eof()
+                || self::boolean_contract::spells(in p, in src, in "{")
+            {
                 break;
             }
             if take_word(inout p, in src, in "inout") {
@@ -239,18 +250,33 @@ pub fn has_contract(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shap
                 {
                     record = true;
                 }
-            } else if take_word(inout p, in src, in "ensures")
-                || take_word(inout p, in src, in "try_ensures")
-            {
-                annotated = true;
-                if record || !writable || !unit {
-                    break;
-                }
-            } else {
-                advance(inout p);
+                continue;
             }
+            if !normal && take_word(inout p, in src, in "Fail") {
+                if take_word(inout p, in src, in "[")
+                    && self::boolean_contract::spells(in p, in src, in "u64")
+                {
+                    scalar_error = true;
+                }
+                continue;
+            }
+            if take_word(inout p, in src, in "try_ensures") {
+                exceptional = true;
+                break;
+            }
+            if take_word(inout p, in src, in "ensures") {
+                normal = true;
+                continue;
+            }
+            advance(inout p);
         }
-        if writable && unit && annotated && !record {
+        if writable
+            && unit
+            && normal
+            && !exceptional
+            && !record
+            && take_word(inout p, in src, in "{")
+        {
             let mut depth = 1u64;
             while depth != 0 && kind(in p) != @vesper/front::kinds::k_eof() {
                 if take_word(inout p, in src, in "handle") {
@@ -270,5 +296,5 @@ pub fn has_contract(inout p: Parser, in src: Slice[u8], in shapes: ChunkSeq[Shap
     }
     p.pos = start;
     p.last_end = end;
-    (record || handler) && annotated
+    ((record || handler) && (normal || exceptional)) || (scalar_error && exceptional)
 }
