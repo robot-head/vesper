@@ -1,7 +1,7 @@
 use @vesper/serde::{Doc, Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
-use self::schema_emit::{boolean_domain, emit_record, nullable_boolean_type, required_property};
+use self::schema_emit::{boolean_domain, identifier, nullable_boolean_type};
 use self::typed_codec::{emit_typed_codec};
 
 const ROOT: u64 = 0;
@@ -12,16 +12,17 @@ const PROPERTIES_KEY: Str = "properties";
 const REQUIRED_KEY: Str = "required";
 const ADDITIONAL_PROPERTIES_KEY: Str = "additionalProperties";
 const JSON_FALSE: Str = "false";
-const VALIDATION_NAME: Str = "Branch";
+const JSON_TRUE: Str = "true";
+const CONST_KEY: Str = "const";
+const ENUM_KEY: Str = "enum";
 const COMMA: u8 = 44;
 const QUOTE: u8 = 34;
-const MAX_OUTPUT_UNLIMITED: u64 = 18446744073709551615;
 
 copy struct Property {
     name: SourceRange,
     branch: u64,
     closed_declarations: u64,
-    required: bool,
+    required_at: Option[u64],
     nullable: bool,
     allow_false: bool,
     allow_true: bool,
@@ -31,8 +32,10 @@ copy struct Property {
 struct Properties {
     names: ChunkSeq[u8],
     fields: ChunkSeq[Property],
+    required_lists: ChunkSeq[u64],
     remaining_comparison_work: u64,
     closed_branches: u64,
+    saw_object_type: bool,
 }
 
 copy struct CompositionFrame {
@@ -40,43 +43,57 @@ copy struct CompositionFrame {
     end: u64,
 }
 
-// Composition nodes carry only their children and optional object type.
-// Leaf branches can additionally restrict the set of permitted properties.
-fn allowed_object(in doc: Doc, in source: Slice[u8], index: u64, composition: bool) -> bool {
+// Check the node's keywords and report whether it explicitly requires an object.
+fn object_type(in doc: Doc, in source: Slice[u8], index: u64) -> Option[bool] {
     let object = tok(in doc.tokens, index);
     if object.kind != Kind::Object {
-        return false;
+        return Option::None;
     }
     let mut member = wrapping_add(index, 1);
     let mut saw_type = false;
     while member < object.next {
         let key = match decoded_string(in doc, in source, member) {
             Option::Some(value) => value,
-            Option::None => return false,
+            Option::None => return Option::None,
         };
         let value = wrapping_add(member, 1);
         if key.as_slice().eq(in TYPE_KEY.as_bytes()) && !saw_type {
             let name = match decoded_string(in doc, in source, value) {
                 Option::Some(text) => text,
-                Option::None => return false,
+                Option::None => return Option::None,
             };
             if !name.as_slice().eq(in OBJECT_TYPE.as_bytes()) {
-                return false;
+                return Option::None;
             }
             saw_type = true;
-        } else if composition {
-            if !key.as_slice().eq(in ALL_OF_KEY.as_bytes()) {
-                return false;
-            }
         } else if !key.as_slice().eq(in PROPERTIES_KEY.as_bytes())
             && !key.as_slice().eq(in REQUIRED_KEY.as_bytes())
             && !key.as_slice().eq(in ADDITIONAL_PROPERTIES_KEY.as_bytes())
+            && !key.as_slice().eq(in ALL_OF_KEY.as_bytes())
         {
-            return false;
+            return Option::None;
         }
         member = tok(in doc.tokens, value).next;
     }
-    true
+    Option::Some(saw_type)
+}
+
+fn property_index(inout merged: Properties, in name: Slice[u8]) -> Option[Option[u64]] {
+    for index in 0..merged.fields.len() {
+        let prior = match merged.fields.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let work = wrapping_add(name.len(), 1);
+        if work > merged.remaining_comparison_work {
+            return Option::None;
+        }
+        merged.remaining_comparison_work = wrapping_sub(merged.remaining_comparison_work, work);
+        if merged.names[prior.name.start..prior.name.end].eq(in name) {
+            return Option::Some(Option::Some(index));
+        }
+    }
+    Option::Some(Option::None)
 }
 
 fn merge_property(
@@ -85,19 +102,15 @@ fn merge_property(
     field: Property,
     max_fields: u64
 ) -> bool {
-    for index in 0..merged.fields.len() {
+    let found = match property_index(inout merged, in name) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if let Option::Some(index) = found {
         let prior = match merged.fields.try_get(index) {
             Option::Some(value) => value,
             Option::None => return false,
         };
-        let work = wrapping_add(name.len(), 1);
-        if work > merged.remaining_comparison_work {
-            return false;
-        }
-        merged.remaining_comparison_work = wrapping_sub(merged.remaining_comparison_work, work);
-        if !merged.names[prior.name.start..prior.name.end].eq(in name) {
-            continue;
-        }
         if prior.branch == field.branch {
             return false;
         }
@@ -105,7 +118,7 @@ fn merge_property(
             name: prior.name,
             branch: field.branch,
             closed_declarations: wrapping_add(prior.closed_declarations, field.closed_declarations),
-            required: prior.required || field.required,
+            required_at: Option::None,
             nullable: prior.nullable && field.nullable,
             allow_false: prior.allow_false && field.allow_false,
             allow_true: prior.allow_true && field.allow_true,
@@ -132,23 +145,11 @@ fn merge_branch(
     budget: JsonBudget,
     max_fields: u64
 ) -> bool {
-    if !allowed_object(in doc, in source, branch, false) {
-        return false;
-    }
-    let object = tok(in doc.tokens, branch);
-    let span = SourceRange { start: object.start, end: object.end };
-    if emit_record(
-        in source,
-        span,
-        in VALIDATION_NAME.as_bytes(),
-        budget,
-        max_fields,
-        MAX_OUTPUT_UNLIMITED
-    )
-        == Option::None
-    {
-        return false;
-    }
+    let typed = match object_type(in doc, in source, branch) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    merged.saw_object_type = merged.saw_object_type || typed;
     let (checked, properties) = lookup_checked(
         in doc,
         in source,
@@ -156,10 +157,9 @@ fn merge_branch(
         in PROPERTIES_KEY.as_bytes(),
         budget.max_work
     );
-    let properties = match properties {
-        Option::Some(value) if checked => value,
-        _ => return false,
-    };
+    if !checked {
+        return false;
+    }
     let (checked, required) = lookup_checked(
         in doc,
         in source,
@@ -169,6 +169,12 @@ fn merge_branch(
     );
     if !checked {
         return false;
+    }
+    if let Option::Some(index) = required {
+        if tok(in doc.tokens, index).kind != Kind::Array {
+            return false;
+        }
+        merged.required_lists.push(index);
     }
     let (checked, additional) = lookup_checked(
         in doc,
@@ -180,17 +186,33 @@ fn merge_branch(
     if !checked {
         return false;
     }
-    // emit_record already checked that an explicit value is Boolean.
     let closed = match additional {
         Option::Some(index) => {
             let token = tok(in doc.tokens, index);
-            source[token.start..token.end].eq(in JSON_FALSE.as_bytes())
+            if token.kind != Kind::Bool {
+                return false;
+            }
+            let text = source[token.start..token.end];
+            if text.eq(in JSON_FALSE.as_bytes()) {
+                true
+            } else if text.eq(in JSON_TRUE.as_bytes()) {
+                false
+            } else {
+                return false;
+            }
         },
         Option::None => false,
     };
     let closed_declarations = if closed { 1 } else { 0 };
     merged.closed_branches = wrapping_add(merged.closed_branches, closed_declarations);
+    let properties = match properties {
+        Option::Some(index) => index,
+        Option::None => return true,
+    };
     let object = tok(in doc.tokens, properties);
+    if object.kind != Kind::Object {
+        return false;
+    }
     let mut member = wrapping_add(properties, 1);
     while member < object.next {
         let name = match decoded_string(in doc, in source, member) {
@@ -198,6 +220,11 @@ fn merge_branch(
             Option::None => return false,
         };
         let property = wrapping_add(member, 1);
+        if !identifier(in name.as_slice())
+            || !boolean_property_keywords(in doc, in source, property)
+        {
+            return false;
+        }
         let nullable = match nullable_boolean_type(in doc, in source, property, budget) {
             Option::Some(value) => value,
             Option::None => return false,
@@ -211,21 +238,11 @@ fn merge_branch(
             Option::Some(value) => value,
             Option::None => return false,
         };
-        let field_required = match required_property(
-            in doc,
-            in source,
-            required,
-            in name.as_slice(),
-            max_fields
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
-        };
         let field = Property {
             name: SourceRange { start: 0, end: 0 },
             branch,
             closed_declarations,
-            required: field_required,
+            required_at: Option::None,
             nullable,
             allow_false,
             allow_true,
@@ -235,6 +252,60 @@ fn merge_branch(
             return false;
         }
         member = tok(in doc.tokens, property).next;
+    }
+    true
+}
+
+fn boolean_property_keywords(in doc: Doc, in source: Slice[u8], index: u64) -> bool {
+    let property = tok(in doc.tokens, index);
+    if property.kind != Kind::Object {
+        return false;
+    }
+    let mut member = wrapping_add(index, 1);
+    while member < property.next {
+        let key = match decoded_string(in doc, in source, member) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !key.as_slice().eq(in TYPE_KEY.as_bytes())
+            && !key.as_slice().eq(in CONST_KEY.as_bytes())
+            && !key.as_slice().eq(in ENUM_KEY.as_bytes())
+        {
+            return false;
+        }
+        member = tok(in doc.tokens, wrapping_add(member, 1)).next;
+    }
+    true
+}
+
+// A required name may be typed by any node. Check it after all declarations
+// have been merged, while rejecting duplicates within the same required list.
+fn resolve_requirements(inout merged: Properties, in doc: Doc, in source: Slice[u8]) -> bool {
+    for list_index in 0..merged.required_lists.len() {
+        let list = match merged.required_lists.try_get(list_index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut member = wrapping_add(list, 1);
+        while member < tok(in doc.tokens, list).next {
+            let name = match decoded_string(in doc, in source, member) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let index = match property_index(inout merged, in name.as_slice()) {
+                Option::Some(Option::Some(value)) => value,
+                _ => return false,
+            };
+            let mut field = match merged.fields.try_get(index) {
+                Option::Some(value) if value.required_at != Option::Some(list) => value,
+                _ => return false,
+            };
+            field.required_at = Option::Some(list);
+            if !merged.fields.try_set(index, field) {
+                return false;
+            }
+            member = tok(in doc.tokens, member).next;
+        }
     }
     true
 }
@@ -275,7 +346,7 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
     let mut separator = false;
     for field in merged.fields.as_slice() {
         if field.closed_declarations != merged.closed_branches {
-            if field.required {
+            if field.required_at != Option::None {
                 return Option::None;
             }
             continue;
@@ -296,7 +367,7 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
     output.extend(in "},\"required\":[".as_bytes());
     separator = false;
     for field in merged.fields.as_slice() {
-        if field.required {
+        if field.required_at != Option::None {
             if separator {
                 output.push(COMMA);
             }
@@ -318,26 +389,18 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
     Option::Some(output)
 }
 
-fn composition_frame(
-    in doc: Doc,
-    in source: Slice[u8],
-    object: u64,
-    array: u64
-) -> Option[CompositionFrame] {
+fn composition_frame(in doc: Doc, array: u64) -> Option[CompositionFrame] {
     let token = tok(in doc.tokens, array);
     let first = wrapping_add(array, 1);
-    if token.kind != Kind::Array
-        || first >= token.next
-        || !allowed_object(in doc, in source, object, true)
-    {
+    if token.kind != Kind::Array || first >= token.next {
         return Option::None;
     }
     Option::Some(CompositionFrame { next_branch: first, end: token.next })
 }
 
 // Flatten nonempty allOf compositions of Boolean record schemas.
-// Every branch declares its own required properties, and duplicate fields
-// intersect their Boolean/null domains. Closed branches intersect allowed names.
+// Each node contributes its local constraints and any child compositions.
+// Shared fields intersect their value domains and closed nodes intersect names.
 pub fn flatten_boolean_all_of(
     in input: Slice[u8],
     schema: SourceRange,
@@ -372,7 +435,7 @@ pub fn flatten_boolean_all_of(
         Option::Some(value) if checked => value,
         _ => return Option::None,
     };
-    let mut frame = match composition_frame(in doc, in source, ROOT, index) {
+    let mut frame = match composition_frame(in doc, index) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -380,9 +443,14 @@ pub fn flatten_boolean_all_of(
     let mut merged = Properties {
         names: ChunkSeq::new[u8](),
         fields: ChunkSeq::new[Property](),
+        required_lists: ChunkSeq::new[u64](),
         remaining_comparison_work: budget.max_work,
         closed_branches: 0,
+        saw_object_type: false,
     };
+    if !merge_branch(inout merged, in doc, in source, ROOT, budget, max_fields) {
+        return Option::None;
+    }
     loop {
         if frame.next_branch >= frame.end {
             frame = match parents.pop() {
@@ -393,7 +461,7 @@ pub fn flatten_boolean_all_of(
         }
         let branch = frame.next_branch;
         let token = tok(in doc.tokens, branch);
-        if token.kind != Kind::Object {
+        if !merge_branch(inout merged, in doc, in source, branch, budget, max_fields) {
             return Option::None;
         }
         frame.next_branch = token.next;
@@ -407,21 +475,17 @@ pub fn flatten_boolean_all_of(
         if !checked {
             return Option::None;
         }
-        match nested {
-            Option::Some(array) => {
-                let child = match composition_frame(in doc, in source, branch, array) {
-                    Option::Some(value) => value,
-                    Option::None => return Option::None,
-                };
-                parents.push(frame);
-                frame = child;
-            },
-            Option::None => {
-                if !merge_branch(inout merged, in doc, in source, branch, budget, max_fields) {
-                    return Option::None;
-                }
-            },
+        if let Option::Some(array) = nested {
+            let child = match composition_frame(in doc, array) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            parents.push(frame);
+            frame = child;
         }
+    }
+    if !merged.saw_object_type || !resolve_requirements(inout merged, in doc, in source) {
+        return Option::None;
     }
     write_schema(in merged, budget.max_input_bytes)
 }
@@ -552,6 +616,112 @@ test {
                 )
                     == Option::None
                 && flatten_boolean_all_of(in schema.as_slice(), span, budget(), 1) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_all_of_applies_local_properties_and_cross_branch_requirements() -> bool {
+        handle Fail[Error] in {
+            let refinement = json {
+                "properties": {
+                    "flag": {
+                        "type": "boolean",
+                        "const": false
+                    }
+                }
+            };
+            let branch = json {
+                "properties": {
+                    "ready": {
+                        "type": "boolean"
+                    }
+                },
+                "required": ["flag"],
+                "allOf": [refinement]
+            };
+            let schema = bytes(
+                in json {
+                    "type": "object",
+                    "properties": {
+                        "flag": {
+                            "type": ["boolean", "null"]
+                        }
+                    },
+                    "required": ["ready"],
+                    "allOf": [branch]
+                }
+            );
+            let span = SourceRange { start: 0, end: schema.len() };
+            let flat = match flatten_boolean_all_of(in schema.as_slice(), span, budget(), 2) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let flat_span = SourceRange { start: 0, end: flat.len() };
+            let allowed = bytes(
+                in json {
+                    "flag": false,
+                    "ready": true
+                }
+            );
+            let missing = bytes(
+                in json {
+                    "flag": false
+                }
+            );
+            let wrong = bytes(
+                in json {
+                    "flag": true,
+                    "ready": true
+                }
+            );
+            let closed = bytes(
+                in json {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["ready"],
+                    "allOf": [
+                        {
+                            "properties": {
+                                "ready": {
+                                    "type": "boolean"
+                                }
+                            }
+                        }
+                    ]
+                }
+            );
+            let closed_span = SourceRange { start: 0, end: closed.len() };
+            decode_boolean_record(
+                in flat.as_slice(),
+                flat_span,
+                in allowed.as_slice(),
+                budget(),
+                2,
+                4096
+            )
+                != Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_span,
+                    in missing.as_slice(),
+                    budget(),
+                    2,
+                    4096
+                )
+                    == Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_span,
+                    in wrong.as_slice(),
+                    budget(),
+                    2,
+                    4096
+                )
+                    == Option::None
+                && flatten_boolean_all_of(in closed.as_slice(), closed_span, budget(), 2)
+                    == Option::None
         } with {
             return result => result,
             raise(_error, _continuation) => false,
