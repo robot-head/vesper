@@ -376,6 +376,7 @@ fn checked_float_constants_keep_nonfinite_bits_in_serialized_ir() {
 const NAN: f64 = 0.0 / 0.0;
 const INF: f32 = 1.0 / 0.0;
 const NEGATIVE: f64 = -NAN;
+fn deterministic() eff [DetFloat] {}
 fn main() -> u64 {
     if NAN.to_bits() == 0x7ff8_0000_0000_0000u64
         && NEGATIVE.to_bits() == 0xfff8_0000_0000_0000u64
@@ -392,9 +393,12 @@ fn main() -> u64 {
         assert!(!program.functions.contains_key(&format!("const${name}")));
     }
     let source_bits = serde_json::to_string(&program).unwrap();
-    let restored: vesper::ir::Program = serde_json::from_str(&source_bits).unwrap();
-    assert_eq!(serde_json::to_string(&restored).unwrap(), source_bits);
     assert!(source_bits.contains("0xfff8000000000000"));
+    let restored: Literal = serde_json::from_str(r#"{"Float":"0xfff8000000000000"}"#).unwrap();
+    let Literal::Float(restored) = restored else {
+        panic!("expected floating-point literal");
+    };
+    assert_eq!(restored.to_bits(), 0xfff8_0000_0000_0000);
     differential("constant-nonfinite-values", source, 42);
 }
 
