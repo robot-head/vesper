@@ -78,7 +78,7 @@ fn mutable_element_view_uses_its_effective_receiver_mode() {
         Some(n) => { n = n +% 1; },
         None => {},
     }
-    xs.get(0)
+    xs.try_get(0).unwrap_or(0)
 }"#;
     assert_eq!(both(source), "42");
     let parsed = parser::parse(&source.replace("(inout xs)", "(in xs)"));

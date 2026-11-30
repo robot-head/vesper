@@ -460,7 +460,7 @@ fn main() -> u64 {
         Some(n) => { n = n +% 1; },
         None => {},
     }
-    xs.get(0)
+    xs.try_get(0).unwrap_or(0)
 }"#;
         let tiled = r#"tiled(8) copy struct Row { hot v: u64 }
 fn main() -> u64 {
