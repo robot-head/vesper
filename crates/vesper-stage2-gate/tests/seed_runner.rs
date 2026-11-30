@@ -693,6 +693,13 @@ fn main() -> u64 {
     let _ = leak(inout budget);
     42
 }"#;
+        let finish_shared_sequence = r#"struct Budget { cap: ChunkSeq[u64] }
+fn illegal(p.cap: Budget) eff [Fail[RuntimeError]] { ChunkSeq::finish(sink p.cap); }
+fn main() -> u64 eff [Fail[RuntimeError]] {
+    let p = Budget { cap: ChunkSeq[u64]::new() };
+    illegal(p);
+    p.cap.len()
+}"#;
         for (name, invalid, code) in [
             ("shared-write", write.as_str(), "E0307"),
             ("exclusive-overlap", overlap.as_str(), "E0301"),
@@ -703,6 +710,7 @@ fn main() -> u64 {
             ("shared-constructor-payload", constructor, "E0305"),
             ("exclusive-projected-view", exclusive_view.as_str(), "E0301"),
             ("replace-shared-value", replace_shared_value, "E0305"),
+            ("finish-shared-sequence", finish_shared_sequence, "E0305"),
         ] {
             let error = build(&compiler, &dir, name, invalid).unwrap_err();
             assert!(error.contains(code), "{name}: {error}");
@@ -717,10 +725,10 @@ fn stage2_resolves_escaped_lower_names() {
         let compiler = stage_a(&dir);
         let source = r#"
 struct Record { r#out: u64 }
-fn read(r#in: Record) -> u64 { r#in.r#out }
+fn r#sink(r#in: Record) -> u64 { r#in.r#out }
 fn main() -> u64 {
     let record = Record { r#out: 42 };
-    read(record)
+    self::r#sink(record)
 }
 "#;
         let component = build(&compiler, &dir, "raw-identifiers", source).unwrap();
