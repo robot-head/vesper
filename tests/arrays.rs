@@ -403,6 +403,32 @@ fn main() -> u64 {
 }
 
 #[test]
+fn shared_constant_dependencies_are_evaluated_once() {
+    use std::fmt::Write;
+
+    let mut source = String::from("const C0: f64 = 1.0;\n");
+    for index in 1..=36 {
+        let previous = index - 1;
+        writeln!(source, "const C{index}: f64 = C{previous} + C{previous};").unwrap();
+    }
+    source.push_str(
+        "const PAIR: [f64; 2] = [C35, C36];\n\
+         fn main() -> u64 { if PAIR[1] == 68_719_476_736.0 { 42 } else { 0 } }",
+    );
+    let world = accepted(&source).world;
+    let program = vesper::ir::lower_world(&world);
+    assert!(!program.functions.contains_key("const$C36"));
+    assert!(!program.functions.contains_key("const$PAIR"));
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn native_constant_tables_share_storage_and_keep_mutable_copies() {
     use object::{Object, ObjectSection};
 
