@@ -95,6 +95,39 @@ fn matches_word(in l: L, ty: u64, width: u64, signed: bool) -> bool {
         && node.n == 0
         && l.ctx.names.spells(node.name, in SIGNED_TYPE.as_bytes())
 }
+fn signed_overflow(
+    inout g: Builder,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in result: ChunkSeq[u64],
+    subtracting: bool
+) -> Option[u64] {
+    if left.len() == 0 || left.len() != right.len() || left.len() != result.len() {
+        return Option::None;
+    }
+    let sign = wrapping_sub(left.len(), 1);
+    let mut lhs = ChunkSeq::new[u64]();
+    let mut rhs = ChunkSeq::new[u64]();
+    lhs.push(left.try_get(sign).unwrap_or(0));
+    rhs.push(right.try_get(sign).unwrap_or(0));
+    let equal_inputs = match predicate(inout g, in lhs, in rhs, false) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let ok = rhs.try_set(0, result.try_get(sign).unwrap_or(0));
+    let equal_result = match predicate(inout g, in lhs, in rhs, false) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    // Addition can overflow on equal input signs. Subtraction can overflow
+    // on different input signs. In either case the result changes the sign.
+    let possible = if subtracting {
+        opposite(equal_inputs)
+    } else {
+        equal_inputs
+    };
+    conjunction(inout g, possible, opposite(equal_result))
+}
 fn ssa(
     in keys: ChunkSeq[u64],
     in words: ChunkSeq[ChunkSeq[u64]],
@@ -441,7 +474,7 @@ fn path(
         let subtracting = binary && l.ctx.names.spells(symbol, in CHECKED_SUB.as_bytes());
         let checked = adding || subtracting;
         let dividing = binary && l.ctx.names.spells(symbol, in DIVIDE.as_bytes());
-        if (state.signed && (checked || dividing || inst.op == Op::Seq))
+        if (state.signed && (dividing || inst.op == Op::Seq))
             || (inst.fallible != 0 && !checked && !dividing && inst.op != Op::Seq)
             || (inst.has_token != 0
                 && !checked
@@ -784,7 +817,9 @@ fn path(
                 Option::None => return Option::None,
             };
             if checked {
-                let fails = if subtracting {
+                let fails = if state.signed {
+                    signed_overflow(inout g, in a, in b, in bits, subtracting)
+                } else if subtracting {
                     predicate(inout g, in a, in b, true)
                 } else {
                     predicate(inout g, in bits, in a, true)
