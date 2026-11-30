@@ -4,16 +4,159 @@ use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
 };
 use self::asyncapi::{
-    operations, operation_reply, channel_message_entries, ChannelMessage, AsyncAction
+    operations, operation_reply, channel_message_entries, selected_operation, ChannelMessage,
+    AsyncAction
 };
 use self::schema_emit::{identifier};
 use self::schema_all_of::{AllOfReferenceLimits, PayloadOutput, emit_payload};
+use self::typed_codec::{emit_boolean_record_codec};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
 const REFERENCE_KEY: Str = "$ref";
 const SCHEMA_FORMAT_KEY: Str = "schemaFormat";
 const JSON_SCHEMA_2020: Str = "application/schema+json;version=2020-12";
+const REPLY_KEY: Str = "reply";
+const TYPE_PLACEHOLDER: u8 = 36;
+const SINGLE_MESSAGE: u64 = 1;
+
+pub copy struct ReceiveProtocolLimits {
+    pub max_channels: u64,
+    pub max_operations: u64,
+    pub max_messages: u64,
+    pub max_fields: u64,
+    pub max_reference_bytes: u64,
+    pub max_pointer_steps: u64,
+    pub max_output_bytes: u64,
+}
+
+// The consumer returns a decision with the original delivery identity. Its
+// host adapter applies that decision to its broker.
+const CONSUMER_SOURCE: Str = "\npub linear struct Delivery$Lease {\n    partition: u32,\n    offset: u64,\n}\n\npub struct Delivery$Envelope {\n    pub partition: u32,\n    pub offset: u64,\n    pub payload: Schema$,\n}\n\npub enum Delivery$Choice {\n    Delivery$Ack,\n    Delivery$Retry(u64),\n    Delivery$DeadLetter(ChunkSeq[u8]),\n}\n\npub struct Delivery$Settlement {\n    pub partition: u32,\n    pub offset: u64,\n    pub choice: Delivery$Choice,\n}\n\npub trait Delivery$Consumer {\n    fn consume(in self, in envelope: Delivery$Envelope, sink lease: Delivery$Lease) -> Delivery$Settlement;\n}\n\npub fn begin_delivery_$(partition: u32, offset: u64) -> Delivery$Lease {\n    Delivery$Lease { partition: partition, offset: offset }\n}\n\nimpl Delivery$Lease {\n    pub fn ack(sink self) -> Delivery$Settlement {\n        let Delivery$Lease { partition, offset } = self;\n        Delivery$Settlement { partition: partition, offset: offset, choice: Delivery$Choice::Delivery$Ack }\n    }\n\n    pub fn nack_retry(sink self, backoff_ms: u64) -> Delivery$Settlement {\n        let Delivery$Lease { partition, offset } = self;\n        Delivery$Settlement { partition: partition, offset: offset, choice: Delivery$Choice::Delivery$Retry(backoff_ms) }\n    }\n\n    pub fn dead_letter(sink self, sink reason: ChunkSeq[u8]) -> Delivery$Settlement {\n        let Delivery$Lease { partition, offset } = self;\n        Delivery$Settlement { partition: partition, offset: offset, choice: Delivery$Choice::Delivery$DeadLetter(reason) }\n    }\n}\n";
+
+fn append_consumer(inout output: ChunkSeq[u8], in name: Slice[u8], limit: u64) -> bool {
+    let template = CONSUMER_SOURCE.as_bytes();
+    let mut start = 0;
+    for position in 0..template.len() {
+        if template.try_get(position) == Option::Some(TYPE_PLACEHOLDER) {
+            if !append_source(inout output, in template[start..position], limit)
+                || !append_source(inout output, in name, limit)
+            {
+                return false;
+            }
+            start = wrapping_add(position, 1);
+        }
+    }
+    append_source(inout output, in template[start..template.len()], limit)
+}
+
+fn append_source(inout output: ChunkSeq[u8], in bytes: Slice[u8], limit: u64) -> bool {
+    if output.len() > limit || bytes.len() > wrapping_sub(limit, output.len()) {
+        return false;
+    }
+    output.extend(in bytes);
+    true
+}
+
+fn receive_operation(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits
+) -> Option[SourceRange] {
+    let (operation, selection) = selected_operation(
+        in input,
+        in pointer,
+        budget,
+        limits.max_channels,
+        limits.max_operations,
+        limits.max_reference_bytes,
+        limits.max_pointer_steps
+    )?;
+    if operation.action != AsyncAction::Receive {
+        return Option::None;
+    }
+    let mut doc = doc_new();
+    let body = input[selection.start..selection.end];
+    if !parsed(inout doc, in body, self::parser_limits(budget)) {
+        return Option::None;
+    }
+    let (checked, reply) = lookup_checked(
+        in doc,
+        in body,
+        ROOT,
+        in REPLY_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return Option::None;
+    }
+    match reply {
+        Option::Some(_) => return Option::None,
+        Option::None => (),
+    }
+    let messages = channel_message_entries(
+        in input,
+        operation.channel,
+        budget,
+        limits.max_messages
+    )?;
+    for message in messages.as_slice() {
+        let selected = match operation.message_selection {
+            Option::Some(value) =>
+                message_selected(
+                    in input,
+                    value,
+                    in messages.as_slice(),
+                    message.object,
+                    budget,
+                    SINGLE_MESSAGE,
+                    limits.max_reference_bytes,
+                    limits.max_pointer_steps
+                ),
+            Option::None => messages.len() == SINGLE_MESSAGE,
+        };
+        if selected {
+            return payload_schema(
+                in input,
+                message.object,
+                budget,
+                limits.max_reference_bytes,
+                limits.max_pointer_steps,
+                true
+            );
+        }
+    }
+    Option::None
+}
+
+// Lower one receive operation with one selectable JSON record and no reply.
+// The transport obtains a lease with its delivery identity and the consumer
+// exhausts the lease by returning an ack, retry, or dead-letter decision.
+pub fn emit_receive_protocol(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: ReceiveProtocolLimits
+) -> Option[ChunkSeq[u8]] {
+    if !identifier(in name) {
+        return Option::None;
+    }
+    let schema = receive_operation(in input, in pointer, budget, limits)?;
+    let mut output = emit_boolean_record_codec(
+        in input,
+        schema,
+        in name,
+        budget,
+        limits.max_fields,
+        limits.max_output_bytes
+    )?;
+    if !append_consumer(inout output, in name, limits.max_output_bytes) {
+        return Option::None;
+    }
+    Option::Some(output)
+}
 
 copy enum SettlementChoice {
     Ack,
@@ -629,6 +772,89 @@ fn emit_message_typed(
 test {
     use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, json};
+
+    fn test_receive_protocol_selects_the_declared_message_and_bounds_output() -> bool {
+        handle Fail[Error] in {
+            let omitted = json {
+                "schemaFormat": "unsupported"
+            };
+            let accepted = json {
+                "schemaFormat": "application/schema+json;version=2020-12",
+                "payload": {
+                    "type": "object",
+                    "properties": {
+                        "ready": {
+                            "type": "boolean"
+                        }
+                    },
+                    "required": ["ready"]
+                }
+            };
+            let document = json {
+                "asyncapi": "3.0.0",
+                "channels": {
+                    "events": {
+                        "messages": {
+                            "Unselected": omitted,
+                            "Selected": accepted
+                        }
+                    }
+                },
+                "operations": {
+                    "subscribe": {
+                        "action": "receive",
+                        "channel": {
+                            "$ref": "#/channels/events"
+                        },
+                        "messages": [
+                            {
+                                "$ref": "#/channels/events/messages/Selected"
+                            }
+                        ]
+                    }
+                }
+            };
+            let mut bytes = ChunkSeq::new[u8]();
+            document.write_json(inout bytes);
+            let mut limits = ReceiveProtocolLimits {
+                max_channels: 1,
+                max_operations: 1,
+                max_messages: 2,
+                max_fields: 1,
+                max_reference_bytes: 96,
+                max_pointer_steps: 8,
+                max_output_bytes: 8192,
+            };
+            let pointer = "#/operations/subscribe";
+            let name = "Event";
+            let output = match emit_receive_protocol(
+                in bytes.as_slice(),
+                in pointer.as_bytes(),
+                in name.as_bytes(),
+                budget(),
+                limits
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            limits.max_output_bytes = wrapping_sub(output.len(), 1);
+            contains(in output.as_slice(), in "pub linear struct DeliveryEventLease".as_bytes())
+                && contains(in output.as_slice(), in "pub copy struct SchemaEvent".as_bytes())
+                && contains(in output.as_slice(), in "pub fn decode_Event".as_bytes())
+                && contains(in output.as_slice(), in "pub trait DeliveryEventConsumer".as_bytes())
+                && emit_receive_protocol(
+                    in bytes.as_slice(),
+                    in pointer.as_bytes(),
+                    in name.as_bytes(),
+                    budget(),
+                    limits
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
 
     fn reply_specification(in selected: Str) -> ChunkSeq[u8] eff [Fail[Error]] {
         let message = json {
