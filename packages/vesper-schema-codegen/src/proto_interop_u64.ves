@@ -1,6 +1,7 @@
 use self::proto_interop::{scan, append_unknown};
 use self::proto_wire::{Varint, write_varint};
 use self::{valid_proto_field_number};
+use self::proto_message::{parse_message};
 
 const WIRE_VARINT: u64 = 0;
 const VARINT_PAYLOAD: u8 = 127;
@@ -10,6 +11,55 @@ const VARINT_MAX_BYTES: u64 = 10;
 const VARINT_LAST_INDEX: u64 = 9;
 const VARINT_LAST_PAYLOAD_MAX: u8 = 1;
 const FIELD_KEY_SHIFT: u32 = 3;
+const UINT64_TYPE: Str = "uint64";
+
+// Compile the supported flat singular uint64 message subset into the sorted
+// numeric descriptor required by the interoperable codec. Unsupported types
+// and repeated fields fail closed instead of producing partial descriptors.
+pub fn compile_schema(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64
+) -> Option[ChunkSeq[u64]] {
+    if source.len() > max_source_bytes {
+        return Option::None;
+    }
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if message.fields.len() > max_fields {
+        return Option::None;
+    }
+    let mut numbers = ChunkSeq::new[u64]();
+    for field in message.fields.as_slice() {
+        if field.repeated
+            || !source[field.type_start..field.type_end].eq(in UINT64_TYPE.as_bytes())
+        {
+            return Option::None;
+        }
+        numbers.push(field.number);
+        let mut index = wrapping_sub(numbers.len(), 1);
+        loop {
+            if index == 0 {
+                break;
+            }
+            let prior = wrapping_sub(index, 1);
+            let before = match numbers.try_get(prior) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if before < field.number {
+                break;
+            }
+            if !numbers.try_set(index, before) || !numbers.try_set(prior, field.number) {
+                return Option::None;
+            }
+            index = prior;
+        }
+    }
+    Option::Some(numbers)
+}
 
 // Values follow descriptor order. None distinguishes an absent field from an
 // explicitly encoded zero. Unknown fields retain their original wire bytes.
@@ -153,6 +203,32 @@ pub fn encode(
 }
 
 test {
+    fn test_compile_schema_orders_tags_and_rejects_unsupported_fields() -> bool {
+        let source = "syntax = \"proto3\"; message M { uint64 later = 3; optional uint64 first = 1; }";
+        let descriptor = match compile_schema(in source.as_bytes(), 128, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if descriptor.try_get(0) != Option::Some(1) || descriptor.try_get(1) != Option::Some(3) {
+            return false;
+        }
+        let mut wire = ChunkSeq::new[u8]();
+        wire.push(24);
+        wire.push(2);
+        wire.push(8);
+        wire.push(1);
+        let decoded = match decode(in wire.as_slice(), in descriptor.as_slice(), 4, 2, 2, 0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let unsupported = "message M { bool flag = 1; }";
+        let repeated = "message M { repeated uint64 values = 1; }";
+        decoded.values.try_get(0) == Option::Some(Option::Some(1))
+            && decoded.values.try_get(1) == Option::Some(Option::Some(2))
+            && compile_schema(in unsupported.as_bytes(), 128, 1) == Option::None
+            && compile_schema(in repeated.as_bytes(), 128, 1) == Option::None
+            && compile_schema(in source.as_bytes(), 128, 1) == Option::None
+    }
     fn test_encode_updated_values_preserves_unknown_bytes() -> bool {
         let mut numbers = ChunkSeq::new[u64]();
         numbers.push(1);
