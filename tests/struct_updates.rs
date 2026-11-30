@@ -23,6 +23,20 @@ fn main() -> u64 {
 }
 "#;
 
+const ARBITRARY_BASES: &str = r#"
+copy struct Cell[T: copy] { first: T, second: T }
+copy struct Holder { cell: Cell[u8] }
+fn main() -> u64 {
+    let base = Holder { cell: Cell { first: 0u8, second: 2 } };
+    let from_field = Cell { first: 20, ..base.cell };
+    let from_block = Cell {
+        first: 40,
+        ..{ let saved: Cell[u8] = from_field; saved },
+    };
+    if from_block.first == 40 && from_block.second == 2 { 42 } else { 0 }
+}
+"#;
+
 const LINEAR: &str = r#"
 linear struct Ticket { value: u64 }
 linear struct Bundle { ticket: Ticket, extra: u64 }
@@ -40,7 +54,7 @@ fn main() -> u64 {
 
 #[test]
 fn update_preserves_operand_order_and_moves_retained_fields() {
-    for source in [ORDERED, LINEAR] {
+    for source in [ORDERED, ARBITRARY_BASES, LINEAR] {
         let checked = checked(source);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
         for optimize in [false, true] {
