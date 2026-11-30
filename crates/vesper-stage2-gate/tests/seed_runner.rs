@@ -1652,11 +1652,13 @@ const WIDTH: u32 = b'\x02' :> u32;
 const TAG: u8 = 1 <<% (255 +| 2);
 const NARROW: u8 = 1 <<% (255u8 +| 2);
 const NEGATIVE: u8 = 1 <<% -7i16;
+const BY_NAME: u8 = 1 <<% COUNT;
+const COUNT: u8 = 1;
 fn dynamic() -> u8 { 1 <<% (255 +| 2) }
 fn main() -> u64 {
     let items: [u64; WIDTH] = [0, 42];
-    match (2u8, 128u8, 2u8, dynamic()) {
-        (TAG, NARROW, NEGATIVE, TAG) => items[1],
+    match (2u8, 128u8, 2u8, 2u8, dynamic()) {
+        (TAG, NARROW, NEGATIVE, BY_NAME, TAG) => items[1],
         _ => 0
     }
 }"#;

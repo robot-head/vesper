@@ -222,6 +222,29 @@ fn main() -> u64 {
 }
 
 #[test]
+fn constant_operands_can_contain_scoped_bindings() {
+    let world = accepted(
+        r#"
+const WIDTH: u64 = ({ let n: u64 = 1; n }) +% 1;
+const SIGNED: i8 = ({ let n: i8 = -5; n }) +% 1;
+const ACCEPTED: bool = !({ let decision: bool = false; decision });
+fn main() -> u64 {
+    let entries: [u64; WIDTH] = [1, 42];
+    match (true, -4i8) { (ACCEPTED, SIGNED) => entries[1], _ => 0 }
+}
+"#,
+    )
+    .world;
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn package_array_types_resolve_local_value_enum_members() {
     let temp = Temp::new();
     fs::write(
