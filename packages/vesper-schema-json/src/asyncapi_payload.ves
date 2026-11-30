@@ -3,12 +3,115 @@ use @vesper/serde::index::{tok};
 use self::{
     JsonBudget, SourceRange, parsed, lookup, lookup_checked, decoded_string, resolve_fragment
 };
-use self::asyncapi::{operations, channel_messages};
+use self::asyncapi::{operations, channel_messages, ChannelMessage};
 use self::schema_emit::{emit_record};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
 const JSON_SCHEMA_2020: Str = "application/schema+json;version=2020-12";
+
+// Validate every selected reference against the channel's message objects,
+// rejecting duplicates and siblings until their semantics are implemented.
+fn message_selected(
+    in input: Slice[u8],
+    selection: SourceRange,
+    in messages: Slice[ChannelMessage],
+    chosen: SourceRange,
+    budget: JsonBudget,
+    max_messages: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64
+) -> bool {
+    if selection.start > selection.end || selection.end > input.len() {
+        return false;
+    }
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input[selection.start..selection.end], limits) {
+        return false;
+    }
+    let root = tok(in doc.tokens, ROOT);
+    match root.kind {
+        Kind::Array => {},
+        _ => return false,
+    }
+    let mut seen = ChunkSeq::new[SourceRange]();
+    let mut selected = false;
+    let mut index: u64 = 1;
+    loop {
+        if index >= root.next {
+            break;
+        }
+        if seen.len() >= max_messages {
+            return false;
+        }
+        let item = tok(in doc.tokens, index);
+        match item.kind {
+            Kind::Object => {},
+            _ => return false,
+        }
+        if item.next != wrapping_add(index, REF_OBJECT_TOKENS) {
+            return false;
+        }
+        let reference_index = match lookup(
+            in doc,
+            in input[selection.start..selection.end],
+            index,
+            in "$ref".as_bytes(),
+            budget.max_work
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let reference = match decoded_string(
+            in doc,
+            in input[selection.start..selection.end],
+            reference_index
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let target = match resolve_fragment(
+            in input,
+            in reference.as_slice(),
+            budget,
+            max_reference_bytes,
+            max_pointer_steps
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut found = false;
+        for message in messages {
+            if message.object.start == target.start && message.object.end == target.end {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+        for prior in seen.as_slice() {
+            if prior.start == target.start && prior.end == target.end {
+                return false;
+            }
+        }
+        if target.start == chosen.start && target.end == chosen.end {
+            selected = true;
+        }
+        seen.push(target);
+        index = item.next;
+    }
+    selected
+}
 
 // Resolve a message payload schema or one local reference. The message was
 // parsed by channel_messages; schemaFormat must explicitly identify the
@@ -137,6 +240,23 @@ pub fn emit_message_record(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    match operation.message_selection {
+        Option::Some(selection) =>
+            if !message_selected(
+                in input,
+                selection,
+                in messages.as_slice(),
+                message.object,
+                budget,
+                max_messages,
+                max_reference_bytes,
+                max_pointer_steps
+            )
+        {
+            return Option::None;
+        },
+        Option::None => {},
+    }
     let schema = match payload_schema(
         in input,
         message.object,
@@ -222,5 +342,39 @@ test {
             256
         )
             == Option::None
+    }
+
+    fn test_explicit_message_selection() -> bool {
+        let input = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"c\":{\"messages\":{\"a\":{\"schemaFormat\":\"application/schema+json;version=2020-12\",\"payload\":{\"type\":\"object\",\"properties\":{}}},\"b\":{\"schemaFormat\":\"application/schema+json;version=2020-12\",\"payload\":{\"type\":\"object\",\"properties\":{}}}}}},\"operations\":{\"x\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/channels/c\"},\"messages\":[{\"$ref\":\"#/channels/c/messages/b\"}]}}}";
+        emit_message_record(
+            in input.as_bytes(),
+            in "A".as_bytes(),
+            budget(),
+            0,
+            0,
+            1,
+            1,
+            2,
+            1,
+            64,
+            6,
+            256
+        )
+            == Option::None
+            && emit_message_record(
+                in input.as_bytes(),
+                in "B".as_bytes(),
+                budget(),
+                0,
+                1,
+                1,
+                1,
+                2,
+                1,
+                64,
+                6,
+                256
+            )
+                != Option::None
     }
 }
