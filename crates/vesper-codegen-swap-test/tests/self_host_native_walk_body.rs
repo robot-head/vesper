@@ -9583,3 +9583,244 @@ fn vesper_fused_reads_around_handler_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A narrow field projected out of a call's struct result (lint `act_path`,
+/// #3985): the walk coerces it once more where it is used, so the Vesper
+/// plan does too, with 0 CLIF/object/run differences.
+const NARROW_CALL_PROJECT: &str = "
+struct Row {
+    kind: u8,
+    a: u32,
+    b: u32,
+}
+fn row_at(i: u64) -> Row {
+    Row { kind: 1, a: 7, b: 9 }
+}
+fn row_path(first: u64, k: u32) -> u32 {
+    row_at(wrapping_add(first, widen_u64(k))).b
+}
+fn main() -> i64 {
+    widen_i64(row_path(3, 4))
+}
+";
+
+#[test]
+fn vesper_narrow_call_result_projections_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(NARROW_CALL_PROJECT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the narrow call projection program does not build: {e}");
+        }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("narrow_call_project", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "narrow_call_project: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "row_path"),
+                "row_path should come from Vesper: {list:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `Isa::supported` of every profile (resonance `ramp_tick`, #3985): the
+/// body hook plans the operation as the module's answer, with 0
+/// CLIF/object/run differences.
+const ISA_SUPPORTED_PROFILES: &str = "
+fn pick(lanes: u64) -> u64 {
+    if lanes == 8 {
+        if Isa::supported[Avx2]() {
+            return 80;
+        }
+    }
+    if Isa::supported[Baseline128]() {
+        return 40;
+    }
+    if Isa::supported[Avx512]() {
+        return 50;
+    }
+    if Isa::supported[Sve2]() {
+        return 60;
+    }
+    if Isa::supported[Rvv1]() {
+        return 70;
+    }
+    0
+}
+fn main() -> u64 {
+    wrapping_add(pick(8), pick(4))
+}
+";
+
+#[test]
+fn vesper_isa_supported_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ISA_SUPPORTED_PROFILES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the Isa::supported program does not build: {e}");
+        }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("isa_supported", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "isa_supported: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "pick"),
+                "pick should come from Vesper: {list:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A `Fail` handler whose result is a struct (silicon `m_add_aplic`,
+/// #3985): the exit and join carry the result's address, and the handler's
+/// functions come from Vesper.
+const PRODUCT_HANDLERS: &str = "
+enum Fault {
+    Left,
+    Right,
+}
+copy struct Lifted {
+    ok: bool,
+    v: u64,
+    e: Fault,
+}
+fn bump(x: u8) -> u8 eff [Fail[ArithOverflow]] {
+    x + 200
+}
+fn lift(x: u8) -> Lifted {
+    let r: Lifted = handle Fail[ArithOverflow] in {
+        Lifted { ok: true, v: widen_u64(bump(x)), e: Fault::Left }
+    } with {
+        return v => v,
+        raise(_, _) => Lifted { ok: false, v: 0, e: Fault::Right },
+    };
+    r
+}
+fn unwrap(l: Lifted) -> u64 {
+    if l.ok { l.v } else { 99 }
+}
+fn main() -> u64 {
+    wrapping_add(unwrap(lift(10)), unwrap(lift(100)))
+}
+";
+
+#[test]
+fn vesper_product_fail_handlers_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PRODUCT_HANDLERS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("product_handlers", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("product_handlers: {}; emitted {names:?}", total.summary());
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            names.iter().any(|f| f == "lift"),
+            "lift should come from Vesper: {names:?}"
+        );
+        // The optimized CLIF differs from the walk's only by unused zero-size
+        // stack slots (the hook builds the handler's struct in storage that
+        // the optimizer then forwards; the walk keeps words): the objects and
+        // the runs are identical.
+        assert!(
+            total.objects.is_empty() && total.runs.is_empty() && total.failures.is_empty(),
+            "{}",
+            total.summary()
+        );
+    });
+}
+
+/// A fully handled `Fail` handler in a function with sequence drop slots
+/// (bench `exact_paired_differences`, #3985): the slots are freed at the
+/// exits as without the handler.
+const HANDLER_DROPS: &str = "
+fn fresh(n: u64) -> ChunkSeq[u64] {
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s.push(wrapping_add(n, 1));
+    s
+}
+fn guarded(n: u64) -> u64 {
+    let s = fresh(n);
+    let r = handle Fail[ArithOverflow] in {
+        n * n * n
+    } with {
+        return v => v,
+        raise(_, _) => 0,
+    };
+    wrapping_add(r, s.len())
+}
+fn leaves(n: u64) -> u64 eff [Fail[RuntimeError]] {
+    let s = fresh(n);
+    let r = handle Fail[ArithOverflow] in {
+        wrapping_add(n * n, s[5])
+    } with {
+        return v => v,
+        raise(_, _) => 1,
+    };
+    wrapping_add(r, s.len())
+}
+fn main() -> u64 {
+    let a = guarded(3);
+    let b = guarded(4000000000);
+    let c = handle Fail[RuntimeError] in { leaves(2) } with { return v => v, raise(_, _) => 7 };
+    wrapping_add(wrapping_add(a, b), c)
+}
+";
+
+#[test]
+fn vesper_handlers_with_drop_slots_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(HANDLER_DROPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("handler_drops", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("handler_drops: {}; emitted {names:?}", total.summary());
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // `leaves` fails out of the function from inside the handler's
+        // graph, whose frees the hook does not match yet: the walk keeps it.
+        assert!(
+            names.iter().any(|n| n == "guarded") && !names.iter().any(|n| n == "leaves"),
+            "guarded alone should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}

@@ -206,10 +206,27 @@ fn main() -> i64 { value(10) }
     let scalar_headers = headers();
     assert_eq!(scalar_headers.len(), 3);
 
-    // FIP requires body verification. It leaves scalar separate compilation.
+    // The independently checked body supplies the scalar FIP contract.
     fs::write(&dependency, "pub @fip fn value(in x: i64) -> i64 { x }\n").unwrap();
     assert_code(invoke(), 10);
-    assert_eq!(headers(), scalar_headers);
+    let changed = headers();
+    let new_headers: Vec<_> = changed
+        .iter()
+        .filter(|h| !scalar_headers.contains(h))
+        .collect();
+    assert_eq!(new_headers.len(), 1);
+    let header: serde_json::Value =
+        ciborium::from_reader(new_headers[0].strip_prefix(b"VESI\x01").unwrap()).unwrap();
+    assert_eq!(header["functions"]["test__leaf__value"]["fip"], true);
+    fs::write(
+        &dependency,
+        "pub @fip fn value(in x: i64) -> i64 { let Box(v) = Box::new(x); v }\n",
+    )
+    .unwrap();
+    let rejected = invoke();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("E0804"));
+    assert_eq!(headers(), changed);
 }
 
 #[test]
@@ -290,7 +307,7 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
             "leaf",
             None,
             &format!(
-                "{value}\npub fn scale(x: f32) -> f32 {{ x * 2.0 }}\npub fn shift(x: f64) -> f64 {{ x - 0.5 }}"
+                "{value}\npub copy struct Pair {{ first: i64, second: i64 }}\npub copy enum Choice {{ Empty, Value(i64) }}\npub fn scale(x: f32) -> f32 {{ x * 2.0 }}\npub fn shift(x: f64) -> f64 {{ x - 0.5 }}"
             ),
         );
     };
@@ -298,7 +315,7 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
     write_package(
         "middle",
         Some("leaf"),
-        "use @test/leaf::{value, scale, shift};\npub fn compute(x: i64) -> i64 { if scale(1.25) == 2.5 && shift(4.5) == 4.0 { value(x) +% 2 } else { 0 } }",
+        "use @test/leaf::{value, scale, shift, Pair};\npub fn compute(x: i64) -> i64 { let pair = Pair { first: x, second: 2 }; if scale(1.25) == 2.5 && shift(4.5) == 4.0 { value(pair.first) +% pair.second } else { 0 } }",
     );
     write_package(
         "app",
@@ -326,14 +343,64 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
     };
     build(6);
     let store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
-    assert_eq!(store.verify_all().unwrap().verified_derivations, 3);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
+    let interface = cache.join("packages/cas/objects/v1/interface/blob");
+    let leaf_header = fs::read_dir(interface)
+        .unwrap()
+        .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+        .map(|file| {
+            let bytes = fs::read(file.unwrap().path()).unwrap();
+            ciborium::from_reader::<serde_json::Value, _>(bytes.strip_prefix(b"VESI\x01").unwrap())
+                .unwrap()
+        })
+        .find(|header| header["package"] == "@test/leaf")
+        .unwrap();
+    let pair = &leaf_header["types"]["test__leaf__Pair"];
+    assert_eq!(pair["mode"], "Copy");
+    assert_eq!(pair["layout"]["size"], 16);
+    let choice = &leaf_header["types"]["test__leaf__Choice"];
+    assert_eq!(choice["layout"]["kind"]["Enum"][1]["name"], "Value");
+    // A warm build relinks to the requested destination. Removing the receipt
+    // tree forces the normal path to restore it from the checked objects.
+    fs::remove_file(&output).unwrap();
+    let missing_linker = scratch.0.join("missing-linker");
+    let failed = scratch
+        .vesper()
+        .env("VESPER_NATIVE_CODE_CACHE", &cache)
+        .arg("build")
+        .arg(scratch.0.join("app"))
+        .arg("--linker")
+        .arg(&missing_linker)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(!output.exists());
+    build(6);
+    let trees = cache.join("packages/cas/objects/v1/artifact/tree");
+    let shard = fs::read_dir(trees).unwrap().next().unwrap().unwrap().path();
+    let receipt = fs::read_dir(shard).unwrap().next().unwrap().unwrap().path();
+    fs::remove_file(&receipt).unwrap();
+    build(6);
+    assert!(receipt.is_file());
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
     write_leaf("pub fn value(x: i64) -> i64 { x +% 4 }");
     build(9);
-    assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 6);
     // A public header change invalidates the importing library and caller.
     write_leaf("pub fn value(next: i64) -> i64 { next +% 4 }");
     build(9);
-    assert_eq!(store.verify_all().unwrap().verified_derivations, 7);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 10);
+
+    // The caller and importer must both see a changed field layout.
+    let source = scratch.0.join("leaf/src/lib.ves");
+    let reordered = fs::read_to_string(&source)
+        .unwrap()
+        .replace("first: i64, second: i64", "second: i64, first: i64");
+    fs::write(source, reordered).unwrap();
+    build(9);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 14);
 }
 
 #[cfg(target_os = "linux")]
@@ -462,7 +529,7 @@ fn main() -> i64 { wrapping_add(left(), right()) }
     };
     assert_code(build(&cache), 2);
     let package_store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
-    assert_eq!(package_store.verify_all().unwrap().verified_derivations, 3);
+    assert_eq!(package_store.verify_all().unwrap().verified_derivations, 4);
 
     fs::write(
         scratch.0.join("left/src/lib.ves"),
@@ -478,7 +545,7 @@ fn main() -> i64 { wrapping_add(left(), right()) }
     assert_code(build(&cache), 6);
     let report = package_store.verify_all().unwrap();
     assert!(report.is_clean());
-    assert_eq!(report.verified_derivations, 4);
+    assert_eq!(report.verified_derivations, 6);
 
     let unavailable = scratch.0.join("not-a-directory");
     fs::write(&unavailable, "").unwrap();
