@@ -96,6 +96,32 @@ pub fn emit_record(
     max_fields: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
+    emit_record_mode(in input, schema, in record_name, budget, max_fields, max_output_bytes, false)
+}
+
+// Generate PATCH declarations that represent optional nullable booleans as
+// PatchField[bool]. Required nullable properties remain unsupported until a
+// generated decoder can enforce their required-presence constraint.
+pub fn emit_patch_record(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_record_mode(in input, schema, in record_name, budget, max_fields, max_output_bytes, true)
+}
+
+fn emit_record_mode(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64,
+    patch: bool
+) -> Option[ChunkSeq[u8]] {
     if schema.start > schema.end || schema.end > input.len() || !identifier(in record_name) {
         return Option::None;
     }
@@ -185,6 +211,9 @@ pub fn emit_record(
         return Option::None;
     }
     let mut output = ChunkSeq::new[u8]();
+    if patch {
+        output.extend(in "use @vesper-codegen/schema-json::patch::{PatchField};\n\n".as_bytes());
+    }
     output.extend(in "pub copy struct Schema".as_bytes());
     output.extend(in record_name);
     output.extend(in " {\n".as_bytes());
@@ -216,7 +245,8 @@ pub fn emit_record(
         // refinements and reference semantics instead of dropping them.
         let key_index = wrapping_add(property_index, 1);
         let type_token_index = wrapping_add(key_index, 1);
-        if property.next != wrapping_add(type_token_index, 1) {
+        let type_token = tok(in doc.tokens, type_token_index);
+        if property.next != type_token.next {
             return Option::None;
         }
         let key = match decoded_string(in doc, in input[schema.start..schema.end], key_index) {
@@ -226,18 +256,56 @@ pub fn emit_record(
         if !key.as_slice().eq(in "type".as_bytes()) {
             return Option::None;
         }
-        let property_type = match decoded_string(
-            in doc,
-            in input[schema.start..schema.end],
-            type_token_index
-        ) {
-            Option::Some(value) => value,
-            Option::None => return Option::None,
-        };
-        let ty = if property_type.as_slice().eq(in "boolean".as_bytes()) {
-            "bool"
-        } else {
-            return Option::None;
+        let nullable = match type_token.kind {
+            Kind::String => {
+                let property_type = match decoded_string(
+                    in doc,
+                    in input[schema.start..schema.end],
+                    type_token_index
+                ) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                if !property_type.as_slice().eq(in "boolean".as_bytes()) {
+                    return Option::None;
+                }
+                false
+            },
+            Kind::Array => {
+                if !patch {
+                    return Option::None;
+                }
+                let first_index = wrapping_add(type_token_index, 1);
+                let second_index = wrapping_add(first_index, 1);
+                if type_token.next != wrapping_add(second_index, 1) {
+                    return Option::None;
+                }
+                let first = match decoded_string(
+                    in doc,
+                    in input[schema.start..schema.end],
+                    first_index
+                ) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                let second = match decoded_string(
+                    in doc,
+                    in input[schema.start..schema.end],
+                    second_index
+                ) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                if !(first.as_slice().eq(in "boolean".as_bytes())
+                    && second.as_slice().eq(in "null".as_bytes()))
+                    && !(first.as_slice().eq(in "null".as_bytes())
+                        && second.as_slice().eq(in "boolean".as_bytes()))
+                {
+                    return Option::None;
+                }
+                true
+            },
+            _ => return Option::None,
         };
         let is_required = match required_property(
             in doc,
@@ -252,14 +320,19 @@ pub fn emit_record(
         if is_required {
             required_found = wrapping_add(required_found, 1);
         }
+        if nullable && is_required {
+            return Option::None;
+        }
         output.extend(in "    pub field_".as_bytes());
         output.extend(in name.as_slice());
         output.extend(in ": ".as_bytes());
-        if !is_required {
+        if nullable {
+            output.extend(in "PatchField[".as_bytes());
+        } else if !is_required {
             output.extend(in "Option[".as_bytes());
         }
-        output.extend(in ty.as_bytes());
-        if !is_required {
+        output.extend(in "bool".as_bytes());
+        if nullable || !is_required {
             output.extend(in "]".as_bytes());
         }
         output.extend(in ",\n".as_bytes());
@@ -355,6 +428,37 @@ test {
         emit_record(in integer.as_bytes(), integer_range, in "R".as_bytes(), budget(), 1, 256)
             == Option::None
             && emit_record(in number.as_bytes(), number_range, in "R".as_bytes(), budget(), 1, 256)
+                == Option::None
+    }
+
+    fn test_nullable_patch_boolean_uses_three_states() -> bool {
+        let input = "{\"type\":\"object\",\"properties\":{\"enabled\":{\"type\":[\"boolean\",\"null\"]}}}";
+        let expected = "use @vesper-codegen/schema-json::patch::{PatchField};\n\npub copy struct SchemaUpdate {\n    pub field_enabled: PatchField[bool],\n}\n";
+        let range = SourceRange { start: 0, end: input.len() };
+        let output = match emit_patch_record(
+            in input.as_bytes(),
+            range,
+            in "Update".as_bytes(),
+            budget(),
+            1,
+            256
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        output.as_slice().eq(in expected.as_bytes())
+            && emit_record(in input.as_bytes(), range, in "Update".as_bytes(), budget(), 1, 256)
+                == Option::None
+    }
+
+    fn test_patch_rejects_required_nullable_or_other_union() -> bool {
+        let required = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"null\",\"boolean\"]}},\"required\":[\"x\"]}";
+        let unsupported = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"null\",\"integer\"]}}}";
+        let a = SourceRange { start: 0, end: required.len() };
+        let b = SourceRange { start: 0, end: unsupported.len() };
+        emit_patch_record(in required.as_bytes(), a, in "R".as_bytes(), budget(), 1, 256)
+            == Option::None
+            && emit_patch_record(in unsupported.as_bytes(), b, in "R".as_bytes(), budget(), 1, 256)
                 == Option::None
     }
 }
