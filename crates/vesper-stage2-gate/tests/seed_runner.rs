@@ -688,6 +688,40 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_checks_explicit_argument_modes() {
+    with_large_stack(|| {
+        let dir = fresh("argument-modes");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn read(value: u64) -> u64 { value }
+fn read_generic[T: copy](value: T) -> T { value }
+fn main() -> u64 {
+    let mut value: u64 = 42;
+    let callback: copy fn(u64) -> u64 = |x| x;
+    read(value)
+}
+"#;
+        for (label, expression) in [
+            ("direct", "read(inout value)"),
+            ("generic", "read_generic(sink value)"),
+            ("indirect", "callback(inout value)"),
+        ] {
+            let invalid = source.replace("read(value)", expression);
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(error.contains("E0308 argument mode"), "{error}");
+        }
+        for (label, expression) in [("implicit", "read(value)"), ("explicit", "read(in value)")] {
+            let valid = source.replace("read(value)", expression);
+            let component = build(&compiler, &dir, label, &valid).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42
+            );
+        }
+    });
+}
+
+#[test]
 fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
     with_large_stack(|| {
         let dir = fresh("call-sugar");
