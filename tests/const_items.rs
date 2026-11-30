@@ -440,8 +440,9 @@ fn constant_initializers_resolve_sugar_names_at_the_definition_site() {
 const LIMIT: u64 = 99;
 const INITIAL: u64 = builtin_limit {};
 const ANSWER: u64 = INITIAL + 35;
+enum Flags: _ { A = 1, B = Flags::A | 2, C }
 fn main() -> u64 {
-    match 42u64 { ANSWER => ANSWER, _ => LIMIT }
+    match (42u64, 4u64) { (ANSWER, Flags::C) => ANSWER, _ => LIMIT }
 }
 "#,
     )

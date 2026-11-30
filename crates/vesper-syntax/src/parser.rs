@@ -5074,15 +5074,17 @@ fn const_literal_with(
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
     }
-    if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(&f.result)
-        && !kind.wide()
-        && let Some(n) = fold_nonnegative_integer(
-            body,
-            u64::try_from(kind.max()).ok()?,
-            kind.bits(),
-            true,
-            lookup,
-        )
+    // Untyped enum expressions use the early enum fold's nonnegative
+    // 64-bit arithmetic. Wrapping requires a declared representation.
+    let bounds = if f.result == Type::Infer {
+        Some((u64::MAX, u64::BITS, false))
+    } else {
+        vesper_core::numeric::IntegerKind::from_type(&f.result)
+            .filter(|kind| !kind.wide())
+            .and_then(|kind| Some((u64::try_from(kind.max()).ok()?, kind.bits(), true)))
+    };
+    if let Some((maximum, width, wrapping)) = bounds
+        && let Some(n) = fold_nonnegative_integer(body, maximum, width, wrapping, lookup)
     {
         return Some(Literal::Int(i128::from(n)));
     }

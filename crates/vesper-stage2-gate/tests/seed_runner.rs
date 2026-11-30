@@ -773,6 +773,25 @@ pub const N: u64 = seed +% 1;",
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let untyped = build(
+            &compiler,
+            &dir,
+            "untyped-enum-sugar",
+            r#"sugar twice: expr {
+    rule (twice $n:ident $b:block) => { { $b; wrapping_add($n, $n) } }
+}
+enum Flags: _ { A = 1, B = Flags::A | 2, C }
+fn main() -> u64 {
+    let x: u64 = 21;
+    match 4u64 { Flags::C => twice x {}, _ => 0 }
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            support::run(&untyped, &support::Ctx::default()).unwrap(),
+            42
+        );
         let wrapped = build(
             &compiler,
             &dir,
