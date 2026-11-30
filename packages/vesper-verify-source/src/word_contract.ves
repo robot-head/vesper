@@ -28,14 +28,14 @@ const HALF_TYPE: Str = "u16";
 const SINGLE_TYPE: Str = "u32";
 const DOUBLE_TYPE: Str = "u64";
 const MAX_DEPTH: u64 = 32;
-pub const MAX_SOURCE_GATES: u64 = 4096;
+pub const MAX_SOURCE_GATES: u64 = 32768;
 const MAX_WORD_INPUT_BITS: u64 = 256;
 const MAX_CLAUSES: u64 = 64;
 pub const WRAPPING_ADD: Str = "wrapping_add";
 pub const WRAPPING_SUB: Str = "wrapping_sub";
 const PRE: Str = "requires";
 const POST: Str = "ensures";
-const RESULT_NAME: Str = "result";
+pub const RESULT_NAME: Str = "result";
 const EFFECT_ROW: Str = "eff";
 const FAIL_EFFECT: Str = "Fail";
 const OVERFLOW_TYPE: Str = "ArithOverflow";
@@ -83,8 +83,13 @@ pub fn after_word_type(in tokens: @vesper/front::Tokens, in src: Slice[u8], prev
     let mut i = previous;
     if tokens.kind.try_get(i) == Option::Some(k_r_bracket()) {
         let mut depth: u64 = 1;
+        let last = i;
         while depth != 0 {
-            i = preceding(in tokens, i);
+            let before = preceding(in tokens, i);
+            if before >= i {
+                return false;
+            }
+            i = before;
             let k = tokens.kind.try_get(i).unwrap_or(k_eof());
             if k == k_eof() || k == k_l_brace() || k == k_r_brace() {
                 return false;
@@ -96,23 +101,40 @@ pub fn after_word_type(in tokens: @vesper/front::Tokens, in src: Slice[u8], prev
                 depth = wrapping_add(depth, 1);
             }
         }
-        i = preceding(in tokens, i);
-        if i >= tokens.kind.len()
-            || !src[w32(in tokens.start, i)..token_end(in tokens, i)].eq(in EFFECT_ROW.as_bytes())
-        {
+        let name = preceding(in tokens, i);
+        if name >= i {
             return false;
         }
-        i = preceding(in tokens, i);
+        if src[w32(in tokens.start, name)..token_end(in tokens, name)]
+            .eq(in EFFECT_ROW.as_bytes())
+        {
+            i = preceding(in tokens, name);
+        } else {
+            i = last;
+        }
     }
-    if i >= tokens.kind.len()
-        || word_width(in src[w32(in tokens.start, i)..token_end(in tokens, i)]) == 0
-    {
-        return false;
+    if tokens.kind.try_get(i) == Option::Some(k_r_bracket()) {
+        let value = preceding(in tokens, i);
+        let bracket = preceding(in tokens, value);
+        let ty = preceding(in tokens, bracket);
+        return ty < bracket
+            && bracket < value
+            && value < i
+            && word_width(in src[w32(in tokens.start, value)..token_end(in tokens, value)]) != 0
+            && tokens.kind.try_get(bracket) == Option::Some(k_l_bracket())
+            && src[w32(in tokens.start, ty)..token_end(in tokens, ty)]
+                .eq(in self::word_option::OPTION.as_bytes())
+            && tokens.kind.try_get(preceding(in tokens, ty))
+                == Option::Some(@vesper/front::kinds::k_arrow());
     }
-    tokens.kind.try_get(preceding(in tokens, i)) == Option::Some(@vesper/front::kinds::k_arrow())
+    i < tokens.kind.len()
+        && word_width(in src[w32(in tokens.start, i)..token_end(in tokens, i)]) != 0
+        && tokens.kind.try_get(preceding(in tokens, i))
+            == Option::Some(@vesper/front::kinds::k_arrow())
 }
 pub fn signature_width(in p: Parser, in src: Slice[u8]) -> u64 {
     let mut colon = false;
+    let mut slice = false;
     let mut width: u64 = 0;
     let mut i = p.pos;
     while i < p.tokens.kind.len() {
@@ -121,12 +143,18 @@ pub fn signature_width(in p: Parser, in src: Slice[u8]) -> u64 {
             return width;
         }
         // A logical view denotes an unbounded integer, even for a word receiver.
-        if k == k_dot() {
+        if k == k_dot() && !slice {
             return 0;
         }
         if !trivia_kind(k) {
             if colon {
-                let next = word_width(in src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)]);
+                let spelling = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
+                let next = if spelling.eq(in self::slice_word::SLICE.as_bytes()) {
+                    slice = true;
+                    DOUBLE_BITS
+                } else {
+                    word_width(in spelling)
+                };
                 if next == 0 || (width != 0 && next != width) {
                     return 0;
                 }
@@ -145,11 +173,16 @@ pub fn take_type(inout p: Parser, in src: Slice[u8], width: u64) -> bool {
     advance(inout p);
     true
 }
-struct WordGraph {
+pub struct WordGraph {
+    memory: self::word_memory::Memory,
+    bounds: ChunkSeq[Goal],
     g: Builder,
     width: u64,
     falsity: u64,
     result_bits: ChunkSeq[u64],
+    bound_index: u64,
+    payload_name: Option[u32],
+    bound_guard: u64,
     allow_result: bool
 }
 fn expression(
@@ -180,12 +213,57 @@ fn expression(
                 break;
             }
         }
-        if w.allow_result && take_word(inout p, in src, in RESULT_NAME) {
+        if w.payload_name == Option::Some(sym) {
+            advance(inout p);
+            a.extend(in w.result_bits.as_slice());
+            a.truncate(w.width);
+        } else if w.allow_result && !p.option_result && take_word(inout p, in src, in RESULT_NAME) {
             a.extend(in w.result_bits.as_slice());
         } else if index < p.params.len() {
             advance(inout p);
+            let start = w32(in p.tokens.start, p.pos);
             for b in 0..w.width {
                 a.push(input_bit(wrapping_add(wrapping_mul(index, w.width), b)));
+            }
+            if p.sequence_params.try_get(index) == Option::Some(true) {
+                let pos = p.pos;
+                let end = p.last_end;
+                if !self::slice_word::length(inout p, in src) {
+                    p.pos = pos;
+                    p.last_end = end;
+                    if !w.allow_result || !self::slice_word::index_start(inout p, in src) {
+                        return Option::None;
+                    }
+                    let sub = match expression(
+                        inout p,
+                        in src,
+                        inout w,
+                        0,
+                        wrapping_add(depth, 1)
+                    ) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                    if !self::slice_word::end_index(inout p, in src) {
+                        return Option::None;
+                    }
+                    let bound = match predicate(inout w.g, in sub, in a, true) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                    w.bounds.push(Goal {
+                        failure: REFUTED,
+                        wire: bound,
+                        unconditional_wire: bound,
+                        activation: w.bound_guard,
+                        start: start,
+                        end: p.last_end
+                    });
+                    a = match self::word_memory::observe(inout w.memory, inout w.g, index, in sub) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                }
             }
         } else {
             let op = if take_word(inout p, in src, in WRAPPING_ADD) {
@@ -292,11 +370,20 @@ fn expression(
     }
     Option::Some(a)
 }
-fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[u64] {
+fn view_suffix(inout p: Parser, in src: Slice[u8]) -> bool {
+    !take(inout p, @vesper/front::kinds::k_dot())
+        || (take_word(inout p, in src, in self::slice_word::VIEW)
+            && take(inout p, k_l_paren())
+            && take(inout p, k_r_paren()))
+}
+pub fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[u64] {
     let a = match expression(inout p, in src, inout w, 0, 0) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    if !view_suffix(inout p, in src) {
+        return Option::None;
+    }
     let k = kind(in p);
     let eq = k == k_eq_eq() || k == k_ne();
     if !eq && k != k_lt() && k != k_gt() && k != k_le() && k != k_ge() {
@@ -307,6 +394,9 @@ fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    if !view_suffix(inout p, in src) {
+        return Option::None;
+    }
     let wire = if k == k_gt() || k == k_le() {
         predicate(inout w.g, in b, in a, true)
     } else {
@@ -325,9 +415,11 @@ fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[
     }
 }
 pub copy struct Goal {
+    failure: u64,
     wire: u64,
     // Sufficient on every path, even if this goal is path guarded.
     unconditional_wire: u64,
+    activation: u64,
     start: u64,
     end: u64
 }
@@ -358,30 +450,61 @@ pub fn verify(
         Option::None => return (name, invalid),
     };
     let first = input_bit(0);
-    let falsity = match conjunction(inout g, first, opposite(first)) {
+    let mut falsity = match conjunction(inout g, first, opposite(first)) {
         Option::Some(v) => v,
         Option::None => return (name, invalid),
     };
     let mut w = WordGraph {
+        memory: self::word_memory::empty(bits, opposite(falsity)),
+        bounds: ChunkSeq::new[Goal](),
         g: g,
         width: width,
         falsity: falsity,
         result_bits: ChunkSeq::new[u64](),
+        bound_index: bits,
+        payload_name: Option::None,
+        bound_guard: opposite(falsity),
         allow_result: false
     };
     let mut after_body = p.pos;
     let mut end_byte = p.last_end;
     let mut goals = ChunkSeq::new[Goal]();
+    let mut outcomes = ChunkSeq::new[self::place_word::ReturnPath]();
+    if proof {
+        outcomes.push(
+            self::place_word::ReturnPath { guard: opposite(falsity), value: ChunkSeq::new[u64]() }
+        );
+    }
     if !proof {
-        let overflow_effect = take_word(inout p, in src, in EFFECT_ROW);
-        if overflow_effect {
-            if !take(inout p, k_l_bracket())
-                || !take_word(inout p, in src, in FAIL_EFFECT)
-                || !take(inout p, k_l_bracket())
-                || !take_word(inout p, in src, in OVERFLOW_TYPE)
-                || !take(inout p, k_r_bracket())
-                || !take(inout p, k_r_bracket())
-            {
+        let type_end = p.last_end;
+        let mut overflow_effect = false;
+        let mut bounds_effect = false;
+        let effect_row = take_word(inout p, in src, in EFFECT_ROW);
+        if effect_row {
+            if !take(inout p, k_l_bracket()) {
+                return (name, invalid);
+            }
+            while kind(in p) != k_r_bracket() {
+                if !take_word(inout p, in src, in FAIL_EFFECT) || !take(inout p, k_l_bracket()) {
+                    return (name, invalid);
+                }
+                if !overflow_effect && take_word(inout p, in src, in OVERFLOW_TYPE) {
+                    overflow_effect = true;
+                } else if !bounds_effect
+                    && take_word(inout p, in src, in self::slice_word::BOUNDS_TYPE)
+                {
+                    bounds_effect = true;
+                } else {
+                    return (name, invalid);
+                }
+                if !take(inout p, k_r_bracket()) {
+                    return (name, invalid);
+                }
+                if !take(inout p, k_comma()) {
+                    break;
+                }
+            }
+            if !take(inout p, k_r_bracket()) {
                 return (name, invalid);
             }
         }
@@ -389,7 +512,19 @@ pub fn verify(
         let signature_end = p.last_end;
         let clause_byte = w32(in p.tokens.start, p.pos);
         while kind(in p) != k_l_brace() && kind(in p) != k_eof() {
-            advance(inout p);
+            if take(inout p, @vesper/front::kinds::k_match()) {
+                if !take_word(inout p, in src, in RESULT_NAME) || !take(inout p, k_l_brace()) {
+                    return (name, invalid);
+                }
+                while kind(in p) != k_r_brace() && kind(in p) != k_eof() {
+                    advance(inout p);
+                }
+                if !take(inout p, k_r_brace()) {
+                    return (name, invalid);
+                }
+            } else {
+                advance(inout p);
+            }
         }
         let body_byte = w32(in p.tokens.start, p.pos);
         if !take(inout p, k_l_brace()) {
@@ -397,6 +532,9 @@ pub fn verify(
         }
         let mut depth: u64 = 1;
         let mut mutable_bindings = ChunkSeq::new[u64]();
+        let mut spec = self::word_loop::absent();
+        let mut symbols = ChunkSeq::new[u32]();
+        let mut ambiguous = false;
         while depth != 0 {
             if kind(in p) == k_eof() {
                 return (name, invalid);
@@ -407,19 +545,86 @@ pub fn verify(
             if kind(in p) == k_r_brace() {
                 depth = wrapping_sub(depth, 1);
             }
+            if self::boolean_contract::spells(in p, in src, in self::word_loop::LOOP_WORD) {
+                if mutable_bindings.len() == 0 || spec.invariants.len() != 0 {
+                    return (name, invalid);
+                }
+                spec = match self::word_loop::parse(inout p, in src, in symbols, inout erased) {
+                    Option::Some(v) => v,
+                    Option::None => return (name, invalid),
+                };
+                continue;
+            }
             if kind(in p) == @vesper/front::kinds::k_let() {
                 advance(inout p);
                 if take_word(inout p, in src, in "mut") && kind(in p) == k_lower() {
+                    let symbol = token_sym(in p.tokens, p.pos);
+                    for known in symbols {
+                        if known == symbol {
+                            ambiguous = true;
+                        }
+                    }
+                    for param in p.params {
+                        if param == symbol {
+                            ambiguous = true;
+                        }
+                    }
+                    if spec.invariants.len() != 0 {
+                        ambiguous = true;
+                    }
+                    symbols.push(symbol);
                     mutable_bindings.push(w32(in p.tokens.start, p.pos));
                 }
                 continue;
             }
             advance(inout p);
         }
+        let reads = self::word_memory::demand(in p, clauses_at, p.pos);
+        let has_loop = spec.invariants.len() != 0;
+        let head_bits = if has_loop {
+            wrapping_mul(width, symbols.len())
+        } else {
+            0
+        };
+        w.bound_index = wrapping_add(bits, head_bits);
+        let mut first_read = w.bound_index;
+        for at in clauses_at..p.pos {
+            if self::boolean_contract::token_spells(
+                in p.tokens,
+                at,
+                in src,
+                in self::integer_binders::UNIVERSAL
+            ) {
+                first_read = wrapping_add(first_read, width);
+                break;
+            }
+        }
+        if has_loop || reads != 0 {
+            if (has_loop && ambiguous) || w.bound_index > MAX_WORD_INPUT_BITS {
+                return (name, invalid);
+            }
+            let inputs = wrapping_add(first_read, wrapping_mul(width, reads));
+            w.g = match new(inputs) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+            falsity = match conjunction(inout w.g, first, opposite(first)) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+            w.falsity = falsity;
+            w.bound_guard = opposite(falsity);
+            w.memory = self::word_memory::empty(first_read, opposite(falsity));
+        }
         end_byte = p.last_end;
         after_body = p.pos;
         self::boolean_contract::erase_span(inout erased, clause_byte, body_byte);
-        let source = match String::from_utf8(in erased[function_start..end_byte]) {
+        let mut projected_body: u64 = 0;
+        let source = match self::word_effects::projection(
+            in erased[function_start..type_end],
+            in erased[body_byte..end_byte],
+            inout projected_body
+        ) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
@@ -428,16 +633,21 @@ pub fn verify(
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
-        w.result_bits = match self::place_word::result_word(
+        outcomes = match self::place_word::return_paths(
             in lowered,
             in name.as_str(),
             p.params.len(),
             width,
             falsity,
             inout w.g,
-            function_start,
-            overflow_effect,
+            body_byte,
+            projected_body,
+            p.option_result,
+            w.bound_index,
+            inout w.memory,
+            in p.sequence_params,
             sink mutable_bindings,
+            sink spec,
             inout goals
         ) {
             Option::Some(v) => v,
@@ -448,6 +658,7 @@ pub fn verify(
     }
     let mut pre = opposite(falsity);
     let mut requirements = ChunkSeq::new[u64]();
+    let mut sorted_roots = ChunkSeq::new[u64]();
     let safety_count = goals.len();
     let mut count: u64 = 0;
     loop {
@@ -462,18 +673,61 @@ pub fn verify(
                 return (name, invalid);
             }
             count = wrapping_add(count, 1);
-            let wire = match comparison(inout p, in src, inout w) {
-                Option::Some(v) => v,
-                Option::None => return (name, invalid),
-            };
+            match self::ordered_sequence::lookup(in p, p.pos) {
+                Option::Some(law) => {
+                    if post {
+                        return (name, invalid);
+                    }
+                    match self::slice_word::ordered_receiver(inout p, in src, law) {
+                        Option::Some(root) => sorted_roots.push(root),
+                        Option::None => return (name, invalid),
+                    }
+                    if take(inout p, k_and()) {
+                        continue;
+                    } else {
+                        break;
+                    }
+                },
+                Option::None => {},
+            }
             if post {
-                goals.push(Goal {
-                    wire: wire,
-                    unconditional_wire: wire,
-                    start: start,
-                    end: p.last_end
-                });
+                let begin = p.pos;
+                let end = p.last_end;
+                for outcome in outcomes {
+                    p.pos = begin;
+                    p.last_end = end;
+                    w.result_bits.truncate(0);
+                    w.result_bits.extend(in outcome.value.as_slice());
+                    w.bound_guard = outcome.guard;
+                    let formula = if p.option_result
+                        && kind(in p) == @vesper/front::kinds::k_match()
+                    {
+                        self::word_option::postcondition(inout p, in src, inout w)
+                    } else {
+                        comparison(inout p, in src, inout w)
+                    };
+                    let wire = match formula {
+                        Option::Some(v) => v,
+                        Option::None => return (name, invalid),
+                    };
+                    let bad = match conjunction(inout w.g, outcome.guard, opposite(wire)) {
+                        Option::Some(v) => v,
+                        Option::None => return (name, invalid),
+                    };
+                    goals.push(Goal {
+                        failure: REFUTED,
+                        wire: opposite(bad),
+                        unconditional_wire: wire,
+                        activation: outcome.guard,
+                        start: start,
+                        end: p.last_end
+                    });
+                }
             } else {
+                let wire = match comparison(inout p, in src, inout w) {
+                    Option::Some(v) => v,
+                    Option::None => return (name, invalid),
+                };
                 requirements.push(wire);
                 pre = match conjunction(inout w.g, pre, wire) {
                     Option::Some(v) => v,
@@ -498,7 +752,43 @@ pub fn verify(
     if budget == 0 {
         return (name, unlocated(UNKNOWN));
     }
-    let inhabited = satisfiable(in w.g, pre, budget);
+    for bound in w.bounds {
+        let active = bound.activation;
+        let bad = match conjunction(inout w.g, active, opposite(bound.wire)) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        goals.push(Goal {
+            failure: REFUTED,
+            wire: opposite(bad),
+            unconditional_wire: bound.wire,
+            activation: active,
+            start: bound.start,
+            end: bound.end
+        });
+    }
+    // Every admissible length has a constant sorted slice, so read consistency
+    // adds no restrictions on the scalar and length inputs in the requirements.
+    let source_pre = pre;
+    for root in sorted_roots {
+        if !self::word_memory::sorted(
+            inout w.memory,
+            inout w.g,
+            root,
+            width,
+            inout requirements,
+            MAX_SOURCE_GATES
+        ) {
+            return (name, unlocated(UNKNOWN));
+        }
+    }
+    if w.memory.consistent != opposite(falsity) {
+        pre = match conjunction(inout w.g, pre, w.memory.consistent) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+    }
+    let inhabited = satisfiable(in w.g, source_pre, budget);
     if inhabited != SAT {
         return (name, unlocated(if inhabited == UNSAT { VACUOUS } else { UNKNOWN }));
     }
@@ -509,24 +799,78 @@ pub fn verify(
         MAX_SOURCE_GATES
     );
     for goal in goals {
+        if goal.wire == opposite(falsity) || goal.unconditional_wire == opposite(falsity) {
+            continue;
+        }
+        let mut local = ChunkSeq::new[u64]();
+        local.extend(in requirements.as_slice());
+        if goal.activation != opposite(falsity) {
+            @vesper/sundance::word_range::path_premises(
+                in w.g,
+                goal.activation,
+                budget,
+                inout local
+            );
+            if local.len() > requirements.len() {
+                @vesper/sundance::word_range::derive_bounds(
+                    inout w.g,
+                    inout local,
+                    budget,
+                    MAX_SOURCE_GATES
+                );
+            }
+        }
+        let mut given = false;
+        for req in local {
+            if req == goal.unconditional_wire {
+                given = true;
+                break;
+            }
+        }
+        if given {
+            continue;
+        }
         if @vesper/sundance::word_range::implied(
             in w.g,
-            in requirements,
+            in local,
             goal.unconditional_wire,
             budget
         ) {
             continue;
         }
+        if pre != source_pre {
+            let unrestricted = match conjunction(inout w.g, source_pre, opposite(goal.wire)) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+            if satisfiable(in w.g, unrestricted, budget) == UNSAT {
+                continue;
+            }
+        }
         let bad = match conjunction(inout w.g, pre, opposite(goal.wire)) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
+        let mut with_facts = bad;
+        for i in requirements.len()..local.len() {
+            let premise = match local.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+            with_facts = match conjunction(inout w.g, with_facts, premise) {
+                Option::Some(v) => v,
+                Option::None => return (name, invalid),
+            };
+        }
+        if @vesper/sundance::word_cases::refuted(in w.g, with_facts, budget) {
+            continue;
+        }
         let result = satisfiable(in w.g, bad, budget);
         if result != UNSAT {
             return (
                 name,
                 Report {
-                    status: if result == SAT { REFUTED } else { UNKNOWN },
+                    status: if result == SAT { goal.failure } else { UNKNOWN },
                     start: goal.start,
                     end: goal.end
                 }

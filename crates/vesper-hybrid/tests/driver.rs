@@ -352,6 +352,10 @@ fn run(compiler: &Path, cwd: &Path, args: &[String], out: &Path) -> Run {
     let output = spawn_output(
         Command::new(compiler)
             .current_dir(cwd)
+            // This differential compares the driver's output files byte for byte.
+            // The native backend gates compare executions across different encoders.
+            .env("VESPER_HYBRID_NATIVE_BACKEND", "0")
+            .env("VESPER_HYBRID_NATIVE_ELF", "0")
             .env_remove("VESPER_HYBRID_STATS")
             .args(args),
     )
@@ -692,7 +696,10 @@ fn native_driver_writes_the_published_object_and_reports_write_errors() {
 
     let emit = |path: &Path| {
         Command::new(hybrid())
+            .env("VESPER_HYBRID_SWAPS", "all")
             .env("VESPER_HYBRID_DRIVER_NATIVE", "1")
+            .env_remove("VESPER_HYBRID_NATIVE_BACKEND")
+            .env_remove("VESPER_HYBRID_NATIVE_ELF")
             .env("VESPER_HYBRID_STATS", "1")
             .args(["emit", "--emit", "object", "-o"])
             .arg(path)
@@ -707,6 +714,10 @@ fn native_driver_writes_the_published_object_and_reports_write_errors() {
         stderr.contains("driver built 1 native objects with @vesper/native-lib"),
         "{stderr}"
     );
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        assert!(stderr.contains("native_backend emitted 1 "), "{stderr}");
+        assert!(stderr.contains("native_elf wrote 1 "), "{stderr}");
+    }
     let bytes = std::fs::read(output).unwrap();
     assert!(object::File::parse(bytes.as_slice()).is_ok());
 
@@ -1152,6 +1163,8 @@ fn wasm_build_matches_the_rust_pass() {
     std::fs::create_dir_all(&scratch).unwrap();
     for (name, source) in [
         ("missing-entry.ves", "fn other() -> i64 { 42 }"),
+        ("unit-export.ves", "fn main() -> (Unit, i64) { ((), 42) }"),
+        ("never-export.ves", "fn main(x: (Never, i64)) -> i64 { 42 }"),
         ("generic-entry.ves", "fn main[T](in x: T) -> i64 { 42 }"),
         ("inout-entry.ves", "fn main(inout x: i64) -> i64 { x }"),
         ("float32-export.ves", "fn main(x: f32) -> f32 { x }"),
@@ -1248,6 +1261,8 @@ fn wasm_build_matches_the_rust_pass() {
             if v.output.status.success()
                 || relative.ends_with("-inout-effect-argument.ves")
                 || relative.ends_with("/generic-effect-handler.ves")
+                || relative.ends_with("/unit-export.ves")
+                || relative.ends_with("/never-export.ves")
                 || relative.ends_with("/reachable-function-limit.ves")
                 || relative.ends_with("/float32-export.ves")
                 || matches!(

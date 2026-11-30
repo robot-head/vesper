@@ -97,6 +97,14 @@ LOOM_CRATES = {
         struct(
             name = "package",
             directory = "",
+            deps = [
+                "//crates/vesper-chrono/vesper:bundle_package",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
+            name = "bundle_package",
+            directory = "bundle",
             deps = ["//packages/vesper-std/hash:package"],
         ),
     ],
@@ -522,6 +530,12 @@ LOOM_CRATES = {
             deps = ["//crates/vesper-loom-calculus:port_package"],
         ),
     ],
+    "crates/vesper-loom-build": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
     "crates/vesper-loom-calculus": [
         struct(
             name = "port_package",
@@ -560,7 +574,10 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-            deps = ["//packages/vesper-crypto:package"],
+            deps = [
+                "//packages/vesper-crypto:package",
+                "//packages/vesper-std/unicode:package",
+            ],
         ),
     ],
     "crates/vesper-migrate": [

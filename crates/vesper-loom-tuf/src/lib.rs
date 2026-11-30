@@ -36,6 +36,15 @@ const GRAPH_BUDGET: u64 = 1;
 const QUORUM_OK: u64 = 0;
 const QUORUM_INVALID_THRESHOLD: u64 = 2;
 const QUORUM_BAD_INPUT: u64 = 3;
+const QUORUM_DUPLICATE_KEYID: u64 = 4;
+
+// Key kinds of the role quorum (match `@vesper/loom-tuf`).
+const KEY_KIND_ED25519: u64 = 1;
+const KEY_KIND_ECDSA_P256: u64 = 2;
+const KEY_KIND_RSA_PSS_SHA256: u64 = 3;
+
+/// Length of a TUF key id (SHA-256 of the canonical key).
+pub const KEYID_LEN: usize = 32;
 
 #[cfg(unix)]
 pub mod state;
@@ -421,6 +430,547 @@ pub fn verify_ed25519_quorum(
         QUORUM_BAD_INPUT => fail("malformed quorum input buffer"),
         _ => fail("role signature threshold not met"),
     }
+}
+
+/// A TUF key type together with its one signature scheme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleKeyKind {
+    /// `ed25519`: a raw 32-byte public key.
+    Ed25519,
+    /// `ecdsa-sha2-nistp256`: an uncompressed SEC1 point, ASN.1 signatures.
+    EcdsaP256,
+    /// `rsassa-pss-sha256`: a DER `RSAPublicKey`, 2048 to 8192 bits.
+    RsaPssSha256,
+}
+
+impl RoleKeyKind {
+    fn code(self) -> u64 {
+        match self {
+            RoleKeyKind::Ed25519 => KEY_KIND_ED25519,
+            RoleKeyKind::EcdsaP256 => KEY_KIND_ECDSA_P256,
+            RoleKeyKind::RsaPssSha256 => KEY_KIND_RSA_PSS_SHA256,
+        }
+    }
+}
+
+/// A decoded verification key of a root or delegation.
+#[derive(Clone, Copy, Debug)]
+pub struct RoleKey<'a> {
+    pub id: [u8; KEYID_LEN],
+    pub kind: RoleKeyKind,
+    pub public: &'a [u8],
+}
+
+/// One signature of a signed role.
+#[derive(Clone, Copy, Debug)]
+pub struct RoleSignature<'a> {
+    pub keyid: [u8; KEYID_LEN],
+    pub sig: &'a [u8],
+}
+
+/// Checks a role's signature threshold over the canonical `signed` bytes
+/// with `@vesper/loom-tuf` (Ed25519, ECDSA P-256 and RSA-PSS keys). A
+/// repeated signature keyid is an error; unauthorized or unknown keys and bad
+/// signatures do not count.
+pub fn verify_role_quorum(
+    payload: &[u8],
+    role_keyids: &[[u8; KEYID_LEN]],
+    threshold: u64,
+    keys: &[RoleKey<'_>],
+    signatures: &[RoleSignature<'_>],
+) -> Result<(), TufError> {
+    let role_keyids = role_keyids.concat();
+    let key_ids = keys.iter().flat_map(|k| k.id).collect::<Vec<u8>>();
+    let key_kinds: Vec<u64> = keys.iter().map(|k| k.kind.code()).collect();
+    let key_flat = keys
+        .iter()
+        .flat_map(|k| k.public.to_vec())
+        .collect::<Vec<u8>>();
+    let key_lens: Vec<u64> = keys.iter().map(|k| k.public.len() as u64).collect();
+    let sig_ids = signatures.iter().flat_map(|s| s.keyid).collect::<Vec<u8>>();
+    let sig_flat = signatures
+        .iter()
+        .flat_map(|s| s.sig.to_vec())
+        .collect::<Vec<u8>>();
+    let sig_lens: Vec<u64> = signatures.iter().map(|s| s.sig.len() as u64).collect();
+    match binding::tuf_verify_role_quorum(
+        payload,
+        &role_keyids,
+        threshold,
+        &key_ids,
+        &key_kinds,
+        &key_flat,
+        &key_lens,
+        &sig_ids,
+        &sig_flat,
+        &sig_lens,
+    ) {
+        QUORUM_OK => Ok(()),
+        QUORUM_INVALID_THRESHOLD => fail("invalid role threshold"),
+        QUORUM_BAD_INPUT => fail("malformed quorum input buffer"),
+        QUORUM_DUPLICATE_KEYID => fail("duplicate signature keyid"),
+        _ => fail("role signature threshold not met"),
+    }
+}
+
+/// Why [`canonical_json`] could not produce canonical bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanonicalJsonError {
+    /// Not valid JSON (or nested deeper than serde_json's limit of 128).
+    Invalid,
+    /// A number is a float, which canonical JSON forbids.
+    Float,
+}
+
+const CANON_INVALID: u64 = 1;
+const CANON_FLOAT: u64 = 2;
+
+/// The OLPC canonical JSON form of a JSON document (sorted keys, string runs
+/// NFC-normalized, only the quote and backslash escaped, integers only), computed by
+/// `@vesper/loom-tuf`; the bytes `tough` signs and checks.
+pub fn canonical_json(document: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
+    let mut out = Vec::new();
+    match binding::tuf_canonical_json(document, &mut out) {
+        QUORUM_OK => Ok(out),
+        CANON_FLOAT => Err(CanonicalJsonError::Float),
+        CANON_INVALID => Err(CanonicalJsonError::Invalid),
+        _ => Err(CanonicalJsonError::Invalid),
+    }
+}
+
+/// `expires` as `tough` serializes it when it re-serializes a role to check
+/// its signatures: the fewest of 0, 3, 6 or 9 fractional digits that keep the
+/// value, always `Z`.
+fn expires_text(ts: jiff::Timestamp) -> String {
+    const MILLI: i32 = 1_000_000;
+    const MICRO: i32 = 1_000;
+    let nanos = ts.subsec_nanosecond();
+    let precision = if nanos == 0 {
+        0
+    } else if nanos % MILLI == 0 {
+        3
+    } else if nanos % MICRO == 0 {
+        6
+    } else {
+        9
+    };
+    format!("{ts:.precision$}")
+}
+
+/// The signed payload with `expires` in the form `tough` signs. The field is
+/// found by its canonical text (`"expires":"..."`, first occurrence); a form
+/// that already matches is left alone, so any other occurrence only makes a
+/// signature fail to verify, never verify.
+fn normalize_expires(payload: Vec<u8>, raw: &str, ts: jiff::Timestamp) -> Vec<u8> {
+    let normalized = expires_text(ts);
+    if normalized == raw {
+        return payload;
+    }
+    let field = format!("\"expires\":\"{raw}\"").into_bytes();
+    let Some(at) = payload.windows(field.len()).position(|w| w == field) else {
+        return payload;
+    };
+    let mut out = payload[..at].to_vec();
+    out.extend_from_slice(format!("\"expires\":\"{normalized}\"").as_bytes());
+    out.extend_from_slice(&payload[at + field.len()..]);
+    out
+}
+
+/// A decoded `keys` entry of root or delegation metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedKey {
+    /// The key id: SHA-256 of the key's canonical JSON.
+    pub id: [u8; KEYID_LEN],
+    pub kind: RoleKeyKind,
+    /// Raw Ed25519 key, uncompressed P-256 point or DER `RSAPublicKey`.
+    pub public: Vec<u8>,
+}
+
+const KEY_DECODE_INVALID: u64 = 0;
+
+/// Decodes one key object (`keytype`, `scheme`, `keyval.public`) with
+/// `@vesper/loom-tuf`: its typed public key and key id, as `tough` reads a
+/// `Key` and computes `Key::key_id`. `None` when `tough` would refuse the
+/// key or could not compute its id.
+pub fn decode_key(key_json: &[u8]) -> Option<DecodedKey> {
+    let mut public = Vec::new();
+    let mut id = Vec::new();
+    let kind = match binding::tuf_decode_key(key_json, &mut public, &mut id) {
+        KEY_KIND_ED25519 => RoleKeyKind::Ed25519,
+        KEY_KIND_ECDSA_P256 => RoleKeyKind::EcdsaP256,
+        KEY_KIND_RSA_PSS_SHA256 => RoleKeyKind::RsaPssSha256,
+        KEY_DECODE_INVALID => return None,
+        _ => return None,
+    };
+    Some(DecodedKey {
+        id: id.try_into().ok()?,
+        kind,
+        public,
+    })
+}
+
+/// The role types of a root's `roles` map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RootRole {
+    Root,
+    Snapshot,
+    Targets,
+    Timestamp,
+    DelegatedTargets,
+}
+
+/// One role of a root: its threshold and the 32-byte key ids it names (ids
+/// of other lengths name no key and are dropped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootRoleKeys {
+    pub role: RootRole,
+    pub threshold: u64,
+    pub keyids: Vec<[u8; KEYID_LEN]>,
+}
+
+/// The `signed` part of a parsed `root.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedRoot {
+    pub version: u64,
+    pub consistent_snapshot: bool,
+    pub expires: jiff::Timestamp,
+    /// The canonical bytes of `signed`, which the signatures cover.
+    pub payload: Vec<u8>,
+    pub keys: Vec<DecodedKey>,
+    pub roles: Vec<RootRoleKeys>,
+}
+
+const ROOT_OK: u64 = 0;
+const ROOT_HEAD_WORDS: usize = 6;
+const ROOT_ROLE_FIELDS: usize = 3;
+
+/// Parses a `root.json` (the `signed` root, `signatures` as an array) with
+/// `@vesper/loom-tuf`, as `tough` reads `Signed<Root>`: every key must be a
+/// key `tough` reads whose id is the one it is listed under, ids are
+/// unique, and role names, thresholds, version and the `_type` tag are
+/// checked. `expires` is parsed here with `jiff`. Each signature is the
+/// caller's to read.
+pub fn parse_root_document(doc: &[u8]) -> Result<ParsedRoot, TufError> {
+    let bad = || TufError("invalid root".into());
+    let mut nums = Vec::new();
+    let mut blob = Vec::new();
+    if binding::tuf_parse_root(doc, &mut nums, &mut blob) != ROOT_OK || nums.len() < ROOT_HEAD_WORDS
+    {
+        return Err(bad());
+    }
+    let take = |blob: &mut &[u8], n: usize| -> Result<Vec<u8>, TufError> {
+        if blob.len() < n {
+            return Err(bad());
+        }
+        let (head, rest) = blob.split_at(n);
+        *blob = rest;
+        Ok(head.to_vec())
+    };
+    let (version, consistent, key_count, role_count, payload_len, expires_len) = (
+        nums[0],
+        nums[1],
+        nums[2] as usize,
+        nums[3] as usize,
+        nums[4] as usize,
+        nums[5] as usize,
+    );
+    if nums.len() != ROOT_HEAD_WORDS + 2 * key_count + ROOT_ROLE_FIELDS * role_count {
+        return Err(bad());
+    }
+    let mut rest = blob.as_slice();
+    let payload = take(&mut rest, payload_len)?;
+    let expires = String::from_utf8(take(&mut rest, expires_len)?).map_err(|_| bad())?;
+    let parsed_expires: jiff::Timestamp = expires
+        .parse()
+        .map_err(|e| TufError(format!("invalid root expiry: {e}")))?;
+    let payload = normalize_expires(payload, &expires, parsed_expires);
+    let expires = parsed_expires;
+    let kinds = &nums[ROOT_HEAD_WORDS..ROOT_HEAD_WORDS + key_count];
+    let lens = &nums[ROOT_HEAD_WORDS + key_count..ROOT_HEAD_WORDS + 2 * key_count];
+    let mut ids = Vec::with_capacity(key_count);
+    for _ in 0..key_count {
+        let id: [u8; KEYID_LEN] = take(&mut rest, KEYID_LEN)?.try_into().map_err(|_| bad())?;
+        ids.push(id);
+    }
+    let mut keys = Vec::with_capacity(key_count);
+    for ((id, kind), len) in ids.into_iter().zip(kinds).zip(lens) {
+        let kind = match *kind {
+            KEY_KIND_ED25519 => RoleKeyKind::Ed25519,
+            KEY_KIND_ECDSA_P256 => RoleKeyKind::EcdsaP256,
+            KEY_KIND_RSA_PSS_SHA256 => RoleKeyKind::RsaPssSha256,
+            _ => return Err(bad()),
+        };
+        keys.push(DecodedKey {
+            id,
+            kind,
+            public: take(&mut rest, *len as usize)?,
+        });
+    }
+    let mut roles = Vec::with_capacity(role_count);
+    for fields in nums[ROOT_HEAD_WORDS + 2 * key_count..].chunks(ROOT_ROLE_FIELDS) {
+        let role = match fields[0] {
+            1 => RootRole::Root,
+            2 => RootRole::Snapshot,
+            3 => RootRole::Targets,
+            4 => RootRole::Timestamp,
+            5 => RootRole::DelegatedTargets,
+            _ => return Err(bad()),
+        };
+        let mut keyids = Vec::with_capacity(fields[2] as usize);
+        for _ in 0..fields[2] {
+            keyids.push(take(&mut rest, KEYID_LEN)?.try_into().map_err(|_| bad())?);
+        }
+        roles.push(RootRoleKeys {
+            role,
+            threshold: fields[1],
+            keyids,
+        });
+    }
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    Ok(ParsedRoot {
+        version,
+        consistent_snapshot: consistent != 0,
+        expires,
+        payload,
+        keys,
+        roles,
+    })
+}
+
+/// One entry of a document's `signatures` array.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSignature {
+    /// Hex-decoded `keyid`, of any length.
+    pub keyid: Vec<u8>,
+    pub sig: Vec<u8>,
+}
+
+const SIGS_OK: u64 = 0;
+
+/// Reads the `signatures` array of a signed metadata document with
+/// `@vesper/loom-tuf`, as `tough` reads `Vec<Signature>`.
+pub fn parse_signatures(doc: &[u8]) -> Result<Vec<ParsedSignature>, TufError> {
+    let bad = || TufError("invalid signatures".into());
+    let mut nums = Vec::new();
+    let mut blob = Vec::new();
+    if binding::tuf_parse_signatures(doc, &mut nums, &mut blob) != SIGS_OK || nums.is_empty() {
+        return Err(bad());
+    }
+    let count = nums[0] as usize;
+    if nums.len() != 1 + 2 * count {
+        return Err(bad());
+    }
+    let mut rest = blob.as_slice();
+    let mut sigs = Vec::with_capacity(count);
+    for lens in nums[1..].chunks(2) {
+        let (id_len, sig_len) = (lens[0] as usize, lens[1] as usize);
+        if rest.len() < id_len + sig_len {
+            return Err(bad());
+        }
+        let (id, tail) = rest.split_at(id_len);
+        let (sig, tail) = tail.split_at(sig_len);
+        sigs.push(ParsedSignature {
+            keyid: id.to_vec(),
+            sig: sig.to_vec(),
+        });
+        rest = tail;
+    }
+    if rest.is_empty() {
+        Ok(sigs)
+    } else {
+        Err(bad())
+    }
+}
+
+/// Checks `signatures` over `payload` against a root's keys and the entry
+/// for `role`, as `Root::verify_role`: the role must exist, a repeated
+/// signature key id of any length is an error, and enough signatures must
+/// verify.
+pub fn verify_role_signatures(
+    payload: &[u8],
+    role: Option<&RootRoleKeys>,
+    keys: &[DecodedKey],
+    signatures: &[ParsedSignature],
+) -> Result<(), TufError> {
+    let role = role.ok_or_else(|| TufError("missing role".into()))?;
+    for (i, sig) in signatures.iter().enumerate() {
+        if signatures[..i].iter().any(|prev| prev.keyid == sig.keyid) {
+            return fail("duplicate signature keyid");
+        }
+    }
+    let role_keys: Vec<RoleKey<'_>> = keys
+        .iter()
+        .map(|k| RoleKey {
+            id: k.id,
+            kind: k.kind,
+            public: &k.public,
+        })
+        .collect();
+    // A key id of another length names no key, so its signature cannot count.
+    let sigs: Vec<RoleSignature<'_>> = signatures
+        .iter()
+        .filter_map(|s| {
+            Some(RoleSignature {
+                keyid: s.keyid.as_slice().try_into().ok()?,
+                sig: &s.sig,
+            })
+        })
+        .collect();
+    verify_role_quorum(payload, &role.keyids, role.threshold, &role_keys, &sigs)
+}
+
+impl ParsedRoot {
+    /// The entry of the `roles` map for `role`.
+    pub fn role(&self, role: RootRole) -> Option<&RootRoleKeys> {
+        self.roles.iter().find(|r| r.role == role)
+    }
+}
+
+/// Checks a trusted root's own signatures, as `tough` does for the root it
+/// starts from.
+pub fn verify_trusted_root(doc: &[u8]) -> Result<ParsedRoot, TufError> {
+    let root = parse_root_document(doc)?;
+    let sigs = parse_signatures(doc)?;
+    verify_role_signatures(&root.payload, root.role(RootRole::Root), &root.keys, &sigs)?;
+    Ok(root)
+}
+
+/// One step of the root chain: `new_doc` must be signed by the current
+/// root's root keys and by its own, and its version must be the current
+/// version plus one, as `tough`'s `load_root`.
+pub fn verify_root_update(current: &ParsedRoot, new_doc: &[u8]) -> Result<ParsedRoot, TufError> {
+    let new = parse_root_document(new_doc)?;
+    let sigs = parse_signatures(new_doc)?;
+    verify_role_signatures(
+        &new.payload,
+        current.role(RootRole::Root),
+        &current.keys,
+        &sigs,
+    )?;
+    verify_role_signatures(&new.payload, new.role(RootRole::Root), &new.keys, &sigs)?;
+    if current.version.checked_add(1) != Some(new.version) {
+        return fail("root version is not the next version");
+    }
+    Ok(new)
+}
+
+/// One `meta` entry of a timestamp or snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaFile {
+    pub name: String,
+    pub version: u64,
+    pub length: Option<u64>,
+    /// Hex-decoded `hashes.sha256`, of any length.
+    pub sha256: Option<Vec<u8>>,
+}
+
+/// The `signed` part of a timestamp or snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedMetaRole {
+    pub version: u64,
+    pub expires: jiff::Timestamp,
+    /// The canonical bytes of `signed`, which the signatures cover.
+    pub payload: Vec<u8>,
+    pub files: Vec<MetaFile>,
+}
+
+const META_OK: u64 = 0;
+const META_HEAD_WORDS: usize = 4;
+const META_ENTRY_WORDS: usize = 5;
+const META_HAS_LENGTH: u64 = 1;
+const META_HAS_HASHES: u64 = 2;
+
+/// Parses a timestamp or snapshot document with `@vesper/loom-tuf`, as
+/// `tough` reads `Signed<Timestamp>` and `Signed<Snapshot>`. A `meta` name
+/// given twice is refused (`tough` keeps the last entry), and so is an
+/// explicit `null` `length` or `hashes`.
+pub fn parse_meta_role(doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
+    let bad = || TufError("invalid metadata".into());
+    let mut nums = Vec::new();
+    let mut blob = Vec::new();
+    if binding::tuf_parse_meta_role(doc, &mut nums, &mut blob) != META_OK
+        || nums.len() < META_HEAD_WORDS
+    {
+        return Err(bad());
+    }
+    let (version, expires_len, payload_len, count) = (
+        nums[0],
+        nums[1] as usize,
+        nums[2] as usize,
+        nums[3] as usize,
+    );
+    if nums.len() != META_HEAD_WORDS + META_ENTRY_WORDS * count
+        || blob.len() < payload_len + expires_len
+    {
+        return Err(bad());
+    }
+    let (payload, rest) = blob.split_at(payload_len);
+    let (expires, mut rest) = rest.split_at(expires_len);
+    let raw_expires = std::str::from_utf8(expires).map_err(|_| bad())?;
+    let expires: jiff::Timestamp = raw_expires
+        .parse()
+        .map_err(|e| TufError(format!("invalid expiry: {e}")))?;
+    let payload = normalize_expires(payload.to_vec(), raw_expires, expires);
+    let mut files = Vec::with_capacity(count);
+    for entry in nums[META_HEAD_WORDS..].chunks(META_ENTRY_WORDS) {
+        let (name_len, file_version, flags, length, sha_len) = (
+            entry[0] as usize,
+            entry[1],
+            entry[2],
+            entry[3],
+            entry[4] as usize,
+        );
+        if rest.len() < name_len + sha_len {
+            return Err(bad());
+        }
+        let (name, tail) = rest.split_at(name_len);
+        let (sha, tail) = tail.split_at(sha_len);
+        rest = tail;
+        files.push(MetaFile {
+            name: String::from_utf8(name.to_vec()).map_err(|_| bad())?,
+            version: file_version,
+            length: (flags & META_HAS_LENGTH != 0).then_some(length),
+            sha256: (flags & META_HAS_HASHES != 0).then(|| sha.to_vec()),
+        });
+    }
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    Ok(ParsedMetaRole {
+        version,
+        expires,
+        payload,
+        files,
+    })
+}
+
+fn verify_meta_role(
+    root: &ParsedRoot,
+    role: RootRole,
+    doc: &[u8],
+) -> Result<ParsedMetaRole, TufError> {
+    let parsed = parse_meta_role(doc)?;
+    let sigs = parse_signatures(doc)?;
+    verify_role_signatures(&parsed.payload, root.role(role), &root.keys, &sigs)?;
+    Ok(parsed)
+}
+
+/// Checks a timestamp against the root, as `tough`'s `load_timestamp`
+/// does before any version or expiry check: signed by the timestamp role,
+/// and `meta` holds exactly one entry, `snapshot.json`.
+pub fn verify_timestamp(root: &ParsedRoot, doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
+    let parsed = verify_meta_role(root, RootRole::Timestamp, doc)?;
+    if parsed.files.len() != 1 || parsed.files[0].name != "snapshot.json" {
+        return fail("timestamp meta must hold exactly snapshot.json");
+    }
+    Ok(parsed)
+}
+
+/// Checks a snapshot's signatures against the root's snapshot role.
+pub fn verify_snapshot(root: &ParsedRoot, doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
+    verify_meta_role(root, RootRole::Snapshot, doc)
 }
 
 /// Validates JSON depth, node count, and collection bounds without building a DOM.

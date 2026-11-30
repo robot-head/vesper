@@ -4,7 +4,11 @@
 //
 // @export abi 4 options
 use self::checkpoint::parse_checkpoint_json as parse_checkpoint_json_impl;
-use @vesper/crypto::{CryptoError, HashAlg, ed25519_verify, hash};
+use @vesper-std/unicode::norm::nfc_into;
+use @vesper-std/unicode::utf8::{INVALID_BASE, byte_len, code_point, decode_at, encode_into};
+use @vesper/crypto::{
+    CryptoError, EcdsaAlg, HashAlg, RsaAlg, ecdsa_verify, ed25519_verify, hash, rsa_verify
+};
 
 // ---------------------------------------------------------------------------
 // Named protocol, ASCII, UTF-8, and limit constants.
@@ -102,6 +106,13 @@ const QUORUM_OK: u64 = 0;
 const QUORUM_INSUFFICIENT: u64 = 1;
 const QUORUM_INVALID_THRESHOLD: u64 = 2;
 const QUORUM_BAD_INPUT: u64 = 3;
+const QUORUM_DUPLICATE_KEYID: u64 = 4;
+const LENS_OVERFLOW: u64 = 18446744073709551615;
+
+// Key kinds of `tuf_verify_role_quorum` (TUF key type with its one scheme).
+const KEY_KIND_ED25519: u64 = 1;
+const KEY_KIND_ECDSA_P256: u64 = 2;
+const KEY_KIND_RSA_PSS_SHA256: u64 = 3;
 
 // Hex encoding constants.
 const HEX_NIBBLE_MASK: u8 = 15;
@@ -881,6 +892,152 @@ pub fn tuf_verify_ed25519_quorum(
     QUORUM_INSUFFICIENT
 }
 
+// Start of entry `index` in a flat buffer whose entry lengths are `lens`.
+fn entry_offset(in lens: ChunkSeq[u64], index: u64) -> u64 {
+    let mut off: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= index {
+            break;
+        }
+        off = wrapping_add(off, at_u64(in lens, i));
+        i = wrapping_add(i, 1);
+    }
+    off
+}
+
+// The sum of `lens`, or `u64::MAX` as soon as it passes `limit` (so a length
+// that would wrap the sum can never match a buffer's size).
+fn sum_lens(in lens: ChunkSeq[u64], limit: u64) -> u64 {
+    let mut total: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= lens.len() {
+            return total;
+        }
+        let len = at_u64(in lens, i);
+        if len > wrapping_sub(limit, total) {
+            return LENS_OVERFLOW;
+        }
+        total = wrapping_add(total, len);
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn find_keyid(in ids: ChunkSeq[u8], count: u64, in sig_ids: ChunkSeq[u8], sig_index: u64) -> u64 {
+    let sig_off = wrapping_mul(sig_index, KEYID_BYTES);
+    let mut k: u64 = 0;
+    loop {
+        if k >= count {
+            return count;
+        }
+        if bytes_eq_at(in ids, wrapping_mul(k, KEYID_BYTES), in sig_ids, sig_off, KEYID_BYTES) {
+            return k;
+        }
+        k = wrapping_add(k, 1);
+    }
+}
+
+fn verify_with_key(
+    kind: u64,
+    in key: Slice[u8],
+    in payload: Slice[u8],
+    in sig: Slice[u8]
+) -> bool eff [Ffi[Crypto]] {
+    if kind == KEY_KIND_ED25519 {
+        return ed25519_verify(in key, in payload, in sig);
+    }
+    if kind == KEY_KIND_ECDSA_P256 {
+        return ecdsa_verify(EcdsaAlg::P256Sha256Asn1, in key, in payload, in sig);
+    }
+    if kind == KEY_KIND_RSA_PSS_SHA256 {
+        return rsa_verify(RsaAlg::PssSha256, in key, in payload, in sig);
+    }
+    false
+}
+
+// TUF role threshold check over typed keys, as `tough`'s `Root::verify_role`:
+// a repeated signature keyid is an error; a signature counts when its keyid
+// is authorized for the role, names a known key and verifies; the count must
+// reach the threshold.
+pub fn tuf_verify_role_quorum(
+    in payload: ChunkSeq[u8],
+    in role_keyids: ChunkSeq[u8],
+    threshold: u64,
+    in key_ids: ChunkSeq[u8],
+    in key_kinds: ChunkSeq[u64],
+    in key_flat: ChunkSeq[u8],
+    in key_lens: ChunkSeq[u64],
+    in sig_ids: ChunkSeq[u8],
+    in sig_flat: ChunkSeq[u8],
+    in sig_lens: ChunkSeq[u64]
+) -> u64 eff [Ffi[Crypto]] {
+    if threshold == 0 {
+        return QUORUM_INVALID_THRESHOLD;
+    }
+    let key_count = key_ids.len() >> KEYID_SHIFT;
+    let sig_count = sig_ids.len() >> KEYID_SHIFT;
+    let role_count = role_keyids.len() >> KEYID_SHIFT;
+    if (role_keyids.len() & KEYID_MASK) != 0
+        || (key_ids.len() & KEYID_MASK) != 0
+        || (sig_ids.len() & KEYID_MASK) != 0
+        || key_kinds.len() != key_count
+        || key_lens.len() != key_count
+        || sig_lens.len() != sig_count
+        || sum_lens(in key_lens, key_flat.len()) != key_flat.len()
+        || sum_lens(in sig_lens, sig_flat.len()) != sig_flat.len()
+    {
+        return QUORUM_BAD_INPUT;
+    }
+    let mut valid: u64 = 0;
+    let mut si: u64 = 0;
+    loop {
+        if si >= sig_count {
+            break;
+        }
+        // A keyid repeated among the signatures fails the whole role.
+        let mut prev: u64 = 0;
+        loop {
+            if prev >= si {
+                break;
+            }
+            if bytes_eq_at(
+                in sig_ids,
+                wrapping_mul(prev, KEYID_BYTES),
+                in sig_ids,
+                wrapping_mul(si, KEYID_BYTES),
+                KEYID_BYTES
+            ) {
+                return QUORUM_DUPLICATE_KEYID;
+            }
+            prev = wrapping_add(prev, 1);
+        }
+        let authorized = find_keyid(in role_keyids, role_count, in sig_ids, si) < role_count;
+        if authorized {
+            let ki = find_keyid(in key_ids, key_count, in sig_ids, si);
+            if ki < key_count {
+                let k_start = entry_offset(in key_lens, ki);
+                let k_end = wrapping_add(k_start, at_u64(in key_lens, ki));
+                let s_start = entry_offset(in sig_lens, si);
+                let s_end = wrapping_add(s_start, at_u64(in sig_lens, si));
+                if verify_with_key(
+                    at_u64(in key_kinds, ki),
+                    in key_flat[k_start..k_end],
+                    in payload.as_slice(),
+                    in sig_flat[s_start..s_end]
+                ) {
+                    valid = wrapping_add(valid, 1);
+                }
+            }
+        }
+        si = wrapping_add(si, 1);
+    }
+    if valid >= threshold {
+        return QUORUM_OK;
+    }
+    QUORUM_INSUFFICIENT
+}
+
 // ---------------------------------------------------------------------------
 // TUF role-name percent-encoding/decoding and checkpoint structural invariants.
 
@@ -1334,4 +1491,2251 @@ pub fn tuf_encode_checkpoint_json(
     push_cjson_string(inout buf, in checksum, 0, checksum.len());
     buf.push(BYTE_RBRACE);
     buf
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON (olpc-cjson): sorted keys, NFC-normalized string runs, only
+// the quote and backslash escaped, integers only.
+
+const CANON_OK: u64 = 0;
+const CANON_INVALID: u64 = 1;
+const CANON_FLOAT: u64 = 2;
+
+// serde_json's default recursion limit (128) rejects the 128th nested array
+// or object, so 127 levels are the most it accepts.
+const CANON_MAX_DEPTH: u64 = 127;
+// Marks a float inside a value; it is an error only if it reaches the output
+// (a float in a duplicate key's overridden value is dropped, as in serde_json).
+const CANON_FLOAT_MARK: u8 = 255;
+const ASCII_LIMIT: u8 = 128;
+const CANON_UNICODE_ESCAPE_DIGITS: u64 = 4;
+const HEX_SHIFT_BITS: u64 = 4;
+const HEX_ALPHA_OFFSET: u8 = 10;
+const SURROGATE_HIGH_MIN: u64 = 55296;
+const SURROGATE_HIGH_MAX: u64 = 56319;
+const SURROGATE_LOW_MIN: u64 = 56320;
+const SURROGATE_LOW_MAX: u64 = 57343;
+const SURROGATE_PAYLOAD_MASK: u64 = 1023;
+const SURROGATE_PAYLOAD_BITS: u64 = 10;
+const SUPPLEMENTARY_BASE: u64 = 65536;
+// A `\uXXXX` escape is six bytes.
+const ESCAPE_UNIT_BYTES: u64 = 6;
+const BYTE_BACKSPACE: u8 = 8;
+const BYTE_FORM_FEED: u8 = 12;
+const BYTE_PLUS_SIGN: u8 = 43;
+const BYTE_UPPER_E_CHAR: u8 = 69;
+const BYTE_LOWER_E_CHAR: u8 = 101;
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
+const U64_MAX_DIV_10: u64 = 1844674407370955161;
+const U64_MAX_LAST_DIGIT: u64 = 5;
+const DECIMAL_BASE: u64 = 10;
+// Significant digits kept to decide whether a float overflows f64, the
+// largest decimal exponent of a finite f64 (1.797...e308), and f64::MAX's
+// first 17 significant digits.
+const FLOAT_SIG_DIGITS: u64 = 17;
+const FLOAT_MAX_EXP: u64 = 308;
+const FLOAT_MAX_SIG: u64 = 17976931348623158;
+const FLOAT_EXP_CAP: u64 = 1099511627776;
+
+const CMP_LESS: u64 = 0;
+const CMP_EQUAL: u64 = 1;
+const CMP_GREATER: u64 = 2;
+
+fn canon_set_err(inout err: u64, code: u64) {
+    if err == CANON_OK {
+        err = code;
+    }
+}
+
+fn canon_skip_ws(in src: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = src.len();
+    let mut i = pos;
+    loop {
+        if i >= n {
+            return i;
+        }
+        let b = at_u8(in src, i);
+        if b != BYTE_SPACE && b != BYTE_TAB && b != BYTE_LF && b != BYTE_CR {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn canon_hex_value(b: u8) -> u64 {
+    if b >= BYTE_ZERO && b <= BYTE_NINE {
+        return widen_u64(wrapping_sub(b, BYTE_ZERO));
+    }
+    if b >= BYTE_LOWER_A && b <= BYTE_LOWER_F {
+        return widen_u64(wrapping_add(wrapping_sub(b, BYTE_LOWER_A), HEX_ALPHA_OFFSET));
+    }
+    if b >= BYTE_UPPER_A && b <= BYTE_UPPER_F {
+        return widen_u64(wrapping_add(wrapping_sub(b, BYTE_UPPER_A), HEX_ALPHA_OFFSET));
+    }
+    HEX_BAD
+}
+
+const HEX_BAD: u64 = 256;
+
+fn canon_push_char(inout buf_out: ChunkSeq[u8], b: u8) {
+    // olpc-cjson escapes only the quote and the backslash.
+    if b == BYTE_QUOTE || b == BYTE_BACKSLASH {
+        buf_out.push(BYTE_BACKSLASH);
+    }
+    buf_out.push(b);
+}
+
+// `pos` is at the opening quote. Appends the string's decoded UTF-8 bytes
+// (escapes resolved, as serde_json hands them to the serializer) to `raw`.
+// Raises `CANON_INVALID` for a bad escape, a control character, a lone
+// surrogate or invalid UTF-8.
+fn canon_decode_string(
+    in src: ChunkSeq[u8],
+    pos: u64,
+    inout raw: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let n = src.len();
+    let mut i = wrapping_add(pos, 1);
+    loop {
+        if i >= n {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        let b = at_u8(in src, i);
+        if b == BYTE_QUOTE {
+            return wrapping_add(i, 1);
+        }
+        if b < BYTE_SPACE {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        if b >= ASCII_LIMIT {
+            let d = decode_at(in src.as_slice(), i);
+            if code_point(d) >= INVALID_BASE {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+            let len = byte_len(d);
+            let mut k: u64 = 0;
+            loop {
+                if k >= len {
+                    break;
+                }
+                raw.push(at_u8(in src, wrapping_add(i, k)));
+                k = wrapping_add(k, 1);
+            }
+            i = wrapping_add(i, len);
+            continue;
+        }
+        if b != BYTE_BACKSLASH {
+            raw.push(b);
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        let e = at_u8(in src, wrapping_add(i, 1));
+        i = wrapping_add(i, 2);
+        if e == BYTE_QUOTE || e == BYTE_BACKSLASH || e == BYTE_SLASH {
+            raw.push(e);
+        } else if e == BYTE_LOWER_B {
+            raw.push(BYTE_BACKSPACE);
+        } else if e == BYTE_LOWER_F {
+            raw.push(BYTE_FORM_FEED);
+        } else if e == BYTE_LOWER_N {
+            raw.push(BYTE_LF);
+        } else if e == BYTE_LOWER_R {
+            raw.push(BYTE_CR);
+        } else if e == BYTE_LOWER_T {
+            raw.push(BYTE_TAB);
+        } else if e == BYTE_LOWER_U {
+            let mut code = canon_hex4(in src, i);
+            if code == HEX_BAD {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+            i = wrapping_add(i, CANON_UNICODE_ESCAPE_DIGITS);
+            if code >= SURROGATE_HIGH_MIN && code <= SURROGATE_LOW_MAX {
+                // A high surrogate must be followed by an escaped low one.
+                let paired = code <= SURROGATE_HIGH_MAX
+                    && at_u8(in src, i) == BYTE_BACKSLASH
+                    && at_u8(in src, wrapping_add(i, 1)) == BYTE_LOWER_U;
+                let low = if paired {
+                    canon_hex4(in src, wrapping_add(i, 2))
+                } else {
+                    HEX_BAD
+                };
+                if low < SURROGATE_LOW_MIN || low > SURROGATE_LOW_MAX {
+                    canon_set_err(inout err, CANON_INVALID);
+                    return i;
+                }
+                code = wrapping_add(
+                    SUPPLEMENTARY_BASE,
+                    ((code & SURROGATE_PAYLOAD_MASK) << SURROGATE_PAYLOAD_BITS)
+                        | (low & SURROGATE_PAYLOAD_MASK)
+                );
+                i = wrapping_add(i, ESCAPE_UNIT_BYTES);
+            }
+            encode_into(inout raw, code);
+        } else {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+    }
+}
+
+// The four hex digits at `at`, or `HEX_BAD`.
+fn canon_hex4(in src: ChunkSeq[u8], at: u64) -> u64 {
+    let mut code: u64 = 0;
+    let mut d: u64 = 0;
+    loop {
+        if d >= CANON_UNICODE_ESCAPE_DIGITS {
+            return code;
+        }
+        let h = canon_hex_value(at_u8(in src, wrapping_add(at, d)));
+        if h == HEX_BAD {
+            return HEX_BAD;
+        }
+        code = (code << HEX_SHIFT_BITS) | h;
+        d = wrapping_add(d, 1);
+    }
+}
+
+// Appends the NFC of `raw[from..to]`. ASCII outside the span between the
+// first and last non-ASCII character is copied as is: an ASCII character is
+// a starter that never composes backward, so only the ASCII character just
+// before the first non-ASCII one can combine with it.
+fn canon_flush_run(in raw: ChunkSeq[u8], from: u64, to: u64, inout buf_out: ChunkSeq[u8]) {
+    if to <= from {
+        return;
+    }
+    let mut first = to;
+    let mut last = from;
+    let mut i = from;
+    loop {
+        if i >= to {
+            break;
+        }
+        if at_u8(in raw, i) >= ASCII_LIMIT {
+            if first == to {
+                first = i;
+            }
+            last = i;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if first == to {
+        buf_out.extend(in raw[from..to]);
+        return;
+    }
+    let mut mid = first;
+    if first > from {
+        mid = wrapping_sub(first, 1);
+    }
+    let mid_end = wrapping_add(last, 1);
+    buf_out.extend(in raw[from..mid]);
+    nfc_into(in raw[mid..mid_end], inout buf_out);
+    buf_out.extend(in raw[mid_end..to]);
+}
+
+// Appends the quoted canonical form of the decoded string `raw`: runs of
+// ordinary characters are NFC-normalized, the quote and backslash are
+// backslash-escaped, other control characters are written raw (olpc-cjson).
+fn canon_emit_string(in raw: ChunkSeq[u8], inout buf_out: ChunkSeq[u8]) {
+    buf_out.push(BYTE_QUOTE);
+    let n = raw.len();
+    let mut run: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let b = at_u8(in raw, i);
+        if b == BYTE_QUOTE || b == BYTE_BACKSLASH || b < BYTE_SPACE {
+            canon_flush_run(in raw, run, i, inout buf_out);
+            if b == BYTE_QUOTE || b == BYTE_BACKSLASH {
+                buf_out.push(BYTE_BACKSLASH);
+            }
+            buf_out.push(b);
+            run = wrapping_add(i, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    canon_flush_run(in raw, run, n, inout buf_out);
+    buf_out.push(BYTE_QUOTE);
+}
+
+// If the string at `pos` is plain (ASCII, no escapes, no control characters)
+// returns the position of its closing quote, else 0.
+fn canon_plain_end(in src: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = src.len();
+    let mut i = wrapping_add(pos, 1);
+    loop {
+        if i >= n {
+            return 0;
+        }
+        let b = at_u8(in src, i);
+        if b == BYTE_QUOTE {
+            return i;
+        }
+        if b < BYTE_SPACE || b >= ASCII_LIMIT || b == BYTE_BACKSLASH {
+            return 0;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// `pos` is at the opening quote. Appends the quoted canonical string.
+fn canon_string(
+    in src: ChunkSeq[u8],
+    pos: u64,
+    inout buf_out: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let plain = canon_plain_end(in src, pos);
+    if plain != 0 {
+        buf_out.extend(in src[pos..wrapping_add(plain, 1)]);
+        return wrapping_add(plain, 1);
+    }
+    let mut raw: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let end = canon_decode_string(in src, pos, inout raw, inout err);
+    if err == CANON_INVALID {
+        return end;
+    }
+    canon_emit_string(in raw, inout buf_out);
+    end
+}
+
+fn canon_is_digit(b: u8) -> bool {
+    b >= BYTE_ZERO && b <= BYTE_NINE
+}
+
+// Appends a canonical number, or the float mark for a number serde_json
+// reads as a float. Returns the position after the number.
+fn canon_number(
+    in src: ChunkSeq[u8],
+    pos: u64,
+    inout buf_out: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let mut i = pos;
+    let negative = at_u8(in src, i) == BYTE_DASH;
+    if negative {
+        i = wrapping_add(i, 1);
+    }
+    let first = at_u8(in src, i);
+    if !canon_is_digit(first) {
+        canon_set_err(inout err, CANON_INVALID);
+        return i;
+    }
+    let mut magnitude: u64 = 0;
+    let mut overflow = false;
+    // Decimal exponent of the first significant digit is
+    // `exp_up - exp_down`; `sig` holds its first 17 significant digits.
+    let mut seen_nonzero = false;
+    let mut sig: u64 = 0;
+    let mut sig_count: u64 = 0;
+    let mut exp_up: u64 = 0;
+    let mut exp_down: u64 = 0;
+    if first == BYTE_ZERO {
+        i = wrapping_add(i, 1);
+    } else {
+        loop {
+            let d = at_u8(in src, i);
+            if !canon_is_digit(d) {
+                break;
+            }
+            let v = widen_u64(wrapping_sub(d, BYTE_ZERO));
+            if magnitude > U64_MAX_DIV_10
+                || (magnitude == U64_MAX_DIV_10 && v > U64_MAX_LAST_DIGIT)
+            {
+                overflow = true;
+            }
+            magnitude = wrapping_add(wrapping_mul(magnitude, DECIMAL_BASE), v);
+            if seen_nonzero {
+                exp_up = wrapping_add(exp_up, 1);
+            }
+            seen_nonzero = true;
+            if sig_count < FLOAT_SIG_DIGITS {
+                sig = wrapping_add(wrapping_mul(sig, DECIMAL_BASE), v);
+                sig_count = wrapping_add(sig_count, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    let mut is_float = false;
+    if at_u8(in src, i) == BYTE_DOT {
+        is_float = true;
+        i = wrapping_add(i, 1);
+        if !canon_is_digit(at_u8(in src, i)) {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        loop {
+            let d = at_u8(in src, i);
+            if !canon_is_digit(d) {
+                break;
+            }
+            let v = widen_u64(wrapping_sub(d, BYTE_ZERO));
+            if !seen_nonzero {
+                exp_down = wrapping_add(exp_down, 1);
+                if v != 0 {
+                    seen_nonzero = true;
+                }
+            }
+            if seen_nonzero && sig_count < FLOAT_SIG_DIGITS {
+                sig = wrapping_add(wrapping_mul(sig, DECIMAL_BASE), v);
+                sig_count = wrapping_add(sig_count, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    let mut exp_mag: u64 = 0;
+    let mut exp_negative = false;
+    let e = at_u8(in src, i);
+    if e == BYTE_LOWER_E_CHAR || e == BYTE_UPPER_E_CHAR {
+        is_float = true;
+        i = wrapping_add(i, 1);
+        let s = at_u8(in src, i);
+        if s == BYTE_PLUS_SIGN || s == BYTE_DASH {
+            exp_negative = s == BYTE_DASH;
+            i = wrapping_add(i, 1);
+        }
+        if !canon_is_digit(at_u8(in src, i)) {
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        loop {
+            let d = at_u8(in src, i);
+            if !canon_is_digit(d) {
+                break;
+            }
+            if exp_mag < FLOAT_EXP_CAP {
+                exp_mag = wrapping_add(
+                    wrapping_mul(exp_mag, DECIMAL_BASE),
+                    widen_u64(wrapping_sub(d, BYTE_ZERO))
+                );
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    if !is_float {
+        if overflow {
+            is_float = true;
+        }
+        if negative && (magnitude > I64_MIN_MAGNITUDE || magnitude == 0) {
+            is_float = true;
+        }
+    }
+    if is_float {
+        // serde_json refuses a float that rounds to infinity; the
+        // boundary case (the 17 leading digits equal f64::MAX's) is reported
+        // as a float rather than an overflow.
+        if seen_nonzero {
+            let mut up = exp_up;
+            let mut down = exp_down;
+            if exp_negative {
+                down = wrapping_add(down, exp_mag);
+            } else {
+                up = wrapping_add(up, exp_mag);
+            }
+            let mut padded = sig;
+            let mut pc = sig_count;
+            loop {
+                if pc >= FLOAT_SIG_DIGITS {
+                    break;
+                }
+                padded = wrapping_mul(padded, DECIMAL_BASE);
+                pc = wrapping_add(pc, 1);
+            }
+            let floor_exp = wrapping_add(down, FLOAT_MAX_EXP);
+            if up > floor_exp || (up == floor_exp && padded > FLOAT_MAX_SIG) {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+        }
+        buf_out.push(CANON_FLOAT_MARK);
+    } else {
+        let mut k = pos;
+        loop {
+            if k >= i {
+                break;
+            }
+            buf_out.push(at_u8(in src, k));
+            k = wrapping_add(k, 1);
+        }
+    }
+    i
+}
+
+fn canon_literal(
+    in src: ChunkSeq[u8],
+    pos: u64,
+    in word: Str,
+    inout buf_out: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let len = word.len();
+    let mut k: u64 = 0;
+    loop {
+        if k >= len {
+            break;
+        }
+        if at_u8(in src, wrapping_add(pos, k)) != str_byte(in word, k) {
+            canon_set_err(inout err, CANON_INVALID);
+            return pos;
+        }
+        buf_out.push(str_byte(in word, k));
+        k = wrapping_add(k, 1);
+    }
+    wrapping_add(pos, len)
+}
+
+// Lexicographic comparison of `blob[a0..a1]` and `blob[b0..b1]`.
+fn canon_cmp(in blob: ChunkSeq[u8], a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let la = wrapping_sub(a1, a0);
+    let lb = wrapping_sub(b1, b0);
+    let common = if la < lb { la } else { lb };
+    let mut k: u64 = 0;
+    loop {
+        if k >= common {
+            break;
+        }
+        let x = at_u8(in blob, wrapping_add(a0, k));
+        let y = at_u8(in blob, wrapping_add(b0, k));
+        if x < y {
+            return CMP_LESS;
+        }
+        if x > y {
+            return CMP_GREATER;
+        }
+        k = wrapping_add(k, 1);
+    }
+    if la < lb {
+        return CMP_LESS;
+    }
+    if la > lb {
+        return CMP_GREATER;
+    }
+    CMP_EQUAL
+}
+
+// Entry `e` of `spans` is (encoded key start, end, decoded key start, end,
+// value start, end).
+const SPAN_WORDS: u64 = 6;
+const SPAN_RAW_KEY: u64 = 2;
+const SPAN_VALUE: u64 = 4;
+
+// Compares the decoded keys of two entries, as serde_json's map orders them.
+fn canon_raw_key_cmp(in blob: ChunkSeq[u8], in spans: ChunkSeq[u64], x: u64, y: u64) -> u64 {
+    let xo = wrapping_add(wrapping_mul(x, SPAN_WORDS), SPAN_RAW_KEY);
+    let yo = wrapping_add(wrapping_mul(y, SPAN_WORDS), SPAN_RAW_KEY);
+    canon_cmp(
+        in blob,
+        at_u64(in spans, xo),
+        at_u64(in spans, wrapping_add(xo, 1)),
+        at_u64(in spans, yo),
+        at_u64(in spans, wrapping_add(yo, 1))
+    )
+}
+
+fn canon_key_cmp(in blob: ChunkSeq[u8], in spans: ChunkSeq[u64], x: u64, y: u64) -> u64 {
+    let xo = wrapping_mul(x, SPAN_WORDS);
+    let yo = wrapping_mul(y, SPAN_WORDS);
+    canon_cmp(
+        in blob,
+        at_u64(in spans, xo),
+        at_u64(in spans, wrapping_add(xo, 1)),
+        at_u64(in spans, yo),
+        at_u64(in spans, wrapping_add(yo, 1))
+    )
+}
+
+// Appends the canonical form of the value at `pos` and returns the position
+// after it.
+fn canon_value(
+    in src: ChunkSeq[u8],
+    pos0: u64,
+    depth: u64,
+    inout buf_out: ChunkSeq[u8],
+    inout err: u64
+) -> u64 {
+    let pos = canon_skip_ws(in src, pos0);
+    if pos >= src.len() {
+        canon_set_err(inout err, CANON_INVALID);
+        return pos;
+    }
+    let b = at_u8(in src, pos);
+    if b == BYTE_QUOTE {
+        return canon_string(in src, pos, inout buf_out, inout err);
+    }
+    if b == BYTE_DASH || canon_is_digit(b) {
+        return canon_number(in src, pos, inout buf_out, inout err);
+    }
+    if b == BYTE_LOWER_T {
+        return canon_literal(in src, pos, "true", inout buf_out, inout err);
+    }
+    if b == BYTE_LOWER_F {
+        return canon_literal(in src, pos, "false", inout buf_out, inout err);
+    }
+    if b == BYTE_LOWER_N {
+        return canon_literal(in src, pos, "null", inout buf_out, inout err);
+    }
+    if b == BYTE_LBRACKET {
+        if depth >= CANON_MAX_DEPTH {
+            canon_set_err(inout err, CANON_INVALID);
+            return pos;
+        }
+        buf_out.push(BYTE_LBRACKET);
+        let mut i = canon_skip_ws(in src, wrapping_add(pos, 1));
+        if at_u8(in src, i) == BYTE_RBRACKET {
+            buf_out.push(BYTE_RBRACKET);
+            return wrapping_add(i, 1);
+        }
+        loop {
+            i = canon_value(in src, i, wrapping_add(depth, 1), inout buf_out, inout err);
+            if err == CANON_INVALID {
+                return i;
+            }
+            i = canon_skip_ws(in src, i);
+            let c = at_u8(in src, i);
+            i = wrapping_add(i, 1);
+            if c == BYTE_COMMA {
+                buf_out.push(BYTE_COMMA);
+                continue;
+            }
+            if c == BYTE_RBRACKET {
+                buf_out.push(BYTE_RBRACKET);
+                return i;
+            }
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+    }
+    if b == BYTE_LBRACE {
+        if depth >= CANON_MAX_DEPTH {
+            canon_set_err(inout err, CANON_INVALID);
+            return pos;
+        }
+        let mut blob: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut i = canon_skip_ws(in src, wrapping_add(pos, 1));
+        if at_u8(in src, i) == BYTE_RBRACE {
+            buf_out.push(BYTE_LBRACE);
+            buf_out.push(BYTE_RBRACE);
+            return wrapping_add(i, 1);
+        }
+        loop {
+            i = canon_skip_ws(in src, i);
+            if at_u8(in src, i) != BYTE_QUOTE {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+            let k0 = blob.len();
+            let mut r0 = k0;
+            let mut r1 = k0;
+            let plain = canon_plain_end(in src, i);
+            if plain != 0 {
+                // A plain key is its own encoded and decoded form.
+                blob.extend(in src[i..wrapping_add(plain, 1)]);
+                r0 = wrapping_add(k0, 1);
+                r1 = wrapping_sub(blob.len(), 1);
+                i = wrapping_add(plain, 1);
+            } else {
+                let mut raw_key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                i = canon_decode_string(in src, i, inout raw_key, inout err);
+                if err == CANON_INVALID {
+                    return i;
+                }
+                canon_emit_string(in raw_key, inout blob);
+                r0 = blob.len();
+                blob.extend(in raw_key.as_slice());
+                r1 = blob.len();
+            }
+            let k1 = if plain != 0 { wrapping_add(r1, 1) } else { r0 };
+            i = canon_skip_ws(in src, i);
+            if at_u8(in src, i) != BYTE_COLON {
+                canon_set_err(inout err, CANON_INVALID);
+                return i;
+            }
+            i = wrapping_add(i, 1);
+            let v0 = blob.len();
+            i = canon_value(in src, i, wrapping_add(depth, 1), inout blob, inout err);
+            if err == CANON_INVALID {
+                return i;
+            }
+            let v1 = blob.len();
+            spans.push(k0);
+            spans.push(k1);
+            spans.push(r0);
+            spans.push(r1);
+            spans.push(v0);
+            spans.push(v1);
+            i = canon_skip_ws(in src, i);
+            let c = at_u8(in src, i);
+            i = wrapping_add(i, 1);
+            if c == BYTE_COMMA {
+                continue;
+            }
+            if c == BYTE_RBRACE {
+                break;
+            }
+            canon_set_err(inout err, CANON_INVALID);
+            return i;
+        }
+        // Stable insertion sort of entry indices by encoded key.
+        let count = spans.len() / SPAN_WORDS;
+        let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut x: u64 = 0;
+        loop {
+            if x >= count {
+                break;
+            }
+            order.push(x);
+            let mut j = x;
+            loop {
+                if j == 0 {
+                    break;
+                }
+                let prev = at_u64(in order, wrapping_sub(j, 1));
+                let cur = at_u64(in order, j);
+                if canon_key_cmp(in blob, in spans, prev, cur) != CMP_GREATER {
+                    break;
+                }
+                put_u64(inout order, wrapping_sub(j, 1), cur);
+                put_u64(inout order, j, prev);
+                j = wrapping_sub(j, 1);
+            }
+            x = wrapping_add(x, 1);
+        }
+        buf_out.push(BYTE_LBRACE);
+        let mut first = true;
+        let mut r: u64 = 0;
+        loop {
+            if r >= count {
+                break;
+            }
+            // Entries whose encoded keys are equal collapse to one: the one
+            // with the greatest decoded key, the later one on a tie (as
+            // serde_json's sorted map is walked by olpc-cjson's key map).
+            let mut best = at_u64(in order, r);
+            let mut s2 = wrapping_add(r, 1);
+            loop {
+                if s2 >= count {
+                    break;
+                }
+                let cand = at_u64(in order, s2);
+                if canon_key_cmp(in blob, in spans, best, cand) != CMP_EQUAL {
+                    break;
+                }
+                if canon_raw_key_cmp(in blob, in spans, best, cand) != CMP_GREATER {
+                    best = cand;
+                }
+                s2 = wrapping_add(s2, 1);
+            }
+            r = s2;
+            if !first {
+                buf_out.push(BYTE_COMMA);
+            }
+            first = false;
+            let o = wrapping_mul(best, SPAN_WORDS);
+            let mut k = at_u64(in spans, o);
+            let k_end = at_u64(in spans, wrapping_add(o, 1));
+            loop {
+                if k >= k_end {
+                    break;
+                }
+                buf_out.push(at_u8(in blob, k));
+                k = wrapping_add(k, 1);
+            }
+            buf_out.push(BYTE_COLON);
+            let mut v = at_u64(in spans, wrapping_add(o, SPAN_VALUE));
+            let v_end = at_u64(in spans, wrapping_add(o, wrapping_add(SPAN_VALUE, 1)));
+            loop {
+                if v >= v_end {
+                    break;
+                }
+                buf_out.push(at_u8(in blob, v));
+                v = wrapping_add(v, 1);
+            }
+        }
+        buf_out.push(BYTE_RBRACE);
+        return i;
+    }
+    canon_set_err(inout err, CANON_INVALID);
+    pos
+}
+
+pub fn tuf_canonical_json(in input: ChunkSeq[u8], inout r#out: ChunkSeq[u8]) -> u64 {
+    let mut err: u64 = CANON_OK;
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let end = canon_value(in input, 0, 0, inout buf, inout err);
+    if err == CANON_INVALID {
+        return CANON_INVALID;
+    }
+    let tail = canon_skip_ws(in input, end);
+    if tail != input.len() {
+        return CANON_INVALID;
+    }
+    if err != CANON_OK {
+        return err;
+    }
+    let n = buf.len();
+    let mut k: u64 = 0;
+    loop {
+        if k >= n {
+            break;
+        }
+        if at_u8(in buf, k) == CANON_FLOAT_MARK {
+            return CANON_FLOAT;
+        }
+        k = wrapping_add(k, 1);
+    }
+    k = 0;
+    loop {
+        if k >= n {
+            break;
+        }
+        r#out.push(at_u8(in buf, k));
+        k = wrapping_add(k, 1);
+    }
+    CANON_OK
+}
+
+// ---------------------------------------------------------------------------
+// Key decoding: a `keys` entry of root or delegation metadata to its typed
+// verification key and key id, as `tough::schema::key::Key` and `Key::key_id`.
+// The key id is the SHA-256 of the key's canonical JSON; the public key is
+// read from the canonical form (sorted keys, no whitespace), where a member
+// is found by a plain scan. Known gap: U+212A (KELVIN SIGN) inside `public`
+// is NFC-normalized to `K` before the field is read, which `serde_json` does
+// not do; PEM header lines (a blank line inside the PEM body) are refused
+// where `pem` would parse them.
+
+const KEY_DECODE_INVALID: u64 = 0;
+const KD_NONE: u64 = 18446744073709551615;
+const KD_KEYID_BYTES: u64 = 32;
+const KD_ALG_RSA: u64 = 1;
+const KD_ALG_EC: u64 = 2;
+
+const BYTE_EQUALS: u8 = 61;
+const BYTE_UPPER_B: u8 = 66;
+
+const DER_TAG_SEQUENCE: u8 = 48;
+const DER_TAG_OID: u8 = 6;
+const DER_TAG_NULL: u8 = 5;
+const DER_TAG_BIT_STRING: u8 = 3;
+const DER_LONG_LEN_1: u8 = 129;
+const DER_LONG_LEN_2: u8 = 130;
+const DER_LONG_FORM_BIT: u8 = 128;
+const DER_MIN_LONG_1: u64 = 128;
+const DER_MIN_LONG_2: u64 = 256;
+const DER_BYTE_BITS: u64 = 8;
+
+const B64_GROUP_CHARS: u64 = 4;
+const B64_GROUP_BYTES: u64 = 3;
+const B64_BAD: u64 = 64;
+const B64_INDEX_62: u64 = 62;
+const B64_INDEX_63: u64 = 63;
+const B64_LOWER_BASE: u64 = 26;
+const B64_DIGIT_BASE: u64 = 52;
+const B64_BITS: u64 = 6;
+const B64_MAX_PAD: u64 = 2;
+const B64_PAD2_LOW_BITS: u64 = 15;
+const B64_PAD1_LOW_BITS: u64 = 3;
+const BYTE_MASK: u64 = 255;
+const BYTE_SHIFT: u64 = 8;
+
+// Unicode White_Space beyond ASCII, as `char::is_whitespace`.
+const WS_NEL: u64 = 133;
+const WS_NBSP: u64 = 160;
+const WS_OGHAM: u64 = 5760;
+const WS_EN_QUAD: u64 = 8192;
+const WS_HAIR: u64 = 8202;
+const WS_LINE_SEP: u64 = 8232;
+const WS_PARA_SEP: u64 = 8233;
+const WS_NNBSP: u64 = 8239;
+const WS_MMSP: u64 = 8287;
+const WS_IDEOGRAPHIC: u64 = 12288;
+const BYTE_VT: u8 = 11;
+const BYTE_FF: u8 = 12;
+
+fn kd_skip_string(in c: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = c.len();
+    let mut i = wrapping_add(pos, 1);
+    loop {
+        if i >= n {
+            return n;
+        }
+        let b = at_u8(in c, i);
+        if b == BYTE_BACKSLASH {
+            i = wrapping_add(i, 2);
+            continue;
+        }
+        if b == BYTE_QUOTE {
+            return wrapping_add(i, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The end of the canonical value at `pos`.
+fn kd_skip_value(in c: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = c.len();
+    let first = at_u8(in c, pos);
+    if first == BYTE_QUOTE {
+        return kd_skip_string(in c, pos);
+    }
+    let mut i = pos;
+    if first == BYTE_LBRACE || first == BYTE_LBRACKET {
+        let mut depth: u64 = 0;
+        loop {
+            if i >= n {
+                return n;
+            }
+            let b = at_u8(in c, i);
+            if b == BYTE_QUOTE {
+                i = kd_skip_string(in c, i);
+                continue;
+            }
+            if b == BYTE_LBRACE || b == BYTE_LBRACKET {
+                depth = wrapping_add(depth, 1);
+            }
+            if b == BYTE_RBRACE || b == BYTE_RBRACKET {
+                depth = wrapping_sub(depth, 1);
+                i = wrapping_add(i, 1);
+                if depth == 0 {
+                    return i;
+                }
+                continue;
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+    loop {
+        if i >= n {
+            return n;
+        }
+        let b = at_u8(in c, i);
+        if b == BYTE_COMMA || b == BYTE_RBRACE || b == BYTE_RBRACKET {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn kd_lit_eq(in c: ChunkSeq[u8], from: u64, to: u64, in lit: Str) -> bool {
+    if to < from || wrapping_sub(to, from) != lit.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= lit.len() {
+            return true;
+        }
+        if at_u8(in c, wrapping_add(from, i)) != str_byte(in lit, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// The position of member `name`'s value in the canonical object at `obj`,
+// or `KD_NONE`.
+fn kd_member(in c: ChunkSeq[u8], obj: u64, in name: Str) -> u64 {
+    if at_u8(in c, obj) != BYTE_LBRACE {
+        return KD_NONE;
+    }
+    let n = c.len();
+    let mut i = wrapping_add(obj, 1);
+    loop {
+        if i >= n || at_u8(in c, i) != BYTE_QUOTE {
+            return KD_NONE;
+        }
+        let key_end = kd_skip_string(in c, i);
+        let hit = kd_lit_eq(in c, wrapping_add(i, 1), wrapping_sub(key_end, 1), in name);
+        let value = wrapping_add(key_end, 1);
+        if hit {
+            return value;
+        }
+        i = kd_skip_value(in c, value);
+        if at_u8(in c, i) != BYTE_COMMA {
+            return KD_NONE;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Whether the canonical string at `pos` equals `lit` (escape-free).
+fn kd_string_is(in c: ChunkSeq[u8], pos: u64, in lit: Str) -> bool {
+    if pos == KD_NONE || at_u8(in c, pos) != BYTE_QUOTE {
+        return false;
+    }
+    let end = kd_skip_string(in c, pos);
+    kd_lit_eq(in c, wrapping_add(pos, 1), wrapping_sub(end, 1), in lit)
+}
+
+// Appends the decoded text of the canonical string at `pos`.
+fn kd_unescape(in c: ChunkSeq[u8], pos: u64, inout text: ChunkSeq[u8]) {
+    let end = wrapping_sub(kd_skip_string(in c, pos), 1);
+    let mut i = wrapping_add(pos, 1);
+    loop {
+        if i >= end {
+            return;
+        }
+        let b = at_u8(in c, i);
+        if b == BYTE_BACKSLASH {
+            i = wrapping_add(i, 1);
+        }
+        text.push(at_u8(in c, i));
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn kd_hex_decode(in text: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> bool {
+    let n = text.len();
+    if (n & 1) != 0 {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            return true;
+        }
+        let hi = canon_hex_value(at_u8(in text, i));
+        let lo = canon_hex_value(at_u8(in text, wrapping_add(i, 1)));
+        if hi == HEX_BAD || lo == HEX_BAD {
+            return false;
+        }
+        public.push(wrapping_u8((hi << HEX_SHIFT_BITS) | lo));
+        i = wrapping_add(i, 2);
+    }
+}
+
+// `pem`'s `read_until`, quirks included: a mismatch restarts the marker
+// without re-testing the current byte. The index after the marker, or
+// `KD_NONE`.
+fn kd_read_until(in s: ChunkSeq[u8], from: u64, in marker: Str) -> u64 {
+    let n = s.len();
+    let m = marker.len();
+    let mut index = from;
+    let mut found: u64 = 0;
+    loop {
+        if wrapping_sub(n, index) < wrapping_sub(m, found) {
+            return KD_NONE;
+        }
+        if at_u8(in s, index) == str_byte(in marker, found) {
+            found = wrapping_add(found, 1);
+        } else {
+            found = 0;
+        }
+        index = wrapping_add(index, 1);
+        if found == m {
+            return index;
+        }
+    }
+}
+
+fn kd_skip_ascii_ws(in s: ChunkSeq[u8], from: u64) -> u64 {
+    let mut i = from;
+    loop {
+        let b = at_u8(in s, i);
+        if i >= s.len() || (b != BYTE_SPACE && b != BYTE_TAB && b != BYTE_LF && b != BYTE_CR) {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn kd_b64_value(b: u8) -> u64 {
+    if b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z {
+        return widen_u64(wrapping_sub(b, BYTE_UPPER_A));
+    }
+    if b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z {
+        return wrapping_add(B64_LOWER_BASE, widen_u64(wrapping_sub(b, BYTE_LOWER_A)));
+    }
+    if b >= BYTE_ZERO && b <= BYTE_NINE {
+        return wrapping_add(B64_DIGIT_BASE, widen_u64(wrapping_sub(b, BYTE_ZERO)));
+    }
+    if b == BYTE_PLUS {
+        return B64_INDEX_62;
+    }
+    if b == BYTE_SLASH {
+        return B64_INDEX_63;
+    }
+    B64_BAD
+}
+
+fn kd_is_unicode_ws(cp: u64) -> bool {
+    cp == WS_NEL
+        || cp == WS_NBSP
+        || cp == WS_OGHAM
+        || (cp >= WS_EN_QUAD && cp <= WS_HAIR)
+        || cp == WS_LINE_SEP
+        || cp == WS_PARA_SEP
+        || cp == WS_NNBSP
+        || cp == WS_MMSP
+        || cp == WS_IDEOGRAPHIC
+}
+
+// Base64 (standard alphabet, canonical padding and trailing bits) of
+// `s[from..to]` with Unicode whitespace dropped, as `pem::decode_data`.
+fn kd_base64_decode(in s: ChunkSeq[u8], from: u64, to: u64, inout der: ChunkSeq[u8]) -> bool {
+    let mut vals: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut pads: u64 = 0;
+    let mut i = from;
+    loop {
+        if i >= to {
+            break;
+        }
+        let b = at_u8(in s, i);
+        if b >= ASCII_LIMIT {
+            let d = decode_at(in s.as_slice(), i);
+            if code_point(d) >= INVALID_BASE {
+                return false;
+            }
+            if !kd_is_unicode_ws(code_point(d)) {
+                return false;
+            }
+            i = wrapping_add(i, byte_len(d));
+            continue;
+        }
+        if b == BYTE_SPACE
+            || b == BYTE_TAB
+            || b == BYTE_LF
+            || b == BYTE_CR
+            || b == BYTE_VT
+            || b == BYTE_FF
+        {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        i = wrapping_add(i, 1);
+        if b == BYTE_EQUALS {
+            pads = wrapping_add(pads, 1);
+            continue;
+        }
+        if pads != 0 {
+            return false;
+        }
+        let v = kd_b64_value(b);
+        if v == B64_BAD {
+            return false;
+        }
+        vals.push(wrapping_u8(v));
+    }
+    if pads > B64_MAX_PAD || (wrapping_add(vals.len(), pads) % B64_GROUP_CHARS) != 0 {
+        return false;
+    }
+    let n = vals.len();
+    let mut k: u64 = 0;
+    loop {
+        if k >= n {
+            return true;
+        }
+        let left = wrapping_sub(n, k);
+        let a = widen_u64(at_u8(in vals, k));
+        let b = widen_u64(at_u8(in vals, wrapping_add(k, 1)));
+        if left == 2 {
+            if (b & B64_PAD2_LOW_BITS) != 0 {
+                return false;
+            }
+            der.push(wrapping_u8((a << 2) | (b >> 4)));
+            return true;
+        }
+        let c = widen_u64(at_u8(in vals, wrapping_add(k, 2)));
+        if left == B64_GROUP_BYTES {
+            if (c & B64_PAD1_LOW_BITS) != 0 {
+                return false;
+            }
+            der.push(wrapping_u8((a << 2) | (b >> 4)));
+            der.push(wrapping_u8((b << 4) | (c >> 2)));
+            return true;
+        }
+        let d = widen_u64(at_u8(in vals, wrapping_add(k, 3)));
+        der.push(wrapping_u8((a << 2) | (b >> 4)));
+        der.push(wrapping_u8((b << 4) | (c >> 2)));
+        der.push(wrapping_u8((c << 6) | d));
+        k = wrapping_add(k, B64_GROUP_CHARS);
+    }
+}
+
+// The first PEM block of `text` as `pem::parse` reads it: decoded contents
+// into `der`.
+fn kd_pem_der(in text: ChunkSeq[u8], inout der: ChunkSeq[u8]) -> bool {
+    let after_begin = kd_read_until(in text, 0, in "-----BEGIN ");
+    if after_begin == KD_NONE {
+        return false;
+    }
+    let after_tag = kd_read_until(in text, after_begin, in "-----");
+    if after_tag == KD_NONE {
+        return false;
+    }
+    let tag_end = wrapping_sub(after_tag, 5);
+    let payload_from = kd_skip_ascii_ws(in text, after_tag);
+    let after_payload = kd_read_until(in text, payload_from, in "-----END ");
+    if after_payload == KD_NONE {
+        return false;
+    }
+    let payload_to = wrapping_sub(after_payload, 9);
+    let after_end_tag = kd_read_until(in text, after_payload, in "-----");
+    if after_end_tag == KD_NONE {
+        return false;
+    }
+    let end_from = after_payload;
+    let end_to = wrapping_sub(after_end_tag, 5);
+    if tag_end == after_begin || end_to == end_from {
+        return false;
+    }
+    if wrapping_sub(tag_end, after_begin) != wrapping_sub(end_to, end_from)
+        || !bytes_eq_at(in text, after_begin, in text, end_from, wrapping_sub(tag_end, after_begin))
+    {
+        return false;
+    }
+    // A header block would make `pem` read headers; none is accepted here.
+    let blank_lf = kd_read_until(in text, payload_from, in "\n\n");
+    if blank_lf != KD_NONE && blank_lf <= payload_to {
+        return false;
+    }
+    let blank_crlf = kd_read_until(in text, payload_from, in "\r\n\r\n");
+    if blank_crlf != KD_NONE && blank_crlf <= payload_to {
+        return false;
+    }
+    kd_base64_decode(in text, payload_from, payload_to, inout der)
+}
+
+// The end of the DER element with `tag` at `pos` (bounded by `limit`), its
+// value in `[vs, ve)`; `KD_NONE` when absent or not minimally encoded.
+fn kd_tlv(
+    in der: ChunkSeq[u8],
+    pos: u64,
+    limit: u64,
+    tag: u8,
+    inout vs: u64,
+    inout ve: u64
+) -> u64 {
+    if wrapping_add(pos, 1) >= limit || at_u8(in der, pos) != tag {
+        return KD_NONE;
+    }
+    let l0 = at_u8(in der, wrapping_add(pos, 1));
+    let mut header: u64 = 2;
+    let mut len: u64 = 0;
+    if (l0 & DER_LONG_FORM_BIT) == 0 {
+        len = widen_u64(l0);
+    } else if l0 == DER_LONG_LEN_1 {
+        if wrapping_add(pos, 2) >= limit {
+            return KD_NONE;
+        }
+        len = widen_u64(at_u8(in der, wrapping_add(pos, 2)));
+        if len < DER_MIN_LONG_1 {
+            return KD_NONE;
+        }
+        header = 3;
+    } else if l0 == DER_LONG_LEN_2 {
+        if wrapping_add(pos, 3) >= limit {
+            return KD_NONE;
+        }
+        len = (widen_u64(at_u8(in der, wrapping_add(pos, 2))) << DER_BYTE_BITS)
+            | widen_u64(at_u8(in der, wrapping_add(pos, 3)));
+        if len < DER_MIN_LONG_2 {
+            return KD_NONE;
+        }
+        header = 4;
+    } else {
+        return KD_NONE;
+    }
+    let start = wrapping_add(pos, header);
+    if start > limit || len > wrapping_sub(limit, start) {
+        return KD_NONE;
+    }
+    vs = start;
+    ve = wrapping_add(start, len);
+    ve
+}
+
+fn kd_oid_rsa() -> ChunkSeq[u8] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    v.push(42);
+    v.push(134);
+    v.push(72);
+    v.push(134);
+    v.push(247);
+    v.push(13);
+    v.push(1);
+    v.push(1);
+    v.push(1);
+    v
+}
+
+fn kd_oid_ec_public_key() -> ChunkSeq[u8] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    v.push(42);
+    v.push(134);
+    v.push(72);
+    v.push(206);
+    v.push(61);
+    v.push(2);
+    v.push(1);
+    v
+}
+
+fn kd_oid_secp256r1() -> ChunkSeq[u8] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    v.push(42);
+    v.push(134);
+    v.push(72);
+    v.push(206);
+    v.push(61);
+    v.push(3);
+    v.push(1);
+    v.push(7);
+    v
+}
+
+fn kd_span_eq(in der: ChunkSeq[u8], from: u64, to: u64, in oid: ChunkSeq[u8]) -> bool {
+    wrapping_sub(to, from) == oid.len() && bytes_eq_at(in der, from, in oid, 0, oid.len())
+}
+
+// The BIT STRING key of a SubjectPublicKeyInfo whose algorithm is RSA
+// (`NULL` parameters) or id-ecPublicKey over secp256r1, as `tough`'s `spki`.
+fn kd_spki(in der: ChunkSeq[u8], alg: u64, inout public: ChunkSeq[u8]) -> bool {
+    let n = der.len();
+    let mut body_s: u64 = 0;
+    let mut body_e: u64 = 0;
+    if kd_tlv(in der, 0, n, DER_TAG_SEQUENCE, inout body_s, inout body_e) != n {
+        return false;
+    }
+    let mut id_s: u64 = 0;
+    let mut id_e: u64 = 0;
+    let after_id = kd_tlv(in der, body_s, body_e, DER_TAG_SEQUENCE, inout id_s, inout id_e);
+    if after_id == KD_NONE {
+        return false;
+    }
+    let mut oid_s: u64 = 0;
+    let mut oid_e: u64 = 0;
+    let after_oid = kd_tlv(in der, id_s, id_e, DER_TAG_OID, inout oid_s, inout oid_e);
+    if after_oid == KD_NONE {
+        return false;
+    }
+    let mut param_s: u64 = 0;
+    let mut param_e: u64 = 0;
+    let mut after_param: u64 = KD_NONE;
+    if alg == KD_ALG_EC {
+        if !kd_span_eq(in der, oid_s, oid_e, in kd_oid_ec_public_key()) {
+            return false;
+        }
+        after_param = kd_tlv(in der, after_oid, id_e, DER_TAG_OID, inout param_s, inout param_e);
+        if !kd_span_eq(in der, param_s, param_e, in kd_oid_secp256r1()) {
+            return false;
+        }
+    } else {
+        if !kd_span_eq(in der, oid_s, oid_e, in kd_oid_rsa()) {
+            return false;
+        }
+        after_param = kd_tlv(in der, after_oid, id_e, DER_TAG_NULL, inout param_s, inout param_e);
+    }
+    if after_param != id_e {
+        return false;
+    }
+    let mut bit_s: u64 = 0;
+    let mut bit_e: u64 = 0;
+    if kd_tlv(in der, after_id, body_e, DER_TAG_BIT_STRING, inout bit_s, inout bit_e) != body_e {
+        return false;
+    }
+    if bit_e <= bit_s || at_u8(in der, bit_s) != 0 {
+        return false;
+    }
+    let mut i = wrapping_add(bit_s, 1);
+    loop {
+        if i >= bit_e {
+            return true;
+        }
+        public.push(at_u8(in der, i));
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn kd_starts_with_pem(in text: ChunkSeq[u8]) -> bool {
+    kd_lit_eq(in text, 0, wrapping_add(0, 11), in "-----BEGIN ")
+}
+
+fn kd_pem_key(in text: ChunkSeq[u8], alg: u64, inout public: ChunkSeq[u8]) -> bool {
+    let mut der: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !kd_pem_der(in text, inout der) {
+        return false;
+    }
+    kd_spki(in der, alg, inout public)
+}
+
+// The key kind of the canonical key object, its public key bytes in
+// `public`; `KEY_DECODE_INVALID` when `tough` would not parse it.
+fn kd_classify(in c: ChunkSeq[u8], inout public: ChunkSeq[u8]) -> u64 {
+    let keytype = kd_member(in c, 0, in "keytype");
+    let scheme = kd_member(in c, 0, in "scheme");
+    let keyval = kd_member(in c, 0, in "keyval");
+    if keytype == KD_NONE || scheme == KD_NONE || keyval == KD_NONE {
+        return KEY_DECODE_INVALID;
+    }
+    let public_at = kd_member(in c, keyval, in "public");
+    if public_at == KD_NONE || at_u8(in c, public_at) != BYTE_QUOTE {
+        return KEY_DECODE_INVALID;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kd_unescape(in c, public_at, inout text);
+    if kd_string_is(in c, keytype, in "ed25519") {
+        if !kd_string_is(in c, scheme, in "ed25519") || !kd_hex_decode(in text, inout public) {
+            return KEY_DECODE_INVALID;
+        }
+        return KEY_KIND_ED25519;
+    }
+    if kd_string_is(in c, keytype, in "ecdsa")
+        || kd_string_is(in c, keytype, in "ecdsa-sha2-nistp256")
+    {
+        if !kd_string_is(in c, scheme, in "ecdsa-sha2-nistp256") {
+            return KEY_DECODE_INVALID;
+        }
+        let ok = if kd_starts_with_pem(in text) {
+            kd_pem_key(in text, KD_ALG_EC, inout public)
+        } else {
+            kd_hex_decode(in text, inout public)
+        };
+        if !ok {
+            return KEY_DECODE_INVALID;
+        }
+        return KEY_KIND_ECDSA_P256;
+    }
+    if kd_string_is(in c, keytype, in "rsa") {
+        if !kd_string_is(in c, scheme, in "rsassa-pss-sha256")
+            || !kd_pem_key(in text, KD_ALG_RSA, inout public)
+        {
+            return KEY_DECODE_INVALID;
+        }
+        return KEY_KIND_RSA_PSS_SHA256;
+    }
+    KEY_DECODE_INVALID
+}
+
+// The first value position of member `name` in the raw JSON object at `obj`
+// (whitespace allowed, keys decoded), with the number of members of that
+// name in `count`. `serde` refuses a repeated field of a typed struct, where
+// the canonical form keeps one.
+fn kd_raw_member(in src: ChunkSeq[u8], obj: u64, in name: Str, inout count: u64) -> u64 {
+    count = 0;
+    if at_u8(in src, obj) != BYTE_LBRACE {
+        return KD_NONE;
+    }
+    let mut first = KD_NONE;
+    let mut i = canon_skip_ws(in src, wrapping_add(obj, 1));
+    if at_u8(in src, i) == BYTE_RBRACE {
+        return KD_NONE;
+    }
+    loop {
+        let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut err: u64 = CANON_OK;
+        let key_end = canon_decode_string(in src, i, inout key, inout err);
+        let value = canon_skip_ws(in src, wrapping_add(canon_skip_ws(in src, key_end), 1));
+        if kd_lit_eq(in key, 0, key.len(), in name) {
+            count = wrapping_add(count, 1);
+            if first == KD_NONE {
+                first = value;
+            }
+        }
+        i = canon_skip_ws(in src, kd_skip_value(in src, value));
+        if at_u8(in src, i) != BYTE_COMMA {
+            return first;
+        }
+        i = canon_skip_ws(in src, wrapping_add(i, 1));
+    }
+}
+
+// Whether the key object repeats `keytype`, `scheme`, `keyval` or
+// `keyval.public`.
+fn kd_key_repeats_field(in src: ChunkSeq[u8], root: u64) -> bool {
+    let mut count: u64 = 0;
+    let _t = kd_raw_member(in src, root, in "keytype", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _s = kd_raw_member(in src, root, in "scheme", inout count);
+    if count > 1 {
+        return true;
+    }
+    let keyval = kd_raw_member(in src, root, in "keyval", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _p = kd_raw_member(in src, keyval, in "public", inout count);
+    count > 1
+}
+
+// `tuf_decode_key` for a key object already in canonical form (which is
+// not valid JSON input once a string holds a control character).
+fn kd_decode_canonical(
+    in canon: ChunkSeq[u8],
+    inout public: ChunkSeq[u8],
+    inout keyid: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    let mut decoded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let kind = kd_classify(in canon, inout decoded);
+    if kind == KEY_DECODE_INVALID {
+        return KEY_DECODE_INVALID;
+    }
+    let digest = handle Fail[CryptoError] in {
+        hash(HashAlg::Sha256, in canon.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if digest.len() != KD_KEYID_BYTES {
+        return KEY_DECODE_INVALID;
+    }
+    public.extend(in decoded.as_slice());
+    keyid.extend(in digest.as_slice());
+    kind
+}
+
+// Decodes one key object. On success returns its `KEY_KIND_*`, with the
+// public key bytes appended to `public` and the 32-byte key id to `keyid`;
+// otherwise `KEY_DECODE_INVALID` (not a key `tough` parses, or a canonical
+// form that does not exist because of a float).
+pub fn tuf_decode_key(
+    in key_json: ChunkSeq[u8],
+    inout public: ChunkSeq[u8],
+    inout keyid: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    let mut canon: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in key_json, inout canon) != CANON_OK {
+        return KEY_DECODE_INVALID;
+    }
+    if kd_key_repeats_field(in key_json, canon_skip_ws(in key_json, 0)) {
+        return KEY_DECODE_INVALID;
+    }
+    kd_decode_canonical(in canon, inout public, inout keyid)
+}
+
+// ---------------------------------------------------------------------------
+// Root metadata: the `signed` part of a `root.json` as `tough::schema::Root`
+// reads it (`_type` is ignored, as `tough` does when parsing; `Signed<Root>`, with `signatures` required to be an array; each
+// signature is read by the caller). Everything except repeated-field checks
+// is read from the canonical form of the whole document, whose `signed`
+// member is also the canonical payload the signatures cover.
+
+const ROOT_OK: u64 = 0;
+const ROOT_INVALID: u64 = 1;
+
+const ROLE_ROOT: u64 = 1;
+const ROLE_SNAPSHOT: u64 = 2;
+const ROLE_TARGETS: u64 = 3;
+const ROLE_TIMESTAMP: u64 = 4;
+const ROLE_DELEGATED_TARGETS: u64 = 5;
+
+// Layout of the `nums` output of `tuf_parse_root`.
+const ROOT_NUM_VERSION: u64 = 0;
+const ROOT_NUM_CONSISTENT: u64 = 1;
+const ROOT_NUM_KEY_COUNT: u64 = 2;
+const ROOT_NUM_ROLE_COUNT: u64 = 3;
+const ROOT_NUM_PAYLOAD_LEN: u64 = 4;
+const ROOT_NUM_EXPIRES_LEN: u64 = 5;
+const ROOT_NUM_HEAD_WORDS: u64 = 6;
+
+const U64_DECIMAL_DIGITS_MAX: u64 = 20;
+const ROOT_ROLE_FIELDS: u64 = 3;
+
+fn rt_hex_id(in c: ChunkSeq[u8], pos: u64, inout id: ChunkSeq[u8]) -> bool {
+    if at_u8(in c, pos) != BYTE_QUOTE {
+        return false;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kd_unescape(in c, pos, inout text);
+    kd_hex_decode(in text, inout id)
+}
+
+// One member of the canonical object whose key quote is at `i`: key span
+// `[ks, ke)`, value span `[vs, ve)`; the next key quote, or `KD_NONE` after
+// the last member.
+fn rt_entry(
+    in c: ChunkSeq[u8],
+    i: u64,
+    inout ks: u64,
+    inout ke: u64,
+    inout vs: u64,
+    inout ve: u64
+) -> u64 {
+    ks = wrapping_add(i, 1);
+    ke = wrapping_sub(kd_skip_string(in c, i), 1);
+    vs = wrapping_add(ke, 2);
+    ve = kd_skip_value(in c, vs);
+    if at_u8(in c, ve) == BYTE_COMMA {
+        return wrapping_add(ve, 1);
+    }
+    KD_NONE
+}
+
+// An integer `>= 1` that fits `u64`.
+fn rt_nonzero_u64(in c: ChunkSeq[u8], vs: u64, ve: u64, inout v: u64) -> bool {
+    let n = wrapping_sub(ve, vs);
+    if n == 0 || n > U64_DECIMAL_DIGITS_MAX {
+        return false;
+    }
+    let mut acc: u64 = 0;
+    let mut i = vs;
+    loop {
+        if i >= ve {
+            break;
+        }
+        let b = at_u8(in c, i);
+        if b < BYTE_ZERO || b > BYTE_NINE {
+            return false;
+        }
+        let d = widen_u64(wrapping_sub(b, BYTE_ZERO));
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && d > U64_MAX_LAST_DIGIT) {
+            return false;
+        }
+        acc = wrapping_add(wrapping_mul(acc, DECIMAL_BASE), d);
+        i = wrapping_add(i, 1);
+    }
+    v = acc;
+    acc != 0
+}
+
+fn rt_copy(in c: ChunkSeq[u8], from: u64, to: u64) -> ChunkSeq[u8] {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i = from;
+    loop {
+        if i >= to {
+            return v;
+        }
+        v.push(at_u8(in c, i));
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn rt_role_code(in c: ChunkSeq[u8], ks: u64, ke: u64) -> u64 {
+    if kd_lit_eq(in c, ks, ke, in "root") {
+        return ROLE_ROOT;
+    }
+    if kd_lit_eq(in c, ks, ke, in "snapshot") {
+        return ROLE_SNAPSHOT;
+    }
+    if kd_lit_eq(in c, ks, ke, in "targets") {
+        return ROLE_TARGETS;
+    }
+    if kd_lit_eq(in c, ks, ke, in "timestamp") {
+        return ROLE_TIMESTAMP;
+    }
+    if kd_lit_eq(in c, ks, ke, in "delegated-targets") {
+        return ROLE_DELEGATED_TARGETS;
+    }
+    0
+}
+
+// The next member of the raw object at `obj`'s iteration: key text in `key`,
+// value position in `vpos`; the next key position or `KD_NONE`.
+fn rt_raw_entry(in src: ChunkSeq[u8], i: u64, inout key: ChunkSeq[u8], inout vpos: u64) -> u64 {
+    let mut err: u64 = CANON_OK;
+    let key_end = canon_decode_string(in src, i, inout key, inout err);
+    vpos = canon_skip_ws(in src, wrapping_add(canon_skip_ws(in src, key_end), 1));
+    let after = canon_skip_ws(in src, kd_skip_value(in src, vpos));
+    if at_u8(in src, after) == BYTE_COMMA {
+        return canon_skip_ws(in src, wrapping_add(after, 1));
+    }
+    KD_NONE
+}
+
+// The first key position of the raw object at `obj`, `KD_NONE` if empty.
+fn rt_raw_first(in src: ChunkSeq[u8], obj: u64) -> u64 {
+    if at_u8(in src, obj) != BYTE_LBRACE {
+        return KD_NONE;
+    }
+    let i = canon_skip_ws(in src, wrapping_add(obj, 1));
+    if at_u8(in src, i) == BYTE_QUOTE {
+        return i;
+    }
+    KD_NONE
+}
+
+// Whether the raw document repeats a field `serde` refuses: of `Signed`,
+// `Root`, `RoleKeys`, a key, or a key id of `keys` (compared as decoded hex).
+fn rt_raw_repeats(in src: ChunkSeq[u8]) -> bool {
+    let top = canon_skip_ws(in src, 0);
+    let mut count: u64 = 0;
+    let signed = kd_raw_member(in src, top, in "signed", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _sigs = kd_raw_member(in src, top, in "signatures", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _b = kd_raw_member(in src, signed, in "spec_version", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _c = kd_raw_member(in src, signed, in "consistent_snapshot", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _d = kd_raw_member(in src, signed, in "version", inout count);
+    if count > 1 {
+        return true;
+    }
+    let _e = kd_raw_member(in src, signed, in "expires", inout count);
+    if count > 1 {
+        return true;
+    }
+    let keys = kd_raw_member(in src, signed, in "keys", inout count);
+    if count > 1 {
+        return true;
+    }
+    let roles = kd_raw_member(in src, signed, in "roles", inout count);
+    if count > 1 {
+        return true;
+    }
+    let mut ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut id_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut i = rt_raw_first(in src, keys);
+    loop {
+        if i == KD_NONE {
+            break;
+        }
+        let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut vpos: u64 = 0;
+        i = rt_raw_entry(in src, i, inout key, inout vpos);
+        if kd_key_repeats_field(in src, vpos) {
+            return true;
+        }
+        let start = ids.len();
+        if !kd_hex_decode(in key, inout ids) {
+            // Not hex: refused by the canonical pass.
+            continue;
+        }
+        let mut p: u64 = 0;
+        let mut p_start: u64 = 0;
+        loop {
+            if p >= id_ends.len() {
+                break;
+            }
+            let p_end = at_u64(in id_ends, p);
+            if wrapping_sub(p_end, p_start) == wrapping_sub(ids.len(), start)
+                && bytes_eq_at(in ids, p_start, in ids, start, wrapping_sub(p_end, p_start))
+            {
+                return true;
+            }
+            p_start = p_end;
+            p = wrapping_add(p, 1);
+        }
+        id_ends.push(ids.len());
+    }
+    let mut r = rt_raw_first(in src, roles);
+    loop {
+        if r == KD_NONE {
+            return false;
+        }
+        let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut vpos: u64 = 0;
+        r = rt_raw_entry(in src, r, inout key, inout vpos);
+        let _k = kd_raw_member(in src, vpos, in "keyids", inout count);
+        if count > 1 {
+            return true;
+        }
+        let _t = kd_raw_member(in src, vpos, in "threshold", inout count);
+        if count > 1 {
+            return true;
+        }
+    }
+}
+
+// Parses the `signed` root of a `root.json`. On `ROOT_OK`: `nums` holds the
+// `ROOT_NUM_*` head words, then per key its kind and public-key length, then
+// per role its code, threshold and number of 32-byte key ids kept (ids of
+// other lengths name no key and are dropped); `blob` holds the canonical
+// `signed` payload, the `expires` text, each key's 32-byte id, the public
+// keys, and the role key ids, in that order.
+pub fn tuf_parse_root(
+    in doc: ChunkSeq[u8],
+    inout nums: ChunkSeq[u64],
+    inout blob: ChunkSeq[u8]
+) -> u64 eff [Ffi[Crypto]] {
+    if rt_raw_repeats(in doc) {
+        return ROOT_INVALID;
+    }
+    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in doc, inout c) != CANON_OK {
+        return ROOT_INVALID;
+    }
+    let signed = kd_member(in c, 0, in "signed");
+    let sigs = kd_member(in c, 0, in "signatures");
+    if signed == KD_NONE
+        || sigs == KD_NONE
+        || at_u8(in c, signed) != BYTE_LBRACE
+        || at_u8(in c, sigs) != BYTE_LBRACKET
+    {
+        return ROOT_INVALID;
+    }
+    let signed_end = kd_skip_value(in c, signed);
+    let spec = kd_member(in c, signed, in "spec_version");
+    let cs = kd_member(in c, signed, in "consistent_snapshot");
+    let ver = kd_member(in c, signed, in "version");
+    let exp = kd_member(in c, signed, in "expires");
+    let keys = kd_member(in c, signed, in "keys");
+    let roles = kd_member(in c, signed, in "roles");
+    if spec == KD_NONE
+        || cs == KD_NONE
+        || ver == KD_NONE
+        || exp == KD_NONE
+        || keys == KD_NONE
+        || roles == KD_NONE
+    {
+        return ROOT_INVALID;
+    }
+    if at_u8(in c, spec) != BYTE_QUOTE
+        || at_u8(in c, exp) != BYTE_QUOTE
+        || at_u8(in c, keys) != BYTE_LBRACE
+        || at_u8(in c, roles) != BYTE_LBRACE
+    {
+        return ROOT_INVALID;
+    }
+    let mut consistent: u64 = 0;
+    if kd_lit_eq(in c, cs, kd_skip_value(in c, cs), in "true") {
+        consistent = 1;
+    } else if !kd_lit_eq(in c, cs, kd_skip_value(in c, cs), in "false") {
+        return ROOT_INVALID;
+    }
+    let mut version: u64 = 0;
+    if !rt_nonzero_u64(in c, ver, kd_skip_value(in c, ver), inout version) {
+        return ROOT_INVALID;
+    }
+    let mut expires: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    kd_unescape(in c, exp, inout expires);
+
+    let mut key_kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut key_lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut key_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut key_public: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i = wrapping_add(keys, 1);
+    if at_u8(in c, i) == BYTE_QUOTE {
+        loop {
+            if i == KD_NONE {
+                break;
+            }
+            let mut ks: u64 = 0;
+            let mut ke: u64 = 0;
+            let mut vs: u64 = 0;
+            let mut ve: u64 = 0;
+            i = rt_entry(in c, i, inout ks, inout ke, inout vs, inout ve);
+            let mut declared: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !rt_hex_id(in c, wrapping_sub(ks, 1), inout declared) {
+                return ROOT_INVALID;
+            }
+            let mut public: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut computed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let kind = kd_decode_canonical(in rt_copy(in c, vs, ve), inout public, inout computed);
+            if kind == KEY_DECODE_INVALID
+                || declared.len() != computed.len()
+                || !bytes_eq_at(in declared, 0, in computed, 0, computed.len())
+            {
+                return ROOT_INVALID;
+            }
+            key_kinds.push(kind);
+            key_lens.push(public.len());
+            key_ids.extend(in computed.as_slice());
+            key_public.extend(in public.as_slice());
+        }
+    }
+
+    let mut role_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut role_ids: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut r = wrapping_add(roles, 1);
+    if at_u8(in c, r) == BYTE_QUOTE {
+        loop {
+            if r == KD_NONE {
+                break;
+            }
+            let mut ks: u64 = 0;
+            let mut ke: u64 = 0;
+            let mut vs: u64 = 0;
+            let mut ve: u64 = 0;
+            r = rt_entry(in c, r, inout ks, inout ke, inout vs, inout ve);
+            let code = rt_role_code(in c, ks, ke);
+            if code == 0 || at_u8(in c, vs) != BYTE_LBRACE {
+                return ROOT_INVALID;
+            }
+            let ids = kd_member(in c, vs, in "keyids");
+            let th = kd_member(in c, vs, in "threshold");
+            let mut threshold: u64 = 0;
+            if ids == KD_NONE
+                || th == KD_NONE
+                || at_u8(in c, ids) != BYTE_LBRACKET
+                || !rt_nonzero_u64(in c, th, kd_skip_value(in c, th), inout threshold)
+            {
+                return ROOT_INVALID;
+            }
+            let ids_end = kd_skip_value(in c, ids);
+            let mut kept: u64 = 0;
+            let mut p = wrapping_add(ids, 1);
+            loop {
+                if p >= ids_end || at_u8(in c, p) == BYTE_RBRACKET {
+                    break;
+                }
+                let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if !rt_hex_id(in c, p, inout id) {
+                    return ROOT_INVALID;
+                }
+                if id.len() == KD_KEYID_BYTES {
+                    role_ids.extend(in id.as_slice());
+                    kept = wrapping_add(kept, 1);
+                }
+                p = kd_skip_string(in c, p);
+                if at_u8(in c, p) == BYTE_COMMA {
+                    p = wrapping_add(p, 1);
+                }
+            }
+            role_nums.push(code);
+            role_nums.push(threshold);
+            role_nums.push(kept);
+        }
+    }
+
+    let payload = rt_copy(in c, signed, signed_end);
+    nums.push(version);
+    nums.push(consistent);
+    nums.push(key_kinds.len());
+    nums.push(role_nums.len() / ROOT_ROLE_FIELDS);
+    nums.push(payload.len());
+    nums.push(expires.len());
+    nums.extend(in key_kinds.as_slice());
+    nums.extend(in key_lens.as_slice());
+    nums.extend(in role_nums.as_slice());
+    blob.extend(in payload.as_slice());
+    blob.extend(in expires.as_slice());
+    blob.extend(in key_ids.as_slice());
+    blob.extend(in key_public.as_slice());
+    blob.extend(in role_ids.as_slice());
+    ROOT_OK
+}
+
+// ---------------------------------------------------------------------------
+// Signatures: the `signatures` array of any signed metadata document, as
+// `Vec<tough::schema::Signature>` reads it. Each entry is an object with a
+// hex `keyid` and a hex `sig` (any length; other fields are ignored). A
+// repeated `keyid` or `sig` field in an entry, or a repeated `signatures`
+// field, is refused as `serde` refuses it.
+
+const SIGS_OK: u64 = 0;
+const SIGS_INVALID: u64 = 1;
+
+// Whether an entry of the raw `signatures` array at `pos` repeats a field,
+// or is not an object.
+fn sg_raw_bad(in src: ChunkSeq[u8], pos: u64) -> bool {
+    if at_u8(in src, pos) != BYTE_LBRACKET {
+        return true;
+    }
+    let mut i = canon_skip_ws(in src, wrapping_add(pos, 1));
+    if at_u8(in src, i) == BYTE_RBRACKET {
+        return false;
+    }
+    loop {
+        if at_u8(in src, i) != BYTE_LBRACE {
+            return true;
+        }
+        let mut count: u64 = 0;
+        let _k = kd_raw_member(in src, i, in "keyid", inout count);
+        if count > 1 {
+            return true;
+        }
+        let _s = kd_raw_member(in src, i, in "sig", inout count);
+        if count > 1 {
+            return true;
+        }
+        let after = canon_skip_ws(in src, kd_skip_value(in src, i));
+        if at_u8(in src, after) != BYTE_COMMA {
+            return false;
+        }
+        i = canon_skip_ws(in src, wrapping_add(after, 1));
+    }
+}
+
+// Parses `signatures`. On `SIGS_OK`: `nums` holds the entry count, then per
+// entry the length of its key id and of its signature; `blob` holds each
+// entry's key id bytes then signature bytes, in order.
+pub fn tuf_parse_signatures(
+    in doc: ChunkSeq[u8],
+    inout nums: ChunkSeq[u64],
+    inout blob: ChunkSeq[u8]
+) -> u64 {
+    let top = canon_skip_ws(in doc, 0);
+    let mut count: u64 = 0;
+    let raw = kd_raw_member(in doc, top, in "signatures", inout count);
+    if raw == KD_NONE || count != 1 || sg_raw_bad(in doc, raw) {
+        return SIGS_INVALID;
+    }
+    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in doc, inout c) != CANON_OK {
+        return SIGS_INVALID;
+    }
+    let sigs = kd_member(in c, 0, in "signatures");
+    if sigs == KD_NONE || at_u8(in c, sigs) != BYTE_LBRACKET {
+        return SIGS_INVALID;
+    }
+    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i = wrapping_add(sigs, 1);
+    if at_u8(in c, i) != BYTE_RBRACKET {
+        loop {
+            let keyid = kd_member(in c, i, in "keyid");
+            let sig = kd_member(in c, i, in "sig");
+            if keyid == KD_NONE || sig == KD_NONE {
+                return SIGS_INVALID;
+            }
+            let before = bytes.len();
+            if !rt_hex_id(in c, keyid, inout bytes) {
+                return SIGS_INVALID;
+            }
+            let id_len = wrapping_sub(bytes.len(), before);
+            if !rt_hex_id(in c, sig, inout bytes) {
+                return SIGS_INVALID;
+            }
+            lens.push(id_len);
+            lens.push(wrapping_sub(wrapping_sub(bytes.len(), before), id_len));
+            let end = kd_skip_value(in c, i);
+            if at_u8(in c, end) != BYTE_COMMA {
+                break;
+            }
+            i = wrapping_add(end, 1);
+        }
+    }
+    nums.push(lens.len() / 2);
+    nums.extend(in lens.as_slice());
+    blob.extend(in bytes.as_slice());
+    SIGS_OK
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp and snapshot metadata: `Signed<Timestamp>` and `Signed<Snapshot>`
+// of `tough` share one shape, `version`, `expires` and a `meta` map of
+// `Metafile { length?, hashes?, version }`. Names and values are read from the
+// raw document (a file name is not NFC-normalized as in the canonical form);
+// the canonical form supplies the signed payload and refuses floats.
+
+const META_OK: u64 = 0;
+const META_INVALID: u64 = 1;
+
+const META_HAS_LENGTH: u64 = 1;
+const META_HAS_HASHES: u64 = 2;
+const META_HEAD_WORDS: u64 = 4;
+const META_ENTRY_WORDS: u64 = 5;
+
+fn mt_scalar_end(in src: ChunkSeq[u8], pos: u64) -> u64 {
+    let n = src.len();
+    let mut i = pos;
+    loop {
+        if i >= n {
+            return n;
+        }
+        let b = at_u8(in src, i);
+        if b == BYTE_COMMA
+            || b == BYTE_RBRACE
+            || b == BYTE_RBRACKET
+            || b == BYTE_SPACE
+            || b == BYTE_TAB
+            || b == BYTE_LF
+            || b == BYTE_CR
+        {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn mt_is_null(in src: ChunkSeq[u8], pos: u64) -> bool {
+    kd_lit_eq(in src, pos, mt_scalar_end(in src, pos), in "null")
+}
+
+// A raw JSON `u64` (digits only; zero allowed).
+fn mt_u64(in src: ChunkSeq[u8], pos: u64, inout v: u64) -> bool {
+    let end = mt_scalar_end(in src, pos);
+    if end == wrapping_add(pos, 1) && at_u8(in src, pos) == BYTE_ZERO {
+        v = 0;
+        return true;
+    }
+    rt_nonzero_u64(in src, pos, end, inout v)
+}
+
+// The decoded text of the raw string at `pos` appended to `text`.
+fn mt_string(in src: ChunkSeq[u8], pos: u64, inout text: ChunkSeq[u8]) -> bool {
+    if at_u8(in src, pos) != BYTE_QUOTE {
+        return false;
+    }
+    let mut err: u64 = CANON_OK;
+    canon_decode_string(in src, pos, inout text, inout err);
+    err == CANON_OK
+}
+
+// Parses a timestamp or snapshot document. On `META_OK`: `nums` holds
+// version, expires length, payload length and entry count, then per entry the
+// name length, version, `META_HAS_*` flags, length and hash length; `blob`
+// holds the canonical `signed` payload, the `expires` text, then per entry its
+// name and `sha256` bytes. An explicit `null` `length` or `hashes` is refused:
+// `tough` signs the re-serialized role, which leaves such a member out, so a
+// signature over the canonical bytes here could not match.
+pub fn tuf_parse_meta_role(
+    in doc: ChunkSeq[u8],
+    inout nums: ChunkSeq[u64],
+    inout blob: ChunkSeq[u8]
+) -> u64 {
+    let top = canon_skip_ws(in doc, 0);
+    let mut count: u64 = 0;
+    let signed = kd_raw_member(in doc, top, in "signed", inout count);
+    if signed == KD_NONE || count != 1 {
+        return META_INVALID;
+    }
+    let _sigs = kd_raw_member(in doc, top, in "signatures", inout count);
+    if count != 1 {
+        return META_INVALID;
+    }
+    let spec = kd_raw_member(in doc, signed, in "spec_version", inout count);
+    if spec == KD_NONE || count != 1 || at_u8(in doc, spec) != BYTE_QUOTE {
+        return META_INVALID;
+    }
+    let ver = kd_raw_member(in doc, signed, in "version", inout count);
+    let mut version: u64 = 0;
+    if ver == KD_NONE
+        || count != 1
+        || !rt_nonzero_u64(in doc, ver, mt_scalar_end(in doc, ver), inout version)
+    {
+        return META_INVALID;
+    }
+    let exp = kd_raw_member(in doc, signed, in "expires", inout count);
+    let mut expires: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if exp == KD_NONE || count != 1 || !mt_string(in doc, exp, inout expires) {
+        return META_INVALID;
+    }
+    let meta = kd_raw_member(in doc, signed, in "meta", inout count);
+    if meta == KD_NONE || count != 1 || at_u8(in doc, meta) != BYTE_LBRACE {
+        return META_INVALID;
+    }
+    let mut c: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if tuf_canonical_json(in doc, inout c) != CANON_OK {
+        return META_INVALID;
+    }
+    let csigned = kd_member(in c, 0, in "signed");
+    if csigned == KD_NONE {
+        return META_INVALID;
+    }
+    let payload = rt_copy(in c, csigned, kd_skip_value(in c, csigned));
+
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut name_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut entry_nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut hashes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut hash_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut i = rt_raw_first(in doc, meta);
+    loop {
+        if i == KD_NONE {
+            break;
+        }
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut file = 0;
+        i = rt_raw_entry(in doc, i, inout name, inout file);
+        if at_u8(in doc, file) != BYTE_LBRACE {
+            return META_INVALID;
+        }
+        let fver = kd_raw_member(in doc, file, in "version", inout count);
+        let mut file_version: u64 = 0;
+        if fver == KD_NONE
+            || count != 1
+            || !rt_nonzero_u64(in doc, fver, mt_scalar_end(in doc, fver), inout file_version)
+        {
+            return META_INVALID;
+        }
+        let mut flags: u64 = 0;
+        let mut length: u64 = 0;
+        let flen = kd_raw_member(in doc, file, in "length", inout count);
+        if count > 1 {
+            return META_INVALID;
+        }
+        if flen != KD_NONE && mt_is_null(in doc, flen) {
+            return META_INVALID;
+        }
+        if flen != KD_NONE {
+            if !mt_u64(in doc, flen, inout length) {
+                return META_INVALID;
+            }
+            flags = META_HAS_LENGTH;
+        }
+        let fhash = kd_raw_member(in doc, file, in "hashes", inout count);
+        if count > 1 {
+            return META_INVALID;
+        }
+        let mut sha: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if fhash != KD_NONE && mt_is_null(in doc, fhash) {
+            return META_INVALID;
+        }
+        if fhash != KD_NONE {
+            if at_u8(in doc, fhash) != BYTE_LBRACE {
+                return META_INVALID;
+            }
+            let fsha = kd_raw_member(in doc, fhash, in "sha256", inout count);
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if fsha == KD_NONE
+                || count != 1
+                || !mt_string(in doc, fsha, inout text)
+                || !kd_hex_decode(in text, inout sha)
+            {
+                return META_INVALID;
+            }
+            flags = flags | META_HAS_HASHES;
+        }
+        // A name given twice is refused (`tough` would keep the last entry).
+        let mut e: u64 = 0;
+        let mut start: u64 = 0;
+        let mut slot = KD_NONE;
+        loop {
+            if e >= name_ends.len() {
+                break;
+            }
+            let end = at_u64(in name_ends, e);
+            if wrapping_sub(end, start) == name.len()
+                && bytes_eq_at(in names, start, in name, 0, name.len())
+            {
+                slot = e;
+            }
+            start = end;
+            e = wrapping_add(e, 1);
+        }
+        if slot != KD_NONE {
+            return META_INVALID;
+        }
+        names.extend(in name.as_slice());
+        name_ends.push(names.len());
+        hashes.extend(in sha.as_slice());
+        hash_ends.push(hashes.len());
+        entry_nums.push(name.len());
+        entry_nums.push(file_version);
+        entry_nums.push(flags);
+        entry_nums.push(length);
+        entry_nums.push(sha.len());
+    }
+    nums.push(version);
+    nums.push(expires.len());
+    nums.push(payload.len());
+    nums.push(entry_nums.len() / META_ENTRY_WORDS);
+    nums.extend(in entry_nums.as_slice());
+    blob.extend(in payload.as_slice());
+    blob.extend(in expires.as_slice());
+    let mut k: u64 = 0;
+    let mut n_start: u64 = 0;
+    let mut h_start: u64 = 0;
+    loop {
+        if k >= name_ends.len() {
+            break;
+        }
+        let n_end = at_u64(in name_ends, k);
+        let h_end = at_u64(in hash_ends, k);
+        blob.extend(in names[n_start..n_end]);
+        blob.extend(in hashes[h_start..h_end]);
+        n_start = n_end;
+        h_start = h_end;
+        k = wrapping_add(k, 1);
+    }
+    META_OK
 }

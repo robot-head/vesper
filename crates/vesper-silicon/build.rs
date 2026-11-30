@@ -43,4 +43,14 @@ const EDITS: &[(&str, &str)] = &[
         "let name = wrapping_add(off_struct, i);",
         "let name = wrapping_add(off_struct, wrapping_add(i, 1));",
     ),
+    // hazard.ves: an explicit consume is flagged as a plain read.
+    (
+        "if !consume && any_field(in regs, in fields, at, QUERY_CONSUMING_READ) {",
+        "if any_field(in regs, in fields, at, QUERY_CONSUMING_READ) {",
+    ),
+    // prologue.ves: `mov rbp, rsp` is skipped one byte short.
+    (
+        "i = wrapping_add(i, MOV_RBP_RSP_LEN);",
+        "i = wrapping_add(i, 2);",
+    ),
 ];

@@ -31,7 +31,7 @@ use vesper::{
     ast::Diagnostic, check, lean, lsp, native, optimize, parser, proof_commands, runtime::Runtime,
 };
 
-const HELP: &str = "Vesper — modal ownership and lexical effects\n\nUsage: vesper <command> [FILE|DIR] [options]   (most commands take one .ves file; check/run/jit/build/emit also take a package directory with a Loom.toml; see vesper <command> --help)\n\nCommands:\n  forge   Check and expand explicit source Expr macros (forge --help)\n  grammar Validate canonical protocol bytes and Arrow IPC\n  verify  Kernel-check formatter document models (--format), or refute a contract (--refute)\n  fuzz    Crucible fuzzing of a source function (fuzz --help)\n  migrate Lift C/Rust signatures or insert Vesper call markers (--call-modes)\n  replay  Verify and replay a Chrono .vchrono bundle (replay --help)\n  ebpf    Pre-flight verify an eBPF program (ebpf check --help)\n  fmt     Format supported source without changing tokens/comments\n  highlight  Chroma semantic highlighting: --html, --ansi, --json, --css (highlight --help)\n  shot    Render an SVG or 1x-4x PNG code card (shot --help)\n  lint    Analyze checked source and validate supported fixes\n  doc     Generate checked API docs, heatmaps and a search bundle (doc --help)\n  test    Run unit tests, or run doctests with --doc\n  bench   Measure finite scalar source kernels (bench --help)\n  check   Check types, effects, ownership, and places\n  run     Execute with the one-shot effect stack machine\n  jit     Execute native code with Cranelift\n  build   Compile and link a native executable (-o <path>), or a C-ABI library (--lib)\n  emit    Emit cst, hir, ir, clif, object, lean, or interface (--emit <kind>)\n  resolve Resolve or validate a locked local Loom catalog\n  graph   Inspect a solution snapshot (see graph --help)\n  sbom    Emit a CycloneDX snapshot inventory (see sbom --help)\n  audit   Audit declared dependencies against local policies (see audit --help)\n  top     Inspect Pulse fiber telemetry and linear obligations (top --help)\n  publish Run offline release gates and publish to a local CAS (publish --help)\n  json    Validate bounded JSON documents (see json --help)\n  traceparent  Validate W3C TraceContext v00 (see traceparent --help)\n  simd    Run the native byte scanner (see simd --help)\n  proof-audit  Kernel-replay local Lean artifacts (see proof-audit --help)\n  attest  Verify and import configured-key signed artifacts (see attest --help)\n  cas     Ingest, verify and materialize local content (see cas --help)\n  semver  Compare baseline and candidate interface JSON files\n  lsp     Serve incremental diagnostics over stdio\n\nOptions:\n  -o <path>       Output file (stdout for textual output by default)\n  --emit <kind>   Output format (default: ir)\n  --package <id>  Interface namespace (@org/name or std/name)\n  --entry <name>  Entry function (default: main)\n  --include-tests  check/run/jit: enable test-only declarations\n  --fuel <steps>  Evaluation step limit (default: 10000000)\n  --target <triple>  Object/executable target (default: host)\n  --target-features <list>  With --target: CPU features to use, as Rust's names (ssse3,avx2,...; cargo's CARGO_CFG_TARGET_FEATURE)\n  --linker <path>    Linker for build (default: cc)\n  --link-search <dir>  build: a directory the linker searches for .vsys libraries (repeatable)\n  --codegen verified  build: direct verified code generator (scalar subset, no Cranelift)\n  --no-opt       Disable equality saturation (both optimizers)\n  --no-ast-opt   run/jit/emit: disable only the AST optimizer\n  --no-ir-opt    run/jit/emit: disable only the IR optimizer\n  --verify=<list>    Run Stage-5 verifiers on emitted Cranelift (const-time,stack,realtime,detfloat,all)\n  --verify-<name>    One verifier (--verify-const-time, --verify-stack, ...)\n  --verify-policy <file>  Verifier policy JSON (vesper.native-verifiers/1)\n  --lib          build: a C-ABI library object (--lib-name, --interface, --rust-binding, --rust-types, --instance f[T])\n  --tee          build: write the TDX RTMR / CCA REM measurement of the executable\n  --json         Machine-readable diagnostics\n  -h, --help     Show help\n  -V, --version  Show version\n";
+const HELP: &str = "Vesper — modal ownership and lexical effects\n\nUsage: vesper <command> [FILE|DIR] [options]   (most commands take one .ves file; check/run/jit/build/emit also take a package directory with a Loom.toml; see vesper <command> --help)\n\nCommands:\n  forge   Check and expand explicit source Expr macros (forge --help)\n  grammar Validate canonical protocol bytes and Arrow IPC\n  verify  Kernel-check formatter document models (--format), or refute a contract (--refute)\n  fuzz    Crucible fuzzing of a source function (fuzz --help)\n  migrate Lift C/Rust signatures or insert Vesper call markers (--call-modes)\n  replay  Verify and replay a Chrono .vchrono bundle (replay --help)\n  ebpf    Pre-flight verify an eBPF program (ebpf check --help)\n  fmt     Format supported source without changing tokens/comments\n  highlight  Chroma semantic highlighting: --html, --ansi, --json, --css (highlight --help)\n  shot    Render an SVG or 1x-4x PNG code card (shot --help)\n  lint    Analyze checked source and validate supported fixes\n  doc     Generate checked API docs, heatmaps and a search bundle (doc --help)\n  test    Run unit tests, or run doctests with --doc\n  bench   Measure finite scalar source kernels (bench --help)\n  check   Check types, effects, ownership, and places\n  run     Execute with the one-shot effect stack machine\n  jit     Execute native code in process\n  build   Compile and link a native executable (-o <path>), or a C-ABI library (--lib)\n  emit    Emit cst, hir, ir, clif, object, lean, or interface (--emit <kind>)\n  resolve Resolve or validate a locked local Loom catalog\n  graph   Inspect a solution snapshot (see graph --help)\n  sbom    Emit a CycloneDX snapshot inventory (see sbom --help)\n  audit   Audit declared dependencies against local policies (see audit --help)\n  top     Inspect Pulse fiber telemetry and linear obligations (top --help)\n  publish Run offline release gates and publish to a local CAS (publish --help)\n  json    Validate bounded JSON documents (see json --help)\n  traceparent  Validate W3C TraceContext v00 (see traceparent --help)\n  simd    Run the native byte scanner (see simd --help)\n  proof-audit  Kernel-replay local Lean artifacts (see proof-audit --help)\n  attest  Verify and import configured-key signed artifacts (see attest --help)\n  cas     Ingest, verify and materialize local content (see cas --help)\n  semver  Compare baseline and candidate interface JSON files\n  lsp     Serve incremental diagnostics over stdio\n\nOptions:\n  -o <path>       Output file (stdout for textual output by default)\n  --emit <kind>   Output format (default: ir)\n  --package <id>  Interface namespace (@org/name or std/name)\n  --entry <name>  Entry function (default: main)\n  --include-tests  check/run/jit: enable test-only declarations\n  --fuel <steps>  Evaluation step limit (default: 10000000)\n  --target <triple>  Object/executable target (default: host)\n  --target-features <list>  With --target: CPU features to use, as Rust's names (ssse3,avx2,...; cargo's CARGO_CFG_TARGET_FEATURE)\n  --linker <path>    Linker for build (default: cc)\n  --link-search <dir>  build: a directory the linker searches for .vsys libraries (repeatable)\n  --codegen verified  build: direct verified code generator (scalar subset, no Cranelift)\n  --no-opt       Disable equality saturation (both optimizers)\n  --no-ast-opt   run/jit/emit: disable only the AST optimizer\n  --no-ir-opt    run/jit/emit: disable only the IR optimizer\n  --verify=<list>    Run Stage-5 verifiers on emitted Cranelift (const-time,stack,realtime,detfloat,all)\n  --verify-<name>    One verifier (--verify-const-time, --verify-stack, ...)\n  --verify-policy <file>  Verifier policy JSON (vesper.native-verifiers/1)\n  --lib          build: a C-ABI library object (--lib-name, --interface, --rust-binding, --rust-types, --instance f[T])\n  --tee          build: write the TDX RTMR / CCA REM measurement of the executable\n  --json         Machine-readable diagnostics\n  -h, --help     Show help\n  -V, --version  Show version\n";
 const SCRIPT_HELP: &str = "\nScripts:\n  vesper [--aot | --jit | --sandbox] SCRIPT.ves [ARGS...]\n  vesper run [--aot | --jit | --sandbox] [--locked]\n             [--capability-ceiling LIST] SCRIPT.ves [-- ARGS...]\n  Sandbox options: --allow-read DIR, --allow-write DIR, --allow-env NAME, --fuel STEPS\n";
 /// Stack for the CLI thread. The checker, parser and lowering recurse over
 /// expression depth (bounded by their own budgets), and debug builds use large
@@ -344,8 +344,9 @@ fn cli() -> Result<(), String> {
     // Lane F0: a directory with a Loom.toml is a package; its modules and
     // path dependencies are assembled into one module (`vesper::packages`).
     let input_path = std::path::Path::new(&input);
+    let mut native_dependencies = None;
     let mut script_source = None;
-    let loaded = if vesper::packages::is_package(input_path) {
+    let mut loaded = if vesper::packages::is_package(input_path) {
         if command == "emit" && format == "cst" {
             return Err("--emit cst takes one source file, not a package".into());
         }
@@ -353,7 +354,22 @@ fn cli() -> Result<(), String> {
             return Err("--target bpf takes one source file, not a package".into());
         }
         let path = std::path::Path::new(&input);
-        let assembled = vesper::packages::load_for_target(path, target.as_deref(), include_tests)?;
+        let loading =
+            vesper::packages::read_for_target(path, target.as_deref(), include_tests, false)?;
+        if command == "build"
+            && opt
+            && target.is_none()
+            && codegen.is_none()
+            && !lib.enabled
+            && !lib.any_option()
+            && verifiers.is_empty()
+            && verifier_policy.is_none()
+            && !tee_measure
+            && native::code_cache_root().is_some()
+        {
+            native_dependencies = Some(loading.native_dependencies());
+        }
+        let assembled = loading.assemble();
         if !assembled.ok() {
             package_diagnostics(&assembled, &assembled.diagnostics, json);
             return Err(format!(
@@ -393,10 +409,11 @@ fn cli() -> Result<(), String> {
         script_source = Some(source);
         assembled
     };
-    let original = match &loaded {
+    let package_module = loaded.as_mut().map(|p| std::mem::take(&mut p.module));
+    let original = std::cell::LazyCell::new(|| match &loaded {
         Some(p) => p.sources.combined(),
         None => script_source.expect("source was read for a single file"),
-    };
+    });
     if command == "build" && target.as_deref() == Some("bpf") {
         // Compiler eBPF target (§27): verified BPF ELF object with BTF.
         let summary =
@@ -404,16 +421,8 @@ fn cli() -> Result<(), String> {
         print!("{summary}");
         return Ok(());
     }
-    let (source, mut parsed, source_map) = match &loaded {
-        Some(p) => (
-            std::borrow::Cow::Borrowed(original.as_str()),
-            parser::Parse {
-                module: p.module.clone(),
-                green: parser::parse("").green,
-                diagnostics: vec![],
-            },
-            Vec::new(),
-        ),
+    let (expanded, mut module, source_map) = match package_module {
+        Some(module) => (None, module, Vec::new()),
         None if command == "emit" && format == "cst" => {
             let core = parser::parse(&original);
             let syntax = if core.diagnostics.is_empty() {
@@ -429,17 +438,22 @@ fn cli() -> Result<(), String> {
             };
             return write(output, format!("{syntax:#?}\n").as_bytes());
         }
-        None => vesper::forge_frontend::parse_compiler_ast(&original, include_tests).map_err(
-            |diagnostic| {
-                diagnostics(&input, &original, std::slice::from_ref(&diagnostic), json);
-                format!("{}: {}", diagnostic.code, diagnostic.message)
-            },
-        )?,
+        None => {
+            let (source, parsed, source_map) =
+                vesper::forge_frontend::parse_compiler_ast(&original, include_tests).map_err(
+                    |diagnostic| {
+                        diagnostics(&input, &original, std::slice::from_ref(&diagnostic), json);
+                        format!("{}: {}", diagnostic.code, diagnostic.message)
+                    },
+                )?;
+            if !parsed.diagnostics.is_empty() {
+                compiler_diagnostics(&input, &original, &parsed.diagnostics, &source_map, json);
+                return Err(format!("{} syntax error(s)", parsed.diagnostics.len()));
+            }
+            (Some(source), parsed.module, source_map)
+        }
     };
-    if !parsed.diagnostics.is_empty() {
-        compiler_diagnostics(&input, &original, &parsed.diagnostics, &source_map, json);
-        return Err(format!("{} syntax error(s)", parsed.diagnostics.len()));
-    }
+    let source = || expanded.as_deref().unwrap_or_else(|| original.as_str());
     // `.vsys` libraries the loaded packages carry (`[package] vsys`).
     let package_vsys = loaded.as_ref().map_or(&[][..], |p| &p.vsys[..]);
     if !package_vsys.is_empty() && !(lib.enabled || lib.any_option()) {
@@ -450,7 +464,7 @@ fn cli() -> Result<(), String> {
             command: &command,
             format: &format,
             package: p,
-            module: &parsed.module,
+            module: &module,
             entry: &entry,
             output,
             target: target.as_deref(),
@@ -464,9 +478,26 @@ fn cli() -> Result<(), String> {
                 || codegen.is_some(),
         });
     }
+    let report_success = || {
+        if json {
+            println!("[]");
+        } else {
+            println!("checked {input}");
+        }
+        Ok(())
+    };
+    let check_cache = if command == "check" && loaded.is_some() && !lib.enabled && !lib.any_option()
+    {
+        script_commands::PackageCheck::open(&module, target.as_deref(), target_features.as_deref())
+    } else {
+        None
+    };
+    if check_cache.as_ref().is_some_and(|cache| cache.hit()) {
+        return report_success();
+    }
     let retain_ir = command == "emit" && matches!(format.as_str(), "ir" | "object" | "clif")
         || command == "build" && codegen.is_none() && !lib.enabled && !lib.any_option();
-    let mut checked = check::CheckedCompilation::new(&parsed.module, retain_ir);
+    let mut checked = check::CheckedCompilation::new(&module, retain_ir);
     // A library with `.vsys` imports checks only through the Bridge
     // lowering, which the export path below runs.
     let sugar_rejection = checked
@@ -474,7 +505,7 @@ fn cli() -> Result<(), String> {
         .iter()
         .any(|d| matches!(d.code.as_str(), "E0143" | "E0144"));
     if !checked.diagnostics.is_empty()
-        && (sugar_rejection || !lib.needs_module(&source, !package_vsys.is_empty()))
+        && (sugar_rejection || !lib.needs_module(source, !package_vsys.is_empty()))
     {
         match &loaded {
             Some(p) => {
@@ -497,8 +528,7 @@ fn cli() -> Result<(), String> {
         // and stay internal for now. The module is compiled again by the
         // export path, which adds generic-instance wrappers and checks
         // `.vsys` imports through the Bridge lowering (export ABI v2, #898).
-        let public = parsed
-            .module
+        let public = module
             .public_items
             .iter()
             .filter(|n| {
@@ -515,13 +545,13 @@ fn cli() -> Result<(), String> {
         // the export path places generated code past the end.
         let directives_source = match &loaded {
             Some(p) => export_directives_source(p)?,
-            None => source.to_string(),
+            None => source().to_owned(),
         };
-        let foreign = loaded.is_some() && lib.needs_module(&source, !package_vsys.is_empty());
-        let module = foreign.then(|| parsed.module.clone());
+        let foreign = loaded.is_some() && lib.needs_module(source, !package_vsys.is_empty());
+        let diagnostic_module = foreign.then(|| module.clone());
         let built = lib.build(
             &command,
-            parsed.module,
+            module,
             &public,
             &input,
             &directives_source,
@@ -537,7 +567,7 @@ fn cli() -> Result<(), String> {
         // failure, check it again through the Bridge lowering to report each
         // diagnostic at its own file and line.
         if built.is_err()
-            && let (Some(p), Some(module)) = (&loaded, module)
+            && let (Some(p), Some(module)) = (&loaded, diagnostic_module)
             && let Some(ds) =
                 foreign_package_diagnostics(p, &module, &directives_source, target.as_deref())
         {
@@ -547,12 +577,10 @@ fn cli() -> Result<(), String> {
         return built;
     }
     if command == "check" {
-        if json {
-            println!("[]");
-        } else {
-            println!("checked {input}");
+        if let Some(cache) = check_cache {
+            cache.record();
         }
-        return Ok(());
+        return report_success();
     }
     if command == "emit" && format == "interface" {
         // A package directory exports under its manifest name by default.
@@ -567,8 +595,8 @@ fn cli() -> Result<(), String> {
             write(None, &bytes)
         };
     }
-    if ast_opt && optimize::optimize(&mut parsed.module, &checked.expression_types) {
-        checked = check::CheckedCompilation::new(&parsed.module, retain_ir);
+    if ast_opt && optimize::optimize(&mut module, &checked.expression_types) {
+        checked = check::CheckedCompilation::new(&module, retain_ir);
         if !checked.diagnostics.is_empty() {
             return Err(format!(
                 "optimizer validation failed: {:?}",
@@ -657,40 +685,39 @@ fn cli() -> Result<(), String> {
                 );
             }
             let path = output.unwrap_or_else(|| PathBuf::from("a.out"));
-            let object = path.with_extension("vesper.o");
-            let (bytes, _) = native_code(
-                checked.ir_input(),
-                &entry,
-                target.as_deref(),
-                (opt, NativeArtifact::Executable),
-                &verifiers,
-                verifier_policy.as_deref(),
-                (&input, &source),
-            )?;
-            fs::write(&object, bytes).map_err(|e| e.to_string())?;
-            // Windows targets link with link.exe/lld-link (lane 24, #347);
-            // the default `cc` there means "find the MSVC linker".
-            if native::windows::is_windows_target(target.as_deref()) {
-                let explicit = (linker != DEFAULT_C_DRIVER).then(|| PathBuf::from(&linker));
-                let path = native::windows::link_executable(&object, &path, explicit.as_deref())?;
+            let partition = native_dependencies.as_ref().and_then(|deps| {
+                deps.aot_partition(
+                    &module,
+                    &loaded.as_ref()?.sources,
+                    &checked.world,
+                    &Default::default(),
+                )
+            });
+            if let Some(objects) = partition
+                .as_ref()
+                .and_then(|p| script_commands::package_link_objects(p, &checked.world))
+            {
+                link_native_executable(&objects.paths, &path, &linker, None)?;
+            } else {
+                let object = path.with_extension("vesper.o");
+                let (bytes, _) = native_code(
+                    checked.ir_input(),
+                    &entry,
+                    target.as_deref(),
+                    (opt, NativeArtifact::Executable),
+                    &verifiers,
+                    verifier_policy.as_deref(),
+                    (&input, source),
+                )?;
+                fs::write(&object, bytes).map_err(|e| e.to_string())?;
+                link_native_executable(
+                    std::slice::from_ref(&object),
+                    &path,
+                    &linker,
+                    target.as_deref(),
+                )?;
                 fs::remove_file(&object).map_err(|e| e.to_string())?;
-                println!("built {}", path.display());
-                if tee_measure {
-                    measure_tee(&path)?;
-                }
-                return Ok(());
             }
-            let status = host_linker(&linker)
-                .arg(&object)
-                .arg("-o")
-                .arg(&path)
-                .arg("-lm")
-                .status()
-                .map_err(|e| format!("could not invoke native linker '{linker}': {e}"))?;
-            if !status.success() {
-                return Err("native linker failed".into());
-            }
-            fs::remove_file(&object).map_err(|e| e.to_string())?;
             println!("built {}", path.display());
             if tee_measure {
                 measure_tee(&path)?;
@@ -699,7 +726,7 @@ fn cli() -> Result<(), String> {
         "emit" => match format.as_str() {
             "hir" => write(
                 output,
-                serde_json::to_string_pretty(&parsed.module)
+                serde_json::to_string_pretty(&module)
                     .map_err(|e| e.to_string())?
                     .as_bytes(),
             )?,
@@ -719,7 +746,7 @@ fn cli() -> Result<(), String> {
                     (opt, NativeArtifact::Object),
                     &verifiers,
                     verifier_policy.as_deref(),
-                    (&input, &source),
+                    (&input, source),
                 )?;
                 fs::write(path, bytes).map_err(|e| e.to_string())?;
             }
@@ -731,7 +758,7 @@ fn cli() -> Result<(), String> {
                     (opt, NativeArtifact::Clif),
                     &verifiers,
                     verifier_policy.as_deref(),
-                    (&input, &source),
+                    (&input, source),
                 )?;
                 write(output, clif.as_bytes())?;
             }
@@ -749,14 +776,14 @@ enum NativeArtifact {
 
 /// Object bytes and optional CLIF for `entry`, with native verification
 /// when requested by the command or by capability effects.
-fn native_code(
+fn native_code<'a>(
     input: check::IrInput<'_>,
     entry: &str,
     target: Option<&str>,
     (opt, artifact): (bool, NativeArtifact),
     verifiers: &std::collections::BTreeSet<vesper::native_verifiers::NativeVerifier>,
     policy: Option<&std::path::Path>,
-    (file, source): (&str, &str),
+    (file, source): (&str, impl FnOnce() -> &'a str),
 ) -> Result<(Vec<u8>, String), String> {
     // Capability effects (`eff [ConstTime]`, ...) imply their verifiers
     // even without a flag (lane 24).
@@ -783,7 +810,7 @@ fn native_code(
     )?;
     eprint!(
         "{}",
-        vesper::native_verifiers::render(&report, file, source)
+        vesper::native_verifiers::render(&report, file, source())
     );
     if !report.accepted() {
         return Err(format!(
@@ -799,6 +826,30 @@ fn native_code(
     );
     Ok((bytes, clif))
 }
+fn link_native_executable(
+    objects: &[PathBuf],
+    path: &std::path::Path,
+    linker: &str,
+    target: Option<&str>,
+) -> Result<(), String> {
+    if native::windows::is_windows_target(target) {
+        let explicit = (linker != DEFAULT_C_DRIVER).then(|| std::path::Path::new(linker));
+        native::windows::link(objects, path, explicit).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let status = host_linker(linker)
+        .args(objects)
+        .arg("-o")
+        .arg(path)
+        .arg("-lm")
+        .status()
+        .map_err(|e| format!("could not invoke native linker '{linker}': {e}"))?;
+    if !status.success() {
+        return Err("native linker failed".into());
+    }
+    Ok(())
+}
+
 /// Link hosted native objects with the system compiler driver. Check the
 /// driver's actual selection, since an installed linker can still be
 /// unsupported by that driver.
