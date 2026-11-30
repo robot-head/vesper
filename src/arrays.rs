@@ -411,7 +411,7 @@ fn lower_expr(e: &mut Expr, types: &mut TypeMap) {
                         span: at,
                     };
                     e.kind = ExprKind::Assign(
-                        format!("{WRITE_PREFIX}="),
+                        format!("{WRITE_PREFIX}=").into(),
                         Box::new(base),
                         Box::new(operands),
                     );
@@ -447,7 +447,7 @@ fn lower_expr(e: &mut Expr, types: &mut TypeMap) {
             };
             let base = (**base).clone();
             e.kind = ExprKind::Assign(
-                format!("{WRITE_PREFIX}{op}"),
+                format!("{WRITE_PREFIX}{op}").into(),
                 Box::new(base),
                 Box::new(operands),
             );
