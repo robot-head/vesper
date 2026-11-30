@@ -27,7 +27,7 @@ use self::diag::{diags_new, diag_push};
 use self::lex::{lex_with_limits, trivia_kind, token_end};
 use self::parse::{ranged_parser, ranged_reset, source_header, source_item, parse_surface_tokens};
 use self::recover::{ranged_tokens};
-use self::tree::{tree_new, build_events};
+use self::tree::{NodeKind, tree_new, build_events};
 
 fn none() -> u64 {
     18446744073709551615
@@ -1097,6 +1097,7 @@ fn template_calls(
     in src: Slice[u8],
     a: u64,
     b: u64,
+    in sugar_heads: ChunkSeq[u64],
     inout count: u64
 ) eff [Fail[MacroError]] {
     m.pos = a;
@@ -1109,6 +1110,18 @@ fn template_calls(
             || (m.pos > a && sk(in m, in t, wrapping_sub(m.pos, 1)) == k_dollar())
         {
             bump(inout m, in t);
+            continue;
+        }
+        if has_sugar_head(
+            inout m,
+            in src,
+            in sugar_heads,
+            ss(in m, in t, m.pos),
+            se(in m, in t, m.pos)
+        ) {
+            m.pos = add(m.pos, 2);
+            expect(inout m, in t, k_l_paren());
+            m.pos = inc(matching(inout m, in t, wrapping_sub(m.pos, 1)));
             continue;
         }
         count = inc(count);
@@ -1220,6 +1233,11 @@ fn surface_call(
     let start = sig_at(in m, in t, w32(in nodes.start, node));
     let ns = ss(in m, in t, start);
     let ne = se(in m, in t, start);
+    let end = sig_at(in m, in t, w32(in nodes.end, node));
+    let prior = wrapping_sub(end, 2);
+    if sk(in m, in t, prior) == k_comma() {
+        raise(ME_SYNTAX, ss(in m, in t, prior), se(in m, in t, prior));
+    }
     let mut arity: u64 = 0;
     for j in inc(node)..u64_at(in nodes.sub_end, node) {
         if w32(in nodes.parent, j) != node || u8_at(in nodes.kind, j) != N_SURFACE_MACRO_ARG {
@@ -1250,6 +1268,82 @@ fn has_macro_node(in nodes: Nodes) -> bool {
     for j in 0..nodes.kind.len() {
         let k = u8_at(in nodes.kind, j);
         if k == N_SURFACE_MACRO_DECL || k == N_SURFACE_MACRO_CALL {
+            return true;
+        }
+    }
+    false
+}
+
+// The editor has syntax but no package registry. Defer modern call heads
+// declared in this module or provided by an explicit import.
+fn sugar_heads(in m: Mp, in t: Tokens, in src: Slice[u8], in nodes: Nodes) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    for j in 0..nodes.kind.len() {
+        let k = u8_at(in nodes.kind, j);
+        if k != NodeKind::SugarDecl && k != NodeKind::Item {
+            continue;
+        }
+        let start = sig_at(in m, in t, w32(in nodes.start, j));
+        let end = sig_at(in m, in t, w32(in nodes.end, j));
+        if k == NodeKind::SugarDecl {
+            for i in start..end {
+                if text_is(in src, ss(in m, in t, i), se(in m, in t, i), in "sugar".as_bytes()) {
+                    let sort = add(i, 3);
+                    if sort < end
+                        && text_is(
+                            in src,
+                            ss(in m, in t, sort),
+                            se(in m, in t, sort),
+                            in "call".as_bytes()
+                        )
+                    {
+                        result.push(ss(in m, in t, inc(i)));
+                        result.push(se(in m, in t, inc(i)));
+                    }
+                    break;
+                }
+            }
+        } else if w32(in nodes.parent, j) == 0 {
+            let begin = if text_is(
+                in src,
+                ss(in m, in t, start),
+                se(in m, in t, start),
+                in "pub".as_bytes()
+            ) {
+                inc(start)
+            } else {
+                start
+            };
+            if !text_is(in src, ss(in m, in t, begin), se(in m, in t, begin), in "use".as_bytes()) {
+                continue;
+            }
+            for i in inc(begin)..end {
+                let separator = sk(in m, in t, i);
+                let prior = wrapping_sub(i, 1);
+                if (separator == k_comma() || separator == k_r_brace() || separator == k_semi())
+                    && sk(in m, in t, prior) == k_lower()
+                {
+                    result.push(ss(in m, in t, prior));
+                    result.push(se(in m, in t, prior));
+                }
+            }
+        }
+    }
+    result
+}
+
+fn has_sugar_head(
+    inout m: Mp,
+    in src: Slice[u8],
+    in heads: ChunkSeq[u64],
+    s: u64,
+    e: u64
+) -> bool eff [Fail[MacroError]] {
+    for i in 0..(heads.len() >> 1) {
+        let start = u64_at(in heads, i << 1);
+        let end = u64_at(in heads, inc(i << 1));
+        work(inout m, wrapping_sub(e, s));
+        if same_text(in src, start, end, s, e) {
             return true;
         }
     }
@@ -1302,16 +1396,23 @@ fn validate_nodes(
         }
     }
     let mut count: u64 = 0;
+    let heads = sugar_heads(in m, in t, in src, in nodes);
     for j in 0..nodes.kind.len() {
         let k = u8_at(in nodes.kind, j);
         if k == N_SURFACE_MACRO_CALL {
+            let start = sig_at(in m, in t, w32(in nodes.start, j));
+            let s = ss(in m, in t, start);
+            let e = se(in m, in t, start);
+            if has_sugar_head(inout m, in src, in heads, s, e) {
+                continue;
+            }
             count = inc(count);
             bound(count, lim.max_invocations, R_INVOCATIONS);
             surface_call(inout m, in t, in src, in nodes, j);
         } else if k == N_SUGAR_TEMPLATE && defs_len(in m) != 0 {
             let a = sig_at(in m, in t, w32(in nodes.start, j));
             let b = sig_at(in m, in t, w32(in nodes.end, j));
-            template_calls(inout m, in t, in src, a, b, inout count);
+            template_calls(inout m, in t, in src, a, b, in heads, inout count);
         }
     }
 }

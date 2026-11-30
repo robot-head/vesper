@@ -3,6 +3,8 @@
 //! emitted expressions with the ordinary macro compiler after lowering.
 use super::*;
 use crate::parser::{self, SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL, SyntaxNode};
+use std::collections::BTreeSet;
+use vesper_core::ast::UseDecl;
 
 fn bytes(node: &SyntaxNode) -> Span {
     node.text_range().start().into()..node.text_range().end().into()
@@ -41,7 +43,12 @@ impl SourceParser<'_> {
     // A template is a token tree, so an argument can be a metavariable or
     // an argument-sequence splice. Resolve the spelling and all statically
     // known arities before allowing an expression macro through this boundary.
-    fn template_calls(&mut self, range: Span, count: &mut usize) -> Result<(), Error> {
+    fn template_calls(
+        &mut self,
+        range: Span,
+        count: &mut usize,
+        sugar_heads: &BTreeSet<&str>,
+    ) -> Result<(), Error> {
         self.pos = range.start;
         while self.pos + 1 < range.end {
             if self.kind() != K::Lower
@@ -50,6 +57,13 @@ impl SourceParser<'_> {
                     && self.tokens[self.significant[self.pos - 1]].kind == K::Dollar)
             {
                 self.bump()?;
+                continue;
+            }
+            let name = self.tokens[self.significant[self.pos]].span.clone();
+            if sugar_heads.contains(&self.source[name]) {
+                self.pos += 2;
+                self.expect(K::LParen)?;
+                self.pos = self.matching(self.pos - 1)? + 1;
                 continue;
             }
             *count += 1;
@@ -105,8 +119,16 @@ impl SourceParser<'_> {
     }
 
     fn surface_call(&mut self, node: &SyntaxNode) -> Result<(), Error> {
-        let start = self.significant_range(bytes(node)).start;
+        let call = self.significant_range(bytes(node));
+        let start = call.start;
         let name = self.tokens[self.significant[start]].span.clone();
+        let before_close = &self.tokens[self.significant[call.end - 2]];
+        if before_close.kind == K::Comma {
+            return Err(Error::new(
+                ErrorKind::Syntax,
+                Some(before_close.span.clone()),
+            ));
+        }
         let mut arity = 0;
         for arg in node.children().filter(|n| n.kind() == SURFACE_MACRO_ARG) {
             arity += 1;
@@ -136,6 +158,7 @@ pub(crate) fn validate_surface(
     source: &str,
     tokens: Vec<Token>,
     syntax: &SyntaxNode,
+    imports: &[UseDecl],
     limits: Limits,
 ) -> Result<(), Error> {
     let macro_node = |n: &SyntaxNode| matches!(n.kind(), SURFACE_MACRO_DECL | SURFACE_MACRO_CALL);
@@ -152,6 +175,23 @@ pub(crate) fn validate_surface(
     budget.work(source.len())?;
     budget.metadata(mul(tokens.len(), size_of::<usize>(), Resource::Metadata)?)?;
     let mut p = SourceParser::new(source, tokens, budget)?;
+    let mut sugar_heads: BTreeSet<_> = imports
+        .iter()
+        .flat_map(|import| import.names.iter().map(|name| name.local()))
+        .collect();
+    for declaration in syntax
+        .descendants()
+        .filter(|node| node.kind() == parser::SUGAR_DECL)
+    {
+        let mut words = p
+            .significant_range(bytes(&declaration))
+            .map(|i| &source[p.tokens[p.significant[i]].span.clone()])
+            .skip_while(|word| *word != "sugar")
+            .skip(1);
+        if let (Some(name), Some(":"), Some("call")) = (words.next(), words.next(), words.next()) {
+            sugar_heads.insert(name);
+        }
+    }
     // A forward invocation resolves just like one after its declaration.
     for node in syntax
         .descendants()
@@ -167,11 +207,16 @@ pub(crate) fn validate_surface(
     let mut count = 0;
     for node in syntax.descendants() {
         if node.kind() == SURFACE_MACRO_CALL {
+            let start = p.significant_range(bytes(&node)).start;
+            let name = &source[p.tokens[p.significant[start]].span.clone()];
+            if sugar_heads.contains(name) {
+                continue;
+            }
             count += 1;
             bound(count, limits.max_invocations, Resource::Invocations)?;
             p.surface_call(&node)?;
         } else if node.kind() == parser::SUGAR_TEMPLATE && !p.definitions.is_empty() {
-            p.template_calls(p.significant_range(bytes(&node)), &mut count)?;
+            p.template_calls(p.significant_range(bytes(&node)), &mut count, &sugar_heads)?;
         }
     }
     Ok(())
