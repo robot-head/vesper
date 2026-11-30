@@ -1,5 +1,5 @@
 use self::proto_message::{parse_message};
-use self::proto_compile::{compile_scalar_schema};
+use self::proto_compile::{compile_scalar_schema, compile_mixed_schema};
 use self::proto_scalar_codec::{ScalarKind, ScalarField, ScalarValue, encode, decode};
 
 const NEWLINE: u8 = 10;
@@ -114,6 +114,72 @@ pub fn emit_scalar_codec(
     output.extend(in source[message.name_start..message.name_end]);
     output.extend(
         in "_schema();\n    decode(in fields.as_slice(), in bytes, max_bytes, max_fields)\n}\n"
+            .as_bytes()
+    );
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+// Emit a generic strict codec for a flat message with singular and repeated
+// numeric fields. Repeated values are contiguous Elements with the same tag;
+// the runtime encodes them as one packed segment and enforces max_items.
+pub fn emit_mixed_codec(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let schema = match compile_mixed_schema(in source, max_source_bytes, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarKind};\nuse @vesper-codegen/core::proto_mixed::{Field, Element, encode, decode};\n\nfn proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_schema() -> ChunkSeq[Field] {\n    let mut fields = ChunkSeq::new[Field]();\n"
+            .as_bytes()
+    );
+    for field in schema.as_slice() {
+        output.extend(in "    fields.push(Field { number: ".as_bytes());
+        emit_decimal(inout output, field.number);
+        output.extend(in ", kind: ScalarKind::".as_bytes());
+        let variant = scalar_variant(field.kind);
+        output.extend(in variant.as_bytes());
+        if field.repeated {
+            output.extend(in ", repeated: true });\n".as_bytes());
+        } else {
+            output.extend(in ", repeated: false });\n".as_bytes());
+        }
+    }
+    output.extend(in "    fields\n}\n\npub fn proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_encode(in values: Slice[Element], max_bytes: u64, max_fields: u64, max_items: u64) -> Option[ChunkSeq[u8]] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_schema();\n    encode(in fields.as_slice(), in values, max_bytes, max_fields, max_items)\n}\n\npub fn proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_decode(in bytes: Slice[u8], max_bytes: u64, max_fields: u64, max_items: u64) -> Option[ChunkSeq[Element]] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_schema();\n    decode(in fields.as_slice(), in bytes, max_bytes, max_fields, max_items)\n}\n"
             .as_bytes()
     );
     if output.len() > max_output_bytes {
@@ -406,6 +472,21 @@ pub fn emit_with_origins(
 }
 
 test {
+    fn test_emits_ordered_mixed_codec() -> bool {
+        let source = "message M { repeated uint32 counts = 2; bool flag = 1; }";
+        let output = match emit_mixed_codec(in source.as_bytes(), 128, 2, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let ordered = "number: 1, kind: ScalarKind::Bool, repeated: false });\n    fields.push(Field { number: 2, kind: ScalarKind::U32, repeated: true";
+        let text = "encode(in fields.as_slice(), in values, max_bytes, max_fields, max_items)";
+        let unsupported = "message M { repeated string names = 1; }";
+        includes(in output.as_slice(), in ordered.as_bytes())
+            && includes(in output.as_slice(), in text.as_bytes())
+            && emit_mixed_codec(in source.as_bytes(), 128, 2, 1) == Option::None
+            && emit_mixed_codec(in unsupported.as_bytes(), 128, 1, 8192) == Option::None
+    }
+
     fn test_signed_conversion_boundaries() -> bool {
         let mut schema = ChunkSeq::new[ScalarField]();
         schema.push(ScalarField { number: 1, kind: ScalarKind::I32 });
