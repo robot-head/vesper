@@ -245,11 +245,16 @@ fn parse_resolved(
             }
             d
         })?;
-        return Ok((
-            artifact.expanded_source().to_owned(),
-            artifact.checked().parsed().clone(),
-            artifact.map,
-        ));
+        let source = artifact.expanded_source().to_owned();
+        let checked = artifact.checked().parsed();
+        let parsed = if package {
+            let mut parsed = parser::parse_expanded_package(&source, include_tests);
+            parsed.module.sugar_origins = checked.module.sugar_origins.clone();
+            parsed
+        } else {
+            checked.clone()
+        };
+        return Ok((source, parsed, artifact.map));
     }
     parsed.module.sugar_origins = expanded.regions;
     let map = expanded
