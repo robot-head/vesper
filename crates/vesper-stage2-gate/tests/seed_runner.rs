@@ -321,6 +321,65 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_result_propagation_prefers_the_local_fail_handler() {
+    with_large_stack(|| {
+        let dir = fresh("local-fail-propagation");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn wide_handler() -> Result[u64, u8] {
+    let value = handle Fail[u64] in {
+        let unreachable: u64 = Result::Err(42)?;
+        unreachable
+    } with {
+        raise(error, _) => error,
+    };
+    Result::Ok(value)
+}
+fn narrow_handler() -> Result[u64, u16] {
+    let value = handle Fail[u8] in {
+        let missing: Option[u64] = Option::None;
+        let unreachable: u64 = missing !? 42;
+        unreachable
+    } with {
+        raise(error, _) => widen_u64(error),
+    };
+    Result::Ok(value)
+}
+fn oversized_literal() -> Result[u64, u16] {
+    let value = handle Fail[u8] in {
+        let unreachable: u64 = Err(300)?;
+        unreachable
+    } with {
+        raise(_, _) => 0,
+    };
+    Result::Ok(value)
+}
+fn written_error_type() -> Result[u64, u64] {
+    let value = handle Fail[u8] in {
+        let unreachable: u64 = Result::Err(42u64)?;
+        unreachable
+    } with {
+        raise(_, _) => 0,
+    };
+    Result::Ok(value)
+}
+fn main() -> u64 {
+    let Result::Ok(wide) = wide_handler() else { return 0; };
+    let Result::Ok(narrow) = narrow_handler() else { return 0; };
+    let Result::Err(oversized) = oversized_literal() else { return 0; };
+    let Result::Err(written) = written_error_type() else { return 0; };
+    if wide == 42 && narrow == 42 && oversized == 300 && written == 42 { 42 } else { 0 }
+}
+"#;
+        let component = build(&compiler, &dir, "local-fail", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
 fn stage2_option_try_returns_to_its_owner() {
     with_large_stack(|| {
         let dir = fresh("option-propagation");
