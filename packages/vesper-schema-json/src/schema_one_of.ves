@@ -1,9 +1,11 @@
-use @vesper/serde::{Doc, Kind, Limits, doc_new};
+use @vesper/serde::{Doc, Kind, Limits, doc_new, string_equals};
 use @vesper/serde::index::{tok, utf8_valid_up_to};
+use @vesper/serde::json::{quote_json};
 use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
 use self::schema_emit::{boolean_domain, identifier, nullable_boolean_type, required_property};
 use self::schema_bound::{boolean_record_size_bound};
 use self::typed_codec::{emit_typed_codec};
+use self::typed_emit::{emit_tagged_record_decoder, put_literal};
 
 const ROOT: u64 = 0;
 const ONE_OF_KEY: Str = "oneOf";
@@ -21,6 +23,9 @@ const LINE_FEED: u8 = 10;
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
 const MIN_UNION_BRANCHES: u64 = 2;
+const STRING_TAG_SCHEMA_TOKENS: u64 = 5;
+const QUOTE: u8 = 34;
+const JSON_STRING_QUOTES: u64 = 2;
 
 copy struct StringBranch {
     tag: SourceRange,
@@ -330,24 +335,7 @@ pub fn select_string_one_of_branch(
     in input: Slice[u8],
     budget: JsonBudget
 ) -> Option[SourceRange] {
-    let mut doc = doc_new();
-    if !parsed(inout doc, in input, json_limits(budget))
-        || tok(in doc.tokens, ROOT).kind != Kind::Object
-    {
-        return Option::None;
-    }
-    let (checked, tag) = lookup_checked(
-        in doc,
-        in input,
-        ROOT,
-        in union.discriminator.as_slice(),
-        budget.max_work
-    );
-    let index = match tag {
-        Option::Some(value) if checked => value,
-        _ => return Option::None,
-    };
-    let tag = match decoded_string(in doc, in input, index) {
+    let tag = match read_string_discriminator(in input, in union.discriminator.as_slice(), budget) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -356,6 +344,139 @@ pub fn select_string_one_of_branch(
         Option::Some(value) => value,
         Option::None => Option::None,
     }
+}
+
+pub fn read_string_discriminator(
+    in input: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget
+) -> Option[ChunkSeq[u8]] {
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, json_limits(budget))
+        || tok(in doc.tokens, ROOT).kind != Kind::Object
+    {
+        return Option::None;
+    }
+    let (checked, tag) = lookup_checked(in doc, in input, ROOT, in name, budget.max_work);
+    let index = match tag {
+        Option::Some(value) if checked => value,
+        _ => return Option::None,
+    };
+    decoded_string(in doc, in input, index)
+}
+
+// Expected is a quoted JSON string, so the generator can embed all control
+// characters as JSON escapes without depending on Vesper escape syntax.
+pub fn matches_string_tag(in tag: Slice[u8], in expected: Slice[u8]) -> bool {
+    if expected.len() < JSON_STRING_QUOTES {
+        return false;
+    }
+    let end = wrapping_sub(expected.len(), 1);
+    expected.try_get(0) == Option::Some(QUOTE)
+        && expected.try_get(end) == Option::Some(QUOTE)
+        && string_equals(in expected[1..end], in tag)
+}
+
+fn project_tagged_members(
+    inout output: ChunkSeq[u8],
+    in doc: Doc,
+    in source: Slice[u8],
+    index: u64,
+    in tag_name: Slice[u8],
+    properties: bool
+) -> bool {
+    let container = tok(in doc.tokens, index);
+    if properties {
+        if container.kind != Kind::Object {
+            return false;
+        }
+        output.extend(in "{".as_bytes());
+    } else {
+        if container.kind != Kind::Array {
+            return false;
+        }
+        output.extend(in "[".as_bytes());
+    }
+    let mut member = wrapping_add(index, 1);
+    let mut separator = false;
+    while member < container.next {
+        let name = match decoded_string(in doc, in source, member) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let first = tok(in doc.tokens, member);
+        let value_index = if properties {
+            wrapping_add(member, 1)
+        } else {
+            member
+        };
+        let last = tok(in doc.tokens, value_index);
+        if name.as_slice().eq(in tag_name) {
+            if properties
+                && (last.kind != Kind::Object
+                    || last.next != wrapping_add(value_index, STRING_TAG_SCHEMA_TOKENS))
+            {
+                return false;
+            }
+        } else {
+            if separator {
+                output.extend(in ",".as_bytes());
+            }
+            output.extend(in source[first.start..last.end]);
+            separator = true;
+        }
+        member = last.next;
+    }
+    let close = if properties { "}" } else { "]" };
+    output.extend(in close.as_bytes());
+    true
+}
+
+fn tagged_payload_schema(
+    in source: Slice[u8],
+    in tag_name: Slice[u8],
+    budget: JsonBudget
+) -> Option[ChunkSeq[u8]] {
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, json_limits(budget))
+        || tok(in doc.tokens, ROOT).kind != Kind::Object
+    {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "{".as_bytes());
+    let mut member: u64 = 1;
+    while member < tok(in doc.tokens, ROOT).next {
+        if member != 1 {
+            output.extend(in ",".as_bytes());
+        }
+        let key = match decoded_string(in doc, in source, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let first = tok(in doc.tokens, member);
+        let index = wrapping_add(member, 1);
+        let last = tok(in doc.tokens, index);
+        let properties = key.as_slice().eq(in PROPERTIES_KEY.as_bytes());
+        if properties || key.as_slice().eq(in REQUIRED_KEY.as_bytes()) {
+            output.extend(in source[first.start..last.start]);
+            if !project_tagged_members(
+                inout output,
+                in doc,
+                in source,
+                index,
+                in tag_name,
+                properties
+            ) {
+                return Option::None;
+            }
+        } else {
+            output.extend(in source[first.start..last.end]);
+        }
+        member = last.next;
+    }
+    output.extend(in "}".as_bytes());
+    Option::Some(output)
 }
 
 // Read exactly one Boolean discriminator from an object before decoding the
@@ -431,6 +552,172 @@ fn codec_body_start(in source: Slice[u8]) -> Option[u64] {
         after_line = line_end;
     }
     Option::None
+}
+
+fn numbered_case(inout output: ChunkSeq[u8], in name: Slice[u8], ordinal: u64) {
+    output.extend(in name);
+    output.extend(in "Case".as_bytes());
+    put_decimal(inout output, ordinal);
+}
+
+fn append_tagged_decoder(
+    inout output: ChunkSeq[u8],
+    inout header: ChunkSeq[u8],
+    in branch_schema: Slice[u8],
+    in name: Slice[u8],
+    in tag_name: Slice[u8],
+    ordinal: u64,
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> bool {
+    let projected = match tagged_payload_schema(in branch_schema, in tag_name, budget) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut case_name = ChunkSeq::new[u8]();
+    numbered_case(inout case_name, in name, ordinal);
+    let span = SourceRange { start: 0, end: projected.len() };
+    let decoder = match emit_tagged_record_decoder(
+        in projected.as_slice(),
+        span,
+        in case_name.as_slice(),
+        budget,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let body = match codec_body_start(in decoder.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if ordinal == 0 {
+        header.extend(in decoder[0..body]);
+        output.extend(in header.as_slice());
+    } else if !header.as_slice().eq(in decoder[0..body]) {
+        return false;
+    }
+    output.extend(in decoder[body..decoder.len()]);
+    output.extend(in "\n".as_bytes());
+    output.len() <= max_output_bytes
+}
+
+fn write_string_choice(
+    inout output: ChunkSeq[u8],
+    in union: StringOneOf,
+    in name: Slice[u8]
+) -> bool {
+    output.extend(in "pub copy enum ".as_bytes());
+    choice_type(inout output, in name);
+    output.extend(in " {\n".as_bytes());
+    for ordinal in 0..union.branches.len() {
+        output.extend(in "    Choice".as_bytes());
+        numbered_case(inout output, in name, ordinal);
+        output.extend(in "(Schema".as_bytes());
+        numbered_case(inout output, in name, ordinal);
+        output.extend(in "),\n".as_bytes());
+    }
+    output.extend(in "}\n\npub fn decode_".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "(in data: Slice[u8], budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64) -> Option["
+            .as_bytes()
+    );
+    choice_type(inout output, in name);
+    output.extend(in "] {\n    let tag_name = \"".as_bytes());
+    output.extend(in union.discriminator.as_slice());
+    output.extend(
+        in "\".as_bytes();\n    let tag = match read_string_discriminator(in data, in tag_name, budget) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n"
+            .as_bytes()
+    );
+    let mut ordinal: u64 = 0;
+    for branch in union.branches.as_slice() {
+        let mut quoted = ChunkSeq::new[u8]();
+        quote_json(inout quoted, in union.tags[branch.tag.start..branch.tag.end]);
+        output.extend(in "    if matches_string_tag(in tag.as_slice(), in ".as_bytes());
+        if !put_literal(inout output, in quoted.as_slice()) {
+            return false;
+        }
+        output.extend(in ".as_bytes()) {\n        return match decode_".as_bytes());
+        numbered_case(inout output, in name, ordinal);
+        output.extend(
+            in "(in data, budget, max_fields, max_declaration_bytes, in tag_name, in tag.as_slice()) {\n            Option::Some(value) => Option::Some("
+                .as_bytes()
+        );
+        choice_type(inout output, in name);
+        output.extend(in "::Choice".as_bytes());
+        numbered_case(inout output, in name, ordinal);
+        output.extend(
+            in "(value)),\n            Option::None => Option::None,\n        };\n    }\n"
+                .as_bytes()
+        );
+        ordinal = wrapping_add(ordinal, 1);
+    }
+    output.extend(in "    Option::None\n}\n".as_bytes());
+    true
+}
+
+// Generate a tagged enum decoder. Each inline branch has a required string
+// const tag and Boolean or nullable Boolean fields. The tag is represented by
+// the enum variant. The selected decoder validates the original input bytes.
+pub fn emit_string_one_of_decoder(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    in discriminator: Slice[u8],
+    budget: JsonBudget,
+    max_branches: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if max_fields == 0
+        || name.len() > max_output_bytes
+        || discriminator.len() > max_output_bytes
+        || !identifier(in name)
+        || !identifier(in discriminator)
+    {
+        return Option::None;
+    }
+    let union = match string_one_of_branches(
+        in input,
+        schema,
+        in discriminator,
+        budget,
+        max_branches,
+        max_fields
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    let mut header = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/schema-json::schema_one_of::{read_string_discriminator, matches_string_tag};\n"
+            .as_bytes()
+    );
+    let mut ordinal: u64 = 0;
+    for branch in union.branches.as_slice() {
+        if !append_tagged_decoder(
+            inout output,
+            inout header,
+            in input[branch.schema.start..branch.schema.end],
+            in name,
+            in discriminator,
+            ordinal,
+            budget,
+            wrapping_sub(max_fields, 1),
+            max_output_bytes
+        ) {
+            return Option::None;
+        }
+        ordinal = wrapping_add(ordinal, 1);
+    }
+    if !write_string_choice(inout output, in union, in name) || output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
 }
 
 fn choice_type(inout output: ChunkSeq[u8], in name: Slice[u8]) {
@@ -767,6 +1054,17 @@ test {
             );
             let overlapping_span = SourceRange { start: 0, end: overlapping.len() };
             source[selected.start..selected.end].eq(in expected.as_slice())
+                && emit_string_one_of_decoder(
+                    in source.as_slice(),
+                    span,
+                    in "Flag".as_bytes(),
+                    in "kind".as_bytes(),
+                    budget(),
+                    3,
+                    1,
+                    8192
+                )
+                    != Option::None
                 && select_string_one_of_branch(in union, in unknown.as_slice(), budget())
                     == Option::None
                 && select_string_one_of_branch(in union, in wrong_type.as_slice(), budget())
