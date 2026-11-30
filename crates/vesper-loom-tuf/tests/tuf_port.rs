@@ -1,5 +1,9 @@
 //! Differential and ABBA flip-gate tests for `@vesper/loom-tuf`
 //! (Rust-exit SH6 lane 16, #1411 / #2295).
+#[path = "../port/binding.rs"]
+#[allow(dead_code)]
+mod binding;
+
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::KeySize;
 use aws_lc_rs::signature::{
@@ -184,7 +188,7 @@ mod reference {
     }
     pub fn verify_role_quorum(
         payload: &[u8],
-        role_keyids: &[[u8; 32]],
+        role_keyids: &[[u8; KEYID_LEN]],
         threshold: u64,
         keys: &[RoleKey<'_>],
         signatures: &[RoleSignature<'_>],
@@ -192,7 +196,7 @@ mod reference {
         if threshold == 0 {
             return Err("invalid role threshold");
         }
-        let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut seen: BTreeSet<[u8; KEYID_LEN]> = BTreeSet::new();
         let mut valid = 0u64;
         for s in signatures {
             if !seen.insert(s.keyid) {
@@ -275,6 +279,36 @@ fn typed_keys() -> Vec<TypedKey> {
     keys
 }
 
+/// Length arrays that wrap the running sum must be refused, not sliced.
+#[test]
+fn role_quorum_refuses_overflowing_lengths() {
+    const BAD_INPUT: u64 = 3;
+    let id = [7u8; KEYID_LEN];
+    let both_ids = [id, [8u8; KEYID_LEN]].concat();
+    for (key_lens, sig_lens) in [
+        (vec![u64::MAX, 2], vec![1u64, 0]),
+        (vec![1u64, 0], vec![u64::MAX, 2]),
+        (vec![u64::MAX - 1, 3], vec![1u64, 0]),
+    ] {
+        let status = binding::tuf_verify_role_quorum(
+            b"payload",
+            &id,
+            1,
+            &both_ids,
+            &[1, 1],
+            &[0u8],
+            &key_lens,
+            &id,
+            &[0u8],
+            &sig_lens[..1],
+        );
+        assert_eq!(
+            status, BAD_INPUT,
+            "key_lens {key_lens:?} sig_lens {sig_lens:?}"
+        );
+    }
+}
+
 #[test]
 fn role_quorum_matches_tough_reference() {
     let keys = typed_keys();
@@ -294,8 +328,8 @@ fn role_quorum_matches_tough_reference() {
     truncated.truncate(truncated.len() - 1);
     let mut flipped = good[4].clone();
     flipped[10] ^= 1;
-    let authorized: Vec<[u8; 32]> = keys.iter().take(4).map(|k| k.id).collect();
-    let all: Vec<[u8; 32]> = keys.iter().map(|k| k.id).collect();
+    let authorized: Vec<[u8; KEYID_LEN]> = keys.iter().take(4).map(|k| k.id).collect();
+    let all: Vec<[u8; KEYID_LEN]> = keys.iter().map(|k| k.id).collect();
     fn sig_of<'a>(keys: &[TypedKey], i: usize, bytes: &'a [u8]) -> RoleSignature<'a> {
         RoleSignature {
             keyid: keys[i].id,
@@ -328,7 +362,7 @@ fn role_quorum_matches_tough_reference() {
         vec![sig!(0, &good[0]), sig!(2, &good[2]), sig!(0, &good[0])],
         vec![
             RoleSignature {
-                keyid: [9; 32],
+                keyid: [9; KEYID_LEN],
                 sig: &good[0],
             },
             sig!(1, &good[1]),
@@ -1139,7 +1173,7 @@ fn abba_role_quorum() {
             sig: s,
         })
         .collect();
-    let role: Vec<[u8; 32]> = keys.iter().map(|k| k.id).collect();
+    let role: Vec<[u8; KEYID_LEN]> = keys.iter().map(|k| k.id).collect();
     let threshold = keys.len() as u64;
     let run_rust = || {
         for _ in 0..ABBA_QUORUM_OPS {
