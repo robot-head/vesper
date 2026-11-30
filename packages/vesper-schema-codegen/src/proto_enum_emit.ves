@@ -1,11 +1,14 @@
-use self::proto_enum_decl::{parse, EnumMember};
+use self::proto_enum_decl::{parse, EnumDeclaration, EnumMember};
 use self::proto_enum_features::{EnumType, parse_edition, resolve};
-use self::proto_emit::{emit_decimal, append_qualified_name};
+use self::proto_emit::{
+    emit_decimal, append_qualified_name, EmittedMessage, Origin, origin, start_position
+};
 use self::proto_descriptor_graph::{
     DescriptorEnums, DescriptorLimits, read_descriptor_graph, read_descriptor_enums
 };
 
 const TYPE_PREFIX: Str = "ProtoEnum_";
+const DECLARATION_PREFIX: Str = "pub copy enum ";
 const VARIANT_PREFIX: Str = "Value_";
 const UNKNOWN_PREFIX: Str = "UnknownWire_";
 const VARIANT_SEPARATOR: Str = "_";
@@ -73,11 +76,26 @@ pub fn emit(
     max_members: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
+    let (schema, enum_type) = match parse_source_enum(in source, max_source_bytes, max_members) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    match emit_parsed_enum(in source, in schema, enum_type, max_output_bytes) {
+        Option::Some(value) => Option::Some(value.source),
+        Option::None => Option::None,
+    }
+}
+
+pub fn parse_source_enum(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_members: u64
+) -> Option[(EnumDeclaration, EnumType)] {
     if source.len() > max_source_bytes {
         return Option::None;
     }
-    let (schema, enum_type) = match parse_edition(in source, max_source_bytes, max_members) {
-        Option::Some(value) => (value.declaration, value.enum_type),
+    match parse_edition(in source, max_source_bytes, max_members) {
+        Option::Some(value) => Option::Some((value.declaration, value.enum_type)),
         Option::None => {
             let parsed = match parse(in source, max_members) {
                 Option::Some(value) => value,
@@ -87,9 +105,18 @@ pub fn emit(
                 Option::Some(value) => value,
                 Option::None => return Option::None,
             };
-            (parsed, kind)
+            Option::Some((parsed, kind))
         },
-    };
+    }
+}
+
+// The declaration's spans index the exact source passed to its parser.
+pub fn emit_parsed_enum(
+    in source: Slice[u8],
+    in schema: EnumDeclaration,
+    enum_type: EnumType,
+    max_output_bytes: u64
+) -> Option[EmittedMessage] {
     let mut output = ChunkSeq::new[u8]();
     output.extend(in ENUM_IMPORTS.as_bytes());
     if !append_enum(
@@ -103,7 +130,21 @@ pub fn emit(
     ) {
         return Option::None;
     }
-    Option::Some(output)
+    let start = wrapping_add(ENUM_IMPORTS.len(), DECLARATION_PREFIX.len());
+    let name_len = wrapping_sub(schema.name_end, schema.name_start);
+    let end = wrapping_add(start, wrapping_add(TYPE_PREFIX.len(), name_len));
+    let mut position = start_position();
+    let mut origins = ChunkSeq::new[Origin]();
+    origins.push(origin(
+        in source,
+        inout position,
+        schema.name_start,
+        schema.name_end,
+        start,
+        end,
+        0
+    ));
+    Option::Some(EmittedMessage { source: output, origins: origins })
 }
 
 // Generate enum declarations and codecs in descriptor declaration order. Names
@@ -185,7 +226,7 @@ fn append_enum(
     max_output_bytes: u64
 ) -> bool {
     let open = enum_type == EnumType::OpenEnum;
-    output.extend(in "pub copy enum ".as_bytes());
+    output.extend(in DECLARATION_PREFIX.as_bytes());
     type_name(inout output, in name);
     output.extend(in " {\n".as_bytes());
     for member in members {
