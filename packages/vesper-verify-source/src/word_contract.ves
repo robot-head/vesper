@@ -153,6 +153,8 @@ pub fn take_type(inout p: Parser, in src: Slice[u8], width: u64) -> bool {
     true
 }
 struct WordGraph {
+    memory: self::word_memory::Memory,
+    bounds: ChunkSeq[Goal],
     g: Builder,
     width: u64,
     falsity: u64,
@@ -191,13 +193,48 @@ fn expression(
             a.extend(in w.result_bits.as_slice());
         } else if index < p.params.len() {
             advance(inout p);
-            if p.sequence_params.try_get(index) == Option::Some(true)
-                && !self::slice_word::length(inout p, in src)
-            {
-                return Option::None;
-            }
+            let start = w32(in p.tokens.start, p.pos);
             for b in 0..w.width {
                 a.push(input_bit(wrapping_add(wrapping_mul(index, w.width), b)));
+            }
+            if p.sequence_params.try_get(index) == Option::Some(true) {
+                let pos = p.pos;
+                let end = p.last_end;
+                if !self::slice_word::length(inout p, in src) {
+                    p.pos = pos;
+                    p.last_end = end;
+                    if !w.allow_result || !self::slice_word::index_start(inout p, in src) {
+                        return Option::None;
+                    }
+                    let sub = match expression(
+                        inout p,
+                        in src,
+                        inout w,
+                        0,
+                        wrapping_add(depth, 1)
+                    ) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                    if !self::slice_word::end_index(inout p, in src) {
+                        return Option::None;
+                    }
+                    let bound = match predicate(inout w.g, in sub, in a, true) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                    w.bounds.push(Goal {
+                        failure: REFUTED,
+                        wire: bound,
+                        unconditional_wire: bound,
+                        start: start,
+                        end: p.last_end
+                    });
+                    a = match self::word_memory::observe(inout w.memory, inout w.g, index, in sub) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                }
             }
         } else {
             let op = if take_word(inout p, in src, in WRAPPING_ADD) {
@@ -376,6 +413,8 @@ pub fn verify(
         Option::None => return (name, invalid),
     };
     let mut w = WordGraph {
+        memory: self::word_memory::empty(bits, opposite(falsity)),
+        bounds: ChunkSeq::new[Goal](),
         g: g,
         width: width,
         falsity: falsity,
@@ -387,15 +426,34 @@ pub fn verify(
     let mut goals = ChunkSeq::new[Goal]();
     let mut returns = opposite(falsity);
     if !proof {
-        let overflow_effect = take_word(inout p, in src, in EFFECT_ROW);
-        if overflow_effect {
-            if !take(inout p, k_l_bracket())
-                || !take_word(inout p, in src, in FAIL_EFFECT)
-                || !take(inout p, k_l_bracket())
-                || !take_word(inout p, in src, in OVERFLOW_TYPE)
-                || !take(inout p, k_r_bracket())
-                || !take(inout p, k_r_bracket())
-            {
+        let mut overflow_effect = false;
+        let mut bounds_effect = false;
+        let effect_row = take_word(inout p, in src, in EFFECT_ROW);
+        if effect_row {
+            if !take(inout p, k_l_bracket()) {
+                return (name, invalid);
+            }
+            loop {
+                if !take_word(inout p, in src, in FAIL_EFFECT) || !take(inout p, k_l_bracket()) {
+                    return (name, invalid);
+                }
+                if !overflow_effect && take_word(inout p, in src, in OVERFLOW_TYPE) {
+                    overflow_effect = true;
+                } else if !bounds_effect
+                    && take_word(inout p, in src, in self::slice_word::BOUNDS_TYPE)
+                {
+                    bounds_effect = true;
+                } else {
+                    return (name, invalid);
+                }
+                if !take(inout p, k_r_bracket()) {
+                    return (name, invalid);
+                }
+                if !take(inout p, k_comma()) {
+                    break;
+                }
+            }
+            if !take(inout p, k_r_bracket()) {
                 return (name, invalid);
             }
         }
@@ -458,11 +516,19 @@ pub fn verify(
             }
             advance(inout p);
         }
-        if spec.invariants.len() != 0 {
-            let inputs = wrapping_add(bits, wrapping_mul(width, symbols.len()));
-            if ambiguous || inputs > MAX_WORD_INPUT_BITS {
+        let reads = self::word_memory::demand(in p, clauses_at, p.pos);
+        let has_loop = spec.invariants.len() != 0;
+        let head_bits = if has_loop {
+            wrapping_mul(width, symbols.len())
+        } else {
+            0
+        };
+        let first_read = wrapping_add(bits, head_bits);
+        if has_loop || reads != 0 {
+            if (has_loop && ambiguous) || first_read > MAX_WORD_INPUT_BITS {
                 return (name, invalid);
             }
+            let inputs = wrapping_add(first_read, wrapping_mul(width, reads));
             w.g = match new(inputs) {
                 Option::Some(v) => v,
                 Option::None => return (name, invalid),
@@ -472,6 +538,7 @@ pub fn verify(
                 Option::None => return (name, invalid),
             };
             w.falsity = falsity;
+            w.memory = self::word_memory::empty(first_read, opposite(falsity));
         }
         end_byte = p.last_end;
         after_body = p.pos;
@@ -494,6 +561,8 @@ pub fn verify(
             inout w.g,
             function_start,
             overflow_effect,
+            bounds_effect,
+            inout w.memory,
             in p.sequence_params,
             sink mutable_bindings,
             sink spec,
@@ -565,6 +634,25 @@ pub fn verify(
     }
     if budget == 0 {
         return (name, unlocated(UNKNOWN));
+    }
+    for bound in w.bounds {
+        let bad = match conjunction(inout w.g, returns, opposite(bound.wire)) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        goals.push(Goal {
+            failure: REFUTED,
+            wire: opposite(bad),
+            unconditional_wire: bound.wire,
+            start: bound.start,
+            end: bound.end
+        });
+    }
+    if w.memory.consistent != opposite(falsity) {
+        pre = match conjunction(inout w.g, pre, w.memory.consistent) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
     }
     let inhabited = satisfiable(in w.g, pre, budget);
     if inhabited != SAT {
