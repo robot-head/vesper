@@ -22,6 +22,7 @@ const OPTION_END_OFFSET: u64 = 6;
 const OPTION_TOKEN_COUNT: u64 = 7;
 const MESSAGE_SCOPE: u64 = 1;
 const EDITION_HEADER_TOKENS: u64 = 4;
+const SPACE: u8 = 32;
 
 pub copy enum RepeatedEncoding {
     PackedValues,
@@ -31,6 +32,8 @@ pub copy enum RepeatedEncoding {
 pub copy struct RepeatedU64Schema {
     pub number: u64,
     pub encoding: RepeatedEncoding,
+    pub name_start: u64,
+    pub name_end: u64,
 }
 
 struct NormalizedSchema {
@@ -41,7 +44,8 @@ struct NormalizedSchema {
     message_feature: Option[bool],
 }
 
-// Strip exactly one supported option before the narrow message parser runs.
+// Replace supported option bytes with spaces before the message parser runs.
+// Keeping the source length unchanged preserves all later field-name offsets.
 // Require it immediately after a field number and before its semicolon;
 // every other bracketed option remains rejected.
 fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
@@ -141,6 +145,9 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
                 message_feature = Option::Some(setting);
             }
             result.extend(in source[start..token.start]);
+            for _ in token.start..end.end {
+                result.push(SPACE);
+            }
             start = end.end;
             index = wrapping_add(index, OPTION_TOKEN_COUNT);
         } else if source[token.start..token.end].eq(in "[".as_bytes()) {
@@ -222,6 +229,9 @@ fn normalize_packed(in source: Slice[u8]) -> Option[NormalizedSchema] {
                 return Option::None;
             };
             result.extend(in source[start..token.start]);
+            for _ in token.start..close.end {
+                result.push(SPACE);
+            }
             start = close.end;
             index = wrapping_add(wrapping_add(index, PACKED_NEXT_OFFSET), extra);
         } else {
@@ -323,7 +333,12 @@ pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[Rep
         },
         Option::None => encoding,
     };
-    Option::Some(RepeatedU64Schema { number: field.number, encoding: encoding })
+    Option::Some(RepeatedU64Schema {
+        number: field.number,
+        encoding: encoding,
+        name_start: field.name_start,
+        name_end: field.name_end
+    })
 }
 
 // Decode a single repeated uint64 field, accepting both unpacked occurrences
@@ -504,6 +519,19 @@ pub fn encode_u64(
 }
 
 test {
+    fn has_readings_name(in source: Slice[u8], schema: RepeatedU64Schema) -> bool {
+        source[schema.name_start..schema.name_end].eq(in "readings".as_bytes())
+    }
+    fn test_schema_field_name_offsets_survive_feature_options() -> bool {
+        let input = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 readings = 8 [features.repeated_field_encoding = EXPANDED]; }";
+        let schema = match compile_schema(in input.as_bytes(), 256) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        has_readings_name(in input.as_bytes(), schema)
+            && schema.number == 8
+            && schema.encoding == RepeatedEncoding::UnpackedValues
+    }
     fn test_editions_feature_scopes_and_precedence() -> bool {
         let inherited = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { repeated uint64 x = 1; }";
         let message = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 x = 1; }";
