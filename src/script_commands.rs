@@ -14,7 +14,7 @@ use vesper::{
     packages::script::{self, Frontmatter, Script, Tier},
     runtime::Value,
 };
-use vesper_loom_cas::{CasError, DerivationInputs, Domain, ObjectId, Store, blob_id};
+use vesper_loom_cas::{CasError, DerivationInputs, Domain, ObjectId, Store, Tree, blob_id};
 
 const AGENT_MODE: &str = "VESPER_AGENT_MODE";
 const CACHE_OVERRIDE: &str = "VESPER_SCRIPT_CACHE";
@@ -386,27 +386,32 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
             exit_value(result)?
         }
         Tier::Aot => {
-            let cached = cache(&script, &source, tier, |output, cache| {
-                let command = vsys_commands::Command {
-                    command: "build",
-                    format: "",
-                    package: &script.package,
-                    module: &script.package.module,
-                    entry: "main",
-                    output: Some(output.to_owned()),
-                    target: None,
-                    optimize: true,
-                    linker: "cc",
-                    link_search: &[],
-                    json: false,
-                    exclusive: false,
-                };
+            let mut command = vsys_commands::Command {
+                command: "build",
+                format: "",
+                package: &script.package,
+                module: &script.package.module,
+                entry: "main",
+                output: None,
+                target: None,
+                optimize: true,
+                linker: "cc",
+                link_search: &[],
+                json: false,
+                exclusive: false,
+            };
+            let cache = ArtifactCache::open(cache_root()?)?;
+            let prepared =
+                vsys_commands::prepare_script_objects(&command, &checked, &imports, &cache.root)?;
+            let objects = prepared.as_ref().map_or(&[][..], |o| o.paths.as_slice());
+            let cached = cache_artifact(&cache, &script, &source, tier, objects, |output| {
+                command.output = Some(output.to_owned());
                 if let Some(partition) = script.aot_partition(&checked, &imports) {
-                    let caller = cache.caller_object(&script, &partition)?;
+                    let caller = cache.caller_object(&script.dependency_inputs, &partition)?;
                     let dependencies = match cache.library_objects(&partition, checked.world())? {
                         Some(objects) => objects,
-                        None => vec![
-                            checked
+                        None => vec![LibraryObject {
+                            bytes: checked
                                 .with_lowering(None, |world| {
                                     vesper::native::export::object(
                                         world,
@@ -416,7 +421,8 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                                     )
                                 })
                                 .map_err(|error| error.to_string())?,
-                        ],
+                            offset: 0,
+                        }],
                     };
                     vsys_commands::link_objects(
                         &command,
@@ -424,20 +430,23 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                         &imports,
                         output,
                         &caller,
-                        &dependencies,
+                        dependencies.iter().map(LibraryObject::payload),
+                        Some(objects),
                     )
-                    .map(|_| ())
+                    .map(|_| BuiltArtifact::File)
                 } else {
-                    vsys_commands::build(&command, &checked, &imports).map(|_| ())
+                    vsys_commands::build_with_objects(&command, &checked, &imports, Some(objects))
+                        .map(|_| BuiltArtifact::File)
                 }
             })?;
             launch(&cached, path, &trailing)?
         }
         Tier::Sandbox => {
-            let cached = cache(&script, &source, tier, |output, _| {
+            let cache = ArtifactCache::open(cache_root()?)?;
+            let cached = cache_artifact(&cache, &script, &source, tier, &[], |_| {
                 let artifact = vesper::wasm_backend::compile_script(checked.world(), "main")
                     .map_err(|e| e.to_string())?;
-                vesper::atomic_file::atomic_write(output, &artifact.component)
+                Ok(BuiltArtifact::Bytes(artifact.component))
             })?;
             let mut args = vec![
                 cached.into_os_string(),
@@ -607,47 +616,92 @@ fn cache_root() -> Result<PathBuf, String> {
     })
 }
 
-struct ArtifactCache<'a> {
-    root: &'a Path,
-    cas: &'a Store,
-    compiler: &'a str,
-    host: &'a str,
+struct ArtifactCache {
+    root: PathBuf,
+    cas: Store,
+    compiler: String,
+    host: &'static str,
 }
 
-impl ArtifactCache<'_> {
+struct LibraryObject {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl LibraryObject {
+    fn payload(&self) -> &[u8] {
+        &self.bytes[self.offset..]
+    }
+}
+
+enum BuiltArtifact {
+    File,
+    Bytes(Vec<u8>),
+}
+
+impl ArtifactCache {
+    fn open(root: PathBuf) -> Result<Self, String> {
+        let filesystem = |error: io::Error| format!("{}: {error}", root.display());
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(&root).map_err(filesystem)?;
+        let meta = fs::symlink_metadata(&root).map_err(filesystem)?;
+        if !meta.is_dir() || !cache_is_private(&meta) {
+            return Err(format!(
+                "{} must be a private directory owned by the current user",
+                root.display()
+            ));
+        }
+        let cas = Store::open(root.join("cas")).map_err(|error| error.to_string())?;
+        let compiler = compiler_identity().map_err(filesystem)?;
+        let (host, _) = vesper::packages::vsys_target(None)?;
+        Ok(Self {
+            root,
+            cas,
+            compiler,
+            host,
+        })
+    }
+
     fn caller_object(
         &self,
-        script: &Script,
+        dependency_inputs: &std::collections::BTreeMap<String, [u8; 32]>,
         partition: &script::AotPartition,
     ) -> Result<Vec<u8>, String> {
         let isa = vesper::native::object_isa_optimized(partition.caller.world(), None, true)?;
         let id = self.input(&partition.caller_input)?;
-        let mut inputs = DerivationInputs::new(Domain::Artifact, CALLER_DERIVATION, self.compiler)
+        let mut inputs = DerivationInputs::new(Domain::Artifact, CALLER_DERIVATION, &self.compiler)
             .with_target(self.host)
             .with_input("caller", id);
         for flag in isa.flags().iter().chain(isa.isa_flags()) {
             inputs = inputs.with_option(flag.name, flag.value_string());
         }
-        for (name, implementation) in &script.dependency_inputs {
-            let id = match partition.interfaces.get(name) {
-                Some(header) => {
-                    self.cas
-                        .put_blob(Domain::Interface, header)
-                        .map_err(|error| error.to_string())?
-                        .id
-                }
-                None => self.input(implementation)?,
-            };
+        for (name, header) in &partition.interfaces {
+            let id = self
+                .cas
+                .put_blob(Domain::Interface, header)
+                .map_err(|e| e.to_string())?
+                .id;
             inputs = inputs.with_input(name, id);
         }
-        let (_, bytes) = self.artifact(&inputs, CALLER_OBJECT_SUFFIX, |output| {
-            let bytes = partition
+        for (name, digest) in dependency_inputs {
+            if !partition.interfaces.contains_key(name) {
+                inputs = inputs.with_input(name, self.input(digest)?);
+            }
+        }
+        let (_, bytes) = self.artifact(&inputs, CALLER_OBJECT_SUFFIX, |_| {
+            partition
                 .caller
                 .with_lowering(None, |world| {
                     vesper::native::script_caller_object(world, "main", None, &partition.imports)
                 })
-                .map_err(|error| error.to_string())?;
-            fs::write(output, bytes).map_err(|error| error.to_string())
+                .map(BuiltArtifact::Bytes)
+                .map_err(|error| error.to_string())
         })?;
         Ok(bytes)
     }
@@ -656,39 +710,48 @@ impl ArtifactCache<'_> {
         &self,
         partition: &script::AotPartition,
         context: &vesper::check::World,
-    ) -> Result<Option<Vec<Vec<u8>>>, String> {
+    ) -> Result<Option<Vec<LibraryObject>>, String> {
         use vesper::native::export;
         let Some(modules) = &partition.leaf_modules else {
             return Ok(None);
         };
-        let mut objects = Vec::new();
+        let interfaces = &partition.interfaces;
+        let libraries = &partition.libraries;
         // The module input fixes the leaf's NaN policy. Bind the host ISA flags
         // as well, including any additional requirements of the linked program.
         let isa = vesper::native::object_isa_optimized(context, None, true)?;
-        for (name, module) in modules {
+        let modules: Vec<_> = modules.iter().collect();
+        vesper::native::compile_packages(&modules, |&(name, unit)| {
+            let module = &unit.module;
             let mut module_bytes = Vec::new();
             ciborium::into_writer(module, &mut module_bytes).map_err(|e| e.to_string())?;
-            let header = &partition.interfaces[name];
+            let header = &interfaces[name];
             let header_id = self
                 .cas
                 .put_blob(Domain::Interface, header)
                 .map_err(|e| e.to_string())?
                 .id;
             let mut inputs =
-                DerivationInputs::new(Domain::Artifact, LIBRARY_DERIVATION, self.compiler)
+                DerivationInputs::new(Domain::Artifact, LIBRARY_DERIVATION, &self.compiler)
                     .with_target(self.host)
                     .with_input("module", self.input(&module_bytes)?)
                     .with_input("interface", header_id);
             for flag in isa.flags().iter().chain(isa.isa_flags()) {
                 inputs = inputs.with_option(flag.name, flag.value_string());
             }
+            for dependency in &unit.dependencies {
+                let header = self
+                    .cas
+                    .put_blob(Domain::Interface, &interfaces[dependency])
+                    .map_err(|e| e.to_string())?;
+                inputs = inputs.with_input(dependency, header.id);
+            }
             let mut prefix = LIBRARY_MAGIC.to_vec();
             prefix.extend_from_slice(&(header.len() as u64).to_le_bytes());
             prefix.extend_from_slice(header);
             prefix.resize(prefix.len().next_multiple_of(align_of::<u64>()), 0);
-            let cached = self.artifact(&inputs, LIBRARY_SUFFIX, |output| {
-                use std::io::Write;
-                let checked = vesper::check::check(module);
+            let cached = self.artifact(&inputs, LIBRARY_SUFFIX, |_| {
+                let checked = unit.check();
                 if !checked.diagnostics.is_empty() {
                     return Err("cannot check the native leaf independently".into());
                 }
@@ -696,32 +759,39 @@ impl ArtifactCache<'_> {
                 let library = export::plan_native(
                     &checked.world,
                     &public,
-                    &partition.libraries.library,
+                    &libraries.library,
                     &Default::default(),
                 )
                 .map_err(|_| "unsupported independent native ABI")?;
-                let mut expected = partition.libraries.clone();
+                let mut expected = libraries.clone();
                 expected.functions.retain(|f| public.contains(&f.name));
                 if expected != library {
                     return Err("independent native ABI differs from the linked program".into());
                 }
-                let object = export::object(&checked.world, &library, None, true)?;
-                let mut file = fs::File::create(output).map_err(|e| e.to_string())?;
-                file.write_all(&prefix)
-                    .and_then(|_| file.write_all(&object))
-                    .map_err(|e| e.to_string())
+                let object = export::object_with_imports(
+                    &checked.world,
+                    &library,
+                    None,
+                    true,
+                    &unit.imports,
+                )?;
+                let mut bundle = Vec::with_capacity(prefix.len() + object.len());
+                bundle.extend_from_slice(&prefix);
+                bundle.extend_from_slice(&object);
+                Ok(BuiltArtifact::Bytes(bundle))
             });
             // Unsupported independent compilation still has the checked whole-program path.
-            let Ok((_, mut bundle)) = cached else {
+            let Ok((_, bundle)) = cached else {
                 return Ok(None);
             };
             if !bundle.starts_with(&prefix) {
                 return Err("invalid cached native library header".into());
             }
-            bundle.drain(..prefix.len());
-            objects.push(bundle);
-        }
-        Ok(Some(objects))
+            Ok(Some(LibraryObject {
+                bytes: bundle,
+                offset: prefix.len(),
+            }))
+        })
     }
 
     fn input(&self, bytes: &[u8]) -> Result<ObjectId, String> {
@@ -735,7 +805,7 @@ impl ArtifactCache<'_> {
         &self,
         inputs: &DerivationInputs,
         suffix: &str,
-        build: impl FnOnce(&Path) -> Result<(), String>,
+        build: impl FnOnce(&Path) -> Result<BuiltArtifact, String>,
     ) -> Result<(ObjectId, Vec<u8>), String> {
         let key = inputs.key().map_err(|error| error.to_string())?;
         let lock_path = self.root.join(format!("lock-{}", key.0.to_hex()));
@@ -760,20 +830,30 @@ impl ArtifactCache<'_> {
                 | CasError::Corrupt { .. }
                 | CasError::CorruptDerivationRecord { .. },
             ) => {
-                let scratch = Scratch::new(self.root)?;
+                let scratch = Scratch::new(&self.root)?;
                 let path = scratch.0.join(format!("script{suffix}"));
-                build(&path)?;
-                let output = self
-                    .cas
-                    .put_file(Domain::Artifact, &path)
-                    .map_err(|error| error.to_string())?
-                    .id;
+                let (output, bytes) = match build(&path)? {
+                    BuiltArtifact::Bytes(bytes) => {
+                        let object = self
+                            .cas
+                            .put_blob(Domain::Artifact, &bytes)
+                            .map_err(|error| error.to_string())?;
+                        (object.id, bytes)
+                    }
+                    BuiltArtifact::File => {
+                        let object = self
+                            .cas
+                            .put_file(Domain::Artifact, &path)
+                            .map_err(|error| error.to_string())?;
+                        let bytes = self
+                            .cas
+                            .read_blob(&object.id)
+                            .map_err(|error| error.to_string())?;
+                        (object.id, bytes)
+                    }
+                };
                 self.cas
                     .publish_derivation(inputs, output)
-                    .map_err(|error| error.to_string())?;
-                let bytes = self
-                    .cas
-                    .read_blob(&output)
                     .map_err(|error| error.to_string())?;
                 Ok((output, bytes))
             }
@@ -782,50 +862,246 @@ impl ArtifactCache<'_> {
     }
 }
 
-fn cache(
+fn fingerprint(input: &impl serde::Serialize) -> Option<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    let mut writer = io::BufWriter::new(&mut hasher);
+    ciborium::into_writer(input, &mut writer).ok()?;
+    writer.into_inner().ok()?;
+    Some(hasher.finalize())
+}
+
+/// A successful ordinary package check, keyed by the compiler and its exact
+/// assembled AST (including visibility, import resolution and source spans).
+pub(crate) struct PackageCheck {
+    cache: ArtifactCache,
+    inputs: DerivationInputs,
+    digest: blake3::Hash,
+}
+
+impl PackageCheck {
+    pub(crate) fn open(
+        module: &vesper::ast::Module,
+        target: Option<&str>,
+        features: Option<&str>,
+    ) -> Option<Self> {
+        const CACHE_DIR: &str = "checks";
+        const BUILDER: &str = "vesper.package.check.v1";
+        // A swap may record differential results or use a different checker.
+        if vesper::swap_input::enabled() || env::var_os("VESPER_HYBRID_SCOPES").is_some() {
+            return None;
+        }
+        let root = vesper::native::code_cache_root()?.join(CACHE_DIR);
+        let cache = ArtifactCache::open(root).ok()?;
+        let digest = fingerprint(module)?;
+        let inputs = DerivationInputs::new(Domain::Artifact, BUILDER, &cache.compiler)
+            .with_target(target.unwrap_or(cache.host))
+            .with_option("features", features.unwrap_or_default())
+            .with_input("module", blob_id(Domain::Source, digest.as_bytes()));
+        Some(Self {
+            cache,
+            inputs,
+            digest,
+        })
+    }
+
+    pub(crate) fn hit(&self) -> bool {
+        self.cache
+            .cas
+            .lookup_derivation(&self.inputs)
+            .ok()
+            .flatten()
+            .and_then(|id| self.cache.cas.read_blob(&id).ok())
+            .is_some_and(|bytes| bytes == self.digest.as_bytes())
+    }
+
+    pub(crate) fn record(self) {
+        let digest = self.digest.as_bytes();
+        if self.cache.input(digest).is_ok()
+            && let Ok(output) = self.cache.cas.put_blob(Domain::Artifact, digest)
+        {
+            let _ = self.cache.cas.publish_derivation(&self.inputs, output.id);
+        }
+    }
+}
+
+/// Objects staged for a single native link. Dropping the owner removes the directory.
+pub(crate) struct PackageLinkObjects {
+    _scratch: Scratch,
+    pub paths: Vec<PathBuf>,
+}
+
+const PACKAGE_CACHE_DIR: &str = "packages";
+const CALLER_FILE: &str = "caller.o";
+
+/// Exact input to an already checked package link. The CAS tree owns the
+/// original caller blob and library bundles, so GC preserves their contents.
+pub(crate) struct PackageBuild {
+    cache: ArtifactCache,
+    inputs: DerivationInputs,
+    digest: blake3::Hash,
+}
+
+impl PackageBuild {
+    pub(crate) fn open(
+        module: &vesper::ast::Module,
+        pkg: &vesper::packages::Assembled,
+        deps: &script::NativeDependencies,
+    ) -> Option<Self> {
+        const BUILDER: &str = "vesper.native.package-link.v1";
+        // Explicit optimization modes and pass diagnostics require the normal pipeline.
+        const OVERRIDES: &[&str] = &[
+            "VESPER_CLIF_OPT",
+            "VESPER_VECTORIZE",
+            "VESPER_OPT_POLICY",
+            "VESPER_OPT_POLICY_SCREEN",
+            "VESPER_INLINE_LOG",
+            "VESPER_HYBRID_SCOPES",
+        ];
+        if !deps.has_separate_packages()
+            || !pkg.objects.is_empty()
+            || vesper::swap_input::enabled()
+            || OVERRIDES.iter().any(|name| env::var_os(name).is_some())
+        {
+            return None;
+        }
+        let root = vesper::native::code_cache_root()?.join(PACKAGE_CACHE_DIR);
+        let cache = ArtifactCache::open(root).ok()?;
+        let files: Vec<_> = pkg
+            .sources
+            .files
+            .iter()
+            .map(|f| (&f.display, f.base, &f.text))
+            .collect();
+        let digest = fingerprint(&(module, deps, files))?;
+        let isa = vesper::native::object_isa(None).ok()?;
+        let mut inputs = DerivationInputs::new(Domain::Artifact, BUILDER, &cache.compiler)
+            .with_target(cache.host)
+            .with_input("graph", blob_id(Domain::Source, digest.as_bytes()));
+        for flag in isa.flags().iter().chain(isa.isa_flags()) {
+            inputs = inputs.with_option(flag.name, flag.value_string());
+        }
+        Some(Self {
+            cache,
+            inputs,
+            digest,
+        })
+    }
+
+    fn record(&self, caller: &[u8], libraries: &[LibraryObject]) -> Option<()> {
+        const HEX_WIDTH: usize = usize::BITS as usize / 4;
+        let mut tree = Tree::new(Domain::Artifact);
+        tree.insert_file(
+            CALLER_FILE,
+            blob_id(Domain::Artifact, caller),
+            caller.len() as u64,
+            false,
+        )
+        .ok()?;
+        for (index, library) in libraries.iter().enumerate() {
+            let bytes = &library.bytes;
+            tree.insert_file(
+                &format!("lib-{index:0HEX_WIDTH$x}{LIBRARY_SUFFIX}"),
+                blob_id(Domain::Artifact, bytes),
+                bytes.len() as u64,
+                false,
+            )
+            .ok()?;
+        }
+        let id = self.cache.cas.put_tree(&tree).ok()?.id;
+        self.cache.input(self.digest.as_bytes()).ok()?;
+        self.cache.cas.publish_derivation(&self.inputs, id).ok()?;
+        Some(())
+    }
+
+    pub(crate) fn load(&self) -> Option<PackageLinkObjects> {
+        let cas = &self.cache.cas;
+        let id = cas.lookup_derivation(&self.inputs).ok()??;
+        let tree = cas.read_tree(&id).ok()?;
+        tree.get(CALLER_FILE)?;
+        let scratch = Scratch::new(&self.cache.root).ok()?;
+        let mut paths = Vec::with_capacity(tree.len());
+        for (index, (name, entry)) in tree.entries().enumerate() {
+            let bytes = cas.read_blob(&tree.child_id(entry)).ok()?;
+            let object = if name == CALLER_FILE {
+                bytes.as_slice()
+            } else {
+                let header = bytes.strip_prefix(LIBRARY_MAGIC)?;
+                let encoded_len = header.first_chunk::<{ size_of::<u64>() }>()?;
+                let len = usize::try_from(u64::from_le_bytes(*encoded_len)).ok()?;
+                let end = LIBRARY_MAGIC
+                    .len()
+                    .checked_add(encoded_len.len())?
+                    .checked_add(len)?;
+                bytes.get(end.checked_next_multiple_of(align_of::<u64>())?..)?
+            };
+            let path = scratch.0.join(format!("input-{index}.o"));
+            fs::write(&path, object).ok()?;
+            paths.push(path);
+        }
+        Some(PackageLinkObjects {
+            _scratch: scratch,
+            paths,
+        })
+    }
+}
+
+pub(crate) fn package_link_objects(
+    partition: &script::AotPartition,
+    world: &vesper::check::World,
+    build: Option<&PackageBuild>,
+) -> Option<PackageLinkObjects> {
+    let fallback;
+    let cache = if let Some(build) = build {
+        &build.cache
+    } else {
+        let root = vesper::native::code_cache_root()?.join(PACKAGE_CACHE_DIR);
+        fallback = ArtifactCache::open(root).ok()?;
+        &fallback
+    };
+    let libraries = cache.library_objects(partition, world).ok()??;
+    let caller = cache.caller_object(&Default::default(), partition).ok()?;
+    if let Some(build) = build {
+        build.record(&caller, &libraries);
+    }
+    let scratch = Scratch::new(&cache.root).ok()?;
+    let mut paths = Vec::with_capacity(1 + libraries.len());
+    for (index, bytes) in std::iter::once(caller.as_slice())
+        .chain(libraries.iter().map(LibraryObject::payload))
+        .enumerate()
+    {
+        let path = scratch.0.join(format!("input-{index}.o"));
+        fs::write(&path, bytes).ok()?;
+        paths.push(path);
+    }
+    Some(PackageLinkObjects {
+        _scratch: scratch,
+        paths,
+    })
+}
+
+fn cache_artifact(
+    cache: &ArtifactCache,
     script: &Script,
     source: &str,
     tier: Tier,
-    build: impl FnOnce(&Path, &ArtifactCache<'_>) -> Result<(), String>,
+    objects: &[PathBuf],
+    build: impl FnOnce(&Path) -> Result<BuiltArtifact, String>,
 ) -> Result<PathBuf, String> {
-    let root = cache_root()?;
+    let root = &cache.root;
     let filesystem = |error: io::Error| format!("{}: {error}", root.display());
-    let mut directory = fs::DirBuilder::new();
-    directory.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    directory.create(&root).map_err(filesystem)?;
-    let meta = fs::symlink_metadata(&root).map_err(filesystem)?;
-    if !meta.is_dir() || !cache_is_private(&meta) {
-        return Err(format!(
-            "{} must be a private directory owned by the current user",
-            root.display()
-        ));
-    }
-    let cas = Store::open(root.join("cas")).map_err(|error| error.to_string())?;
+    let cas = &cache.cas;
     let normalized = normalized_source(source);
     let source_id = cas
         .put_blob(Domain::Source, normalized.as_bytes())
         .map_err(|e| e.to_string())?
         .id;
-    let compiler = compiler_identity().map_err(filesystem)?;
-    let (host, _) = vesper::packages::vsys_target(None)?;
     let name = match tier {
         Tier::Aot => "aot",
         Tier::Sandbox => "sandbox",
         Tier::Jit => unreachable!(),
     };
-    let cache = ArtifactCache {
-        root: &root,
-        cas: &cas,
-        compiler: &compiler,
-        host,
-    };
-    let mut inputs = DerivationInputs::new(Domain::Artifact, "vesper.script.v1", &compiler)
-        .with_target(host)
+    let mut inputs = DerivationInputs::new(Domain::Artifact, "vesper.script.v1", &cache.compiler)
+        .with_target(cache.host)
         .with_option("tier", name)
         .with_option(
             "capability_ceiling",
@@ -838,6 +1114,12 @@ fn cache(
             .map_err(|error| error.to_string())?
             .id;
         inputs = inputs.with_input(name, id);
+    }
+    for (i, path) in objects.iter().enumerate() {
+        let object = cas
+            .put_file(Domain::Artifact, path)
+            .map_err(|error| error.to_string())?;
+        inputs = inputs.with_input(format!("foreign-object-{i}"), object.id);
     }
     let suffix = if tier == Tier::Sandbox {
         let hooks = vesper::codegen_swap::installed();
@@ -853,14 +1135,14 @@ fn cache(
     } else {
         env::consts::EXE_SUFFIX
     };
-    let (object, bytes) = cache.artifact(&inputs, suffix, |path| build(path, &cache))?;
+    let (object, bytes) = cache.artifact(&inputs, suffix, build)?;
     let path = root.join(format!("{}{suffix}", object.digest.to_hex()));
     let existing = fs::symlink_metadata(&path)
         .ok()
         .is_some_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
         && fs::read(&path).is_ok_and(|actual| blob_id(Domain::Artifact, &actual) == object);
     if !existing {
-        let scratch = Scratch::new(&root)?;
+        let scratch = Scratch::new(root)?;
         let output = scratch.0.join("materialized");
         vesper::atomic_file::atomic_write(&output, &bytes)?;
         if tier == Tier::Aot {
