@@ -1,5 +1,5 @@
 use @vesper/serde::{Kind, Limits, doc_new, string_equals, string_decode};
-use @vesper/serde::index::{tok};
+use @vesper/serde::index::{tok, utf8_char, utf8_valid_up_to};
 use self::{
     JsonBudget, Family, SourceRange, classify, parsed, lookup, lookup_checked, decoded_string
 };
@@ -123,7 +123,7 @@ fn parameter_range(
     if data.len() > max_bytes
         || values.len() > max_values
         || name.len() == 0
-        || String::from_utf8(in name) == Option::None
+        || utf8_valid_up_to(in name, 0, name.len()) != name.len()
     {
         return Option::None;
     }
@@ -249,6 +249,55 @@ pub fn decode_integer_parameter(
         Option::Some(value) => Option::Some(Option::Some(value)),
         Option::None => Option::None,
     }
+}
+
+// Return a validated UTF-8 range into the caller's buffer. Length constraints
+// count Unicode scalar values, including supplementary characters.
+pub fn decode_string_parameter(
+    in data: Slice[u8],
+    in values: Slice[ParameterValue],
+    location: ParameterLocation,
+    in name: Slice[u8],
+    required: bool,
+    max_bytes: u64,
+    max_values: u64,
+    minimum_length: u64,
+    maximum_length: Option[u64]
+) -> Option[Option[SourceRange]] {
+    let range = match parameter_range(
+        in data,
+        in values,
+        location,
+        in name,
+        required,
+        max_bytes,
+        max_values
+    ) {
+        Option::Some(Option::Some(value)) => value,
+        Option::Some(Option::None) => return Option::Some(Option::None),
+        Option::None => return Option::None,
+    };
+    let text = data[range.start..range.end];
+    if utf8_valid_up_to(in text, 0, text.len()) != text.len() {
+        return Option::None;
+    }
+    if minimum_length != 0 || maximum_length != Option::None {
+        let mut offset: u64 = 0;
+        let mut count: u64 = 0;
+        while offset < text.len() {
+            let (_, width) = utf8_char(in text, offset);
+            offset = wrapping_add(offset, width);
+            count = wrapping_add(count, 1);
+        }
+        if count < minimum_length {
+            return Option::None;
+        }
+        match maximum_length {
+            Option::Some(maximum) if count > maximum => return Option::None,
+            _ => (),
+        }
+    }
+    Option::Some(Option::Some(range))
 }
 
 // Name and schema spans point into the original document. This is an
@@ -1100,6 +1149,68 @@ pub fn operations(
 test {
     use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, expect_json_exact, json, json_limits, parse_json};
+    fn test_string_parameter_counts_unicode_and_rejects_invalid_utf8() -> bool {
+        let mut values = ChunkSeq::new[ParameterValue]();
+        let text = "nameé🦀";
+        let range = SourceRange { start: 4, end: text.len() };
+        values.push(ParameterValue {
+            location: ParameterLocation::Query,
+            name: SourceRange { start: 0, end: 4 },
+            value: range,
+        });
+        let mut invalid = ChunkSeq::new[u8]();
+        invalid.extend(in "nameé".as_bytes());
+        invalid.resize(text.len(), 128);
+        decode_string_parameter(
+            in text.as_bytes(),
+            in values.as_slice(),
+            ParameterLocation::Query,
+            in "name".as_bytes(),
+            true,
+            text.len(),
+            1,
+            2,
+            Option::Some(2)
+        )
+            == Option::Some(Option::Some(range))
+            && decode_string_parameter(
+                in text.as_bytes(),
+                in values.as_slice(),
+                ParameterLocation::Query,
+                in "name".as_bytes(),
+                true,
+                text.len(),
+                1,
+                3,
+                Option::None
+            )
+                == Option::None
+            && decode_string_parameter(
+                in text.as_bytes(),
+                in values.as_slice(),
+                ParameterLocation::Query,
+                in "name".as_bytes(),
+                true,
+                text.len(),
+                1,
+                0,
+                Option::Some(1)
+            )
+                == Option::None
+            && decode_string_parameter(
+                in invalid.as_slice(),
+                in values.as_slice(),
+                ParameterLocation::Query,
+                in "name".as_bytes(),
+                true,
+                text.len(),
+                1,
+                0,
+                Option::None
+            )
+                == Option::None
+    }
+
     fn test_integer_parameter_checks_digits_and_signed_range() -> bool {
         let data = "ID-9223372036854775808";
         let mut values = ChunkSeq::new[ParameterValue]();

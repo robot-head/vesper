@@ -1,4 +1,4 @@
-use @vesper/serde::{string_decode, Doc, Error, Kind, Limits, doc_i64, doc_new};
+use @vesper/serde::{string_decode, Doc, Error, Kind, Limits, doc_i64, doc_u64, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
 use self::openapi::{
@@ -26,6 +26,9 @@ const MULTIPLE_OF_KEY: Str = "multipleOf";
 const FORMAT_KEY: Str = "format";
 const BOOLEAN_TYPE: Str = "boolean";
 const INTEGER_TYPE: Str = "integer";
+const STRING_TYPE: Str = "string";
+const MINIMUM_LENGTH_KEY: Str = "minLength";
+const MAXIMUM_LENGTH_KEY: Str = "maxLength";
 const INT32_FORMAT: Str = "int32";
 const INT64_FORMAT: Str = "int64";
 const INT32_MIN: i64 = -2147483648;
@@ -43,9 +46,15 @@ copy struct IntegerSchema {
     multiple_of: Option[i64],
 }
 
+copy struct StringSchema {
+    minimum_length: u64,
+    maximum_length: Option[u64],
+}
+
 copy enum ScalarParameter {
     Boolean,
     Integer(IntegerSchema),
+    Text(StringSchema),
 }
 
 fn integer_bound(in doc: Doc, in source: Slice[u8], index: u64) -> Option[i64] {
@@ -134,11 +143,53 @@ fn integer_schema(in doc: Doc, in source: Slice[u8]) -> Option[IntegerSchema] {
     }
 }
 
+fn string_schema(in doc: Doc, in source: Slice[u8]) -> Option[StringSchema] {
+    let mut minimum: Option[u64] = Option::None;
+    let mut maximum: Option[u64] = Option::None;
+    let mut member: u64 = 1;
+    while member < tok(in doc.tokens, ROOT).next {
+        let key = match decoded_string(in doc, in source, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let index = wrapping_add(member, 1);
+        if !key.as_slice().eq(in TYPE_KEY.as_bytes()) {
+            let length = handle Fail[Error] in {
+                Option::Some(doc_u64(in doc, in source, index))
+            } with {
+                return value => value,
+                raise(_error, _continuation) => Option::None,
+            };
+            if length == Option::None {
+                return Option::None;
+            }
+            if key.as_slice().eq(in MINIMUM_LENGTH_KEY.as_bytes()) && minimum == Option::None {
+                minimum = length;
+            } else if key.as_slice().eq(in MAXIMUM_LENGTH_KEY.as_bytes())
+                && maximum == Option::None
+            {
+                maximum = length;
+            } else {
+                return Option::None;
+            }
+        }
+        member = tok(in doc.tokens, index).next;
+    }
+    let minimum_length = match minimum {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    match maximum {
+        Option::Some(value) if value < minimum_length => Option::None,
+        _ => Option::Some(StringSchema { minimum_length, maximum_length: maximum }),
+    }
+}
+
 fn parameter_type(
     in input: Slice[u8],
     schema: SourceRange,
     budget: JsonBudget,
-    allow_integer: bool
+    allow_scalar: bool
 ) -> Option[ScalarParameter] {
     if schema.start > schema.end || schema.end > input.len() {
         return Option::None;
@@ -182,9 +233,14 @@ fn parameter_type(
     };
     if kind.as_slice().eq(in BOOLEAN_TYPE.as_bytes()) && root.next == SINGLE_MEMBER_OBJECT_TOKENS {
         Option::Some(ScalarParameter::Boolean)
-    } else if allow_integer && kind.as_slice().eq(in INTEGER_TYPE.as_bytes()) {
+    } else if allow_scalar && kind.as_slice().eq(in INTEGER_TYPE.as_bytes()) {
         match integer_schema(in doc, in source) {
             Option::Some(value) => Option::Some(ScalarParameter::Integer(value)),
+            Option::None => Option::None,
+        }
+    } else if allow_scalar && kind.as_slice().eq(in STRING_TYPE.as_bytes()) {
+        match string_schema(in doc, in source) {
+            Option::Some(value) => Option::Some(ScalarParameter::Text(value)),
             Option::None => Option::None,
         }
     } else {
@@ -226,7 +282,7 @@ fn emit_parameter_record(
     max_operations: u64,
     max_parameters: u64,
     max_output_bytes: u64,
-    allow_integer: bool
+    allow_scalar: bool
 ) -> Option[ChunkSeq[u8]] {
     let ops = match operations(in input, budget, max_paths, max_members, max_operations) {
         Option::Some(value) => value,
@@ -257,7 +313,7 @@ fn emit_parameter_record(
     output.extend(in id.as_slice());
     output.extend(in " {\n".as_bytes());
     for param in params.as_slice() {
-        let scalar = match parameter_type(in input, param.schema, budget, allow_integer) {
+        let scalar = match parameter_type(in input, param.schema, budget, allow_scalar) {
             Option::Some(value) => value,
             Option::None => return Option::None,
         };
@@ -280,6 +336,7 @@ fn emit_parameter_record(
         output.extend(in name.as_slice());
         let ty = match scalar {
             ScalarParameter::Boolean => "bool",
+            ScalarParameter::Text(_) => "SourceRange",
             ScalarParameter::Integer(schema) => match schema.width {
                 IntegerWidth::Signed32 => "i32",
                 IntegerWidth::Signed64 => "i64",
@@ -330,8 +387,8 @@ pub fn emit_boolean_parameter_decoder(
     )
 }
 
-// Generate a mixed Boolean and signed-integer record decoder. Integers
-// support inclusive bounds and the int32 and int64 formats.
+// Generate a mixed Boolean, integer and UTF-8 string parameter decoder.
+// String fields are validated ranges into the supplied transport buffer.
 pub fn emit_scalar_parameter_decoder(
     in input: Slice[u8],
     budget: JsonBudget,
@@ -364,7 +421,7 @@ fn emit_parameter_decoder(
     max_operations: u64,
     max_parameters: u64,
     max_output_bytes: u64,
-    allow_integer: bool
+    allow_scalar: bool
 ) -> Option[ChunkSeq[u8]] {
     let declaration = match emit_parameter_record(
         in input,
@@ -375,7 +432,7 @@ fn emit_parameter_decoder(
         max_operations,
         max_parameters,
         max_output_bytes,
-        allow_integer
+        allow_scalar
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -406,10 +463,13 @@ fn emit_parameter_decoder(
         in "use @vesper-codegen/schema-json::openapi::{ParameterValue, ParameterLocation, decode_boolean_parameter"
             .as_bytes()
     );
-    if allow_integer {
-        output.extend(in ", decode_integer_parameter".as_bytes());
+    if allow_scalar {
+        output.extend(in ", decode_integer_parameter, decode_string_parameter".as_bytes());
     }
     output.extend(in "};\n\n".as_bytes());
+    if allow_scalar {
+        output.extend(in "use @vesper-codegen/schema-json::{SourceRange};\n\n".as_bytes());
+    }
     output.extend(in declaration.as_slice());
     output.extend(in "\npub fn parameters_".as_bytes());
     output.extend(in id.as_slice());
@@ -425,7 +485,7 @@ fn emit_parameter_decoder(
     output.extend(in id.as_slice());
     output.extend(in " {\n".as_bytes());
     for param in params.as_slice() {
-        let scalar = if allow_integer {
+        let scalar = if allow_scalar {
             match parameter_type(in input, param.schema, budget, true) {
                 Option::Some(value) => value,
                 Option::None => return Option::None,
@@ -436,6 +496,7 @@ fn emit_parameter_decoder(
         let decoder = match scalar {
             ScalarParameter::Boolean => "decode_boolean_parameter",
             ScalarParameter::Integer(_) => "decode_integer_parameter",
+            ScalarParameter::Text(_) => "decode_string_parameter",
         };
         let start = wrapping_add(param.name.start, 1);
         let end = wrapping_sub(param.name.end, 1);
@@ -487,19 +548,39 @@ fn append_parameter_result(inout output: ChunkSeq[u8], scalar: ScalarParameter, 
             append_checked_integer_result(inout output, schema, required);
             return;
         },
-        ScalarParameter::Boolean => (),
+        _ => (),
+    }
+    append_parameter_arguments(inout output, required);
+    if let ScalarParameter::Text(schema) = scalar {
+        output.extend(in ", ".as_bytes());
+        put_decimal(inout output, schema.minimum_length);
+        match schema.maximum_length {
+            Option::Some(maximum) => {
+                output.extend(in ", Option::Some(".as_bytes());
+                put_decimal(inout output, maximum);
+                output.extend(in ")".as_bytes());
+            },
+            Option::None => output.extend(in ", Option::None".as_bytes()),
+        }
     }
     if required {
         output.extend(
-            in "\".as_bytes(), true, max_bytes, max_values) { Option::Some(Option::Some(value)) => value, _ => return Option::None },\n"
+            in ") { Option::Some(Option::Some(value)) => value, _ => return Option::None },\n"
                 .as_bytes()
         );
     } else {
         output.extend(
-            in "\".as_bytes(), false, max_bytes, max_values) { Option::Some(value) => value, Option::None => return Option::None },\n"
+            in ") { Option::Some(value) => value, Option::None => return Option::None },\n"
                 .as_bytes()
         );
     }
+}
+
+fn append_parameter_arguments(inout output: ChunkSeq[u8], required: bool) {
+    let required_literal = if required { "true" } else { "false" };
+    output.extend(in "\".as_bytes(), ".as_bytes());
+    output.extend(in required_literal.as_bytes());
+    output.extend(in ", max_bytes, max_values".as_bytes());
 }
 
 fn append_checked_integer_result(
@@ -507,12 +588,8 @@ fn append_checked_integer_result(
     schema: IntegerSchema,
     required: bool
 ) {
-    let required_literal = if required { "true" } else { "false" };
-    output.extend(in "\".as_bytes(), ".as_bytes());
-    output.extend(in required_literal.as_bytes());
-    output.extend(
-        in ", max_bytes, max_values) { Option::Some(Option::Some(value)) => { ".as_bytes()
-    );
+    append_parameter_arguments(inout output, required);
+    output.extend(in ") { Option::Some(Option::Some(value)) => { ".as_bytes());
     append_bound(inout output, in "<", schema.minimum);
     append_bound(inout output, in ">", schema.maximum);
     match schema.multiple_of {
@@ -884,6 +961,69 @@ test {
                 && parameter_type(
                     in underflow.as_slice(),
                     SourceRange { start: 0, end: underflow.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_string_schema_checks_length_constraints() -> bool {
+        handle Fail[Error] in {
+            let bounded = json {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 3
+            };
+            let contradictory = json {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 1
+            };
+            let fractional = json {
+                "type": "string",
+                "maxLength": 1.5
+            };
+            let unsupported = json {
+                "type": "string",
+                "pattern": ".*"
+            };
+            let bounded = document_bytes(in bounded);
+            let contradictory = document_bytes(in contradictory);
+            let fractional = document_bytes(in fractional);
+            let unsupported = document_bytes(in unsupported);
+            parameter_type(
+                in bounded.as_slice(),
+                SourceRange { start: 0, end: bounded.len() },
+                budget(),
+                true
+            )
+                == Option::Some(
+                    ScalarParameter::Text(StringSchema {
+                        minimum_length: 1,
+                        maximum_length: Option::Some(3),
+                    })
+                )
+                && parameter_type(
+                    in contradictory.as_slice(),
+                    SourceRange { start: 0, end: contradictory.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+                && parameter_type(
+                    in fractional.as_slice(),
+                    SourceRange { start: 0, end: fractional.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+                && parameter_type(
+                    in unsupported.as_slice(),
+                    SourceRange { start: 0, end: unsupported.len() },
                     budget(),
                     true
                 )
