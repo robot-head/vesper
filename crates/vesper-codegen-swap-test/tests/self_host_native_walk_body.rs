@@ -9698,3 +9698,65 @@ fn vesper_isa_supported_bodies_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A `Fail` handler whose result is a struct (silicon `m_add_aplic`,
+/// #3985): the exit and join carry the result's address, and the handler's
+/// functions come from Vesper.
+const PRODUCT_HANDLERS: &str = "
+enum Fault {
+    Left,
+    Right,
+}
+copy struct Lifted {
+    ok: bool,
+    v: u64,
+    e: Fault,
+}
+fn bump(x: u8) -> u8 eff [Fail[ArithOverflow]] {
+    x + 200
+}
+fn lift(x: u8) -> Lifted {
+    let r: Lifted = handle Fail[ArithOverflow] in {
+        Lifted { ok: true, v: widen_u64(bump(x)), e: Fault::Left }
+    } with {
+        return v => v,
+        raise(_, _) => Lifted { ok: false, v: 0, e: Fault::Right },
+    };
+    r
+}
+fn unwrap(l: Lifted) -> u64 {
+    if l.ok { l.v } else { 99 }
+}
+fn main() -> u64 {
+    wrapping_add(unwrap(lift(10)), unwrap(lift(100)))
+}
+";
+
+#[test]
+fn vesper_product_fail_handlers_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PRODUCT_HANDLERS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("product_handlers", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("product_handlers: {}; emitted {names:?}", total.summary());
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            names.iter().any(|f| f == "lift"),
+            "lift should come from Vesper: {names:?}"
+        );
+        // The optimized CLIF differs from the walk's only by unused zero-size
+        // stack slots (the hook builds the handler's struct in storage that
+        // the optimizer then forwards; the walk keeps words): the objects and
+        // the runs are identical.
+        assert!(
+            total.objects.is_empty() && total.runs.is_empty() && total.failures.is_empty(),
+            "{}",
+            total.summary()
+        );
+    });
+}
