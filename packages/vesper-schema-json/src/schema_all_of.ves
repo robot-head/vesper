@@ -1,0 +1,523 @@
+use @vesper/serde::{Doc, Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
+use self::schema_emit::{boolean_domain, emit_record, nullable_boolean_type, required_property};
+use self::typed_codec::{emit_typed_codec};
+
+const ROOT: u64 = 0;
+const TYPE_KEY: Str = "type";
+const OBJECT_TYPE: Str = "object";
+const ALL_OF_KEY: Str = "allOf";
+const PROPERTIES_KEY: Str = "properties";
+const REQUIRED_KEY: Str = "required";
+const VALIDATION_NAME: Str = "Branch";
+const COMMA: u8 = 44;
+const QUOTE: u8 = 34;
+const MAX_OUTPUT_UNLIMITED: u64 = 18446744073709551615;
+
+copy struct Property {
+    name: SourceRange,
+    branch: u64,
+    required: bool,
+    nullable: bool,
+    allow_false: bool,
+    allow_true: bool,
+    allow_null: bool,
+}
+
+struct Properties {
+    names: ChunkSeq[u8],
+    fields: ChunkSeq[Property],
+    remaining_comparison_work: u64,
+}
+
+// Only accept keywords whose semantics survive flattening. In particular,
+// branch-local additionalProperties cannot be applied to the combined record.
+fn allowed_object(in doc: Doc, in source: Slice[u8], index: u64, composition: bool) -> bool {
+    let object = tok(in doc.tokens, index);
+    if object.kind != Kind::Object {
+        return false;
+    }
+    let mut member = wrapping_add(index, 1);
+    let mut saw_type = false;
+    while member < object.next {
+        let key = match decoded_string(in doc, in source, member) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let value = wrapping_add(member, 1);
+        if key.as_slice().eq(in TYPE_KEY.as_bytes()) && !saw_type {
+            let name = match decoded_string(in doc, in source, value) {
+                Option::Some(text) => text,
+                Option::None => return false,
+            };
+            if !name.as_slice().eq(in OBJECT_TYPE.as_bytes()) {
+                return false;
+            }
+            saw_type = true;
+        } else if composition {
+            if !key.as_slice().eq(in ALL_OF_KEY.as_bytes()) {
+                return false;
+            }
+        } else if !key.as_slice().eq(in PROPERTIES_KEY.as_bytes())
+            && !key.as_slice().eq(in REQUIRED_KEY.as_bytes())
+        {
+            return false;
+        }
+        member = tok(in doc.tokens, value).next;
+    }
+    true
+}
+
+fn merge_property(
+    inout merged: Properties,
+    in name: Slice[u8],
+    field: Property,
+    max_fields: u64
+) -> bool {
+    for index in 0..merged.fields.len() {
+        let prior = match merged.fields.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let work = wrapping_add(name.len(), 1);
+        if work > merged.remaining_comparison_work {
+            return false;
+        }
+        merged.remaining_comparison_work = wrapping_sub(merged.remaining_comparison_work, work);
+        if !merged.names[prior.name.start..prior.name.end].eq(in name) {
+            continue;
+        }
+        if prior.branch == field.branch {
+            return false;
+        }
+        let combined = Property {
+            name: prior.name,
+            branch: field.branch,
+            required: prior.required || field.required,
+            nullable: prior.nullable && field.nullable,
+            allow_false: prior.allow_false && field.allow_false,
+            allow_true: prior.allow_true && field.allow_true,
+            allow_null: prior.allow_null && field.allow_null,
+        };
+        return (combined.allow_false || combined.allow_true || combined.allow_null)
+            && merged.fields.try_set(index, combined);
+    }
+    if merged.fields.len() == max_fields {
+        return false;
+    }
+    let start = merged.names.len();
+    merged.names.extend(in name);
+    let mut field = field;
+    field.name = SourceRange { start, end: merged.names.len() };
+    merged.fields.push(field);
+    true
+}
+
+fn merge_branch(
+    inout merged: Properties,
+    in doc: Doc,
+    in source: Slice[u8],
+    branch: u64,
+    budget: JsonBudget,
+    max_fields: u64
+) -> bool {
+    if !allowed_object(in doc, in source, branch, false) {
+        return false;
+    }
+    let object = tok(in doc.tokens, branch);
+    let span = SourceRange { start: object.start, end: object.end };
+    if emit_record(
+        in source,
+        span,
+        in VALIDATION_NAME.as_bytes(),
+        budget,
+        max_fields,
+        MAX_OUTPUT_UNLIMITED
+    )
+        == Option::None
+    {
+        return false;
+    }
+    let (checked, properties) = lookup_checked(
+        in doc,
+        in source,
+        branch,
+        in PROPERTIES_KEY.as_bytes(),
+        budget.max_work
+    );
+    let properties = match properties {
+        Option::Some(value) if checked => value,
+        _ => return false,
+    };
+    let (checked, required) = lookup_checked(
+        in doc,
+        in source,
+        branch,
+        in REQUIRED_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return false;
+    }
+    let object = tok(in doc.tokens, properties);
+    let mut member = wrapping_add(properties, 1);
+    while member < object.next {
+        let name = match decoded_string(in doc, in source, member) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let property = wrapping_add(member, 1);
+        let nullable = match nullable_boolean_type(in doc, in source, property, budget) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let (allow_false, allow_true, allow_null) = match boolean_domain(
+            in doc,
+            in source,
+            property,
+            budget
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field_required = match required_property(
+            in doc,
+            in source,
+            required,
+            in name.as_slice(),
+            max_fields
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let field = Property {
+            name: SourceRange { start: 0, end: 0 },
+            branch,
+            required: field_required,
+            nullable,
+            allow_false,
+            allow_true,
+            allow_null: allow_null && nullable,
+        };
+        if !(field.allow_false || field.allow_true || field.allow_null)
+            || !merge_property(inout merged, in name.as_slice(), field, max_fields)
+        {
+            return false;
+        }
+        member = tok(in doc.tokens, property).next;
+    }
+    true
+}
+
+fn write_name(inout output: ChunkSeq[u8], in merged: Properties, range: SourceRange) {
+    output.push(QUOTE);
+    output.extend(in merged.names[range.start..range.end]);
+    output.push(QUOTE);
+}
+
+fn write_property(inout output: ChunkSeq[u8], field: Property) {
+    if field.nullable {
+        output.extend(in ":{\"type\":[\"boolean\",\"null\"],\"enum\":[".as_bytes());
+    } else {
+        output.extend(in ":{\"type\":\"boolean\",\"enum\":[".as_bytes());
+    }
+    if field.allow_false {
+        output.extend(in "false".as_bytes());
+    }
+    if field.allow_true {
+        if field.allow_false {
+            output.push(COMMA);
+        }
+        output.extend(in "true".as_bytes());
+    }
+    if field.allow_null {
+        if field.allow_false || field.allow_true {
+            output.push(COMMA);
+        }
+        output.extend(in "null".as_bytes());
+    }
+    output.extend(in "]}".as_bytes());
+}
+
+fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in "{\"type\":\"object\",\"properties\":{".as_bytes());
+    let mut separator = false;
+    for field in merged.fields.as_slice() {
+        if separator {
+            output.push(COMMA);
+        }
+        write_name(inout output, in merged, field.name);
+        write_property(inout output, field);
+        if output.len() > max_bytes {
+            return Option::None;
+        }
+        separator = true;
+    }
+    output.extend(in "},\"required\":[".as_bytes());
+    separator = false;
+    for field in merged.fields.as_slice() {
+        if field.required {
+            if separator {
+                output.push(COMMA);
+            }
+            write_name(inout output, in merged, field.name);
+            separator = true;
+        }
+        if output.len() > max_bytes {
+            return Option::None;
+        }
+    }
+    output.extend(in "]}".as_bytes());
+    if output.len() > max_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+// Flatten a nonempty, one-level allOf of open Boolean record schemas.
+// Every branch declares its own required properties, and duplicate fields
+// intersect their Boolean/null domains.
+pub fn flatten_boolean_all_of(
+    in input: Slice[u8],
+    schema: SourceRange,
+    budget: JsonBudget,
+    max_fields: u64
+) -> Option[ChunkSeq[u8]] {
+    if schema.start > schema.end || schema.end > input.len() {
+        return Option::None;
+    }
+    let source = input[schema.start..schema.end];
+    let mut doc = doc_new();
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    };
+    if !parsed(inout doc, in source, limits) || !allowed_object(in doc, in source, ROOT, true) {
+        return Option::None;
+    }
+    let (checked, index) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in ALL_OF_KEY.as_bytes(),
+        budget.max_work
+    );
+    let index = match index {
+        Option::Some(value) if checked => value,
+        _ => return Option::None,
+    };
+    let array = tok(in doc.tokens, index);
+    let mut branch = wrapping_add(index, 1);
+    if array.kind != Kind::Array || branch >= array.next {
+        return Option::None;
+    }
+    let mut merged = Properties {
+        names: ChunkSeq::new[u8](),
+        fields: ChunkSeq::new[Property](),
+        remaining_comparison_work: budget.max_work
+    };
+    while branch < array.next {
+        if !merge_branch(inout merged, in doc, in source, branch, budget, max_fields) {
+            return Option::None;
+        }
+        branch = tok(in doc.tokens, branch).next;
+    }
+    write_schema(in merged, budget.max_input_bytes)
+}
+
+pub fn emit_boolean_all_of_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let flattened = match flatten_boolean_all_of(in input, schema, budget, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    emit_typed_codec(
+        in flattened.as_slice(),
+        SourceRange { start: 0, end: flattened.len() },
+        in name,
+        budget,
+        max_fields,
+        max_output_bytes
+    )
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonNull, JsonWrite, Value, json};
+    use self::schema_decode::{decode_boolean_record};
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn bytes(in value: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let mut output = ChunkSeq::new[u8]();
+        value.write_json(inout output);
+        output
+    }
+
+    fn test_flatten_intersects_shared_domains_and_unions_presence() -> bool {
+        handle Fail[Error] in {
+            let cleared = JsonNull {};
+            let schema = bytes(
+                in json {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "flag": {
+                                    "type": ["boolean", "null"],
+                                    "enum": [false, cleared]
+                                }
+                            }
+                        },
+                         {
+                            "type": "object",
+                            "properties": {
+                                "flag": {
+                                    "type": "boolean"
+                                },
+                                "ready": {
+                                    "type": "boolean"
+                                }
+                            },
+                            "required": ["flag", "ready"]
+                        }
+                    ]
+                }
+            );
+            let span = SourceRange { start: 0, end: schema.len() };
+            let flat = match flatten_boolean_all_of(in schema.as_slice(), span, budget(), 2) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let flat_range = SourceRange { start: 0, end: flat.len() };
+            let allowed = bytes(
+                in json {
+                    "flag": false,
+                    "ready": true
+                }
+            );
+            let excluded = bytes(
+                in json {
+                    "flag": true,
+                    "ready": true
+                }
+            );
+            let missing = bytes(
+                in json {
+                    "flag": false
+                }
+            );
+            decode_boolean_record(
+                in flat.as_slice(),
+                flat_range,
+                in allowed.as_slice(),
+                budget(),
+                2,
+                4096
+            )
+                != Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_range,
+                    in excluded.as_slice(),
+                    budget(),
+                    2,
+                    4096
+                )
+                    == Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_range,
+                    in missing.as_slice(),
+                    budget(),
+                    2,
+                    4096
+                )
+                    == Option::None
+                && flatten_boolean_all_of(in schema.as_slice(), span, budget(), 1) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_flatten_rejects_closed_and_incompatible_branches() -> bool {
+        handle Fail[Error] in {
+            let closed = bytes(
+                in json {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": false
+                        }
+                    ]
+                }
+            );
+            let incompatible = bytes(
+                in json {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "flag": {
+                                    "type": "boolean",
+                                    "const": true
+                                }
+                            }
+                        },
+                         {
+                            "type": "object",
+                            "properties": {
+                                "flag": {
+                                    "type": "boolean",
+                                    "const": false
+                                }
+                            }
+                        }
+                    ]
+                }
+            );
+            flatten_boolean_all_of(
+                in closed.as_slice(),
+                SourceRange { start: 0, end: closed.len() },
+                budget(),
+                2
+            )
+                == Option::None
+                && flatten_boolean_all_of(
+                    in incompatible.as_slice(),
+                    SourceRange { start: 0, end: incompatible.len() },
+                    budget(),
+                    2
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}
