@@ -53,6 +53,11 @@ const DETAIL_MODIFY_BITS: u64 = 3;
 const DETAIL_RANGE_VALUE: u64 = 4;
 const DETAIL_RANGE_MASK: u64 = 5;
 
+// What `any_field` looks for.
+const QUERY_WRITABLE: u64 = 0;
+const QUERY_RMW_HAZARD: u64 = 1;
+const QUERY_CONSUMING_READ: u64 = 2;
+
 const WORD_BITS: u64 = 64;
 
 fn unknown_register() -> u64 {
@@ -88,7 +93,7 @@ fn rmw_hazard(access: u64) -> bool {
 fn field_mask(in fields: Slice[u64], f: u64) -> u64 {
     let at = wrapping_mul(f, FIELD_STRIDE);
     let offset = word(in fields, at);
-    let width = word(in fields, wrapping_add(at, 1));
+    let width = word(in fields, wrapping_add(at, QUERY_RMW_HAZARD));
     let ones = if width >= WORD_BITS {
         18446744073709551615
     } else {
@@ -114,8 +119,8 @@ fn width_mask(in regs: Slice[u64], at: u64) -> u64 {
 // RegisterModel::mask_where over the fields of the register at `at`, for
 // the fields that are not writable.
 fn ro_mask(in regs: Slice[u64], in fields: Slice[u64], at: u64) -> u64 {
-    let first = word(in regs, wrapping_add(at, 1));
-    let count = word(in regs, wrapping_add(at, 2));
+    let first = word(in regs, wrapping_add(at, QUERY_RMW_HAZARD));
+    let count = word(in regs, wrapping_add(at, QUERY_CONSUMING_READ));
     let mut mask: u64 = 0;
     for i in 0..count {
         let f = wrapping_add(first, i);
@@ -127,18 +132,17 @@ fn ro_mask(in regs: Slice[u64], in fields: Slice[u64], at: u64) -> u64 {
 }
 
 fn any_field(in regs: Slice[u64], in fields: Slice[u64], at: u64, kind: u64) -> bool {
-    let first = word(in regs, wrapping_add(at, 1));
-    let count = word(in regs, wrapping_add(at, 2));
+    let first = word(in regs, wrapping_add(at, QUERY_RMW_HAZARD));
+    let count = word(in regs, wrapping_add(at, QUERY_CONSUMING_READ));
     for i in 0..count {
         let access = field_access(in fields, wrapping_add(first, i));
-        // kind 0: writable, 1: rmw hazard, 2: consuming read
-        if kind == 0 && writable(access) {
+        if kind == QUERY_WRITABLE && writable(access) {
             return true;
         }
-        if kind == 1 && rmw_hazard(access) {
+        if kind == QUERY_RMW_HAZARD && rmw_hazard(access) {
             return true;
         }
-        if kind == 2 && consuming_read(access) {
+        if kind == QUERY_CONSUMING_READ && consuming_read(access) {
             return true;
         }
     }
@@ -148,8 +152,8 @@ fn any_field(in regs: Slice[u64], in fields: Slice[u64], at: u64, kind: u64) -> 
 // RegisterModel::class() == WriteOnly: at least one field (no fields reads
 // as ReadOnly) and every field write-only.
 fn is_write_only(in regs: Slice[u64], in fields: Slice[u64], at: u64) -> bool {
-    let first = word(in regs, wrapping_add(at, 1));
-    let count = word(in regs, wrapping_add(at, 2));
+    let first = word(in regs, wrapping_add(at, QUERY_RMW_HAZARD));
+    let count = word(in regs, wrapping_add(at, QUERY_CONSUMING_READ));
     if count == 0 {
         return false;
     }
@@ -179,7 +183,7 @@ fn read_findings(
     if is_write_only(in regs, in fields, at) {
         report(inout acc, op, RULE_READ_WO, DETAIL_NONE, 0);
     }
-    if !consume && any_field(in regs, in fields, at, 2) {
+    if !consume && any_field(in regs, in fields, at, QUERY_CONSUMING_READ) {
         report(inout acc, op, RULE_RC_READ, DETAIL_NONE, 0);
     }
 }
@@ -196,7 +200,7 @@ fn write_findings(
         report(inout acc, op, RULE_RANGE, DETAIL_RANGE_VALUE, 0);
     }
     let ro = ro_mask(in regs, in fields, at);
-    if !any_field(in regs, in fields, at, 0) {
+    if !any_field(in regs, in fields, at, QUERY_WRITABLE) {
         report(inout acc, op, RULE_WRITE_RO, DETAIL_WRITE_REGISTER, 0);
     } else if (value & ro) != 0 {
         report(inout acc, op, RULE_WRITE_RO, DETAIL_WRITE_BITS, value & ro);
@@ -213,7 +217,7 @@ fn modify_findings(
     inout acc: ChunkSeq[u64]
 ) {
     read_findings(in regs, in fields, at, false, op, inout acc);
-    if any_field(in regs, in fields, at, 1) {
+    if any_field(in regs, in fields, at, QUERY_RMW_HAZARD) {
         report(inout acc, op, RULE_RMW_W1C, DETAIL_NONE, 0);
     }
     if ((clear | set) & ~width_mask(in regs, at)) != 0 {

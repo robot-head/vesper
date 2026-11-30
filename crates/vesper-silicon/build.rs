@@ -45,7 +45,7 @@ const EDITS: &[(&str, &str)] = &[
     ),
     // hazard.ves: an explicit consume is flagged as a plain read.
     (
-        "if !consume && any_field(in regs, in fields, at, 2) {",
-        "if any_field(in regs, in fields, at, 2) {",
+        "if !consume && any_field(in regs, in fields, at, QUERY_CONSUMING_READ) {",
+        "if any_field(in regs, in fields, at, QUERY_CONSUMING_READ) {",
     ),
 ];
