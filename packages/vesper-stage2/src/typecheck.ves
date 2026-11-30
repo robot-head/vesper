@@ -30,7 +30,7 @@ use @vesper/check-data::world::{
 };
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
-use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, Pm, Pt, MATCH_OR_LIMIT};
+use @vesper/place-ir-lower::ast::{Ast, Ef, Eop, Ex, FnR, Hd, PathR, Pm, Pt, MATCH_OR_LIMIT};
 use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled};
 use @vesper/ast::{EXPLICIT_PASS_BASE};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
@@ -139,7 +139,9 @@ enum ProjectionError: _ {
     ReadOnly = 1,
     Moving = 2,
     PlaceRequired = 3,
-    Overlapping = 4
+    Overlapping = 4,
+    InvalidPath = 5,
+    DuplicatePath = 6
 }
 
 copy struct ProjectionFault {
@@ -2114,6 +2116,49 @@ fn projection_fields(in a: Ast, id: u64) -> (u32, ChunkSeq[u32]) {
     (root, forward)
 }
 
+fn projection_path_prefix(in a: Ast, first: PathR, second: PathR) -> bool {
+    if first.n > second.n {
+        return false;
+    }
+    for i in 0..first.n {
+        if a.psym(wrapping_add(first.a, i)) != a.psym(wrapping_add(second.a, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_projection_declaration(inout tc: Tc, in a: Ast, pm: Pm, ty: u32, body: Ex) {
+    for i in 0..pm.proj_count {
+        let path = a.path(a.proj(wrapping_add(pm.proj_start, i)));
+        let mut current = ty;
+        for j in 0..path.n {
+            let field = a.psym(wrapping_add(path.a, j));
+            current = field_step(
+                inout tc.types,
+                inout tc.names,
+                in tc.world,
+                current,
+                field,
+                false
+            );
+            if current == NONE32 {
+                projection_fault(inout tc, body, ProjectionError::InvalidPath);
+                return;
+            }
+        }
+        for j in 0..i {
+            let previous = a.path(a.proj(wrapping_add(pm.proj_start, j)));
+            if projection_path_prefix(in a, path, previous)
+                || projection_path_prefix(in a, previous, path)
+            {
+                projection_fault(inout tc, body, ProjectionError::DuplicatePath);
+                return;
+            }
+        }
+    }
+}
+
 fn projection_permission(
     in tc: Tc,
     in a: Ast,
@@ -2240,6 +2285,9 @@ fn validate_projected_methods(
 
 // The prefix of a larger place is read for its type, not borrowed as a whole.
 fn check_projection_prefix(inout tc: Tc, in a: Ast, id: u64, expected: u32) -> u32 {
+    if a.projs.len() == 0 {
+        return check_expr(inout tc, in a, id, expected);
+    }
     let outer = tc.projection_child;
     tc.projection_child = id;
     let result = check_expr(inout tc, in a, id, expected);
@@ -4603,6 +4651,13 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                             pt = substitute(inout tc.types, f.ty, in vars);
                                         }
                                     }
+                                    let raw_pass = a.x(wrapping_add(
+                                        e.b,
+                                        wrapping_mul(ai, CALL_ARG_STRIDE)
+                                    ));
+                                    if raw_pass == widen_u64(TyPass::Inout) {
+                                        check_projection_access(inout tc, in a, av, TyPass::Inout);
+                                    }
                                     let at = check_expr(inout tc, in a, av, pt);
                                     if ai == 0 {
                                         arg0_ty = at;
@@ -5125,6 +5180,7 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
         match a.pms.try_get(wrapping_add(f.param_start, pi)) {
             Option::Some(pm) => {
                 let ty = region_annotation(inout tc, pm.ty);
+                check_projection_declaration(inout tc, in a, pm, ty, a.ex(f.body));
                 tc.env.push(Binding {
                     name: pm.name,
                     ty: ty,
@@ -5776,6 +5832,10 @@ pub fn typecheck_ast_traits(
             "E0300 a projected parameter requires a place at "
         } else if fault.kind == ProjectionError::Overlapping {
             "E0301 overlapping projected argument loans at "
+        } else if fault.kind == ProjectionError::InvalidPath {
+            "E0300 invalid projected parameter field at "
+        } else if fault.kind == ProjectionError::DuplicatePath {
+            "E0301 overlapping projected parameter fields at "
         } else {
             "E0304 place is outside the declared parameter projections at "
         };
