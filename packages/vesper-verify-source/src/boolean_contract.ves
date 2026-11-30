@@ -650,11 +650,11 @@ fn parse_contract(
 fn verify(
     in lowered: L,
     in contract: Contract,
+    pre: u64,
     post: u64,
     budget: u64,
     inout receipts: Receipts
 ) -> u64 {
-    let pre = contract.pre;
     let need_true = pre & (post ^ ALL);
     let need_false = pre & (wrapping_shr_u64(post, wrapping_u32(contract.rows)) ^ ALL);
     let required = need_true | need_false;
@@ -699,6 +699,44 @@ fn verify(
     )
 }
 
+fn explain_executable(
+    in lowered: L,
+    in contract: Contract,
+    post: u64,
+    budget: u64,
+    inout evidence: self::premise_core::Premises
+) {
+    if !evidence.enabled || contract.requirements.len() == 0 {
+        return;
+    }
+    let mut bad: u64 = 0;
+    let mut receipts = disabled();
+    for row in 0..contract.rows {
+        let mask = shl(1, row);
+        // The original proof already covers every valuation admitted by pre.
+        if (contract.pre & mask) != 0 {
+            continue;
+        }
+        let allow_false = (post & mask) != 0;
+        let allow_true = (wrapping_shr_u64(post, wrapping_u32(contract.rows)) & mask) != 0;
+        if allow_false && allow_true {
+            continue;
+        }
+        let outcome = verify(in lowered, in contract, mask, post, budget, inout receipts);
+        if outcome == REFUTED {
+            bad = bad | mask;
+        } else if outcome != VERIFIED {
+            return;
+        }
+    }
+    self::premise_core::explain_against(
+        in contract.requirements,
+        contract.rows,
+        bad,
+        budget,
+        inout evidence
+    );
+}
 fn same_name(in left: Str, in right: Str) -> bool {
     let a = left.as_bytes();
     let b = right.as_bytes();
@@ -805,6 +843,13 @@ fn check_file(
                                         end: goal.end
                                     };
                                 }
+                                self::premise_core::explain_against(
+                                    in lemma.requirements,
+                                    lemma.rows,
+                                    goal.table ^ ALL,
+                                    budget,
+                                    inout evidence
+                                );
                             },
                             Option::None => return unlocated(INVALID),
                         }
@@ -900,6 +945,7 @@ fn check_file(
                                 let status = verify(
                                     in lowered,
                                     in contract,
+                                    contract.pre,
                                     post.table,
                                     budget,
                                     inout receipts
@@ -919,6 +965,13 @@ fn check_file(
                                         end: post.end
                                     };
                                 }
+                                explain_executable(
+                                    in lowered,
+                                    in contract,
+                                    post.table,
+                                    budget,
+                                    inout evidence
+                                );
                             },
                             Option::None => return unlocated(INVALID),
                         }
@@ -971,9 +1024,23 @@ pub fn file_premises(
     inout evidence: self::premise_core::Premises
 ) -> Report {
     evidence.clauses.truncate(0);
+    evidence.vacuous = false;
     let mut output = ChunkSeq::new[u8]();
     let mut receipts = disabled();
-    check_file(in source, in "", true, budget, false, inout output, inout receipts, inout evidence)
+    let report = check_file(
+        in source,
+        in "",
+        true,
+        budget,
+        false,
+        inout output,
+        inout receipts,
+        inout evidence
+    );
+    if report.status != VERIFIED && !(report.status == VACUOUS && evidence.vacuous) {
+        evidence.clauses.truncate(0);
+    }
+    report
 }
 
 // Return only executable code after checking every definition and contract.
