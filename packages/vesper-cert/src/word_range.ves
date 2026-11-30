@@ -1,4 +1,7 @@
-use self::bitvec::{check_add, check_unsigned_less, power_two_quotient, false_wire};
+use self::bitvec::{
+    check_add, check_unsigned_less, check_equal, order_boundary, reflexive_predicate,
+    power_two_quotient, false_wire
+};
 
 pub copy enum RangeOp {
     Difference,
@@ -36,16 +39,33 @@ pub fn checked_less(
     in right: ChunkSeq[u64],
     in op: Operation
 ) -> bool {
-    op.kind == RangeOp::UnsignedLess
-        && op.result.len() == 1
-        && check_unsigned_less(
-            inputs,
-            in left,
-            in right,
-            in op.a,
-            in op.b,
-            op.result.try_get(0).unwrap_or(0)
-        )
+    if op.kind != RangeOp::UnsignedLess || op.result.len() != 1 {
+        return false;
+    }
+    let out_wire = op.result.try_get(0).unwrap_or(0);
+    if check_unsigned_less(inputs, in left, in right, in op.a, in op.b, out_wire) {
+        return true;
+    }
+    let edge = match order_boundary(inputs, in left, in right, in op.a, in op.b) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut bound = ChunkSeq::new[u64]();
+    bound.resize(op.a.len(), edge.endpoint);
+    let equality = if edge.inverted {
+        out_wire ^ 1
+    } else {
+        out_wire
+    };
+    if edge.choose_left {
+        reflexive_predicate(inputs, in left, in right, in op.a, in bound, false)
+            == Option::Some(equality)
+            || check_equal(inputs, in left, in right, in op.a, in bound, equality)
+    } else {
+        reflexive_predicate(inputs, in left, in right, in op.b, in bound, false)
+            == Option::Some(equality)
+            || check_equal(inputs, in left, in right, in op.b, in bound, equality)
+    }
 }
 pub fn excludes_reverse(
     inputs: u64,
@@ -58,6 +78,44 @@ pub fn excludes_reverse(
         && same(in guard.b, in goal.a)
         && checked_less(inputs, in left, in right, in guard)
         && checked_less(inputs, in left, in right, in goal)
+}
+// For unsigned x < hi, x + 1 is representable and x < x + 1 <= hi.
+pub fn successor_bound(
+    inputs: u64,
+    in left: ChunkSeq[u64],
+    in right: ChunkSeq[u64],
+    in guard: Operation,
+    in goal: Operation,
+    positive: bool
+) -> bool {
+    let next_on_right = if positive {
+        if !same(in goal.a, in guard.a) {
+            return false;
+        }
+        true
+    } else if same(in goal.b, in guard.a) {
+        false
+    } else if same(in goal.a, in guard.b) {
+        true
+    } else {
+        return false;
+    };
+    if !checked_less(inputs, in left, in right, in guard) {
+        return false;
+    }
+    let zero = match false_wire(inputs, in left, in right) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut unit = ChunkSeq::new[u64]();
+    unit.push(zero ^ 1);
+    unit.resize(guard.a.len(), zero);
+    let added = if next_on_right {
+        check_add(inputs, in left, in right, in guard.a, in unit, in goal.b)
+    } else {
+        check_add(inputs, in left, in right, in guard.a, in unit, in goal.a)
+    };
+    added && checked_less(inputs, in left, in right, in goal)
 }
 // Under lo < hi the modular difference represents the positive integer
 // hi-lo. For divisor >= 2 its unsigned quotient lies in [0,hi-lo). Adding
