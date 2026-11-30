@@ -47,6 +47,8 @@ mod float_math;
 /// Lane 27: bare-metal RISC-V and AArch64 images with no runtime.
 #[path = "native_freestanding.rs"]
 pub mod freestanding;
+#[path = "native_function_cache.rs"]
+mod function_cache;
 /// Experimental machine-code swap downstream of CLIF construction.
 #[path = "native_machine.rs"]
 pub mod machine;
@@ -55,8 +57,6 @@ pub mod machine;
 mod native_vector;
 #[path = "native_parallel.rs"]
 mod parallel;
-#[path = "native_runtime_cache.rs"]
-mod runtime_cache;
 pub(crate) use native_vector::registers as vector_registers;
 /// Source Strata region blocks lowered to `vesper_region_*` runtime calls.
 #[path = "regions/native.rs"]
@@ -5794,7 +5794,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                         } else {
                             let right = self.ir_temp(*value, &values, &f.values)?;
                             self.expr(&make(ExprKind::Assign(
-                                op.clone(),
+                                op.as_str().into(),
                                 Box::new(left),
                                 Box::new(right),
                             )))?
@@ -5808,7 +5808,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                         let a = self.ir_temp(*a, &values, &f.values)?;
                         let b = self.ir_temp(*b, &values, &f.values)?;
                         self.expr(&make(ExprKind::Binary(
-                            op.clone(),
+                            op.as_str().into(),
                             Box::new(a),
                             Box::new(b),
                         )))?

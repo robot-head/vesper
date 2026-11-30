@@ -1790,16 +1790,22 @@ fn main() -> u64 {
     let pair: [u64; WIDTH] = [20, 22];
     let (a, b) = pair;
     let signed: (i8, i8, i8) = (-6, -128, 31);
-    match (a +% b, true, signed) { (RESULT, ENABLED, (LOW, WRAPPED, MASK)) => RESULT, _ => 0 }
+    match (a +% b, true, signed, 2u64) {
+        (RESULT, ENABLED, (LOW, WRAPPED, MASK), WIDTH) => RESULT,
+        _ => 0
+    }
 }
-#[test]
 "#,
         );
         std::fs::write(
             package.join("src/numbers.ves"),
             "use self::raw::VALUE as seed;
 pub const BITS: u64 = (seed << 5) | 4;
-pub const N: u64 = seed +% 1;
+pub const N: u64 = {
+    let width: u64 = seed;
+    let width: u64 = width +% 1;
+    width
+};
 pub const DISABLED: bool = false;
 pub const START: i8 = 0 - 4;",
         )
@@ -1962,6 +1968,75 @@ fn main() -> u64 {
         ]
         .concat();
         assert!(core.windows(words.len()).any(|bytes| bytes == words));
+        let enums = r#"
+copy enum Reading { Missing, Sample(u128, f32) }
+const READING: Reading = Reading::Sample(340282366920938463463374607431768211455, -1.5);
+const MISSING: Reading = Reading::Missing;
+const OPT: Option[u64] = Option::Some(42);
+fn main() -> u64 {
+    match (READING, MISSING, OPT) {
+        (Reading::Sample(n, x), Reading::Missing, Option::Some(value)) =>
+            if n == 340282366920938463463374607431768211455 && x == -1.5f32 { value } else { 0 },
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "static-enum-tables", enums).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let payload = u64::from((-1.5f32).to_bits()).to_le_bytes();
+        assert!(core.windows(payload.len()).any(|bytes| bytes == payload));
+        let scalars = r#"
+const FLAT: f32 = (16_777_216.0 + 1.0) - 16_777_216.0;
+const NEGATIVE_ZERO: f32 = -0.0;
+const NAN: f64 = 0.0 / 0.0;
+const NEGATIVE_NAN: f64 = -NAN;
+const INF: f32 = 1.0 / 0.0;
+const TOTAL: f64 = 40.5 + 1.5;
+const NUMBERS: [f64; 2] = [TOTAL, TOTAL / 2.0];
+const NAME: Str = LABEL;
+const LABEL: Str = "ok";
+const WORDS: [u64; 2] = {
+    let value: u64 = 0x1234_5678_9abc_def0;
+    [value +% 1, ~value]
+};
+const TRUTH: bool = {
+    let x: bool = true;
+    !x || x
+};
+const SIGNED: [i64; 2] = {
+    let value: i64 = 37_014_234_111;
+    [-value, value]
+};
+fn main() -> u64 {
+    if FLAT == 0.0f32 && NEGATIVE_ZERO.to_bits() == 0x8000_0000u32
+        && NAN.to_bits() == 0x7ff8_0000_0000_0000u64
+        && NEGATIVE_NAN.to_bits() == 0xfff8_0000_0000_0000u64 && INF.to_bits() == 0x7f80_0000u32
+        && NUMBERS[0] == 42.0 && NUMBERS[1] == 21.0 && NAME.len() == 2
+        && TRUTH && WORDS[0] +% WORDS[1] == 0 && SIGNED[0] == -37_014_234_111i64 {
+        42
+    } else {
+        0
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "checked-scalar-tables", scalars).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let values = [42.0f64.to_le_bytes(), 21.0f64.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
+        let word = 0x1234_5678_9abc_def0u64;
+        let values = [(word + 1).to_le_bytes(), (!word).to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
+        let word = 37_014_234_111i64;
+        let values = [(-word).to_le_bytes(), word.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
     });
 }
 

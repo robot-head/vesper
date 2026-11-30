@@ -3852,7 +3852,7 @@ impl<'a> Parser<'a> {
             let op = if let Some((_, end)) = custom {
                 self.consume_sugar_operator(end)
             } else {
-                self.bump()
+                self.bump_token()
             };
             let rhs = if right {
                 self.expr()
@@ -3863,11 +3863,11 @@ impl<'a> Parser<'a> {
             };
             let span = lhs.span.start..rhs.span.end;
             let kind = if right {
-                self.assignment(op, lhs, rhs, operator_span)
+                self.assignment(op.into(), lhs, rhs, operator_span)
             } else if option_operator {
                 option_fallback(lhs, rhs, operator_span, op == "!?")
             } else {
-                ExprKind::Binary(op, Box::new(lhs), Box::new(rhs))
+                ExprKind::Binary(op.into(), Box::new(lhs), Box::new(rhs))
             };
             if let Some((level, _)) = custom {
                 self.builder
@@ -3878,7 +3878,13 @@ impl<'a> Parser<'a> {
         }
         lhs
     }
-    fn assignment(&mut self, op: String, mut lhs: Expr, rhs: Expr, operator: Span) -> ExprKind {
+    fn assignment(
+        &mut self,
+        op: InfixOperator,
+        mut lhs: Expr,
+        rhs: Expr,
+        operator: Span,
+    ) -> ExprKind {
         let ExprKind::Call { callee, .. } = &mut lhs.kind else {
             return ExprKind::Assign(op, Box::new(lhs), Box::new(rhs));
         };
@@ -4057,11 +4063,15 @@ impl<'a> Parser<'a> {
                                 if self.nth(1) == K::RBracket {
                                     self.open_interval(&e, Some(index))
                                 } else {
-                                    let op = self.bump();
+                                    let op = self.bump_token();
                                     let hi = self.delimited_expr();
                                     let span = index.span.start..hi.span.end;
                                     self.record_expr(Expr {
-                                        kind: ExprKind::Binary(op, Box::new(index), Box::new(hi)),
+                                        kind: ExprKind::Binary(
+                                            op.into(),
+                                            Box::new(index),
+                                            Box::new(hi),
+                                        ),
                                         span,
                                     })
                                 }
@@ -4392,7 +4402,7 @@ impl<'a> Parser<'a> {
     /// node starts, so no span-keyed table sees two nodes at one span.
     fn open_interval(&mut self, base: &Expr, lo: Option<Expr>) -> Expr {
         let dots = self.span();
-        let op = self.bump();
+        let op = self.bump_token();
         let mut fresh = dots.start + 1;
         let mut next_span = || {
             let s = dots.start + 1..fresh;
@@ -4441,7 +4451,7 @@ impl<'a> Parser<'a> {
         };
         let span = lo.span.start.min(dots.start)..hi.span.end.max(dots.end);
         self.record_expr(Expr {
-            kind: ExprKind::Binary(op, Box::new(lo), Box::new(hi)),
+            kind: ExprKind::Binary(op.into(), Box::new(lo), Box::new(hi)),
             span,
         })
     }
@@ -5096,7 +5106,7 @@ fn fold_nonnegative_integer(
 fn fold_signed_integer(
     expr: &Expr,
     kind: vesper_core::numeric::IntegerKind,
-    lookup: &impl Fn(&str, &Span) -> Option<Literal>,
+    lookup: &(impl Fn(&str, &Span) -> Option<Literal> + ?Sized),
 ) -> Option<i128> {
     use vesper_core::numeric::{Conversion, conversion};
 
@@ -5181,8 +5191,45 @@ pub fn const_literal(f: &Function) -> Option<Literal> {
 fn const_literal_with(
     declared_type: &Type,
     body: &Expr,
-    lookup: &impl Fn(&str, &Span) -> Option<Literal>,
+    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
 ) -> Option<Literal> {
+    if let ExprKind::Block {
+        statements,
+        tail: Some(tail),
+    } = &body.kind
+    {
+        if statements.is_empty() {
+            return const_literal_with(declared_type, tail, lookup);
+        }
+        let mut bindings = std::collections::BTreeMap::<&str, Literal>::new();
+        for statement in statements {
+            let Statement::Let {
+                pat:
+                    Pattern {
+                        kind: PatternKind::Bind(name),
+                        ..
+                    },
+                ty,
+                value,
+                mutable: false,
+            } = statement
+            else {
+                return None;
+            };
+            // Keep the pre-checker's type context for each binding explicit.
+            if ty != declared_type {
+                return None;
+            }
+            let scoped = |name: &str, span: &Span| {
+                bindings.get(name).cloned().or_else(|| lookup(name, span))
+            };
+            let literal = const_literal_with(ty, value, &scoped)?;
+            bindings.insert(name.as_str(), literal);
+        }
+        let scoped =
+            |name: &str, span: &Span| bindings.get(name).cloned().or_else(|| lookup(name, span));
+        return const_literal_with(declared_type, tail, &scoped);
+    }
     if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(declared_type)
         && kind.signed()
     {
@@ -5213,18 +5260,15 @@ fn const_literal_with(
         return constant_boolean(body, lookup).map(Literal::Bool);
     }
     match &body.kind {
-        ExprKind::Block {
-            statements,
-            tail: Some(t),
-        } if statements.is_empty() => match &t.kind {
-            ExprKind::Literal(l @ (Literal::Bool(_) | Literal::WideInt(_))) => Some(l.clone()),
-            _ => None,
-        },
+        ExprKind::Literal(l @ (Literal::Bool(_) | Literal::WideInt(_))) => Some(l.clone()),
         _ => None,
     }
 }
 
-fn constant_boolean(expr: &Expr, lookup: &impl Fn(&str, &Span) -> Option<Literal>) -> Option<bool> {
+fn constant_boolean(
+    expr: &Expr,
+    lookup: &(impl Fn(&str, &Span) -> Option<Literal> + ?Sized),
+) -> Option<bool> {
     match &expr.kind {
         ExprKind::Literal(Literal::Bool(value)) => Some(*value),
         ExprKind::Name(name) => match lookup(name, &expr.span) {

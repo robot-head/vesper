@@ -62,6 +62,8 @@ mod string_rules;
 pub struct World {
     pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
+    /// Checked constant aggregates laid out as immutable native data.
+    pub constant_tables: BTreeMap<String, crate::arrays::StaticConstant>,
     pub effects: BTreeMap<String, EffectDecl>,
     pub types: TypeMap,
     pub moves: BTreeMap<(usize, usize), Vec<Place>>,
@@ -3011,12 +3013,24 @@ impl Checker<'_> {
                     .map(|(g, t)| (g.name.clone(), t.clone())),
             );
         }
-        if let Some(base) = base
-            && let Type::Named(owner, args) = self.peek_type(base, env)
-            && owner == a.name
-        {
-            for (generic, ty) in a.generics.iter().zip(args) {
-                vars.entry(generic.name.clone()).or_insert(ty);
+        if let Some(base) = base {
+            let mut ty = self.peek_type(base, env);
+            if ty == Type::Infer && a.generics.iter().any(|g| !vars.contains_key(&g.name)) {
+                // Discover the base's type while preserving the real check's
+                // replacement-first evaluation and ownership order.
+                let mut probe = self.clone();
+                let mut probe_env = env.clone();
+                ty = call_markers::collect(|| {
+                    probe.expr_expected(base, &mut probe_env, Usage::Own, expected)
+                })
+                .0;
+            }
+            if let Type::Named(owner, args) = ty
+                && owner == a.name
+            {
+                for (generic, ty) in a.generics.iter().zip(args) {
+                    vars.entry(generic.name.clone()).or_insert(ty);
+                }
             }
         }
         let mut seen = BTreeSet::new();
