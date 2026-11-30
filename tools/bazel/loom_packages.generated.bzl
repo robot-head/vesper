@@ -113,6 +113,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-schema-asyncapi",
     "packages/vesper-schema-build",
     "packages/vesper-schema-codegen",
+    "packages/vesper-schema-contract",
     "packages/vesper-schema-json",
     "packages/vesper-schema-json-guest",
     "packages/vesper-schema-json-provenance",
