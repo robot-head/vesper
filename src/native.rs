@@ -6197,6 +6197,19 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
                 values.insert(inst.dest, value);
                 self.def_var(registers[&inst.dest], value);
+                // A call that returns `Never` does not come back: what follows
+                // is unreachable. Without the trap the failure helper's
+                // return edge rejoins the code after it, and every value
+                // live there is live across the call, which costs the hot
+                // path callee-saved registers and frame spills.
+                if inst.ty.name() == "Never"
+                    && matches!(inst.op, crate::ir::Op::Call { .. })
+                    && self.abi.optimize
+                {
+                    self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+                    let dead = self.b.create_block();
+                    self.b.switch_to_block(dead);
+                }
                 if inst.ty.name() != "Never" {
                     self.drop_temporaries(&temporaries, f, i, inst_idx, &values)?;
                 }
