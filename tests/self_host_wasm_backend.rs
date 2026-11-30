@@ -517,6 +517,20 @@ fn check_handlers(port: &Entry) {
         assert_eq!(ours.wit, rust.wit);
         assert_eq!(ours.component, rust.component);
     }
+
+    // Keep the full abort frame pointer when the internal heap is memory64.
+    const FIRST_MEMORY64_PAGE_LIMIT: u32 = 65_537;
+    let checked = vesper::check::check(&vesper::parser::parse(ABORT).module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let options = WasmOptions {
+        max_memory_pages: FIRST_MEMORY64_PAGE_LIMIT,
+        ..WasmOptions::default()
+    };
+    let artifact = compile_with(&checked.world, "main", &options, |input| port.words(input))
+        .expect("Vesper compiles the memory64 handler");
+    let got = run_main(&artifact.component, false);
+    let expected = evaluate(&checked.world);
+    assert!(same_run(&got, &expected), "memory64: {got} vs {expected}");
 }
 
 fn check_clock(port: &Entry) {
@@ -776,6 +790,25 @@ fn saturating_casts_run_like_the_evaluator() {
 }
 
 #[test]
+fn wrapping_word_arithmetic_runs_like_the_evaluator() {
+    port_runs_like_evaluator(&[
+        "fn add(x: u32, y: u32) -> u32 { wrapping_add(x, y) }
+         fn sub(x: u32, y: u32) -> u32 { wrapping_sub(x, y) }
+         fn mul(x: u32, y: u32) -> u32 { wrapping_mul(x, y) }
+         fn main() -> bool {
+             add(4294967295, 2) == 1 && sub(0, 1) == 4294967295 && mul(65536, 65537) == 65536
+         }",
+        "fn add(x: i32, y: i32) -> i32 { wrapping_add(x, y) }
+         fn sub(x: i32, y: i32) -> i32 { wrapping_sub(x, y) }
+         fn mul(x: i32, y: i32) -> i32 { wrapping_mul(x, y) }
+         fn main() -> bool {
+             add(2147483647, 1) == -2147483648 && sub(-2147483648, 1) == 2147483647
+                 && mul(1073741824, 2) == -2147483648
+         }",
+    ]);
+}
+
+#[test]
 fn byte_strings_run_like_the_evaluator() {
     port_runs_like_evaluator(&[r#"
         fn len(in bytes: Slice[u8]) -> u64 { bytes.len() }
@@ -822,6 +855,28 @@ fn implicit_sequence_views_run_like_the_evaluator() {
             if len(destination) == 1 && (destination[?0] ?? 0u8) == 7 { 1 } else { 0 }
         }
     "]);
+}
+
+#[test]
+fn serialized_region_facts_preserve_builtin_and_user_effects() {
+    port_runs_like_evaluator(&[
+        "
+        fn main() -> u64 {
+            region r {
+                let stored = r.box(42u64);
+                if r.used() == 8 { *stored } else { 0 }
+            }
+        }
+        ",
+        "
+        effect Region { fn used() -> u64; }
+        fn main() -> u64 {
+            handle r: Region in { r.used() } with {
+                used(k) => k(42u64),
+            }
+        }
+        ",
+    ]);
 }
 
 fn port_runs_like_evaluator(sources: &[&str]) {

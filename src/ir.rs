@@ -247,10 +247,18 @@ pub fn lower(checked: &Checked) -> Program {
     lower_world(&checked.world)
 }
 pub fn lower_world(world: &World) -> Program {
+    lower_functions(world, world.functions.values())
+}
+
+/// Lower the selected top-level bodies and the nested functions they create.
+/// Name and type lookup still uses the original checked world.
+pub(crate) fn lower_functions<'a>(
+    world: &World,
+    functions: impl IntoIterator<Item = &'a Function>,
+) -> Program {
     let mut program = Program::default();
-    let mut pending = world
-        .functions
-        .values()
+    let mut pending = functions
+        .into_iter()
         .cloned()
         .map(|f| {
             let caps = f
@@ -918,6 +926,26 @@ impl Lower<'_> {
                 let b = self.expr(base);
                 let i = self.expr(index);
                 self.emit(Op::Index(b, i), e, false)
+            }
+            ExprKind::Unary(op, v)
+                if op == "*"
+                    && let Some((capability, _)) = self
+                        .types
+                        .get(&(v.span.start, v.span.end))
+                        .and_then(crate::regions::box_parts) =>
+            {
+                let capability = Some(capability.to_owned());
+                let arg = self.argument(v, Pass::In, vec![]);
+                self.emit(
+                    Op::Call {
+                        callee: format!("{}::get", crate::regions::REGION_EFFECT),
+                        args: vec![arg],
+                        types: vec![],
+                        capability,
+                    },
+                    e,
+                    true,
+                )
             }
             ExprKind::Unary(op, v) => {
                 let v = self.expr(v);
