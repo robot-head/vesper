@@ -90,8 +90,9 @@ impl Drop for Fixture {
 
 #[test]
 fn forge_migrates_legacy_expression_macro_source() {
-    let source = "macro identity(/* slot */ $x: expr) -> expr { quote { /* body */ $x } }
-fn main() -> u64 { identity!(42u64) }";
+    let source =
+        "macro twice(/* slot */ $x: expr) -> expr { quote { wrapping_add(/* body */ $x, $x) } }
+fn main() -> u64 { twice!(21) }";
     let original = Fixture::new(source);
     let migrated = output(
         Command::new(binary())
@@ -104,7 +105,7 @@ fn main() -> u64 { identity!(42u64) }";
         String::from_utf8_lossy(&migrated.stderr)
     );
     let text = String::from_utf8(migrated.stdout).unwrap();
-    assert!(text.contains("sugar identity: call"));
+    assert!(text.contains("sugar twice: call"));
     assert!(text.contains("$x:expr_syntax"));
     assert!(text.contains("/* slot */"));
     assert!(text.contains("/* body */"));
