@@ -88,6 +88,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-ir-opt-policy",
     "packages/vesper-lean-extract",
     "packages/vesper-library-ir",
+    "packages/vesper-loom-cas-format",
     "packages/vesper-lsp",
     "packages/vesper-lsp-features",
     "packages/vesper-lsp-format",
