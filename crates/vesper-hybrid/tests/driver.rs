@@ -1046,6 +1046,88 @@ fn wasm_diff(a: &WasmRun, b: &WasmRun) -> Vec<&'static str> {
 }
 
 #[test]
+fn wasm_driver_reports_recursive_and_deep_exports() {
+    use std::fmt::Write;
+
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-wasm-export-depth-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("main.ves");
+    let default = default_compiler();
+    let hybrid = hybrid();
+    let recursive = "struct Node { next: Option[Box[Node]] }\n";
+    // The leaf scalar counts toward the WIT type depth.
+    let mut nested = String::from("struct Layer0 { leaf: u64 }\n");
+    for level in 1..32 {
+        writeln!(nested, "struct Layer{level} {{ next: Layer{} }}", level - 1).unwrap();
+    }
+    for (source, refusal) in [
+        (
+            format!("{recursive}fn main(x: Option[Node]) -> u64 {{ 42 }}"),
+            Some("recursive or too deeply nested type Node"),
+        ),
+        (format!("{nested}fn main(x: Layer30) -> u64 {{ 42 }}"), None),
+        (
+            format!("{nested}fn main(x: Layer31) -> u64 {{ 42 }}"),
+            Some("recursive or too deeply nested type u64"),
+        ),
+        (
+            format!("{recursive}fn main(a: (Unit, u64), b: Option[Node]) -> u64 {{ 42 }}"),
+            Some("Unit inside an exported aggregate"),
+        ),
+    ] {
+        std::fs::write(&input, &source).unwrap();
+        for no_opt in [false, true] {
+            let rust = wasm_run(&default, &scratch, "r.wasm", &input, no_opt, &[]);
+            if let Some(refusal) = refusal {
+                assert_eq!(rust.output.status.code(), Some(1), "{:?}", rust.output);
+                assert!(rust.written.is_none());
+                let diagnostic = String::from_utf8_lossy(&rust.output.stderr);
+                assert_eq!(
+                    diagnostic.lines().next().unwrap(),
+                    format!("vesper: wasm32-wasip2: unsupported ExportType: {refusal}")
+                );
+            } else {
+                assert!(
+                    rust.output.status.success() && rust.written.is_some(),
+                    "{:?}",
+                    rust.output
+                );
+            }
+            let mut vesper = wasm_run(
+                &hybrid,
+                &scratch,
+                "v.wasm",
+                &input,
+                no_opt,
+                &[("VESPER_HYBRID_STATS", "1")],
+            );
+            let report = String::from_utf8_lossy(&vesper.output.stderr);
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.starts_with(WASM_STATS_PREFIX)
+                        && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                "{report}"
+            );
+            let (_, stderr) = stat(
+                &vesper.output.stderr,
+                WASM_STATS_PREFIX,
+                WASM_STATS_COMPONENTS,
+            );
+            vesper.output.stderr = stderr;
+            assert!(
+                wasm_diff(&rust, &vesper).is_empty(),
+                "Rust {:?}, Vesper {:?}",
+                rust.output,
+                vesper.output
+            );
+        }
+    }
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
 fn wasm_driver_reports_wit_name_collisions() {
     let scratch =
         std::env::temp_dir().join(format!("vesper-wit-collisions-{}", std::process::id()));
@@ -1145,6 +1227,81 @@ fn wasm_driver_reports_wit_name_collisions() {
                 legacy.output
             );
         }
+    }
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
+fn wasm_driver_reports_function_block_limit() {
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-wasm-block-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("main.ves");
+    let branches = "if x { n = wrapping_add(n, 1); }\n".repeat(1400);
+    let body = format!("let mut n: u64 = 0;\n{branches}n");
+    let entry_limit = format!("fn main(in x: bool) -> u64 {{ {body} }}\n");
+    let earlier_operation = format!(
+        "fn large(x: bool) -> u64 {{ {body} }}\n\
+         fn main(in x: bool) -> u64 {{\n\
+             let mut s = ChunkSeq::new[u64]();\n\
+             s.push(1);\n\
+             wrapping_add(s.len(), large(x))\n\
+         }}\n"
+    );
+    // The unoptimized graph reaches the bound without timing the optimizer
+    // on a deliberately oversized function.
+    let default = default_compiler();
+    let hybrid = hybrid();
+    for (source, diagnostic, require_no_fallback) in [
+        (
+            entry_limit,
+            "vesper: wasm32-wasip2: limit: main: more than 4096 blocks",
+            true,
+        ),
+        (
+            earlier_operation,
+            "vesper: wasm32-wasip2: unsupported Operation in 'main': IR operation unknown to the Wasm backend",
+            false,
+        ),
+    ] {
+        std::fs::write(&input, source).unwrap();
+        let rust = wasm_run(&default, &scratch, "r.wasm", &input, true, &[]);
+        let mut vesper = wasm_run(
+            &hybrid,
+            &scratch,
+            "v.wasm",
+            &input,
+            true,
+            &[("VESPER_HYBRID_STATS", "1")],
+        );
+        if require_no_fallback {
+            let report = String::from_utf8_lossy(&vesper.output.stderr);
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.starts_with(WASM_STATS_PREFIX)
+                        && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                "{report}"
+            );
+        }
+        let (_, stderr) = stat(
+            &vesper.output.stderr,
+            WASM_STATS_PREFIX,
+            WASM_STATS_COMPONENTS,
+        );
+        vesper.output.stderr = stderr;
+        assert_eq!(rust.output.status.code(), Some(1), "{:?}", rust.output);
+        assert!(rust.written.is_none());
+        assert_eq!(
+            String::from_utf8_lossy(&rust.output.stderr).lines().next(),
+            Some(diagnostic)
+        );
+        assert!(
+            wasm_diff(&rust, &vesper).is_empty(),
+            "Rust {:?}, Vesper {:?}",
+            rust.output,
+            vesper.output
+        );
     }
     std::fs::remove_dir_all(&scratch).unwrap();
 }

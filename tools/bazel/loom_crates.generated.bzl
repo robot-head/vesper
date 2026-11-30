@@ -131,9 +131,14 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
             deps = [
+                "//crates/vesper-flux:ingestion-kernel_package",
                 "//packages/vesper-std/hash/sys:package",
                 "//packages/vesper-std/hash:package",
             ],
+        ),
+        struct(
+            name = "ingestion-kernel_package",
+            directory = "vesper/ingestion-kernel",
         ),
         struct(
             name = "kafka-anvil_package",
@@ -636,7 +641,14 @@ LOOM_CRATES = {
         struct(
             name = "response_package",
             directory = "vesper/response",
-            deps = ["//crates/vesper-prism:bytes_package"],
+            deps = [
+                "//crates/vesper-prism:bytes_package",
+                "//crates/vesper-prism:response-wire_package",
+            ],
+        ),
+        struct(
+            name = "response-wire_package",
+            directory = "vesper/response-wire",
         ),
         struct(
             name = "router_package",

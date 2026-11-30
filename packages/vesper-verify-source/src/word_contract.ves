@@ -1,4 +1,4 @@
-// Pure proof functions over homogeneous fixed-width unsigned words.
+// Source contracts over homogeneous fixed-width words.
 use self::boolean_contract::{
     Parser, Report, unlocated, advance, kind, take, take_word, typed_signature
 };
@@ -9,12 +9,13 @@ use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
     k_eof, k_colon, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_eq_eq, k_ne, k_lt, k_le,
     k_gt, k_ge, k_int, k_suffixed_int, k_amp, k_pipe, k_caret, k_wrap_add, k_and, k_comma, k_dot,
-    k_l_bracket, k_r_bracket, k_or
+    k_l_bracket, k_r_bracket, k_or, k_minus, k_arrow
 };
 use @vesper/front::parse::{precedence, integer_word};
 use @vesper/sundance::bitvec::{Builder, new};
 use @vesper/sundance::word_proof::{
-    Operator, input_bit, combine, predicate, conjunction, opposite, satisfiable_seeded
+    Operator, input_bit, combine, predicate, word_predicate, conjunction, opposite,
+    satisfiable_seeded
 };
 use @vesper/sundance::cdcl::{SAT, UNSAT};
 use @vesper/coma::contract::{VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID};
@@ -27,6 +28,8 @@ const BYTE_TYPE: Str = "u8";
 const HALF_TYPE: Str = "u16";
 const SINGLE_TYPE: Str = "u32";
 const DOUBLE_TYPE: Str = "u64";
+pub const SIGNED_TYPE: Str = "i64";
+const SIGNED_MAGNITUDE: u64 = 9223372036854775808;
 const MAX_DEPTH: u64 = 32;
 pub const MAX_SOURCE_GATES: u64 = 32768;
 const MAX_WORD_INPUT_BITS: u64 = 256;
@@ -66,7 +69,7 @@ fn word_width(in text: Slice[u8]) -> u64 {
         HALF_BITS
     } else if text.eq(in SINGLE_TYPE.as_bytes()) {
         SINGLE_BITS
-    } else if text.eq(in DOUBLE_TYPE.as_bytes()) {
+    } else if text.eq(in DOUBLE_TYPE.as_bytes()) || text.eq(in SIGNED_TYPE.as_bytes()) {
         DOUBLE_BITS
     } else {
         0
@@ -81,6 +84,29 @@ fn preceding(in tokens: @vesper/front::Tokens, index: u64) -> u64 {
         }
     }
     tokens.kind.len()
+}
+fn following(in tokens: @vesper/front::Tokens, index: u64) -> u64 {
+    let mut next = wrapping_add(index, 1);
+    while next < tokens.kind.len() && trivia_kind(tokens.kind.try_get(next).unwrap_or(k_eof())) {
+        next = wrapping_add(next, 1);
+    }
+    next
+}
+fn return_word(in tokens: @vesper/front::Tokens, in src: Slice[u8], arrow: u64) -> WordType {
+    let missing = WordType { width: 0, signed: false };
+    let mut ty = following(in tokens, arrow);
+    if self::boolean_contract::token_spells(in tokens, ty, in src, in self::word_option::OPTION) {
+        let bracket = following(in tokens, ty);
+        if tokens.kind.try_get(bracket) != Option::Some(k_l_bracket()) {
+            return missing;
+        }
+        ty = following(in tokens, bracket);
+    }
+    if ty >= tokens.kind.len() {
+        return missing;
+    }
+    let spelling = src[w32(in tokens.start, ty)..token_end(in tokens, ty)];
+    WordType { width: word_width(in spelling), signed: spelling.eq(in SIGNED_TYPE.as_bytes()) }
 }
 // A loader sees contracts before it has a typed module. Recognize the end
 // of the word return type, optionally followed by a complete effect row.
@@ -138,21 +164,49 @@ pub fn after_word_type(in tokens: @vesper/front::Tokens, in src: Slice[u8], prev
         && tokens.kind.try_get(preceding(in tokens, i))
             == Option::Some(@vesper/front::kinds::k_arrow())
 }
-pub fn signature_width(in p: Parser, in src: Slice[u8]) -> u64 {
+copy struct WordType {
+    width: u64,
+    signed: bool
+}
+fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
+    let missing = WordType { width: 0, signed: false };
     let mut colon = false;
     let mut slice = false;
     let mut width: u64 = 0;
+    let mut signed = false;
+    let mut zero_arg_result = missing;
+    let mut has_contract = false;
     let mut i = p.pos;
     while i < p.tokens.kind.len() {
         let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
         if k == k_l_brace() {
-            return width;
+            return if width == 0 && has_contract {
+                zero_arg_result
+            } else {
+                WordType { width: width, signed: signed }
+            };
         }
         // A logical view denotes an unbounded integer, even for a word receiver.
         if k == k_dot() && !slice {
-            return 0;
+            return missing;
         }
         if !trivia_kind(k) {
+            if k == k_arrow() && width == 0 {
+                let close = preceding(in p.tokens, i);
+                if close < i
+                    && p.tokens.kind.try_get(close) == Option::Some(k_r_paren())
+                    && p.tokens.kind.try_get(preceding(in p.tokens, close))
+                        == Option::Some(k_l_paren())
+                {
+                    zero_arg_result = return_word(in p.tokens, in src, i);
+                }
+            }
+            if zero_arg_result.width != 0
+                && (self::boolean_contract::token_spells(in p.tokens, i, in src, in PRE)
+                    || self::boolean_contract::token_spells(in p.tokens, i, in src, in POST))
+            {
+                has_contract = true;
+            }
             if colon {
                 let spelling = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
                 let next = if spelling.eq(in self::slice_word::SLICE.as_bytes()) {
@@ -161,19 +215,25 @@ pub fn signature_width(in p: Parser, in src: Slice[u8]) -> u64 {
                 } else {
                     word_width(in spelling)
                 };
-                if next == 0 || (width != 0 && next != width) {
-                    return 0;
+                let sign = spelling.eq(in SIGNED_TYPE.as_bytes());
+                if next == 0 || (width != 0 && (next != width || sign != signed)) {
+                    return missing;
                 }
                 width = next;
+                signed = sign;
             }
             colon = k == k_colon();
         }
         i = wrapping_add(i, 1);
     }
-    0
+    missing
 }
-pub fn take_type(inout p: Parser, in src: Slice[u8], width: u64) -> bool {
-    if word_width(in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)]) != width {
+pub fn signature_width(in p: Parser, in src: Slice[u8]) -> u64 {
+    signature_word(in p, in src).width
+}
+pub fn take_type(inout p: Parser, in src: Slice[u8], width: u64, signed: bool) -> bool {
+    let spelling = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+    if word_width(in spelling) != width || spelling.eq(in SIGNED_TYPE.as_bytes()) != signed {
         return false;
     }
     advance(inout p);
@@ -184,6 +244,7 @@ pub struct WordGraph {
     bounds: ChunkSeq[Goal],
     g: Builder,
     width: u64,
+    signed: bool,
     falsity: u64,
     result_bits: ChunkSeq[u64],
     bound_index: u64,
@@ -302,12 +363,21 @@ fn expression(
                 Option::None => return Option::None,
             };
         }
-    } else if kind(in p) == k_int() || kind(in p) == k_suffixed_int() {
+    } else if kind(in p) == k_int()
+        || kind(in p) == k_suffixed_int()
+        || (w.signed && kind(in p) == k_minus())
+    {
+        let negative = w.signed && take(inout p, k_minus());
+        if kind(in p) != k_int() && kind(in p) != k_suffixed_int() {
+            return Option::None;
+        }
         let start = w32(in p.tokens.start, p.pos);
         let end = token_end(in p.tokens, p.pos);
         let digits_end = if kind(in p) == k_suffixed_int() {
             let suffix = integer_suffix_start(in src, start, end);
-            if word_width(in src[suffix..end]) != w.width {
+            if word_width(in src[suffix..end]) != w.width
+                || src[suffix..end].eq(in SIGNED_TYPE.as_bytes()) != w.signed
+            {
                 return Option::None;
             }
             suffix
@@ -315,10 +385,16 @@ fn expression(
             end
         };
         let (ok, bits) = integer_word(in src, start, digits_end);
-        if !ok {
+        if !ok
+            || (w.signed && (bits > SIGNED_MAGNITUDE || (!negative && bits == SIGNED_MAGNITUDE)))
+        {
             return Option::None;
         }
-        let mut value = bits;
+        let mut value = if negative {
+            wrapping_sub(0, bits)
+        } else {
+            bits
+        };
         for i in 0..w.width {
             a.push(
                 if value & 1 == 0 {
@@ -367,6 +443,15 @@ fn expression(
         } else {
             break;
         };
+        if w.signed
+            && (op == Operator::WordSaturatingAdd
+                || op == Operator::WordSaturatingSub
+                || op == Operator::WordRemainder
+                || op == Operator::WordShiftLeft
+                || op == Operator::WordShiftRight)
+        {
+            return Option::None;
+        }
         advance(inout p);
         let b = match expression(
             inout p,
@@ -413,9 +498,9 @@ pub fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Opt
         return Option::None;
     }
     let wire = if k == k_gt() || k == k_le() {
-        predicate(inout w.g, in b, in a, true)
+        word_predicate(inout w.g, in b, in a, true, w.signed)
     } else {
-        predicate(inout w.g, in a, in b, !eq)
+        word_predicate(inout w.g, in a, in b, !eq, w.signed)
     };
     match wire {
         Option::Some(v) =>
@@ -607,11 +692,12 @@ pub copy struct Goal {
     start: u64,
     end: u64
 }
-fn fresh_graph(width: u64, bits: u64) -> Option[WordGraph] {
-    if bits == 0 || bits > MAX_WORD_INPUT_BITS {
+fn fresh_graph(width: u64, bits: u64, signed: bool) -> Option[WordGraph] {
+    if bits > MAX_WORD_INPUT_BITS {
         return Option::None;
     }
-    let mut g = match new(bits) {
+    // The constant wire x & !x requires a wire even when there are no parameters.
+    let mut g = match new(if bits == 0 { 1 } else { bits }) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
@@ -625,6 +711,7 @@ fn fresh_graph(width: u64, bits: u64) -> Option[WordGraph] {
         bounds: ChunkSeq::new[Goal](),
         g: g,
         width: width,
+        signed: signed,
         falsity: falsity,
         result_bits: ChunkSeq::new[u64](),
         bound_index: bits,
@@ -638,6 +725,7 @@ fn scoped_assertions(
     in src: Slice[u8],
     width: u64,
     bits: u64,
+    signed: bool,
     budget: u64,
     seed: u64,
     inout checked: u64
@@ -650,7 +738,7 @@ fn scoped_assertions(
         if !take(inout p, k_l_paren()) || checked >= MAX_CLAUSES {
             return unlocated(INVALID);
         }
-        let mut local = match fresh_graph(width, bits) {
+        let mut local = match fresh_graph(width, bits, signed) {
             Option::Some(v) => v,
             Option::None => return unlocated(INVALID),
         };
@@ -716,12 +804,16 @@ pub fn verify(
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let function_start = w32(in p.tokens.start, p.pos);
-    let name = match typed_signature(inout p, in src, proof, false, width) {
+    let signed = signature_word(in p, in src).signed;
+    let name = match typed_signature(inout p, in src, proof, false, width, signed) {
         Option::Some(v) => v,
         Option::None => return (String::new(), invalid),
     };
     let bits = wrapping_mul(width, p.params.len());
-    let mut w = match fresh_graph(width, bits) {
+    if signed && p.option_result {
+        return (name, invalid);
+    }
+    let mut w = match fresh_graph(width, bits, signed) {
         Option::Some(v) => v,
         Option::None => return (name, invalid),
     };
@@ -803,6 +895,7 @@ pub fn verify(
                 in src,
                 width,
                 bits,
+                signed,
                 budget,
                 seed,
                 inout scoped
@@ -832,7 +925,7 @@ pub fn verify(
                 depth = wrapping_sub(depth, 1);
             }
             if self::boolean_contract::spells(in p, in src, in self::word_loop::LOOP_WORD) {
-                if mutable_bindings.len() == 0 || spec.invariants.len() != 0 {
+                if signed || mutable_bindings.len() == 0 || spec.invariants.len() != 0 {
                     return (name, invalid);
                 }
                 spec = match self::word_loop::parse(inout p, in src, in symbols, inout erased) {
@@ -925,6 +1018,7 @@ pub fn verify(
             in name.as_str(),
             p.params.len(),
             width,
+            signed,
             falsity,
             inout w.g,
             body_byte,
@@ -1045,7 +1139,16 @@ pub fn verify(
         return (name, invalid);
     }
     if proof {
-        let outcome = scoped_assertions(inout p, in src, width, bits, budget, seed, inout scoped);
+        let outcome = scoped_assertions(
+            inout p,
+            in src,
+            width,
+            bits,
+            signed,
+            budget,
+            seed,
+            inout scoped
+        );
         if outcome.status != VERIFIED {
             return (name, outcome);
         }

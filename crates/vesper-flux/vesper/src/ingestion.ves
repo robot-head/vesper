@@ -1,0 +1,59 @@
+use @vesper/flux-ingestion::{
+    IngestionError as KernelIngestionError,
+    FrontierRejection as KernelFrontierRejection,
+    advance_watermark as kernel_advance,
+    ingest_batch as kernel_ingest,
+};
+pub use @vesper/flux-ingestion::{
+    FrontierTicket, IngestionLimits, begin_ingestion, partition, watermark, retire_frontier
+};
+use self::kernel_error::{frontier_error, zset_error};
+use self::{FrErr, ZErr};
+
+pub linear struct FrontierRejection {
+    pub reason: FrErr,
+    pub ticket: FrontierTicket,
+}
+
+pub copy enum IngestionError {
+    IngressPartitionMismatch,
+    IngressInvalidShape,
+    IngressLateEvent,
+    IngressZSetError(ZErr),
+}
+
+pub fn advance_watermark(
+    sink ticket: FrontierTicket,
+    next: i64
+) -> Result[FrontierTicket, FrontierRejection] {
+    match kernel_advance(sink ticket, next) {
+        Result::Ok(value) => Result::Ok(value),
+        Result::Err(rejected) => {
+            let KernelFrontierRejection { reason, ticket: live } = rejected;
+            Result::Err(FrontierRejection { reason: frontier_error(reason), ticket: live })
+        },
+    }
+}
+
+pub fn ingest_batch(
+    in ticket: FrontierTicket,
+    partition: u32,
+    width: u64,
+    in cells: Slice[i64],
+    limits: IngestionLimits,
+    inout budget: u64
+) -> Result[ChunkSeq[i64], IngestionError] {
+    match kernel_ingest(in ticket, partition, width, in cells, limits, inout budget) {
+        Result::Ok(rows) => Result::Ok(rows),
+        Result::Err(error) =>
+            Result::Err(match error {
+                KernelIngestionError::FluxIngestionPartitionMismatch =>
+                    IngestionError::IngressPartitionMismatch,
+                KernelIngestionError::FluxIngestionInvalidShape =>
+                    IngestionError::IngressInvalidShape,
+                KernelIngestionError::FluxIngestionLateEvent => IngestionError::IngressLateEvent,
+                KernelIngestionError::FluxIngestionZSetError(reason) =>
+                    IngestionError::IngressZSetError(zset_error(reason)),
+            }),
+    }
+}
