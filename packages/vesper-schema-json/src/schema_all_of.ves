@@ -22,7 +22,6 @@ const ENUM_KEY: Str = "enum";
 const REFERENCE_KEY: Str = "$ref";
 const DEFINITIONS_KEY: Str = "$defs";
 const RESOURCE_ID_KEY: Str = "$id";
-const REFERENCE_OBJECT_TOKENS: u64 = 3;
 const COMMA: u8 = 44;
 const QUOTE: u8 = 34;
 const DECIMAL_BASE: u64 = 10;
@@ -99,6 +98,7 @@ fn object_type(in doc: Doc, in source: Slice[u8], index: u64) -> Option[bool] {
             && !key.as_slice().eq(in REQUIRED_KEY.as_bytes())
             && !key.as_slice().eq(in ADDITIONAL_PROPERTIES_KEY.as_bytes())
             && !key.as_slice().eq(in ALL_OF_KEY.as_bytes())
+            && !key.as_slice().eq(in REFERENCE_KEY.as_bytes())
             && !key.as_slice().eq(in MIN_PROPERTIES_KEY.as_bytes())
             && !key.as_slice().eq(in MAX_PROPERTIES_KEY.as_bytes())
         {
@@ -563,8 +563,8 @@ fn document_relative(in doc: Doc, in source: Slice[u8], node: u64, max_work: u64
     true
 }
 
-// Flatten nonempty allOf compositions, including reference-only branches
-// with local JSON Pointer fragments relative to the supplied document.
+// Flatten nonempty allOf compositions and local JSON Pointer references.
+// The referencing node contributes its own constraints before its target.
 pub fn flatten_boolean_all_of(
     in input: Slice[u8],
     schema: SourceRange,
@@ -750,42 +750,6 @@ fn visit_branch(
     max_fields: u64,
     reference_limits: Option[AllOfReferenceLimits]
 ) -> bool {
-    let token = tok(in doc.tokens, node);
-    if token.kind != Kind::Object {
-        return false;
-    }
-    let (checked, reference) = lookup_checked(
-        in doc,
-        in source,
-        node,
-        in REFERENCE_KEY.as_bytes(),
-        budget.max_work
-    );
-    if !checked {
-        return false;
-    }
-    if let Option::Some(index) = reference {
-        let limits = match reference_limits {
-            Option::Some(value) => value,
-            Option::None => return false,
-        };
-        if token.next != wrapping_add(node, REFERENCE_OBJECT_TOKENS) {
-            return false;
-        }
-        let target = match resolved_branch_index(
-            inout merged,
-            in doc,
-            in source,
-            index,
-            budget,
-            limits
-        ) {
-            Option::Some(value) => value,
-            Option::None => return false,
-        };
-        pending.push(CompositionWork::EnterNode(target));
-        return true;
-    }
     if !merge_branch(inout merged, in doc, in source, node, budget, max_fields) {
         return false;
     }
@@ -805,7 +769,36 @@ fn visit_branch(
         if token.kind != Kind::Array || first >= token.next {
             return false;
         }
+        // The stack visits the reference before these inline children.
         pending.push(CompositionWork::VisitSiblings(first, token.next));
+    }
+    let (checked, reference) = lookup_checked(
+        in doc,
+        in source,
+        node,
+        in REFERENCE_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked {
+        return false;
+    }
+    if let Option::Some(index) = reference {
+        let limits = match reference_limits {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let target = match resolved_branch_index(
+            inout merged,
+            in doc,
+            in source,
+            index,
+            budget,
+            limits
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        pending.push(CompositionWork::EnterNode(target));
     }
     true
 }
@@ -1297,6 +1290,116 @@ test {
         }
     }
 
+    fn test_local_reference_applies_sibling_properties_and_children() -> bool {
+        handle Fail[Error] in {
+            let target = json {
+                "type": "object",
+                "properties": {
+                    "flag": {
+                        "type": "boolean"
+                    }
+                },
+                "required": ["flag"]
+            };
+            let child = json {
+                "properties": {
+                    "ready": {
+                        "type": "boolean"
+                    }
+                },
+                "required": ["ready"]
+            };
+            let branch = json {
+                "$ref": "#/$defs/Target",
+                "properties": {
+                    "flag": {
+                        "type": "boolean",
+                        "const": false
+                    }
+                },
+                "allOf": [child],
+                "maxProperties": 2
+            };
+            let schema = bytes(
+                in json {
+                    "$defs": {
+                        "Target": target
+                    },
+                    "allOf": [branch]
+                }
+            );
+            let span = SourceRange { start: 0, end: schema.len() };
+            let flat = match flatten_boolean_all_of(in schema.as_slice(), span, budget(), 2) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let flat_span = SourceRange { start: 0, end: flat.len() };
+            let valid = bytes(
+                in json {
+                    "flag": false,
+                    "ready": true
+                }
+            );
+            let invalid = bytes(
+                in json {
+                    "flag": true,
+                    "ready": true
+                }
+            );
+            let missing = bytes(
+                in json {
+                    "flag": false
+                }
+            );
+            let extra = bytes(
+                in json {
+                    "flag": false,
+                    "ready": true,
+                    "extra": false
+                }
+            );
+            decode_boolean_record(
+                in flat.as_slice(),
+                flat_span,
+                in valid.as_slice(),
+                budget(),
+                2,
+                4096
+            )
+                != Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_span,
+                    in invalid.as_slice(),
+                    budget(),
+                    2,
+                    4096
+                )
+                    == Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_span,
+                    in missing.as_slice(),
+                    budget(),
+                    2,
+                    4096
+                )
+                    == Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_span,
+                    in extra.as_slice(),
+                    budget(),
+                    2,
+                    4096
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
     fn test_all_of_rejects_reference_cycles_and_unsupported_targets() -> bool {
         handle Fail[Error] in {
             let cycle = bytes(
@@ -1334,7 +1437,7 @@ test {
                     "allOf": [
                         {
                             "$ref": "#",
-                            "minProperties": 1
+                            "not": false
                         }
                     ]
                 }
