@@ -9,7 +9,10 @@ use petgraph::{
     graph::{DiGraph, NodeIndex},
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
 
 #[path = "loops/ir.rs"]
 mod loop_lowering;
@@ -247,10 +250,18 @@ pub fn lower(checked: &Checked) -> Program {
     lower_world(&checked.world)
 }
 pub fn lower_world(world: &World) -> Program {
+    lower_functions(world, world.functions.values())
+}
+
+/// Lower the selected top-level bodies and the nested functions they create.
+/// Name and type lookup still uses the original checked world.
+pub(crate) fn lower_functions<'a>(
+    world: &World,
+    functions: impl IntoIterator<Item = &'a Function>,
+) -> Program {
     let mut program = Program::default();
-    let mut pending = world
-        .functions
-        .values()
+    let mut pending = functions
+        .into_iter()
         .cloned()
         .map(|f| {
             let caps = f
@@ -390,14 +401,18 @@ pub fn thread_tokens(program: &mut Program) {
             }
             b.outgoing_token = current;
         }
-        let mut edges = vec![];
-        for (id, b) in f.blocks.iter().enumerate() {
-            b.terminator.for_each_target(|target| {
-                edges.push((target, id, b.outgoing_token));
+        for source in 0..f.blocks.len() {
+            let (before, rest) = f.blocks.split_at_mut(source);
+            let (block, after) = rest.split_first_mut().expect("source block exists");
+            let token = block.outgoing_token;
+            block.terminator.for_each_target(|target| {
+                let incoming = match target.cmp(&source) {
+                    Ordering::Less => &mut before[target].incoming_tokens,
+                    Ordering::Equal => &mut block.incoming_tokens,
+                    Ordering::Greater => &mut after[target - source - 1].incoming_tokens,
+                };
+                incoming.push((source, token));
             });
-        }
-        for (target, source, token) in edges {
-            f.blocks[target].incoming_tokens.push((source, token));
         }
     }
 }

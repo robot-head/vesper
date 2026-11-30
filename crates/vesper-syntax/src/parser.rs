@@ -1085,7 +1085,7 @@ impl<'a> Parser<'a> {
         {
             self.bump_token();
             path.push_str("::");
-            path.push_str(&self.bump());
+            path.push_str(self.bump_token());
         }
         path
     }
@@ -1229,7 +1229,7 @@ impl<'a> Parser<'a> {
             if cli && self.at_word(0, SCRIPT_CLI_RANGE_WORD) {
                 self.trivia();
                 self.builder.start_node(SCRIPT_CLI_RANGE);
-                self.bump();
+                self.bump_token();
                 self.eat(K::Minus);
                 self.expect(K::Int);
                 self.expect(K::DotDotEq);
@@ -1480,8 +1480,8 @@ impl<'a> Parser<'a> {
         if cli {
             self.trivia();
             self.builder.start_node(SCRIPT_CLI_ATTRIBUTE);
-            self.bump();
-            self.bump();
+            self.bump_token();
+            self.bump_token();
             self.builder.finish_node();
         }
         let mut fip = false;
@@ -1583,7 +1583,7 @@ impl<'a> Parser<'a> {
             self.bump_token();
             self.expect(K::LParen);
             let width = if self.at(K::Int) {
-                let digits = self.bump();
+                let digits = self.bump_token();
                 digits.parse::<u32>().unwrap_or_else(|_| {
                     self.error("tile width overflows u32");
                     0
@@ -2223,7 +2223,7 @@ impl<'a> Parser<'a> {
             self.error("expected an integer literal array length");
             return 0;
         }
-        let n = lexer::integer_magnitude(self.bump())
+        let n = lexer::integer_magnitude(self.bump_token())
             .ok()
             .and_then(|n| usize::try_from(n).ok());
         match n.filter(|n| *n <= MAX_ARRAY_LENGTH) {
@@ -2384,7 +2384,7 @@ impl<'a> Parser<'a> {
             match self.kind() {
                 K::Lower | K::Minus | K::Slash | K::Int => {
                     separated |= self.at(K::Slash);
-                    package.push_str(&self.bump());
+                    package.push_str(self.bump_token());
                 }
                 K::ColonColon
                     if !separated
@@ -3799,7 +3799,7 @@ impl<'a> Parser<'a> {
                     || conversion == vesper_core::numeric::Conversion::Widen
                         && vesper_core::numeric::FloatKind::from_name(target).is_some();
                 let op = if valid {
-                    format!("{}{}", conversion.prefix(), self.bump())
+                    format!("{}{}", conversion.prefix(), self.bump_token())
                 } else {
                     self.error("expected a numeric cast target type");
                     if matches!(self.kind(), K::Lower | K::Upper) {
@@ -4097,18 +4097,18 @@ impl<'a> Parser<'a> {
     fn literal(&mut self) -> Option<Literal> {
         match self.kind() {
             kind @ (K::Character | K::Byte) => {
-                let text = self.bump();
-                let scalar = character_scalar(&text, kind).unwrap_or(0);
+                let text = self.bump_token();
+                let scalar = character_scalar(text, kind).unwrap_or(0);
                 Some(Literal::Int(i128::from(scalar)))
             }
             token_kind @ (K::Int | K::SuffixedInt) => {
-                let token = self.bump();
+                let token = self.bump_token();
                 let digits = if token_kind == K::SuffixedInt {
-                    lexer::integer_suffix(&token).map_or(token.as_str(), |(digits, _)| digits)
+                    lexer::integer_suffix(token).map_or(token, |(digits, _)| digits)
                 } else {
-                    token.as_str()
+                    token
                 };
-                let n = lexer::integer_magnitude(digits.to_owned());
+                let n = lexer::integer_magnitude(digits);
                 Some(match n {
                     Ok(n) => Literal::int(n),
                     Err(_) => {
@@ -4118,12 +4118,10 @@ impl<'a> Parser<'a> {
                 })
             }
             K::Float | K::SuffixedFloat => {
-                let token = self.bump();
-                let (digits, kind) = lexer::float_suffix(&token)
-                    .map_or((token.as_str(), None), |(digits, kind)| {
-                        (digits, Some(kind))
-                    });
-                let digits = digits.replace('_', "");
+                let token = self.bump_token();
+                let (digits, kind) =
+                    lexer::float_suffix(token).map_or((token, None), |(d, k)| (d, Some(k)));
+                let digits = lexer::without_digit_separators(digits);
                 let value = if kind == Some(vesper_core::numeric::FloatKind::F32) {
                     f64::from(digits.parse::<f32>().unwrap_or(0.0))
                 } else {
@@ -4140,22 +4138,22 @@ impl<'a> Parser<'a> {
                 Some(Literal::Bool(false))
             }
             K::String => {
-                let token = self.bump();
-                Some(Literal::String(
-                    string_literal_value(&token).unwrap_or_else(|| {
+                let token = self.bump_token();
+                Some(Literal::String(string_literal_value(token).unwrap_or_else(
+                    || {
                         if token.starts_with("\"\"\"") {
                             self.error("invalid multiline string indentation or escape");
                         } else {
                             self.error("invalid string escape");
                         }
                         String::new()
-                    }),
-                ))
+                    },
+                )))
             }
             K::ByteString => {
-                let token = self.bump();
+                let token = self.bump_token();
                 Some(Literal::ByteString(
-                    byte_string_value(&token).unwrap_or_default(),
+                    byte_string_value(token).unwrap_or_default(),
                 ))
             }
             _ => None,
@@ -4446,6 +4444,26 @@ impl<'a> Parser<'a> {
     }
     fn pattern_inner(&mut self) -> Pattern {
         self.builder.start_node(PATTERN);
+        let first = self.pattern_atom();
+        let pattern = if self.eat(K::DotDotEq) {
+            let last = self.pattern_atom();
+            let span = first.span.start..last.span.end;
+            Pattern {
+                integer_kind: None,
+                float_kind: None,
+                kind: PatternKind::Range {
+                    first: Box::new(first),
+                    last: Box::new(last),
+                },
+                span,
+            }
+        } else {
+            first
+        };
+        self.builder.finish_node();
+        pattern
+    }
+    fn pattern_atom(&mut self) -> Pattern {
         let start = self.start();
         let negative = self.eat(K::Minus);
         let integer_kind = character_kind(self.kind()).or_else(|| {
@@ -4552,7 +4570,6 @@ impl<'a> Parser<'a> {
                 }
             }
         };
-        self.builder.finish_node();
         Pattern {
             integer_kind,
             float_kind,
@@ -5315,6 +5332,10 @@ fn const_patterns(p: &mut Pattern, consts: &std::collections::BTreeMap<String, C
             for p in ps {
                 const_patterns(p, consts);
             }
+        }
+        PatternKind::Range { first, last } => {
+            const_patterns(first, consts);
+            const_patterns(last, consts);
         }
         PatternKind::Wild | PatternKind::Bind(_) | PatternKind::Literal(_) => {}
     }
