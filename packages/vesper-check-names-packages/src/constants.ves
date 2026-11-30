@@ -8,7 +8,8 @@ use @vesper/ast::{
 };
 use @vesper/ast::lower::{
     FOLD_UNKNOWN, FOLD_BOOL_NOT, IntegerFoldBounds, L, fold_boolean_op, fold_integer_op,
-    fold_operator, fold_operators, integer_fold_bounds, untyped_integer_bounds
+    fold_integer_operand, fold_integer_unary, fold_operator, fold_operators,
+    folded_integer_negative, integer_fold_bounds, untyped_integer_bounds
 };
 use self::{bind};
 use self::load::{fn_at, tr};
@@ -22,7 +23,7 @@ use self::state::{
 const STEP_LITERAL: u8 = 1;
 const STEP_REFERENCE: u8 = 2;
 const STEP_BINARY: u8 = 3;
-const STEP_NOT: u8 = 4;
+const STEP_UNARY: u8 = 4;
 
 pub copy struct ConstantPlan {
     module: u32,
@@ -58,25 +59,32 @@ fn expression(
     let node = expr_at(in ast, id);
     if node.kind == EX_LITERAL {
         let lit = lit_at(in ast, node.a);
-        if lit.kind != literal_kind || lit.neg || lit.hi != 0 || lit.bits > bounds.maximum {
+        if lit.kind != literal_kind || lit.hi != 0 {
+            return false;
+        }
+        let (ok, value) = fold_integer_operand(lit.neg, lit.bits, bounds);
+        if !ok {
             return false;
         }
         loader
             .constant_steps
-            .push(ConstantStep { kind: STEP_LITERAL, value: lit.bits, definition: none() });
+            .push(ConstantStep { kind: STEP_LITERAL, value: value, definition: none() });
         return true;
     }
     if node.kind == EX_BLOCK && list_len(in ast, node.a) == 0 && node.b != none() {
         return expression(inout loader, in ast, node.b, in ops, bounds, literal_kind, module);
     }
-    if node.kind == EX_UNARY && literal_kind == LIT_BOOL {
+    if node.kind == EX_UNARY {
         let name = tr(inout loader, in ast, node.a);
-        if fold_operator(in ops, name) != FOLD_BOOL_NOT
+        let op = fold_operator(in ops, name);
+        if op == FOLD_UNKNOWN
             || !expression(inout loader, in ast, node.b, in ops, bounds, literal_kind, module)
         {
             return false;
         }
-        loader.constant_steps.push(ConstantStep { kind: STEP_NOT, value: 0, definition: none() });
+        loader
+            .constant_steps
+            .push(ConstantStep { kind: STEP_UNARY, value: op, definition: none() });
         return true;
     }
     if node.kind == EX_BINARY {
@@ -140,7 +148,7 @@ pub fn collect_constants(inout loader: St, in lowered: L, module: u32) {
             let boolean = type_text.as_str() == "bool";
             let literal_kind = if boolean { LIT_BOOL } else { LIT_INT };
             let bounds = if boolean {
-                IntegerFoldBounds { maximum: 1, width: 1, wrapping: false }
+                IntegerFoldBounds { maximum: 1, width: 1, wrapping: false, signed: false }
             } else if ty == none() {
                 if untyped == 0 {
                     continue;
@@ -246,13 +254,16 @@ fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Op
         } else if step.kind == STEP_REFERENCE {
             let row = step.value;
             if at8(in loader.lit_kind, row) != plan.literal_kind
-                || at8(in loader.lit_neg, row) != 0
                 || at64(in loader.lit_hi, row) != 0
             {
                 return Option::None;
             }
-            let value = at64(in loader.lit_bits, row);
-            if value > plan.bounds.maximum {
+            let (ok, value) = fold_integer_operand(
+                at8(in loader.lit_neg, row) != 0,
+                at64(in loader.lit_bits, row),
+                plan.bounds
+            );
+            if !ok {
                 return Option::None;
             }
             stack.push(value);
@@ -261,8 +272,16 @@ fn evaluate(in loader: St, plan: ConstantPlan, inout stack: ChunkSeq[u64]) -> Op
                 Option::Some(value) => value,
                 Option::None => return Option::None,
             };
-            if step.kind == STEP_NOT {
-                stack.push(right ^ 1);
+            if step.kind == STEP_UNARY {
+                if plan.literal_kind == LIT_BOOL && step.value == FOLD_BOOL_NOT {
+                    stack.push(right ^ 1);
+                } else {
+                    let (ok, value) = fold_integer_unary(step.value, right, plan.bounds);
+                    if !ok {
+                        return Option::None;
+                    }
+                    stack.push(value);
+                }
                 continue;
             }
             let left = match stack.pop() {
@@ -369,8 +388,15 @@ pub fn fold_package_constants(inout loader: St) {
         cursor = inc(cursor);
         if let Option::Some(plan) = loader.constant_plans.try_get(index) {
             if let Option::Some(value) = evaluate(in loader, plan, inout stack) {
+                let negative = folded_integer_negative(value, plan.bounds);
                 loader.lit_kind.try_set(w(plan.row), plan.literal_kind);
-                loader.lit_bits.try_set(w(plan.row), value);
+                loader.lit_neg.try_set(w(plan.row), if negative { 1 } else { 0 });
+                let magnitude = if negative {
+                    wrapping_sub(0, value)
+                } else {
+                    value
+                };
+                loader.lit_bits.try_set(w(plan.row), magnitude);
             }
         }
         let mut edge = at32(in first_dependent, index);

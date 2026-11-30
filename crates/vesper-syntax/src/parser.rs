@@ -5092,6 +5092,61 @@ fn fold_nonnegative_integer(
     (value <= maximum).then_some(value)
 }
 
+fn fold_signed_integer(
+    expr: &Expr,
+    kind: vesper_core::numeric::IntegerKind,
+    lookup: &impl Fn(&str, &Span) -> Option<Literal>,
+) -> Option<i128> {
+    use vesper_core::numeric::{Conversion, conversion};
+
+    let reference = |name: &str| match lookup(name, &expr.span)? {
+        Literal::Int(value) => kind.fits(value).then_some(value),
+        _ => None,
+    };
+    let fold = |operand: &Expr| fold_signed_integer(operand, kind, lookup);
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int(value)) => kind.fits(*value).then_some(*value),
+        ExprKind::Name(name) => reference(name),
+        ExprKind::Call {
+            callee,
+            types,
+            args,
+        } if types.is_empty()
+            && args.is_empty()
+            && callee.span.is_empty()
+            && let ExprKind::Name(name) = &callee.kind
+            && name.starts_with(CONST_PREFIX) =>
+        {
+            reference(name)
+        }
+        ExprKind::Block {
+            statements,
+            tail: Some(tail),
+        } if statements.is_empty() => fold(tail),
+        ExprKind::Unary(op, operand) => match op.as_str() {
+            "-" => kind.checked_neg(fold(operand)?),
+            "~" => Some(kind.not(fold(operand)?)),
+            _ if operand.span.is_empty() && conversion(op) == Some((Conversion::Widen, kind)) => {
+                fold(operand)
+            }
+            _ => None,
+        },
+        ExprKind::Binary(op, left, right) => {
+            let left = fold(left)?;
+            let right = fold(right)?;
+            match op.as_str() {
+                "+" | "-" | "*" | "/" | "%" => kind.checked(op, left, right).ok(),
+                "+%" | "-%" | "*%" => Some(kind.wrapping(&op[..1], left, right)),
+                "+|" | "-|" | "*|" => kind.saturating(&op[..1], left, right),
+                "&" | "|" | "^" => kind.bit(op, left, right),
+                "<<" | ">>" | "<<%" | ">>%" => kind.shift(op, left, right).ok(),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The integer a constant initializer spells: a literal or a negated one.
 fn int_value(e: &Expr) -> Option<i128> {
     match &e.kind {
@@ -5129,6 +5184,11 @@ fn const_literal_with(
 ) -> Option<Literal> {
     if let Some(n) = int_value(body) {
         return Some(Literal::Int(n));
+    }
+    if let Some(kind) = vesper_core::numeric::IntegerKind::from_type(declared_type)
+        && kind.signed()
+    {
+        return fold_signed_integer(body, kind, lookup).map(Literal::Int);
     }
     // Untyped enum expressions use the early enum fold's nonnegative
     // 64-bit arithmetic. Wrapping requires a declared representation.
@@ -5388,7 +5448,7 @@ pub fn fold_constant_body(f: &mut Function, literal: &Literal) {
 fn computed_constant(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Name(_) | ExprKind::Call { .. } | ExprKind::Binary(..) => true,
-        ExprKind::Unary(operator, _) if operator == "!" => true,
+        ExprKind::Unary(operator, _) if matches!(operator.as_str(), "!" | "-" | "~") => true,
         ExprKind::Block {
             statements,
             tail: Some(tail),
