@@ -1186,10 +1186,11 @@ fn stage2_folds_constant_dependencies_across_modules() {
 use self::numbers as numbers;
 const RESULT: u64 = numbers::BITS + 6;
 const WIDTH: u64 = numbers::N;
+const ENABLED: bool = !numbers::DISABLED && true;
 fn main() -> u64 {
     let pair: [u64; WIDTH] = [20, 22];
     let (a, b) = pair;
-    match a +% b { RESULT => RESULT, _ => 0 }
+    match (a +% b, true) { (RESULT, ENABLED) => RESULT, _ => 0 }
 }
 "#,
         );
@@ -1197,7 +1198,8 @@ fn main() -> u64 {
             package.join("src/numbers.ves"),
             "use self::raw::VALUE as seed;
 pub const BITS: u64 = (seed << 5) | 4;
-pub const N: u64 = seed +% 1;",
+pub const N: u64 = seed +% 1;
+pub const DISABLED: bool = false;",
         )
         .unwrap();
         std::fs::write(

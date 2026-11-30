@@ -425,6 +425,18 @@ pub const N: u64 = seed +% 1;
 }
 
 #[test]
+fn boolean_constant_dependencies_supply_patterns() {
+    differential(
+        "boolean_constant_dependencies",
+        "const ENABLED: bool = !DISABLED && VERIFIED;
+const VERIFIED: bool = true != false;
+const DISABLED: bool = false;
+fn main() -> u64 { match true { ENABLED => 42, _ => 0 } }",
+        42,
+    );
+}
+
+#[test]
 fn constant_initializers_resolve_sugar_names_at_the_definition_site() {
     let temp = Temp::new();
     let dir = &temp.0;
