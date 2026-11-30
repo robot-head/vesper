@@ -853,6 +853,18 @@ fn main() -> u64 {
         let invalid = ordinary.replace("inout n, n", "inout n, { n = 42; n }");
         let error = build(&compiler, &dir, "ordinary-overlapping-write", &invalid).unwrap_err();
         assert!(error.contains("E0301"), "{error}");
+        let indexed = ordinary.replace(
+            "update(inout n, n)",
+            "let callbacks: [fn(inout u64, u64) -> u64; 1] = [update]; callbacks[0](inout n, n)",
+        );
+        let program = build(&compiler, &dir, "indexed-reservation", &indexed).unwrap();
+        assert_eq!(
+            support::run(&program, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = indexed.replace("inout n, n", "inout n, { n = 42; n }");
+        let error = build(&compiler, &dir, "indexed-overlapping-write", &invalid).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
     });
 }
 
