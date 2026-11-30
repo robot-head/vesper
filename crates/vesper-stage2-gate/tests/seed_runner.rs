@@ -1193,6 +1193,48 @@ fn stage2_distinguishes_negation_and_integer_complement() {
 }
 
 #[test]
+fn stage2_routes_multi_effect_handler_clauses() {
+    with_large_stack(|| {
+        let dir = fresh("multi-effect-handler");
+        let compiler = stage_a(&dir);
+        let source = r#"copy enum LeftError { Hit }
+copy enum RightError { Hit }
+fn choose(code: u64) -> u64 {
+    handle first: Fail[LeftError], second: Fail[RightError] in {
+        if code == 1 { first.raise(LeftError::Hit); }
+        if code == 2 { second.raise(RightError::Hit); }
+        20u64
+    } with {
+        return value => value +% 1,
+        first::raise(_, _) => 10,
+        second::raise(_, _) => 11,
+    }
+}
+fn main() -> u64 { choose(0) +% choose(1) +% choose(2) }
+"#;
+        let component = build(&compiler, &dir, "multi-abortive", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let ambiguous = source.replacen("first::raise", "raise", 1);
+        let error = build(&compiler, &dir, "ambiguous-handler-op", &ambiguous).unwrap_err();
+        assert!(
+            error.contains("E0400 ambiguous handler operation"),
+            "{error}"
+        );
+
+        let unknown = source.replacen("first::raise", "first::missing", 1);
+        let error = build(&compiler, &dir, "unknown-handler-op", &unknown).unwrap_err();
+        assert!(
+            error.contains("E0400 no selected handler head declares the operation"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
 fn vwasm_matches_wasmtime_on_the_corpus() {
     with_large_stack(|| {
         let dir = fresh("vwasm-corpus");
