@@ -56,6 +56,10 @@ const CACHE_OFF: &str = "off";
 const CACHE_DEFAULT: &str = "target/stage2-builder-reference";
 /// The tree every package a port depends on lives in.
 const PACKAGES_DIR: &str = "packages";
+/// The tree holding the other crates' Vesper packages.
+const CRATES_DIR: &str = "crates";
+/// The extensions of a package's inputs under [`CRATES_DIR`].
+const SOURCE_EXTENSIONS: &[&str] = &["ves", "toml", "vsys"];
 /// The `.vsys` target every library is built for (an explicit triple with
 /// no extra CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
@@ -157,8 +161,8 @@ fn cache_dir(repo: &Path) -> Option<PathBuf> {
 }
 
 /// Feeds a file's name and bytes, or a directory's files in name order,
-/// to `hasher`.
-fn hash_tree(hasher: &mut blake3::Hasher, path: &Path) {
+/// to `hasher`. With `only`, files whose extension is not listed are skipped.
+fn hash_tree(hasher: &mut blake3::Hasher, path: &Path, only: Option<&[&str]>) {
     if path.is_dir() {
         let mut entries: Vec<_> = std::fs::read_dir(path)
             .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
@@ -166,8 +170,13 @@ fn hash_tree(hasher: &mut blake3::Hasher, path: &Path) {
         entries.sort();
         for entry in entries {
             hasher.update(entry.file_name().unwrap_or_default().as_encoded_bytes());
-            hash_tree(hasher, &entry);
+            hash_tree(hasher, &entry, only);
         }
+    } else if only.is_some_and(|exts| {
+        !exts
+            .iter()
+            .any(|e| path.extension().is_some_and(|x| x == *e))
+    }) {
     } else if let Ok(mut file) = std::fs::File::open(path) {
         let mut chunk = vec![0u8; HASH_CHUNK];
         while let Ok(n) = file.read(&mut chunk) {
@@ -181,6 +190,22 @@ fn hash_tree(hasher: &mut blake3::Hasher, path: &Path) {
 
 /// Bytes read per step when hashing a file.
 const HASH_CHUNK: usize = 1 << 20;
+
+/// Copies `from` into a temporary directory next to `entry`'s, then renames
+/// it into place, so a copy cut short (a full disk) never leaves a partial
+/// entry that a later run would take for a hit.
+fn publish_cache(from: &Outputs, entry: &Outputs, library: &str) -> std::io::Result<()> {
+    let final_dir = entry.object.parent().unwrap();
+    let temp = final_dir.with_extension(format!("tmp{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let result = std::fs::create_dir_all(&temp)
+        .and_then(|()| copy_outputs(from, &Outputs::under(&temp, library)))
+        .and_then(|()| std::fs::rename(&temp, final_dir));
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+    result
+}
 
 /// Copies the three outputs of `from` to `to` (both under a library).
 fn copy_outputs(from: &Outputs, to: &Outputs) -> std::io::Result<()> {
@@ -321,8 +346,10 @@ fn stage2_port_builder_matches_rust() {
     // The part of the cache key every library shares.
     let shared_key = cache.as_ref().map(|_| {
         let mut hasher = blake3::Hasher::new();
-        hash_tree(&mut hasher, &compiler);
-        hash_tree(&mut hasher, &repo.join(PACKAGES_DIR));
+        hash_tree(&mut hasher, &compiler, None);
+        hash_tree(&mut hasher, &repo.join(PACKAGES_DIR), None);
+        // A port's dependencies can live in other crates' Vesper sources.
+        hash_tree(&mut hasher, &repo.join(CRATES_DIR), Some(SOURCE_EXTENSIONS));
         hasher
     });
     let all = all_ports(&repo);
@@ -349,7 +376,7 @@ fn stage2_port_builder_matches_rust() {
                 hasher.update(library.as_bytes());
                 hasher.update(TRIPLE.as_bytes());
                 hasher.update(rust_types.unwrap_or("").as_bytes());
-                hash_tree(&mut hasher, &input);
+                hash_tree(&mut hasher, &input, None);
                 Outputs::under(&root.join(hasher.finalize().to_hex().as_str()), library)
             });
         let hit = cached
@@ -360,8 +387,7 @@ fn stage2_port_builder_matches_rust() {
                 .unwrap_or_else(|e| panic!("{library}: the Rust compiler failed: {e}"));
             if let Some(c) = &cached {
                 // A cache that cannot be written only costs a rebuild.
-                let _ = std::fs::create_dir_all(c.object.parent().unwrap())
-                    .and_then(|()| copy_outputs(&rust, c));
+                let _ = publish_cache(&rust, c, library);
             }
         }
         let request = stage2::Request {
