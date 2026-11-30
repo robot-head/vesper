@@ -6684,10 +6684,18 @@ fn total(n: u64) -> u64 {
     let (a, b) = halves(n);
     wrapping_add(a.len(), b.len())
 }
+fn peek(in r: Result[Head, u64]) -> u64 {
+    match r {
+        Result::Ok(head) => head.n,
+        Result::Err(e) => e,
+    }
+}
 fn main() -> u64 {
     let mut d = Dec { seen: 0, pending: false };
     let r = wrapping_add(step(inout d, 3), step(inout d, 200));
-    wrapping_add(wrapping_add(total(4), total(9)), wrapping_add(r, d.seen))
+    let kept = parse(5);
+    let p = wrapping_add(peek(in kept), peek(in kept));
+    wrapping_add(wrapping_add(total(4), total(9)), wrapping_add(wrapping_add(r, p), d.seen))
 }
 ";
 
