@@ -775,6 +775,19 @@ pub const N: u64 = seed +% 1;",
             support::run(&wrapped, &support::Ctx::default()).unwrap(),
             42
         );
+        for (label, source) in [
+            (
+                "fixed-byte-literal",
+                "const X: u32 = b'a'; fn main() -> u32 { X }",
+            ),
+            (
+                "fixed-character-literal",
+                "const X: u8 = { 'a' }; fn main() -> u8 { X }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, label, source).unwrap_err();
+            assert!(error.contains("E0200"), "{label}: {error}");
+        }
     });
 }
 
