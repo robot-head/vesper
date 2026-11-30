@@ -9172,6 +9172,8 @@ fn vesper_narrow_call_result_projections_match() {
         if let Err(e) = build(&checked.world, "main", true) {
             panic!("the narrow call projection program does not build: {e}");
         }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
         let before = EMITTED.load(Ordering::Relaxed);
         let total = both("narrow_call_project", &checked.world, true);
         let emitted = EMITTED.load(Ordering::Relaxed) - before;
@@ -9181,10 +9183,14 @@ fn vesper_narrow_call_result_projections_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        assert!(
-            emitted >= 2,
-            "row_path should come from Vesper (got {emitted})"
-        );
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "row_path"),
+                "row_path should come from Vesper: {list:?}"
+            );
+        }
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
@@ -9228,6 +9234,8 @@ fn vesper_isa_supported_bodies_match() {
         if let Err(e) = build(&checked.world, "main", true) {
             panic!("the Isa::supported program does not build: {e}");
         }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
         let before = EMITTED.load(Ordering::Relaxed);
         let total = both("isa_supported", &checked.world, true);
         let emitted = EMITTED.load(Ordering::Relaxed) - before;
@@ -9237,7 +9245,14 @@ fn vesper_isa_supported_bodies_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        assert!(emitted >= 2, "pick should come from Vesper (got {emitted})");
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "pick"),
+                "pick should come from Vesper: {list:?}"
+            );
+        }
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
