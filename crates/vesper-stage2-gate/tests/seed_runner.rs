@@ -1799,7 +1799,11 @@ fn main() -> u64 {
             package.join("src/numbers.ves"),
             "use self::raw::VALUE as seed;
 pub const BITS: u64 = (seed << 5) | 4;
-pub const N: u64 = seed +% 1;
+pub const N: u64 = {
+    let width: u64 = seed;
+    let width: u64 = width +% 1;
+    width
+};
 pub const DISABLED: bool = false;
 pub const START: i8 = 0 - 4;",
         )
