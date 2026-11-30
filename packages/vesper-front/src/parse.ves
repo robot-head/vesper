@@ -790,6 +790,8 @@ fn keyword_err(inout p: P, in head: String) {
 fn reserved_word(k: u8) -> bool {
     k == k_mod()
         || k == k_in()
+        || k == k_inout()
+        || k == k_sink()
         || k == k_return()
         || k == k_match()
         || k == k_if()
@@ -804,11 +806,8 @@ fn reserved_word(k: u8) -> bool {
 // `state`, `linear`, `with` and `eff` are keywords only where their forms
 // start; wherever a name is expected they are names (`at_contextual_name`).
 // `eff` opens an effect row only after a signature and as the `e: eff` bound.
-// `copy`, `affine`, `effect`, `handle`, `sink` and `inout` are contextual too
-// (`contextual_kind`): `copy` and `affine` are modes only after `mod`, `@`,
-// `@@` and at an item start;
-// `handle` starts an expression only before an effect (`handle_starts`), and
-// the pass modes are modes only before an operand (`pass_word_is_mode`).
+// `copy` and `affine` are modes in qualifier positions. `effect` starts an item,
+// and `handle` starts a handler before its effect or label.
 fn contextual_name(k: u8) -> bool {
     k == k_state()
         || k == k_linear()
@@ -818,8 +817,6 @@ fn contextual_name(k: u8) -> bool {
         || k == k_eff()
         || k == k_effect()
         || k == k_handle()
-        || k == k_sink()
-        || k == k_inout()
 }
 
 fn at_contextual_name(in p: P) -> bool {
@@ -835,48 +832,6 @@ fn handle_starts(in p: P) -> bool {
     }
     (n1 == k_lower() || contextual_name(n1))
         && (nth(in p, 2) == k_colon() || nth(in p, 2) == k_colon_colon())
-}
-
-// `Parser::pass_word_is_mode`: whether `sink` or `inout` is a pass mode in a
-// parameter (`params`) or argument list.
-fn pass_word_is_mode(in p: P, params: bool) -> bool {
-    let n = nth(in p, 1);
-    if params {
-        return n == k_lower() || n == k_self_kw() || contextual_name(n);
-    }
-    if n == k_lower() {
-        return !at_word(in p, 1, w_as());
-    }
-    n == k_upper()
-        || n == k_self_kw()
-        || n == k_at()
-        || n == k_int()
-        || n == k_float()
-        || n == k_string()
-        || n == k_character()
-        || n == k_byte()
-        || n == k_byte_string()
-        || n == k_suffixed_int()
-        || n == k_suffixed_float()
-        || n == k_true()
-        || n == k_false()
-        || n == k_l_brace()
-        || n == k_bang()
-        || n == k_tilde()
-        || n == k_pipe()
-        || n == k_or()
-        || n == k_match()
-        || n == k_if()
-        || n == k_state()
-        || n == k_linear()
-        || n == k_copy()
-        || n == k_affine()
-        || n == k_with()
-        || n == k_eff()
-        || n == k_effect()
-        || n == k_handle()
-        || n == k_sink()
-        || n == k_inout()
 }
 
 // `Parser::at_path_root`: at `self::`, `super::` or `@scope/name::`.
@@ -946,27 +901,10 @@ fn mode(inout p: P) -> bool {
     }
 }
 
-// `Parser::pass`: a pass mode in a function type, where one is always a mode.
-fn pass(inout p: P) {
+// `Parser::pass`: consume an optional pass marker.
+fn pass(inout p: P) -> bool {
     let k = kind(in p);
     if k == k_in() || k == k_inout() || k == k_sink() {
-        bump(inout p);
-    }
-}
-
-// `Parser::pass_in`: a pass mode in a parameter (`params`) or argument list,
-// where `inout` and `sink` may also be names.
-fn pass_in(inout p: P, params: bool) {
-    let k = kind(in p);
-    if k == k_in() || ((k == k_inout() || k == k_sink()) && pass_word_is_mode(in p, params)) {
-        bump(inout p);
-    }
-}
-
-// `pass_in`, and whether it read an explicit pass mode.
-fn pass_in_explicit(inout p: P, params: bool) -> bool {
-    let k = kind(in p);
-    if k == k_in() || ((k == k_inout() || k == k_sink()) && pass_word_is_mode(in p, params)) {
         bump(inout p);
         true
     } else {
@@ -1632,13 +1570,16 @@ fn params(inout p: P, end: u8) {
         }
         let start = cur_start(in p);
         let uses = p.aliases.len();
-        pass_in(inout p, true);
+        let root_mode = pass(inout p);
         let name = lower(inout p);
         let sym = tsym(in p, name);
         p.binds.push(sym);
         let projected = eat(inout p, k_dot());
         if projected {
-            place_tree(inout p);
+            let branches_marked = place_tree(inout p);
+            if root_mode && branches_marked {
+                err(inout p, in "put pass modes on the parameter or its projection branches");
+            }
         }
         if eat(inout p, k_colon()) {
             ty(inout p);
@@ -1657,17 +1598,23 @@ fn params(inout p: P, end: u8) {
     }
 }
 
-fn place_tree(inout p: P) {
+fn place_tree(inout p: P) -> bool {
     let previous = p.depth;
     if !enter(inout p) {
-        return;
+        return false;
+    }
+    let consuming = at(in p, k_sink());
+    let mut marked = pass(inout p);
+    if marked && consuming {
+        err(inout p, in "a projection branch must use in or inout");
     }
     if eat(inout p, k_l_brace()) {
         loop {
             if at(in p, k_r_brace()) || at(in p, k_eof()) {
                 break;
             }
-            place_tree(inout p);
+            let child_marked = place_tree(inout p);
+            marked = marked || child_marked;
             if !eat(inout p, k_comma()) {
                 break;
             }
@@ -1676,10 +1623,12 @@ fn place_tree(inout p: P) {
     } else {
         lower(inout p);
         if eat(inout p, k_dot()) {
-            place_tree(inout p);
+            let child_marked = place_tree(inout p);
+            marked = marked || child_marked;
         }
     }
     p.depth = previous;
+    marked
 }
 
 // ---------------------------------------------------------------- types
@@ -3278,7 +3227,7 @@ fn args(inout p: P, pipe: bool) -> u32 {
         if at(in p, k_r_paren()) || at(in p, k_eof()) {
             return h;
         }
-        let explicit = pass_in_explicit(inout p, false);
+        let explicit = pass(inout p);
         let a = if pipe
             && !explicit
             && at_word(in p, 0, w_underscore())
@@ -3405,10 +3354,7 @@ fn primary_inner(inout p: P) -> Ex {
     }
     if k == k_l_paren() {
         bump(inout p);
-        let operand_kind = nth(in p, 1);
-        if (at(in p, k_in()) || (operand_kind != k_pipe() && operand_kind != k_or()))
-            && pass_in_explicit(inout p, false)
-        {
+        if pass(inout p) {
             let operand = dexpr(inout p);
             expect(inout p, k_r_paren());
             expect(inout p, k_dot());
@@ -4394,9 +4340,6 @@ fn surface_macro_call(inout p: P, start: u64) -> Ex {
         if !eat(inout p, k_comma()) {
             break;
         }
-        if at(in p, k_r_paren()) {
-            err(inout p, in "expression macro arguments cannot end with a trailing comma");
-        }
     }
     expect(inout p, k_r_paren());
     finish_node(inout p);
@@ -4776,11 +4719,12 @@ fn sugar_decl(inout p: P) {
     } else {
         if !(at_text(in p, 0, in "stmt")
             || at_text(in p, 0, in "expr")
+            || at_text(in p, 0, in "call")
             || at_text(in p, 0, in "pat")
             || at_text(in p, 0, in "tag")
             || at_text(in p, 0, in "item"))
         {
-            err(inout p, in "expected sugar sort (stmt, expr, pat, tag, item)");
+            err(inout p, in "expected sugar sort (stmt, expr, call, pat, tag, item)");
         }
         if at(in p, k_lower()) {
             bump(inout p);
@@ -4972,11 +4916,15 @@ fn sugar_hole(inout p: P, pass: bool) {
             || at_text(in p, 0, in "pat")
             || at_text(in p, 0, in "ty")
             || at_text(in p, 0, in "expr")
+            || at_text(in p, 0, in "expr_syntax")
             || at_text(in p, 0, in "place")
             || at_text(in p, 0, in "block")
             || at_text(in p, 0, in "scope"))
         {
-            err(inout p, in "expected hole sort (ident, pat, ty, expr, place, block, scope)");
+            err(
+                inout p,
+                in "expected hole sort (ident, pat, ty, expr, expr_syntax, place, block, scope)"
+            );
         }
         if at(in p, k_lower()) {
             bump(inout p);

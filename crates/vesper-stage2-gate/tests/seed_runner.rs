@@ -314,6 +314,76 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_option_try_returns_to_its_owner() {
+    with_large_stack(|| {
+        let dir = fresh("option-propagation");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn source(flag: bool) -> Option[u64] {
+    if flag { Option::Some(41) } else { Option::None }
+}
+fn answer(flag: bool) -> Option[u32] {
+    let value = source(flag)?;
+    Option::Some((value +% 1) as% u32)
+}
+fn main() -> u64 {
+    match (answer(true), answer(false)) {
+        (Option::Some(value), Option::None) => value :> u64,
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "some-and-none", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = r#"
+linear struct Ticket { id: u64 }
+fn illegal(value: Option[u64], sink ticket: Ticket) -> Option[u64] {
+    let n = value?;
+    let Ticket { id } = ticket;
+    Option::Some(n +% id)
+}
+fn main() -> u64 {
+    illegal(Option::None, sink Ticket { id: 1 }).unwrap_or(0)
+}
+"#;
+        let error = build(&compiler, &dir, "live-linear", invalid).unwrap_err();
+        assert!(error.contains("E0302"), "{error}");
+
+        let closure = r#"
+linear struct Ticket { id: u64 }
+fn main() -> u64 {
+    let callback: [fn(Option[u64]) -> Option[u64]; 1] = [
+        |value: Option[u64]| -> Option[u64] {
+            let ticket = Ticket { id: 1 };
+            let Ticket { id } = ticket;
+            let n = value?;
+            Option::Some(n +% id)
+        }
+    ];
+    match (callback[0](Option::Some(41)), callback[0](Option::None)) {
+        (Option::Some(answer), Option::None) => answer,
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "closure-some-and-none", closure).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = closure.replace(
+            "let Ticket { id } = ticket;\n            let n = value?;",
+            "let n = value?;\n            let Ticket { id } = ticket;",
+        );
+        let error = build(&compiler, &dir, "closure-live-linear", &invalid).unwrap_err();
+        assert!(error.contains("E0302"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_expands_transparent_type_aliases() {
     with_large_stack(|| {
         let dir = fresh("transparent-type-aliases");
@@ -492,6 +562,222 @@ fn main() -> u64 {
             let error = build(&compiler, &dir, name, &wrong).unwrap_err();
             assert!(error.contains("E0308 receiver mode"), "{error}");
         }
+    });
+}
+
+#[test]
+fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
+    with_large_stack(|| {
+        let dir = fresh("call-sugar");
+        let compiler = stage_a(&dir);
+        let package = dir.join("wrap");
+        write_probe(
+            &package,
+            &manifest("call-sugar"),
+            r#"use self::helpers::{when as choose, twice};
+fn touch(inout n: u64) -> u64 { n = n +% 1; 20 }
+fn main() -> u64 {
+    let mut n = 0u64;
+    let omitted = choose!(false, touch(inout n),);
+    let repeated = twice!(touch(inout n));
+    1 +% n +% omitted +% repeated
+}
+"#,
+        );
+        std::fs::write(
+            package.join("src/helpers.ves"),
+            r#"pub sugar when : call {
+    rule (when!($guard:expr_syntax, $body:expr_syntax,)) => {
+        if $guard { $body } else { 0 }
+    }
+}
+pub sugar twice : call {
+    rule (twice!($value:expr)) => { $value +% $value }
+}
+"#,
+        )
+        .unwrap();
+        let wasm = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+    });
+}
+
+#[test]
+fn stage2_checks_independent_projection_modes() {
+    with_large_stack(|| {
+        let dir = fresh("projected-pass-modes");
+        let compiler = stage_a(&dir);
+        let source = r#"
+copy struct Limit { maximum: u64 }
+copy struct Budget { work: u64, cap: Limit }
+fn take(sink cap: Limit) -> u64 { cap.maximum }
+fn take_cap(sink budget.cap: Budget) -> u64 { take(budget.cap) }
+fn observe[T: copy](sink value: T) -> T { value }
+fn read(budget.cap: Budget) -> u64 {
+    let _ = observe(budget.cap.maximum);
+    take_cap(sink budget)
+}
+fn advance(budget.{inout work, cap}: Budget, same_cap: Limit) -> u64 {
+    budget.work = budget.work +% 1;
+    budget.work +% read(budget) +% observe(same_cap.maximum)
+}
+fn main() -> u64 {
+    let mut budget = Budget { work: 1, cap: Limit { maximum: 20 } };
+    advance(inout budget, budget.cap)
+}
+"#;
+        let component = build(&compiler, &dir, "shared-overlap", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let sequence = r#"struct Budget { work: u64, cap: ChunkSeq[u64] }
+impl Budget {
+    fn advance(self.{inout work, cap}, same_cap: Slice[u64]) -> u64 {
+        self.work = self.work +% 1;
+        self.work +% self.cap.len() +% same_cap.len()
+    }
+}
+fn advance(p.{inout work, cap}: Budget, same_cap: Slice[u64]) -> u64 {
+    p.work = p.work +% 1;
+    p.work +% same_cap.len()
+}
+fn main() -> u64 {
+    let mut budget = Budget { work: 37, cap: ChunkSeq[u64]::new() };
+    budget.cap.push(1);
+    let _ = advance(inout budget, budget.cap);
+    budget.advance(budget.cap) +% 1
+}"#;
+        let component = build(&compiler, &dir, "shared-projected-views", sequence).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let exclusive_view = sequence.replace("inout work, cap", "inout work, inout cap");
+
+        let replace = r#"struct Budget { cap: String }
+fn reset(inout budget.cap: Budget) -> u64 {
+    let old = replace(inout budget.cap, String::new());
+    old.len() +% budget.cap.len()
+}
+fn main() -> u64 {
+    let mut budget = Budget { cap: String::new() };
+    budget.cap.push_str("abcd");
+    38 +% reset(inout budget)
+}"#;
+        let component = build(&compiler, &dir, "replace-projected-field", replace).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let replace_shared_value = r#"struct Budget { work: String, cap: String }
+fn illegal(budget.{inout work, cap}: Budget) -> u64 {
+    let old = replace(inout budget.work, sink budget.cap);
+    old.len()
+}
+fn main() -> u64 {
+    let mut budget = Budget { work: String::new(), cap: String::new() };
+    illegal(inout budget)
+}"#;
+
+        let write = source.replace("budget.work = budget.work +% 1", "budget.cap.maximum = 1");
+        let overlap = source.replace("inout work, cap", "inout work, inout cap");
+        let method = r#"struct Budget { work: u64, idle: ChunkSeq[u64] }
+fn illegal(p.{inout work, idle}: Budget) { p.idle.push(1); }
+fn main() -> u64 {
+    let mut p = Budget { work: 42, idle: ChunkSeq[u64]::new() };
+    illegal(inout p);
+    p.work
+}"#;
+        let indirect = r#"copy struct Budget { work: u64, cap: u64 }
+fn illegal(p.{inout work, cap}: Budget, callback: fn(inout u64)) {
+    callback(inout p.cap);
+}
+fn bump(inout n: u64) { n = n +% 1; }
+fn main() -> u64 {
+    let mut p = Budget { work: 40, cap: 41 };
+    illegal(inout p, bump);
+    p.cap
+}"#;
+        let erased = r#"struct Holder[T] { work: u64, cap: u64, value: T }
+fn illegal(p.{inout work, cap}: Holder[fn() -> u64]) { p.cap = 0; }
+fn answer() -> u64 { 42 }
+fn main() -> u64 {
+    let mut p = Holder { work: 40, cap: 41, value: answer };
+    illegal(inout p);
+    p.cap
+}"#;
+        let moved = r#"struct Budget { cap: ChunkSeq[u64] }
+fn take(sink p.cap: Budget) -> u64 { let moved = p.cap; moved.len() }
+fn read(p.cap: Budget) -> u64 { take(sink p) }
+fn main() -> u64 {
+    let p = Budget { cap: ChunkSeq[u64]::new() };
+    read(p)
+}"#;
+        let constructor = r#"struct Budget { work: u64, cap: String }
+fn leak(p.{inout work, cap}: Budget) -> Option[String] { Option::Some(sink p.cap) }
+fn main() -> u64 {
+    let mut budget = Budget { work: 1, cap: String::new() };
+    let _ = leak(inout budget);
+    42
+}"#;
+        let finish_shared_sequence = r#"struct Budget { cap: ChunkSeq[u64] }
+fn illegal(p.cap: Budget) eff [Fail[RuntimeError]] { ChunkSeq::finish(sink p.cap); }
+fn main() -> u64 eff [Fail[RuntimeError]] {
+    let p = Budget { cap: ChunkSeq[u64]::new() };
+    illegal(p);
+    p.cap.len()
+}"#;
+        for (name, invalid, code) in [
+            ("shared-write", write.as_str(), "E0307"),
+            ("exclusive-overlap", overlap.as_str(), "E0301"),
+            ("shared-method", method, "E0307"),
+            ("shared-indirect", indirect, "E0307"),
+            ("shared-erased-param", erased, "E0307"),
+            ("shared-move", moved, "E0305"),
+            ("shared-constructor-payload", constructor, "E0305"),
+            ("exclusive-projected-view", exclusive_view.as_str(), "E0301"),
+            ("replace-shared-value", replace_shared_value, "E0305"),
+            ("finish-shared-sequence", finish_shared_sequence, "E0305"),
+        ] {
+            let error = build(&compiler, &dir, name, invalid).unwrap_err();
+            assert!(error.contains(code), "{name}: {error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_resolves_escaped_lower_names() {
+    with_large_stack(|| {
+        let dir = fresh("raw-identifiers");
+        let compiler = stage_a(&dir);
+        let source = r#"
+struct Record { r#out: u64 }
+fn r#sink(r#in: Record) -> u64 { r#in.r#out }
+fn main() -> u64 {
+    let record = Record { r#out: 42 };
+    self::r#sink(record)
+}
+"#;
+        let component = build(&compiler, &dir, "raw-identifiers", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let grouped = r#"
+fn pair(sink p: (i64, i64)) -> i64 { let (a, b) = p; a +% b }
+fn array(sink a: [i64; 2]) -> i64 { a[0] +% a[1] }
+fn scalar(sink n: i64) -> i64 { n }
+fn main() -> u64 { (pair(sink (18, 2)) +% array(sink [3, 20]) +% scalar(sink -1)) as% u64 }
+"#;
+        let component = build(&compiler, &dir, "grouped-sink-operands", grouped).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = "fn invalid(sink: u64) -> u64 { 42 } fn main() -> u64 { invalid(42) }";
+        assert!(build(&compiler, &dir, "reserved-sink-name", invalid).is_err());
     });
 }
 
@@ -838,6 +1124,52 @@ fn main() -> u64 {
             let error = build(&compiler, &dir, stem, source).unwrap_err();
             assert!(error.contains("E0210"), "{stem}: {error}");
         }
+    });
+}
+
+#[test]
+fn stage2_calls_an_indexed_callable() {
+    with_large_stack(|| {
+        let dir = fresh("indexed-callable");
+        let compiler = stage_a(&dir);
+        let source = r#"
+const SELECT: u64 = 1;
+fn main() -> u64 {
+    let callbacks: [fn(u64) -> u64; 2] = [|n| n, |n| n +% 1];
+    callbacks[(SELECT)](41)
+}
+"#;
+        let component = build(&compiler, &dir, "call-by-constant-index", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (name, invalid) in [
+            ("wrong-result", source.replace("n +% 1", "true")),
+            ("wrong-return", source.replace("n +% 1", "{ return true; }")),
+            ("wrong-argument", source.replace("](41)", "](true)")),
+            ("wrong-arity", source.replace("](41)", "]()")),
+        ] {
+            let error = build(&compiler, &dir, name, &invalid).unwrap_err();
+            assert!(error.contains("E0200"), "{name}: {error}");
+        }
+        let tuples = r#"
+fn main() -> u64 {
+    let result: [fn() -> (u64, u64); 2] = [|| (1, 2), || { return (3, 4); }];
+    let sum: [fn((u64, u64)) -> u64; 1] = [|pair: (u64, u64)| { let (a, b) = pair; a +% b }];
+    let (x, y) = result[0]();
+    let (z, w) = result[1]();
+    x +% y +% z +% w +% sum[0]((2, 30))
+}
+"#;
+        let component = build(&compiler, &dir, "contextual-tuple-literals", tuples).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = tuples.replace("(2, 30)", "(2, true)");
+        let error = build(&compiler, &dir, "wrong-tuple-element", &invalid).unwrap_err();
+        assert!(error.contains("E0200"), "{error}");
     });
 }
 

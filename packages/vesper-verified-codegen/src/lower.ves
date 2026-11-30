@@ -42,6 +42,7 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{InstRow, Program, read_program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use @vesper-std/collections::flat_table::{flat_table_new};
 
 const NONE32: u32 = 4294967295;
 pub const NONE: u64 = 18446744073709551615;
@@ -4716,12 +4717,20 @@ copy struct SlotLifetime {
     first: u64,
     last: u64,
     region: u64,
+    crosses_region: bool,
     pinned: bool,
     home: u64
 }
 
 fn empty_slot_lifetime() -> SlotLifetime {
-    SlotLifetime { first: NONE, last: NONE, region: 0, pinned: false, home: 0 }
+    SlotLifetime {
+        first: NONE,
+        last: NONE,
+        region: 0,
+        crosses_region: false,
+        pinned: false,
+        home: 0
+    }
 }
 
 fn slot_lifetime(in lives: ChunkSeq[SlotLifetime], slot: u64) -> SlotLifetime {
@@ -4740,8 +4749,9 @@ fn record_slot(
         life.first = index;
         life.region = region;
         life.pinned = !write;
-    } else if life.region != region || write {
-        life.pinned = true;
+    } else {
+        life.crosses_region = life.crosses_region || life.region != region;
+        life.pinned = life.pinned || write;
     }
     life.last = index;
     let _ = lives.try_set(slot, life);
@@ -4759,6 +4769,41 @@ fn release_slot(
         life.last = NONE;
         let _ = lives.try_set(slot, life);
     }
+}
+
+// Each row records one past the latest source of a backedge targeting
+// that row or an earlier one. Local handlers may have implicit backedges.
+fn frame_backedges(in rows: ChunkSeq[Lir]) -> (bool, ChunkSeq[u64]) {
+    let mut labels = flat_table_new[u64, u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    for i in 0..rows.len() {
+        let r = match rows.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        if r.tag == LIR_LABEL {
+            let _ = labels.insert(r.f1, i);
+        } else if r.tag == LIR_JUMP || r.tag == LIR_BRANCH_ZERO {
+            let target = if r.tag == LIR_JUMP { r.f1 } else { r.f2 };
+            if let Option::Some(start) = labels.get(target) {
+                if ends.len() == 0 {
+                    ends.resize(rows.len(), 0);
+                }
+                let _ = ends.try_set(start, inc(i));
+            }
+        } else if r.tag == LIR_SCOPE && (r.f1 >= FIRST_FREE_LABEL || r.f2 >= FIRST_FREE_LABEL) {
+            return (true, ChunkSeq::new[u64]());
+        }
+    }
+    let mut latest: u64 = 0;
+    for i in 0..ends.len() {
+        let end = u64_at(in ends, i);
+        if end > latest {
+            latest = end;
+        }
+        let _ = ends.try_set(i, latest);
+    }
+    (false, ends)
 }
 
 fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
@@ -4796,10 +4841,27 @@ fn compact_frame(inout rows: ChunkSeq[Lir], slots: u64) -> u64 {
             region = inc(region);
         }
     }
+    let mut has_cross_region_value = false;
+    for slot in 0..slots {
+        let life = slot_lifetime(in lives, slot);
+        if !life.pinned && life.crosses_region {
+            has_cross_region_value = true;
+            break;
+        }
+    }
+    let (local_handler, backedges) = if has_cross_region_value {
+        frame_backedges(in rows)
+    } else {
+        (false, ChunkSeq::new[u64]())
+    };
     let mut next: u64 = 0;
     for slot in 0..slots {
         let mut life = slot_lifetime(in lives, slot);
-        if life.pinned {
+        if life.pinned
+            || (life.crosses_region
+                && (local_handler || u64_at(in backedges, life.last) > life.first))
+        {
+            life.pinned = true;
             life.home = next;
             next = inc(next);
             let _ = lives.try_set(slot, life);

@@ -41,7 +41,9 @@ use @vesper/stage2::collect::{CollectedProgram, FnInfo, ParamInfo, collect_progr
 use @vesper/vsys::{parse_and_encode};
 use @vesper/vsys::lexer::{VsysError};
 use @vesper/stage2::{ForeignSource, foreign_source, sugar_policy_exports_valid};
-use @vesper/stage2::loader::{load_package_graph_bytes, package_graph_vsys_paths};
+use @vesper/stage2::loader::{
+    PackageGraph, discover_package_graph, discovered_vsys_paths, encode_discovered_graph
+};
 use @vesper-std/fs::{IoError, read_path};
 use @vesper-std/intern::{symbol_from_id};
 
@@ -200,6 +202,7 @@ pub struct PlanInput {
     wrappers: ChunkSeq[u8],
     // `plan_words` input bytes (little-endian words) when not declined.
     bytes: ChunkSeq[u8],
+    discovery: Option[PackageGraph],
 }
 
 pub struct ExportFiles {
@@ -214,10 +217,16 @@ pub struct ExportFiles {
     // the instance wrappers' source, which the root module's source ends
     // with when the library is compiled (`PlanInput.wrappers`)
     wrappers: ChunkSeq[u8],
+    discovery: Option[PackageGraph],
 }
 
 fn declined(why: u8) -> PlanInput {
-    PlanInput { declined: why, wrappers: ChunkSeq::new[u8](), bytes: ChunkSeq::new[u8]() }
+    PlanInput {
+        declined: why,
+        wrappers: ChunkSeq::new[u8](),
+        bytes: ChunkSeq::new[u8](),
+        discovery: Option::None
+    }
 }
 
 // The type table under construction: per type id its row index + 1, and
@@ -1516,8 +1525,10 @@ fn add_instance(
         if !is_plain(in cp.types, ty, true) {
             return false;
         }
-        cp.params
-            .push(ParamInfo { name: p.name, pass: p.pass, ty: ty, start: p.start, end: p.end });
+        let mut wrapper_param = p;
+        wrapper_param.ty = ty;
+        wrapper_param.surface_index = NONE32;
+        cp.params.push(wrapper_param);
     }
     let result = substitute(inout cp.types, f.result, in vars);
     if !is_plain(in cp.types, result, true) {
@@ -1664,6 +1675,28 @@ pub fn foreign_sources(
     in root_dir: Slice[u8],
     in os: Slice[u8]
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+    match foreign_inputs(in root_dir, in os) {
+        Option::Some((sources, _)) => Option::Some(sources),
+        Option::None => Option::None,
+    }
+}
+
+pub fn foreign_inputs(
+    in root_dir: Slice[u8],
+    in os: Slice[u8]
+) -> Option[(ChunkSeq[ForeignSource], Option[PackageGraph])] eff [Ffi[StdFs]] {
+    let mut discovered: Option[PackageGraph] = Option::None;
+    match foreign_inputs_with_discovery(in root_dir, in os, inout discovered) {
+        Option::Some(sources) => Option::Some((sources, discovered)),
+        Option::None => Option::None,
+    }
+}
+
+pub fn foreign_inputs_with_discovery(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    inout discovered: Option[PackageGraph]
+) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
     let mut out = ChunkSeq::new[ForeignSource]();
     let target = match host_target_of(in os) {
         Option::Some(t) => t,
@@ -1694,8 +1727,11 @@ pub fn foreign_sources(
             Option::None => {},
         }
     }
-    let vsys_paths = match package_graph_vsys_paths(in root_dir) {
-        Option::Some(v) => v,
+    if discovered.is_none() {
+        discovered = discover_package_graph(in root_dir);
+    }
+    let vsys_paths = match discovered {
+        Option::Some(graph) => discovered_vsys_paths(in graph),
         Option::None => return Option::None,
     };
     for vi in 0..vsys_paths.len() {
@@ -1771,12 +1807,11 @@ pub fn export_plan_input(
             Option::None => {},
         }
     }
-    let vsys_paths = match package_graph_vsys_paths(in root_dir) {
-        Option::Some(v) => v,
-        Option::None => {
-            return declined(DECLINE_LOAD);
-        },
+    let graph = match discover_package_graph(in root_dir) {
+        Option::Some(graph) => graph,
+        Option::None => return declined(DECLINE_LOAD),
     };
+    let vsys_paths = discovered_vsys_paths(in graph);
     for vi in 0..vsys_paths.len() {
         let path = expand_path(in token(in vsys_paths, vi), in target);
         let text = match read_file(in path.as_slice()) {
@@ -1827,7 +1862,12 @@ pub fn export_plan_input(
             Option::None => {},
         }
     }
-    let encoded = match load_package_graph_bytes(in root_dir) {
+    let encoded = match encode_discovered_graph(
+        in graph,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        false
+    ) {
         Option::Some(b) => b,
         Option::None => {
             return declined(DECLINE_LOAD);
@@ -2014,7 +2054,15 @@ pub fn export_plan_input(
         for pi in 0..w(f.pn) {
             let p = match params.try_get(add(w(f.pa), pi)) {
                 Option::Some(p) => p,
-                Option::None => ParamInfo { name: NONE32, pass: 0, ty: 0, start: 0, end: 0 },
+                Option::None =>
+                    ParamInfo {
+                        name: NONE32,
+                        pass: 0,
+                        ty: 0,
+                        surface_index: NONE32,
+                        start: 0,
+                        end: 0
+                    },
             };
             e.put_name(p.name, inout funcs);
             funcs.push(widen_u64(p.pass));
@@ -2046,7 +2094,12 @@ pub fn export_plan_input(
             )));
         }
     }
-    PlanInput { declined: DECLINE_NONE, wrappers: wrappers, bytes: bytes }
+    PlanInput {
+        declined: DECLINE_NONE,
+        wrappers: wrappers,
+        bytes: bytes,
+        discovery: Option::Some(graph)
+    }
 }
 
 // The planner's answer (plan.ves `write_plan`) for the package at
@@ -2056,7 +2109,11 @@ pub fn export_plan_dir(
     in library: Slice[u8],
     in triple: Slice[u8]
 ) -> (u8, ChunkSeq[u64]) eff [Ffi[StdFs]] {
-    let (why, answer, _wrappers) = export_plan_wrappers_dir(in root_dir, in library, in triple);
+    let (why, answer, _wrappers, _discovery) = export_plan_wrappers_dir(
+        in root_dir,
+        in library,
+        in triple
+    );
     (why, answer)
 }
 
@@ -2065,12 +2122,12 @@ fn export_plan_wrappers_dir(
     in root_dir: Slice[u8],
     in library: Slice[u8],
     in triple: Slice[u8]
-) -> (u8, ChunkSeq[u64], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+) -> (u8, ChunkSeq[u64], ChunkSeq[u8], Option[PackageGraph]) eff [Ffi[StdFs]] {
     let input = export_plan_input(in root_dir, in library, in triple);
     if input.declined != DECLINE_NONE {
-        return (input.declined, ChunkSeq::new[u64](), ChunkSeq::new[u8]());
+        return (input.declined, ChunkSeq::new[u64](), ChunkSeq::new[u8](), Option::None);
     }
-    (DECLINE_NONE, export_plan_bytes(in input.bytes.as_slice()), input.wrappers)
+    (DECLINE_NONE, export_plan_bytes(in input.bytes.as_slice()), input.wrappers, input.discovery)
 }
 
 // `vesper build --lib`'s `--interface` and `--rust-binding` outputs for the
@@ -2104,7 +2161,11 @@ pub fn export_selected_files_dir(
     write_interface: bool,
     write_binding: bool
 ) -> ExportFiles eff [Ffi[StdFs]] {
-    let (why, answer, wrappers) = export_plan_wrappers_dir(in root_dir, in library, in triple);
+    let (why, answer, wrappers, discovery) = export_plan_wrappers_dir(
+        in root_dir,
+        in library,
+        in triple
+    );
     if why != DECLINE_NONE {
         return declined_files(why);
     }
@@ -2127,7 +2188,8 @@ pub fn export_selected_files_dir(
         interface: interface,
         binding: binding,
         native: native,
-        wrappers: wrappers
+        wrappers: wrappers,
+        discovery: discovery
     }
 }
 
@@ -2137,6 +2199,7 @@ fn declined_files(why: u8) -> ExportFiles {
         interface: ChunkSeq::new[u8](),
         binding: ChunkSeq::new[u8](),
         native: ChunkSeq::new[u8](),
-        wrappers: ChunkSeq::new[u8]()
+        wrappers: ChunkSeq::new[u8](),
+        discovery: Option::None
     }
 }
