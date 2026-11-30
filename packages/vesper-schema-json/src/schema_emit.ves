@@ -118,6 +118,101 @@ pub fn additional_properties_allowed(
     }
 }
 
+fn bool_token(in doc: Doc, in input: Slice[u8], index: u64) -> Option[bool] {
+    let value = tok(in doc.tokens, index);
+    match value.kind {
+        Kind::Bool => {},
+        _ => return Option::None
+    };
+    if input[value.start..value.end].eq(in "true".as_bytes()) {
+        Option::Some(true)
+    } else if input[value.start..value.end].eq(in "false".as_bytes()) {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+// Return permitted false/true values after intersecting supported boolean
+// const and enum constraints. Non-boolean members fail closed.
+pub fn boolean_domain(
+    in doc: Doc,
+    in input: Slice[u8],
+    property: u64,
+    budget: JsonBudget
+) -> Option[(bool, bool)] {
+    let (const_ok, constant) = object_member(
+        in doc,
+        in input,
+        property,
+        in "const".as_bytes(),
+        budget
+    );
+    let (enum_ok, enumeration) = object_member(
+        in doc,
+        in input,
+        property,
+        in "enum".as_bytes(),
+        budget
+    );
+    if !const_ok || !enum_ok {
+        return Option::None;
+    }
+    let mut allow_false = true;
+    let mut allow_true = true;
+    match constant {
+        Option::None => (),
+        Option::Some(index) => {
+            let value = match bool_token(in doc, in input, index) {
+                Option::Some(v) => v,
+                Option::None => return Option::None
+            };
+            allow_false = !value;
+            allow_true = value;
+        },
+    }
+    match enumeration {
+        Option::None => (),
+        Option::Some(index) => {
+            let array = tok(in doc.tokens, index);
+            match array.kind {
+                Kind::Array => {},
+                _ => return Option::None
+            };
+            let mut pos = wrapping_add(index, 1);
+            let mut has_false = false;
+            let mut has_true = false;
+            loop {
+                if pos >= array.next {
+                    break;
+                }
+                let value = match bool_token(in doc, in input, pos) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None
+                };
+                if value {
+                    if has_true {
+                        return Option::None;
+                    }
+                    has_true = true;
+                } else {
+                    if has_false {
+                        return Option::None;
+                    }
+                    has_false = true;
+                }
+                pos = tok(in doc.tokens, pos).next;
+            }
+            if !has_false && !has_true {
+                return Option::None;
+            }
+            allow_false = allow_false && has_false;
+            allow_true = allow_true && has_true;
+        },
+    }
+    Option::Some((allow_false, allow_true))
+}
+
 // Emit a declaration for a small, conservative JSON Schema object subset:
 // properties must be unrefined boolean schemas. JSON Schema numbers are not
 // bounded by machine integer or floating-point ranges, so they are rejected
@@ -283,19 +378,45 @@ fn emit_record_mode(
             Kind::Object => {},
             _ => return Option::None,
         }
-        // Exactly one key-value pair: `type`. This rejects all unsupported
-        // refinements and reference semantics instead of dropping them.
-        let key_index = wrapping_add(property_index, 1);
-        let type_token_index = wrapping_add(key_index, 1);
-        let type_token = tok(in doc.tokens, type_token_index);
-        if property.next != type_token.next {
+        // Reject unsupported refinements and reference semantics rather than
+        // silently dropping them. PATCH constraints remain unsupported.
+        let mut key_index = wrapping_add(property_index, 1);
+        loop {
+            if key_index >= property.next {
+                break;
+            }
+            let key = match decoded_string(in doc, in input[schema.start..schema.end], key_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if !key.as_slice().eq(in "type".as_bytes())
+                && (patch
+                    || (!key.as_slice().eq(in "const".as_bytes())
+                        && !key.as_slice().eq(in "enum".as_bytes())))
+            {
+                return Option::None;
+            }
+            key_index = tok(in doc.tokens, wrapping_add(key_index, 1)).next;
+        }
+        let (type_checked, type_index) = object_member(
+            in doc,
+            in input[schema.start..schema.end],
+            property_index,
+            in "type".as_bytes(),
+            budget
+        );
+        if !type_checked {
             return Option::None;
         }
-        let key = match decoded_string(in doc, in input[schema.start..schema.end], key_index) {
+        let type_token_index = match type_index {
             Option::Some(value) => value,
-            Option::None => return Option::None,
+            Option::None => return Option::None
         };
-        if !key.as_slice().eq(in "type".as_bytes()) {
+        let type_token = tok(in doc.tokens, type_token_index);
+        if !patch
+            && boolean_domain(in doc, in input[schema.start..schema.end], property_index, budget)
+                == Option::None
+        {
             return Option::None;
         }
         let nullable = match type_token.kind {
