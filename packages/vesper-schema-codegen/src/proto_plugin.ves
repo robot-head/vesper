@@ -1,13 +1,13 @@
 use self::proto_map::{
     emit_mapped_framed_codec, emit_mapped_repeated_codec, emit_mapped_u64_codec,
     emit_mapped_fixed_codec, emit_mapped_bytes_codec, emit_mapped_planned_codec,
-    emit_mapped_editions_enum_codec, MappedDeclaration
+    emit_mapped_editions_enum_codec, MappedDeclaration, serialize_rpc_origins
 };
 use self::proto_interop_repeated::{compile_repeated_layout, normalized_editions_source};
 use self::proto_message::{parse_message, Syntax};
 use self::proto_descriptor_graph::{DescriptorLimits, HARD_DEPTH};
-use self::proto_rpc_emit::{RpcEmitLimits, emit_descriptor_rpc};
-use self::proto_rpc_source::{rpc_source_descriptors};
+use self::proto_rpc_emit::{RpcEmitLimits, emit_descriptor_rpc, emit_rpc_with_origins};
+use self::proto_rpc_source::{rpc_source_with_origins};
 
 const PROTO_SOURCE_SUFFIX: Str = ".proto";
 const RPC_MAX_DESCRIPTOR_RECORD_FIELDS: u64 = 1024;
@@ -42,7 +42,8 @@ pub struct CompileOutput {
 }
 
 // Compile a closed service source or FileDescriptorSet in explicit-presence
-// mode. The current map format cannot represent origins for service methods.
+// mode. Text inputs retain method origins. Binary descriptors do not
+// provide verified textual coordinates for the supplied guest path.
 pub fn compile_rpc(
     in schema: Slice[u8],
     in guest_path: Slice[u8],
@@ -77,10 +78,10 @@ pub fn compile_rpc(
         max_output_bytes: source_limit,
     };
     let suffix = PROTO_SOURCE_SUFFIX.as_bytes();
-    let output = if guest_path.len() >= suffix.len()
+    if guest_path.len() >= suffix.len()
         && guest_path[wrapping_sub(guest_path.len(), suffix.len())..guest_path.len()].eq(in suffix)
     {
-        let descriptors = match rpc_source_descriptors(
+        let parsed = match rpc_source_with_origins(
             in schema,
             limits.max_fields,
             RPC_MAX_METHODS,
@@ -89,11 +90,26 @@ pub fn compile_rpc(
             Option::Some(value) => value,
             Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
         };
-        emit_descriptor_rpc(in descriptors.as_slice(), rpc_limits)
-    } else {
-        emit_descriptor_rpc(in schema, rpc_limits)
-    };
-    match output {
+        let generated = match emit_rpc_with_origins(in parsed.descriptors.as_slice(), rpc_limits) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(CompileError::InvalidSchemaPathOrLimit),
+        };
+        let map = match serialize_rpc_origins(
+            in schema,
+            in guest_path,
+            in parsed.methods.as_slice(),
+            in generated,
+            limits.max_map_bytes
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Result::Err(CompileError::ProtobufOutputLimit),
+        };
+        return bounded_output(
+            sink MappedDeclaration { source: generated.source, map: map },
+            limits.max_total_output_bytes
+        );
+    }
+    match emit_descriptor_rpc(in schema, rpc_limits) {
         Option::Some(source) =>
             Result::Ok(CompileOutput { source: source, source_map: ChunkSeq::new[u8]() }),
         Option::None => Result::Err(CompileError::InvalidSchemaPathOrLimit),
