@@ -5,6 +5,7 @@ use self::{
 };
 use self::openapi::{operations, response_statuses, response_for_status};
 use self::schema_emit::{emit_record};
+use self::typed_emit::{emit_typed_decoder};
 
 const ROOT: u64 = 0;
 const REF_OBJECT_TOKENS: u64 = 3;
@@ -164,7 +165,87 @@ pub fn emit_response_record(
     emit_record(in input, schema, in record_name, budget, max_fields, max_output_bytes)
 }
 
+// The corresponding typed decoder uses the same partial response/schema
+// resolution rules and the allocating boolean-only codec.
+pub fn emit_response_decoder(
+    in input: Slice[u8],
+    in record_name: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    status: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_fields: u64,
+    max_reference_bytes: u64,
+    max_pointer_steps: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let found = match operations(in input, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let operation = match found.try_get(operation_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let statuses = match response_statuses(in input, operation.responses, budget, max_responses) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let response = match response_for_status(in statuses.as_slice(), status) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let schema = match response_schema(
+        in input,
+        response,
+        budget,
+        max_reference_bytes,
+        max_pointer_steps
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    emit_typed_decoder(in input, schema, in record_name, budget, max_fields, max_output_bytes)
+}
+
 test {
+    fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
+        if fragment.len() > text.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), fragment.len()), 1) {
+            if text[index..wrapping_add(index, fragment.len())].eq(in fragment) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_response_generates_typed_decoder() -> bool {
+        let input = "{\"openapi\":\"3.1.0\",\"paths\":{\"/x\":{\"get\":{\"operationId\":\"read\",\"responses\":{\"200\":{\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}}}}}}}}";
+        let output = match emit_response_decoder(
+            in input.as_bytes(),
+            in "Flag".as_bytes(),
+            budget(),
+            0,
+            200,
+            1,
+            1,
+            1,
+            1,
+            1,
+            64,
+            4,
+            4096
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in output.as_slice(), in "pub fn decode_Flag".as_bytes())
+    }
     fn budget() -> JsonBudget {
         JsonBudget {
             max_input_bytes: 4096,
