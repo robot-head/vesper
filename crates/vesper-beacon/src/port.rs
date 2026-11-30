@@ -29,6 +29,8 @@ pub struct HistogramStats {
     pub sum_hi: u64,
     pub min: u64,
     pub max: u64,
+    pub buckets: [u64; crate::HISTOGRAM_BINS],
+    pub exemplars: [u64; crate::HISTOGRAM_BINS],
 }
 
 #[allow(dead_code)]
@@ -43,6 +45,7 @@ pub struct ExpState {
     pub sum_hi: u64,
     pub min: u64,
     pub max: u64,
+    pub counts: [u64; crate::EXP_HISTOGRAM_BUCKETS],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,21 +93,6 @@ pub struct SpanRow {
 pub struct RingState {
     pub head: u64,
     pub len: u64,
-}
-
-/// `histogram_record` raises a histogram error or (never, for any input)
-/// an arithmetic overflow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistogramRecordError {
-    HistogramError(HistogramError),
-    ArithOverflow(ArithOverflow),
-}
-
-/// The same union for `exp_record`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExpRecordError {
-    HistogramError(HistogramError),
-    ArithOverflow(ArithOverflow),
 }
 
 /// The port's arithmetic is checked, and no input reaches an overflow
