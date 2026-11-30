@@ -1153,6 +1153,23 @@ fn main() -> u64 {
             let error = build(&compiler, &dir, name, &invalid).unwrap_err();
             assert!(error.contains("E0200"), "{name}: {error}");
         }
+        let tuples = r#"
+fn main() -> u64 {
+    let result: [fn() -> (u64, u64); 2] = [|| (1, 2), || { return (3, 4); }];
+    let sum: [fn((u64, u64)) -> u64; 1] = [|pair: (u64, u64)| { let (a, b) = pair; a +% b }];
+    let (x, y) = result[0]();
+    let (z, w) = result[1]();
+    x +% y +% z +% w +% sum[0]((2, 30))
+}
+"#;
+        let component = build(&compiler, &dir, "contextual-tuple-literals", tuples).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = tuples.replace("(2, 30)", "(2, true)");
+        let error = build(&compiler, &dir, "wrong-tuple-element", &invalid).unwrap_err();
+        assert!(error.contains("E0200"), "{error}");
     });
 }
 
