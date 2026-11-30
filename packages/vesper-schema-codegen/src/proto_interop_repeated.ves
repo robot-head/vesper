@@ -3,7 +3,7 @@ use self::proto_interop::{scan, read_varint};
 use self::proto_wire::{write_varint};
 use self::proto_message::{parse_message, Syntax};
 use self::proto_lexer::{tokenize};
-use self::proto_emit::{emit_decimal};
+use self::proto_emit::{emit_decimal, Origin, EmittedMessage};
 
 const WIRE_VARINT: u64 = 0;
 const WIRE_LENGTH: u64 = 2;
@@ -24,6 +24,7 @@ const OPTION_TOKEN_COUNT: u64 = 7;
 const MESSAGE_SCOPE: u64 = 1;
 const EDITION_HEADER_TOKENS: u64 = 4;
 const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
 
 pub copy enum RepeatedEncoding {
     PackedValues,
@@ -353,6 +354,46 @@ pub fn emit_codec(
     max_source_bytes: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
+    match emit_codec_origins(in source, max_source_bytes, max_output_bytes) {
+        Option::Some(value) => Option::Some(value.source),
+        Option::None => Option::None,
+    }
+}
+
+fn origin(
+    in source: Slice[u8],
+    start: u64,
+    end: u64,
+    generated_start: u64,
+    generated_end: u64,
+    number: u64
+) -> Origin {
+    let mut line: u64 = 1;
+    let mut column: u64 = 1;
+    for byte in source[0..start] {
+        if byte == NEWLINE {
+            line = wrapping_add(line, 1);
+            column = 1;
+        } else {
+            column = wrapping_add(column, 1);
+        }
+    }
+    Origin {
+        generated_start: generated_start,
+        generated_end: generated_end,
+        source_start: start,
+        source_end: end,
+        source_line: line,
+        source_byte_column: column,
+        field_number: number
+    }
+}
+
+pub fn emit_codec_origins(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_output_bytes: u64
+) -> Option[EmittedMessage] {
     let schema = match compile_schema(in source, max_source_bytes) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -362,7 +403,13 @@ pub fn emit_codec(
         in "use @vesper-codegen/core::proto_interop_repeated::{decode_u64, encode_u64, RepeatedU64, RepeatedEncoding};\n\npub const PROTO_"
             .as_bytes()
     );
+    let message_start = output.len();
     output.extend(in source[schema.message_start..schema.message_end]);
+    let message_end = output.len();
+    output.extend(in "_".as_bytes());
+    let field_start = output.len();
+    output.extend(in source[schema.name_start..schema.name_end]);
+    let field_end = output.len();
     output.extend(in "_FIELD_NUMBER: u64 = ".as_bytes());
     emit_decimal(inout output, schema.number);
     output.extend(in ";\n\npub fn proto_".as_bytes());
@@ -372,6 +419,8 @@ pub fn emit_codec(
             .as_bytes()
     );
     output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(in "_".as_bytes());
+    output.extend(in source[schema.name_start..schema.name_end]);
     output.extend(
         in "_FIELD_NUMBER, max_bytes, max_fields, max_values, max_unknown_bytes)\n}\n\npub fn proto_"
             .as_bytes()
@@ -382,6 +431,8 @@ pub fn emit_codec(
             .as_bytes()
     );
     output.extend(in source[schema.message_start..schema.message_end]);
+    output.extend(in "_".as_bytes());
+    output.extend(in source[schema.name_start..schema.name_end]);
     output.extend(in "_FIELD_NUMBER, RepeatedEncoding::".as_bytes());
     match schema.encoding {
         RepeatedEncoding::PackedValues => output.extend(in "PackedValues".as_bytes()),
@@ -391,7 +442,24 @@ pub fn emit_codec(
     if output.len() > max_output_bytes {
         return Option::None;
     }
-    Option::Some(output)
+    let mut origins = ChunkSeq::new[Origin]();
+    origins.push(origin(
+        in source,
+        schema.message_start,
+        schema.message_end,
+        message_start,
+        message_end,
+        0
+    ));
+    origins.push(origin(
+        in source,
+        schema.name_start,
+        schema.name_end,
+        field_start,
+        field_end,
+        schema.number
+    ));
+    Option::Some(EmittedMessage { source: output, origins: origins })
 }
 
 // Decode a single repeated uint64 field, accepting both unpacked occurrences
@@ -572,6 +640,30 @@ pub fn encode_u64(
 }
 
 test {
+    fn test_emitted_origin_spans_track_original_schema() -> bool {
+        let input = "edition = \"2024\";\noption features.repeated_field_encoding = EXPANDED;\nmessage M {\n repeated uint64 readings = 8 [features.repeated_field_encoding = PACKED];\n}";
+        let emitted = match emit_codec_origins(in input.as_bytes(), 256, 4096) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let message = match emitted.origins.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        let field = match emitted.origins.try_get(1) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        emitted.origins.len() == 2
+            && message.source_line == 3
+            && message.field_number == 0
+            && field.source_line == 4
+            && field.field_number == 8
+            && input.as_bytes().len() >= field.source_end
+            && emitted.source.len() >= field.generated_end
+            && wrapping_sub(field.source_end, field.source_start) == 8
+            && wrapping_sub(field.generated_end, field.generated_start) == 8
+    }
     fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
         if part.len() > text.len() {
             return false;
@@ -592,7 +684,7 @@ test {
         };
         contains(
             in output.as_slice(),
-            in "pub const PROTO_Reading_FIELD_NUMBER: u64 = 12;".as_bytes()
+            in "pub const PROTO_Reading_values_FIELD_NUMBER: u64 = 12;".as_bytes()
         )
             && contains(in output.as_slice(), in "pub fn proto_Reading_decode".as_bytes())
             && contains(in output.as_slice(), in "pub fn proto_Reading_encode".as_bytes())
