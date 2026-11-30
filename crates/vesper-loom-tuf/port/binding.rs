@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_live_allocations() -> i64;
     fn vesper_loom_tuf_box_new(size: i64) -> i64;
     fn vesper_loom_tuf_tuf_bound_json(data: i64, max_depth: i64, max_nodes: i64, max_collection: i64) -> i64;
+    fn vesper_loom_tuf_tuf_canonical_json(input: i64, out: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_check_checkpoint_invariants(wire_len: i64, max_checkpoint_bytes: i64, schema_version: i64, timestamp_version: i64, snapshot_version: i64, role_count: i64, max_roles: i64, has_zero_role: i64, has_targets_role: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_graph_depth(adj_words: i64, max_depth: i64, budget_in: i64) -> i64;
     fn vesper_loom_tuf_tuf_encode_checkpoint_json(schema_version: i64, timestamp_version: i64, snapshot_version: i64, repo_id: *mut u64, bootstrap_sha256: *mut u64, verified_at: *mut u64, checksum: *mut u64, roots_flat: *mut u64, root_lens: *mut u64, role_names_flat: *mut u64, role_name_lens: *mut u64, role_versions: *mut u64) -> i64;
@@ -54,6 +55,15 @@ pub fn tuf_bound_json(data: &[u8], max_depth: u64, max_nodes: u64, max_collectio
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(data, |seq_data| unsafe { vesper_loom_tuf_tuf_bound_json(seq_data as i64, max_depth as i64, max_nodes as i64, max_collection as i64) });
+    raw as u64
+}
+
+/// Calls `tuf_canonical_json` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_canonical_json`).
+pub fn tuf_canonical_json(input: &[u8], out: &mut Vec<u8>) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_canonical_json` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(input, |seq_input| vesper_port_abi::with_seq_mut(RUNTIME, out, |seq_out| unsafe { vesper_loom_tuf_tuf_canonical_json(seq_input as i64, seq_out) }));
     raw as u64
 }
 

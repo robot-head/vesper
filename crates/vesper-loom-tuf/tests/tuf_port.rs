@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
 use std::time::Instant;
 use vesper_loom_tuf::{
-    Limits, RoleKey, RoleKeyKind, RoleSignature, is_valid_target_name, percent_decode_role,
-    percent_encode_role, sha256_hex, validate_delegation_graph, validate_json_bounds,
-    verify_ed25519_quorum, verify_role_quorum,
+    CanonicalJsonError, Limits, RoleKey, RoleKeyKind, RoleSignature, canonical_json,
+    is_valid_target_name, percent_decode_role, percent_encode_role, sha256_hex,
+    validate_delegation_graph, validate_json_bounds, verify_ed25519_quorum, verify_role_quorum,
 };
 
 const ABBA_WARMUP_EPOCHS: usize = 2;
@@ -21,6 +21,7 @@ const ABBA_EPOCHS: usize = 30;
 const ABBA_JSON_OPS: usize = 64;
 const ABBA_GRAPH_OPS: usize = 128;
 const ABBA_QUORUM_OPS: usize = 16;
+const ABBA_CANON_OPS: usize = 32;
 
 const KEYID_LEN: usize = 32;
 const PUBKEY_LEN: usize = 32;
@@ -364,6 +365,220 @@ fn role_quorum_matches_tough_reference() {
         reference::verify_role_quorum(payload, &authorized, 1, &bad_keys, &sigs).is_ok()
     );
     println!("role quorum cases {cases}");
+}
+
+fn reference_canonical(doc: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(doc).map_err(|_| CanonicalJsonError::Invalid)?;
+    let mut buf = Vec::new();
+    let mut ser =
+        serde_json::Serializer::with_formatter(&mut buf, olpc_cjson::CanonicalFormatter::new());
+    serde::Serialize::serialize(&value, &mut ser).map_err(|_| CanonicalJsonError::Float)?;
+    Ok(buf)
+}
+
+const MUTATION_BYTES: &[u8] = b"{}[],:\\\" 0-e.";
+
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn random_string(rng: &mut Xorshift) -> String {
+    const ALPHABET: &[&str] = &[
+        "a", "b", "z", "A", "0", " ", "!", "\\\"", "\\\\", "\\/", "\\n", "\\t", "\\b", "\\f",
+        "\\r", "\\u0000", "\\u001f", "\\u007f", "\\u0041", "\\u0022", "\\u005c", "/", "~", "_",
+    ];
+    let len = rng.below(5);
+    (0..len)
+        .map(|_| ALPHABET[rng.below(ALPHABET.len() as u64) as usize])
+        .collect()
+}
+
+fn random_json(rng: &mut Xorshift, depth: u32, out: &mut String) {
+    let kind = if depth >= 4 {
+        rng.below(6)
+    } else {
+        rng.below(8)
+    };
+    match kind {
+        0 => out.push_str("null"),
+        1 => out.push_str(if rng.below(2) == 0 { "true" } else { "false" }),
+        2 => out.push_str(&format!("{}", rng.below(1000) as i64 - 500)),
+        3 => out.push_str(&format!("\"{}\"", random_string(rng))),
+        4 => out.push_str(
+            [
+                "0",
+                "-1",
+                "18446744073709551615",
+                "-9223372036854775808",
+                "7",
+            ][rng.below(5) as usize],
+        ),
+        5 => out.push_str(
+            [
+                "1.5",
+                "1e3",
+                "-0",
+                "0.0",
+                "18446744073709551616",
+                "-9223372036854775809",
+                "2E-2",
+            ][rng.below(7) as usize],
+        ),
+        6 => {
+            out.push('[');
+            for i in 0..rng.below(4) {
+                if i > 0 {
+                    out.push(',');
+                }
+                random_json(rng, depth + 1, out);
+            }
+            out.push(']');
+        }
+        _ => {
+            out.push('{');
+            for i in 0..rng.below(5) {
+                if i > 0 {
+                    out.push_str(if rng.below(2) == 0 { "," } else { " , " });
+                }
+                out.push_str(&format!("\"{}\":", random_string(rng)));
+                random_json(rng, depth + 1, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+#[test]
+fn canonical_json_matches_olpc_cjson() {
+    let mut docs: Vec<Vec<u8>> = [
+        "{}",
+        "[]",
+        "null",
+        "true",
+        " false ",
+        "0",
+        "-0",
+        "-1",
+        "12",
+        "1.0",
+        "1e2",
+        "\"\"",
+        "\"a\"",
+        "{\"b\":1,\"a\":2}",
+        "{\"a\":1,\"a\":2}",
+        "{\"a\":1.5,\"a\":2}",
+        "{\"a \":1,\"a\":2}",
+        "{\"a\":1,}",
+        "[1,]",
+        "[1 2]",
+        "{\"a\" 1}",
+        "{a:1}",
+        "01",
+        "+1",
+        "1.",
+        ".5",
+        "1e",
+        "tru",
+        "nul",
+        "\"\\x\"",
+        "\"\\u12\"",
+        "\"\\u00e9\"",
+        "\"é\"",
+        "{\"é\":1}",
+        "\"\\ud800\"",
+        "\"tab\there\"",
+        "{\"signed\":{\"_type\":\"root\",\"keys\":{},\"version\":1},\"signatures\":[]}",
+        "",
+        "  ",
+        "{}x",
+        "[[[[]]]]",
+        "\"\\\"\\\\\"",
+        "18446744073709551616",
+        "-9223372036854775808",
+        "-9223372036854775809",
+        "9223372036854775808",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    docs.push(b"\"\xff\"".to_vec());
+    for edge in [
+        "1e309",
+        "1.8e308",
+        "1.7976931348623157e308",
+        "1.7976931348623159e308",
+        "1e-400",
+        "0e999999999999",
+        "0.000e5",
+        "1e99999999999999999999",
+        "-1e400",
+        "[1e400]",
+        "{\"a\":1e400,\"a\":2}",
+        "1.7976931348623158e308",
+        "17976931348623159e292",
+        "0.00017976931348623159e312",
+        "1E308",
+        "9.99e307",
+    ] {
+        docs.push(edge.as_bytes().to_vec());
+    }
+    docs.push("9".repeat(400).into_bytes());
+    docs.push(format!("0.{}1e400", "0".repeat(500)).into_bytes());
+    for depth in [127usize, 128, 129, 130] {
+        docs.push(format!("{}{}", "[".repeat(depth), "]".repeat(depth)).into_bytes());
+        docs.push(format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth)).into_bytes());
+    }
+    let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..3000 {
+        let mut s = String::new();
+        random_json(&mut rng, 0, &mut s);
+        docs.push(s.clone().into_bytes());
+        // Byte-level mutations of a valid document.
+        let mut bytes = s.into_bytes();
+        if !bytes.is_empty() {
+            let at = rng.below(bytes.len() as u64) as usize;
+            match rng.below(3) {
+                0 => {
+                    bytes.remove(at);
+                }
+                1 => bytes[at] = MUTATION_BYTES[rng.below(MUTATION_BYTES.len() as u64) as usize],
+                _ => bytes.insert(at, b'"'),
+            }
+            docs.push(bytes);
+        }
+    }
+    let mut compared = 0usize;
+    let mut skipped = 0usize;
+    for doc in &docs {
+        let got = canonical_json(doc);
+        if got == Err(CanonicalJsonError::NeedsNormalization) {
+            skipped += 1;
+            continue;
+        }
+        let want = reference_canonical(doc);
+        // serde_json parses floats with its own inexact multiply, so for a
+        // float near the f64 limit it may say "out of range" (Invalid) where
+        // the port says Float. Both reject the document.
+        let float_like = doc.iter().any(|b| matches!(b, b'.' | b'e' | b'E'));
+        let both_rejected = got.is_err() && want.is_err();
+        if !(float_like && both_rejected) {
+            assert_eq!(got, want, "document {:?}", String::from_utf8_lossy(doc));
+        }
+        compared += 1;
+    }
+    println!("canonical json compared {compared} skipped {skipped}");
+    assert!(compared > 3000);
 }
 
 #[test]
@@ -977,4 +1192,56 @@ fn abba_role_quorum() {
         pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
     }
     println!("flip-gate pairs role_quorum {}", pairs.join(" "));
+}
+
+#[test]
+#[ignore = "ABBA flip-gate benchmark; run through aspect ci flip-gate"]
+fn abba_canonical_json() {
+    let mut doc = String::from(
+        "{\"signed\":{\"_type\":\"targets\",\"spec_version\":\"1.0.0\",\"version\":42,\"expires\":\"2030-01-01T00:00:00Z\",\"targets\":{",
+    );
+    for i in 0..48 {
+        if i > 0 {
+            doc.push(',');
+        }
+        doc.push_str(&format!(
+            "\"pkg/item-{i}.tar.zst\":{{\"length\":{len},\"hashes\":{{\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},\"custom\":{{\"z\":1,\"a\\n\":[1,2,3]}}}}",
+            len = 4096 + i * 17
+        ));
+    }
+    doc.push_str("}},\"signatures\":[{\"keyid\":\"00\",\"sig\":\"11\"}]}");
+    let bytes = doc.as_bytes();
+    let run_rust = || {
+        for _ in 0..ABBA_CANON_OPS {
+            assert!(black_box(reference_canonical(black_box(bytes))).is_ok());
+        }
+    };
+    let run_vesper = || {
+        for _ in 0..ABBA_CANON_OPS {
+            assert!(black_box(canonical_json(black_box(bytes))).is_ok());
+        }
+    };
+    for _ in 0..ABBA_WARMUP_EPOCHS {
+        run_rust();
+        run_vesper();
+        run_vesper();
+        run_rust();
+    }
+    let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+    for _ in 0..ABBA_EPOCHS {
+        let t0 = Instant::now();
+        run_rust();
+        let a1 = t0.elapsed().as_nanos().max(1);
+        let t1 = Instant::now();
+        run_vesper();
+        let b1 = t1.elapsed().as_nanos().max(1);
+        let t2 = Instant::now();
+        run_vesper();
+        let b2 = t2.elapsed().as_nanos().max(1);
+        let t3 = Instant::now();
+        run_rust();
+        let a2 = t3.elapsed().as_nanos().max(1);
+        pairs.push(format!("{}:{}", a1 + a2, b1 + b2));
+    }
+    println!("flip-gate pairs canonical_json {}", pairs.join(" "));
 }

@@ -513,6 +513,36 @@ pub fn verify_role_quorum(
     }
 }
 
+/// Why [`canonical_json`] could not produce canonical bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanonicalJsonError {
+    /// Not valid JSON (or nested deeper than serde_json's limit of 128).
+    Invalid,
+    /// A number is a float, which canonical JSON forbids.
+    Float,
+    /// A string is not ASCII, so it needs Unicode NFC normalization, which
+    /// the Vesper implementation does not do yet.
+    NeedsNormalization,
+}
+
+const CANON_INVALID: u64 = 1;
+const CANON_FLOAT: u64 = 2;
+const CANON_NON_ASCII: u64 = 3;
+
+/// The OLPC canonical JSON form of an ASCII JSON document (sorted keys, only
+/// the quote and backslash escaped, integers only), computed by
+/// `@vesper/loom-tuf`; the bytes `tough` signs and checks.
+pub fn canonical_json(document: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
+    let mut out = Vec::new();
+    match binding::tuf_canonical_json(document, &mut out) {
+        QUORUM_OK => Ok(out),
+        CANON_FLOAT => Err(CanonicalJsonError::Float),
+        CANON_NON_ASCII => Err(CanonicalJsonError::NeedsNormalization),
+        CANON_INVALID => Err(CanonicalJsonError::Invalid),
+        _ => Err(CanonicalJsonError::Invalid),
+    }
+}
+
 /// Validates JSON depth, node count, and collection bounds without building a DOM.
 pub fn validate_json_bounds(bytes: &[u8], limits: &Limits) -> Result<(), TufError> {
     bound_json_bytes(bytes, limits, "invalid metadata JSON")
