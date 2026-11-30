@@ -783,6 +783,85 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+
+        let primitive = r#"
+fn main() -> u64 {
+    let mut left = 1u64;
+    let mut right = 41u64;
+    swap(inout left, inout right);
+    wrapping_add(in left, in right)
+}
+"#;
+        let missing = primitive.replace("swap(inout left", "swap(left");
+        let error = build(&compiler, &dir, "swap-missing", &missing).unwrap_err();
+        assert!(
+            error.contains("E0314 mutating argument needs inout"),
+            "{error}"
+        );
+        let wrong = primitive.replace("wrapping_add(in left", "wrapping_add(sink left");
+        let error = build(&compiler, &dir, "arithmetic-marked", &wrong).unwrap_err();
+        assert!(error.contains("E0308 argument mode"), "{error}");
+        let component = build(&compiler, &dir, "primitive-markers", primitive).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let sequence = r#"
+affine struct Payload { value: u64 }
+fn main() -> u64 {
+    let mut values = ChunkSeq::new[Payload]();
+    let item = Payload { value: 15 };
+    values.push(sink item);
+    values.push(Payload { value: 25 });
+    let mut copies = ChunkSeq::new[u64]();
+    let number = 40u64;
+    copies.push(number);
+    values.len() +% (copies[?0] ?? 0)
+}
+"#;
+        let missing = sequence.replace("values.push(sink item)", "values.push(item)");
+        let error = build(&compiler, &dir, "push-missing", &missing).unwrap_err();
+        assert!(
+            error.contains("E0314 move from a non-copy place needs sink"),
+            "{error}"
+        );
+        let component = build(&compiler, &dir, "sequence-markers", sequence).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let effect = r#"
+affine struct Payload { value: u64 }
+linear effect Publish {
+    fn send(sink payload: Payload) -> u64;
+}
+fn main() -> u64 {
+    handle Publish in {
+        let payload = Payload { value: 42 };
+        Publish::send(sink payload)
+    } with {
+        send(payload, resume) => resume(payload.value),
+    }
+}
+"#;
+        let labeled = effect
+            .replace("handle Publish in", "handle publisher: Publish in")
+            .replace("Publish::send", "publisher.send");
+        for (label, source) in [("effect", effect), ("labeled-effect", labeled.as_str())] {
+            let missing = source.replace("send(sink payload)", "send(payload)");
+            let error = build(&compiler, &dir, &format!("{label}-missing"), &missing).unwrap_err();
+            assert!(
+                error.contains("E0314 move from a non-copy place needs sink"),
+                "{error}"
+            );
+            let component = build(&compiler, &dir, label, source).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42
+            );
+        }
     });
 }
 
@@ -1141,6 +1220,47 @@ fn main() -> u64 {
         let error =
             build(&compiler, &dir, "overlapping-fixed-array-element", &invalid).unwrap_err();
         assert!(error.contains("E0301"), "{error}");
+
+        let dynamic = r#"
+copy struct Board { data: [u64; 2] }
+const START: Board = Board { data: [40, 11] };
+fn index(inout visits: u64) -> u64 {
+    visits = visits +% 1;
+    0
+}
+fn aborting(inout value: u64) eff [Fail[RuntimeError]] {
+    value = value +% 1;
+    Fail::raise(RuntimeError::IndexOutOfBounds)
+}
+fn main() -> u64 {
+    let mut local = START;
+    let mut visits = 0u64;
+    handle Fail[RuntimeError] in {
+        aborting(inout local.data[index(inout visits)]);
+    } with {
+        raise(_) => (),
+    };
+    if START.data[0] == 40 && local.data[1] == 11 { local.data[0] +% visits } else { 0 }
+}
+"#;
+        for (name, source, expected) in [
+            ("dynamic-index-writeback", dynamic.to_owned(), 42),
+            (
+                "dynamic-index-bounds",
+                dynamic.replace(
+                    "    0
+}", "    2
+}",
+                ),
+                41,
+            ),
+        ] {
+            let component = build(&compiler, &dir, name, &source).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                expected
+            );
+        }
     });
 }
 
@@ -1842,6 +1962,75 @@ fn main() -> u64 {
         ]
         .concat();
         assert!(core.windows(words.len()).any(|bytes| bytes == words));
+        let enums = r#"
+copy enum Reading { Missing, Sample(u128, f32) }
+const READING: Reading = Reading::Sample(340282366920938463463374607431768211455, -1.5);
+const MISSING: Reading = Reading::Missing;
+const OPT: Option[u64] = Option::Some(42);
+fn main() -> u64 {
+    match (READING, MISSING, OPT) {
+        (Reading::Sample(n, x), Reading::Missing, Option::Some(value)) =>
+            if n == 340282366920938463463374607431768211455 && x == -1.5f32 { value } else { 0 },
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "static-enum-tables", enums).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let payload = u64::from((-1.5f32).to_bits()).to_le_bytes();
+        assert!(core.windows(payload.len()).any(|bytes| bytes == payload));
+        let scalars = r#"
+const FLAT: f32 = (16_777_216.0 + 1.0) - 16_777_216.0;
+const NEGATIVE_ZERO: f32 = -0.0;
+const NAN: f64 = 0.0 / 0.0;
+const NEGATIVE_NAN: f64 = -NAN;
+const INF: f32 = 1.0 / 0.0;
+const TOTAL: f64 = 40.5 + 1.5;
+const NUMBERS: [f64; 2] = [TOTAL, TOTAL / 2.0];
+const NAME: Str = LABEL;
+const LABEL: Str = "ok";
+const WORDS: [u64; 2] = {
+    let value: u64 = 0x1234_5678_9abc_def0;
+    [value +% 1, ~value]
+};
+const TRUTH: bool = {
+    let x: bool = true;
+    !x || x
+};
+const SIGNED: [i64; 2] = {
+    let value: i64 = 37_014_234_111;
+    [-value, value]
+};
+fn main() -> u64 {
+    if FLAT == 0.0f32 && NEGATIVE_ZERO.to_bits() == 0x8000_0000u32
+        && NAN.to_bits() == 0x7ff8_0000_0000_0000u64
+        && NEGATIVE_NAN.to_bits() == 0xfff8_0000_0000_0000u64 && INF.to_bits() == 0x7f80_0000u32
+        && NUMBERS[0] == 42.0 && NUMBERS[1] == 21.0 && NAME.len() == 2
+        && TRUTH && WORDS[0] +% WORDS[1] == 0 && SIGNED[0] == -37_014_234_111i64 {
+        42
+    } else {
+        0
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "checked-scalar-tables", scalars).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let values = [42.0f64.to_le_bytes(), 21.0f64.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
+        let word = 0x1234_5678_9abc_def0u64;
+        let values = [(word + 1).to_le_bytes(), (!word).to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
+        let word = 37_014_234_111i64;
+        let values = [(-word).to_le_bytes(), word.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
     });
 }
 

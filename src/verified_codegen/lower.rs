@@ -2795,28 +2795,35 @@ struct SlotLifetime {
 /// At each row, record one past the latest source of a backedge targeting
 /// that row or an earlier one. A lexical lifetime intersects a backedge
 /// exactly when this number at its last use exceeds its first row.
-/// Local handlers can introduce implicit backedges, so keep their conservative
-/// allocation. Calls and the shared trap exits do not re-enter this frame.
-fn frame_backedges(rows: &[Lir]) -> Option<Vec<usize>> {
+/// Checked arithmetic and explicit traps can also transfer to local handlers.
+fn frame_backedges(rows: &[Lir]) -> Vec<usize> {
     let mut labels = BTreeMap::new();
     let mut ends = Vec::new();
+    let mut scope = (TrapKind::Overflow.label(), TrapKind::DivisionByZero.label());
     for (index, row) in rows.iter().enumerate() {
+        let mut record = |target: Label| {
+            if let Some(&start) = labels.get(&target) {
+                if ends.is_empty() {
+                    ends.resize(rows.len(), 0);
+                }
+                ends[start] = index + 1;
+            }
+        };
         match *row {
+            Lir::Jump(target) | Lir::BranchZero { target, .. } => record(target),
             Lir::Label(label) => {
                 labels.insert(label, index);
             }
-            Lir::Jump(target) | Lir::BranchZero { target, .. } => {
-                if let Some(&start) = labels.get(&target) {
-                    if ends.is_empty() {
-                        ends.resize(rows.len(), 0);
-                    }
-                    ends[start] = index + 1;
+            Lir::Scope { ovf, div0 } => scope = (ovf, div0),
+            _ => {
+                let (overflow, div_zero) = row.catchable_traps();
+                if overflow && scope.0 >= FIRST_FREE_LABEL {
+                    record(scope.0);
+                }
+                if div_zero && scope.1 >= FIRST_FREE_LABEL {
+                    record(scope.1);
                 }
             }
-            Lir::Scope { ovf, div0 } if ovf >= FIRST_FREE_LABEL || div0 >= FIRST_FREE_LABEL => {
-                return None;
-            }
-            _ => {}
         }
     }
     let mut latest = 0;
@@ -2824,7 +2831,7 @@ fn frame_backedges(rows: &[Lir]) -> Option<Vec<usize>> {
         latest = latest.max(*end);
         *end = latest;
     }
-    Some(ends)
+    ends
 }
 
 fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
@@ -2858,18 +2865,14 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
     let backedges = if has_cross_region_value {
         frame_backedges(rows)
     } else {
-        Some(Vec::new())
+        Vec::new()
     };
-    // Local handlers can re-enter the frame through implicit edges.
     let mut next = 0;
     for life in &mut lives {
         if !life.pinned && life.crosses_region {
             let first = life.first.expect("cross-block definition");
             let last = life.last.expect("cross-block use");
-            match &backedges {
-                None => life.pinned = true,
-                Some(ends) => life.loop_live = ends.get(last).is_some_and(|&end| end > first),
-            }
+            life.loop_live = backedges.get(last).is_some_and(|&end| end > first);
         }
         if life.pinned {
             life.home = next;
@@ -2911,12 +2914,7 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
                 life.last = None;
             }
         });
-        if !pending.is_empty()
-            && backedges
-                .as_ref()
-                .and_then(|ends| ends.get(index))
-                .is_some_and(|&end| end <= index + 1)
-        {
+        if !pending.is_empty() && backedges.get(index).is_some_and(|&end| end <= index + 1) {
             free_loop.append(&mut pending);
         }
     }
@@ -2926,100 +2924,6 @@ fn compact_frame(rows: &mut [Lir], slots: Slot) -> Slot {
         }
     }
     next
-}
-
-#[cfg(test)]
-mod frame_tests {
-    use super::{FIRST_FREE_LABEL, Lir, TrapKind, compact_frame};
-
-    #[test]
-    fn reuses_forward_intervals_without_reusing_values_across_backedges() {
-        let entry = FIRST_FREE_LABEL;
-        let first_use = entry + 1;
-        let second_use = first_use + 1;
-        let rows = [
-            Lir::Label(entry),
-            Lir::Const { dst: 0, word: 11 },
-            Lir::Jump(first_use),
-            Lir::Label(first_use),
-            Lir::StoreIn { src: 0, index: 0 },
-            Lir::Const { dst: 1, word: 22 },
-            Lir::Jump(second_use),
-            Lir::Label(second_use),
-            Lir::StoreIn { src: 1, index: 1 },
-            Lir::Return,
-        ];
-        let mut forward = rows.clone();
-        assert_eq!(compact_frame(&mut forward, 2), 1);
-        assert_eq!(forward[8], Lir::StoreIn { src: 0, index: 1 });
-
-        let mut loop_rows = rows.clone();
-        loop_rows[9] = Lir::Jump(first_use);
-        assert_eq!(compact_frame(&mut loop_rows, 2), 2);
-
-        let mut handler_rows = rows;
-        handler_rows[2] = Lir::Scope {
-            ovf: first_use,
-            div0: TrapKind::DivisionByZero.label(),
-        };
-        assert_eq!(compact_frame(&mut handler_rows, 2), 2);
-    }
-
-    #[test]
-    fn sequential_loops_share_a_carried_condition() {
-        let first = FIRST_FREE_LABEL;
-        let second = first + 1;
-        let mut rows = [
-            Lir::Const { dst: 0, word: 1 },
-            Lir::Label(first),
-            Lir::BranchZero {
-                cond: 0,
-                target: first,
-            },
-            Lir::Const { dst: 1, word: 2 },
-            Lir::Label(second),
-            Lir::BranchZero {
-                cond: 1,
-                target: second,
-            },
-            Lir::Return,
-        ];
-        assert_eq!(compact_frame(&mut rows, 2), 1);
-        assert_eq!(
-            rows[5],
-            Lir::BranchZero {
-                cond: 0,
-                target: second
-            }
-        );
-    }
-
-    #[test]
-    fn shares_disjoint_cross_block_lifetimes_around_a_loop() {
-        let before = FIRST_FREE_LABEL;
-        let loop_head = before + 1;
-        let after = loop_head + 1;
-        let mut rows = [
-            Lir::Const { dst: 0, word: 11 },
-            Lir::Jump(before),
-            Lir::Label(before),
-            Lir::StoreIn { src: 0, index: 0 },
-            Lir::Const { dst: 1, word: 1 },
-            Lir::Label(loop_head),
-            Lir::BranchZero {
-                cond: 1,
-                target: loop_head,
-            },
-            Lir::Const { dst: 2, word: 22 },
-            Lir::Jump(after),
-            Lir::Label(after),
-            Lir::StoreIn { src: 2, index: 1 },
-            Lir::Return,
-        ];
-        assert_eq!(compact_frame(&mut rows, 3), 2);
-        assert_eq!(rows[3], Lir::StoreIn { src: 0, index: 0 });
-        assert_eq!(rows[10], Lir::StoreIn { src: 0, index: 1 });
-    }
 }
 
 /// Lower one planned function to slot IR.
@@ -3109,4 +3013,101 @@ fn lower_function(
         open_regions: vec![],
     }
     .function()
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{FIRST_FREE_LABEL, Lir, TrapKind, compact_frame};
+
+    #[test]
+    fn reuses_forward_intervals_without_reusing_values_across_backedges() {
+        let entry = FIRST_FREE_LABEL;
+        let first_use = entry + 1;
+        let second_use = first_use + 1;
+        let rows = [
+            Lir::Label(entry),
+            Lir::Const { dst: 0, word: 11 },
+            Lir::Jump(first_use),
+            Lir::Label(first_use),
+            Lir::StoreIn { src: 0, index: 0 },
+            Lir::Const { dst: 1, word: 22 },
+            Lir::Jump(second_use),
+            Lir::Label(second_use),
+            Lir::StoreIn { src: 1, index: 1 },
+            Lir::Return,
+        ];
+        let mut forward = rows.clone();
+        assert_eq!(compact_frame(&mut forward, 2), 1);
+        assert_eq!(forward[8], Lir::StoreIn { src: 0, index: 1 });
+
+        let mut loop_rows = rows.clone();
+        loop_rows[9] = Lir::Jump(first_use);
+        assert_eq!(compact_frame(&mut loop_rows, 2), 2);
+
+        let mut handler_rows = rows;
+        handler_rows[2] = Lir::Scope {
+            ovf: first_use,
+            div0: TrapKind::DivisionByZero.label(),
+        };
+        let mut forward_handler = handler_rows.clone();
+        assert_eq!(compact_frame(&mut forward_handler, 2), 1);
+        handler_rows[9] = Lir::Trap(TrapKind::Overflow);
+        assert_eq!(compact_frame(&mut handler_rows, 2), 2);
+    }
+
+    #[test]
+    fn sequential_loops_share_a_carried_condition() {
+        let first = FIRST_FREE_LABEL;
+        let second = first + 1;
+        let mut rows = [
+            Lir::Const { dst: 0, word: 1 },
+            Lir::Label(first),
+            Lir::BranchZero {
+                cond: 0,
+                target: first,
+            },
+            Lir::Const { dst: 1, word: 2 },
+            Lir::Label(second),
+            Lir::BranchZero {
+                cond: 1,
+                target: second,
+            },
+            Lir::Return,
+        ];
+        assert_eq!(compact_frame(&mut rows, 2), 1);
+        assert_eq!(
+            rows[5],
+            Lir::BranchZero {
+                cond: 0,
+                target: second
+            }
+        );
+    }
+
+    #[test]
+    fn shares_disjoint_cross_block_lifetimes_around_a_loop() {
+        let before = FIRST_FREE_LABEL;
+        let loop_head = before + 1;
+        let after = loop_head + 1;
+        let mut rows = [
+            Lir::Const { dst: 0, word: 11 },
+            Lir::Jump(before),
+            Lir::Label(before),
+            Lir::StoreIn { src: 0, index: 0 },
+            Lir::Const { dst: 1, word: 1 },
+            Lir::Label(loop_head),
+            Lir::BranchZero {
+                cond: 1,
+                target: loop_head,
+            },
+            Lir::Const { dst: 2, word: 22 },
+            Lir::Jump(after),
+            Lir::Label(after),
+            Lir::StoreIn { src: 2, index: 1 },
+            Lir::Return,
+        ];
+        assert_eq!(compact_frame(&mut rows, 3), 2);
+        assert_eq!(rows[3], Lir::StoreIn { src: 0, index: 0 });
+        assert_eq!(rows[10], Lir::StoreIn { src: 0, index: 1 });
+    }
 }
