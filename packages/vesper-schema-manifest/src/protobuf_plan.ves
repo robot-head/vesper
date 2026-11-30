@@ -2,6 +2,7 @@ use self::plan::{Plan, read_plan};
 use self::prepared_inputs::{PreparedInputs};
 use self::paths::{source_under_mount};
 use self::tree::{Entry, source_tree_digest};
+use self::tree_proof::{Level, verify_file};
 use self::keys::{source_blob_digest};
 use @vesper-codegen/core::proto_message::{parse_message};
 use @vesper-codegen/core::proto_plugin::{compile_explicit_presence, CompileLimits, CompileOutput};
@@ -141,6 +142,127 @@ pub fn verify_direct_source(
     false
 }
 
+// Verify nested schema paths against the corresponding prepared mount root.
+// `levels` supplies each complete canonical directory in root-to-leaf order.
+pub fn verify_nested_source(
+    in plan: Plan,
+    step_index: u64,
+    in prepared: PreparedInputs,
+    in schema: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    in levels: Slice[Level],
+    max_depth: u64,
+    max_schema_bytes: u64,
+    max_tree_bytes: u64,
+    max_tree_work: u64
+) -> bool {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return false
+    };
+    if step.sources_start > step.sources_end
+        || step.sources_end > plan.sources.len()
+        || wrapping_sub(step.sources_end, step.sources_start) != 1
+        || step.mounts_start > step.mounts_end
+        || step.mounts_end > plan.mounts.len()
+    {
+        return false;
+    }
+    let source = match plan.sources.try_get(step.sources_start) {
+        Option::Some(value) => value,
+        Option::None => return false
+    };
+    if source.start > source.end || source.end > plan.text.len() {
+        return false;
+    }
+    let mut selected: Option[u64] = Option::None;
+    let mut relative_start: u64 = 0;
+    for index in step.mounts_start..step.mounts_end {
+        let mount = match plan.mounts.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false
+        };
+        if mount.guest.start > mount.guest.end || mount.guest.end > plan.text.len() {
+            return false;
+        }
+        if source_under_mount(
+            in plan.text[source.start..source.end],
+            in plan.text[mount.guest.start..mount.guest.end]
+        ) {
+            if selected != Option::None {
+                return false;
+            }
+            selected = Option::Some(wrapping_sub(index, step.mounts_start));
+            relative_start = wrapping_add(
+                source.start,
+                wrapping_add(wrapping_sub(mount.guest.end, mount.guest.start), 1)
+            );
+        }
+    }
+    let index = match selected {
+        Option::Some(value) => value,
+        Option::None => return false
+    };
+    if relative_start >= source.end
+        || index > wrapping_sub(MAX_U64, PREPARED_PREFIX_BYTES) / OBJECT_ID_BYTES
+    {
+        return false;
+    }
+    let id_start = wrapping_add(PREPARED_PREFIX_BYTES, wrapping_mul(index, OBJECT_ID_BYTES));
+    let id_end = wrapping_add(id_start, OBJECT_ID_BYTES);
+    if id_end < id_start || id_end > prepared.ids.len() {
+        return false;
+    }
+    verify_file(
+        in plan.text[relative_start..source.end],
+        in schema,
+        in prepared.ids[id_start..id_end],
+        in names,
+        in entries,
+        in digests,
+        in levels,
+        max_depth,
+        max_schema_bytes,
+        max_tree_bytes,
+        max_tree_work
+    )
+}
+
+pub fn compile_one_with_path_proof(
+    in plan: Plan,
+    step_index: u64,
+    in prepared: PreparedInputs,
+    in schema: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[Entry],
+    in digests: Slice[u8],
+    in levels: Slice[Level],
+    limits: CompileLimits,
+    max_depth: u64,
+    max_tree_bytes: u64,
+    max_tree_work: u64
+) -> Result[CompileOutput, PlanCompileError] {
+    if !verify_nested_source(
+        in plan,
+        step_index,
+        in prepared,
+        in schema,
+        in names,
+        in entries,
+        in digests,
+        in levels,
+        max_depth,
+        limits.max_schema_bytes,
+        max_tree_bytes,
+        max_tree_work
+    ) {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    compile_one(in plan, step_index, in schema, limits)
+}
+
 pub fn compile_one_verified(
     in plan: Plan,
     step_index: u64,
@@ -276,7 +398,9 @@ test {
         ids.push(TREE_KIND);
         ids.extend(in root.as_slice());
         let prepared = PreparedInputs { ids: ids, invocation: ChunkSeq::new[u8]() };
-        if !verify_direct_source(
+        let mut levels = ChunkSeq::new[Level]();
+        levels.push(Level { entries_start: 0, entries_end: 1 });
+        if !verify_nested_source(
             in plan,
             0,
             in prepared,
@@ -284,6 +408,8 @@ test {
             in name.as_bytes(),
             in entries.as_slice(),
             in blob.as_slice(),
+            in levels.as_slice(),
+            1,
             128,
             256,
             1
