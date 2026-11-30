@@ -32,7 +32,7 @@ use self::machine::{
     LIR_CONST, LIR_ENTER, LIR_FARITH, LIR_FCOMPARE, LIR_FNEG, LIR_JUMP, LIR_LABEL, LIR_LOAD_IN,
     LIR_LOAD_OUT, LIR_LOAD_PTR, LIR_MOVE, LIR_NEG, LIR_NOT, LIR_RETURN, LIR_SCOPE, LIR_STORE_IN,
     LIR_STORE_OUT, LIR_STORE_PTR, LIR_TRAP, LIR_WRAPPING, L_IN, L_OUT, L_SLOT, Lir, Lowered, T_DIV0,
-    T_OVERFLOW, put_decimal
+    T_OVERFLOW, catchable_traps, put_decimal
 };
 
 // No kind (a location without a fact).
@@ -73,7 +73,7 @@ fn seq_eq(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
 fn set_seq(inout s: ChunkSeq[ChunkSeq[u64]], i: u64, sink v: ChunkSeq[u64]) {
     match s.try_get_mut(i) {
         Option::Some(slot) => {
-            let _old = replace(inout slot, v);
+            let _old = replace(inout slot, sink v);
         }
         Option::None => {}
     }
@@ -601,24 +601,19 @@ fn caught_targets(in p: Prog, inout c1: ChunkSeq[u64], inout c2: ChunkSeq[u64]) 
     let mut s_div0 = div0_exit;
     for i in 0..p.rows.len() {
         let r = row_at(in p, i);
-        let ovf = if s_ovf != ovf_exit { s_ovf } else { MISSING };
-        let div0 = if s_div0 != div0_exit { s_div0 } else { MISSING };
-        let mut a = MISSING;
-        let mut b = MISSING;
-        if r.tag == LIR_ARITH {
-            if ovf != MISSING {
-                a = ovf;
-                b = div0;
-            } else {
-                a = div0;
-            }
-        } else if r.tag == LIR_NEG || (r.tag == LIR_TRAP && r.op == T_OVERFLOW) {
-            a = ovf;
-        } else if r.tag == LIR_TRAP && r.op == T_DIV0 {
-            a = div0;
-        }
-        c1.push(a);
-        c2.push(b);
+        let (may_overflow, may_divide_by_zero) = catchable_traps(r);
+        let ovf = if may_overflow && s_ovf != ovf_exit {
+            s_ovf
+        } else {
+            MISSING
+        };
+        let div0 = if may_divide_by_zero && s_div0 != div0_exit {
+            s_div0
+        } else {
+            MISSING
+        };
+        c1.push(if ovf != MISSING { ovf } else { div0 });
+        c2.push(if ovf != MISSING { div0 } else { MISSING });
         if r.tag == LIR_SCOPE {
             s_ovf = r.f1;
             s_div0 = r.f2;
@@ -1593,8 +1588,8 @@ fn join_into(inout s: Summ, i: u64, in nf: ChunkSeq[u64], in no: ChunkSeq[u64]) 
     if same_f && same_o {
         return false;
     }
-    set_seq(inout s.f, i, jf);
-    set_seq(inout s.o, i, jo);
+    set_seq(inout s.f, i, sink jf);
+    set_seq(inout s.o, i, sink jo);
     true
 }
 
@@ -1749,7 +1744,7 @@ fn live_locations(
                 Option::None => true,
             };
             if !same {
-                set_seq(inout mine, pc, after);
+                set_seq(inout mine, pc, sink after);
                 changed = true;
             }
         }
@@ -1761,7 +1756,7 @@ fn live_locations(
         match mine.try_get_mut(pc) {
             Option::Some(slot) => {
                 let l = replace(inout slot, ChunkSeq::new[u64]());
-                live.push(l);
+                live.push(sink l);
             }
             Option::None => live.push(ChunkSeq::new[u64]()),
         }
@@ -2381,7 +2376,12 @@ fn put_cert(inout r#out: ChunkSeq[u8], in c: Cert) {
             r#out.push(10);
         }
         puts(inout r#out, "post:");
-        put_facts(inout r#out, in c.post, at(in c.post_at, f), at(in c.post_at, wrapping_add(f, 1)));
+        put_facts(
+            inout r#out,
+            in c.post,
+            at(in c.post_at, f),
+            at(in c.post_at, wrapping_add(f, 1))
+        );
         r#out.push(10);
         puts(inout r#out, "signed:");
         let mut i = at(in c.signed_at, f);

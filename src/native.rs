@@ -47,6 +47,8 @@ mod float_math;
 /// Lane 27: bare-metal RISC-V and AArch64 images with no runtime.
 #[path = "native_freestanding.rs"]
 pub mod freestanding;
+#[path = "native_function_cache.rs"]
+mod function_cache;
 /// Experimental machine-code swap downstream of CLIF construction.
 #[path = "native_machine.rs"]
 pub mod machine;

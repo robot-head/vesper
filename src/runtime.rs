@@ -1266,19 +1266,7 @@ impl<'a> Runtime<'a> {
                 let value = get(value)?;
                 return self.exit_to(&state.function, &owner, value);
             }
-            Op::Constant(l) => match l {
-                // A 128-bit constant takes the kind of its type, so `i128`
-                // and `u128` literals keep their signedness.
-                Literal::Int(n) => match crate::numeric::IntegerKind::from_type(&instruction.ty) {
-                    Some(kind) if kind.wide() => integer_value(kind, n),
-                    _ => int_literal_value(n),
-                },
-                Literal::WideInt(n) => wide_value(crate::numeric::IntegerKind::U128, n),
-                Literal::Float(n) => Value::Float(n),
-                Literal::Bool(b) => Value::Bool(b),
-                Literal::String(s) => Value::String(s),
-                Literal::ByteString(bytes) => seq::byte_string(&bytes),
-            },
+            Op::Constant(l) => literal_value(l, &instruction.ty),
             Op::Unit => Value::Tuple(vec![]),
             Op::Read { root, path, .. } => {
                 if path.is_empty()
@@ -1615,7 +1603,18 @@ impl<'a> Runtime<'a> {
                     self.call_site = Some((instruction.span.start, instruction.span.end));
                     Value::Function(callee)
                 } else if let Some(constant) = crate::arrays::table_function(&callee) {
-                    // A constant table read (§2.2): the constant's function.
+                    let table = self
+                        .world
+                        .constant_tables
+                        .get(&constant)
+                        .ok_or("unknown constant table")?;
+                    if table.copy {
+                        let value =
+                            crate::layout::decode_constant(self.world, &table.ty, &table.bytes)?;
+                        state.values.insert(instruction.dest, value);
+                        return Ok(Control::Ir(Box::new(state)));
+                    }
+                    // Construct owned values with the normal resource accounting.
                     self.call_site = Some((instruction.span.start, instruction.span.end));
                     Value::Function(constant)
                 } else if let Some(op) = crate::numeric::float::math_intrinsic(&callee) {
@@ -3760,6 +3759,58 @@ fn coerce_value(v: Value, t: &Type) -> Value {
     match value_kind(&v) {
         Some((_, n)) => integer_value(kind, kind.wrap(n)),
         None => v,
+    }
+}
+
+fn literal_value(literal: Literal, ty: &Type) -> Value {
+    match literal {
+        // A 128-bit constant takes the kind of its type, so i128 and
+        // u128 literals keep their signedness.
+        Literal::Int(n) => match crate::numeric::IntegerKind::from_type(ty) {
+            Some(kind) if kind.wide() => integer_value(kind, n),
+            _ => int_literal_value(n),
+        },
+        Literal::WideInt(n) => wide_value(crate::numeric::IntegerKind::U128, n),
+        Literal::Float(n) => Value::Float(n),
+        Literal::Bool(b) => Value::Bool(b),
+        Literal::String(s) => Value::String(s),
+        Literal::ByteString(bytes) => seq::byte_string(&bytes),
+    }
+}
+
+/// Fold a checked scalar operation using the evaluator's width and
+/// rounding rules. Arithmetic produces a canonical NaN when permitted.
+pub(crate) fn constant_operation(
+    op: &str,
+    left: (Literal, &Type),
+    right: Option<(Literal, &Type)>,
+) -> Option<Literal> {
+    let (literal, ty) = left;
+    let left = coerce_value(literal_value(literal, ty), ty);
+    let mode = FloatMode {
+        flush: false,
+        canonical: true,
+    };
+    let result = match right {
+        Some((literal, ty)) => {
+            let right = coerce_value(literal_value(literal, ty), ty);
+            binary_at(mode, op, left, right)
+        }
+        None => unary_at(mode, op, left),
+    }
+    .ok()?;
+    match result {
+        Value::Int(n) | Value::SInt(n, _) => Some(Literal::Int(n.into())),
+        Value::UInt(n, _) => Some(Literal::Int(n.into())),
+        Value::Wide { pattern, signed } => Some(if signed {
+            Literal::Int(pattern as i128)
+        } else {
+            Literal::int(pattern)
+        }),
+        Value::Float(n) => Some(Literal::Float(n)),
+        Value::Float32(n) => Some(Literal::Float(n.into())),
+        Value::Bool(b) => Some(Literal::Bool(b)),
+        _ => None,
     }
 }
 
