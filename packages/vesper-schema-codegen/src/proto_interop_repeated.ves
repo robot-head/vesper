@@ -1,0 +1,141 @@
+use self::{valid_proto_field_number};
+use self::proto_interop::{scan, read_varint};
+
+const WIRE_VARINT: u64 = 0;
+const WIRE_LENGTH: u64 = 2;
+
+// Decode a single repeated uint64 field, accepting both unpacked occurrences
+// and any number of packed segments in their original order. Unknown fields
+// and incompatible wire types are returned unchanged for forwarding.
+pub struct RepeatedU64 {
+    pub values: ChunkSeq[u64],
+    pub unknown: ChunkSeq[u8],
+}
+
+pub fn decode_u64(
+    in bytes: Slice[u8],
+    number: u64,
+    max_bytes: u64,
+    max_fields: u64,
+    max_values: u64,
+    max_unknown_bytes: u64
+) -> Option[RepeatedU64] {
+    if !valid_proto_field_number(number) {
+        return Option::None;
+    }
+    let mut descriptor = ChunkSeq::new[u64]();
+    descriptor.push(number);
+    let fields = match scan(in bytes, in descriptor.as_slice(), max_bytes, max_fields, 1) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut values = ChunkSeq::new[u64]();
+    let mut unknown = ChunkSeq::new[u8]();
+    for field in fields.as_slice() {
+        if field.known && (field.wire_type == WIRE_VARINT || field.wire_type == WIRE_LENGTH) {
+            let key = match read_varint(in bytes, field.start) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if field.wire_type == WIRE_VARINT {
+                if values.len() >= max_values {
+                    return Option::None;
+                }
+                let value = match read_varint(in bytes, key.next) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                if value.next != field.end {
+                    return Option::None;
+                }
+                values.push(value.value);
+            } else {
+                let length = match read_varint(in bytes, key.next) {
+                    Option::Some(value) => value,
+                    Option::None => return Option::None,
+                };
+                let mut pos = length.next;
+                if pos > field.end || length.value != wrapping_sub(field.end, pos) {
+                    return Option::None;
+                }
+                loop {
+                    if pos == field.end {
+                        break;
+                    }
+                    if pos > field.end || values.len() >= max_values {
+                        return Option::None;
+                    }
+                    let value = match read_varint(in bytes, pos) {
+                        Option::Some(value) => value,
+                        Option::None => return Option::None,
+                    };
+                    if value.next > field.end {
+                        return Option::None;
+                    }
+                    values.push(value.value);
+                    pos = value.next;
+                }
+            }
+        } else {
+            let size = wrapping_sub(field.end, field.start);
+            if unknown.len() > max_unknown_bytes
+                || size > wrapping_sub(max_unknown_bytes, unknown.len())
+            {
+                return Option::None;
+            }
+            unknown.extend(in bytes[field.start..field.end]);
+        }
+    }
+    Option::Some(RepeatedU64 { values: values, unknown: unknown })
+}
+
+test {
+    fn test_mixed_unpacked_and_packed_segments() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        input.push(8);
+        input
+            .push(1); // unpacked field 1
+        input.push(10);
+        input.push(3);
+        input.push(130);
+        input.push(0);
+        input
+            .push(3); // packed 2, 3
+        input.push(16);
+        input
+            .push(7); // unknown field 2
+        input.push(10);
+        input
+            .push(0); // empty packed segment
+        input.push(8);
+        input.push(4);
+        let result = match decode_u64(in input.as_slice(), 1, 32, 5, 4, 2) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        result.values.try_get(0) == Option::Some(1)
+            && result.values.try_get(1) == Option::Some(2)
+            && result.values.try_get(2) == Option::Some(3)
+            && result.values.try_get(3) == Option::Some(4)
+            && result.unknown.try_get(0) == Option::Some(16)
+            && result.unknown.try_get(1) == Option::Some(7)
+    }
+
+    fn test_rejects_packed_overrun_and_value_limit() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        input.push(10);
+        input.push(1);
+        input.push(128);
+        input.push(8);
+        input.push(1);
+        if decode_u64(in input.as_slice(), 1, 8, 2, 4, 0) != Option::None {
+            return false;
+        }
+        input.clear();
+        input.push(10);
+        input.push(2);
+        input.push(1);
+        input.push(2);
+        decode_u64(in input.as_slice(), 1, 4, 1, 1, 0) == Option::None
+    }
+}
