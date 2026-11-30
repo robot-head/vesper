@@ -13,6 +13,9 @@ const MIN_ITEMS_KEY: Str = "minItems";
 const MAX_ITEMS_KEY: Str = "maxItems";
 const MINIMUM_KEY: Str = "minimum";
 const MAXIMUM_KEY: Str = "maximum";
+const EXCLUSIVE_MINIMUM_KEY: Str = "exclusiveMinimum";
+const EXCLUSIVE_MAXIMUM_KEY: Str = "exclusiveMaximum";
+const MULTIPLE_OF_KEY: Str = "multipleOf";
 const SINGLE_MEMBER_OBJECT_TOKENS: u64 = 3;
 const TRUE_LITERAL: Str = "true";
 const FALSE_LITERAL: Str = "false";
@@ -36,7 +39,7 @@ pub copy struct ArrayBounds {
 
 copy enum ArrayItem {
     Boolean,
-    Integer(IntegerBounds),
+    Integer(IntegerBounds, i64),
 }
 
 pub copy struct IntegerBounds {
@@ -99,14 +102,17 @@ fn scalar_items(
         return Option::None;
     }
     match integer_items(in doc, in input, index) {
-        Option::Some(value) => Option::Some(ArrayItem::Integer(value)),
+        Option::Some((bounds, divisor)) => Option::Some(ArrayItem::Integer(bounds, divisor)),
         Option::None => Option::None,
     }
 }
 
-fn integer_items(in doc: Doc, in input: Slice[u8], index: u64) -> Option[IntegerBounds] {
+fn integer_items(in doc: Doc, in input: Slice[u8], index: u64) -> Option[(IntegerBounds, i64)] {
     let mut minimum: Option[i64] = Option::None;
     let mut maximum: Option[i64] = Option::None;
+    let mut exclusive_minimum: Option[i64] = Option::None;
+    let mut exclusive_maximum: Option[i64] = Option::None;
+    let mut multiple_of: Option[i64] = Option::None;
     let mut member = wrapping_add(index, 1);
     while member < tok(in doc.tokens, index).next {
         let key = match decoded_string(in doc, in input, member) {
@@ -123,20 +129,90 @@ fn integer_items(in doc: Doc, in input: Slice[u8], index: u64) -> Option[Integer
                 minimum = Option::Some(bound);
             } else if key.as_slice().eq(in MAXIMUM_KEY.as_bytes()) && maximum == Option::None {
                 maximum = Option::Some(bound);
+            } else if key.as_slice().eq(in EXCLUSIVE_MINIMUM_KEY.as_bytes())
+                && exclusive_minimum == Option::None
+                && bound < I64_MAX
+            {
+                exclusive_minimum = Option::Some(wrapping_add(bound, 1));
+            } else if key.as_slice().eq(in EXCLUSIVE_MAXIMUM_KEY.as_bytes())
+                && exclusive_maximum == Option::None
+                && bound > I64_MIN
+            {
+                exclusive_maximum = Option::Some(wrapping_sub(bound, 1));
+            } else if key.as_slice().eq(in MULTIPLE_OF_KEY.as_bytes())
+                && multiple_of == Option::None
+                && bound > 0
+            {
+                multiple_of = Option::Some(bound);
             } else {
                 return Option::None;
             }
         }
         member = tok(in doc.tokens, value).next;
     }
-    let bounds = IntegerBounds {
+    let mut bounds = IntegerBounds {
         minimum: minimum.unwrap_or(I64_MIN),
         maximum: maximum.unwrap_or(I64_MAX),
     };
+    if let Option::Some(value) = exclusive_minimum {
+        if value > bounds.minimum {
+            bounds.minimum = value;
+        }
+    }
+    if let Option::Some(value) = exclusive_maximum {
+        if value < bounds.maximum {
+            bounds.maximum = value;
+        }
+    }
+    let divisor = multiple_of.unwrap_or(1);
+    match align_integer_bounds(bounds, divisor) {
+        Option::Some(value) => Option::Some((value, divisor)),
+        Option::None => Option::None,
+    }
+}
+
+fn integer_remainder(value: i64, divisor: i64) -> Option[i64] {
+    handle Fail[RuntimeError] in {
+        Option::Some(value % divisor)
+    } with {
+        return result => result,
+        raise(_error, _continuation) => Option::None,
+    }
+}
+
+// Tighten the interval to its first and last allowed multiples. The longest
+// signed decimal spelling is attained at one of those endpoints.
+fn align_integer_bounds(bounds: IntegerBounds, divisor: i64) -> Option[IntegerBounds] {
     if bounds.minimum > bounds.maximum {
         return Option::None;
     }
-    Option::Some(bounds)
+    if divisor == 1 {
+        return Option::Some(bounds);
+    }
+    let lower = match integer_remainder(bounds.minimum, divisor) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let upper = match integer_remainder(bounds.maximum, divisor) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let increment = if lower > 0 {
+        wrapping_sub(divisor, lower)
+    } else {
+        wrapping_sub(0, lower)
+    };
+    let decrement = if upper < 0 {
+        wrapping_add(divisor, upper)
+    } else {
+        upper
+    };
+    let minimum = wrapping_add(bounds.minimum, increment);
+    let maximum = wrapping_sub(bounds.maximum, decrement);
+    if minimum < bounds.minimum || maximum > bounds.maximum || minimum > maximum {
+        return Option::None;
+    }
+    Option::Some(IntegerBounds { minimum, maximum })
 }
 
 fn string_value_is(in doc: Doc, in input: Slice[u8], index: u64, in expected: Slice[u8]) -> bool {
@@ -354,9 +430,20 @@ pub fn decode_bounded_integer_array(
     bounds: ArrayBounds,
     items: IntegerBounds
 ) -> Option[ChunkSeq[i64]] {
+    decode_multiple_integer_array(in input, budget, bounds, items, 1)
+}
+
+pub fn decode_multiple_integer_array(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    bounds: ArrayBounds,
+    items: IntegerBounds,
+    divisor: i64
+) -> Option[ChunkSeq[i64]] {
     let mut doc = doc_new();
     if bounds.minimum > bounds.maximum
         || items.minimum > items.maximum
+        || divisor <= 0
         || !parse_array_input(inout doc, in input, budget)
     {
         return Option::None;
@@ -372,8 +459,12 @@ pub fn decode_bounded_integer_array(
             return Option::None;
         }
         match integer_item(in doc, in input, index) {
-            Option::Some(value) if value >= items.minimum && value <= items.maximum =>
-                values.push(value),
+            Option::Some(value) => {
+                if !allowed_integer(value, items, divisor) {
+                    return Option::None;
+                }
+                values.push(value);
+            },
             _ => return Option::None,
         }
         index = tok(in doc.tokens, index).next;
@@ -398,9 +489,20 @@ pub fn encode_bounded_integer_array(
     items: IntegerBounds,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
+    encode_multiple_integer_array(in values, bounds, items, 1, max_output_bytes)
+}
+
+pub fn encode_multiple_integer_array(
+    in values: Slice[i64],
+    bounds: ArrayBounds,
+    items: IntegerBounds,
+    divisor: i64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
     if values.len() < bounds.minimum
         || values.len() > bounds.maximum
         || items.minimum > items.maximum
+        || divisor <= 0
         || max_output_bytes < BRACKET_BYTES
     {
         return Option::None;
@@ -411,7 +513,7 @@ pub fn encode_bounded_integer_array(
     let mut separator: u64 = 0;
     for value in values {
         let bytes = wrapping_add(signed_decimal_bytes(value), separator);
-        if bytes > remaining || value < items.minimum || value > items.maximum {
+        if bytes > remaining || !allowed_integer(value, items, divisor) {
             return Option::None;
         }
         remaining = wrapping_sub(remaining, bytes);
@@ -423,6 +525,12 @@ pub fn encode_bounded_integer_array(
     }
     output.push(CLOSE_BRACKET);
     Option::Some(output)
+}
+
+fn allowed_integer(value: i64, bounds: IntegerBounds, divisor: i64) -> bool {
+    value >= bounds.minimum
+        && value <= bounds.maximum
+        && (divisor == 1 || integer_remainder(value, divisor) == Option::Some(0))
 }
 
 // Emit a typed codec and maximum encoded byte count for a JSON Schema array
@@ -438,7 +546,7 @@ pub fn emit_boolean_array_codec(
     emit_array_codec(in input, schema, in name, budget, max_output_bytes, in BOOLEAN_TYPE)
 }
 
-// Emit a typed codec for i64 items with optional inclusive integer bounds.
+// Emit a typed codec for i64 items with optional bounds and integral multipleOf.
 pub fn emit_integer_array_codec(
     in input: Slice[u8],
     schema: SourceRange,
@@ -474,7 +582,7 @@ fn emit_array_codec(
     };
     let max_item_bytes = match item {
         ArrayItem::Boolean => FALSE_LITERAL.len(),
-        ArrayItem::Integer(items) => {
+        ArrayItem::Integer(items, _) => {
             let lower = signed_decimal_bytes(items.minimum);
             let upper = signed_decimal_bytes(items.maximum);
             if lower > upper { lower } else { upper }
@@ -485,22 +593,29 @@ fn emit_array_codec(
         Option::None => return Option::None,
     };
     let constrained = match item {
-        ArrayItem::Integer(items) if items != full_integer_bounds() => Option::Some(items),
+        ArrayItem::Integer(items, divisor) if items != full_integer_bounds() || divisor != 1 =>
+            Option::Some(items),
         _ => Option::None,
+    };
+    let divisor = match item {
+        ArrayItem::Integer(_, divisor) => divisor,
+        ArrayItem::Boolean => 1,
     };
     let value_type = match item {
         ArrayItem::Boolean => "bool",
-        ArrayItem::Integer(_) => "i64",
+        ArrayItem::Integer(_, _) => "i64",
     };
     let decode = match item {
         ArrayItem::Boolean => "decode_boolean_array",
-        ArrayItem::Integer(_) if constrained != Option::None => "decode_bounded_integer_array",
-        ArrayItem::Integer(_) => "decode_integer_array",
+        ArrayItem::Integer(_, _) if divisor != 1 => "decode_multiple_integer_array",
+        ArrayItem::Integer(_, _) if constrained != Option::None => "decode_bounded_integer_array",
+        ArrayItem::Integer(_, _) => "decode_integer_array",
     };
     let encode = match item {
         ArrayItem::Boolean => "encode_boolean_array",
-        ArrayItem::Integer(_) if constrained != Option::None => "encode_bounded_integer_array",
-        ArrayItem::Integer(_) => "encode_integer_array",
+        ArrayItem::Integer(_, _) if divisor != 1 => "encode_multiple_integer_array",
+        ArrayItem::Integer(_, _) if constrained != Option::None => "encode_bounded_integer_array",
+        ArrayItem::Integer(_, _) => "encode_integer_array",
     };
     let mut output = ChunkSeq::new[u8]();
     output.extend(in "use @vesper-codegen/schema-json::{JsonBudget};\n".as_bytes());
@@ -542,7 +657,7 @@ fn emit_array_codec(
     output.extend(in name);
     output.extend(in "()".as_bytes());
     if constrained != Option::None {
-        append_item_bounds_call(inout output, in name);
+        append_item_bounds_call(inout output, in name, divisor);
     }
     output.extend(in ")\n}\n\npub fn encode_".as_bytes());
     output.extend(in name);
@@ -554,7 +669,7 @@ fn emit_array_codec(
     output.extend(in name);
     output.extend(in "()".as_bytes());
     if constrained != Option::None {
-        append_item_bounds_call(inout output, in name);
+        append_item_bounds_call(inout output, in name, divisor);
     }
     output.extend(in ", max_output_bytes)\n}\n".as_bytes());
     if output.len() > max_output_bytes {
@@ -563,10 +678,14 @@ fn emit_array_codec(
     Option::Some(output)
 }
 
-fn append_item_bounds_call(inout output: ChunkSeq[u8], in name: Slice[u8]) {
+fn append_item_bounds_call(inout output: ChunkSeq[u8], in name: Slice[u8], divisor: i64) {
     output.extend(in ", item_bounds_".as_bytes());
     output.extend(in name);
     output.extend(in "()".as_bytes());
+    if divisor != 1 {
+        output.extend(in ", ".as_bytes());
+        put_signed_decimal(inout output, divisor);
+    }
 }
 
 test {
@@ -768,7 +887,7 @@ test {
             invalid.push(10);
             let valid = decode_bounded_integer_array(in valid.as_slice(), budget(), bounds, items);
             array_schema(in schema.as_slice(), budget(), in INTEGER_TYPE)
-                == Option::Some((bounds, ArrayItem::Integer(items)))
+                == Option::Some((bounds, ArrayItem::Integer(items, 1)))
                 && array_schema(in contradictory.as_slice(), budget(), in INTEGER_TYPE)
                     == Option::None
                 && valid != Option::None
@@ -777,6 +896,75 @@ test {
                 && decode_bounded_integer_array(in too_high.as_slice(), budget(), bounds, items)
                     == Option::None
                 && encode_bounded_integer_array(in invalid.as_slice(), bounds, items, 16)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_integer_array_intersects_exclusive_bounds_and_multiples() -> bool {
+        handle Fail[Error] in {
+            let schema = json_bytes(
+                in json {
+                    "type": "array",
+                    "items": {
+                        "type": "integer",
+                        "exclusiveMinimum": -11,
+                        "minimum": -20,
+                        "exclusiveMaximum": 11,
+                        "maximum": 12,
+                        "multipleOf": 3
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                }
+            );
+            let invalid_divisor = json_bytes(
+                in json {
+                    "type": "array",
+                    "items": {
+                        "type": "integer",
+                        "multipleOf": 0
+                    },
+                    "maxItems": 2
+                }
+            );
+            let good = json_bytes(
+                in json {
+                    [-9, 9]
+                }
+            );
+            let nonmultiple = json_bytes(
+                in json {
+                    [-8, 9]
+                }
+            );
+            let bounds = ArrayBounds { minimum: 2, maximum: 2 };
+            let items = IntegerBounds { minimum: -9, maximum: 9 };
+            let mut invalid = ChunkSeq::new[i64]();
+            invalid.push(-9);
+            invalid.push(8);
+            array_schema(in schema.as_slice(), budget(), in INTEGER_TYPE)
+                == Option::Some((bounds, ArrayItem::Integer(items, 3)))
+                && array_schema(in invalid_divisor.as_slice(), budget(), in INTEGER_TYPE)
+                    == Option::None
+                && decode_multiple_integer_array(in good.as_slice(), budget(), bounds, items, 3)
+                    != Option::None
+                && decode_multiple_integer_array(
+                    in nonmultiple.as_slice(),
+                    budget(),
+                    bounds,
+                    items,
+                    3
+                )
+                    == Option::None
+                && encode_multiple_integer_array(in invalid.as_slice(), bounds, items, 3, 16)
+                    == Option::None
+                && align_integer_bounds(IntegerBounds { minimum: -8, maximum: -4 }, 3)
+                    == Option::Some(IntegerBounds { minimum: -6, maximum: -6 })
+                && align_integer_bounds(IntegerBounds { minimum: 1, maximum: 2 }, 3) == Option::None
+                && align_integer_bounds(IntegerBounds { minimum: I64_MAX, maximum: I64_MAX }, 2)
                     == Option::None
         } with {
             return result => result,
