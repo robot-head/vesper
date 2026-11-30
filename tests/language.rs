@@ -32,6 +32,31 @@ fn rejects(source: &str, code: &str) {
 }
 
 #[test]
+fn resolved_calls_require_mutation_and_move_markers() {
+    let source = r#"
+affine struct Payload { amount: u64 }
+fn take(sink payload: Payload) -> u64 { payload.amount }
+fn increment(inout value: u64) { value = value +% 1; }
+fn take_copy(sink value: u64) -> u64 { value }
+fn main() -> u64 {
+    let mut value = 19u64;
+    increment(inout value);
+    let payload = Payload { amount: 21 };
+    take(sink payload) +% take(Payload { amount: 1 }) +% take_copy(value)
+}
+"#;
+    assert_eq!(run(source), "42");
+    rejects(
+        &source.replace("increment(inout value)", "increment(value)"),
+        "E0314",
+    );
+    rejects(
+        &source.replace("take(sink payload)", "take(payload)"),
+        "E0314",
+    );
+}
+
+#[test]
 fn precedence_and_functions() {
     assert_eq!(
         run(

@@ -1,6 +1,6 @@
 //! Resolved missing passing markers from the ordinary checker.
-use super::{Checker, Place};
-use crate::ast::{Expr, Mode, Pass, Span, Type};
+use super::{Checked, Checker, Place};
+use crate::ast::{Diagnostic, Expr, Mode, Pass, Span, Type};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -41,6 +41,36 @@ pub fn collect<R>(check: impl FnOnce() -> R) -> (R, Vec<MissingMarker>) {
         })
         .collect();
     (result, markers)
+}
+
+const MISSING_ARGUMENT_MODE: &str = "E0314";
+
+pub(super) fn require(check: impl FnOnce() -> Checked) -> Checked {
+    // The migration command checks the legacy spelling while collecting its
+    // candidate edits, then checks the edited source with the same rules.
+    if MARKERS.with(|slot| slot.borrow().is_some()) {
+        return check();
+    }
+    let (mut checked, markers) = collect(check);
+    if checked.diagnostics.is_empty() {
+        checked
+            .diagnostics
+            .extend(markers.into_iter().map(|marker| {
+                let (message, help) = match marker.pass {
+                    Pass::Inout => (
+                        "mutating argument needs `inout`",
+                        "write `inout` before the place",
+                    ),
+                    Pass::Sink => (
+                        "moving a non-copy argument needs `sink`",
+                        "write `sink` before the place",
+                    ),
+                    Pass::In => unreachable!("shared arguments do not need a marker"),
+                };
+                Diagnostic::new(MISSING_ARGUMENT_MODE, message, marker.argument).with_help(help)
+            }));
+    }
+    checked
 }
 
 // Pact lowers a dot receiver into the first argument of a direct call.

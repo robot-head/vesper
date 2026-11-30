@@ -782,6 +782,10 @@ pub struct Checked {
 /// [`crate::pact_frontend`] into ordinary core functions and calls first;
 /// the returned World then contains only the existing core schema.
 pub fn check(module: &Module) -> Checked {
+    call_markers::require(|| check_module(module))
+}
+
+fn check_module(module: &Module) -> Checked {
     if module.symbolic_array_lengths || !module.type_aliases.is_empty() {
         return match crate::type_aliases::expand(module) {
             Ok(expanded) => check(&expanded),
