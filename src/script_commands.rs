@@ -386,21 +386,26 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
             exit_value(result)?
         }
         Tier::Aot => {
-            let cached = cache(&script, &source, tier, |output, cache| {
-                let command = vsys_commands::Command {
-                    command: "build",
-                    format: "",
-                    package: &script.package,
-                    module: &script.package.module,
-                    entry: "main",
-                    output: Some(output.to_owned()),
-                    target: None,
-                    optimize: true,
-                    linker: "cc",
-                    link_search: &[],
-                    json: false,
-                    exclusive: false,
-                };
+            let mut command = vsys_commands::Command {
+                command: "build",
+                format: "",
+                package: &script.package,
+                module: &script.package.module,
+                entry: "main",
+                output: None,
+                target: None,
+                optimize: true,
+                linker: "cc",
+                link_search: &[],
+                json: false,
+                exclusive: false,
+            };
+            let cache = ArtifactCache::open(cache_root()?)?;
+            let prepared =
+                vsys_commands::prepare_script_objects(&command, &checked, &imports, &cache.root)?;
+            let objects = prepared.as_ref().map_or(&[][..], |o| o.paths.as_slice());
+            let cached = cache_artifact(&cache, &script, &source, tier, objects, |output| {
+                command.output = Some(output.to_owned());
                 if let Some(partition) = script.aot_partition(&checked, &imports) {
                     let caller = cache.caller_object(&script.dependency_inputs, &partition)?;
                     let dependencies = match cache.library_objects(&partition, checked.world())? {
@@ -426,16 +431,19 @@ pub(crate) fn execute(argv: &[OsString]) -> Result<Option<i32>, String> {
                         output,
                         &caller,
                         dependencies.iter().map(LibraryObject::payload),
+                        Some(objects),
                     )
                     .map(|_| BuiltArtifact::File)
                 } else {
-                    vsys_commands::build(&command, &checked, &imports).map(|_| BuiltArtifact::File)
+                    vsys_commands::build_with_objects(&command, &checked, &imports, Some(objects))
+                        .map(|_| BuiltArtifact::File)
                 }
             })?;
             launch(&cached, path, &trailing)?
         }
         Tier::Sandbox => {
-            let cached = cache(&script, &source, tier, |_, _| {
+            let cache = ArtifactCache::open(cache_root()?)?;
+            let cached = cache_artifact(&cache, &script, &source, tier, &[], |_| {
                 let artifact = vesper::wasm_backend::compile_script(checked.world(), "main")
                     .map_err(|e| e.to_string())?;
                 Ok(BuiltArtifact::Bytes(artifact.component))
@@ -854,6 +862,64 @@ impl ArtifactCache {
     }
 }
 
+/// A successful ordinary package check, keyed by the compiler and its exact
+/// assembled AST (including visibility, import resolution and source spans).
+pub(crate) struct PackageCheck {
+    cache: ArtifactCache,
+    inputs: DerivationInputs,
+    digest: blake3::Hash,
+}
+
+impl PackageCheck {
+    pub(crate) fn open(
+        module: &vesper::ast::Module,
+        target: Option<&str>,
+        features: Option<&str>,
+    ) -> Option<Self> {
+        const CACHE_DIR: &str = "checks";
+        const BUILDER: &str = "vesper.package.check.v1";
+        // A swap may record differential results or use a different checker.
+        if vesper::swap_input::enabled() || env::var_os("VESPER_HYBRID_SCOPES").is_some() {
+            return None;
+        }
+        let root = vesper::native::code_cache_root()?.join(CACHE_DIR);
+        let cache = ArtifactCache::open(root).ok()?;
+        let mut hasher = blake3::Hasher::new();
+        let mut writer = io::BufWriter::new(&mut hasher);
+        ciborium::into_writer(module, &mut writer).ok()?;
+        writer.into_inner().ok()?;
+        let digest = hasher.finalize();
+        let inputs = DerivationInputs::new(Domain::Artifact, BUILDER, &cache.compiler)
+            .with_target(target.unwrap_or(cache.host))
+            .with_option("features", features.unwrap_or_default())
+            .with_input("module", blob_id(Domain::Source, digest.as_bytes()));
+        Some(Self {
+            cache,
+            inputs,
+            digest,
+        })
+    }
+
+    pub(crate) fn hit(&self) -> bool {
+        self.cache
+            .cas
+            .lookup_derivation(&self.inputs)
+            .ok()
+            .flatten()
+            .and_then(|id| self.cache.cas.read_blob(&id).ok())
+            .is_some_and(|bytes| bytes == self.digest.as_bytes())
+    }
+
+    pub(crate) fn record(self) {
+        let digest = self.digest.as_bytes();
+        if self.cache.input(digest).is_ok()
+            && let Ok(output) = self.cache.cas.put_blob(Domain::Artifact, digest)
+        {
+            let _ = self.cache.cas.publish_derivation(&self.inputs, output.id);
+        }
+    }
+}
+
 /// Objects staged for a single native link. Dropping the owner removes the directory.
 pub(crate) struct PackageLinkObjects {
     _scratch: Scratch,
@@ -885,13 +951,14 @@ pub(crate) fn package_link_objects(
     })
 }
 
-fn cache(
+fn cache_artifact(
+    cache: &ArtifactCache,
     script: &Script,
     source: &str,
     tier: Tier,
-    build: impl FnOnce(&Path, &ArtifactCache) -> Result<BuiltArtifact, String>,
+    objects: &[PathBuf],
+    build: impl FnOnce(&Path) -> Result<BuiltArtifact, String>,
 ) -> Result<PathBuf, String> {
-    let cache = ArtifactCache::open(cache_root()?)?;
     let root = &cache.root;
     let filesystem = |error: io::Error| format!("{}: {error}", root.display());
     let cas = &cache.cas;
@@ -920,6 +987,12 @@ fn cache(
             .id;
         inputs = inputs.with_input(name, id);
     }
+    for (i, path) in objects.iter().enumerate() {
+        let object = cas
+            .put_file(Domain::Artifact, path)
+            .map_err(|error| error.to_string())?;
+        inputs = inputs.with_input(format!("foreign-object-{i}"), object.id);
+    }
     let suffix = if tier == Tier::Sandbox {
         let hooks = vesper::codegen_swap::installed();
         let backend = if hooks.wasm.is_some() {
@@ -934,7 +1007,7 @@ fn cache(
     } else {
         env::consts::EXE_SUFFIX
     };
-    let (object, bytes) = cache.artifact(&inputs, suffix, |path| build(path, &cache))?;
+    let (object, bytes) = cache.artifact(&inputs, suffix, build)?;
     let path = root.join(format!("{}{suffix}", object.digest.to_hex()));
     let existing = fs::symlink_metadata(&path)
         .ok()
