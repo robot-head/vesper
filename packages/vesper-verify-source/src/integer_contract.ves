@@ -26,6 +26,7 @@ const SUBSEQ: Str = "subseq";
 const LENGTH: Str = "len";
 const VIEW: Str = "view";
 const DECREASES: Str = "decreases";
+const EXTENSIONAL_EQUALITY: Str = "=~=";
 
 pub fn parameter_type(inout p: Parser, in src: Slice[u8]) -> bool {
     let sequence = take_word(inout p, in src, in SEQ_TYPE);
@@ -358,6 +359,99 @@ struct Clause {
 fn unconditional(start: u64, end: u64, sink edge: Edge) -> Clause {
     Clause { start: start, end: end, condition_start: 0, condition_end: 0, edge: edge }
 }
+fn starts_extensional(in p: Parser) -> bool {
+    if kind(in p) != k_lower() {
+        return false;
+    }
+    let mut i = wrapping_add(p.pos, 1);
+    while trivia_kind(p.tokens.kind.try_get(i).unwrap_or(k_eof())) {
+        i = wrapping_add(i, 1);
+    }
+    p.tokens.kind.try_get(i) == Option::Some(@vesper/front::kinds::k_eq())
+}
+fn extensional(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: bool,
+    start: u64,
+    inout rows: ChunkSeq[Edge],
+    inout conditions: ChunkSeq[Edge],
+    inout goals: ChunkSeq[Clause]
+) -> bool {
+    let a = match variable(inout p) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let symbol = w32(in p.tokens.start, p.pos);
+    if !take(inout p, @vesper/front::kinds::k_eq())
+        || !take(inout p, @vesper/front::kinds::k_tilde())
+        || !take(inout p, @vesper/front::kinds::k_eq())
+        || !src[symbol..p.last_end].eq(in EXTENSIONAL_EQUALITY.as_bytes())
+    {
+        return false;
+    }
+    let b = match variable(inout p) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if !p.sequence_params.try_get(a).unwrap_or(false)
+        || !p.sequence_params.try_get(b).unwrap_or(false)
+        || p.word_elements.try_get(a) != p.word_elements.try_get(b)
+    {
+        return false;
+    }
+    for edge in equality_edges(a, b) {
+        if post {
+            goals.push(unconditional(start, p.last_end, copy_edge(in edge)));
+        } else {
+            rows.push(copy_edge(in edge));
+        }
+    }
+    if !post {
+        let old = p.sequence_aliases.try_get(b).unwrap_or(b);
+        let group = p.sequence_aliases.try_get(a).unwrap_or(a);
+        for i in 0..p.sequence_aliases.len() {
+            if p.sequence_aliases.try_get(i) == Option::Some(old) {
+                let ok = p.sequence_aliases.try_set(i, group);
+            }
+        }
+        return true;
+    }
+    let index = p.params.len();
+    if index >= p.integer_origin {
+        return false;
+    }
+    let position = conditions.len();
+    conditions.push(Edge { lhs: p.integer_origin, rhs: index, bound: zero() });
+    conditions.push(Edge { lhs: index, rhs: a, bound: from_i64(-1) });
+    let word = p.word_elements.try_get(a).unwrap_or(false);
+    let left_index = Endpoint { column: index, offset: zero() };
+    let right_index = Endpoint { column: index, offset: zero() };
+    let x = match observe(inout p.observed_reads, p.integer_origin, a, sink left_index, word) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let y = match observe(inout p.observed_reads, p.integer_origin, b, sink right_index, word) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    for edge in equality_edges(x, y) {
+        goals.push(Clause {
+            start: start,
+            end: p.last_end,
+            condition_start: position,
+            condition_end: conditions.len(),
+            edge: copy_edge(in edge)
+        });
+    }
+    true
+}
+fn equality_edges(x: u64, y: u64) -> ChunkSeq[Edge] {
+    let mut edges = ChunkSeq::new[Edge]();
+    edges.push(Edge { lhs: x, rhs: y, bound: zero() });
+    edges.push(Edge { lhs: y, rhs: x, bound: zero() });
+    edges
+}
 fn order_call(
     inout p: Parser,
     in src: Slice[u8],
@@ -459,6 +553,7 @@ fn obligation(
         in products,
         in p.observed_reads,
         in p.ordered,
+        in p.sequence_aliases,
         inout required,
         budget
     ) {
@@ -481,6 +576,9 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     }
     let base = p.params.len();
     p.ordered.resize(base, false);
+    for i in 0..base {
+        p.sequence_aliases.push(i);
+    }
     let mut required = ChunkSeq::new[Edge]();
     // The length image of finite integer sequences is exactly the nonnegative
     // integers, since each such length is realized by an all-zero sequence.
@@ -544,6 +642,26 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         }
         loop {
             let mut guards = ChunkSeq::new[Edge]();
+            if starts_extensional(in p) {
+                if quantified
+                    || !extensional(
+                        inout p,
+                        in src,
+                        post,
+                        start,
+                        inout required,
+                        inout conditions,
+                        inout goals
+                    )
+                    || wrapping_add(required.len(), goals.len()) > MAX_CONSTRAINTS
+                {
+                    return (name, invalid);
+                }
+                if take(inout p, k_and()) {
+                    continue;
+                }
+                break;
+            }
             match self::ordered_sequence::lookup(in p, p.pos) {
                 Option::Some(law) => {
                     if quantified
@@ -644,6 +762,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         in products,
         in p.observed_reads,
         in p.ordered,
+        in p.sequence_aliases,
         inout required,
         budget
     ) {
