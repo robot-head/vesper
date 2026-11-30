@@ -14,6 +14,9 @@ const WILDCARD: u8 = 88;
 const STATUS_WIDTH: u64 = 3;
 const HUNDRED: u64 = 100;
 const TEN: u64 = 10;
+const MINUS_SIGN: u8 = 45;
+const I64_MAX_MAGNITUDE: u64 = 9223372036854775807;
+const I64_MIN_MAGNITUDE: u64 = I64_MAX_MAGNITUDE + 1;
 const MAX_STATUS_EXCLUSIVE: u64 = 600;
 const EXTENSION_X: u8 = 120;
 const EXTENSION_DASH: u8 = 45;
@@ -108,10 +111,7 @@ fn parameter_names_equal(in left: Slice[u8], in right: Slice[u8], header: bool) 
     true
 }
 
-// Decode an unrefined Boolean parameter. The outer option signals an invalid
-// input or missing required parameter; the inner option distinguishes an
-// omitted optional parameter from a present true or false value.
-pub fn decode_boolean_parameter(
+fn parameter_range(
     in data: Slice[u8],
     in values: Slice[ParameterValue],
     location: ParameterLocation,
@@ -119,7 +119,7 @@ pub fn decode_boolean_parameter(
     required: bool,
     max_bytes: u64,
     max_values: u64
-) -> Option[Option[bool]] {
+) -> Option[Option[SourceRange]] {
     if data.len() > max_bytes
         || values.len() > max_values
         || name.len() == 0
@@ -127,7 +127,7 @@ pub fn decode_boolean_parameter(
     {
         return Option::None;
     }
-    let mut result: Option[bool] = Option::None;
+    let mut result: Option[SourceRange] = Option::None;
     for item in values {
         if item.name.start > item.name.end
             || item.name.end > data.len()
@@ -148,19 +148,107 @@ pub fn decode_boolean_parameter(
         if result != Option::None {
             return Option::None;
         }
-        let value = data[item.value.start..item.value.end];
-        if value.eq(in JSON_TRUE.as_bytes()) {
-            result = Option::Some(true);
-        } else if value.eq(in JSON_FALSE.as_bytes()) {
-            result = Option::Some(false);
-        } else {
-            return Option::None;
-        }
+        result = Option::Some(item.value);
     }
     if required && result == Option::None {
         return Option::None;
     }
     Option::Some(result)
+}
+
+// The outer option signals an invalid input or a missing required parameter.
+// The inner option distinguishes omission from a present false value.
+pub fn decode_boolean_parameter(
+    in data: Slice[u8],
+    in values: Slice[ParameterValue],
+    location: ParameterLocation,
+    in name: Slice[u8],
+    required: bool,
+    max_bytes: u64,
+    max_values: u64
+) -> Option[Option[bool]] {
+    let range = match parameter_range(
+        in data,
+        in values,
+        location,
+        in name,
+        required,
+        max_bytes,
+        max_values
+    ) {
+        Option::Some(Option::Some(value)) => value,
+        Option::Some(Option::None) => return Option::Some(Option::None),
+        Option::None => return Option::None,
+    };
+    let value = data[range.start..range.end];
+    if value.eq(in JSON_TRUE.as_bytes()) {
+        Option::Some(Option::Some(true))
+    } else if value.eq(in JSON_FALSE.as_bytes()) {
+        Option::Some(Option::Some(false))
+    } else {
+        Option::None
+    }
+}
+
+fn decimal_i64(in bytes: Slice[u8]) -> Option[i64] {
+    let negative = bytes.try_get(0) == Option::Some(MINUS_SIGN);
+    let start: u64 = if negative { 1 } else { 0 };
+    if start >= bytes.len() {
+        return Option::None;
+    }
+    let max_magnitude = if negative {
+        I64_MIN_MAGNITUDE
+    } else {
+        I64_MAX_MAGNITUDE
+    };
+    let mut magnitude: u64 = 0;
+    for byte in bytes[start..bytes.len()] {
+        if byte < ZERO_DIGIT || byte > LAST_DIGIT {
+            return Option::None;
+        }
+        let digit = widen_u64(wrapping_sub(byte, ZERO_DIGIT));
+        if magnitude > wrapping_sub(max_magnitude, digit) / TEN {
+            return Option::None;
+        }
+        magnitude = wrapping_add(wrapping_mul(magnitude, TEN), digit);
+    }
+    Option::Some(wrapping_i64(
+        if negative {
+            wrapping_sub(0, magnitude)
+        } else {
+            magnitude
+        }
+    ))
+}
+
+// Decode an optional minus sign followed by decimal digits into a signed
+// 64-bit integer. The two option layers have the same meanings as for Boolean.
+pub fn decode_integer_parameter(
+    in data: Slice[u8],
+    in values: Slice[ParameterValue],
+    location: ParameterLocation,
+    in name: Slice[u8],
+    required: bool,
+    max_bytes: u64,
+    max_values: u64
+) -> Option[Option[i64]] {
+    let range = match parameter_range(
+        in data,
+        in values,
+        location,
+        in name,
+        required,
+        max_bytes,
+        max_values
+    ) {
+        Option::Some(Option::Some(value)) => value,
+        Option::Some(Option::None) => return Option::Some(Option::None),
+        Option::None => return Option::None,
+    };
+    match decimal_i64(in data[range.start..range.end]) {
+        Option::Some(value) => Option::Some(Option::Some(value)),
+        Option::None => Option::None,
+    }
 }
 
 // Name and schema spans point into the original document. This is an
@@ -1012,6 +1100,31 @@ pub fn operations(
 test {
     use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, expect_json_exact, json, json_limits, parse_json};
+    fn test_integer_parameter_checks_digits_and_signed_range() -> bool {
+        let data = "ID-9223372036854775808";
+        let mut values = ChunkSeq::new[ParameterValue]();
+        values.push(ParameterValue {
+            location: ParameterLocation::Header,
+            name: SourceRange { start: 0, end: 2 },
+            value: SourceRange { start: 2, end: data.len() },
+        });
+        decode_integer_parameter(
+            in data.as_bytes(),
+            in values.as_slice(),
+            ParameterLocation::Header,
+            in "id".as_bytes(),
+            true,
+            data.len(),
+            1
+        )
+            == Option::Some(Option::Some(-9223372036854775808))
+            && decimal_i64(in "9223372036854775807".as_bytes()) == Option::Some(9223372036854775807)
+            && decimal_i64(in "9223372036854775808".as_bytes()) == Option::None
+            && decimal_i64(in "-9223372036854775809".as_bytes()) == Option::None
+            && decimal_i64(in "1.0".as_bytes()) == Option::None
+            && decimal_i64(in "-".as_bytes()) == Option::None
+    }
+
     fn test_boolean_parameter_presence_and_header_case() -> bool {
         let data = "X-Flagtrueflagfalse";
         let mut values = ChunkSeq::new[ParameterValue]();

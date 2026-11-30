@@ -18,10 +18,21 @@ const TEN: u64 = 10;
 const ROOT: u64 = 0;
 const SINGLE_MEMBER_OBJECT_TOKENS: u64 = 3;
 const BOOLEAN_TYPE: Str = "boolean";
+const INTEGER_TYPE: Str = "integer";
 
-fn unrefined_boolean(in input: Slice[u8], schema: SourceRange, budget: JsonBudget) -> bool {
+copy enum ScalarParameter {
+    Boolean,
+    Integer,
+}
+
+fn parameter_type(
+    in input: Slice[u8],
+    schema: SourceRange,
+    budget: JsonBudget,
+    allow_integer: bool
+) -> Option[ScalarParameter] {
     if schema.start > schema.end || schema.end > input.len() {
-        return false;
+        return Option::None;
     }
     let source = input[schema.start..schema.end];
     let limits = Limits {
@@ -35,15 +46,15 @@ fn unrefined_boolean(in input: Slice[u8], schema: SourceRange, budget: JsonBudge
     };
     let mut doc = doc_new();
     if !parsed(inout doc, in source, limits) {
-        return false;
+        return Option::None;
     }
     let root = tok(in doc.tokens, ROOT);
     match root.kind {
         Kind::Object => {},
-        _ => return false
+        _ => return Option::None
     }
     if root.next != SINGLE_MEMBER_OBJECT_TOKENS {
-        return false;
+        return Option::None;
     }
     let (checked, found) = lookup_checked(
         in doc,
@@ -53,17 +64,23 @@ fn unrefined_boolean(in input: Slice[u8], schema: SourceRange, budget: JsonBudge
         budget.max_work
     );
     if !checked {
-        return false;
+        return Option::None;
     }
     let index = match found {
         Option::Some(value) => value,
-        Option::None => return false
+        Option::None => return Option::None
     };
     let kind = match decoded_string(in doc, in source, index) {
         Option::Some(value) => value,
-        Option::None => return false
+        Option::None => return Option::None
     };
-    kind.as_slice().eq(in BOOLEAN_TYPE.as_bytes())
+    if kind.as_slice().eq(in BOOLEAN_TYPE.as_bytes()) {
+        Option::Some(ScalarParameter::Boolean)
+    } else if allow_integer && kind.as_slice().eq(in INTEGER_TYPE.as_bytes()) {
+        Option::Some(ScalarParameter::Integer)
+    } else {
+        Option::None
+    }
 }
 
 // Generate the declaration only for unrefined Boolean parameters. Parameter
@@ -77,6 +94,30 @@ pub fn emit_boolean_parameters(
     max_operations: u64,
     max_parameters: u64,
     max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_parameter_record(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_parameters,
+        max_output_bytes,
+        false
+    )
+}
+
+fn emit_parameter_record(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_parameters: u64,
+    max_output_bytes: u64,
+    allow_integer: bool
 ) -> Option[ChunkSeq[u8]] {
     let ops = match operations(in input, budget, max_paths, max_members, max_operations) {
         Option::Some(value) => value,
@@ -107,9 +148,10 @@ pub fn emit_boolean_parameters(
     output.extend(in id.as_slice());
     output.extend(in " {\n".as_bytes());
     for param in params.as_slice() {
-        if !unrefined_boolean(in input, param.schema, budget) {
-            return Option::None;
-        }
+        let scalar = match parameter_type(in input, param.schema, budget, allow_integer) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
         let start = wrapping_add(param.name.start, 1);
         let end = wrapping_sub(param.name.end, 1);
         let mut name = ChunkSeq::new[u8]();
@@ -127,10 +169,18 @@ pub fn emit_boolean_parameters(
             ParameterLocation::Cookie => output.extend(in "cookie_".as_bytes()),
         }
         output.extend(in name.as_slice());
+        let ty = match scalar {
+            ScalarParameter::Boolean => "bool",
+            ScalarParameter::Integer => "i64",
+        };
         if param.required {
-            output.extend(in ": bool,\n".as_bytes());
+            output.extend(in ": ".as_bytes());
+            output.extend(in ty.as_bytes());
+            output.extend(in ",\n".as_bytes());
         } else {
-            output.extend(in ": Option[bool],\n".as_bytes());
+            output.extend(in ": Option[".as_bytes());
+            output.extend(in ty.as_bytes());
+            output.extend(in "],\n".as_bytes());
         }
         if output.len() > max_output_bytes {
             return Option::None;
@@ -155,7 +205,7 @@ pub fn emit_boolean_parameter_decoder(
     max_parameters: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    let declaration = match emit_boolean_parameters(
+    emit_parameter_decoder(
         in input,
         budget,
         operation_index,
@@ -163,7 +213,57 @@ pub fn emit_boolean_parameter_decoder(
         max_members,
         max_operations,
         max_parameters,
-        max_output_bytes
+        max_output_bytes,
+        false
+    )
+}
+
+// Generate a mixed Boolean and signed-integer record decoder. Both kinds
+// require unrefined schemas until their additional constraints can be lowered.
+pub fn emit_scalar_parameter_decoder(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_parameters: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_parameter_decoder(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_parameters,
+        max_output_bytes,
+        true
+    )
+}
+
+fn emit_parameter_decoder(
+    in input: Slice[u8],
+    budget: JsonBudget,
+    operation_index: u64,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_parameters: u64,
+    max_output_bytes: u64,
+    allow_integer: bool
+) -> Option[ChunkSeq[u8]] {
+    let declaration = match emit_parameter_record(
+        in input,
+        budget,
+        operation_index,
+        max_paths,
+        max_members,
+        max_operations,
+        max_parameters,
+        max_output_bytes,
+        allow_integer
     ) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -191,9 +291,13 @@ pub fn emit_boolean_parameter_decoder(
     }
     let mut output = ChunkSeq::new[u8]();
     output.extend(
-        in "use @vesper-codegen/schema-json::openapi::{ParameterValue, ParameterLocation, decode_boolean_parameter};\n\n"
+        in "use @vesper-codegen/schema-json::openapi::{ParameterValue, ParameterLocation, decode_boolean_parameter"
             .as_bytes()
     );
+    if allow_integer {
+        output.extend(in ", decode_integer_parameter".as_bytes());
+    }
+    output.extend(in "};\n\n".as_bytes());
     output.extend(in declaration.as_slice());
     output.extend(in "\npub fn parameters_".as_bytes());
     output.extend(in id.as_slice());
@@ -209,6 +313,15 @@ pub fn emit_boolean_parameter_decoder(
     output.extend(in id.as_slice());
     output.extend(in " {\n".as_bytes());
     for param in params.as_slice() {
+        let decoder = if allow_integer {
+            match parameter_type(in input, param.schema, budget, true) {
+                Option::Some(ScalarParameter::Boolean) => "decode_boolean_parameter",
+                Option::Some(ScalarParameter::Integer) => "decode_integer_parameter",
+                Option::None => return Option::None,
+            }
+        } else {
+            "decode_boolean_parameter"
+        };
         let start = wrapping_add(param.name.start, 1);
         let end = wrapping_sub(param.name.end, 1);
         let mut name = ChunkSeq::new[u8]();
@@ -226,9 +339,9 @@ pub fn emit_boolean_parameter_decoder(
             ParameterLocation::Cookie => output.extend(in "cookie_".as_bytes()),
         }
         output.extend(in name.as_slice());
-        output.extend(
-            in ": match decode_boolean_parameter(in data, in values, ParameterLocation::".as_bytes()
-        );
+        output.extend(in ": match ".as_bytes());
+        output.extend(in decoder.as_bytes());
+        output.extend(in "(in data, in values, ParameterLocation::".as_bytes());
         match param.location {
             ParameterLocation::Query => output.extend(in "Query".as_bytes()),
             ParameterLocation::Header => output.extend(in "Header".as_bytes()),
