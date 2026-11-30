@@ -58,7 +58,6 @@ use @vesper/cranelift::{
     ins_call_indirect, SigRef, FuncRef, ins_jump0, ins_trapz, ins_isub, ins_binary_imm, ins_isplit,
     ins_ishl_imm, ins_ushr_imm, ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr
 };
-use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
@@ -344,7 +343,7 @@ const RUNTIME_GROWS: u64 = 1;
 const RUNTIME_EMPTY_HEADER: u64 = 2;
 // The body allocates a `Box` (#3987): `vesper_box_alloc`, which the walk
 // imports in a JIT and defines in a hosted object.
-const RUNTIME_BOX: u64 = 4;
+const RUNTIME_BOX: u64 = 8;
 const BOX_ALLOC: Str = "vesper_box_alloc";
 // `Codegen::fip_box_alloc`'s least block size.
 const BOX_MIN_SIZE: u64 = 8;
@@ -427,7 +426,7 @@ const INST_READ_COPY: u64 = 35;
 // A struct drop slot moved out: its copy, then the slot left empty
 // (`seq_drop_moved`'s `DROP_MOVED_CLEAR`).
 const INST_READ_COPY_MOVED: u64 = 128;
-const INST_BOX_NEW: u64 = 129;
+const INST_BOX_NEW: u64 = 130;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 // Split struct locals (@vesper/codegen-scalar splits.ves, #2924).
@@ -1396,7 +1395,8 @@ impl Body {
 
     // `Codegen::fip_box_alloc` (#3987): a call of `vesper_box_alloc` for a
     // block of `size` bytes (at least a word), imported in a JIT and
-    // defined in a hosted object on its first use. Its result, or the
+    // looked up in a hosted object, which the walk defined first (the body
+    // is declined upfront otherwise). Its result, or the
     // invalid value when the module has no such function.
     fn box_alloc(
         inout self,
@@ -1407,9 +1407,6 @@ impl Body {
         let reference = if module_kind(in m) == module_jit() {
             self.libc(inout b, inout m, in BOX_ALLOC, 1, true)
         } else {
-            if !define_box_runtime(inout m, true, false) {
-                return Value { id: invalid() };
-            }
             match module_get_function(inout m, in BOX_ALLOC.as_bytes()) {
                 Some(id) => import_function(inout b, inout m, id),
                 None => return Value { id: invalid() },
@@ -6671,7 +6668,14 @@ pub fn emit_body_words(
         }
     }
     // `fip_box_alloc` declines a freestanding image (no box runtime).
-    if (runtime & RUNTIME_BOX) != 0 && module_kind(in m) == module_freestanding() {
+    // `fip_box_alloc` declines a freestanding image (no box runtime), and a
+    // hosted object defines its runtime in the first function that
+    // allocates a box: the walk does, so this body waits for it.
+    if (runtime & RUNTIME_BOX) != 0
+        && !jit
+        && (module_kind(in m) == module_freestanding()
+            || box_runtime_missing(inout m))
+    {
         return DECLINED;
     }
     if (runtime & RUNTIME_GROWS) != 0 && !jit {
@@ -7084,4 +7088,12 @@ fn push_header_word(inout words: ChunkSeq[u64], ptr: Value, offset: i32, word: V
     words.push(widen_u64(ptr.id));
     words.push(wrapping_u64(widen_i64(offset)));
     words.push(widen_u64(word.id));
+}
+
+// Whether the module has no `vesper_box_alloc` yet.
+fn box_runtime_missing(inout m: Module) -> bool eff [Ffi[Cranelift]] {
+    match module_get_function(inout m, in BOX_ALLOC.as_bytes()) {
+        Some(_) => false,
+        None => true,
+    }
 }
