@@ -46,7 +46,7 @@ use self::ffi::{
     foreign_read, rename_foreign_calls
 };
 use self::loader::{
-    PackageGraph, discover_package_graph, encode_discovered_graph,
+    PackageGraph, copy_package_graph, discover_package_graph, encode_discovered_graph,
     encode_discovered_graph_generated, load_package_graph_bytes_full
 };
 pub use self::loader::{GeneratedModule};
@@ -389,6 +389,47 @@ fn load_graph_compact_with(
     // Nothing past the copy is live: the rest of the hole is reused.
     stage2_heap_reset(keep_after);
     Option::Some(copied)
+}
+
+// `discover_package_graph` with discovery's scratch freed, as
+// `load_graph_compact_with` does for the encoded graph: the graph is copied
+// into a hole reserved below the scratch and the heap is reset to the
+// copy's end. Without Stage 2's heap, or when the graph does not fit the
+// hole, the graph stays where discovery left it.
+pub fn discover_graph_compact(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
+    if stage2_heap_mark() == 0 {
+        return discover_package_graph(in root_dir);
+    }
+    let mut hole = ChunkSeq::new[u8]();
+    hole.reserve(LOAD_KEEP_BYTES);
+    let scratch = stage2_heap_mark();
+    let keep = wrapping_sub(scratch, LOAD_KEEP_BYTES);
+    let graph = match discover_package_graph(in root_dir) {
+        Option::Some(g) => g,
+        Option::None => {
+            return Option::None;
+        },
+    };
+    let s_load = stage2_heap_swap(keep);
+    let copied = copy_package_graph(in graph);
+    let keep_after = stage2_heap_mark();
+    let _ = stage2_heap_swap(s_load);
+    if keep_after > scratch {
+        return Option::Some(graph);
+    }
+    stage2_heap_reset(keep_after);
+    Option::Some(copied)
+}
+
+// `encode_discovered_graph` with the encoder's scratch freed, the same way.
+pub fn encode_discovered_graph_compact(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let discovered: Option[PackageGraph] = Option::Some(copy_package_graph(in graph));
+    load_graph_compact_with(in "".as_bytes(), in os, in root_extra, traits, in discovered)
 }
 
 fn move_front_to_perm(
