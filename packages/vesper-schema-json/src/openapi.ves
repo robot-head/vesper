@@ -559,15 +559,6 @@ pub fn path_parameters_match(
     budget: JsonBudget,
     max_parameters: u64
 ) -> bool {
-    let path = operation.path;
-    if path.start >= path.end
-        || path.end > input.len()
-        || wrapping_sub(path.end, path.start) < JSON_QUOTE_PAIR_BYTES
-        || input.try_get(path.start) != Option::Some(JSON_QUOTE)
-        || input.try_get(wrapping_sub(path.end, 1)) != Option::Some(JSON_QUOTE)
-    {
-        return false;
-    }
     let parameters = match merged_operation_parameters(
         in input,
         operation,
@@ -577,6 +568,25 @@ pub fn path_parameters_match(
         Option::Some(value) => value,
         Option::None => return false,
     };
+    path_matches_parameters(in input, operation.path, in parameters.as_slice())
+}
+
+// Check a parsed path against its previously merged parameter declarations.
+pub fn path_matches_parameters(
+    in input: Slice[u8],
+    path: SourceRange,
+    in parameters: Slice[OperationParameter]
+) -> bool {
+    if !quoted_range(in input, path) {
+        return false;
+    }
+    for parameter in parameters {
+        if parameter.location == ParameterLocation::Path
+            && (!parameter.required || !quoted_range(in input, parameter.name))
+        {
+            return false;
+        }
+    }
     let start = wrapping_add(path.start, 1);
     let end = wrapping_sub(path.end, 1);
     let mut decoded = ChunkSeq::new[u8]();
@@ -834,7 +844,15 @@ fn read_response_statuses(
 
 // Compare JSON string tokens after unescaping, so spelling differences such
 // as `a` and `\u0061` cannot change an operation's identity.
-fn same_string(in a: Slice[u8], left: SourceRange, in b: Slice[u8], right: SourceRange) -> bool {
+pub fn same_string(
+    in a: Slice[u8],
+    left: SourceRange,
+    in b: Slice[u8],
+    right: SourceRange
+) -> bool {
+    if !quoted_range(in a, left) || !quoted_range(in b, right) {
+        return false;
+    }
     let right_start = wrapping_add(right.start, 1);
     let right_end = wrapping_sub(right.end, 1);
     let mut decoded = ChunkSeq::new[u8]();
@@ -845,6 +863,14 @@ fn same_string(in a: Slice[u8], left: SourceRange, in b: Slice[u8], right: Sourc
         in a[wrapping_add(left.start, 1)..wrapping_sub(left.end, 1)],
         in decoded.as_slice()
     )
+}
+
+fn quoted_range(in input: Slice[u8], range: SourceRange) -> bool {
+    range.start < range.end
+        && range.end <= input.len()
+        && wrapping_sub(range.end, range.start) >= JSON_QUOTE_PAIR_BYTES
+        && input.try_get(range.start) == Option::Some(JSON_QUOTE)
+        && input.try_get(wrapping_sub(range.end, 1)) == Option::Some(JSON_QUOTE)
 }
 
 fn same_route(in a: Slice[u8], left: Operation, in b: Slice[u8], right: Operation) -> bool {
@@ -871,14 +897,33 @@ pub fn preserves_declared_responses(
         Option::Some(value) => value,
         Option::None => return false,
     };
-    for candidate in new.as_slice() {
+    preserves_operation_responses(
+        in old_input,
+        in old.as_slice(),
+        in new_input,
+        in new.as_slice(),
+        budget,
+        max_responses
+    )
+}
+
+// Compare response keys for operations already validated by operations().
+pub fn preserves_operation_responses(
+    in old_input: Slice[u8],
+    in old: Slice[Operation],
+    in new_input: Slice[u8],
+    in new: Slice[Operation],
+    budget: JsonBudget,
+    max_responses: u64
+) -> bool {
+    for candidate in new {
         if response_statuses(in new_input, candidate.responses, budget, max_responses)
             == Option::None
         {
             return false;
         }
         let mut matches: u64 = 0;
-        for item in new.as_slice() {
+        for item in new {
             if same_route(in new_input, candidate, in new_input, item) {
                 matches = wrapping_add(matches, 1);
             }
@@ -887,7 +932,7 @@ pub fn preserves_declared_responses(
             return false;
         }
     }
-    for operation in old.as_slice() {
+    for operation in old {
         let previous = match response_statuses(
             in old_input,
             operation.responses,
@@ -898,7 +943,7 @@ pub fn preserves_declared_responses(
             Option::None => return false,
         };
         let mut old_matches: u64 = 0;
-        for item in old.as_slice() {
+        for item in old {
             if same_route(in old_input, operation, in old_input, item) {
                 old_matches = wrapping_add(old_matches, 1);
             }
@@ -907,7 +952,7 @@ pub fn preserves_declared_responses(
             return false;
         }
         let mut matched = false;
-        for candidate in new.as_slice() {
+        for candidate in new {
             if same_route(in old_input, operation, in new_input, candidate) {
                 if matched
                     || !same_string(

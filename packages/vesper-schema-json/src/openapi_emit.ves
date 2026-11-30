@@ -3,7 +3,8 @@ use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
 use self::openapi::{
     operations, response_statuses, StatusPattern, ParameterLocation, merged_operation_parameters,
-    path_parameters_match
+    path_parameters_match, path_matches_parameters, preserves_operation_responses, same_string,
+    Operation, OperationParameter
 };
 
 const UPPER_A: u8 = 65;
@@ -337,6 +338,133 @@ fn preserves_integer_domain(
         && last <= new_maximum
         && first % new_step == 0
         && (first == last || step % new_step == 0)
+}
+
+// Audit existing routes, response keys, and decoded scalar parameters.
+// Body schemas, transport serialization, and security are separate checks.
+pub fn preserves_declared_scalar_contract(
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    budget: JsonBudget,
+    max_paths: u64,
+    max_members: u64,
+    max_operations: u64,
+    max_responses: u64,
+    max_parameters: u64
+) -> bool {
+    let previous = match operations(in baseline, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let current = match operations(in candidate, budget, max_paths, max_members, max_operations) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !preserves_operation_responses(
+        in baseline,
+        in previous.as_slice(),
+        in candidate,
+        in current.as_slice(),
+        budget,
+        max_responses
+    ) {
+        return false;
+    }
+    // The response audit ensures a unique operation with the same route and ID.
+    for old in previous.as_slice() {
+        let mut matched = false;
+        for new in current.as_slice() {
+            if same_string(in baseline, old.operation_id, in candidate, new.operation_id) {
+                if !preserves_operation_parameters(
+                    in baseline,
+                    old,
+                    in candidate,
+                    new,
+                    budget,
+                    max_parameters
+                ) {
+                    return false;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn preserves_operation_parameters(
+    in baseline: Slice[u8],
+    old: Operation,
+    in candidate: Slice[u8],
+    new: Operation,
+    budget: JsonBudget,
+    max_parameters: u64
+) -> bool {
+    let previous = match merged_operation_parameters(in baseline, old, budget, max_parameters) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let current = match merged_operation_parameters(in candidate, new, budget, max_parameters) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if !path_matches_parameters(in baseline, old.path, in previous.as_slice())
+        || !path_matches_parameters(in candidate, new.path, in current.as_slice())
+    {
+        return false;
+    }
+    for parameter in previous.as_slice() {
+        let replacement = match find_parameter(
+            in baseline,
+            parameter,
+            in candidate,
+            in current.as_slice()
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if (replacement.required && !parameter.required)
+            || !preserves_scalar_parameter_schema(
+                in baseline,
+                parameter.schema,
+                in candidate,
+                replacement.schema,
+                budget
+            )
+        {
+            return false;
+        }
+    }
+    for parameter in current.as_slice() {
+        if find_parameter(in candidate, parameter, in baseline, in previous.as_slice())
+            == Option::None
+            && (parameter.required
+                || parameter_type(in candidate, parameter.schema, budget, true) == Option::None)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_parameter(
+    in input: Slice[u8],
+    parameter: OperationParameter,
+    in candidates_input: Slice[u8],
+    in candidates: Slice[OperationParameter]
+) -> Option[OperationParameter] {
+    for candidate in candidates {
+        if parameter.location == candidate.location
+            && same_string(in input, parameter.name, in candidates_input, candidate.name)
+        {
+            return Option::Some(candidate);
+        }
+    }
+    Option::None
 }
 
 // Generate the declaration only for unrefined Boolean parameters. Parameter
@@ -921,7 +1049,131 @@ pub fn emit_status_obligation(
 }
 
 test {
-    use @vesper/serde::json::{JsonWrite, Value, json};
+    use @vesper/serde::json::{JsonWrite, Value, json, json_array, json_push};
+
+    fn test_scalar_operation_audit_uses_effective_parameters() -> bool {
+        handle Fail[Error] in {
+            let old = contract_fixture(0, 4, false, false);
+            let wider = contract_fixture(100, 2, true, false);
+            contract_preserves(in old, in wider, 2)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_operation_audit_rejects_tighter_parameters() -> bool {
+        handle Fail[Error] in {
+            let old = contract_fixture(0, 4, false, false);
+            let tighter = contract_fixture(0, 5, false, false);
+            !contract_preserves(in old, in tighter, 2)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_operation_audit_enforces_parameter_budget() -> bool {
+        handle Fail[Error] in {
+            let old = contract_fixture(0, 4, false, false);
+            let wider = contract_fixture(100, 2, true, false);
+            !contract_preserves(in old, in wider, 1)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_scalar_operation_audit_rejects_new_required_parameters() -> bool {
+        handle Fail[Error] in {
+            let old = contract_fixture(0, 4, false, false);
+            let required = contract_fixture(0, 4, true, true);
+            !contract_preserves(in old, in required, 2)
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn contract_fixture(
+        inherited_minimum: i64,
+        effective_minimum: i64,
+        add_parameter: bool,
+        required: bool
+    ) -> Value eff [Fail[Error]] {
+        let mut parameters = json_array();
+        json_push(
+            inout parameters,
+            in json {
+                "name": "limit",
+                "in": "query",
+                "schema": {
+                    "type": "integer",
+                    "minimum": effective_minimum
+                }
+            }
+        );
+        if add_parameter {
+            json_push(
+                inout parameters,
+                in json {
+                    "name": "details",
+                    "in": "query",
+                    "required": required,
+                    "schema": {
+                        "type": "boolean"
+                    }
+                }
+            );
+        }
+        json {
+            "openapi": "3.1.0",
+            "paths": {
+                "/items": {
+                    "parameters": [
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "schema": {
+                                "type": "integer",
+                                "minimum": inherited_minimum
+                            }
+                        }
+                    ],
+                    "get": {
+                        "operationId": "listItems",
+                        "parameters": parameters,
+                        "responses": {
+                            "200": {
+                                "description": "OK"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn contract_preserves(
+        in old: Value,
+        in new: Value,
+        max_parameters: u64
+    ) -> bool eff [Fail[Error]] {
+        let mut baseline = ChunkSeq::new[u8]();
+        old.write_json(inout baseline);
+        let mut candidate = ChunkSeq::new[u8]();
+        new.write_json(inout candidate);
+        preserves_declared_scalar_contract(
+            in baseline.as_slice(),
+            in candidate.as_slice(),
+            budget(),
+            2,
+            4,
+            2,
+            2,
+            max_parameters
+        )
+    }
 
     fn test_scalar_parameter_schema_preserves_integer_values() -> bool {
         handle Fail[Error] in {
