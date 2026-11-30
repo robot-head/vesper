@@ -21,7 +21,6 @@
 //! running need a Windows host or an `lld-link` with the MSVC libraries.
 
 use super::{CodegenOptions, EmittedFunction, Instrument};
-use crate::check::World;
 use cranelift_codegen::{
     CodegenError, Context,
     control::ControlPlane,
@@ -166,7 +165,7 @@ struct Unwound {
 /// the same ISA.
 pub(super) struct UnwindModule {
     inner: ObjectModule,
-    runtime_cache: super::runtime_cache::RuntimeCache,
+    function_cache: super::function_cache::FunctionCache,
     functions: Vec<Unwound>,
     use_machine: bool,
 }
@@ -234,7 +233,7 @@ impl Module for UnwindModule {
             });
             return Ok(());
         }
-        self.runtime_cache
+        self.function_cache
             .define(&mut self.inner, func, ctx, ctrl_plane)?;
         let compiled = ctx.compiled_code().ok_or_else(|| {
             ModuleError::Compilation(CodegenError::Unsupported(format!(
@@ -374,7 +373,7 @@ fn write_unwind_tables(
 /// ([`super::object_isa_optimized`]); the observer and instrument hooks behave
 /// exactly as in [`super::object_instrumented`].
 pub(super) fn object(
-    world: &World,
+    input: crate::check::IrInput<'_>,
     entry: &str,
     isa: Arc<dyn TargetIsa>,
     optimize: bool,
@@ -384,7 +383,7 @@ pub(super) fn object(
 ) -> Result<(Vec<u8>, String), String> {
     emit_with(isa, "vesper", |m| {
         m.use_machine = observer.is_none() && instrument.is_none();
-        Ok(super::compile(m, world, entry, optimize, observer, instrument, options)?.1)
+        Ok(super::compile(m, input, entry, optimize, observer, instrument, options)?.1)
     })
 }
 
@@ -402,7 +401,7 @@ pub(super) fn emit_with(
         .map_err(|e| e.to_string())?;
     let mut m = UnwindModule {
         inner: ObjectModule::new(builder),
-        runtime_cache: super::runtime_cache::RuntimeCache::default(),
+        function_cache: super::function_cache::FunctionCache::default(),
         functions: Vec::new(),
         use_machine: false,
     };

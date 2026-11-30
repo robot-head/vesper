@@ -137,6 +137,24 @@ fn array_type_lengths_resolve_local_constants_before_checking() {
          }",
         42,
     );
+    let scoped = "
+const WIDTH: u64 = {
+    let value: u64 = START;
+    let value: u64 = value +% 1;
+    value
+};
+const START: u64 = 1;
+fn second(values: [u64; WIDTH]) -> u64 { values[1] }
+fn main() -> u64 { second([1, 42]) }
+";
+    let world = accepted(scoped).world;
+    assert_eq!(
+        vesper::runtime::Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
     for source in [
         "fn f(in xs: [u8; MISSING]) {}",
         "const BAD: bool = true; fn f(in xs: [u8; BAD]) {}",
@@ -145,6 +163,85 @@ fn array_type_lengths_resolve_local_constants_before_checking() {
     ] {
         rejects(source, "E0221");
     }
+}
+
+#[test]
+fn typed_constant_lengths_and_patterns_use_integer_operator_semantics() {
+    let world = accepted(
+        "
+const WIDTH: u64 = (1u64 <<% 65) +| 0;
+const TAG: u8 = 255u8 << 1;
+const CEILING: u8 = 64u8 *| 4;
+const COMPLEMENT: u8 = ~0u8;
+const FLOOR: i8 = -120i8 -| 30;
+const PRODUCT: i8 = -80i8 *| 2;
+const SIGN: i8 = -4i8 >>% -7i8;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [1, 42];
+    match (254u8, 255u8, 255u8, -128i8, -128i8, -2i8) {
+        (TAG, CEILING, COMPLEMENT, FLOOR, PRODUCT, SIGN) => pair[1],
+        _ => 0
+    }
+}
+",
+    )
+    .world;
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
+fn constant_shifts_keep_the_count_kind_and_fold_literal_widening() {
+    let source = r#"
+const WIDTH: u32 = b'\x02' :> u32;
+const TAG: u8 = 1 <<% (255 +| 2);
+const NARROW: u8 = 1 <<% (255u8 +| 2);
+const NEGATIVE: u8 = 1 <<% -7i16;
+fn dynamic() -> u8 { 1 <<% (255 +| 2) }
+fn main() -> u64 {
+    let items: [u64; WIDTH] = [0, 42];
+    match (2u8, 128u8, 2u8, dynamic()) {
+        (TAG, NARROW, NEGATIVE, TAG) => items[1],
+        _ => 0
+    }
+}
+"#;
+    let world = accepted(source).world;
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+}
+
+#[test]
+fn constant_operands_can_contain_scoped_bindings() {
+    let world = accepted(
+        r#"
+const WIDTH: u64 = ({ let n: u64 = 1; n }) +% 1;
+const SIGNED: i8 = ({ let n: i8 = -5; n }) +% 1;
+const ACCEPTED: bool = !({ let decision: bool = false; decision });
+fn main() -> u64 {
+    let entries: [u64; WIDTH] = [1, 42];
+    match (true, -4i8) { (ACCEPTED, SIGNED) => entries[1], _ => 0 }
+}
+"#,
+    )
+    .world;
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
 }
 
 #[test]
@@ -368,6 +465,64 @@ fn main() -> u64 {
         assert!(!program.functions.contains_key(&format!("const${name}")));
     }
     differential("constant-scalar-values", source, 42);
+}
+
+#[test]
+fn checked_float_constants_keep_nonfinite_bits_in_serialized_ir() {
+    let source = "
+const NAN: f64 = 0.0 / 0.0;
+const INF: f32 = 1.0 / 0.0;
+const NEGATIVE: f64 = -NAN;
+fn deterministic() eff [DetFloat] {}
+fn main() -> u64 {
+    if NAN.to_bits() == 0x7ff8_0000_0000_0000u64
+        && NEGATIVE.to_bits() == 0xfff8_0000_0000_0000u64
+        && INF.to_bits() == 0x7f80_0000u32 {
+        42
+    } else {
+        0
+    }
+}
+";
+    let world = accepted(source).world;
+    let program = vesper::ir::lower_world(&world);
+    for name in ["NAN", "NEGATIVE", "INF"] {
+        assert!(!program.functions.contains_key(&format!("const${name}")));
+    }
+    let source_bits = serde_json::to_string(&program).unwrap();
+    assert!(source_bits.contains("0xfff8000000000000"));
+    let restored: Literal = serde_json::from_str(r#"{"Float":"0xfff8000000000000"}"#).unwrap();
+    let Literal::Float(restored) = restored else {
+        panic!("expected floating-point literal");
+    };
+    assert_eq!(restored.to_bits(), 0xfff8_0000_0000_0000);
+    differential("constant-nonfinite-values", source, 42);
+}
+
+#[test]
+fn shared_constant_dependencies_are_evaluated_once() {
+    use std::fmt::Write;
+
+    let mut source = String::from("const C0: f64 = 1.0;\n");
+    for index in 1..=36 {
+        let previous = index - 1;
+        writeln!(source, "const C{index}: f64 = C{previous} + C{previous};").unwrap();
+    }
+    source.push_str(
+        "const PAIR: [f64; 2] = [C35, C36];\n\
+         fn main() -> u64 { if PAIR[1] == 68_719_476_736.0 { 42 } else { 0 } }",
+    );
+    let world = accepted(&source).world;
+    let program = vesper::ir::lower_world(&world);
+    assert!(!program.functions.contains_key("const$C36"));
+    assert!(!program.functions.contains_key("const$PAIR"));
+    assert_eq!(
+        Runtime::new(&world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
 }
 
 #[test]
