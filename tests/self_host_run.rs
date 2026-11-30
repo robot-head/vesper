@@ -576,7 +576,7 @@ const PROGRAMS: &[(&str, &str)] = &[
         "enum E { A(u128), B(i128, bool) } \
          fn main() -> ((u128, i128), E, E, bool, bool, Option[u128]) { \
          let x = (340282366920938463463374607431768211455, -170141183460469231731687303715884105728); \
-         let y = (wrapping_add(x.0, 2), x.1); \
+         let (p, q) = x; let y = (wrapping_add(p, 2), q); \
          (y, E::A(18446744073709551616), E::B(-1, true), x == x, x == y, \
          Option::Some(18446744073709551616)) }",
     ),
