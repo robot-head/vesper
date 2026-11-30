@@ -1218,6 +1218,23 @@ fn main() -> u64 { choose(0) +% choose(1) +% choose(2) }
             42
         );
 
+        let resuming = r#"effect Read { fn get() -> u64; }
+effect Mark { fn mark() -> u64; }
+fn main() -> u64 {
+    handle read: Read, log: Mark in {
+        read.get() +% log.mark()
+    } with {
+        get(k) => k(20u64),
+        mark(k) => k(22u64),
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "multi-resuming", resuming).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
         let ambiguous = source.replacen("first::raise", "raise", 1);
         let error = build(&compiler, &dir, "ambiguous-handler-op", &ambiguous).unwrap_err();
         assert!(
