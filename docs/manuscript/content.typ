@@ -1652,6 +1652,8 @@ fn main() -> i64 {
 ```
 ]
 
+Use `vesper forge migrate SOURCE` to convert a checked legacy expression-macro file to call sugar. Each legacy parameter becomes an `expr_syntax` capture, which preserves the original use-site evaluation. The command writes the converted source to standard output after checking it and leaves the input file unchanged.
+
 The checker for legacy expression macros resolves a closed set of functions. In a package, functions that contain a macro invocation and the functions they call must resolve within that set. Other functions in the file can use package imports normally. The rule expander also diagnoses templates whose opaque token-tree headers leave the scope or evaluation count of a substitution ambiguous.
 
 The table compares the intended properties:
