@@ -406,6 +406,32 @@ fn let_else_returns_when_the_pattern_does_not_match() {
 // ---- aggregates ----------------------------------------------------------
 
 #[test]
+fn constant_enum_tables_keep_nested_value_copies() {
+    differential(
+        "
+copy struct Pair { first: i64, second: i64 }
+copy enum Cell { Empty, Full(Pair) }
+const VALUE: Cell = Cell::Full(Pair { first: 41, second: 1 });
+const EMPTY: Cell = Cell::Empty;
+fn main() -> i64 {
+    let changed = match VALUE {
+        Cell::Full(pair) => {
+            let mut local = pair;
+            local.first = 0;
+            local.first
+        },
+        Cell::Empty => 1,
+    };
+    match (VALUE, EMPTY) {
+        (Cell::Full(pair), Cell::Empty) => pair.first +% pair.second +% changed,
+        _ => 0,
+    }
+}
+",
+    );
+}
+
+#[test]
 fn aggregates() {
     differential("copy struct Pair { x: i64, y: i64 } fn main() -> Pair { Pair { y: 2, x: 1 } }");
     differential(
@@ -857,7 +883,7 @@ fn generic_functions_are_monomorphized() {
     );
     // A generic Fail instance resolved per instantiation.
     differential(
-        "fn fail_with[E](sink e: E) -> i64 eff [Fail[E]] { Fail::raise(e) } fn main() -> i64 { handle Fail[u8] in { handle Fail[bool] in { fail_with(true) } with { return x => x, raise(e, k) => 1, } } with { return x => x, raise(e, k) => 2, } }",
+        "fn fail_with[E](sink e: E) -> i64 eff [Fail[E]] { Fail::raise(sink e) } fn main() -> i64 { handle Fail[u8] in { handle Fail[bool] in { fail_with(true) } with { return x => x, raise(e, k) => 1, } } with { return x => x, raise(e, k) => 2, } }",
     );
     differential(
         "linear effect Get[T] { fn get() -> T; } fn ask[T]() -> T eff [Get[T]] { Get::get() } fn main() -> (u8, bool) { let a = handle Get[u8] in { ask[u8]() } with { return x => x, get(k) => k(9), }; let b = handle Get[bool] in { ask[bool]() } with { return x => x, get(k) => k(true), }; (a, b) }",
@@ -1889,7 +1915,7 @@ fn beacon_trace_differential_matches_evaluator() {
             }} else {{
                 let s = Trace::start_span(0, \"step\");
                 let r = walk(wrapping_sub(n, 1));
-                Trace::emit_ok(s, n);
+                Trace::emit_ok(sink s, n);
                 wrapping_add(r, n)
             }}
         }}
@@ -1942,7 +1968,7 @@ fn beacon_trace_rejects_mismatched_and_host_error_cases() {
 
     // Labeled `Trace` capability is not a host capability.
     let labeled = checked_source(
-        "fn main() -> u64 eff [t: Trace] { let s = t.start_span(0, \"a\"); t.emit_ok(s, 0); 0 }",
+        "fn main() -> u64 eff [t: Trace] { let s = t.start_span(0, \"a\"); t.emit_ok(sink s, 0); 0 }",
     );
     assert!(matches!(
         compile(&labeled.world, &WasmOptions::default()),
@@ -1952,18 +1978,18 @@ fn beacon_trace_rejects_mismatched_and_host_error_cases() {
     // Out-of-vocabulary host calls propagate typed TraceRunErrors.
     let cases = [
         (
-            "fn main() -> u64 eff [Trace] { let s = Trace::start_span(9, \"x\"); Trace::emit_ok(s, 0); 0 }",
+            "fn main() -> u64 eff [Trace] { let s = Trace::start_span(9, \"x\"); Trace::emit_ok(sink s, 0); 0 }",
             TraceRunError::UnknownSchema(9),
         ),
         (
-            "fn main() -> u64 eff [Trace] { let s = Trace::start_span(0, \"x\"); Trace::emit_err(s, 8, \"m\"); 0 }",
+            "fn main() -> u64 eff [Trace] { let s = Trace::start_span(0, \"x\"); Trace::emit_err(sink s, 8, \"m\"); 0 }",
             TraceRunError::UnknownErrorCode(8),
         ),
         (
             "fn main() -> u64 eff [Trace] {
                 let p = SpanContext { trace_id_hi: 0, trace_id_lo: 0, span_id: 5, flags: 0 };
                 let s = Trace::start_child(p, 0, \"x\");
-                Trace::emit_ok(s, 0);
+                Trace::emit_ok(sink s, 0);
                 0
             }",
             TraceRunError::InvalidContext,

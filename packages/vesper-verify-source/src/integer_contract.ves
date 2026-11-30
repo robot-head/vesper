@@ -1,6 +1,7 @@
 // Check a conjunction of difference inequalities over mathematical Int.
 // A distinguished variable represents zero. All constraints depend only
 // on differences, so any model can be translated to put this variable at zero.
+use self::scalar_view::{ScalarDomain, domain, bounds};
 use self::boolean_contract::{Parser, Report, signature, unlocated, advance, kind, take, take_word};
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32};
@@ -30,18 +31,37 @@ const EXTENSIONAL_EQUALITY: Str = "=~=";
 
 pub fn parameter_type(inout p: Parser, in src: Slice[u8]) -> bool {
     let sequence = take_word(inout p, in src, in SEQ_TYPE);
-    if sequence && !take(inout p, k_l_bracket()) {
+    if sequence {
+        if !take(inout p, k_l_bracket()) {
+            return false;
+        }
+        let word = take_word(inout p, in src, in WORD_TYPE);
+        if (!word && !take_word(inout p, in src, in INT_TYPE)) || !take(inout p, k_r_bracket()) {
+            return false;
+        }
+        p.sequence_params.push(true);
+        p.word_elements.push(word);
+        p.integer_domains.push(sink ScalarDomain::MathematicalInteger);
+        return true;
+    }
+    if !take_domain(inout p, in src) {
         return false;
     }
-    let word = sequence && take_word(inout p, in src, in WORD_TYPE);
-    if (!word && !take_word(inout p, in src, in INT_TYPE))
-        || (sequence && !take(inout p, k_r_bracket()))
-    {
-        return false;
-    }
-    p.sequence_params.push(sequence);
-    p.word_elements.push(word);
+    p.sequence_params.push(false);
+    p.word_elements.push(false);
     true
+}
+
+fn take_domain(inout p: Parser, in src: Slice[u8]) -> bool {
+    match domain(in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)]) {
+        Option::Some(value) => {
+            p.integer_domains.push(sink value);
+            advance(inout p);
+            true
+        },
+        Option::None => false,
+    }
+}
 }
 
 pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
@@ -55,8 +75,12 @@ pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
         if !trivia_kind(k) {
             if colon {
                 let word = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
-                if word.eq(in INT_TYPE.as_bytes()) || word.eq(in SEQ_TYPE.as_bytes()) {
+                if word.eq(in SEQ_TYPE.as_bytes()) {
                     return true;
+                }
+                match domain(in word) {
+                    Option::Some(_) => return true,
+                    Option::None => {},
                 }
             }
             colon = k == k_colon();
@@ -69,7 +93,7 @@ struct Affine {
     coeff: ChunkSeq[i64],
     value: Int
 }
-fn variable(inout p: Parser) -> Option[u64] {
+fn parameter(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
     if kind(in p) != k_lower() {
         return Option::None;
     }
@@ -77,6 +101,22 @@ fn variable(inout p: Parser) -> Option[u64] {
     for i in 0..p.params.len() {
         if p.params.try_get(i) == Option::Some(sym) {
             advance(inout p);
+            let projected = match p.integer_domains.try_get(i) {
+                Option::Some(value) => match value {
+                    ScalarDomain::MachineInterval(_, _) => true,
+                    ScalarDomain::MathematicalInteger => false,
+                },
+                Option::None => return Option::None,
+            };
+            if projected
+                && (!take(inout p, k_dot())
+                    || !(take(inout p, k_at())
+                        || (take_word(inout p, in src, in VIEW)
+                            && take(inout p, k_l_paren())
+                            && take(inout p, k_r_paren()))))
+            {
+                return Option::None;
+            }
             return Option::Some(i);
         }
     }
@@ -89,7 +129,7 @@ enum Term {
 
 fn endpoint(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
     if kind(in p) == k_lower() {
-        let i = match variable(inout p) {
+        let i = match parameter(inout p, in src) {
             Option::Some(v) => v,
             Option::None => return Option::None
         };
@@ -127,7 +167,7 @@ fn length_call(inout p: Parser, in src: Slice[u8]) -> bool {
         && take(inout p, k_r_paren())
 }
 fn term(inout p: Parser, in src: Slice[u8], inout guards: ChunkSeq[Edge]) -> Option[Term] {
-    let receiver = match variable(inout p) {
+    let receiver = match parameter(inout p, in src) {
         Option::Some(v) => v,
         Option::None => return Option::None
     };
@@ -378,7 +418,7 @@ fn extensional(
     inout conditions: ChunkSeq[Edge],
     inout goals: ChunkSeq[Clause]
 ) -> bool {
-    let a = match variable(inout p) {
+    let a = match parameter(inout p, in src) {
         Option::Some(v) => v,
         Option::None => return false,
     };
@@ -390,7 +430,7 @@ fn extensional(
     {
         return false;
     }
-    let b = match variable(inout p) {
+    let b = match parameter(inout p, in src) {
         Option::Some(v) => v,
         Option::None => return false,
     };
@@ -470,7 +510,7 @@ fn order_call(
     if !take(inout p, k_l_paren()) {
         return false;
     }
-    let receiver = match variable(inout p) {
+    let receiver = match parameter(inout p, in src) {
         Option::Some(v) => v,
         Option::None => return false,
     };
@@ -587,6 +627,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
             required.push(Edge { lhs: p.integer_origin, rhs: i, bound: zero() });
         }
     }
+    bounds(in p.integer_domains, p.integer_origin, inout required);
     let mut goals = ChunkSeq::new[Clause]();
     let mut products = ChunkSeq::new[Product]();
     let mut conditions = ChunkSeq::new[Edge]();
@@ -737,6 +778,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 p.params.truncate(base);
                 p.sequence_params.truncate(base);
                 p.word_elements.truncate(base);
+                p.integer_domains.truncate(base);
             }
             for e in edges {
                 goals.push(Clause {

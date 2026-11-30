@@ -1627,6 +1627,46 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let arithmetic = r#"
+const WIDTH: u64 = (1u64 <<% 65) +| 0;
+const TAG: u8 = 255u8 << 1;
+const CEILING: u8 = 64u8 *| 4;
+const COMPLEMENT: u8 = ~0u8;
+const FLOOR: i8 = -120i8 -| 30;
+const PRODUCT: i8 = -80i8 *| 2;
+const SIGN: i8 = -4i8 >>% -7i8;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [1, 42];
+    match (254u8, 255u8, 255u8, -128i8, -128i8, -2i8) {
+        (TAG, CEILING, COMPLEMENT, FLOOR, PRODUCT, SIGN) => pair[1],
+        _ => 0
+    }
+}"#;
+        let component = build(&compiler, &dir, "typed-integer-folds", arithmetic).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let shift_count = r#"
+const WIDTH: u32 = b'\x02' :> u32;
+const TAG: u8 = 1 <<% (255 +| 2);
+const NARROW: u8 = 1 <<% (255u8 +| 2);
+const NEGATIVE: u8 = 1 <<% -7i16;
+const BY_NAME: u8 = 1 <<% COUNT;
+const COUNT: u8 = 1;
+fn dynamic() -> u8 { 1 <<% (255 +| 2) }
+fn main() -> u64 {
+    let items: [u64; WIDTH] = [0, 42];
+    match (2u8, 128u8, 2u8, 2u8, dynamic()) {
+        (TAG, NARROW, NEGATIVE, BY_NAME, TAG) => items[1],
+        _ => 0
+    }
+}"#;
+        let component = build(&compiler, &dir, "constant-shift-counts", shift_count).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
         for (label, source) in [
             (
                 "unknown-length",
@@ -1644,6 +1684,47 @@ fn main() -> u64 {
             let error = build(&compiler, &dir, label, source).unwrap_err();
             assert!(error.contains("E0221"), "{label}: {error}");
         }
+    });
+}
+
+#[test]
+fn stage2_executes_wide_integer_surface_operators() {
+    with_large_stack(|| {
+        let dir = fresh("wide-integer-operators");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn unsigned(a: u128, b: u128) -> (u128, u128, u128) { (a +| b, a -| b, a *| b) }
+fn signed(a: i128, b: i128) -> (i128, i128, i128) { (a +| b, a -| b, a *| b) }
+fn left(a: u128, amount: i16) -> u128 { a <<% amount }
+fn right(a: i128, amount: u128) -> i128 { a >>% amount }
+fn narrow(a: u8, amount: u128) -> u8 { a <<% amount }
+fn checked(a: u8, amount: i128) -> u8 eff [Fail[ArithOverflow]] { a >> amount }
+fn main() -> u64 {
+    let umax = 340282366920938463463374607431768211455u128;
+    let imax = 170141183460469231731687303715884105727i128;
+    let imin = -170141183460469231731687303715884105728i128;
+    let count = 18446744073709551617u128;
+    let (ua, _, um) = unsigned(umax, 2);
+    let (_, us, _) = unsigned(1, umax);
+    let (ia, _, _) = signed(imax, 2);
+    let (_, is_, im) = signed(imin, 2);
+    let (_, _, forward) = signed(imin, -1);
+    let (_, _, reverse) = signed(-1, imin);
+    let (_, _, normal) = signed(-3, 14);
+    let rejected = handle Fail[ArithOverflow] in { checked(42, imin) } with {
+        return _value => false,
+        raise(_error, _resume) => true,
+    };
+    if ua == umax && um == umax && us == 0 && ia == imax && is_ == imin && im == imin
+        && forward == imax && reverse == imax && normal == -42 && left(21, -127i16) == 42
+        && right(-84, count) == -42 && narrow(21, count) == 42u8 && rejected
+    { 42 } else { 0 }
+}"#;
+        let component = build(&compiler, &dir, "wide-integer-operators", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
@@ -1790,16 +1871,22 @@ fn main() -> u64 {
     let pair: [u64; WIDTH] = [20, 22];
     let (a, b) = pair;
     let signed: (i8, i8, i8) = (-6, -128, 31);
-    match (a +% b, true, signed) { (RESULT, ENABLED, (LOW, WRAPPED, MASK)) => RESULT, _ => 0 }
+    match (a +% b, true, signed, 2u64) {
+        (RESULT, ENABLED, (LOW, WRAPPED, MASK), WIDTH) => RESULT,
+        _ => 0
+    }
 }
-#[test]
 "#,
         );
         std::fs::write(
             package.join("src/numbers.ves"),
             "use self::raw::VALUE as seed;
 pub const BITS: u64 = (seed << 5) | 4;
-pub const N: u64 = seed +% 1;
+pub const N: u64 = {
+    let width: u64 = seed;
+    let width: u64 = width +% 1;
+    width
+};
 pub const DISABLED: bool = false;
 pub const START: i8 = 0 - 4;",
         )
@@ -1809,6 +1896,28 @@ pub const START: i8 = 0 - 4;",
             "pub const VALUE: u64 = INPUT; const INPUT: u64 = 1;",
         )
         .unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let imported = r#"
+use @vesper/cranelift::{Ty};
+use @vesper/cranelift::codes::{TyCode};
+fn main() -> u64 {
+    let ty = Ty { code: 5 };
+    if ty.code == TyCode::I128 && ty.code == @vesper/cranelift::codes::TyCode::I128 {
+        42
+    } else { 0 }
+}"#;
+        let manifest = support::packages::source_probe_manifest(
+            "imported-value-enum",
+            "@vesper/cranelift",
+            "packages/vesper-cranelift",
+            imported,
+        );
+        write_probe(&package, &manifest, imported);
         let component = build_compiler_package_probe(&compiler, &dir).unwrap();
         assert_eq!(
             support::run(&component, &support::Ctx::default()).unwrap(),
@@ -1962,6 +2071,100 @@ fn main() -> u64 {
         ]
         .concat();
         assert!(core.windows(words.len()).any(|bytes| bytes == words));
+        let wide = r#"
+copy struct WideTable { first: u128, second: i128 }
+const FIRST: u128 = 0x1133557799bbddff0123456789abc001u128 +% 41u128;
+const SECOND: i128 = -0x00112233445566778899aabbccddeeffi128 -% 22i128;
+const TABLE: WideTable = WideTable { first: FIRST, second: SECOND };
+fn main() -> u64 {
+    let mut local = TABLE;
+    local.first = 0;
+    if local.first == 0u128 && TABLE.first == 0x1133557799bbddff0123456789abc02au128
+        && TABLE.second == -0x00112233445566778899aabbccddef15i128
+    { 42 } else { 0 }
+}
+"#;
+        let component = build(&compiler, &dir, "wide-static-tables", wide).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        for value in [
+            0x1133_5577_99bb_ddff_0123_4567_89ab_c02au128.to_le_bytes(),
+            (-0x0011_2233_4455_6677_8899_aabb_ccdd_ef15i128).to_le_bytes(),
+        ] {
+            assert!(core.windows(value.len()).any(|bytes| bytes == value));
+        }
+        let enums = r#"
+copy enum Reading { Missing, Sample(u128, f32) }
+const READING: Reading = Reading::Sample(340282366920938463463374607431768211455, -1.5);
+const MISSING: Reading = Reading::Missing;
+const OPT: Option[u64] = Option::Some(42);
+fn main() -> u64 {
+    match (READING, MISSING, OPT) {
+        (Reading::Sample(n, x), Reading::Missing, Option::Some(value)) =>
+            if n == 340282366920938463463374607431768211455 && x == -1.5f32 { value } else { 0 },
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "static-enum-tables", enums).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let payload = u64::from((-1.5f32).to_bits()).to_le_bytes();
+        assert!(core.windows(payload.len()).any(|bytes| bytes == payload));
+        let scalars = r#"
+const FLAT: f32 = (16_777_216.0 + 1.0) - 16_777_216.0;
+const NEGATIVE_ZERO: f32 = -0.0;
+const NAN: f64 = 0.0 / 0.0;
+const NEGATIVE_NAN: f64 = -NAN;
+const INF: f32 = 1.0 / 0.0;
+const TOTAL: f64 = 40.5 + 1.5;
+const NUMBERS: [f64; 2] = [TOTAL, TOTAL / 2.0];
+const NAME: Str = LABEL;
+const LABEL: Str = "ok";
+const WORDS: [u64; 2] = {
+    let value: u64 = 0x1234_5678_9abc_def0;
+    [value +% 1, ~value]
+};
+const TRUTH: bool = {
+    let x: bool = true;
+    !x || x
+};
+const SIGNED: [i64; 2] = {
+    let value: i64 = 37_014_234_111;
+    [-value, value]
+};
+fn main() -> u64 {
+    if FLAT == 0.0f32 && NEGATIVE_ZERO.to_bits() == 0x8000_0000u32
+        && NAN.to_bits() == 0x7ff8_0000_0000_0000u64
+        && NEGATIVE_NAN.to_bits() == 0xfff8_0000_0000_0000u64 && INF.to_bits() == 0x7f80_0000u32
+        && NUMBERS[0] == 42.0 && NUMBERS[1] == 21.0 && NAME.len() == 2
+        && TRUTH && WORDS[0] +% WORDS[1] == 0 && SIGNED[0] == -37_014_234_111i64 {
+        42
+    } else {
+        0
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "checked-scalar-tables", scalars).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let values = [42.0f64.to_le_bytes(), 21.0f64.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
+        let word = 0x1234_5678_9abc_def0u64;
+        let values = [(word + 1).to_le_bytes(), (!word).to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
+        let word = 37_014_234_111i64;
+        let values = [(-word).to_le_bytes(), word.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
     });
 }
 

@@ -24,13 +24,22 @@
 //!   literals becomes a call of [`TABLE_PREFIX`]`NAME` ([`lower_world`]),
 //!   which no pass inlines: natively it is a pointer to read-only data
 //!   ([`constant_bytes`]), copied to the stack first unless every use only
-//!   reads an element or a field (`TABLE[i]`).
+//!   reads an element or a field (`TABLE[i]`). The checked tables also
+//!   supply copy values to the evaluator without executing an initializer.
 use crate::ast::*;
 use crate::check::World;
 use crate::layout::{Layout, LayoutKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::parser::{ARRAY_SPLAT_BINDING, CONST_PREFIX, MAX_ARRAY_LENGTH};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticConstant {
+    pub(crate) ty: Type,
+    pub(crate) bytes: std::sync::Arc<[u8]>,
+    /// Copy values need no runtime constructor or resource registration.
+    pub(crate) copy: bool,
+}
 
 /// Prefix of the assignment operator of a lowered element write
 /// (`"[]="`, `"[]+="`, ...).
@@ -87,9 +96,7 @@ pub(crate) fn scalar_constant(function: &Function) -> Option<&Literal> {
         body = tail;
     }
     match &body.kind {
-        ExprKind::Literal(
-            value @ (Literal::Int(_) | Literal::WideInt(_) | Literal::Float(_) | Literal::Bool(_)),
-        ) => Some(value),
+        ExprKind::Literal(value) => Some(value),
         _ => None,
     }
 }
@@ -261,38 +268,37 @@ fn const_call(e: &Expr) -> Option<&str> {
 /// Rewrites the checked array operations of every function into the forms
 /// Place IR carries (see the module docs). Runs before IR lowering.
 pub fn lower_world(world: &mut World) {
+    let mut evaluator = ConstantEvaluator::new(world);
+    let scalars = world
+        .functions
+        .keys()
+        .filter(|name| is_const_function(name))
+        .filter_map(|name| Some((name.clone(), evaluator.named_literal(name, 0)?)))
+        .collect::<BTreeMap<_, _>>();
     // Constant aggregates natively read from read-only data.
     let tables = world
         .functions
         .iter()
-        .filter(|(name, f)| {
-            is_const_function(name)
-                && Layout::of(world, &f.result).is_ok_and(|l| l.aggregate())
-                && constant_bytes(world, f).is_ok_and(|b| b.is_some())
-        })
-        .map(|(name, _)| name.clone())
-        .collect::<BTreeSet<_>>();
-    let scalars = world
-        .functions
-        .iter()
         .filter_map(|(name, f)| {
-            if !is_const_function(name) {
+            if !is_const_function(name) || scalars.contains_key(name) {
                 return None;
             }
-            let value =
-                ConstantEvaluator::new(world).resolve(ConstantValue::new(f.body.as_ref()?), 0)?;
-            let ExprKind::Literal(
-                literal @ (Literal::Int(_)
-                | Literal::WideInt(_)
-                | Literal::Float(_)
-                | Literal::Bool(_)),
-            ) = &value.expr.kind
-            else {
+            let layout = Layout::of(world, &f.result).ok()?;
+            if !layout.aggregate() {
                 return None;
-            };
-            Some((name.clone(), literal.clone()))
+            }
+            let bytes = evaluator.bytes(f, &layout).ok()??;
+            Some((
+                name.clone(),
+                StaticConstant {
+                    ty: f.result.clone(),
+                    bytes: bytes.into(),
+                    copy: world.mode(&f.result, &BTreeMap::new()) == Mode::Copy,
+                },
+            ))
         })
-        .collect::<BTreeMap<_, _>>();
+        .collect();
+    world.constant_tables = tables;
     let mut functions = std::mem::take(&mut world.functions);
     for f in functions.values_mut() {
         if let Some(body) = &mut f.body {
@@ -314,7 +320,7 @@ pub fn lower_world(world: &mut World) {
                 {
                     if let Some(literal) = scalars.get(n.as_str()) {
                         e.kind = ExprKind::Literal(literal.clone());
-                    } else if tables.contains(n.as_str()) {
+                    } else if world.constant_tables.contains_key(n.as_str()) {
                         *n = format!("{TABLE_PREFIX}{n}");
                     }
                 }
@@ -326,8 +332,8 @@ pub fn lower_world(world: &mut World) {
 
 /// The callee of a use of a constant aggregate after [`lower_world`]:
 /// `$table$` followed by the constant function's name. It is not a function
-/// of the World, so no pass inlines it; the evaluator calls the constant's
-/// function and native code reads the constant's read-only data.
+/// of the World. Native code reads the checked data and the evaluator
+/// reconstructs copy values from it.
 pub const TABLE_PREFIX: &str = "$table$";
 
 /// The constant function a table read (`$table$` + its name) stands for.
@@ -394,7 +400,7 @@ fn lower_expr(e: &mut Expr, types: &mut TypeMap) {
                         span: at,
                     };
                     e.kind = ExprKind::Assign(
-                        format!("{WRITE_PREFIX}="),
+                        format!("{WRITE_PREFIX}=").into(),
                         Box::new(base),
                         Box::new(operands),
                     );
@@ -430,7 +436,7 @@ fn lower_expr(e: &mut Expr, types: &mut TypeMap) {
             };
             let base = (**base).clone();
             e.kind = ExprKind::Assign(
-                format!("{WRITE_PREFIX}{op}"),
+                format!("{WRITE_PREFIX}{op}").into(),
                 Box::new(base),
                 Box::new(operands),
             );
@@ -599,19 +605,11 @@ fn non_constant<'a>(
     }
 }
 
-/// The bytes of constant function `f`'s value in its native layout, when
-/// the value is a tree of literals, tuples, arrays, structs and other such
-/// constants; `None` for anything else (enums, operators, floats in an
-/// `f32` field, ...), whose uses then call the function.
+/// The bytes of a constant's inline scalar or aggregate value in its
+/// native layout, when its checked initializer can be encoded.
 pub fn constant_bytes(world: &World, f: &Function) -> Result<Option<Vec<u8>>, String> {
     let layout = Layout::of(world, &f.result)?;
-    let mut out = vec![0u8; layout.size as usize];
-    let Some(body) = &f.body else {
-        return Ok(None);
-    };
-    let ok =
-        ConstantEvaluator::new(world).encode(ConstantValue::new(body), &layout, &mut out, 0, 0)?;
-    Ok(ok.then_some(out))
+    ConstantEvaluator::new(world).bytes(f, &layout)
 }
 
 const MAX_CONST_DEPTH: usize = 64;
@@ -646,6 +644,7 @@ struct ConstantBinding<'a> {
 struct ConstantEvaluator<'a> {
     world: &'a World,
     bindings: Vec<ConstantBinding<'a>>,
+    literals: BTreeMap<&'a str, Literal>,
 }
 
 impl<'a> ConstantEvaluator<'a> {
@@ -653,13 +652,38 @@ impl<'a> ConstantEvaluator<'a> {
         Self {
             world,
             bindings: Vec::new(),
+            literals: BTreeMap::new(),
         }
+    }
+
+    fn bytes(
+        &mut self,
+        function: &'a Function,
+        layout: &Layout,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(body) = &function.body else {
+            return Ok(None);
+        };
+        let mut out = vec![0; layout.size as usize];
+        let ok = self.encode(ConstantValue::new(body), layout, &mut out, 0, 0)?;
+        Ok(ok.then_some(out))
+    }
+
+    fn named_literal(&mut self, name: &'a str, depth: usize) -> Option<Literal> {
+        if let Some(value) = self.literals.get(name) {
+            return Some(value.clone());
+        }
+        let body = self.world.functions.get(name)?.body.as_ref()?;
+        let literal = self.literal(ConstantValue::new(body), depth)?;
+        self.literals.insert(name, literal.clone());
+        Some(literal)
     }
 
     fn resolve(
         &mut self,
         mut value: ConstantValue<'a>,
         mut depth: usize,
+        resolve_named_constants: bool,
     ) -> Option<ConstantValue<'a>> {
         loop {
             if depth > MAX_CONST_DEPTH {
@@ -669,12 +693,17 @@ impl<'a> ConstantEvaluator<'a> {
             value = match &value.expr.kind {
                 ExprKind::Name(name) => {
                     let mut scope = value.binding;
-                    loop {
-                        let binding = self.bindings.get(scope?)?;
+                    let mut resolved = None;
+                    while let Some(binding) = scope.and_then(|i| self.bindings.get(i)) {
                         if binding.name == name {
-                            break binding.value;
+                            resolved = Some(binding.value);
+                            break;
                         }
                         scope = binding.value.binding;
+                    }
+                    match resolved {
+                        Some(bound) => bound,
+                        None => return self.world.constructor(name).map(|_| value),
                     }
                 }
                 ExprKind::Block { statements, tail } => {
@@ -706,23 +735,25 @@ impl<'a> ConstantEvaluator<'a> {
                     };
                     let name = name.strip_prefix(TABLE_PREFIX).unwrap_or(name);
                     if !is_const_function(name) {
-                        return None;
+                        return self.world.constructor(name).map(|_| value);
+                    }
+                    if !resolve_named_constants {
+                        return Some(value);
                     }
                     ConstantValue::new(self.world.functions.get(name)?.body.as_ref()?)
                 }
                 ExprKind::Field(base, field) => {
-                    let base = self.resolve(value.child(base), depth)?;
+                    let base = self.resolve(value.child(base), depth, true)?;
                     let ExprKind::Struct { fields, .. } = &base.expr.kind else {
                         return None;
                     };
                     base.child(&fields.iter().find(|(name, _)| name == field)?.1)
                 }
                 ExprKind::Index(base, index) => {
-                    let index = self.resolve(value.child(index), depth)?;
-                    let ExprKind::Literal(Literal::Int(index)) = index.expr.kind else {
+                    let Literal::Int(index) = self.literal(value.child(index), depth)? else {
                         return None;
                     };
-                    let base = self.resolve(value.child(base), depth)?;
+                    let base = self.resolve(value.child(base), depth, true)?;
                     let ExprKind::Tuple(entries) = &base.expr.kind else {
                         return None;
                     };
@@ -730,6 +761,35 @@ impl<'a> ConstantEvaluator<'a> {
                 }
                 _ => return Some(value),
             };
+        }
+    }
+
+    fn literal(&mut self, value: ConstantValue<'a>, depth: usize) -> Option<Literal> {
+        let value = self.resolve(value, depth, false)?;
+        if let Some(name) = const_call(value.expr) {
+            return self.named_literal(name, depth + 1);
+        }
+        let next = depth + 1;
+        match &value.expr.kind {
+            ExprKind::Literal(literal) => Some(literal.clone()),
+            ExprKind::Unary(op, operand) => {
+                let ty = type_at(&self.world.types, operand)?;
+                let literal = self.literal(value.child(operand), next)?;
+                crate::runtime::constant_operation(op, (literal, ty), None)
+            }
+            ExprKind::Binary(op, left, right) => {
+                let left_ty = type_at(&self.world.types, left)?;
+                let lhs = self.literal(value.child(left), next)?;
+                if (op == "&&" && lhs == Literal::Bool(false))
+                    || (op == "||" && lhs == Literal::Bool(true))
+                {
+                    return Some(lhs);
+                }
+                let right_ty = type_at(&self.world.types, right)?;
+                let rhs = self.literal(value.child(right), next)?;
+                crate::runtime::constant_operation(op, (lhs, left_ty), Some((rhs, right_ty)))
+            }
+            _ => None,
         }
     }
 
@@ -741,7 +801,27 @@ impl<'a> ConstantEvaluator<'a> {
         at: usize,
         depth: usize,
     ) -> Result<bool, String> {
-        let Some(value) = self.resolve(value, depth) else {
+        // Table bytes contain inline values only. These types carry native
+        // pointers that cannot be reconstructed from an initializer's bits.
+        if crate::strings::is_text(&layout.ty)
+            || crate::fip::box_inner(self.world, &layout.ty).is_some()
+        {
+            return Ok(false);
+        }
+        if matches!(layout.kind, LayoutKind::Scalar) {
+            let Some(bits) = self
+                .literal(value, depth)
+                .and_then(|literal| scalar_bits(&literal, &layout.ty))
+            else {
+                return Ok(false);
+            };
+            put_word(out, at, bits as u64);
+            if layout.size as usize == size_of::<u128>() {
+                put_word(out, at + size_of::<u64>(), (bits >> u64::BITS) as u64);
+            }
+            return Ok(true);
+        }
+        let Some(value) = self.resolve(value, depth, true) else {
             return Ok(false);
         };
         match &value.expr.kind {
@@ -765,13 +845,17 @@ impl<'a> ConstantEvaluator<'a> {
                 }
                 Ok(true)
             }
-            ExprKind::Struct { fields: values, .. } => {
-                let LayoutKind::Product(fields) = &layout.kind else {
+            ExprKind::Struct {
+                name,
+                fields: values,
+            } => {
+                let Some((tag, fields)) = layout.variant(name) else {
                     return Ok(false);
                 };
                 if fields.len() != values.len() {
                     return Ok(false);
                 }
+                write_tag(layout, out, at, tag);
                 for f in fields {
                     let Some((_, e)) = values.iter().find(|(n, _)| *n == f.name) else {
                         return Ok(false);
@@ -788,11 +872,41 @@ impl<'a> ConstantEvaluator<'a> {
                 }
                 Ok(true)
             }
-            ExprKind::Literal(_) | ExprKind::Unary(..) => {
-                let Some(w) = scalar_word(value.expr, &layout.ty) else {
+            ExprKind::Call { callee, args, .. } => {
+                let ExprKind::Name(name) = &callee.kind else {
                     return Ok(false);
                 };
-                out[at..at + 8].copy_from_slice(&w.to_ne_bytes());
+                if self.world.constructor(name).is_none() {
+                    return Ok(false);
+                }
+                let Some((tag, fields)) = layout.variant(name) else {
+                    return Ok(false);
+                };
+                if fields.len() != args.len() {
+                    return Ok(false);
+                }
+                write_tag(layout, out, at, tag);
+                for (field, arg) in fields.iter().zip(args) {
+                    if !self.encode(
+                        value.child(&arg.expr),
+                        &field.layout,
+                        out,
+                        at + field.offset as usize,
+                        depth + 1,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            ExprKind::Name(name) => {
+                let Some((tag, [])) = layout.variant(name) else {
+                    return Ok(false);
+                };
+                if self.world.constructor(name).is_none() {
+                    return Ok(false);
+                }
+                write_tag(layout, out, at, tag);
                 Ok(true)
             }
             _ => Ok(false),
@@ -800,28 +914,26 @@ impl<'a> ConstantEvaluator<'a> {
     }
 }
 
-/// The native word of a scalar constant of type `ty`: integers in their
-/// canonical sign- or zero-extended form, `bool` as 0 or 1, `f64` bits.
-fn scalar_word(e: &Expr, ty: &Type) -> Option<u64> {
-    let (negative, literal) = match &e.kind {
-        ExprKind::Literal(l) => (false, l),
-        ExprKind::Unary(op, v) if op == "-" => match &v.kind {
-            ExprKind::Literal(l) => (true, l),
-            _ => return None,
-        },
-        _ => return None,
-    };
+fn put_word(out: &mut [u8], at: usize, word: u64) {
+    out[at..at + size_of::<u64>()].copy_from_slice(&word.to_ne_bytes());
+}
+
+fn write_tag(layout: &Layout, out: &mut [u8], at: usize, tag: usize) {
+    if matches!(layout.kind, LayoutKind::Enum(_)) {
+        put_word(out, at, tag as u64);
+    }
+}
+
+/// Integers are sign- or zero-extended, floats retain their declared width.
+fn scalar_bits(literal: &Literal, ty: &Type) -> Option<u128> {
     match (literal, ty.name()) {
-        (Literal::Bool(b), "bool") if !negative => Some(u64::from(*b)),
-        (Literal::Float(x), "f64") => Some(if negative { -*x } else { *x }.to_bits()),
+        (Literal::Bool(b), "bool") => Some(u128::from(*b)),
+        (Literal::Float(x), "f64") => Some(u128::from(x.to_bits())),
+        (Literal::Float(x), "f32") => Some(u128::from((*x as f32).to_bits())),
+        (Literal::WideInt(n), "u128") => Some(*n),
         (Literal::Int(n), name) => {
             let kind = crate::numeric::IntegerKind::from_name(name)?;
-            // A 128-bit scalar takes two words: such tables are not encoded.
-            if kind.wide() {
-                return None;
-            }
-            let n = if negative { n.checked_neg()? } else { *n };
-            kind.fits(n).then_some(n as i64 as u64)
+            kind.fits(*n).then_some(*n as u128)
         }
         _ => None,
     }
