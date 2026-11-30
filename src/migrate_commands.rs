@@ -85,14 +85,28 @@ fn checked_package(
             diagnostic.diagnostic.code, diagnostic.diagnostic.message
         ));
     }
+    let relative = file.strip_prefix(root).map_err(|e| e.to_string())?;
     let source_file = package
         .root_package_files
         .iter()
         .filter_map(|&id| package.sources.files.get(id))
         .find(|entry| {
-            Path::new(&entry.display)
-                .canonicalize()
-                .is_ok_and(|path| path == file)
+            entry
+                .id
+                .as_ref()
+                .is_some_and(|id| id.package == package.package && id.relative == relative)
+        })
+        .or_else(|| {
+            // A package can expose its source directory through a symlink.
+            package
+                .root_package_files
+                .iter()
+                .map(|&i| &package.sources.files[i])
+                .find(|entry| {
+                    Path::new(&entry.display)
+                        .canonicalize()
+                        .is_ok_and(|path| path == file)
+                })
         })
         .ok_or("the source is outside the active package modules")?;
     // The loader may replace include_str() or expand local sugar. In that
@@ -113,11 +127,7 @@ fn checked_package(
         (checked.map(|_| ()).map_err(|e| e.to_string()), markers)
     };
     result?;
-    let local_span = |span: std::ops::Range<usize>| {
-        let base = source_file.base;
-        (span.start >= base && span.end <= base + source.len())
-            .then(|| span.start - base..span.end - base)
-    };
+    let local_span = |span| source_file.local_span(&span);
     Ok(markers
         .into_iter()
         .filter_map(|marker| {
@@ -223,5 +233,48 @@ fn main() -> u64 {
         assert!(candidate.contains("add(inout (n), two)"));
         assert!(candidate.contains("close(/* owned */ sink (one)) +% close(Ticket { id: 21 })"));
         assert_eq!(rewrite(&candidate, checked).unwrap(), candidate);
+    }
+
+    #[test]
+    fn leaves_trait_receivers_unmarked() {
+        let source = "
+linear struct Ticket { id: u64 }
+trait Redeem {
+    fn redeem(sink self) -> u64;
+}
+impl Redeem for Ticket {
+    fn redeem(sink self) -> u64 {
+        let Ticket { id } = self;
+        id
+    }
+}
+fn main() -> u64 {
+    let ticket = Ticket { id: 42 };
+    ticket.redeem()
+}";
+        assert_eq!(rewrite(source, checked).unwrap(), source);
+    }
+
+    #[test]
+    fn marks_owned_arguments_of_region_operations() {
+        let source = "
+linear struct Ticket { id: u64 }
+fn main() -> u64 {
+    region r {
+        let checkpoint = r.checkpoint();
+        r.commit(checkpoint);
+        let old = r.checkpoint();
+        r.rewind(old);
+        let ticket = Ticket { id: 42 };
+        let boxed = r.box(ticket);
+        let Ticket { id } = r.take(boxed);
+        id
+    }
+}";
+        let candidate = rewrite(source, checked).unwrap();
+        assert!(candidate.contains("r.commit(sink checkpoint);"));
+        assert!(candidate.contains("r.rewind(sink old);"));
+        assert!(candidate.contains("r.box(sink ticket);"));
+        assert!(candidate.contains("r.take(sink boxed);"));
     }
 }

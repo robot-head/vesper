@@ -122,11 +122,18 @@ pub struct FrontendChecked {
 
 /// [`check::check`]: elaborate under [`DEFAULT_PACKAGE`].
 pub fn check_module(module: &Module) -> Checked {
+    check::call_markers::require(|| check_source_module(module, None))
+}
+
+pub(crate) fn check_source_module(
+    module: &Module,
+    retained: Option<&mut Option<crate::ir::Program>>,
+) -> Checked {
     if !has_frontend_syntax(module)
         && !builtin_traits::wanted(module)
         && !crate::dyn_fn::uses_fn_objects(module)
     {
-        return check::check_core(module, None).0;
+        return check::check_core_with_ir(module, None, retained).0;
     }
     let options = FrontendOptions {
         checked_only: true,
@@ -353,6 +360,9 @@ fn check_lowered_package(
         }
     };
     let (mut checked, _) = check::check_core(&pass2, None);
+    check::call_markers::relocate(|span| {
+        (!fe.spans.is_builtin(span)).then(|| fe.spans.source_span(span))
+    });
     // Vtable stubs stay declarations in the World.
     fe.spans.drop_stub_errors(&mut checked.diagnostics);
     fe.spans.relocate(&mut checked.diagnostics);
@@ -3469,6 +3479,7 @@ fn rewrite_expr(
                         }
                         _ => (default_pass, false, &**base),
                     };
+                    crate::check::call_markers::exclude_receiver(key, &operand.span);
                     args.insert(
                         0,
                         Arg {

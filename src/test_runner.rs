@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use vesper::{
-    anvil_hash::{FunctionGraph, VerdictCache, property_declarations_hash},
+    anvil_hash::{FunctionGraph, VerdictCache, checked_property_declarations_hash},
     anvil_sim::{
         format_value_literal, run_property_test, run_simpulse_test_on_world, write_vchrono_capsule,
     },
@@ -1264,6 +1264,7 @@ fn run_unit_suite(opts: &Options) -> Result<(bool, Vec<FileUnitTests>, Option<Ev
             .map(|cache| VerdictInputs {
                 cache,
                 module: &program.module,
+                world: checked.world(),
                 graph: OnceCell::new(),
                 declarations: OnceCell::new(),
                 source_hash: OnceCell::new(),
@@ -1300,6 +1301,7 @@ fn run_unit_suite(opts: &Options) -> Result<(bool, Vec<FileUnitTests>, Option<Ev
 struct VerdictInputs<'a> {
     cache: &'a VerdictCache,
     module: &'a Module,
+    world: &'a World,
     graph: OnceCell<FunctionGraph>,
     declarations: OnceCell<Option<blake3::Hash>>,
     source_hash: OnceCell<blake3::Hash>,
@@ -1321,12 +1323,12 @@ impl VerdictInputs<'_> {
         }
         let graph = self
             .graph
-            .get_or_init(|| FunctionGraph::from_module(self.module));
+            .get_or_init(|| FunctionGraph::from_checked_module(self.module, self.world));
         let mut digest = graph.transitive_fn_blake3(&test.func.name)?;
         let declarations = if test.plan.primary_mode == TestMode::Property {
             *self
                 .declarations
-                .get_or_init(|| property_declarations_hash(self.module))
+                .get_or_init(|| checked_property_declarations_hash(self.module, self.world))
         } else {
             None
         };
