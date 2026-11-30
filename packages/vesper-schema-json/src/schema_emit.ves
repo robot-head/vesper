@@ -197,14 +197,14 @@ fn bool_token(in doc: Doc, in input: Slice[u8], index: u64) -> Option[bool] {
     }
 }
 
-// Return permitted false/true values after intersecting supported boolean
-// const and enum constraints. Non-boolean members fail closed.
+// Return permitted false/true/null values after intersecting supported
+// constraints. Other value types fail closed.
 pub fn boolean_domain(
     in doc: Doc,
     in input: Slice[u8],
     property: u64,
     budget: JsonBudget
-) -> Option[(bool, bool)] {
+) -> Option[(bool, bool, bool)] {
     let (const_ok, constant) = object_member(
         in doc,
         in input,
@@ -224,15 +224,26 @@ pub fn boolean_domain(
     }
     let mut allow_false = true;
     let mut allow_true = true;
+    let mut allow_null = true;
     match constant {
         Option::None => (),
         Option::Some(index) => {
-            let value = match bool_token(in doc, in input, index) {
-                Option::Some(v) => v,
-                Option::None => return Option::None
-            };
-            allow_false = !value;
-            allow_true = value;
+            match tok(in doc.tokens, index).kind {
+                Kind::Null => {
+                    allow_false = false;
+                    allow_true = false;
+                },
+                Kind::Bool => {
+                    let value = match bool_token(in doc, in input, index) {
+                        Option::Some(v) => v,
+                        Option::None => return Option::None,
+                    };
+                    allow_false = !value;
+                    allow_true = value;
+                    allow_null = false;
+                },
+                _ => return Option::None,
+            }
         },
     }
     match enumeration {
@@ -246,35 +257,48 @@ pub fn boolean_domain(
             let mut pos = wrapping_add(index, 1);
             let mut has_false = false;
             let mut has_true = false;
+            let mut has_null = false;
             loop {
                 if pos >= array.next {
                     break;
                 }
-                let value = match bool_token(in doc, in input, pos) {
-                    Option::Some(v) => v,
-                    Option::None => return Option::None
-                };
-                if value {
-                    if has_true {
-                        return Option::None;
-                    }
-                    has_true = true;
-                } else {
-                    if has_false {
-                        return Option::None;
-                    }
-                    has_false = true;
+                match tok(in doc.tokens, pos).kind {
+                    Kind::Null => {
+                        if has_null {
+                            return Option::None;
+                        }
+                        has_null = true;
+                    },
+                    Kind::Bool => {
+                        let value = match bool_token(in doc, in input, pos) {
+                            Option::Some(v) => v,
+                            Option::None => return Option::None,
+                        };
+                        if value {
+                            if has_true {
+                                return Option::None;
+                            }
+                            has_true = true;
+                        } else {
+                            if has_false {
+                                return Option::None;
+                            }
+                            has_false = true;
+                        }
+                    },
+                    _ => return Option::None,
                 }
                 pos = tok(in doc.tokens, pos).next;
             }
-            if !has_false && !has_true {
+            if !has_false && !has_true && !has_null {
                 return Option::None;
             }
             allow_false = allow_false && has_false;
             allow_true = allow_true && has_true;
+            allow_null = allow_null && has_null;
         },
     }
-    Option::Some((allow_false, allow_true))
+    Option::Some((allow_false, allow_true, allow_null))
 }
 
 // Called after the containing schema has been validated by emit_record.
@@ -608,25 +632,6 @@ fn emit_record_mode(
         if nullable && is_required && patch {
             return Option::None;
         }
-        if nullable && !patch {
-            let (const_ok, constant) = object_member(
-                in doc,
-                in input[schema.start..schema.end],
-                property_index,
-                in "const".as_bytes(),
-                budget
-            );
-            let (enum_ok, enumeration) = object_member(
-                in doc,
-                in input[schema.start..schema.end],
-                property_index,
-                in "enum".as_bytes(),
-                budget
-            );
-            if !const_ok || !enum_ok || constant != Option::None || enumeration != Option::None {
-                return Option::None;
-            }
-        }
         output.extend(in "    pub field_".as_bytes());
         output.extend(in name.as_slice());
         output.extend(in ": ".as_bytes());
@@ -696,11 +701,11 @@ test {
         }
     }
 
-    fn test_nullable_constraints_fail_closed() -> bool {
+    fn test_nullable_constraints_are_accepted() -> bool {
         let schema = "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":[\"boolean\",\"null\"],\"const\":true}}}";
         let range = SourceRange { start: 0, end: schema.len() };
         emit_record(in schema.as_bytes(), range, in "R".as_bytes(), budget(), 1, 512)
-            == Option::None
+            != Option::None
     }
     fn test_additional_properties_rejects_invalid_and_duplicate_values() -> bool {
         let duplicate = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":true,\"additionalProperties\":false}";
