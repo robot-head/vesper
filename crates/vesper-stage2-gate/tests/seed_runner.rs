@@ -635,8 +635,8 @@ fn main() -> u64 {
     let mut ticket = Ticket { n: 38 };
     let mut values = ChunkSeq[u64]::new();
     (inout values).push(3);
-    let sink: u64 = 0;
-    (inout ticket).bump((in values).len() +% (sink | 3));
+    let r#sink: u64 = 0;
+    (inout ticket).bump((in values).len() +% (r#sink | 3));
     (sink ticket).finish()
 }
 "#;
