@@ -77,11 +77,13 @@ const PROGRAMS: &[(&str, &str)] = &[
     (
         "forge_tests.ves",
         r#"sugar take_right: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }
-macro answer()->expr{quote{42}}
+copy struct Marker { value: i64 }
+fn plain(in value: i64) -> i64 { value }
+macro answer($x:expr)->expr{quote{plain($x)}}
 test {
-    fn extra() -> i64 { answer!() }
+    fn extra() -> i64 { answer!(42) }
 }
-fn main() -> i64 { 1 .+ answer!() }
+fn main() -> i64 { 1 .+ answer!(42) }
 "#,
     ),
     (
