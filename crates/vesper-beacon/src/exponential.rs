@@ -25,11 +25,10 @@ pub const EXP_HISTOGRAM_MAX_SCALE: i32 = 20;
 /// Coarsest scale; at -10 every `u64` maps to bucket 0 or -1.
 pub const EXP_HISTOGRAM_MIN_SCALE: i32 = -10;
 
-/// The port build keeps the same counts array and the scalars in the port's
-/// `ExpState` mirror (the sum as two words); Vesper updates them in place.
+/// The port build keeps the counts array and the scalars in one `ExpState`
+/// mirror (the sum as two words); Vesper updates it in place.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExponentialHistogram {
-    counts: [u64; EXP_HISTOGRAM_BUCKETS],
     state: crate::port::repr::ExpState,
 }
 impl Eq for ExponentialHistogram {}
@@ -37,7 +36,6 @@ impl Default for ExponentialHistogram {
     fn default() -> Self {
         use vesper_port_abi::Word;
         Self {
-            counts: [0; EXP_HISTOGRAM_BUCKETS],
             state: crate::port::repr::ExpState {
                 scale: Word::new(EXP_HISTOGRAM_MAX_SCALE),
                 offset: Word::new(0),
@@ -48,6 +46,7 @@ impl Default for ExponentialHistogram {
                 sum_hi: 0,
                 min: u64::MAX,
                 max: 0,
+                counts: [0; EXP_HISTOGRAM_BUCKETS],
             },
         }
     }
@@ -57,7 +56,7 @@ impl Default for ExponentialHistogram {
 pub fn exp_bucket_index(v: u64, scale: i32) -> i32 {
     debug_assert!(v >= 1);
     debug_assert!((EXP_HISTOGRAM_MIN_SCALE..=EXP_HISTOGRAM_MAX_SCALE).contains(&scale));
-    crate::port::no_overflow(crate::port::exp_bucket_index(v, scale))
+    crate::port::exp_bucket_index(v, scale)
 }
 
 impl ExponentialHistogram {
@@ -70,7 +69,7 @@ impl ExponentialHistogram {
         self.state.offset.get()
     }
     pub fn positive_counts(&self) -> &[u64] {
-        &self.counts[..self.state.len]
+        &self.state.counts[..self.state.len]
     }
     pub fn zero_count(&self) -> u64 {
         self.state.zero_count
@@ -90,10 +89,6 @@ impl ExponentialHistogram {
     /// Records one observation. All checks precede mutation: on error the
     /// histogram is unchanged.
     pub fn record(&mut self, value: u64) -> Result<(), HistogramError> {
-        match crate::port::exp_record(&mut self.counts, &mut self.state, value) {
-            Ok(()) => Ok(()),
-            Err(crate::port::ExpRecordError::HistogramError(e)) => Err(e),
-            Err(crate::port::ExpRecordError::ArithOverflow(e)) => crate::port::no_overflow(Err(e)),
-        }
+        crate::port::exp_record(&mut self.state, value)
     }
 }
