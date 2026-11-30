@@ -1790,7 +1790,10 @@ fn main() -> u64 {
     let pair: [u64; WIDTH] = [20, 22];
     let (a, b) = pair;
     let signed: (i8, i8, i8) = (-6, -128, 31);
-    match (a +% b, true, signed) { (RESULT, ENABLED, (LOW, WRAPPED, MASK)) => RESULT, _ => 0 }
+    match (a +% b, true, signed, 2u64) {
+        (RESULT, ENABLED, (LOW, WRAPPED, MASK), WIDTH) => RESULT,
+        _ => 0
+    }
 }
 #[test]
 "#,
