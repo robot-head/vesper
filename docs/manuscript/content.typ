@@ -1634,14 +1634,12 @@ pub fn derive_wire_hash(in schema: AdtSchema) -> Result[CstItem, MacroDiag] {
 
 User-extensible syntax usually forces a trade-off that conflicts with verified systems programming. Unstructured token-tree macros (`macro_rules!`) preserve import-free lexing at the cost of mandatory `!` call-site sigils, opaque interiors where canonical formatters bail out, and silent mutation or consumption of caller variables (`my_macro!(x)` expanding to `&mut x` or `drop(x)`). Conversely, dynamic parser-table extensions (#link("https://arxiv.org/abs/2001.10490")[Lean 4 `syntax`], Agda mixfix) couple Stage 1 parsing to transitive module imports. That coupling defeats the import-free parsing goal (#link(<ch-2-1>)[Section 2.1]), the snippet-level *Chroma* Tier 0 highlighting target (#link(<ch-20>)[Chapter 21]), and comment-preserving *Stylus* formatting (#link(<ch-18>)[Chapter 19]).
 
-Vesper proposes to address both problems through *Skeletal Enforestation* (`sugar`, Tier 0 of Vesper Forge), adapting #link("https://gopiandcode.uk/pdfs/rhombus-oopsla23.pdf")[Rhombus Shrubbery enforestation] to Vesper's LL(2) grammar and four-mode place calculus. Stylus implements import-free surface parsing and formatting of these slots using the disambiguation rules in #link(<ch-2-2>)[Section 2.2]. The compiler resolves user-defined rules and expands them to core expressions, statements, or items before type checking and execution. Modules can combine sugar with the supported expression-macro profile. For example, `vesper run` prints `42` for this module. The sugar selects the right operand and the expression macro returns it.
+Vesper proposes to address both problems through *Skeletal Enforestation* (`sugar`, Tier 0 of Vesper Forge), adapting #link("https://gopiandcode.uk/pdfs/rhombus-oopsla23.pdf")[Rhombus Shrubbery enforestation] to Vesper's LL(2) grammar and four-mode place calculus. Stylus implements import-free surface parsing and formatting of these slots using the disambiguation rules in #link(<ch-2-2>)[Section 2.2]. The compiler resolves user-defined rules and expands them to core expressions, statements, or items before type checking and execution. Rules can compose across syntax forms. In the following module, the infix rule selects the right operand and the hygienic call rule returns it. Running the module prints `42`.
 
 #_compact-listing[
 ```rust
-macro keep($value: expr) -> expr {
-    quote {
-        $value
-    }
+sugar keep: call {
+    rule (keep!($value:expr)) => { $value }
 }
 sugar second: infix(`.+`, additive, left) {
     rule ($left:expr .+ $right:expr) => {
@@ -1654,7 +1652,7 @@ fn main() -> i64 {
 ```
 ]
 
-The expression-macro checker resolves a closed set of functions. In a package, functions that contain a macro invocation and the functions they call must resolve within that set. Other functions in the file can use package imports normally. The rule expander also diagnoses templates whose opaque token-tree headers leave the scope or evaluation count of a substitution ambiguous.
+The checker for legacy expression macros resolves a closed set of functions. In a package, functions that contain a macro invocation and the functions they call must resolve within that set. Other functions in the file can use package imports normally. The rule expander also diagnoses templates whose opaque token-tree headers leave the scope or evaluation count of a substitution ambiguous.
 
 The table compares the intended properties:
 
