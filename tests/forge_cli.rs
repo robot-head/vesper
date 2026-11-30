@@ -163,6 +163,11 @@ macro keep($x:expr) -> expr { quote { $x } }
 fn main() -> u64 { keep!(twice!(21)) }
 "#,
     );
+    let rejected = output(Command::new(binary()).arg("check").arg(&fixture.path));
+    assert!(!rejected.status.success());
+    let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+    assert!(diagnostic.contains("E0145"), "{diagnostic}");
+    assert!(diagnostic.contains("vesper forge migrate"), "{diagnostic}");
     let migrated = output(
         Command::new(binary())
             .args(["forge", "migrate"])
