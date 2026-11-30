@@ -537,7 +537,7 @@ impl PortState {
     fn new(links: &[Link]) -> Self {
         let mut lu = Vec::with_capacity(2 * links.len());
         let mut lf = vec![0.0; PORT_LF * links.len()];
-        for (l, f) in links.iter().zip(lf.chunks_exact_mut(PORT_LF)) {
+        for (l, f) in links.iter().zip(lf.as_chunks_mut::<PORT_LF>().0.iter_mut()) {
             lu.extend([l.parent.map_or(0, |p| p as u64 + 1), u64::from(l.revolute)]);
             f[0..3].copy_from_slice(&l.axis);
             f[3..6].copy_from_slice(&l.offset);
