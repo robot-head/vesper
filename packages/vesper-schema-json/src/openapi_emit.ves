@@ -1,4 +1,4 @@
-use @vesper/serde::{string_decode, Kind, Limits, doc_new};
+use @vesper/serde::{string_decode, Doc, Error, Kind, Limits, doc_i64, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
 use self::openapi::{
@@ -13,16 +13,98 @@ const LOWER_Z: u8 = 122;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 const UNDERSCORE: u8 = 95;
-const HUNDRED: u64 = 100;
 const TEN: u64 = 10;
+const MINUS_SIGN: u8 = 45;
 const ROOT: u64 = 0;
 const SINGLE_MEMBER_OBJECT_TOKENS: u64 = 3;
+const TYPE_KEY: Str = "type";
+const MINIMUM_KEY: Str = "minimum";
+const MAXIMUM_KEY: Str = "maximum";
+const FORMAT_KEY: Str = "format";
 const BOOLEAN_TYPE: Str = "boolean";
 const INTEGER_TYPE: Str = "integer";
+const INT32_FORMAT: Str = "int32";
+const INT64_FORMAT: Str = "int64";
+const INT32_MIN: i64 = -2147483648;
+const INT32_MAX: i64 = 2147483647;
+
+copy enum IntegerWidth {
+    Signed32,
+    Signed64,
+}
+
+copy struct IntegerSchema {
+    width: IntegerWidth,
+    minimum: Option[i64],
+    maximum: Option[i64],
+}
 
 copy enum ScalarParameter {
     Boolean,
-    Integer,
+    Integer(IntegerSchema),
+}
+
+fn integer_bound(in doc: Doc, in source: Slice[u8], index: u64) -> Option[i64] {
+    handle Fail[Error] in {
+        Option::Some(doc_i64(in doc, in source, index))
+    } with {
+        return value => value,
+        raise(_error, _continuation) => Option::None,
+    }
+}
+
+fn integer_schema(in doc: Doc, in source: Slice[u8]) -> Option[IntegerSchema] {
+    let mut schema = IntegerSchema {
+        width: IntegerWidth::Signed64,
+        minimum: Option::None,
+        maximum: Option::None,
+    };
+    let mut member: u64 = 1;
+    while member < tok(in doc.tokens, ROOT).next {
+        let key = match decoded_string(in doc, in source, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let value = wrapping_add(member, 1);
+        if key.as_slice().eq(in MINIMUM_KEY.as_bytes()) {
+            schema.minimum = integer_bound(in doc, in source, value);
+            if schema.minimum == Option::None {
+                return Option::None;
+            }
+        } else if key.as_slice().eq(in MAXIMUM_KEY.as_bytes()) {
+            schema.maximum = integer_bound(in doc, in source, value);
+            if schema.maximum == Option::None {
+                return Option::None;
+            }
+        } else if key.as_slice().eq(in FORMAT_KEY.as_bytes()) {
+            let format = match decoded_string(in doc, in source, value) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            if format.as_slice().eq(in INT32_FORMAT.as_bytes()) {
+                schema.width = IntegerWidth::Signed32;
+            } else if !format.as_slice().eq(in INT64_FORMAT.as_bytes()) {
+                return Option::None;
+            }
+        } else if !key.as_slice().eq(in TYPE_KEY.as_bytes()) {
+            return Option::None;
+        }
+        member = tok(in doc.tokens, value).next;
+    }
+    if schema.width == IntegerWidth::Signed32 {
+        schema.minimum = match schema.minimum {
+            Option::Some(value) if value > INT32_MIN => Option::Some(value),
+            _ => Option::Some(INT32_MIN),
+        };
+        schema.maximum = match schema.maximum {
+            Option::Some(value) if value < INT32_MAX => Option::Some(value),
+            _ => Option::Some(INT32_MAX),
+        };
+    }
+    match (schema.minimum, schema.maximum) {
+        (Option::Some(minimum), Option::Some(maximum)) if minimum > maximum => Option::None,
+        _ => Option::Some(schema),
+    }
 }
 
 fn parameter_type(
@@ -53,14 +135,11 @@ fn parameter_type(
         Kind::Object => {},
         _ => return Option::None
     }
-    if root.next != SINGLE_MEMBER_OBJECT_TOKENS {
-        return Option::None;
-    }
     let (checked, found) = lookup_checked(
         in doc,
         in source,
         ROOT,
-        in "type".as_bytes(),
+        in TYPE_KEY.as_bytes(),
         budget.max_work
     );
     if !checked {
@@ -74,10 +153,13 @@ fn parameter_type(
         Option::Some(value) => value,
         Option::None => return Option::None
     };
-    if kind.as_slice().eq(in BOOLEAN_TYPE.as_bytes()) {
+    if kind.as_slice().eq(in BOOLEAN_TYPE.as_bytes()) && root.next == SINGLE_MEMBER_OBJECT_TOKENS {
         Option::Some(ScalarParameter::Boolean)
     } else if allow_integer && kind.as_slice().eq(in INTEGER_TYPE.as_bytes()) {
-        Option::Some(ScalarParameter::Integer)
+        match integer_schema(in doc, in source) {
+            Option::Some(value) => Option::Some(ScalarParameter::Integer(value)),
+            Option::None => Option::None,
+        }
     } else {
         Option::None
     }
@@ -171,7 +253,10 @@ fn emit_parameter_record(
         output.extend(in name.as_slice());
         let ty = match scalar {
             ScalarParameter::Boolean => "bool",
-            ScalarParameter::Integer => "i64",
+            ScalarParameter::Integer(schema) => match schema.width {
+                IntegerWidth::Signed32 => "i32",
+                IntegerWidth::Signed64 => "i64",
+            },
         };
         if param.required {
             output.extend(in ": ".as_bytes());
@@ -218,8 +303,8 @@ pub fn emit_boolean_parameter_decoder(
     )
 }
 
-// Generate a mixed Boolean and signed-integer record decoder. Both kinds
-// require unrefined schemas until their additional constraints can be lowered.
+// Generate a mixed Boolean and signed-integer record decoder. Integers
+// support inclusive bounds and the int32 and int64 formats.
 pub fn emit_scalar_parameter_decoder(
     in input: Slice[u8],
     budget: JsonBudget,
@@ -313,14 +398,17 @@ fn emit_parameter_decoder(
     output.extend(in id.as_slice());
     output.extend(in " {\n".as_bytes());
     for param in params.as_slice() {
-        let decoder = if allow_integer {
+        let scalar = if allow_integer {
             match parameter_type(in input, param.schema, budget, true) {
-                Option::Some(ScalarParameter::Boolean) => "decode_boolean_parameter",
-                Option::Some(ScalarParameter::Integer) => "decode_integer_parameter",
+                Option::Some(value) => value,
                 Option::None => return Option::None,
             }
         } else {
-            "decode_boolean_parameter"
+            ScalarParameter::Boolean
+        };
+        let decoder = match scalar {
+            ScalarParameter::Boolean => "decode_boolean_parameter",
+            ScalarParameter::Integer(_) => "decode_integer_parameter",
         };
         let start = wrapping_add(param.name.start, 1);
         let end = wrapping_sub(param.name.end, 1);
@@ -350,17 +438,7 @@ fn emit_parameter_decoder(
         }
         output.extend(in ", in \"".as_bytes());
         output.extend(in name.as_slice());
-        if param.required {
-            output.extend(
-                in "\".as_bytes(), true, max_bytes, max_values) { Option::Some(Option::Some(value)) => value, _ => return Option::None },\n"
-                    .as_bytes()
-            );
-        } else {
-            output.extend(
-                in "\".as_bytes(), false, max_bytes, max_values) { Option::Some(value) => value, Option::None => return Option::None },\n"
-                    .as_bytes()
-            );
-        }
+        append_parameter_result(inout output, scalar, param.required);
         if output.len() > max_output_bytes {
             return Option::None;
         }
@@ -370,6 +448,79 @@ fn emit_parameter_decoder(
         return Option::None;
     }
     Option::Some(output)
+}
+
+fn append_parameter_result(inout output: ChunkSeq[u8], scalar: ScalarParameter, required: bool) {
+    match scalar {
+        ScalarParameter::Integer(schema) =>
+            if schema.minimum != Option::None || schema.maximum != Option::None
+        {
+            append_checked_integer_result(inout output, schema, required);
+            return;
+        },
+        ScalarParameter::Boolean => (),
+    }
+    if required {
+        output.extend(
+            in "\".as_bytes(), true, max_bytes, max_values) { Option::Some(Option::Some(value)) => value, _ => return Option::None },\n"
+                .as_bytes()
+        );
+    } else {
+        output.extend(
+            in "\".as_bytes(), false, max_bytes, max_values) { Option::Some(value) => value, Option::None => return Option::None },\n"
+                .as_bytes()
+        );
+    }
+}
+
+fn append_checked_integer_result(
+    inout output: ChunkSeq[u8],
+    schema: IntegerSchema,
+    required: bool
+) {
+    let required_literal = if required { "true" } else { "false" };
+    output.extend(in "\".as_bytes(), ".as_bytes());
+    output.extend(in required_literal.as_bytes());
+    output.extend(
+        in ", max_bytes, max_values) { Option::Some(Option::Some(value)) => { ".as_bytes()
+    );
+    append_bound(inout output, in "<", schema.minimum);
+    append_bound(inout output, in ">", schema.maximum);
+    if !required {
+        output.extend(in "Option::Some(".as_bytes());
+    }
+    let result = match schema.width {
+        IntegerWidth::Signed32 => "wrapping_i32(wrapping_u64(value))",
+        IntegerWidth::Signed64 => "value",
+    };
+    output.extend(in result.as_bytes());
+    if required {
+        output.extend(in " }, _ => return Option::None },\n".as_bytes());
+    } else {
+        output.extend(
+            in ") }, Option::Some(Option::None) => Option::None, Option::None => return Option::None },\n"
+                .as_bytes()
+        );
+    }
+}
+
+fn append_bound(inout output: ChunkSeq[u8], in operator: Str, bound: Option[i64]) {
+    match bound {
+        Option::Some(value) => {
+            output.extend(in "if value ".as_bytes());
+            output.extend(in operator.as_bytes());
+            output.extend(in " ".as_bytes());
+            let bits = wrapping_u64(value);
+            if value < 0 {
+                output.push(MINUS_SIGN);
+                put_decimal(inout output, wrapping_sub(0, bits));
+            } else {
+                put_decimal(inout output, bits);
+            }
+            output.extend(in " { return Option::None; } ".as_bytes());
+        },
+        Option::None => (),
+    }
 }
 
 fn identifier(in name: Slice[u8]) -> bool {
@@ -388,9 +539,10 @@ fn identifier(in name: Slice[u8]) -> bool {
     true
 }
 
-fn put_status(inout output: ChunkSeq[u8], value: u64) {
-    output.push(wrapping_add(DIGIT_ZERO, wrapping_u8(value / HUNDRED)));
-    output.push(wrapping_add(DIGIT_ZERO, wrapping_u8((value / TEN) % TEN)));
+fn put_decimal(inout output: ChunkSeq[u8], value: u64) {
+    if value >= TEN {
+        put_decimal(inout output, value / TEN);
+    }
     output.push(wrapping_add(DIGIT_ZERO, wrapping_u8(value % TEN)));
 }
 
@@ -462,7 +614,7 @@ pub fn emit_status_enum(
         output.extend(in "    Response".as_bytes());
         output.extend(in id.as_slice());
         output.extend(in "_Status".as_bytes());
-        put_status(inout output, number);
+        put_decimal(inout output, number);
         output.extend(in ",\n".as_bytes());
         if output.len() > max_output_bytes {
             return Option::None;
@@ -539,7 +691,7 @@ pub fn emit_status_obligation(
         output.extend(in "\npub fn response_".as_bytes());
         output.extend(in id.as_slice());
         output.extend(in "_status_".as_bytes());
-        put_status(inout output, number);
+        put_decimal(inout output, number);
         output.extend(in "(sink pending: Response".as_bytes());
         output.extend(in id.as_slice());
         output.extend(in "Pending) -> Response".as_bytes());
@@ -551,7 +703,7 @@ pub fn emit_status_obligation(
         output.extend(in "::Response".as_bytes());
         output.extend(in id.as_slice());
         output.extend(in "_Status".as_bytes());
-        put_status(inout output, number);
+        put_decimal(inout output, number);
         output.extend(in " }\n".as_bytes());
         if output.len() > max_output_bytes {
             return Option::None;
@@ -564,7 +716,6 @@ pub fn emit_status_obligation(
 }
 
 test {
-    use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, Value, json};
     fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
         if text.len() < fragment.len() {
@@ -576,6 +727,77 @@ test {
             }
         }
         false
+    }
+
+    fn test_integer_schema_checks_width_and_inclusive_bounds() -> bool {
+        handle Fail[Error] in {
+            let bounded = json {
+                "type": "integer",
+                "format": "int32",
+                "minimum": -3,
+                "maximum": 12
+            };
+            let width = json {
+                "type": "integer",
+                "format": "int32"
+            };
+            let empty = json {
+                "type": "integer",
+                "minimum": 13,
+                "maximum": 12
+            };
+            let unsupported = json {
+                "type": "integer",
+                "exclusiveMaximum": 12
+            };
+            let bounded = document_bytes(in bounded);
+            let width = document_bytes(in width);
+            let empty = document_bytes(in empty);
+            let unsupported = document_bytes(in unsupported);
+            let bounded = parameter_type(
+                in bounded.as_slice(),
+                SourceRange { start: 0, end: bounded.len() },
+                budget(),
+                true
+            );
+            let width = parameter_type(
+                in width.as_slice(),
+                SourceRange { start: 0, end: width.len() },
+                budget(),
+                true
+            );
+            bounded
+                == Option::Some(ScalarParameter::Integer(IntegerSchema {
+                    width: IntegerWidth::Signed32,
+                    minimum: Option::Some(-3),
+                    maximum: Option::Some(12),
+                }))
+                && width
+                    == Option::Some(
+                        ScalarParameter::Integer(IntegerSchema {
+                            width: IntegerWidth::Signed32,
+                            minimum: Option::Some(INT32_MIN),
+                            maximum: Option::Some(INT32_MAX),
+                        })
+                    )
+                && parameter_type(
+                    in empty.as_slice(),
+                    SourceRange { start: 0, end: empty.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+                && parameter_type(
+                    in unsupported.as_slice(),
+                    SourceRange { start: 0, end: unsupported.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn test_emits_boolean_parameter_decoder() -> bool {
