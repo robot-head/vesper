@@ -45,13 +45,11 @@ pub fn cases() -> &'static [WasmCase] {
                 });
             }
         }
-        for_each_corpus_case(|_, c| {
-            if c.world.functions.contains_key("main") {
-                out.push(WasmCase {
-                    name: c.name,
-                    world: c.world,
-                });
-            }
+        for_each_main_case(|c| {
+            out.push(WasmCase {
+                name: c.name,
+                world: c.world,
+            })
         });
         out
     })
@@ -326,8 +324,6 @@ pub fn differential_run(step: usize, execute: bool) -> Tally {
     let f = package().entry("wasm_backend_compile", true);
     check_unused_wide_literal(&f);
     check_handlers(&f);
-    check_clock(&f);
-    check_stdout(&f);
     check_trace(&f);
     let mut t = Tally::default();
     for c in cases().iter().step_by(step) {
@@ -478,6 +474,39 @@ fn check_unused_wide_literal(port: &Entry) {
     }
 }
 
+#[test]
+fn referenced_copy_constant_tables_match_rust() {
+    let parsed = vesper::parser::parse(
+        "copy struct Pair { first: i64, second: i64 }
+         copy enum Cell { Empty, Full(Pair) }
+         const PAIR: Pair = Pair { first: 41, second: 1 };
+         const VALUE: Cell = Cell::Full(PAIR);
+         const UNUSED: Pair = Pair { first: 0, second: 0 };
+         fn main() -> i64 {
+             match VALUE { Cell::Full(p) => p.first +% p.second, Cell::Empty => 0 }
+         }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let program = backend_program(&checked.world, &options).unwrap();
+        assert!(
+            !program
+                .functions
+                .keys()
+                .any(|name| name.ends_with("UNUSED"))
+        );
+        let rust = wasm_backend::compile(&checked.world, "main", &options).unwrap();
+        let ours =
+            compile_with(&checked.world, "main", &options, |input| port.words(input)).unwrap();
+        assert_eq!(ours.core, rust.core);
+        assert_eq!(ours.component, rust.component);
+        assert_eq!(run_main(&ours.component, false), "[S64(42)]");
+    }
+}
+
 fn check_handlers(port: &Entry) {
     const ABORT: &str = "
         effect Stop { fn stop() -> Never; }
@@ -557,7 +586,10 @@ fn check_clock(port: &Entry) {
     assert_eq!(run_main(&ours.component, false), "[U64(31)]");
 }
 
-fn check_stdout(port: &Entry) {
+#[test]
+fn wasi_stream_and_clock_artifacts_match_rust() {
+    let port = package().entry("wasm_backend_compile", true);
+    check_clock(&port);
     let source = r#"
         linear effect Stdout { fn write(s: String); }
         linear effect Clock { fn now_ns() -> u64; }
@@ -588,7 +620,7 @@ fn check_trace(port: &Entry) {
             let span = Trace::start_span(0, "mixed");
             Stdout::write("hello");
             let now = Clock::now_ns();
-            Trace::emit_ok(span, now);
+            Trace::emit_ok(sink span, now);
             now
         }
     "#;

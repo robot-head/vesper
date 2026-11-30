@@ -48,6 +48,7 @@ pub mod freestanding;
 use vesper_native_link::module as host;
 #[path = "native_function_cache.rs"]
 mod function_cache;
+pub use function_cache::code_cache_root;
 /// Experimental machine-code swap downstream of CLIF construction.
 #[path = "native_machine.rs"]
 pub mod machine;
@@ -57,6 +58,7 @@ mod native_vector;
 #[path = "native_parallel.rs"]
 mod parallel;
 pub(crate) use native_vector::registers as vector_registers;
+pub use parallel::compile_packages;
 /// Source Strata region blocks lowered to `vesper_region_*` runtime calls.
 #[path = "regions/native.rs"]
 mod regions;
