@@ -2811,6 +2811,186 @@ fn vesper_struct_local_fields_match() {
 /// each compiled for its object and its run.
 const MIN_LOCAL_FIELD_BODIES: u64 = 32;
 
+/// A whole struct assigned to a local or an `inout` parameter that stays in
+/// memory (`Codegen::expr`'s `Assign` of a name): a call's result and a
+/// constructor, which the optimize path may build in the destination itself
+/// (`Home::Place`, the write then emits nothing), and the same results
+/// assigned to a field. `Wide` is too wide to split. A loop keeps each
+/// callee a call. `Holder` is a drop slot that owns a sequence: assigning
+/// it frees what it held first (`seq_drop_overwrite`), as does `s = ...`
+/// for a sequence slot. `set_items` replaces an owning field through an
+/// `inout` parameter, which the walk frees first (`drop_replaced`): the plan
+/// leaves it to the walk.
+const WHOLE_WRITES_SOURCE: &str = "
+copy struct Pair {
+    lo: u64,
+    hi: u64,
+}
+copy struct Wide {
+    p0: Pair,
+    p1: Pair,
+    p2: Pair,
+    p3: Pair,
+    p4: Pair,
+    p5: Pair,
+    p6: Pair,
+    p7: Pair,
+    p8: Pair,
+}
+fn make_pair(x: u64) -> Pair {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    Pair { lo: x, hi: i }
+}
+fn make_wide(x: u64) -> Wide {
+    let mut i: u64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    let p = make_pair(x);
+    Wide { p0: p, p1: p, p2: p, p3: p, p4: p, p5: p, p6: p, p7: p, p8: p }
+}
+fn whole_call(x: u64) -> u64 {
+    let mut w = make_wide(x);
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        w = make_wide(wrapping_add(x, i));
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(w.p0.lo, w.p8.hi)
+}
+fn whole_built(x: u64) -> u64 {
+    let mut w = make_wide(x);
+    let p = make_pair(wrapping_add(x, 1));
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        w = Wide { p0: p, p1: p, p2: p, p3: p, p4: p, p5: p, p6: p, p7: p, p8: make_pair(i) };
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(w.p1.lo, w.p8.hi)
+}
+fn whole_param(inout w: Wide, x: u64) {
+    w = make_wide(x);
+    w.p3 = make_pair(x);
+    w.p4 = Pair { lo: x, hi: x };
+}
+fn param_caller(x: u64) -> u64 {
+    let mut w = make_wide(1);
+    whole_param(inout w, x);
+    wrapping_add(w.p3.lo, w.p4.hi)
+}
+fn field_calls(x: u64) -> u64 {
+    let mut w = make_wide(x);
+    let mut i: u64 = 0;
+    loop {
+        if i >= 3 {
+            break;
+        }
+        w.p2 = make_pair(i);
+        w.p5 = Pair { lo: i, hi: x };
+        i = wrapping_add(i, 1);
+    }
+    wrapping_add(w.p2.hi, w.p5.lo)
+}
+fn fresh(n: u64) -> ChunkSeq[u64] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s
+}
+fn replaced(n: u64) -> u64 {
+    let mut s = fresh(n);
+    s = fresh(wrapping_add(n, 1));
+    s.len()
+}
+struct Holder {
+    items: ChunkSeq[u64],
+    n: u64,
+}
+fn make_holder(n: u64) -> Holder {
+    Holder { items: fresh(n), n: n }
+}
+fn rebuilt(n: u64) -> u64 {
+    let mut h = make_holder(n);
+    h = make_holder(wrapping_add(n, 1));
+    h.n
+}
+fn set_items(inout h: Holder, n: u64) {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        set_items(inout h, wrapping_sub(n, 1000));
+        return;
+    }
+    let items = fresh(n);
+    h.items = items;
+}
+fn owning_field(n: u64) -> u64 {
+    let mut h = make_holder(n);
+    set_items(inout h, wrapping_add(n, 1));
+    h.n
+}
+fn main() -> i64 {
+    wrapping_i64(
+        whole_call(7) ^ whole_built(9) ^ param_caller(11) ^ field_calls(13) ^ replaced(15)
+            ^ rebuilt(17) ^ owning_field(19)
+    )
+}
+";
+
+#[test]
+fn vesper_whole_struct_writes_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(WHOLE_WRITES_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the whole struct writes program does not build: {e}");
+        }
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("whole_struct_writes", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "whole struct writes: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // A cross build compiles each setting once (no run).
+        let min_emitted = if cross() {
+            MIN_WHOLE_WRITE_BODIES / 2
+        } else {
+            MIN_WHOLE_WRITE_BODIES
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} whole struct write bodies came from Vesper (expected >= {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `WHOLE_WRITES_SOURCE`'s functions emitted from Vesper on this test's
+/// thread, both settings, both comparisons of a JIT-running host.
+const MIN_WHOLE_WRITE_BODIES: u64 = 32;
+
 /// Struct locals the optimize path splits into word variables (#2924,
 /// `aggregates::split_locals`): scalar fields read and assigned, struct
 /// fields and whole structs assigned (loaded from a copy), a split local
@@ -6329,6 +6509,268 @@ fn vesper_inout_result_calls_match() {
         assert!(
             emitted >= MIN_INOUT_RESULT_CALLS_EMITTED,
             "only {emitted} inout result-call functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A `fail_only` callee that borrows a struct `inout` and returns a struct
+/// (the failure record follows the result storage and the arguments), called
+/// from a function that raises its failure again.
+const FAIL_INOUT_RESULTS: &str = "
+copy enum Oops {
+    Big,
+    Other
+}
+copy struct Pair {
+    a: u64,
+    b: u64
+}
+copy struct Counter {
+    n: u64,
+    total: u64
+}
+fn take(inout c: Counter, k: u64) -> Pair eff [Fail[Oops]] {
+    if k > 100 {
+        Fail::raise(Oops::Big);
+    }
+    c.n = wrapping_add(c.n, 1);
+    Pair { a: c.n, b: k }
+}
+fn relay(n: u64) -> u64 eff [Fail[Oops]] {
+    let mut c = Counter { n: n, total: 1 };
+    let p = take(inout c, n);
+    let q = take(inout c, 5);
+    wrapping_add(wrapping_add(p.a, p.b), wrapping_add(q.a, c.n))
+}
+fn main() -> u64 {
+    handle Fail[Oops] in {
+        wrapping_add(relay(3), relay(7))
+    } with {
+        return value => value,
+        raise(error, resume) => 9,
+    }
+}
+";
+
+/// Fail-only inout calls with struct results are emitted from Vesper.
+const MIN_FAIL_INOUT_RESULTS_EMITTED: u64 = 12;
+
+#[test]
+fn vesper_fail_inout_result_calls_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FAIL_INOUT_RESULTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("fail_inout_results", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "fail_inout_results: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_FAIL_INOUT_RESULTS_EMITTED,
+            "only {emitted} fail-only inout result-call functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A `Some(r)` arm over a sequence's struct element, where `r` is a split
+/// local whose fields are read one by one: its words load from the element.
+const SPLIT_ELEMENT_BIND: &str = "
+copy struct Rec {
+    a: u64,
+    b: u64
+}
+fn sum_recs(in xs: ChunkSeq[Rec]) -> u64 {
+    let mut s: u64 = 0;
+    for k in 0..xs.len() {
+        match xs.try_get(k) {
+            Option::Some(r) => s = wrapping_add(s, wrapping_add(r.a, r.b)),
+            Option::None => {},
+        }
+    }
+    s
+}
+fn first_b(in xs: ChunkSeq[Rec]) -> u64 {
+    match xs.try_get(0) {
+        Option::Some(r) => r.b,
+        Option::None => 0,
+    }
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[Rec] = ChunkSeq::new[Rec]();
+    for i in 0..5 {
+        xs.push(Rec { a: i, b: wrapping_add(i, 7) });
+    }
+    wrapping_add(sum_recs(in xs), first_b(in xs))
+}
+";
+
+/// Fused element binds into split locals emitted from Vesper.
+const MIN_SPLIT_ELEMENT_BIND_EMITTED: u64 = 10;
+
+#[test]
+fn vesper_split_element_bind_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SPLIT_ELEMENT_BIND);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("split_element_bind", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "split_element_bind: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_SPLIT_ELEMENT_BIND_EMITTED,
+            "only {emitted} split element bind functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A destructuring `let` of names that are drop slots: each slot frees what
+/// it held, then holds its new value (`seq_drop_rebind`, `seq_drop_bound`).
+const DESTRUCTURE_DROP_SLOTS: &str = "
+struct Head {
+    names: ChunkSeq[u8],
+    n: u64
+}
+struct Dec {
+    seen: u64,
+    pending: bool
+}
+fn parse(n: u64) -> Result[Head, u64] {
+    if n > 100 {
+        return Result::Err(n);
+    }
+    let mut names = ChunkSeq::new[u8]();
+    for i in 0..n {
+        names.push(wrapping_u8(i));
+    }
+    Result::Ok(Head { names: names, n: n })
+}
+fn step(inout d: Dec, n: u64) -> u64 {
+    let parsed = parse(n);
+    match parsed {
+        Result::Ok(head) => {
+            d.seen = head.n;
+            d.pending = true;
+            1
+        },
+        Result::Err(e) => e,
+    }
+}
+fn halves(n: u64) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut a = ChunkSeq::new[u64]();
+    let mut b = ChunkSeq::new[u64]();
+    for i in 0..n {
+        a.push(i);
+        b.push(wrapping_mul(i, 2));
+    }
+    (a, b)
+}
+fn total(n: u64) -> u64 {
+    let (a, b) = halves(n);
+    wrapping_add(a.len(), b.len())
+}
+fn peek(in r: Result[Head, u64]) -> u64 {
+    match r {
+        Result::Ok(head) => head.n,
+        Result::Err(e) => e,
+    }
+}
+fn main() -> u64 {
+    let mut d = Dec { seen: 0, pending: false };
+    let r = wrapping_add(step(inout d, 3), step(inout d, 200));
+    let kept = parse(5);
+    let p = wrapping_add(peek(in kept), peek(in kept));
+    wrapping_add(wrapping_add(total(4), total(9)), wrapping_add(wrapping_add(r, p), d.seen))
+}
+";
+
+/// Destructuring binds of drop slots emitted from Vesper.
+const MIN_DESTRUCTURE_DROP_SLOTS_EMITTED: u64 = 8;
+
+#[test]
+fn vesper_destructure_drop_slots_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DESTRUCTURE_DROP_SLOTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("destructure_drop_slots", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "destructure_drop_slots: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_DESTRUCTURE_DROP_SLOTS_EMITTED,
+            "only {emitted} destructuring drop slot functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// An early `return` in a `match` arm whose value is a struct: the `return`
+/// is typed as the struct the arm stands for (`aggregate_hook`'s
+/// `None => return DECLINED` over a lent handle).
+const EXIT_TYPED_PRODUCT: &str = "
+copy struct Rec {
+    a: u64,
+    b: u64
+}
+fn first_sum(in xs: ChunkSeq[Rec]) -> u64 {
+    let r = match xs.try_get(0) {
+        Option::Some(r) => r,
+        Option::None => return 7,
+    };
+    wrapping_add(r.a, r.b)
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[Rec] = ChunkSeq::new[Rec]();
+    let empty = first_sum(in xs);
+    xs.push(Rec { a: 3, b: 4 });
+    wrapping_add(empty, first_sum(in xs))
+}
+";
+
+/// Early returns typed as structs emitted from Vesper.
+const MIN_EXIT_TYPED_PRODUCT_EMITTED: u64 = 6;
+
+#[test]
+fn vesper_exit_typed_as_struct_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(EXIT_TYPED_PRODUCT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("exit_typed_product", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "exit_typed_product: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_EXIT_TYPED_PRODUCT_EMITTED,
+            "only {emitted} struct-typed early return functions came from Vesper"
         );
         assert!(total.is_clean(), "{}", total.summary());
     });

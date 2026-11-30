@@ -213,6 +213,191 @@ fn main() -> i64 { value(10) }
 }
 
 #[test]
+fn package_check_reuses_only_successful_assembled_inputs() {
+    let scratch = Scratch::new();
+    let cache = scratch.0.join("check-cache");
+    let app = scratch.0.join("app");
+    let leaf = scratch.0.join("leaf");
+    for dir in [&app, &leaf] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+    }
+    fs::write(app.join("Loom.toml"), "[package]\nname='@test/app'\nversion='1.0.0'\nedition='2026'\n[dependencies.'@test/leaf']\nversion='1'\npath='../leaf'").unwrap();
+    fs::write(
+        leaf.join("Loom.toml"),
+        "[package]\nname='@test/leaf'\nversion='1.0.0'\nedition='2026'",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.ves"),
+        "use @test/leaf::value;\nfn main() -> i64 { value() }",
+    )
+    .unwrap();
+    let source = leaf.join("src/lib.ves");
+    fs::write(&source, "pub fn value() -> i64 { 1 }").unwrap();
+    let check = || {
+        scratch
+            .vesper()
+            .env("VESPER_NATIVE_CODE_CACHE", &cache)
+            .arg("check")
+            .arg(&app)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let first = check();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(check().stdout, first.stdout);
+    let store = vesper_loom_cas::Store::open(cache.join("checks/cas")).unwrap();
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 1);
+    fs::write(&source, "pub fn value() -> i64 { missing }").unwrap();
+    for _ in 0..2 {
+        let result = check();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("missing")
+                || String::from_utf8_lossy(&result.stderr).contains("missing")
+        );
+    }
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 1);
+    fs::write(&source, "pub fn value() -> i64 { 2 }").unwrap();
+    assert!(check().status.success());
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 2);
+}
+
+#[test]
+fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit() {
+    let scratch = Scratch::new();
+    let write_package = |name: &str, dependency: Option<&str>, source: &str| {
+        let path = scratch.0.join(name);
+        fs::create_dir_all(path.join("src")).unwrap();
+        let mut manifest =
+            format!("[package]\nname = '@test/{name}'\nversion = '1.0.0'\nedition = '2026'\n");
+        if let Some(dep) = dependency {
+            manifest.push_str(&format!(
+                "[dependencies.'@test/{dep}']\nversion = '1'\npath = '../{dep}'\n"
+            ));
+        }
+        fs::write(path.join("Loom.toml"), manifest).unwrap();
+        let entry = if name == "app" { "main.ves" } else { "lib.ves" };
+        fs::write(path.join("src").join(entry), source).unwrap();
+    };
+    let write_leaf = |value: &str| {
+        write_package(
+            "leaf",
+            None,
+            &format!(
+                "{value}\npub fn scale(x: f32) -> f32 {{ x * 2.0 }}\npub fn shift(x: f64) -> f64 {{ x - 0.5 }}"
+            ),
+        );
+    };
+    write_leaf("pub fn value(x: i64) -> i64 { x +% 1 }");
+    write_package(
+        "middle",
+        Some("leaf"),
+        "use @test/leaf::{value, scale, shift};\npub fn compute(x: i64) -> i64 { if scale(1.25) == 2.5 && shift(4.5) == 4.0 { value(x) +% 2 } else { 0 } }",
+    );
+    write_package(
+        "app",
+        Some("middle"),
+        "use @test/middle::compute;\nfn main() -> i64 { compute(3) }",
+    );
+    let cache = scratch.0.join("package-cache");
+    let output = scratch
+        .0
+        .join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    let build = |value| {
+        assert_code(
+            scratch
+                .vesper()
+                .env("VESPER_NATIVE_CODE_CACHE", &cache)
+                .arg("build")
+                .arg(scratch.0.join("app"))
+                .arg("-o")
+                .arg(&output)
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert_code(Command::new(&output).output().unwrap(), value);
+    };
+    build(6);
+    let store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 3);
+    write_leaf("pub fn value(x: i64) -> i64 { x +% 4 }");
+    build(9);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
+    // A public header change invalidates the importing library and caller.
+    write_leaf("pub fn value(next: i64) -> i64 { next +% 4 }");
+    build(9);
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 7);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn aot_foreign_objects_follow_transitive_headers_on_cache_hits() {
+    let scratch = Scratch::new();
+    let package = scratch.0.join("foreign");
+    fs::create_dir_all(package.join("src")).unwrap();
+    fs::write(
+        package.join("Loom.toml"),
+        r#"[package]
+name = '@test/foreign'
+version = '1.0.0'
+edition = '2026'
+capability_ceiling = ["Ffi[Probe]"]
+vsys = ["probe.vsys"]
+objects = ["value.c"]
+"#,
+    )
+    .unwrap();
+    fs::write(package.join("probe.vsys"), r#"sys library Probe (target = "@TARGET@", abi = "@ABI@", link = "static", name = "probe", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000") {
+    fn probe_value() -> ForeignVal[u64];
+}"#).unwrap();
+    fs::write(
+        package.join("src/lib.ves"),
+        "pub fn value() -> u64 eff [Ffi[Probe]] { Probe::probe_value() }",
+    )
+    .unwrap();
+    fs::write(
+        package.join("value.c"),
+        "#include \"value.h\"\nunsigned long long probe_value(void) { return ANSWER; }\n",
+    )
+    .unwrap();
+    fs::write(package.join("value.h"), "#include \"inner.h\"\n").unwrap();
+    let script = scratch.script(
+        "probe.ves",
+        r#"//! ```loom
+//! capability_ceiling = ["Ffi[Probe]"]
+//! forbid_unsafe_ffi = false
+//! [dependencies.'@test/foreign']
+//! version = '1'
+//! path = 'foreign'
+//! effects = ["Ffi[Probe]"]
+//! ```
+use @test/foreign::value;
+fn main() -> u64 eff [Ffi[Probe]] { value() }
+"#,
+    );
+    let run = || {
+        scratch
+            .vesper()
+            .env("VESPER_NATIVE_CODE_CACHE", scratch.0.join("objects"))
+            .arg(&script)
+            .output()
+            .unwrap()
+    };
+    fs::write(package.join("inner.h"), "#define ANSWER 37\n").unwrap();
+    assert_code(run(), 37);
+    assert_code(run(), 37);
+    fs::write(package.join("inner.h"), "#define ANSWER 43\n").unwrap();
+    assert_code(run(), 43);
+}
+
+#[test]
 fn a_private_edit_rebuilds_only_its_own_native_library() {
     let scratch = Scratch::new();
     for name in ["left", "right"] {
@@ -229,9 +414,11 @@ fn a_private_edit_rebuilds_only_its_own_native_library() {
         )
         .unwrap();
     }
-    let script = scratch.script(
-        "two-leaves.ves",
-        r#"//! ```loom
+    const MAIN: &str = r#"use @test/left::left;
+use @test/right::right;
+fn main() -> i64 { wrapping_add(left(), right()) }
+"#;
+    let manifest = r#"//! ```loom
 //! [dependencies."@test/left"]
 //! version = "1"
 //! path = "left"
@@ -239,25 +426,63 @@ fn a_private_edit_rebuilds_only_its_own_native_library() {
 //! version = "1"
 //! path = "right"
 //! ```
-use @test/left::left;
-use @test/right::right;
-fn main() -> i64 { wrapping_add(left(), right()) }
-"#,
-    );
+"#;
+    let script = scratch.script("two-leaves.ves", &format!("{manifest}{MAIN}"));
     let invoke = || scratch.vesper().arg(&script).output().unwrap();
     assert_code(invoke(), 2);
     let store = vesper_loom_cas::Store::open(scratch.0.join("cache/cas")).unwrap();
     assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
 
+    let app = scratch.0.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Loom.toml"),
+        "[package]\nname = '@test/app'\nversion = '1.0.0'\nedition = '2026'\n\
+         [dependencies.'@test/left']\nversion = '1'\npath = '../left'\n\
+         [dependencies.'@test/right']\nversion = '1'\npath = '../right'\n",
+    )
+    .unwrap();
+    fs::write(app.join("src/main.ves"), MAIN).unwrap();
+    let cache = scratch.0.join("native-cache");
+    let output = app.join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    let build = |cache: &std::path::Path| {
+        assert_code(
+            scratch
+                .vesper()
+                .env("VESPER_NATIVE_CODE_CACHE", cache)
+                .arg("build")
+                .arg(&app)
+                .arg("-o")
+                .arg(&output)
+                .output()
+                .unwrap(),
+            0,
+        );
+        Command::new(&output).output().unwrap()
+    };
+    assert_code(build(&cache), 2);
+    let package_store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
+    assert_eq!(package_store.verify_all().unwrap().verified_derivations, 3);
+
     fs::write(
         scratch.0.join("left/src/lib.ves"),
-        "fn private() -> i64 { 5 }\npub fn left() -> i64 { private() }\n",
+        "copy struct Pair { x: i64, y: i64 }\ncopy enum Choice { One, Two }\n\
+         fn private(p: Pair, c: Choice) -> i64 { match c { Choice::One => p.x, Choice::Two => p.y } }\n\
+         pub fn left() -> i64 { private(Pair { x: 3, y: 5 }, Choice::Two) }\n",
     )
     .unwrap();
     assert_code(invoke(), 6);
     let report = store.verify_all().unwrap();
     assert!(report.is_clean());
     assert_eq!(report.verified_derivations, 6);
+    assert_code(build(&cache), 6);
+    let report = package_store.verify_all().unwrap();
+    assert!(report.is_clean());
+    assert_eq!(report.verified_derivations, 4);
+
+    let unavailable = scratch.0.join("not-a-directory");
+    fs::write(&unavailable, "").unwrap();
+    assert_code(build(&unavailable), 6);
 }
 
 #[test]
