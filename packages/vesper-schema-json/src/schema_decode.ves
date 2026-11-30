@@ -2,7 +2,8 @@ use @vesper/serde::{Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, parsed, lookup_checked, decoded_string};
 use self::schema_emit::{
-    emit_record, required_property, additional_properties_allowed, boolean_domain, property_bounds
+    emit_record, required_property, additional_properties_allowed, boolean_domain, property_bounds,
+    nullable_boolean_type
 };
 
 const ROOT: u64 = 0;
@@ -13,6 +14,7 @@ const VALIDATION_RECORD_NAME: Str = "Validation";
 pub copy struct BooleanMember {
     pub name: SourceRange,
     pub present: bool,
+    pub is_null: bool,
     pub value: bool,
 }
 
@@ -191,28 +193,41 @@ pub fn decode_boolean_record(
         if !checked {
             return Option::None;
         }
-        let (present, value) = match value_index {
+        let nullable = match nullable_boolean_type(
+            in schema_doc,
+            in schema_input[schema.start..schema.end],
+            wrapping_add(index, 1),
+            budget
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let (present, is_null, value) = match value_index {
             Option::None => if required {
                 return Option::None;
             } else {
-                (false, false)
+                (false, false, false)
             },
             Option::Some(found) => {
                 let token = tok(in data_doc.tokens, found);
                 match token.kind {
-                    Kind::Bool => {},
+                    Kind::Null => if nullable {
+                        (true, true, false)
+                    } else {
+                        return Option::None;
+                    },
+                    Kind::Bool => if data[token.start..token.end].eq(in "true".as_bytes()) {
+                        (true, false, true)
+                    } else if data[token.start..token.end].eq(in "false".as_bytes()) {
+                        (true, false, false)
+                    } else {
+                        return Option::None;
+                    },
                     _ => return Option::None,
-                }
-                if data[token.start..token.end].eq(in "true".as_bytes()) {
-                    (true, true)
-                } else if data[token.start..token.end].eq(in "false".as_bytes()) {
-                    (true, false)
-                } else {
-                    return Option::None;
                 }
             },
         };
-        if present {
+        if present && !is_null {
             let (allow_false, allow_true) = match boolean_domain(
                 in schema_doc,
                 in schema_input[schema.start..schema.end],
@@ -232,6 +247,7 @@ pub fn decode_boolean_record(
                 end: wrapping_add(schema.start, name_token.end)
             },
             present: present,
+            is_null: is_null,
             value: value
         });
         index = tok(in schema_doc.tokens, wrapping_add(index, 1)).next;
@@ -240,6 +256,36 @@ pub fn decode_boolean_record(
 }
 
 test {
+    fn test_nullable_boolean_presence() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"required\":{\"type\":[\"boolean\",\"null\"]},\"optional\":{\"type\":[\"null\",\"boolean\"]}},\"required\":[\"required\"]}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let values = match decode_boolean_record(
+            in schema.as_bytes(),
+            range,
+            in "{\"required\":null,\"optional\":false}".as_bytes(),
+            budget(),
+            2,
+            512
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let valid = match (values.try_get(0), values.try_get(1)) {
+            (Option::Some(a), Option::Some(b)) =>
+                a.present && a.is_null && b.present && !b.is_null && !b.value,
+            _ => false,
+        };
+        valid
+            && decode_boolean_record(
+                in schema.as_bytes(),
+                range,
+                in "{}".as_bytes(),
+                budget(),
+                2,
+                512
+            )
+                == Option::None
+    }
     fn test_object_property_count_constraints() -> bool {
         let schema = "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":\"boolean\"}},\"minProperties\":1,\"maxProperties\":2}";
         let range = SourceRange { start: 0, end: schema.len() };

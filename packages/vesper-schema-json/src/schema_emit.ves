@@ -277,6 +277,62 @@ pub fn boolean_domain(
     Option::Some((allow_false, allow_true))
 }
 
+// Called after the containing schema has been validated by emit_record.
+pub fn nullable_boolean_type(
+    in doc: Doc,
+    in input: Slice[u8],
+    property: u64,
+    budget: JsonBudget
+) -> Option[bool] {
+    let (checked, index) = object_member(in doc, in input, property, in "type".as_bytes(), budget);
+    if !checked {
+        return Option::None;
+    }
+    let index = match index {
+        Option::Some(value) => value,
+        Option::None => return Option::None
+    };
+    let token = tok(in doc.tokens, index);
+    match token.kind {
+        Kind::String => {
+            let name = match decoded_string(in doc, in input, index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if name.as_slice().eq(in "boolean".as_bytes()) {
+                Option::Some(false)
+            } else {
+                Option::None
+            }
+        },
+        Kind::Array => {
+            let first_index = wrapping_add(index, 1);
+            let second_index = wrapping_add(first_index, 1);
+            if token.next != wrapping_add(second_index, 1) {
+                return Option::None;
+            }
+            let first = match decoded_string(in doc, in input, first_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            let second = match decoded_string(in doc, in input, second_index) {
+                Option::Some(value) => value,
+                Option::None => return Option::None
+            };
+            if (first.as_slice().eq(in "boolean".as_bytes())
+                && second.as_slice().eq(in "null".as_bytes()))
+                || (first.as_slice().eq(in "null".as_bytes())
+                    && second.as_slice().eq(in "boolean".as_bytes()))
+            {
+                Option::Some(true)
+            } else {
+                Option::None
+            }
+        },
+        _ => Option::None,
+    }
+}
+
 // Emit a declaration for a small, conservative JSON Schema object subset:
 // properties must be unrefined boolean schemas. JSON Schema numbers are not
 // bounded by machine integer or floating-point ranges, so they are rejected
@@ -504,9 +560,6 @@ fn emit_record_mode(
                 false
             },
             Kind::Array => {
-                if !patch {
-                    return Option::None;
-                }
                 let first_index = wrapping_add(type_token_index, 1);
                 let second_index = wrapping_add(first_index, 1);
                 if type_token.next != wrapping_add(second_index, 1) {
@@ -552,19 +605,44 @@ fn emit_record_mode(
         if is_required {
             required_found = wrapping_add(required_found, 1);
         }
-        if nullable && is_required {
+        if nullable && is_required && patch {
             return Option::None;
+        }
+        if nullable && !patch {
+            let (const_ok, constant) = object_member(
+                in doc,
+                in input[schema.start..schema.end],
+                property_index,
+                in "const".as_bytes(),
+                budget
+            );
+            let (enum_ok, enumeration) = object_member(
+                in doc,
+                in input[schema.start..schema.end],
+                property_index,
+                in "enum".as_bytes(),
+                budget
+            );
+            if !const_ok || !enum_ok || constant != Option::None || enumeration != Option::None {
+                return Option::None;
+            }
         }
         output.extend(in "    pub field_".as_bytes());
         output.extend(in name.as_slice());
         output.extend(in ": ".as_bytes());
-        if nullable {
+        if nullable && patch {
             output.extend(in "PatchField[".as_bytes());
+        } else if nullable && !is_required {
+            output.extend(in "Option[Option[".as_bytes());
+        } else if nullable {
+            output.extend(in "Option[".as_bytes());
         } else if !is_required {
             output.extend(in "Option[".as_bytes());
         }
         output.extend(in "bool".as_bytes());
-        if nullable || !is_required {
+        if nullable && !patch && !is_required {
+            output.extend(in "]]".as_bytes());
+        } else if nullable || !is_required {
             output.extend(in "]".as_bytes());
         }
         output.extend(in ",\n".as_bytes());
@@ -608,6 +686,22 @@ fn emit_record_mode(
 }
 
 test {
+    fn test_nullable_record_types() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"required\":{\"type\":[\"boolean\",\"null\"]},\"optional\":{\"type\":[\"null\",\"boolean\"]}},\"required\":[\"required\"]}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        let expected = "pub copy struct SchemaR {\n    pub field_required: Option[bool],\n    pub field_optional: Option[Option[bool]],\n}\n";
+        match emit_record(in schema.as_bytes(), range, in "R".as_bytes(), budget(), 2, 512) {
+            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_nullable_constraints_fail_closed() -> bool {
+        let schema = "{\"type\":\"object\",\"properties\":{\"flag\":{\"type\":[\"boolean\",\"null\"],\"const\":true}}}";
+        let range = SourceRange { start: 0, end: schema.len() };
+        emit_record(in schema.as_bytes(), range, in "R".as_bytes(), budget(), 1, 512)
+            == Option::None
+    }
     fn test_additional_properties_rejects_invalid_and_duplicate_values() -> bool {
         let duplicate = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":true,\"additionalProperties\":false}";
         let invalid = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":null}";
@@ -689,7 +783,7 @@ test {
         };
         output.as_slice().eq(in expected.as_bytes())
             && emit_record(in input.as_bytes(), range, in "Update".as_bytes(), budget(), 1, 256)
-                == Option::None
+                != Option::None
     }
 
     fn test_patch_rejects_required_nullable_or_other_union() -> bool {
