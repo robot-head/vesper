@@ -10,6 +10,7 @@ use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
 use @vesper/check-lower-input::{post_checks_from_source};
+use @vesper/ast::{StmtNode, none, type_at};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{put_ast_words};
 use super::{read_args, value};
@@ -191,13 +192,52 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
 const BYTE_MASK: u64 = 255;
+// @vesper/ast statement kind of a `let`.
+const STMT_LET: u8 = 1;
+// @vesper/ast type kind of an inferred type (`TypeNode`).
+const TYPE_INFER: u8 = 5;
+// The shipped compiler folds literal operations of the `wrapping_`
+// intrinsics (the AST optimizer) before it emits the module.
+const FOLDED_INTRINSICS: Str = "wrapping_";
 // The sugar origins that follow the `ast` section of `HirInput` when the
 // source expanded no sugar: their count, 0.
 const NO_SUGAR_ORIGINS: u64 = 0;
 
+// Whether `source` contains `word`.
+fn mentions(in source: Str, in word: Str) -> bool {
+    let b = source.as_bytes();
+    let w = word.as_bytes();
+    if b.len() < w.len() {
+        return false;
+    }
+    for at in 0..wrapping_add(wrapping_sub(b.len(), w.len()), 1) {
+        let mut same = true;
+        for k in 0..w.len() {
+            let x = match b.try_get(wrapping_add(at, k)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            let y = match w.try_get(k) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if x != y {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
 // `HirInput`: the module's `ast` section followed by its sugar origins, as
 // `hir_module_input` encodes the parse (@vesper/driver-front's `emit_hir`
-// reads it). A sugar expansion or the test blocks are `NOT_YET`.
+// reads it). The shipped compiler emits the checked module, whose `let`
+// bindings carry their inferred types, so a `let` without a type is
+// `NOT_YET`, as are a sugar expansion and the test blocks.
 fn hir_input(inout s: HostSession) -> i64 {
     if s.expansion.len() != 0 || s.include_tests {
         return not_yet(inout s);
@@ -206,7 +246,19 @@ fn hir_input(inout s: HostSession) -> i64 {
         Option::Some(t) => t,
         Option::None => return not_yet(inout s),
     };
+    if mentions(in text.as_str(), FOLDED_INTRINSICS) {
+        return not_yet(inout s);
+    }
     let ast = lower_source(in text.as_str()).ast;
+    for i in 0..ast.stmts.len() {
+        let st = match ast.stmts.at(i) {
+            Option::Some(st) => st,
+            Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
+        };
+        if st.kind == STMT_LET && (st.ty == none() || type_at(in ast, st.ty).kind == TYPE_INFER) {
+            return not_yet(inout s);
+        }
+    }
     let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_ast_words(inout words, in ast);
     words.push(NO_SUGAR_ORIGINS);
