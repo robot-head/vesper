@@ -42,6 +42,11 @@ copy enum ArrayItem {
     Integer(IntegerBounds, i64),
 }
 
+copy enum ItemType {
+    Boolean,
+    Integer,
+}
+
 pub copy struct IntegerBounds {
     pub minimum: i64,
     pub maximum: i64,
@@ -67,13 +72,7 @@ fn parse_array_input(inout doc: Doc, in input: Slice[u8], budget: JsonBudget) ->
     )
 }
 
-fn scalar_items(
-    in doc: Doc,
-    in input: Slice[u8],
-    index: u64,
-    max_work: u64,
-    in item_type: Str
-) -> Option[ArrayItem] {
+fn scalar_items(in doc: Doc, in input: Slice[u8], index: u64, max_work: u64) -> Option[ArrayItem] {
     let items = tok(in doc.tokens, index);
     if items.kind != Kind::Object {
         return Option::None;
@@ -92,13 +91,17 @@ fn scalar_items(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    if !string_value_is(in doc, in input, value, in item_type.as_bytes()) {
-        return Option::None;
-    }
-    if item_type == BOOLEAN_TYPE {
+    let item_type = match decoded_string(in doc, in input, value) {
+        Option::Some(text) => text,
+        Option::None => return Option::None,
+    };
+    if item_type.as_slice().eq(in BOOLEAN_TYPE.as_bytes()) {
         if items.next == wrapping_add(index, SINGLE_MEMBER_OBJECT_TOKENS) {
             return Option::Some(ArrayItem::Boolean);
         }
+        return Option::None;
+    }
+    if !item_type.as_slice().eq(in INTEGER_TYPE.as_bytes()) {
         return Option::None;
     }
     match integer_items(in doc, in input, index) {
@@ -240,11 +243,7 @@ fn integer_item(in doc: Doc, in input: Slice[u8], index: u64) -> Option[i64] {
     }
 }
 
-fn array_schema(
-    in input: Slice[u8],
-    budget: JsonBudget,
-    in item_type: Str
-) -> Option[(ArrayBounds, ArrayItem)] {
+fn array_schema(in input: Slice[u8], budget: JsonBudget) -> Option[(ArrayBounds, ArrayItem)] {
     let mut doc = doc_new();
     if !parse_array_input(inout doc, in input, budget) {
         return Option::None;
@@ -270,7 +269,7 @@ fn array_schema(
             }
             saw_type = true;
         } else if key.as_slice().eq(in ITEMS_KEY.as_bytes()) && items == Option::None {
-            items = scalar_items(in doc, in input, index, budget.max_work, in item_type);
+            items = scalar_items(in doc, in input, index, budget.max_work);
             if items == Option::None {
                 return Option::None;
             }
@@ -543,7 +542,14 @@ pub fn emit_boolean_array_codec(
     budget: JsonBudget,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    emit_array_codec(in input, schema, in name, budget, max_output_bytes, in BOOLEAN_TYPE)
+    emit_array_codec(
+        in input,
+        schema,
+        in name,
+        budget,
+        max_output_bytes,
+        Option::Some(ItemType::Boolean)
+    )
 }
 
 // Emit a typed codec for i64 items with optional bounds and integral multipleOf.
@@ -554,7 +560,25 @@ pub fn emit_integer_array_codec(
     budget: JsonBudget,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    emit_array_codec(in input, schema, in name, budget, max_output_bytes, in INTEGER_TYPE)
+    emit_array_codec(
+        in input,
+        schema,
+        in name,
+        budget,
+        max_output_bytes,
+        Option::Some(ItemType::Integer)
+    )
+}
+
+// Select the scalar item type from the schema.
+pub fn emit_scalar_array_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_array_codec(in input, schema, in name, budget, max_output_bytes, Option::None)
 }
 
 fn emit_array_codec(
@@ -563,7 +587,7 @@ fn emit_array_codec(
     in name: Slice[u8],
     budget: JsonBudget,
     max_output_bytes: u64,
-    in item_type: Str
+    expected: Option[ItemType]
 ) -> Option[ChunkSeq[u8]] {
     if schema.start > schema.end
         || schema.end > input.len()
@@ -572,14 +596,17 @@ fn emit_array_codec(
     {
         return Option::None;
     }
-    let (bounds, item) = match array_schema(
-        in input[schema.start..schema.end],
-        budget,
-        in item_type
-    ) {
+    let (bounds, item) = match array_schema(in input[schema.start..schema.end], budget) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
+    let actual = match item {
+        ArrayItem::Boolean => ItemType::Boolean,
+        ArrayItem::Integer(_, _) => ItemType::Integer,
+    };
+    if expected != Option::None && expected != Option::Some(actual) {
+        return Option::None;
+    }
     let max_item_bytes = match item {
         ArrayItem::Boolean => FALSE_LITERAL.len(),
         ArrayItem::Integer(items, _) => {
@@ -810,14 +837,13 @@ test {
             let contradictory = json_bytes(in contradictory);
             let overflowing = json_bytes(in overflowing);
             let bounds = ArrayBounds { minimum: 1, maximum: 2 };
-            array_schema(in valid.as_slice(), budget(), in BOOLEAN_TYPE)
+            array_schema(in valid.as_slice(), budget())
                 == Option::Some((bounds, ArrayItem::Boolean))
                 && array_size_bound(bounds.maximum, FALSE_LITERAL.len()) == Option::Some(13)
                 && array_size_bound(0, FALSE_LITERAL.len()) == Option::Some(2)
-                && array_schema(in unbounded.as_slice(), budget(), in BOOLEAN_TYPE) == Option::None
-                && array_schema(in unknown.as_slice(), budget(), in BOOLEAN_TYPE) == Option::None
-                && array_schema(in contradictory.as_slice(), budget(), in BOOLEAN_TYPE)
-                    == Option::None
+                && array_schema(in unbounded.as_slice(), budget()) == Option::None
+                && array_schema(in unknown.as_slice(), budget()) == Option::None
+                && array_schema(in contradictory.as_slice(), budget()) == Option::None
                 && emit_boolean_array_codec(
                     in overflowing.as_slice(),
                     SourceRange { start: 0, end: overflowing.len() },
@@ -886,10 +912,9 @@ test {
             invalid.push(-12);
             invalid.push(10);
             let valid = decode_bounded_integer_array(in valid.as_slice(), budget(), bounds, items);
-            array_schema(in schema.as_slice(), budget(), in INTEGER_TYPE)
+            array_schema(in schema.as_slice(), budget())
                 == Option::Some((bounds, ArrayItem::Integer(items, 1)))
-                && array_schema(in contradictory.as_slice(), budget(), in INTEGER_TYPE)
-                    == Option::None
+                && array_schema(in contradictory.as_slice(), budget()) == Option::None
                 && valid != Option::None
                 && decode_bounded_integer_array(in too_low.as_slice(), budget(), bounds, items)
                     == Option::None
@@ -945,10 +970,9 @@ test {
             let mut invalid = ChunkSeq::new[i64]();
             invalid.push(-9);
             invalid.push(8);
-            array_schema(in schema.as_slice(), budget(), in INTEGER_TYPE)
+            array_schema(in schema.as_slice(), budget())
                 == Option::Some((bounds, ArrayItem::Integer(items, 3)))
-                && array_schema(in invalid_divisor.as_slice(), budget(), in INTEGER_TYPE)
-                    == Option::None
+                && array_schema(in invalid_divisor.as_slice(), budget()) == Option::None
                 && decode_multiple_integer_array(in good.as_slice(), budget(), bounds, items, 3)
                     != Option::None
                 && decode_multiple_integer_array(
