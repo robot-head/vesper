@@ -322,6 +322,8 @@ fn checked_arithmetic_matches_the_evaluator() {
         "let x: u8 = 3; let y: u8 = 4; let z = x - y; 0",
         "let x: u8 = 16; let y: u8 = 16; let z = x * y; 0",
         "let x: u32 = 4294967295; let z = x + 1; 0",
+        "let x: u32 = 4294967295; wrapping_add(x, 2) as| i64",
+        "let x: u32 = 0; wrapping_sub(x, 1) as| i64",
         "let x: u32 = 65536; if wrapping_mul(x, x) == 0 { 1 } else { 0 }",
         "let x: u64 = 18446744073709551615; let z = x + 1; 0",
         "let x: u64 = 4294967296; let z = x * x; 0",
@@ -543,8 +545,6 @@ fn call_polls_require_a_reachable_aborting_handler() {
     let mut poll = Vec::new();
     for inst in [
         Instruction::GlobalGet(ABORT_GLOBAL),
-        Instruction::I64Const(0),
-        Instruction::I64Ne,
         Instruction::If(BlockType::Empty),
         Instruction::I64Const(0),
         Instruction::Return,

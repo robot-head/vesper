@@ -1556,13 +1556,18 @@ impl<'a> Runtime<'a> {
                     state.values.insert(instruction.dest, value);
                     return Ok(Control::Ir(Box::new(state)));
                 } else if let Some((effect, op)) = callee.split_once("::") {
+                    let target = match capability.as_deref() {
+                        Some(label) if label.starts_with('$') => {
+                            crate::runtime::capability(&state.env, &format!("$static:{label}"))
+                        }
+                        Some(label) => {
+                            crate::runtime::capability(&state.env, &format!("$label:{label}"))
+                                .or_else(|| instance_capability(&state.env, effect, &types))
+                        }
+                        None => instance_capability(&state.env, effect, &types),
+                    };
                     Value::EffectOp {
-                        target: capability
-                            .as_ref()
-                            .and_then(|l| {
-                                crate::runtime::capability(&state.env, &format!("$label:{l}"))
-                            })
-                            .or_else(|| instance_capability(&state.env, effect, &types)),
+                        target,
                         effect: effect.into(),
                         label: capability,
                         op: op.into(),
@@ -2035,6 +2040,7 @@ impl<'a> Runtime<'a> {
                             self.qualify_value(value, &ty, &env, false),
                             &ty,
                         )),
+                        Frame::Unary(op, _, _) if op == "*" => self.region_deref_value(value)?,
                         Frame::Unary(op, flush, evidence) => match unary_at(flush, &op, value) {
                             Err(Fault::Raise(failure)) => {
                                 self.raise_primitive(&evidence, failure)?
@@ -2913,6 +2919,17 @@ fn bind_pattern(p: &Pattern, value: &Value, env: &mut Env) -> bool {
             (Literal::String(a), Value::String(b)) => a == b,
             _ => false,
         },
+        PatternKind::Range { first, last } => {
+            if let (Some(a), Some(b), Some((kind, v))) =
+                (first.integer_value(), last.integer_value(), exact_of(value))
+            {
+                use crate::numeric::wide::compare;
+                !compare(kind, v.pattern, a.pattern).is_lt()
+                    && !compare(kind, v.pattern, b.pattern).is_gt()
+            } else {
+                false
+            }
+        }
         PatternKind::Tuple(ps) => {
             if let Value::Tuple(vs) = value {
                 ps.len() == vs.len() && ps.iter().zip(vs).all(|(p, v)| bind_pattern(p, v, env))

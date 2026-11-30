@@ -456,6 +456,149 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_dereferences_region_boxes() {
+    with_large_stack(|| {
+        let dir = fresh("region-deref");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn read(b: RegionBox[r, u64]) -> u64 eff [r: Region] { *b }
+fn main() -> u64 {
+    region r(cap = 8) {
+        let outer = r.box(0u64);
+        r.set(outer, 20u64);
+        if r.used() == 8 {
+            region r(cap = 8) {
+                let inner = r.box(22u64);
+                *outer +% read(in inner)
+            }
+        } else { 0 }
+    }
+}"#;
+        let component = build(&compiler, &dir, "region-deref-shadowing", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let aggregate = r#"
+copy struct Pair { left: u64, right: u64 }
+fn main() -> u64 {
+    region r(cap = 16) {
+        let mut source = Pair { left: 20, right: 22 };
+        let boxed = r.box(source);
+        source.left = 0;
+        let mut copied = *boxed;
+        copied.right = 0;
+        let kept = *boxed;
+        kept.left +% kept.right
+    }
+}"#;
+        let component = build(&compiler, &dir, "region-deref-copy", aggregate).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let zero = build(
+            &compiler,
+            &dir,
+            "zero-capacity-region",
+            "fn main() -> u64 { region r(cap = 0) { r.used() } }",
+        )
+        .unwrap();
+        assert_eq!(support::run(&zero, &support::Ctx::default()).unwrap(), 0);
+        let wrong = build(
+            &compiler,
+            &dir,
+            "region-set-type",
+            "fn main() -> i64 { region r { let b = r.box(1); r.set(b, true); *b } }",
+        )
+        .unwrap_err();
+        assert!(
+            wrong.contains("E0200: region set expects i64, found bool"),
+            "{wrong}"
+        );
+        let overflow = build(
+            &compiler,
+            &dir,
+            "region-capacity",
+            "fn main() -> u64 { region r(cap = 7) { let boxed = r.box(42u64); *boxed } }",
+        )
+        .unwrap();
+        assert!(support::run(&overflow, &support::Ctx::default()).is_err());
+        let error = build(
+            &compiler,
+            &dir,
+            "non-box-dereference",
+            "fn main() -> u64 { *42 }",
+        )
+        .unwrap_err();
+        assert!(error.contains("E0798"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
+    with_large_stack(|| {
+        let dir = fresh("region-runtime");
+        let compiler = stage_a(&dir);
+        for (name, source) in [
+            (
+                "region-tail-reclamation",
+                r#"
+fn finish(value: u64) -> u64 {
+    let storage: [u64; 64] = [value; 64];
+    let extra = region scratch(cap = 8) { let b = scratch.box(2u64); *b };
+    for item in storage { if item != value { return 0; } }
+    storage[63] +% extra
+}
+fn forward() -> u64 {
+    let value = region temporary(cap = 8) { let b = temporary.box(40u64); *b };
+    finish(value)
+}
+fn main() -> u64 { forward() }
+"#,
+            ),
+            (
+                "region-copy-function",
+                r#"
+copy struct Callbacks { f: copy fn() -> u64 }
+fn value() -> u64 { 21 }
+fn main() -> u64 {
+    region r(cap = 16) {
+        let callback: copy fn() -> u64 = value;
+        let boxed = r.box(callback);
+        let direct = *boxed;
+        let callbacks: Callbacks = Callbacks { f: callback };
+        let record = r.box(callbacks);
+        let payload = *record;
+        let indirect = payload.f;
+        direct() +% indirect()
+    }
+}
+"#,
+            ),
+            (
+                "custom-region-effect",
+                r#"
+effect Region { fn used() -> u64; }
+fn main() -> u64 {
+    handle r: Region in { r.used() } with {
+        used(k) => k(42u64),
+    }
+}
+"#,
+            ),
+        ] {
+            let component = build(&compiler, &dir, name, source).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42,
+                "{name}"
+            );
+        }
+    });
+}
+
+#[test]
 fn stage2_resolves_named_array_type_lengths() {
     with_large_stack(|| {
         let dir = fresh("symbolic-array-lengths");
@@ -500,6 +643,81 @@ fn main() -> u64 {
         ] {
             let error = build(&compiler, &dir, label, source).unwrap_err();
             assert!(error.contains("E0221"), "{label}: {error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_matches_inclusive_integer_ranges() {
+    with_large_stack(|| {
+        let dir = fresh("range-patterns");
+        let compiler = stage_a(&dir);
+        let source = r#"
+const LOW: i64 = -4;
+const HIGH: i64 = 1 + 2;
+fn nested(x: Option[i64]) -> u64 {
+    match x { Option::Some(LOW..=HIGH) => 10, _ => 0 }
+}
+fn digit(x: u8) -> u64 {
+    match x { b'0'..=b'9' => 20, _ => 0 }
+}
+fn wide(x: u128) -> u64 {
+    match x { 18446744073709551616u128..=340282366920938463463374607431768211455u128 => 2, _ => 0 }
+}
+fn main() -> u64 {
+    nested(Option::Some(-4)) +% nested(Option::Some(3)) +%
+    nested(Option::Some(4)) +% digit(b'9') +% wide(18446744073709551616u128)
+}"#;
+        let component = build(&compiler, &dir, "inclusive-ranges", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        for (stem, source) in [
+            (
+                "reverse-range",
+                "fn main() -> u64 { match 4 { 20..=10 => 1, _ => 0 } }",
+            ),
+            (
+                "overflowing-range",
+                "fn main() -> u64 { match b'a' { 0..=256 => 1, _ => 0 } }",
+            ),
+            (
+                "wrong-range-type",
+                "fn main() -> u64 { match b'a' { 0u64..=10 => 1, _ => 0 } }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, stem, source).unwrap_err();
+            assert!(error.contains("E0211"), "{stem}: {error}");
+        }
+        for (stem, source) in [
+            (
+                "refutable-range-binding",
+                "fn main() -> u64 { let (0..=9, a) = (3, 42u64); a }",
+            ),
+            (
+                "refutable-handler-return",
+                "effect Choose { fn pick() -> u64; }
+                 fn main() -> u64 {
+                     handle c: Choose in { (3, c.pick()) } with {
+                         return (0..=9, answer) => answer,
+                         pick(k) => k(42u64),
+                     }
+                 }",
+            ),
+            (
+                "refutable-handler-operation",
+                "effect Choose { fn pick(x: Option[u64]) -> u64; }
+                 fn main() -> u64 {
+                     handle c: Choose in { c.pick(Option::Some(3u64)) } with {
+                         return answer => answer,
+                         pick(Option::Some(0..=9), k) => k(42u64),
+                     }
+                 }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, stem, source).unwrap_err();
+            assert!(error.contains("E0210"), "{stem}: {error}");
         }
     });
 }
@@ -583,6 +801,23 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 fuel_skips += 1;
                 continue;
             };
+            if let Some(value) = match region_fixture {
+                Some("accounting.ves") => Some(56),
+                Some("aggregates.ves") => Some(39),
+                Some("commit_reclaim.ves") => Some(17),
+                Some("linear_take.ves") => Some(8),
+                Some("nested_functions.ves") => Some(32),
+                Some("recursion.ves") => Some(165),
+                _ => None,
+            } && !matches!(&expected, Outcome::Ok { results, .. } if results == &[value])
+            {
+                diffs.push(format!("{name}: expected {value}, got {expected:?}"));
+            }
+            if matches!(region_fixture, Some("fault_bound.ves" | "fault_stale.ves"))
+                && expected != Outcome::Trap
+            {
+                diffs.push(format!("{name}: expected a region fault, got {expected:?}"));
+            }
             let got = vwasm_run(&runner, &dir, &component, &export, tag);
             if expected == Outcome::Trap {
                 traps += 1;
@@ -593,7 +828,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
             }
         }
         for (tag, (name, src, scalar)) in [
-            ("region-closures", REGION_CLOSURES, None),
+            ("region-closures", REGION_CLOSURES, Some(42)),
             (
                 "region-scalar",
                 "fn main() -> i64 { region r { 42 } }",

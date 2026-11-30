@@ -6,6 +6,7 @@ use crate::{
     ir::{self, FunctionIr, Instruction, Op, PlaceGraph, Terminator, ValueId},
 };
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
 };
@@ -242,12 +243,13 @@ pub fn rust_validate(world: &World, program: &ir::Program) -> Vec<Diagnostic> {
             external_captures: &f.external_captures,
             graph: PlaceGraph::default(),
             diagnostics: vec![],
-            origins: Origins::build(f),
+            function: f,
+            origins: OnceCell::new(),
             local_consumes: BTreeMap::new(),
-            reservable: reservable(f),
-            scrutinees: scrutinees(f),
-            callees: callees(f),
-            views: element_views(world, f),
+            reservable: BTreeSet::new(),
+            scrutinees: BTreeSet::new(),
+            callees: BTreeSet::new(),
+            views: BTreeMap::new(),
             param_types: BTreeMap::new(),
             result_types: BTreeMap::new(),
         };
@@ -391,17 +393,18 @@ struct Flow<'a> {
     external_captures: &'a BTreeSet<String>,
     graph: PlaceGraph,
     diagnostics: Vec<Diagnostic>,
-    origins: Origins<'a>,
+    function: &'a FunctionIr,
+    origins: OnceCell<Origins<'a>>,
     // A witness is local to one straight-line block visit, never propagated
     // through a join or guessed from the last static assignment/consumption.
     local_consumes: BTreeMap<ValueId, Span>,
-    /// The `inout` loans that a call takes as an argument ([`reservable`]).
+    /// The `inout` loans that a call takes as an argument (two-phase borrows).
     reservable: BTreeSet<ValueId>,
-    /// The values that a `match` terminator inspects ([`scrutinees`]).
+    /// The values that a `match` terminator inspects.
     scrutinees: BTreeSet<ValueId>,
-    /// The values `f` calls indirectly ([`callees`]).
+    /// The function values called indirectly.
     callees: BTreeSet<ValueId>,
-    /// The `try_get` values of element view matches ([`element_views`]).
+    /// The `try_get` values of element view matches and the pass of their borrow.
     views: BTreeMap<ValueId, Pass>,
     /// Block parameters' and instruction results' types, each made once:
     /// the dataflow visits a block many times, and every visit puts the
@@ -411,73 +414,40 @@ struct Flow<'a> {
     param_types: BTreeMap<ValueId, Rc<Type>>,
     result_types: BTreeMap<usize, Rc<Type>>,
 }
-/// The `try_get`/`try_get_mut` values of `f` that element view matches
-/// (§13) inspect, with how their `Some(x)` binds the element: an `in` or
-/// `inout` borrow its sequence keeps owning.
-fn element_views(world: &World, f: &FunctionIr) -> BTreeMap<ValueId, Pass> {
-    if world.element_views.is_empty() {
-        return BTreeMap::new();
-    }
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.instructions)
-        .filter(|i| matches!(i.op, Op::Seq { .. }))
-        .filter_map(|i| {
-            world
-                .element_views
-                .get(&(i.span.start, i.span.end))
-                .map(|pass| (i.dest, *pass))
-        })
-        .collect()
-}
-/// The values `f` matches on. A by-value read of a borrowed slot's
-/// non-copy place that only a `match` inspects is a borrow (§4.3): the
-/// match binds `in` borrows of its payloads.
-fn scrutinees(f: &FunctionIr) -> BTreeSet<ValueId> {
-    f.blocks
-        .iter()
-        .filter_map(|b| match &b.terminator {
-            crate::ir::Terminator::Match { value, .. } => Some(*value),
-            _ => None,
-        })
-        .collect()
-}
-/// The function values `f` calls. Calling a borrowed slot of a function
-/// type that is not `copy` (a lent function parameter, §4.2) reads it.
-fn callees(f: &FunctionIr) -> BTreeSet<ValueId> {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.instructions)
-        .filter_map(|i| match &i.op {
-            Op::Indirect { callee, .. } => Some(*callee),
-            _ => None,
-        })
-        .collect()
-}
-/// The values that some call, sequence, tiled or `Box` operation of `f`
-/// takes as an `inout` argument. Only their loans are reserved before the
-/// call (two-phase borrows); an `inout` loan that no call consumes is
-/// active from the start.
-fn reservable(f: &FunctionIr) -> BTreeSet<ValueId> {
-    let mut out = BTreeSet::new();
-    for i in f.blocks.iter().flat_map(|b| &b.instructions) {
-        let args = match &i.op {
-            Op::Call { args, .. }
-            | Op::Indirect { args, .. }
-            | Op::Tiled { args, .. }
-            | Op::Seq { args, .. }
-            | Op::Fip { args, .. } => args,
-            _ => continue,
-        };
-        out.extend(
-            args.iter()
-                .filter(|a| a.pass == Pass::Inout)
-                .map(|a| a.value),
-        );
-    }
-    out
-}
 impl<'a> Flow<'a> {
+    fn collect_uses(&mut self, f: &FunctionIr) {
+        for block in &f.blocks {
+            if let Terminator::Match { value, .. } = &block.terminator {
+                self.scrutinees.insert(*value);
+            }
+            for inst in &block.instructions {
+                let args = match &inst.op {
+                    Op::Indirect { callee, args, .. } => {
+                        self.callees.insert(*callee);
+                        args
+                    }
+                    Op::Seq { args, .. } => {
+                        if let Some(&pass) = self
+                            .world
+                            .element_views
+                            .get(&(inst.span.start, inst.span.end))
+                        {
+                            self.views.insert(inst.dest, pass);
+                        }
+                        args
+                    }
+                    Op::Call { args, .. } | Op::Tiled { args, .. } | Op::Fip { args, .. } => args,
+                    _ => continue,
+                };
+                self.reservable.extend(
+                    args.iter()
+                        .filter(|a| a.pass == Pass::Inout)
+                        .map(|a| a.value),
+                );
+            }
+        }
+    }
+
     fn mode(&self, t: &Type) -> Mode {
         self.world.mode(t, self.bounds)
     }
@@ -510,9 +480,14 @@ impl<'a> Flow<'a> {
         }
         self.diagnostics.push(diagnostic);
     }
+    fn origins(&self) -> &Origins<'a> {
+        self.origins.get_or_init(|| Origins::build(self.function))
+    }
+
     fn note_consume(&mut self, id: ValueId, span: &Span) {
-        if span.start < span.end && self.origins.values.get(&id).is_some_and(Option::is_some) {
-            // Unique origins already cap this map by MAX_CAUSE_WORK entries.
+        // Delay checking the defining origin until an error needs a witness.
+        // More distinct values than this would exhaust the origin budget.
+        if span.start < span.end && self.local_consumes.len() < MAX_CAUSE_WORK {
             self.local_consumes
                 .entry(id)
                 .or_insert_with(|| span.clone());
@@ -530,20 +505,22 @@ impl<'a> Flow<'a> {
             self.caused(
                 "a borrowed non-copy temporary cannot be moved into an owned value",
                 span.clone(),
-                self.origins.value(id),
+                self.origins().value(id),
                 "A borrowed non-copy temporary cannot transfer ownership to an owned value.",
             );
         }
         if v.consumed {
-            let prior = self
-                .local_consumes
-                .get(&id)
-                .cloned()
-                .map(|span| (span, "an earlier consuming use in this block is here"));
+            let origin = self.origins().value(id);
+            let prior = origin.as_ref().and_then(|_| {
+                self.local_consumes
+                    .get(&id)
+                    .cloned()
+                    .map(|span| (span, "an earlier consuming use in this block is here"))
+            });
             self.caused(
                 format!("IR temporary %{id} is consumed more than once"),
                 span.clone(),
-                self.origins.value(id).into_iter().chain(prior),
+                origin.into_iter().chain(prior),
                 "A non-copy IR temporary may be consumed only once on an execution path.",
             );
         }
@@ -570,7 +547,7 @@ impl<'a> Flow<'a> {
             self.caused(
                 format!("IR uses moved place '{}'", p.display()),
                 span.clone(),
-                self.origins.slot(&p.root),
+                self.origins().slot(&p.root),
                 "A moved place cannot be used again until ownership is re-established.",
             );
         }
@@ -602,7 +579,7 @@ impl<'a> Flow<'a> {
                             .join(", ")
                     ),
                     span.clone(),
-                    self.origins.value(*id).map(|(span,_)|(span,"this IR read requests the conflicting access")).into_iter().chain(self.origins.slot(&p.root)),
+                    self.origins().value(*id).map(|(span,_)|(span,"this IR read requests the conflicting access")).into_iter().chain(self.origins().slot(&p.root)),
                     "Overlapping access must respect the shared or exclusive permission of each active loan.",
                 );
             }
@@ -611,7 +588,7 @@ impl<'a> Flow<'a> {
             self.caused(
                 "IR mutates a shared parameter",
                 span.clone(),
-                self.origins.slot(&p.root),
+                self.origins().slot(&p.root),
                 "Shared parameters do not grant mutation permission.",
             );
         }
@@ -620,7 +597,7 @@ impl<'a> Flow<'a> {
                 self.caused(
                     "IR moves from a borrowed parameter",
                     span.clone(),
-                    self.origins.slot(&p.root),
+                    self.origins().slot(&p.root),
                     "Borrowed parameters do not transfer ownership to this function.",
                 );
             }
@@ -628,7 +605,7 @@ impl<'a> Flow<'a> {
                 self.caused(
                     "IR must destructure a linear aggregate before moving fields",
                     span.clone(),
-                    self.origins.slot(&p.root),
+                    self.origins().slot(&p.root),
                     "Consume the full linear aggregate through its supported destructuring rules.",
                 );
             }
@@ -676,7 +653,7 @@ impl<'a> Flow<'a> {
                             q.display()
                         ),
                         span.clone(),
-                        self.origins
+                        self.origins()
                             .value(b.value)
                             .map(|(span, _)| (span, "the overlapping argument loan is taken here")),
                         "A reserved inout loan becomes exclusive when its call runs, so no argument of the same call may borrow its place.",
@@ -709,7 +686,7 @@ impl<'a> Flow<'a> {
                     self.caused(
                         "IR wildcard discards a linear value",
                         p.span.clone(),
-                        self.origins.value(origin),
+                        self.origins().value(origin),
                         "Linear components must be consumed rather than discarded by a wildcard.",
                     );
                 }
@@ -758,7 +735,7 @@ impl<'a> Flow<'a> {
                 self.caused(
                     format!("abortable effect may abandon linear place '{n}'"),
                     span.clone(),
-                    self.origins.slot(n),
+                    self.origins().slot(n),
                     "An abortable operation must not abandon a live owned linear place.",
                 );
             }
@@ -768,7 +745,7 @@ impl<'a> Flow<'a> {
                 self.caused(
                     format!("abortable effect may abandon linear temporary %{id}"),
                     span.clone(),
-                    self.origins.value(*id),
+                    self.origins().value(*id),
                     "An abortable operation must not abandon a live owned linear temporary.",
                 );
             }
@@ -786,7 +763,7 @@ impl<'a> Flow<'a> {
                 self.caused(
                     format!("linear place '{n}' remains live at IR return"),
                     span.clone(),
-                    self.origins.slot(n),
+                    self.origins().slot(n),
                     "Each owned linear place must be consumed on every returning path.",
                 );
             }
@@ -796,7 +773,7 @@ impl<'a> Flow<'a> {
                 self.caused(
                     format!("linear temporary %{id} remains live at IR return"),
                     span.clone(),
-                    self.origins.value(*id),
+                    self.origins().value(*id),
                     "Each owned linear temporary must be consumed on every returning path.",
                 );
             }
@@ -909,7 +886,7 @@ impl<'a> Flow<'a> {
                         self.caused(
                             "IR assignment overwrites a linear obligation",
                             i.span.clone(),
-                            self.origins.slot(&p.root),
+                            self.origins().slot(&p.root),
                             "Overwriting an owned linear obligation would discard it.",
                         );
                     }
@@ -976,7 +953,7 @@ impl<'a> Flow<'a> {
                     .get(v)
                     .is_some_and(|v| self.mode(&v.ty) == Mode::Linear)
                 {
-                    self.caused("projection would abandon a temporary linear aggregate", i.span.clone(), self.origins.value(*v), "A linear aggregate must retain all of its ownership obligations when destructured.");
+                    self.caused("projection would abandon a temporary linear aggregate", i.span.clone(), self.origins().value(*v), "A linear aggregate must retain all of its ownership obligations when destructured.");
                 }
                 self.consume(s, *v, &i.span);
             }
@@ -1132,7 +1109,7 @@ impl<'a> Flow<'a> {
                     && !slot.moved.contains(&MovedPath::Root)
                     && self.mode(&slot.ty) == Mode::Linear;
                 if x != y {
-                    self.caused(format!("linear place '{n}' has inconsistent ownership at a CFG join"), span.clone(), self.origins.slot(n), "Ownership of a linear place must agree on the incoming control-flow edges.");
+                    self.caused(format!("linear place '{n}' has inconsistent ownership at a CFG join"), span.clone(), self.origins().slot(n), "Ownership of a linear place must agree on the incoming control-flow edges.");
                 }
                 for path in &slot.moved {
                     if !old.moved.contains(path) {
@@ -1145,7 +1122,7 @@ impl<'a> Flow<'a> {
                     && !slot.moved.contains(&MovedPath::Root)
                     && self.mode(&slot.ty) == Mode::Linear
                 {
-                    self.caused(format!("linear place '{n}' survives only one CFG edge"), span.clone(), self.origins.slot(n), "An owned linear place cannot disappear on another incoming control-flow edge.");
+                    self.caused(format!("linear place '{n}' survives only one CFG edge"), span.clone(), self.origins().slot(n), "An owned linear place cannot disappear on another incoming control-flow edge.");
                 }
                 out.slots.insert(n, slot.clone());
                 changed = true;
@@ -1162,7 +1139,7 @@ impl<'a> Flow<'a> {
             if let Some((_, old)) = olds.next_if(|o| o.0 == id) {
                 if old.owned && old.consumed != value.consumed && self.mode(&old.ty) == Mode::Linear
                 {
-                    self.caused(format!("linear temporary %{id} has inconsistent ownership at a CFG join"), span.clone(), self.origins.value(*id), "Ownership of a linear temporary must agree on incoming control-flow edges.");
+                    self.caused(format!("linear temporary %{id} has inconsistent ownership at a CFG join"), span.clone(), self.origins().value(*id), "Ownership of a linear temporary must agree on incoming control-flow edges.");
                 }
                 if value.consumed && !old.consumed {
                     old.consumed = true;
@@ -1184,6 +1161,12 @@ impl<'a> Flow<'a> {
         if f.blocks.is_empty() {
             return;
         }
+        self.collect_uses(f);
+        let terminal_entry = f.blocks.len() == 1
+            && matches!(
+                f.blocks[0].terminator,
+                Terminator::Return(_) | Terminator::Unreachable
+            );
         let mut initial = State::default();
         // A lent closure's body (§4.2) borrows its captures `in`.
         let lent = self.world.lent_closures.get(&f.name);
@@ -1214,7 +1197,13 @@ impl<'a> Flow<'a> {
                 self.error("IR ownership dataflow did not converge", 0..0);
                 break;
             }
-            let mut state = incoming[block].clone().expect("queued block has input");
+            // A terminal entry cannot be revisited, so it can take its input.
+            let mut state = if terminal_entry {
+                incoming[block].take()
+            } else {
+                incoming[block].clone()
+            }
+            .expect("queued block has input");
             self.local_consumes.clear();
             let b = &f.blocks[block];
             let mut diverges = false;
