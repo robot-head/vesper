@@ -272,19 +272,52 @@ pub fn forward_error_records(func: &mut ir::Function) {
         {
             continue;
         }
-        let tests_status = func
-            .layout
-            .block_insts(call_block)
-            .next_back()
-            .is_some_and(|t| {
-                func.dfg.insts[t]
-                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-                    .iter()
-                    .any(|d| d.block(&func.dfg.value_lists) == error_block)
-            });
-        if !tests_status {
+        // A register-status failure call returns (result, status), and its
+        // caller branches to the error block when the status equals an
+        // index `k`, then returns that same `k` as its own status. Calls
+        // that only fill an aggregate (no status result) do not match.
+        let results = func.dfg.inst_results(call).to_vec();
+        let [_, status] = results[..] else { continue };
+        let Some(term) = func.layout.block_insts(call_block).next_back() else {
+            continue;
+        };
+        let InstructionData::Brif { arg, blocks, .. } = func.dfg.insts[term] else {
+            continue;
+        };
+        if blocks[0].block(&func.dfg.value_lists) != error_block {
             continue;
         }
+        let Some(test) = func.dfg.value_def(func.dfg.resolve_aliases(arg)).inst() else {
+            continue;
+        };
+        let InstructionData::IntCompareImm {
+            opcode: Opcode::IcmpImm,
+            cond: ir::condcodes::IntCC::Equal,
+            arg: tested,
+            imm: failing,
+        } = func.dfg.insts[test]
+        else {
+            continue;
+        };
+        if func.dfg.resolve_aliases(tested) != status {
+            continue;
+        }
+        let failing = failing.bits();
+        let returns_status = |func: &ir::Function, ret: Inst| {
+            let args = func.dfg.inst_args(ret);
+            args.len() == results.len()
+                && args.last().is_some_and(|&v| {
+                    func.dfg
+                        .value_def(func.dfg.resolve_aliases(v))
+                        .inst()
+                        .is_some_and(|d| {
+                            matches!(
+                                func.dfg.insts[d],
+                                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if imm.bits() == failing
+                            )
+                        })
+                })
+        };
         let mut own: Option<Value> = None;
         let mut copied = Vec::new();
         let mut remove = Vec::new();
@@ -329,7 +362,7 @@ pub fn forward_error_records(func: &mut ir::Function) {
                 InstructionData::MultiAry {
                     opcode: Opcode::Return,
                     ..
-                } => returns = true,
+                } => returns = returns_status(func, inst),
                 _ => {
                     ok = false;
                     break;
@@ -358,6 +391,7 @@ pub fn forward_error_records(func: &mut ir::Function) {
         for inst in remove {
             func.layout.remove_inst(inst);
         }
+        func.dfg.detach_inst_results(addr);
         func.layout.remove_inst(addr);
         func.dfg.change_to_alias(record, own);
     }
