@@ -45,7 +45,7 @@ pub fn collect<R>(check: impl FnOnce() -> R) -> (R, Vec<MissingMarker>) {
 
 const MISSING_ARGUMENT_MODE: &str = "E0314";
 
-pub(super) fn require(check: impl FnOnce() -> Checked) -> Checked {
+pub(crate) fn require(check: impl FnOnce() -> Checked) -> Checked {
     // The migration command checks the legacy spelling while collecting its
     // candidate edits, then checks the edited source with the same rules.
     if MARKERS.with(|slot| slot.borrow().is_some()) {
