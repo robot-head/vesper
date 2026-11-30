@@ -491,6 +491,27 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          fn checked_product(a: i64, b: i64) -> Result[i64, i64] eff [Fail[ArithOverflow]] {\n\
              if a == 0 { Err(-1) } else { Ok(a * b) }\n\
          }\n\
+         copy enum NestedPayload {\n\
+             Empty,\n\
+             Fields { inner: Option[Option[i64]], middle: i64, flag: Option[u8] }\n\
+         }\n\
+         fn nested_depth(value: Option[Option[i64]]) -> i64 {\n\
+             match value { Some(Some(n)) => n, Some(None) => -1, None => -2 }\n\
+         }\n\
+         fn inspect_nested(value: NestedPayload) -> i64 {\n\
+             match value {\n\
+                 NestedPayload::Fields { inner: Some(Some(7)), middle, flag: None } => middle,\n\
+                 NestedPayload::Fields { inner, middle, flag: Some(5) } => wrapping_add(nested_depth(inner), middle),\n\
+                 NestedPayload::Fields { inner: _, middle: _, flag: _ } => -3,\n\
+                 NestedPayload::Empty => -4,\n\
+             }\n\
+         }\n\
+         pub fn nested_payloads(value: i64) -> (Option[Option[i64]], i64, i64, i64) {\n\
+             let inner = Some(Some(value));\n\
+             let a = inspect_nested(NestedPayload::Fields { middle: 19, inner, flag: None });\n\
+             let b = inspect_nested(NestedPayload::Fields { inner, middle: 20, flag: Some(5) });\n\
+             (inner, a, b, nested_depth(Some(None)))\n\
+         }\n\
          pub fn handle_product(a: i64, b: i64) -> i64 {\n\
              handle Fail[ArithOverflow] in {\n\
                  match checked_product(a, b) { Ok(v) => wrapping_add(v, 1), Err(e) => e }\n\
@@ -670,8 +691,30 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              (enum_direct_route(tag), enum_plain_route(present, tag),\n\
               enum_literal_route(present, tag), enum_observed_route(inout seen, present, tag))\n\
          }\n\
+         copy struct NumericPayload { signed: i16, factor: f32 }\n\
+         fn payload_option(signed: i16) -> Option[(NumericPayload, i8)] {\n\
+             let offset: i8 = -3;\n\
+             Some((NumericPayload { factor: 1.5, signed }, offset))\n\
+         }\n\
+         pub fn product_payload(signed: i16) -> i64 {\n\
+             match payload_option(signed) {\n\
+                 Some((NumericPayload { signed: value, factor }, offset)) => {\n\
+                     if factor == 1.5 { wrapping_add(widen_i64(value), widen_i64(offset)) } else { 7 }\n\
+                 },\n\
+                 None => 0,\n\
+             }\n\
+         }\n\
+         pub fn bound_product_payload(signed: i16) -> i64 {\n\
+             match payload_option(signed) {\n\
+                 Some(pair) => {\n\
+                     let (record, offset) = pair;\n\
+                     if record.factor == 1.5 { wrapping_add(widen_i64(record.signed), widen_i64(offset)) } else { 7 }\n\
+                 },\n\
+                 None => 0,\n\
+             }\n\
+         }\n\
          fn unsupported(x: u64) -> u64 {\n\
-             let value: Option[(u64, u64)] = Option::Some((x, x));\n\
+             let value: Option[(u64, String)] = Option::Some((x, \"payload\"));\n\
              match value { Option::Some(_) => 7, _ => 9 }\n\
          }\n\
          pub fn decline(x: u64) -> u64 { unsupported(x) }\n",
@@ -984,6 +1027,9 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
         "mixed_stack_call",
         "borrowed_fields",
         "handle_product",
+        "nested_payloads",
+        "product_payload",
+        "bound_product_payload",
     ] {
         assert_eq!(
             compile(entry),
@@ -1335,6 +1381,9 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
          extern uint64_t mixed_stack_call(void);\n\
          extern void borrowed_fields(int64_t *, int64_t *, bool);\n\
          extern int64_t handle_product(int64_t, int64_t);\n\
+         extern void nested_payloads(int64_t *, int64_t);\n\
+         extern int64_t product_payload(int16_t);\n\
+         extern int64_t bound_product_payload(int16_t);\n\
          extern uint64_t enum_pipeline(uint64_t, int8_t, float, bool);\n\
          extern uint64_t forwarded_results(uint64_t *, int8_t, float);\n\
          extern uint64_t generic_enum_pipeline(bool, float, int8_t);\n\
@@ -1555,6 +1604,15 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
              borrowed_fields(observed_row, borrowed_row, false);\n\
              if (observed_row[0] != 16 || borrowed_row[0] != 11 || borrowed_row[1] != 17) return 70;\n\
              if (handle_product(2, 3) != 14 || handle_product(0, 5) != -2 || handle_product(INT64_MAX, 2) != -5) return 71;\n\
+             int64_t nested_cells[] = {77, 0, 0, 0, 0, 0, 0, 99};\n\
+             nested_payloads(nested_cells + 1, 7);\n\
+             if (nested_cells[1] != 1 || nested_cells[2] != 1 || nested_cells[3] != 7 || nested_cells[4] != 19\n\
+                 || nested_cells[5] != 27 || nested_cells[6] != -1) return 72;\n\
+             nested_payloads(nested_cells + 1, 3);\n\
+             if (product_payload(45) != 42 || product_payload(-39) != -42) return 72;\n\
+             if (bound_product_payload(45) != 42 || bound_product_payload(-39) != -42) return 72;\n\
+             if (nested_cells[0] != 77 || nested_cells[3] != 3 || nested_cells[4] != -3 || nested_cells[5] != 23\n\
+                 || nested_cells[7] != 99) return 72;\n\
              if (labeled_failure(42, false) != 42 || labeled_failure(42, true) != 49) return 72;\n\
              if (mixed_stack_call() != 65) return 73;\n\
              if (nested_arithmetic(12, 3) != 15 || nested_arithmetic(1, 0) != -2 || nested_arithmetic(INT64_MIN, -1) != -1 || nested_arithmetic(INT64_MAX, 1) != -1) return 66;\n\
@@ -1719,4 +1777,12 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) {
     .unwrap();
     assert_ne!(compile("main"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("E0615"));
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "pub fn partial(value: Option[Option[i64]]) -> i64 {\n\
+             match value { Some(Some(n)) => n, None => 0 }\n\
+         }\n",
+    )
+    .unwrap();
+    assert_ne!(compile("partial"), 0);
 }
