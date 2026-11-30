@@ -77,6 +77,8 @@ const PROGRAMS: &[(&str, &str)] = &[
     (
         "hir_literals.ves",
         r#"fn decimal() -> f64 { 1.0000000000000002 }
+fn asymmetric_midpoint() -> f64 { 5.9604644775390625e-8 }
+fn even_midpoint() -> f64 { 2.98023223876953125e-8 }
 fn wide() -> u128 { 340282366920938463463374607431768211455u128 }
 fn escaped() -> String { "a\t\"é" }
 fn main() -> i64 { 42 }
