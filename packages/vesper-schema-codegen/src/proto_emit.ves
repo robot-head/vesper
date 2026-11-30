@@ -195,48 +195,121 @@ pub fn emit_typed_scalar_codec(
     max_fields: u64,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
+    emit_typed_codec(in source, max_source_bytes, max_fields, max_output_bytes, false)
+}
+
+// Repeated scalar fields become owned sequences; absent singular fields retain
+// explicit Option presence. Empty sequences produce no packed segment.
+pub fn emit_typed_mixed_codec(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_typed_codec(in source, max_source_bytes, max_fields, max_output_bytes, true)
+}
+
+fn emit_typed_codec(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64,
+    mixed: bool
+) -> Option[ChunkSeq[u8]] {
     let message = match parse_message(in source) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let schema = match compile_scalar_schema(in source, max_source_bytes, max_fields) {
+    let schema = match compile_mixed_schema(in source, max_source_bytes, max_fields) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let declaration = match emit_with_origins(in source, max_source_bytes, max_fields) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
-    let mut output = match emit_scalar_codec(
-        in source,
-        max_source_bytes,
-        max_fields,
-        max_output_bytes
-    ) {
+    if !mixed {
+        for field in schema.as_slice() {
+            if field.repeated {
+                return Option::None;
+            }
+        }
+    }
+    let mut output = match if mixed {
+        emit_mixed_codec(in source, max_source_bytes, max_fields, max_output_bytes)
+    } else {
+        emit_scalar_codec(in source, max_source_bytes, max_fields, max_output_bytes)
+    }
+    {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
     output.extend(in "\n".as_bytes());
-    output.extend(in declaration.source.as_slice());
+    if mixed {
+        output.extend(in "pub struct Proto".as_bytes());
+        output.extend(in source[message.name_start..message.name_end]);
+        output.extend(in " {\n".as_bytes());
+        for field in message.fields.as_slice() {
+            let ty = match scalar_type(in source[field.type_start..field.type_end]) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            };
+            output.extend(in "    pub pb_".as_bytes());
+            output.extend(in source[field.name_start..field.name_end]);
+            if field.repeated {
+                output.extend(in ": ChunkSeq[".as_bytes());
+            } else {
+                output.extend(in ": Option[".as_bytes());
+            }
+            output.extend(in ty.as_bytes());
+            output.extend(in "],\n".as_bytes());
+        }
+        output.extend(in "}\n".as_bytes());
+    } else {
+        let declaration = match emit_with_origins(in source, max_source_bytes, max_fields) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        output.extend(in declaration.source.as_slice());
+    }
     output.extend(in "\npub fn proto_".as_bytes());
     output.extend(in source[message.name_start..message.name_end]);
     output.extend(in "_encode_typed(in message: Proto".as_bytes());
     output.extend(in source[message.name_start..message.name_end]);
-    output.extend(
-        in ", max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[ScalarValue]();\n"
-            .as_bytes()
-    );
+    if mixed {
+        output.extend(
+            in ", max_bytes: u64, max_fields: u64, max_items: u64) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[Element]();\n"
+                .as_bytes()
+        );
+    } else {
+        output.extend(
+            in ", max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[ScalarValue]();\n"
+                .as_bytes()
+        );
+    }
     for item in schema.as_slice() {
         for field in message.fields.as_slice() {
             if item.number != field.number {
                 continue;
             }
-            output.extend(in "    match message.pb_".as_bytes());
+            if field.repeated {
+                output.extend(in "    for value in message.pb_".as_bytes());
+            } else {
+                output.extend(in "    match message.pb_".as_bytes());
+            }
             output.extend(in source[field.name_start..field.name_end]);
-            output.extend(
-                in " {\n        Option::Some(value) => values.push(ScalarValue { number: "
-                    .as_bytes()
-            );
+            if field.repeated {
+                output.extend(
+                    in ".as_slice() {\n        if values.len() >= max_items { return Option::None; }\n        values.push(Element { number: "
+                        .as_bytes()
+                );
+            } else if mixed {
+                output.extend(
+                    in " {\n        Option::Some(value) => {\n            if values.len() >= max_items { return Option::None; }\n            values.push(Element { number: "
+                        .as_bytes()
+                );
+            } else {
+                output.extend(
+                    in " {\n        Option::Some(value) => values.push(ScalarValue { number: "
+                        .as_bytes()
+                );
+            }
             emit_decimal(inout output, field.number);
             output.extend(in ", value: ".as_bytes());
             let spelling = source[field.type_start..field.type_end];
@@ -256,26 +329,55 @@ pub fn emit_typed_scalar_codec(
                     _ => output.extend(in "value".as_bytes()),
                 }
             }
-            output.extend(in " }),\n        Option::None => (),\n    }\n".as_bytes());
+            if field.repeated {
+                output.extend(in " });\n    }\n".as_bytes());
+            } else if mixed {
+                output.extend(
+                    in " });\n        },\n        Option::None => (),\n    }\n".as_bytes()
+                );
+            } else {
+                output.extend(in " }),\n        Option::None => (),\n    }\n".as_bytes());
+            }
         }
     }
     output.extend(in "    proto_".as_bytes());
     output.extend(in source[message.name_start..message.name_end]);
-    output.extend(
-        in "_encode(in values.as_slice(), max_bytes, max_fields)\n}\n\npub fn proto_".as_bytes()
-    );
+    if mixed {
+        output.extend(
+            in "_encode(in values.as_slice(), max_bytes, max_fields, max_items)\n}\n\npub fn proto_"
+                .as_bytes()
+        );
+    } else {
+        output.extend(
+            in "_encode(in values.as_slice(), max_bytes, max_fields)\n}\n\npub fn proto_".as_bytes()
+        );
+    }
     output.extend(in source[message.name_start..message.name_end]);
-    output.extend(
-        in "_decode_typed(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[Proto"
-            .as_bytes()
-    );
+    if mixed {
+        output.extend(
+            in "_decode_typed(in bytes: Slice[u8], max_bytes: u64, max_fields: u64, max_items: u64) -> Option[Proto"
+                .as_bytes()
+        );
+    } else {
+        output.extend(
+            in "_decode_typed(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[Proto"
+                .as_bytes()
+        );
+    }
     output.extend(in source[message.name_start..message.name_end]);
     output.extend(in "] {\n    let values = match proto_".as_bytes());
     output.extend(in source[message.name_start..message.name_end]);
-    output.extend(
-        in "_decode(in bytes, max_bytes, max_fields) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n"
-            .as_bytes()
-    );
+    if mixed {
+        output.extend(
+            in "_decode(in bytes, max_bytes, max_fields, max_items) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n"
+                .as_bytes()
+        );
+    } else {
+        output.extend(
+            in "_decode(in bytes, max_bytes, max_fields) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n"
+                .as_bytes()
+        );
+    }
     for field in message.fields.as_slice() {
         let ty = match scalar_type(in source[field.type_start..field.type_end]) {
             Option::Some(value) => value,
@@ -283,9 +385,15 @@ pub fn emit_typed_scalar_codec(
         };
         output.extend(in "    let mut pb_".as_bytes());
         output.extend(in source[field.name_start..field.name_end]);
-        output.extend(in ": Option[".as_bytes());
-        output.extend(in ty.as_bytes());
-        output.extend(in "] = Option::None;\n".as_bytes());
+        if field.repeated {
+            output.extend(in " = ChunkSeq::new[".as_bytes());
+            output.extend(in ty.as_bytes());
+            output.extend(in "]();\n".as_bytes());
+        } else {
+            output.extend(in ": Option[".as_bytes());
+            output.extend(in ty.as_bytes());
+            output.extend(in "] = Option::None;\n".as_bytes());
+        }
     }
     output.extend(in "    for item in values.as_slice() {\n".as_bytes());
     for item in schema.as_slice() {
@@ -297,7 +405,11 @@ pub fn emit_typed_scalar_codec(
             emit_decimal(inout output, item.number);
             output.extend(in " { pb_".as_bytes());
             output.extend(in source[field.name_start..field.name_end]);
-            output.extend(in " = Option::Some(".as_bytes());
+            if field.repeated {
+                output.extend(in ".push(".as_bytes());
+            } else {
+                output.extend(in " = Option::Some(".as_bytes());
+            }
             let spelling = source[field.type_start..field.type_end];
             if spelling.eq(in "float".as_bytes()) {
                 output.extend(in "from_bits_f32(wrapping_u32(item.value))".as_bytes());
@@ -472,6 +584,25 @@ pub fn emit_with_origins(
 }
 
 test {
+    fn test_typed_mixed_codec_emission() -> bool {
+        let source = "message M { repeated uint32 counts = 2; bool flag = 1; }";
+        let output = match emit_typed_mixed_codec(in source.as_bytes(), 128, 2, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        includes(in output.as_slice(), in "pub pb_counts: ChunkSeq[u32]".as_bytes())
+            && includes(in output.as_slice(), in "pub pb_flag: Option[bool]".as_bytes())
+            && includes(
+                in output.as_slice(),
+                in "for value in message.pb_counts.as_slice()".as_bytes()
+            )
+            && includes(
+                in output.as_slice(),
+                in "pb_counts.push(wrapping_u32(item.value))".as_bytes()
+            )
+            && emit_typed_mixed_codec(in source.as_bytes(), 128, 2, 1) == Option::None
+    }
+
     fn test_emits_ordered_mixed_codec() -> bool {
         let source = "message M { repeated uint32 counts = 2; bool flag = 1; }";
         let output = match emit_mixed_codec(in source.as_bytes(), 128, 2, 8192) {
