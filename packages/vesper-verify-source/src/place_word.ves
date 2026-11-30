@@ -39,10 +39,13 @@ const BRANCH_WORDS: u64 = 3;
 const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 struct State {
-    spec: Option[self::word_loop::Spec],
+    spec: self::word_loop::Spec,
+    loop_roots: ChunkSeq[u64],
     entered: bool,
     initial_rank: ChunkSeq[u64],
+    rank_negative: u64,
     returns: u64,
+    return_count: u64,
     mutable_bindings: ChunkSeq[u64],
     writable: ChunkSeq[bool],
     roots: ChunkSeq[u64],
@@ -96,7 +99,7 @@ pub fn result_word(
     base: u64,
     overflow_effect: bool,
     sink mutable_bindings: ChunkSeq[u64],
-    sink spec: Option[self::word_loop::Spec],
+    sink spec: self::word_loop::Spec,
     inout returns: u64,
     inout safety: ChunkSeq[Goal]
 ) -> Option[ChunkSeq[u64]] {
@@ -135,9 +138,12 @@ pub fn result_word(
     writable.resize(arity, false);
     let mut state = State {
         spec: spec,
+        loop_roots: ChunkSeq::new[u64](),
         entered: false,
         initial_rank: ChunkSeq::new[u64](),
+        rank_negative: falsity,
         returns: falsity,
+        return_count: 0,
         mutable_bindings: mutable_bindings,
         writable: writable,
         roots: roots,
@@ -151,7 +157,7 @@ pub fn result_word(
         visits: 0
     };
     let value = path(in l, inout state, inout g, inout safety, 0, opposite(falsity));
-    if state.spec.is_some() {
+    if (state.spec.invariants.len() != 0) {
         if !state.entered {
             return Option::None;
         }
@@ -175,33 +181,32 @@ fn loop_step(
     let mut enabled = entry;
     // The source descriptor and its sole writable local must both match
     // the IR. The fresh word is independent of all formal parameters.
-    let spec = match state.spec {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    if spec.header != header {
+    if state.spec.header != header {
         return Option::None;
     }
-    let mut root_index = state.roots.len();
-    for j in 0.. state.roots.len() {
-        if state.writable.try_get(j) == Option::Some(true) {
-            root_index = j;
-            break;
+    if state.loop_roots.len() != state.mutable_bindings.len() {
+        return Option::None;
+    }
+    let mut current = ChunkSeq::new[u64]();
+    for root in state.loop_roots {
+        match ssa(in state.roots, in state.slots, root) {
+            Option::Some(v) => {
+                if v.len() != state.width {
+                    return Option::None;
+                }
+                current.extend(in v.as_slice());
+            },
+            Option::None => return Option::None,
         }
     }
-    if root_index == state.roots.len() {
-        return Option::None;
-    }
-    let root = state.roots.try_get(root_index).unwrap_or(0);
-    let current = match ssa(in state.roots, in state.slots, root) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
-    };
-    if current.len() != state.width {
-        return Option::None;
-    }
-    for c in spec.invariants {
-        let wire = match self::word_loop::invariant(inout g, c, in current, state.falsity) {
+    for c in state.spec.invariants {
+        let wire = match self::word_loop::invariant(
+            inout g,
+            c,
+            in current,
+            state.width,
+            state.falsity
+        ) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
@@ -210,36 +215,62 @@ fn loop_step(
         }
     }
     if state.entered {
-        let next = match self::word_loop::word(spec.rank, in current, state.falsity) {
+        let next = match self::word_loop::measure(
+            inout g,
+            in state.spec,
+            in current,
+            state.width,
+            state.falsity
+        ) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
-        let falls = match predicate(inout g, in next, in state.initial_rank, true) {
+        let falls = match predicate(inout g, in next.bits, in state.initial_rank, true) {
             Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        // A negative mathematical difference is below every nonnegative head rank.
+        let descends = match conjunction(inout g, opposite(next.negative), opposite(falls)) {
+            Option::Some(v) => opposite(v),
             Option::None => return Option::None,
         };
         if !obligation(
             inout g,
             inout safety,
             enabled,
-            falls,
-            spec.rank_start,
-            spec.rank_end,
+            descends,
+            state.spec.rank_start,
+            state.spec.rank_end,
             DECREASES_REFUTED
         ) {
             return Option::None;
         }
         // Backedges have no normal return. Their arbitrary result is
         // masked by the disjunction of all actual return paths.
+        current.truncate(state.width);
         return Option::Some(LoopStep::Backedge(current));
     }
     state.entered = true;
     let mut fresh = ChunkSeq::new[u64]();
-    for bit in 0.. state.width {
-        fresh.push(input_bit(wrapping_add(wrapping_sub(g.inputs, state.width), bit)));
+    let first = wrapping_sub(g.inputs, current.len());
+    for root in state.loop_roots {
+        let mut bits = ChunkSeq::new[u64]();
+        for bit in 0.. state.width {
+            bits.push(input_bit(wrapping_add(first, fresh.len())));
+            fresh.push(bits.try_get(bit).unwrap_or(0));
+        }
+        state.roots.push(root);
+        state.writable.push(true);
+        state.slots.push(sink bits);
     }
-    for c in spec.invariants {
-        let wire = match self::word_loop::invariant(inout g, c, in fresh, state.falsity) {
+    for c in state.spec.invariants {
+        let wire = match self::word_loop::invariant(
+            inout g,
+            c,
+            in fresh,
+            state.width,
+            state.falsity
+        ) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
@@ -248,13 +279,18 @@ fn loop_step(
             Option::None => return Option::None,
         };
     }
-    state.initial_rank = match self::word_loop::word(spec.rank, in fresh, state.falsity) {
+    let rank = match self::word_loop::measure(
+        inout g,
+        in state.spec,
+        in fresh,
+        state.width,
+        state.falsity
+    ) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    state.roots.push(root);
-    state.writable.push(true);
-    state.slots.push(sink fresh);
+    state.rank_negative = rank.negative;
+    state.initial_rank = rank.bits;
     Option::Some(LoopStep::ArbitraryHead(enabled))
 }
 
@@ -276,10 +312,17 @@ fn path(
     if block.ic > MAX_BODY_INSTRUCTIONS {
         return Option::None;
     }
+    let mut at_header = false;
     for i in block.i0..wrapping_add(block.i0, block.ic) {
         let inst = l.program.inst(i);
         if inst.op == Op::Loop {
-            if i != block.i0 || inst.n != 0 || inst.fallible != 0 || inst.has_token != 0 {
+            at_header = true;
+            if block.term != Term::Branch
+                || i != block.i0
+                || inst.n != 0
+                || inst.fallible != 0
+                || inst.has_token != 0
+            {
                 return Option::None;
             }
             let header = wrapping_add(state.base, inst.s0);
@@ -383,8 +426,13 @@ fn path(
                     break;
                 }
             }
-            if state.spec.is_some() && !writable {
-                return Option::None;
+            if state.spec.invariants.len() != 0 && !state.entered {
+                if !writable
+                    || state.mutable_bindings.try_get(state.loop_roots.len()) != Option::Some(start)
+                {
+                    return Option::None;
+                }
+                state.loop_roots.push(root);
             }
             state.writable.push(writable);
             state.slots.push(sink value);
@@ -508,7 +556,8 @@ fn path(
         state.words.push(sink bits);
     }
     if block.term == Term::Return && block.tn == 1 && l.program.tag(block.ta) == Tag::Value {
-        if state.spec.is_some() {
+        if (state.spec.invariants.len() != 0) {
+            state.return_count = wrapping_add(state.return_count, 1);
             state.returns = match conjunction(inout g, opposite(state.returns), opposite(enabled)) {
                 Option::Some(v) => opposite(v),
                 Option::None => return Option::None,
@@ -556,7 +605,7 @@ fn path(
         }
         return path(in l, inout state, inout g, inout safety, target, enabled);
     }
-    if (state.spec.is_some() && !state.entered)
+    if ((state.spec.invariants.len() != 0) && !state.entered)
         || block.term != Term::Branch
         || block.tn != BRANCH_WORDS
         || l.program.tag(block.ta) != Tag::Value
@@ -580,10 +629,25 @@ fn path(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    if at_header
+        && state.rank_negative != state.falsity
+        && !obligation(
+            inout g,
+            inout safety,
+            yes_path,
+            opposite(state.rank_negative),
+            state.spec.rank_start,
+            state.spec.rank_end,
+            DECREASES_REFUTED
+        )
+    {
+        return Option::None;
+    }
     let no_path = match conjunction(inout g, enabled, opposite(condition)) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    let before_yes = state.return_count;
     let registers = state.keys.len();
     let locals = state.roots.len();
     let yes = match path(in l, inout state, inout g, inout safety, l.program.op(yes_at), yes_path) {
@@ -595,10 +659,19 @@ fn path(
     state.roots.truncate(locals);
     state.writable.truncate(locals);
     state.slots.truncate(locals);
+    let before_no = state.return_count;
     let no = match path(in l, inout state, inout g, inout safety, l.program.op(no_at), no_path) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    if state.spec.invariants.len() != 0 {
+        if before_yes == before_no {
+            return Option::Some(no);
+        }
+        if before_no == state.return_count {
+            return Option::Some(yes);
+        }
+    }
     let mut result = ChunkSeq::new[u64]();
     for i in 0.. state.width {
         let y = match conjunction(inout g, condition, yes.try_get(i).unwrap_or(0)) {
