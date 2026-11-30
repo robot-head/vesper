@@ -1,7 +1,7 @@
 use self::proto_interop::{scan, append_unknown};
 use self::proto_wire::{Varint, write_varint};
 use self::{valid_proto_field_number};
-use self::proto_message::{parse_message};
+use self::proto_message::{parse_message, Syntax};
 use self::proto_emit::{emit_editions_origins, emit_decimal, EmittedMessage, Origin};
 
 const WIRE_VARINT: u64 = 0;
@@ -65,8 +65,8 @@ pub fn compile_schema(
 // Generate a declaration and wire-presence codec for supported singular
 // uint64 messages. Descriptor order is ascending field number; values retain
 // wire presence and unknown fields for interoperable forwarding. The emitted
-// declaration applies default proto3 presence; explicit Editions feature
-// overrides and typed conversions remain unsupported.
+// declaration and typed decoder apply default proto3 presence; explicit
+// Editions feature overrides and typed encoding remain unsupported.
 pub fn emit_codec_origins(
     in source: Slice[u8],
     max_source_bytes: u64,
@@ -98,6 +98,25 @@ pub fn emit_codec_origins(
         adjusted.generated_start = wrapping_add(adjusted.generated_start, base);
         adjusted.generated_end = wrapping_add(adjusted.generated_end, base);
         origins.push(adjusted);
+    }
+    for field in message.fields.as_slice() {
+        let mut slot: u64 = 0;
+        for number in numbers.as_slice() {
+            if number == field.number {
+                break;
+            }
+            slot = wrapping_add(slot, 1);
+        }
+        if slot >= numbers.len() {
+            return Option::None;
+        }
+        output.extend(in "\nconst PROTO_".as_bytes());
+        output.extend(in source[message.name_start..message.name_end]);
+        output.extend(in "_".as_bytes());
+        output.extend(in source[field.name_start..field.name_end]);
+        output.extend(in "_SLOT: u64 = ".as_bytes());
+        emit_decimal(inout output, slot);
+        output.extend(in ";\n".as_bytes());
     }
     output.extend(in "\nfn proto_".as_bytes());
     output.extend(in source[message.name_start..message.name_end]);
@@ -131,6 +150,48 @@ pub fn emit_codec_origins(
         in "_interop_schema();\n    encode(in numbers.as_slice(), in values, in unknown, max_bytes, max_fields, max_known)\n}\n"
             .as_bytes()
     );
+    output.extend(in "\npub struct Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in "Decoded {\n    pub message: Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in ",\n    pub unknown: ChunkSeq[u8],\n}\n\npub fn proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_interop_decode_typed(in bytes: Slice[u8], max_bytes: u64, max_fields: u64, max_known: u64, max_unknown_bytes: u64) -> Option[Proto"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in "Decoded] {\n    let decoded = match proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_interop_decode(in bytes, max_bytes, max_fields, max_known, max_unknown_bytes) { Option::Some(value) => value, Option::None => return Option::None };\n    Option::Some(Proto"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in "Decoded { message: Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in " {\n".as_bytes());
+    for field in message.fields.as_slice() {
+        output.extend(in "        pb_".as_bytes());
+        output.extend(in source[field.name_start..field.name_end]);
+        output.extend(in ": match decoded.values.try_get(PROTO_".as_bytes());
+        output.extend(in source[message.name_start..message.name_end]);
+        output.extend(in "_".as_bytes());
+        output.extend(in source[field.name_start..field.name_end]);
+        output.extend(in "_SLOT) { ".as_bytes());
+        if message.syntax == Syntax::Proto3 && !field.optional {
+            output.extend(
+                in "Option::Some(Option::Some(value)) => value, Option::Some(Option::None) => 0, Option::None => return Option::None },\n"
+                    .as_bytes()
+            );
+        } else {
+            output.extend(
+                in "Option::Some(value) => value, Option::None => return Option::None },\n"
+                    .as_bytes()
+            );
+        }
+    }
+    output.extend(in "    }, unknown: decoded.unknown })\n}\n".as_bytes());
     if output.len() > max_output_bytes {
         return Option::None;
     }
@@ -279,6 +340,31 @@ pub fn encode(
 }
 
 test {
+    fn contains(in text: Slice[u8], in fragment: Slice[u8]) -> bool {
+        if fragment.len() > text.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(text.len(), fragment.len()), 1) {
+            if text[index..wrapping_add(index, fragment.len())].eq(in fragment) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_emit_typed_decoder_preserves_unknown_and_presence() -> bool {
+        let schema = "syntax = \"proto3\"; message M { uint64 b = 3; optional uint64 a = 1; }";
+        let emitted = match emit_codec_origins(in schema.as_bytes(), 128, 2, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        contains(in emitted.source.as_slice(), in "pub fn proto_M_interop_decode_typed".as_bytes())
+            && contains(
+                in emitted.source.as_slice(),
+                in "Option::Some(Option::None) => 0".as_bytes()
+            )
+            && contains(in emitted.source.as_slice(), in "unknown: decoded.unknown".as_bytes())
+    }
     fn test_compile_schema_orders_tags_and_rejects_unsupported_fields() -> bool {
         let source = "syntax = \"proto3\"; message M { uint64 later = 3; optional uint64 first = 1; }";
         let descriptor = match compile_schema(in source.as_bytes(), 128, 2) {
