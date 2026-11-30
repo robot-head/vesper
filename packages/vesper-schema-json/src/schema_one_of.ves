@@ -1,5 +1,5 @@
 use @vesper/serde::{Doc, Kind, Limits, doc_new};
-use @vesper/serde::index::{tok};
+use @vesper/serde::index::{tok, utf8_valid_up_to};
 use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
 use self::schema_emit::{boolean_domain, identifier, nullable_boolean_type, required_property};
 use self::schema_bound::{boolean_record_size_bound};
@@ -9,6 +9,8 @@ const ROOT: u64 = 0;
 const ONE_OF_KEY: Str = "oneOf";
 const TYPE_KEY: Str = "type";
 const OBJECT_TYPE: Str = "object";
+const STRING_TYPE: Str = "string";
+const CONST_KEY: Str = "const";
 const PROPERTIES_KEY: Str = "properties";
 const REQUIRED_KEY: Str = "required";
 const TRUE_LITERAL: Str = "true";
@@ -18,6 +20,18 @@ const TRUE_SUFFIX: Str = "True";
 const LINE_FEED: u8 = 10;
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
+const MIN_UNION_BRANCHES: u64 = 2;
+
+copy struct StringBranch {
+    tag: SourceRange,
+    schema: SourceRange,
+}
+
+pub struct StringOneOf {
+    discriminator: ChunkSeq[u8],
+    tags: ChunkSeq[u8],
+    branches: ChunkSeq[StringBranch],
+}
 
 fn json_limits(budget: JsonBudget) -> Limits {
     Limits {
@@ -71,14 +85,14 @@ fn union_array(in doc: Doc, in input: Slice[u8]) -> Option[u64] {
     Option::Some(index)
 }
 
-fn branch_tag(
+fn required_discriminator(
     in doc: Doc,
     in input: Slice[u8],
     branch: u64,
     in discriminator: Slice[u8],
     budget: JsonBudget,
     max_fields: u64
-) -> Option[bool] {
+) -> Option[u64] {
     if tok(in doc.tokens, branch).kind != Kind::Object {
         return Option::None;
     }
@@ -117,6 +131,28 @@ fn branch_tag(
     {
         return Option::None;
     }
+    Option::Some(tag)
+}
+
+fn branch_tag(
+    in doc: Doc,
+    in input: Slice[u8],
+    branch: u64,
+    in discriminator: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64
+) -> Option[bool] {
+    let tag = match required_discriminator(
+        in doc,
+        in input,
+        branch,
+        in discriminator,
+        budget,
+        max_fields
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
     let nullable = match nullable_boolean_type(in doc, in input, tag, budget) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -134,6 +170,192 @@ fn branch_tag(
         return Option::None;
     }
     Option::Some(allow_true)
+}
+
+fn declared_type(
+    in doc: Doc,
+    in input: Slice[u8],
+    index: u64,
+    in expected: Str,
+    max_work: u64
+) -> bool {
+    let (checked, value) = lookup_checked(
+        in doc,
+        in input,
+        index,
+        in TYPE_KEY.as_bytes(),
+        max_work
+    );
+    let value = match value {
+        Option::Some(value) if checked => value,
+        _ => return false,
+    };
+    match decoded_string(in doc, in input, value) {
+        Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+        Option::None => false,
+    }
+}
+
+fn string_branch_tag(
+    in doc: Doc,
+    in input: Slice[u8],
+    branch: u64,
+    in discriminator: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64
+) -> Option[ChunkSeq[u8]] {
+    let tag = match required_discriminator(
+        in doc,
+        in input,
+        branch,
+        in discriminator,
+        budget,
+        max_fields
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !declared_type(in doc, in input, branch, in OBJECT_TYPE, budget.max_work)
+        || !declared_type(in doc, in input, tag, in STRING_TYPE, budget.max_work)
+    {
+        return Option::None;
+    }
+    let (checked, value) = lookup_checked(
+        in doc,
+        in input,
+        tag,
+        in CONST_KEY.as_bytes(),
+        budget.max_work
+    );
+    match value {
+        Option::Some(index) if checked => decoded_string(in doc, in input, index),
+        _ => Option::None,
+    }
+}
+
+fn find_string_branch(
+    in union: StringOneOf,
+    in tag: Slice[u8],
+    inout max_work: u64
+) -> Option[Option[SourceRange]] {
+    let charge = wrapping_add(tag.len(), 1);
+    for branch in union.branches.as_slice() {
+        if charge > max_work {
+            return Option::None;
+        }
+        max_work = wrapping_sub(max_work, charge);
+        if union.tags[branch.tag.start..branch.tag.end].eq(in tag) {
+            return Option::Some(Option::Some(branch.schema));
+        }
+    }
+    Option::Some(Option::None)
+}
+
+// Index an inline oneOf whose object branches declare distinct required
+// string constants as their discriminator. Ranges refer to the original input.
+pub fn string_one_of_branches(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in discriminator: Slice[u8],
+    budget: JsonBudget,
+    max_branches: u64,
+    max_fields: u64
+) -> Option[StringOneOf] {
+    if schema.start > schema.end
+        || schema.end > input.len()
+        || discriminator.len() > budget.max_string_bytes
+        || utf8_valid_up_to(in discriminator, 0, discriminator.len()) != discriminator.len()
+    {
+        return Option::None;
+    }
+    let source = input[schema.start..schema.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, json_limits(budget)) {
+        return Option::None;
+    }
+    let array = match union_array(in doc, in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut union = StringOneOf {
+        discriminator: ChunkSeq::new[u8](),
+        tags: ChunkSeq::new[u8](),
+        branches: ChunkSeq::new[StringBranch]()
+    };
+    union.discriminator.extend(in discriminator);
+    let mut work = budget.max_work;
+    let mut index = wrapping_add(array, 1);
+    while index < tok(in doc.tokens, array).next {
+        if union.branches.len() == max_branches {
+            return Option::None;
+        }
+        let tag = match string_branch_tag(
+            in doc,
+            in source,
+            index,
+            in discriminator,
+            budget,
+            max_fields
+        ) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if find_string_branch(in union, in tag.as_slice(), inout work)
+            != Option::Some(Option::None)
+        {
+            return Option::None;
+        }
+        let start = union.tags.len();
+        union.tags.extend(in tag.as_slice());
+        let branch = tok(in doc.tokens, index);
+        union.branches.push(StringBranch {
+            tag: SourceRange { start, end: union.tags.len() },
+            schema: SourceRange {
+                start: wrapping_add(schema.start, branch.start),
+                end: wrapping_add(schema.start, branch.end),
+            },
+        });
+        index = branch.next;
+    }
+    if union.branches.len() < MIN_UNION_BRANCHES {
+        return Option::None;
+    }
+    Option::Some(union)
+}
+
+// Return the unique branch selected by the payload's discriminator.
+// The caller still validates the payload against that branch.
+pub fn select_string_one_of_branch(
+    in union: StringOneOf,
+    in input: Slice[u8],
+    budget: JsonBudget
+) -> Option[SourceRange] {
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, json_limits(budget))
+        || tok(in doc.tokens, ROOT).kind != Kind::Object
+    {
+        return Option::None;
+    }
+    let (checked, tag) = lookup_checked(
+        in doc,
+        in input,
+        ROOT,
+        in union.discriminator.as_slice(),
+        budget.max_work
+    );
+    let index = match tag {
+        Option::Some(value) if checked => value,
+        _ => return Option::None,
+    };
+    let tag = match decoded_string(in doc, in input, index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut work = budget.max_work;
+    match find_string_branch(in union, in tag.as_slice(), inout work) {
+        Option::Some(value) => value,
+        Option::None => Option::None,
+    }
 }
 
 // Read exactly one Boolean discriminator from an object before decoding the
@@ -423,6 +645,7 @@ pub fn emit_boolean_one_of_codec(
 test {
     use @vesper/serde::Error;
     use @vesper/serde::json::{JsonWrite, Value, json};
+    use self::{resolve_fragment};
 
     fn budget() -> JsonBudget {
         JsonBudget {
@@ -453,6 +676,125 @@ test {
             2,
             limit
         )
+    }
+
+    fn test_string_one_of_resolves_original_branch_span() -> bool {
+        handle Fail[Error] in {
+            let first = json {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "const": "é"
+                    }
+                },
+                "required": ["kind"]
+            };
+            let second = json {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "const": "active"
+                    }
+                },
+                "required": ["kind"]
+            };
+            let third = json {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "const": "🦀"
+                    }
+                },
+                "required": ["kind"]
+            };
+            let choice = json {
+                "oneOf": [first, second, third]
+            };
+            let source = bytes(
+                in json {
+                    "model": choice
+                }
+            );
+            let span = match resolve_fragment(
+                in source.as_slice(),
+                in "#/model".as_bytes(),
+                budget(),
+                64,
+                8
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let union = match string_one_of_branches(
+                in source.as_slice(),
+                span,
+                in "kind".as_bytes(),
+                budget(),
+                3,
+                1
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let payload = "{\"kind\":\"\\u00e9\"}"; // json-literal-allow: exercise the escaped wire spelling of a known discriminator
+            let selected = match select_string_one_of_branch(
+                in union,
+                in payload.as_bytes(),
+                budget()
+            ) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let expected = bytes(in first);
+            let unknown = bytes(
+                in json {
+                    "kind": "other"
+                }
+            );
+            let wrong_type = bytes(
+                in json {
+                    "kind": true
+                }
+            );
+            let duplicate = "{\"kind\":\"é\",\"\\u006bind\":\"active\"}"; // json-literal-allow: duplicate decoded keys cannot be constructed with the JSON builder
+            let overlapping = bytes(
+                in json {
+                    "oneOf": [first, first]
+                }
+            );
+            let overlapping_span = SourceRange { start: 0, end: overlapping.len() };
+            source[selected.start..selected.end].eq(in expected.as_slice())
+                && select_string_one_of_branch(in union, in unknown.as_slice(), budget())
+                    == Option::None
+                && select_string_one_of_branch(in union, in wrong_type.as_slice(), budget())
+                    == Option::None
+                && select_string_one_of_branch(in union, in duplicate.as_bytes(), budget())
+                    == Option::None
+                && string_one_of_branches(
+                    in overlapping.as_slice(),
+                    overlapping_span,
+                    in "kind".as_bytes(),
+                    budget(),
+                    2,
+                    1
+                )
+                    == Option::None
+                && string_one_of_branches(
+                    in source.as_slice(),
+                    span,
+                    in "kind".as_bytes(),
+                    budget(),
+                    2,
+                    1
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
     }
 
     fn test_one_of_requires_distinct_required_boolean_tags() -> bool {
