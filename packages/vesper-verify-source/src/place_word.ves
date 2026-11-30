@@ -1,14 +1,20 @@
 // Interpret the immutable word instructions of a checked, isolated function.
 // Each SSA entry holds a little-endian word of checked Boolean circuit wires.
-use @vesper/place-ir::{Op, Lit, Tag, Term};
+use @vesper/place-ir::{Op, Lit, Pat, Tag, Term};
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/sundance::bitvec::Builder;
-use @vesper/sundance::word_proof::{combine, Operator, input_bit, opposite};
+use @vesper/sundance::word_proof::{combine, Operator, input_bit, opposite, predicate};
 use self::{PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_TYPE_OFFSET};
-use self::word_contract::{type_width, MAX_SOURCE_GATES, WRAPPING_ADD};
+use self::word_contract::{type_width, Goal, MAX_SOURCE_GATES, WRAPPING_ADD, WRAPPING_SUB};
+
+const CHECKED_ADD: Str = "+";
+const CHECKED_SUB: Str = "-";
+const DIVIDE: Str = "/";
 
 const READ_WORDS: u64 = 4;
+const BIND_WORDS: u64 = 5;
+const BIND_NAME: u64 = 4;
 const BINARY_WORDS: u64 = 3;
 const LITERAL_WORDS: u64 = 3;
 const RIGHT_OPERAND: u64 = 2;
@@ -51,7 +57,10 @@ pub fn result_word(
     arity: u64,
     width: u64,
     falsity: u64,
-    inout g: Builder
+    inout g: Builder,
+    base: u64,
+    overflow_effect: bool,
+    inout safety: ChunkSeq[Goal]
 ) -> Option[ChunkSeq[u64]] {
     if l.program.fn_count() != 1 {
         return Option::None;
@@ -66,6 +75,7 @@ pub fn result_word(
         return Option::None;
     }
     let mut roots = ChunkSeq::new[u64]();
+    let mut slots = ChunkSeq::new[ChunkSeq[u64]]();
     for i in 0..arity {
         let at = wrapping_add(wrapping_add(f.ha, 1), wrapping_mul(i, PARAMETER_WORDS));
         if l.program.tag(at) != Tag::Name
@@ -76,6 +86,11 @@ pub fn result_word(
             return Option::None;
         }
         roots.push(l.program.op(at));
+        let mut argument = ChunkSeq::new[u64]();
+        for b in 0..width {
+            argument.push(input_bit(wrapping_add(wrapping_mul(i, width), b)));
+        }
+        slots.push(sink argument);
     }
     let block = l.program.block(f.b0);
     if block.term != Term::Return
@@ -89,8 +104,20 @@ pub fn result_word(
     let mut words = ChunkSeq::new[ChunkSeq[u64]]();
     for i in block.i0..wrapping_add(block.i0, block.ic) {
         let inst = l.program.inst(i);
-        if inst.fallible != 0
+        let binary = inst.op == Op::Binary
+            && inst.n == BINARY_WORDS
+            && l.program.tag(inst.a) == Tag::Name;
+        let symbol = wrapping_u32(l.program.op(inst.a));
+        let adding = binary && l.ctx.names.spells(symbol, in CHECKED_ADD.as_bytes());
+        let subtracting = binary && l.ctx.names.spells(symbol, in CHECKED_SUB.as_bytes());
+        let checked = adding || subtracting;
+        let dividing = binary && l.ctx.names.spells(symbol, in DIVIDE.as_bytes());
+        if (checked && !overflow_effect)
+            || (inst.fallible != 0 && !checked && !dividing)
             || (inst.has_token != 0
+                && !checked
+                && !dividing
+                && inst.op != Op::Bind
                 && !(inst.op == Op::Read && inst.has_token == 1 && inst.tin == inst.tout))
             || g.left.len() > MAX_SOURCE_GATES
         {
@@ -99,7 +126,29 @@ pub fn result_word(
         let at = inst.a;
         let first = wrapping_add(at, 1);
         let mut bits = ChunkSeq::new[u64]();
-        if inst.op == Op::Read {
+        if inst.op == Op::Bind {
+            let slot = wrapping_add(at, BIND_NAME);
+            if inst.n != BIND_WORDS
+                || l.program.tag(at) != Tag::Value
+                || l.program.op(first) != Pat::Bind
+                || l.program.tag(slot) != Tag::Name
+            {
+                return Option::None;
+            }
+            let root = l.program.op(slot);
+            for previous in roots {
+                if previous == root {
+                    return Option::None;
+                }
+            }
+            let value = match ssa(in keys, in words, l.program.op(at)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            roots.push(root);
+            slots.push(sink value);
+            continue;
+        } else if inst.op == Op::Read {
             if inst.n != READ_WORDS
                 || l.program.tag(at) != Tag::Name
                 || l.program.tag(first) != Tag::Path
@@ -112,14 +161,10 @@ pub fn result_word(
             if mode != TyPass::In && mode != TyPass::Sink {
                 return Option::None;
             }
-            for arg in 0..arity {
-                if roots.try_get(arg) == Option::Some(l.program.op(at)) {
-                    for b in 0..width {
-                        bits.push(input_bit(wrapping_add(wrapping_mul(arg, width), b)));
-                    }
-                    break;
-                }
-            }
+            bits = match ssa(in roots, in slots, l.program.op(at)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
         } else if inst.op == Op::Const {
             if inst.n != LITERAL_WORDS
                 || (l.program.op(at) != Lit::Int && l.program.op(at) != Lit::WideInt)
@@ -157,8 +202,12 @@ pub fn result_word(
                 Operator::WordOr
             } else if l.ctx.names.spells(sym, in "^".as_bytes()) {
                 Operator::WordXor
-            } else if l.ctx.names.spells(sym, in WRAPPING_ADD.as_bytes()) {
+            } else if adding || l.ctx.names.spells(sym, in WRAPPING_ADD.as_bytes()) {
                 Operator::WordAdd
+            } else if subtracting || l.ctx.names.spells(sym, in WRAPPING_SUB.as_bytes()) {
+                Operator::WordSub
+            } else if dividing {
+                Operator::WordDiv
             } else {
                 return Option::None;
             };
@@ -174,6 +223,22 @@ pub fn result_word(
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
+            if checked {
+                let fails = if subtracting {
+                    predicate(inout g, in a, in b, true)
+                } else {
+                    predicate(inout g, in bits, in a, true)
+                };
+                let overflow = match fails {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                safety.push(Goal {
+                    wire: opposite(overflow),
+                    start: wrapping_add(base, inst.s0),
+                    end: wrapping_add(base, inst.s1)
+                });
+            }
         } else {
             return Option::None;
         }

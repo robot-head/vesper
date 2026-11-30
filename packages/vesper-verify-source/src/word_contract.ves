@@ -8,7 +8,8 @@ use @vesper/check-lower-input::lowered_from_source;
 use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
     k_eof, k_colon, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_eq_eq, k_ne, k_lt, k_le,
-    k_gt, k_ge, k_int, k_suffixed_int, k_amp, k_pipe, k_caret, k_wrap_add, k_and, k_comma, k_dot
+    k_gt, k_ge, k_int, k_suffixed_int, k_amp, k_pipe, k_caret, k_wrap_add, k_and, k_comma, k_dot,
+    k_l_bracket, k_r_bracket
 };
 use @vesper/front::parse::{precedence, integer_word};
 use @vesper/sundance::bitvec::{Builder, new};
@@ -31,6 +32,7 @@ pub const MAX_SOURCE_GATES: u64 = 4096;
 const MAX_WORD_INPUT_BITS: u64 = 256;
 const MAX_CLAUSES: u64 = 64;
 pub const WRAPPING_ADD: Str = "wrapping_add";
+pub const WRAPPING_SUB: Str = "wrapping_sub";
 const PRE: Str = "requires";
 const POST: Str = "ensures";
 const RESULT_NAME: Str = "result";
@@ -139,7 +141,14 @@ fn expression(
                 a.push(input_bit(wrapping_add(wrapping_mul(index, w.width), b)));
             }
         } else {
-            if !take_word(inout p, in src, in WRAPPING_ADD) || !take(inout p, k_l_paren()) {
+            let op = if take_word(inout p, in src, in WRAPPING_ADD) {
+                Operator::WordAdd
+            } else if take_word(inout p, in src, in WRAPPING_SUB) {
+                Operator::WordSub
+            } else {
+                return Option::None;
+            };
+            if !take(inout p, k_l_paren()) {
                 return Option::None;
             }
             let nested = wrapping_add(depth, 1);
@@ -157,7 +166,7 @@ fn expression(
             if !take(inout p, k_r_paren()) {
                 return Option::None;
             }
-            a = match combine(inout w.g, in lhs, in rhs, Operator::WordAdd) {
+            a = match combine(inout w.g, in lhs, in rhs, op) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
@@ -210,6 +219,8 @@ fn expression(
             Operator::WordOr
         } else if k == k_wrap_add() {
             Operator::WordAdd
+        } else if k == @vesper/front::kinds::k_wrap_sub() {
+            Operator::WordSub
         } else {
             break;
         };
@@ -266,7 +277,7 @@ fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[
         Option::None => Option::None,
     }
 }
-copy struct Goal {
+pub copy struct Goal {
     wire: u64,
     start: u64,
     end: u64
@@ -311,7 +322,20 @@ pub fn verify(
     };
     let mut after_body = p.pos;
     let mut end_byte = p.last_end;
+    let mut goals = ChunkSeq::new[Goal]();
     if !proof {
+        let overflow_effect = take_word(inout p, in src, in "eff");
+        if overflow_effect {
+            if !take(inout p, k_l_bracket())
+                || !take_word(inout p, in src, in "Fail")
+                || !take(inout p, k_l_bracket())
+                || !take_word(inout p, in src, in "ArithOverflow")
+                || !take(inout p, k_r_bracket())
+                || !take(inout p, k_r_bracket())
+            {
+                return (name, invalid);
+            }
+        }
         let clauses_at = p.pos;
         let signature_end = p.last_end;
         let clause_byte = w32(in p.tokens.start, p.pos);
@@ -353,7 +377,10 @@ pub fn verify(
             p.params.len(),
             width,
             falsity,
-            inout w.g
+            inout w.g,
+            function_start,
+            overflow_effect,
+            inout goals
         ) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
@@ -362,7 +389,7 @@ pub fn verify(
         p.last_end = signature_end;
     }
     let mut pre = opposite(falsity);
-    let mut goals = ChunkSeq::new[Goal]();
+    let safety_count = goals.len();
     let mut count: u64 = 0;
     loop {
         let start = w32(in p.tokens.start, p.pos);
@@ -393,7 +420,10 @@ pub fn verify(
             }
         }
     }
-    if goals.len() == 0 || !take(inout p, k_l_brace()) || (proof && !take(inout p, k_r_brace())) {
+    if goals.len() == safety_count
+        || !take(inout p, k_l_brace())
+        || (proof && !take(inout p, k_r_brace()))
+    {
         return (name, invalid);
     }
     if !proof {
