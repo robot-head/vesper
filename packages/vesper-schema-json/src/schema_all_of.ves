@@ -1,7 +1,10 @@
 use @vesper/serde::{Doc, Kind, Limits, doc_new};
 use @vesper/serde::index::{tok};
 use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
-use self::schema_emit::{boolean_domain, identifier, nullable_boolean_type};
+use self::schema_emit::{
+    MAX_PROPERTIES_KEY, MIN_PROPERTIES_KEY, boolean_domain, identifier, nullable_boolean_type,
+    property_bounds_at
+};
 use self::typed_codec::{emit_typed_codec};
 
 const ROOT: u64 = 0;
@@ -17,6 +20,9 @@ const CONST_KEY: Str = "const";
 const ENUM_KEY: Str = "enum";
 const COMMA: u8 = 44;
 const QUOTE: u8 = 34;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const U64_MAX: u64 = 18446744073709551615;
 
 copy struct Property {
     name: SourceRange,
@@ -36,6 +42,8 @@ struct Properties {
     remaining_comparison_work: u64,
     closed_branches: u64,
     saw_object_type: bool,
+    minimum_properties: u64,
+    maximum_properties: Option[u64],
 }
 
 copy struct CompositionFrame {
@@ -70,6 +78,8 @@ fn object_type(in doc: Doc, in source: Slice[u8], index: u64) -> Option[bool] {
             && !key.as_slice().eq(in REQUIRED_KEY.as_bytes())
             && !key.as_slice().eq(in ADDITIONAL_PROPERTIES_KEY.as_bytes())
             && !key.as_slice().eq(in ALL_OF_KEY.as_bytes())
+            && !key.as_slice().eq(in MIN_PROPERTIES_KEY.as_bytes())
+            && !key.as_slice().eq(in MAX_PROPERTIES_KEY.as_bytes())
         {
             return Option::None;
         }
@@ -150,6 +160,23 @@ fn merge_branch(
         Option::None => return false,
     };
     merged.saw_object_type = merged.saw_object_type || typed;
+    let (minimum, maximum) = match property_bounds_at(in doc, in source, branch, budget) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if let Option::Some(value) = minimum {
+        if value > merged.minimum_properties {
+            merged.minimum_properties = value;
+        }
+    }
+    if let Option::Some(value) = maximum {
+        if value <= merged.maximum_properties.unwrap_or(U64_MAX) {
+            merged.maximum_properties = Option::Some(value);
+        }
+    }
+    if merged.minimum_properties > merged.maximum_properties.unwrap_or(U64_MAX) {
+        return false;
+    }
     let (checked, properties) = lookup_checked(
         in doc,
         in source,
@@ -344,6 +371,7 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
     let mut output = ChunkSeq::new[u8]();
     output.extend(in "{\"type\":\"object\",\"properties\":{".as_bytes());
     let mut separator = false;
+    let mut permitted: u64 = 0;
     for field in merged.fields.as_slice() {
         if field.closed_declarations != merged.closed_branches {
             if field.required_at != Option::None {
@@ -359,12 +387,14 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
         }
         write_name(inout output, in merged, field.name);
         write_property(inout output, field);
+        permitted = wrapping_add(permitted, 1);
         if output.len() > max_bytes {
             return Option::None;
         }
         separator = true;
     }
     output.extend(in "},\"required\":[".as_bytes());
+    let mut required: u64 = 0;
     separator = false;
     for field in merged.fields.as_slice() {
         if field.required_at != Option::None {
@@ -372,6 +402,7 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
                 output.push(COMMA);
             }
             write_name(inout output, in merged, field.name);
+            required = wrapping_add(required, 1);
             separator = true;
         }
         if output.len() > max_bytes {
@@ -379,14 +410,41 @@ fn write_schema(in merged: Properties, max_bytes: u64) -> Option[ChunkSeq[u8]] {
         }
     }
     output.extend(in "]".as_bytes());
+    if required > merged.maximum_properties.unwrap_or(U64_MAX) {
+        return Option::None;
+    }
     if merged.closed_branches != 0 {
+        if merged.minimum_properties > permitted {
+            return Option::None;
+        }
         output.extend(in ",\"additionalProperties\":false".as_bytes());
+    }
+    if merged.minimum_properties != 0 {
+        write_count(inout output, in MIN_PROPERTIES_KEY, merged.minimum_properties);
+    }
+    if let Option::Some(maximum) = merged.maximum_properties {
+        write_count(inout output, in MAX_PROPERTIES_KEY, maximum);
     }
     output.extend(in "}".as_bytes());
     if output.len() > max_bytes {
         return Option::None;
     }
     Option::Some(output)
+}
+
+fn write_count(inout output: ChunkSeq[u8], in name: Str, value: u64) {
+    output.push(COMMA);
+    output.push(QUOTE);
+    output.extend(in name.as_bytes());
+    output.extend(in "\":".as_bytes());
+    put_decimal(inout output, value);
+}
+
+fn put_decimal(inout output: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        put_decimal(inout output, value / DECIMAL_BASE);
+    }
+    output.push(wrapping_add(DIGIT_ZERO, wrapping_u8(value % DECIMAL_BASE)));
 }
 
 fn composition_frame(in doc: Doc, array: u64) -> Option[CompositionFrame] {
@@ -447,6 +505,8 @@ pub fn flatten_boolean_all_of(
         remaining_comparison_work: budget.max_work,
         closed_branches: 0,
         saw_object_type: false,
+        minimum_properties: 0,
+        maximum_properties: Option::None,
     };
     if !merge_branch(inout merged, in doc, in source, ROOT, budget, max_fields) {
         return Option::None;
@@ -817,6 +877,126 @@ test {
                 && flatten_boolean_all_of(in nested.as_slice(), nested_span, restricted, 3)
                     == Option::None
                 && flatten_boolean_all_of(in empty.as_slice(), empty_span, depth_budget, 3)
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_all_of_intersects_property_counts() -> bool {
+        handle Fail[Error] in {
+            let schema = bytes(
+                in json {
+                    "type": "object",
+                    "properties": {
+                        "a": {
+                            "type": "boolean"
+                        },
+                        "b": {
+                            "type": "boolean"
+                        },
+                        "c": {
+                            "type": "boolean"
+                        }
+                    },
+                    "minProperties": 1,
+                    "maxProperties": 3,
+                    "allOf": [
+                        {
+                            "minProperties": 2
+                        },
+                         {
+                            "maxProperties": 2
+                        }
+                    ]
+                }
+            );
+            let span = SourceRange { start: 0, end: schema.len() };
+            let flat = match flatten_boolean_all_of(in schema.as_slice(), span, budget(), 3) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let flat_span = SourceRange { start: 0, end: flat.len() };
+            let allowed = bytes(
+                in json {
+                    "a": true,
+                    "b": false
+                }
+            );
+            let short = bytes(
+                in json {
+                    "a": true
+                }
+            );
+            let long = bytes(
+                in json {
+                    "a": true,
+                    "b": false,
+                    "c": true
+                }
+            );
+            let contradictory = bytes(
+                in json {
+                    "type": "object",
+                    "allOf": [
+                        {
+                            "minProperties": 2
+                        },
+                         {
+                            "maxProperties": 1
+                        }
+                    ]
+                }
+            );
+            let closed = bytes(
+                in json {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "allOf": [
+                        {
+                            "minProperties": 1
+                        }
+                    ]
+                }
+            );
+            let contradictory_span = SourceRange { start: 0, end: contradictory.len() };
+            let closed_span = SourceRange { start: 0, end: closed.len() };
+            decode_boolean_record(
+                in flat.as_slice(),
+                flat_span,
+                in allowed.as_slice(),
+                budget(),
+                3,
+                4096
+            )
+                != Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_span,
+                    in short.as_slice(),
+                    budget(),
+                    3,
+                    4096
+                )
+                    == Option::None
+                && decode_boolean_record(
+                    in flat.as_slice(),
+                    flat_span,
+                    in long.as_slice(),
+                    budget(),
+                    3,
+                    4096
+                )
+                    == Option::None
+                && flatten_boolean_all_of(
+                    in contradictory.as_slice(),
+                    contradictory_span,
+                    budget(),
+                    3
+                )
+                    == Option::None
+                && flatten_boolean_all_of(in closed.as_slice(), closed_span, budget(), 3)
                     == Option::None
         } with {
             return result => result,
