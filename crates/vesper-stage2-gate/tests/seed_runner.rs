@@ -900,6 +900,19 @@ fn main() -> u64 { classify(Option::Some((Shade::Dark, 1, 42))) }
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let alternatives = (0..512)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let wide = format!(
+            "fn classify(x: u64) -> u64 {{ match x {{ {alternatives} => 42, _ => 0 }} }}
+             fn main() -> u64 {{ classify(511) }}"
+        );
+        let component = build(&compiler, &dir, "wide-alternatives", &wide).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
         let deep = format!(
             "fn main() -> u64 {{ {}42{} }}",
             "match true { true | false => ".repeat(35),

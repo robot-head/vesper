@@ -160,6 +160,19 @@ fn main() -> u64 {
 }
 
 #[test]
+fn alternatives_cannot_open_secrets_outside_const_time() {
+    rejects(
+        "copy struct Secret[T] { value: T } fn f(s: Option[Secret[u64]]) -> u64 {
+            match s {
+                Option::Some(Secret { value }) | Option::Some(Secret { value }) => value,
+                Option::None => 0,
+            }
+        }",
+        "E0707",
+    );
+}
+
+#[test]
 fn nested_pattern_products_have_a_budget() {
     let parts = vec!["0 | 1"; 20].join(", ");
     let values = vec!["0"; 20].join(", ");
