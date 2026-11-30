@@ -66,7 +66,8 @@ use @vesper/codegen-seq-emit::bytes::{
     compare_bytes, find_bytes, find_not_in_bytes, seq_fill_elems, seq_move_overlapping
 };
 use @vesper/codegen-seq-emit::common::{
-    ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if
+    ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if, seq_set_word,
+    zero
 };
 use @vesper/codegen-seq-emit::drops::{emit_drop_tree_words};
 use super::wide::{emit_wide_binary, emit_wide_surface, emit_wide_unary};
@@ -202,6 +203,11 @@ const EQ_NEGATED: u64 = 1;
 // A text comparison: the Cranelift condition code of its operator (the
 // planner's `STR_CMP_*`), applied to the operands' byte order.
 const INST_STR_CMP: u64 = 129;
+// `codegen_scalar::body::INST_READ_FIELD_MOVED`: a field read, then its
+// words zeroed.
+const INST_READ_FIELD_MOVED: u64 = 130;
+// `INST_READ_FIELD_COPY`, then the field's words zeroed.
+const INST_READ_FIELD_COPY_MOVED: u64 = 131;
 const SHAPE_WORD: u64 = 0;
 const SHAPE_WIDE: u64 = 1;
 const SHAPE_F32: u64 = 2;
@@ -607,6 +613,8 @@ const KIND_WIDE_I128: u64 = 11;
 pub const KIND_WIDE_U128: u64 = 12;
 
 const NO_LOCAL: u64 = 18446744073709551615;
+// `FUSED_SPLIT_LOCAL`: a fused bind of a split local.
+const FUSED_SPLIT_LOCAL: u64 = 18446744073709551614;
 // `codegen_swap::body::NO_CALLEE`.
 const NO_CALLEE: u64 = 18446744073709551615;
 const TERM_RETURN: u64 = 0;
@@ -1251,6 +1259,9 @@ pub struct Body {
     // FIELD_HOME_WORDS each, the parents given a stack slot, and the values
     // built in their homes.
     fhomes: ChunkSeq[u64],
+    // The values built inside a write's destination: value, root local,
+    // field offset count and the offsets, each.
+    phomes: ChunkSeq[u64],
     hslot_values: ChunkSeq[u64],
     hslots: ChunkSeq[u64],
     placed: ChunkSeq[u64],
@@ -4301,15 +4312,20 @@ impl Body {
                     id: wrapping_u32(at64(in self.fused, wrapping_add(at, FUSED_ADDR)))
                 };
                 let addr = use_var(inout b, addr_var);
-                // A struct or tuple element is copied (`seq_load_elem`).
-                let element = if lane == LANE_PRODUCT {
-                    let copy = self.storage(inout b, in m, stride);
-                    self.copy_words(inout b, addr, copy, stride);
-                    copy
+                if local == FUSED_SPLIT_LOCAL {
+                    // A split local loads its words from the element itself.
+                    self.load_leaves(inout b, inout w, addr);
                 } else {
-                    load_elem(inout b, addr, stride, lane)
-                };
-                self.def_local(inout b, local, element);
+                    // A struct or tuple element is copied (`seq_load_elem`).
+                    let element = if lane == LANE_PRODUCT {
+                        let copy = self.storage(inout b, in m, stride);
+                        self.copy_words(inout b, addr, copy, stride);
+                        copy
+                    } else {
+                        load_elem(inout b, addr, stride, lane)
+                    };
+                    self.def_local(inout b, local, element);
+                }
             }
             ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_BIND_FIELDS {
@@ -4324,6 +4340,11 @@ impl Body {
             let local = w.next();
             let temp_kind = w.next();
             let stated = w.next();
+            // Assigning a whole drop slot frees what it held
+            // (`seq_drop_overwrite`).
+            if self.is_drop_slot(local) {
+                self.drop_free(inout b, inout m, local);
+            }
             let t = temp(inout b, x);
             let value = body_operand(inout b, t, temp_kind, self.optimize);
             self.def_local(inout b, local, value);
@@ -4342,30 +4363,41 @@ impl Body {
             let temp_kind = w.next();
             let stated = w.next();
             let nsteps = w.next();
-            let value = if store >= STORE_AGGREGATE && self.optimize {
-                x
-            } else {
-                let t = temp(inout b, x);
-                let read = body_operand(inout b, t, temp_kind, self.optimize);
-                if store >= STORE_AGGREGATE {
-                    let size = wrapping_sub(store, STORE_AGGREGATE);
-                    let copy = self.zeroed(inout b, in m, size);
-                    self.copy_words(inout b, read, copy, size);
-                    copy
-                } else {
-                    read
+            // A value built in the destination (`aggregates::placed`)
+            // makes the write itself nothing.
+            if store >= STORE_AGGREGATE && self.is_placed(at64(in ops, 0)) {
+                for _ in 0..nsteps {
+                    let skipped = w.next();
                 }
-            };
-            let mut field = self.use_local(inout b, local);
-            for _ in 0..nsteps {
-                let off = w.next();
-                field = ins_iadd_imm(inout b, field, wrapping_i64(off));
-            }
-            if store >= STORE_AGGREGATE {
-                self.copy_words(inout b, value, field, wrapping_sub(store, STORE_AGGREGATE));
             } else {
-                let stored = body_coerce(inout b, value, store, self.optimize);
-                ins_store(inout b, PLAIN, stored, field, 0);
+                if nsteps == 0 && self.is_drop_slot(local) {
+                    self.drop_free(inout b, inout m, local);
+                }
+                let value = if store >= STORE_AGGREGATE && self.optimize {
+                    x
+                } else {
+                    let t = temp(inout b, x);
+                    let read = body_operand(inout b, t, temp_kind, self.optimize);
+                    if store >= STORE_AGGREGATE {
+                        let size = wrapping_sub(store, STORE_AGGREGATE);
+                        let copy = self.zeroed(inout b, in m, size);
+                        self.copy_words(inout b, read, copy, size);
+                        copy
+                    } else {
+                        read
+                    }
+                };
+                let mut field = self.use_local(inout b, local);
+                for _ in 0..nsteps {
+                    let off = w.next();
+                    field = ins_iadd_imm(inout b, field, wrapping_i64(off));
+                }
+                if store >= STORE_AGGREGATE {
+                    self.copy_words(inout b, value, field, wrapping_sub(store, STORE_AGGREGATE));
+                } else {
+                    let stored = body_coerce(inout b, value, store, self.optimize);
+                    ins_store(inout b, PLAIN, stored, field, 0);
+                }
             }
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, stated, self.optimize)
@@ -4686,7 +4718,7 @@ impl Body {
             let size = w.next();
             let words_call = (word & WORDS_CALL) != 0;
             let sret_call = (word & SRET_CALL) != 0;
-            if (size != 0) != (words_call || sret_call) || (size != 0 && fails) {
+            if (size != 0) != (words_call || sret_call) || (words_call && fails) {
                 return false;
             }
             let mut result = Value { id: invalid() };
@@ -4702,7 +4734,27 @@ impl Body {
                 with_out.extend(in args.as_slice());
                 args = with_out;
                 let fun = import_function(inout b, inout m, callee);
-                let _ = ins_call(inout b, fun, in args.as_slice());
+                if fails {
+                    // A `fail_only` callee with a struct or enum result
+                    // (#2873 for `INST_FAIL_CALL`): the storage first, then
+                    // the arguments and the record, whose failure is raised
+                    // again before the restores.
+                    let status_call = (word & STATUS_CALL) != 0;
+                    let record_size = w.next();
+                    let record = self.alloc_record(inout b, in m, record_size, status_call);
+                    args.push(record.id);
+                    let _ = ins_call(inout b, fun, in args.as_slice());
+                    let tag = if status_call {
+                        inst_result(inout b, 1)
+                    } else {
+                        ins_load(inout b, ty_i64(), PLAIN, record, 0)
+                    };
+                    if !self.reraise(inout b, inout m, inout w, record, tag) {
+                        return false;
+                    }
+                } else {
+                    let _ = ins_call(inout b, fun, in args.as_slice());
+                }
             } else if words_call {
                 let fun = import_function(inout b, inout m, callee);
                 let _ = ins_call(inout b, fun, in args.as_slice());
@@ -5329,10 +5381,11 @@ impl Body {
         } else if kind == INST_PLACE {
             let k = w.next();
             self.place(inout b, inout w, k)
-        } else if kind == INST_READ_FIELD {
+        } else if kind == INST_READ_FIELD || kind == INST_READ_FIELD_MOVED {
             let k = w.next();
             let flane = w.next();
             let nsteps = w.next();
+            let steps_at = w.at;
             // A sequence field read at entry is its receiver (#2873).
             let receiver = self.entry_read(dest);
             if !is_invalid(receiver) {
@@ -5350,12 +5403,25 @@ impl Body {
                 // is `Codegen::expr` of the field, which coerces the load
                 // to the field's type (a narrow one, #2829) before the
                 // instruction's own coercion.
-                if flane == LANE_PRODUCT {
+                let value = if flane == LANE_PRODUCT {
                     ptr
                 } else {
                     let loaded = ins_load(inout b, lane_type(flane), PLAIN, ptr, 0);
                     body_coerce(inout b, loaded, post, self.optimize)
+                };
+                if kind == INST_READ_FIELD_MOVED {
+                    // `seq_drop_field_moved`: the moved field's address again
+                    // (`Codegen::address`), its words zeroed.
+                    let mut at = self.use_local(inout b, k);
+                    let mut next = steps_at;
+                    for _ in 0..nsteps {
+                        at = ins_iadd_imm(inout b, at, wrapping_i64(w.arg(next)));
+                        next = wrapping_add(next, 1);
+                    }
+                    let z = zero(inout b);
+                    seq_set_word(inout b, at, 0, z);
                 }
+                value
             }
         } else if kind == INST_SPLIT_WORD {
             use_var(inout b, self.leaf(w.next()))
@@ -5440,13 +5506,14 @@ impl Body {
             def_var(inout b, leaf, word);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, w.next(), self.optimize)
-        } else if kind == INST_READ_FIELD_COPY {
+        } else if kind == INST_READ_FIELD_COPY || kind == INST_READ_FIELD_COPY_MOVED {
             // `Codegen::expr`'s `Field` arm: the field's address, then its
             // words copied into zeroed storage (`Codegen::alloc` on either
             // path).
             let k = w.next();
             let size = w.next();
             let nsteps = w.next();
+            let steps_at = w.at;
             let mut from = self.use_local(inout b, k);
             for _ in 0..nsteps {
                 let off = w.next();
@@ -5454,6 +5521,25 @@ impl Body {
             }
             let to = self.zeroed(inout b, in m, size);
             self.copy_words(inout b, from, to, size);
+            if kind == INST_READ_FIELD_COPY_MOVED {
+                // `seq_drop_field_moved`: the moved field's address again,
+                // its words zeroed.
+                let mut at = self.use_local(inout b, k);
+                let mut next = steps_at;
+                for _ in 0..nsteps {
+                    at = ins_iadd_imm(inout b, at, wrapping_i64(w.arg(next)));
+                    next = wrapping_add(next, 1);
+                }
+                let mut off: u64 = 0;
+                loop {
+                    if off >= size {
+                        break;
+                    }
+                    let z = zero(inout b);
+                    seq_set_word(inout b, at, wrapping_i32(off), z);
+                    off = wrapping_add(off, widen_u64(WORD_BYTES));
+                }
+            }
             to
         } else if kind == INST_SEQ {
             let v = self.seq(inout b, inout m, inout w, in ops, x, y, z, dest);
@@ -5898,6 +5984,7 @@ impl Body {
         // So do its homes: the nested graph builds none.
         let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut fhomes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut phomes: ChunkSeq[u64] = ChunkSeq::new[u64]();
         swap(inout entry_reads, inout self.entry_reads);
         swap(inout header_words, inout self.header_words);
         swap(inout blocks, inout self.blocks);
@@ -5909,6 +5996,7 @@ impl Body {
         swap(inout values, inout self.values);
         swap(inout homes, inout self.homes);
         swap(inout fhomes, inout self.fhomes);
+        swap(inout phomes, inout self.phomes);
         let refresh_all = self.refresh_all;
         let outer_join = self.join;
         self.join = join.id;
@@ -5958,6 +6046,7 @@ impl Body {
         swap(inout values, inout self.values);
         swap(inout homes, inout self.homes);
         swap(inout fhomes, inout self.fhomes);
+        swap(inout phomes, inout self.phomes);
         self.refresh_all = refresh_all;
         self.join = outer_join;
         if self.locations {
@@ -6596,6 +6685,21 @@ pub fn emit_body_words(
         }
         fhomes.push(word);
     }
+    // The values built inside a write's destination.
+    let mut phomes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let nplace = w.next();
+    for _ in 0..nplace {
+        let value = w.next();
+        let local = w.next();
+        let nsteps = w.next();
+        homes.push(value);
+        phomes.push(value);
+        phomes.push(local);
+        phomes.push(nsteps);
+        for _ in 0..nsteps {
+            phomes.push(w.next());
+        }
+    }
     let jit = module_kind(in m) == module_jit();
     if (runtime & RUNTIME_EMPTY_HEADER) != 0 && jit {
         return DECLINED;
@@ -6650,6 +6754,7 @@ pub fn emit_body_words(
         homes: homes,
         result_words: result_words,
         fhomes: fhomes,
+        phomes: phomes,
         hslot_values: ChunkSeq::new[u64](),
         hslots: ChunkSeq::new[u64](),
         placed: ChunkSeq::new[u64](),

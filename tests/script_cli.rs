@@ -213,6 +213,62 @@ fn main() -> i64 { value(10) }
 }
 
 #[test]
+fn package_check_reuses_only_successful_assembled_inputs() {
+    let scratch = Scratch::new();
+    let cache = scratch.0.join("check-cache");
+    let app = scratch.0.join("app");
+    let leaf = scratch.0.join("leaf");
+    for dir in [&app, &leaf] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+    }
+    fs::write(app.join("Loom.toml"), "[package]\nname='@test/app'\nversion='1.0.0'\nedition='2026'\n[dependencies.'@test/leaf']\nversion='1'\npath='../leaf'").unwrap();
+    fs::write(
+        leaf.join("Loom.toml"),
+        "[package]\nname='@test/leaf'\nversion='1.0.0'\nedition='2026'",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.ves"),
+        "use @test/leaf::value;\nfn main() -> i64 { value() }",
+    )
+    .unwrap();
+    let source = leaf.join("src/lib.ves");
+    fs::write(&source, "pub fn value() -> i64 { 1 }").unwrap();
+    let check = || {
+        scratch
+            .vesper()
+            .env("VESPER_NATIVE_CODE_CACHE", &cache)
+            .arg("check")
+            .arg(&app)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let first = check();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(check().stdout, first.stdout);
+    let store = vesper_loom_cas::Store::open(cache.join("checks/cas")).unwrap();
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 1);
+    fs::write(&source, "pub fn value() -> i64 { missing }").unwrap();
+    for _ in 0..2 {
+        let result = check();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("missing")
+                || String::from_utf8_lossy(&result.stderr).contains("missing")
+        );
+    }
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 1);
+    fs::write(&source, "pub fn value() -> i64 { 2 }").unwrap();
+    assert!(check().status.success());
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 2);
+}
+
+#[test]
 fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit() {
     let scratch = Scratch::new();
     let write_package = |name: &str, dependency: Option<&str>, source: &str| {
@@ -229,11 +285,20 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
         let entry = if name == "app" { "main.ves" } else { "lib.ves" };
         fs::write(path.join("src").join(entry), source).unwrap();
     };
-    write_package("leaf", None, "pub fn value(x: i64) -> i64 { x +% 1 }");
+    let write_leaf = |value: &str| {
+        write_package(
+            "leaf",
+            None,
+            &format!(
+                "{value}\npub fn scale(x: f32) -> f32 {{ x * 2.0 }}\npub fn shift(x: f64) -> f64 {{ x - 0.5 }}"
+            ),
+        );
+    };
+    write_leaf("pub fn value(x: i64) -> i64 { x +% 1 }");
     write_package(
         "middle",
         Some("leaf"),
-        "use @test/leaf::value;\npub fn compute(x: i64) -> i64 { value(x) +% 2 }",
+        "use @test/leaf::{value, scale, shift};\npub fn compute(x: i64) -> i64 { if scale(1.25) == 2.5 && shift(4.5) == 4.0 { value(x) +% 2 } else { 0 } }",
     );
     write_package(
         "app",
@@ -262,11 +327,11 @@ fn transitive_package_objects_reuse_the_importing_library_after_a_private_edit()
     build(6);
     let store = vesper_loom_cas::Store::open(cache.join("packages/cas")).unwrap();
     assert_eq!(store.verify_all().unwrap().verified_derivations, 3);
-    write_package("leaf", None, "pub fn value(x: i64) -> i64 { x +% 4 }");
+    write_leaf("pub fn value(x: i64) -> i64 { x +% 4 }");
     build(9);
     assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
     // A public header change invalidates the importing library and caller.
-    write_package("leaf", None, "pub fn value(next: i64) -> i64 { next +% 4 }");
+    write_leaf("pub fn value(next: i64) -> i64 { next +% 4 }");
     build(9);
     assert_eq!(store.verify_all().unwrap().verified_derivations, 7);
 }
@@ -401,7 +466,9 @@ fn main() -> i64 { wrapping_add(left(), right()) }
 
     fs::write(
         scratch.0.join("left/src/lib.ves"),
-        "fn private() -> i64 { 5 }\npub fn left() -> i64 { private() }\n",
+        "copy struct Pair { x: i64, y: i64 }\ncopy enum Choice { One, Two }\n\
+         fn private(p: Pair, c: Choice) -> i64 { match c { Choice::One => p.x, Choice::Two => p.y } }\n\
+         pub fn left() -> i64 { private(Pair { x: 3, y: 5 }, Choice::Two) }\n",
     )
     .unwrap();
     assert_code(invoke(), 6);
