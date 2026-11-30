@@ -661,6 +661,19 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let grouped = r#"
+fn pair(sink p: (i64, i64)) -> i64 { let (a, b) = p; a +% b }
+fn array(sink a: [i64; 2]) -> i64 { a[0] +% a[1] }
+fn scalar(sink n: i64) -> i64 { n }
+fn main() -> i64 { pair(sink (18, 2)) +% array(sink [3, 20]) +% scalar(sink -1) }
+"#;
+        let component = build(&compiler, &dir, "grouped-sink-operands", grouped).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = "fn invalid(sink: u64) {} fn main() -> u64 { 0 }";
+        assert!(build(&compiler, &dir, "reserved-sink-name", invalid).is_err());
     });
 }
 
