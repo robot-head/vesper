@@ -4640,6 +4640,14 @@ fn append_seq(inout s: ChunkSeq[u16], in t: ChunkSeq[u16]) -> u64 {
     s.extend(in t.as_slice());
     s.len()
 }
+fn reserve_more(inout s: ChunkSeq[u64], n: u64) -> u64 {
+    s.reserve(n);
+    s.len()
+}
+fn reserve_bytes(inout s: ChunkSeq[u8], n: u64) {
+    s.reserve(wrapping_add(wrapping_mul(n, 8), 1024));
+    s.push(1);
+}
 fn set_at(inout s: ChunkSeq[u64], i: u64, x: u64) -> bool {
     s.try_set(i, x)
 }
@@ -4739,7 +4747,7 @@ fn vesper_chunk_seq_bodies_match() {
 
 /// `CHUNK_SEQS`'s functions emitted from Vesper, both settings, both
 /// comparisons of a JIT-running host.
-const MIN_CHUNK_SEQ_EMITTED: u64 = 70;
+const MIN_CHUNK_SEQ_EMITTED: u64 = 72;
 
 /// Sequence drop slots (#2653): `ChunkSeq` locals bound from calls or from
 /// an `if` or `match` that joins several (a block parameter, #2909), freed
@@ -7470,6 +7478,13 @@ fn put(inout s: ChunkSeq[Cell], at: u64, a: u64) -> bool {
     s.try_set(at, Cell { a: a, b: 7 })
 }
 
+fn stamp(inout s: ChunkSeq[Cell], from: u64, to: u64) {
+    for i in from..to {
+        let c = Cell { a: i, b: 5 };
+        s.try_set(i, sink c);
+    }
+}
+
 fn local(n: u64) -> u64 {
     let mut s: ChunkSeq[Cell] = ChunkSeq::new[Cell]();
     for i in 0..n {
@@ -7478,7 +7493,7 @@ fn local(n: u64) -> u64 {
     let mut hits: u64 = 0;
     for i in 0..wrapping_add(n, 2) {
         let c = Cell { a: wrapping_add(i, 100), b: 2 };
-        if s.try_set(i, c) {
+        if s.try_set(i, sink c) {
             hits = wrapping_add(hits, 1);
         }
     }
@@ -7490,6 +7505,7 @@ fn main() -> i64 {
     s.push(Cell { a: 1, b: 2 });
     s.push(Cell { a: 3, b: 4 });
     let mut hits: u64 = local(4);
+    stamp(inout s, 0, 4);
     if put(inout s, 1, 5) {
         hits = wrapping_add(hits, 1);
     }
@@ -7534,7 +7550,7 @@ fn vesper_try_set_structs_match() {
 
 /// `TRY_SET_STRUCTS`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
-const MIN_TRY_SET_STRUCTS_EMITTED: u64 = 4;
+const MIN_TRY_SET_STRUCTS_EMITTED: u64 = 5;
 
 /// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
 /// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
@@ -9037,6 +9053,14 @@ fn chunk_at(in c: ChunkSeq[Chunk], i: u64) -> Chunk {
     }
 }
 
+fn peek(in c: ChunkSeq[Chunk], i: u64) -> Option[Chunk] {
+    c.try_get(i)
+}
+
+fn peek_slice(in s: Slice[Chunk], i: u64) -> Option[Chunk] {
+    s.try_get(i)
+}
+
 fn total(in s: Slice[Chunk]) -> u64 {
     let mut acc: u64 = 0;
     for i in 0..s.len() {
@@ -9056,7 +9080,22 @@ fn main() -> i64 {
     c.push(Chunk { id: false, sequence: 5, len: 6 });
     let k = chunk_at(in c, 1);
     let none = chunk_at(in c, 9);
-    wrapping_i64(k.sequence ^ none.len ^ total(in c.as_slice()))
+    let mut seen: u64 = 0;
+    match peek(in c, 0) {
+        Option::Some(p) => {
+            seen = wrapping_add(seen, p.len);
+        },
+        Option::None => (),
+    }
+    match peek_slice(in c.as_slice(), 7) {
+        Option::Some(p) => {
+            seen = wrapping_add(seen, p.len);
+        },
+        Option::None => {
+            seen = wrapping_add(seen, 100);
+        },
+    }
+    wrapping_i64(k.sequence ^ none.len ^ seen ^ total(in c.as_slice()))
 }
 ";
 
@@ -9092,7 +9131,7 @@ fn vesper_struct_try_gets_match() {
 /// `STRUCT_TRY_GETS`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host (6 locally, none
 /// before struct elements fused).
-const MIN_STRUCT_TRY_GETS_EMITTED: u64 = 6;
+const MIN_STRUCT_TRY_GETS_EMITTED: u64 = 8;
 
 /// Byte comparisons (`SeqOp::BytesEq`, `SeqOp::EqIgnoreAsciiCase`,
 /// `SeqOp::BytesCmp`, #2653): prism response's `eq_fold` folding case
