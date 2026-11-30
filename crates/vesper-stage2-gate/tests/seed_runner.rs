@@ -690,14 +690,35 @@ fn main() -> u64 {
             let error = build(&compiler, &dir, stem, source).unwrap_err();
             assert!(error.contains("E0211"), "{stem}: {error}");
         }
-        let error = build(
-            &compiler,
-            &dir,
-            "refutable-range-binding",
-            "fn main() -> u64 { let (0..=9, a) = (3, 42u64); a }",
-        )
-        .unwrap_err();
-        assert!(error.contains("E0210"), "{error}");
+        for (stem, source) in [
+            (
+                "refutable-range-binding",
+                "fn main() -> u64 { let (0..=9, a) = (3, 42u64); a }",
+            ),
+            (
+                "refutable-handler-return",
+                "effect Choose { fn pick() -> u64; }
+                 fn main() -> u64 {
+                     handle c: Choose in { (3, c.pick()) } with {
+                         return (0..=9, answer) => answer,
+                         pick(k) => k(42u64),
+                     }
+                 }",
+            ),
+            (
+                "refutable-handler-operation",
+                "effect Choose { fn pick(x: Option[u64]) -> u64; }
+                 fn main() -> u64 {
+                     handle c: Choose in { c.pick(Option::Some(3u64)) } with {
+                         return answer => answer,
+                         pick(Option::Some(0..=9), k) => k(42u64),
+                     }
+                 }",
+            ),
+        ] {
+            let error = build(&compiler, &dir, stem, source).unwrap_err();
+            assert!(error.contains("E0210"), "{stem}: {error}");
+        }
     });
 }
 
