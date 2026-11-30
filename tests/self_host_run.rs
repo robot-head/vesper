@@ -259,6 +259,13 @@ const PROGRAMS: &[(&str, &str)] = &[
          with { return v => v, bump(x, k) => { x = 9; k(0) }, } }",
     ),
     (
+        // Non-ASCII text in a result: printable chars stay, Grapheme_Extend and
+        // unprintable ones become `\u{..}`.
+        "non_ascii_results",
+        "fn main() -> (String, String) { (\"caf\\u{e9} \\u{1f600} \\u{4e2d}\\u{6587}\", \
+         \"e\\u{301}\\u{a0}\\u{ad}\\u{85}\\u{200d}\\u{feff}\\u{10ffff}\") }",
+    ),
+    (
         "aborting_operation",
         "effect Stop { fn stop() -> i64; } fn main() -> i64 { let mut x = 0; \
          let r = handle Stop in { x += 5; Stop::stop(); x += 100; 1 } \
