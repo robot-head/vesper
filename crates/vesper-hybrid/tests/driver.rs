@@ -1149,6 +1149,57 @@ fn wasm_driver_reports_wit_name_collisions() {
     std::fs::remove_dir_all(&scratch).unwrap();
 }
 
+#[test]
+fn wasm_driver_reports_function_block_limit() {
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-wasm-block-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let input = scratch.join("main.ves");
+    let mut source = String::from("fn large(x: bool) -> u64 { let mut n: u64 = 0;\n");
+    source.push_str(&"if x { n = wrapping_add(n, 1); }\n".repeat(1400));
+    source.push_str("n }\nfn main(in x: bool) -> u64 { large(x) }\n");
+    std::fs::write(&input, source).unwrap();
+    // The unoptimized graph reaches the bound without timing the optimizer
+    // on a deliberately oversized function.
+    let rust = wasm_run(&default_compiler(), &scratch, "r.wasm", &input, true, &[]);
+    let mut vesper = wasm_run(
+        &hybrid(),
+        &scratch,
+        "v.wasm",
+        &input,
+        true,
+        &[("VESPER_HYBRID_STATS", "1")],
+    );
+    std::fs::remove_dir_all(&scratch).unwrap();
+
+    let report = String::from_utf8_lossy(&vesper.output.stderr);
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with(WASM_STATS_PREFIX)
+                && line.ends_with(WASM_STATS_NO_FALLBACK)),
+        "{report}"
+    );
+    let (_, stderr) = stat(
+        &vesper.output.stderr,
+        WASM_STATS_PREFIX,
+        WASM_STATS_COMPONENTS,
+    );
+    vesper.output.stderr = stderr;
+    assert_eq!(rust.output.status.code(), Some(1), "{:?}", rust.output);
+    assert!(rust.written.is_none());
+    assert_eq!(
+        String::from_utf8_lossy(&rust.output.stderr).lines().next(),
+        Some("vesper: wasm32-wasip2: limit: large: more than 4096 blocks")
+    );
+    assert!(
+        wasm_diff(&rust, &vesper).is_empty(),
+        "Rust {:?}, Vesper {:?}",
+        rust.output,
+        vesper.output
+    );
+}
+
 // The default Wasm backend emits trapping components for these lexical-region
 // programs. Use the Rust evaluator as the runtime reference for this set.
 const WASM_REGION_EVALUATOR_CASES: &[(&str, Option<&str>)] = &[
