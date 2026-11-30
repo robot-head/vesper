@@ -1221,6 +1221,8 @@ const MESSAGE_ENUM: u64 = 4;
 const ENUM_NAME: u64 = 1;
 const ENUM_VALUE: u64 = 2;
 const ENUM_OPTIONS: u64 = 3;
+const ENUM_RESERVED_RANGE: u64 = 4;
+const ENUM_RESERVED_NAME: u64 = 5;
 const ENUM_VALUE_NAME: u64 = 1;
 const ENUM_VALUE_NUMBER: u64 = 2;
 const ENUM_ALLOW_ALIAS: u64 = 2;
@@ -1235,6 +1237,13 @@ pub struct DescriptorEnum {
     // This range indexes DescriptorEnums.names.
     pub name: ByteRange,
     pub values: ChunkSeq[DescriptorEnumValue],
+    pub reservations: ChunkSeq[DescriptorEnumReservation],
+}
+
+pub copy enum DescriptorEnumReservation {
+    // The name indexes the descriptor bytes. Both number endpoints are inclusive.
+    ReservedEnumName(ByteRange),
+    ReservedEnumNumbers(i32, i32),
 }
 
 pub struct DescriptorEnums {
@@ -1251,6 +1260,25 @@ pub fn read_descriptor_enums(
     max_enums: u64,
     max_values: u64
 ) -> Option[DescriptorEnums] {
+    // Each reservation occupies at least one byte in the descriptor.
+    read_descriptor_enums_with_reservations(
+        in data,
+        in graph,
+        limits,
+        max_enums,
+        max_values,
+        limits.max_bytes
+    )
+}
+
+pub fn read_descriptor_enums_with_reservations(
+    in data: Slice[u8],
+    in graph: DescriptorGraph,
+    limits: DescriptorLimits,
+    max_enums: u64,
+    max_values: u64,
+    max_reservations: u64
+) -> Option[DescriptorEnums] {
     let set = match fields(in data, limits) {
         Option::Some(value) => value,
         Option::None => return Option::None,
@@ -1261,6 +1289,7 @@ pub fn read_descriptor_enums(
     };
     let mut work = limits.max_name_lookups;
     let mut values_left = max_values;
+    let mut reservations_left = max_reservations;
     for item in set.as_slice() {
         if item.number != SET_FILE {
             continue;
@@ -1291,6 +1320,7 @@ pub fn read_descriptor_enums(
             limits,
             max_enums,
             inout values_left,
+            inout reservations_left,
             inout work,
             inout result
         ) {
@@ -1312,6 +1342,7 @@ pub fn read_descriptor_enums(
             limits,
             max_enums,
             inout values_left,
+            inout reservations_left,
             inout work,
             inout result
         ) {
@@ -1336,6 +1367,7 @@ fn append_enums(
     limits: DescriptorLimits,
     max_enums: u64,
     inout values_left: u64,
+    inout reservations_left: u64,
     inout work: u64,
     inout result: DescriptorEnums
 ) -> bool {
@@ -1390,11 +1422,24 @@ fn append_enums(
             Option::Some(value) => value,
             Option::None => return false,
         };
+        let reservations = match read_enum_reservations(
+            in data,
+            range,
+            in members.as_slice(),
+            in values.as_slice(),
+            limits,
+            inout reservations_left,
+            inout work
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
         let start = result.names.len();
         result.names.extend(in full.as_slice());
         result.declarations.push(DescriptorEnum {
             name: ByteRange { start: start, end: result.names.len() },
-            values: values
+            values: values,
+            reservations: reservations
         });
     }
     true
@@ -1484,6 +1529,106 @@ fn read_enum_values(
     }
 }
 
+fn read_enum_reservations(
+    in data: Slice[u8],
+    range: ByteRange,
+    in record: Slice[RawField],
+    in values: Slice[DescriptorEnumValue],
+    limits: DescriptorLimits,
+    inout reservations_left: u64,
+    inout work: u64
+) -> Option[ChunkSeq[DescriptorEnumReservation]] {
+    let mut result = ChunkSeq::new[DescriptorEnumReservation]();
+    for item in record {
+        if item.number != ENUM_RESERVED_RANGE && item.number != ENUM_RESERVED_NAME {
+            continue;
+        }
+        if reservations_left == 0 {
+            return Option::None;
+        }
+        let span = match payload(in data[range.start..range.end], item, range.start) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let reservation = if item.number == ENUM_RESERVED_NAME {
+            if !valid_name(in data[span.start..span.end], false) {
+                return Option::None;
+            }
+            DescriptorEnumReservation::ReservedEnumName(span)
+        } else {
+            match enum_reserved_numbers(in data[span.start..span.end], limits) {
+                Option::Some(value) => value,
+                Option::None => return Option::None,
+            }
+        };
+        for prior in result.as_slice() {
+            if work == 0 || enum_reservations_overlap(in data, prior, reservation) {
+                return Option::None;
+            }
+            work = wrapping_sub(work, 1);
+        }
+        for value in values {
+            if work == 0 || enum_reserves_value(in data, reservation, value) {
+                return Option::None;
+            }
+            work = wrapping_sub(work, 1);
+        }
+        reservations_left = wrapping_sub(reservations_left, 1);
+        result.push(reservation);
+    }
+    Option::Some(result)
+}
+
+fn enum_reserved_numbers(
+    in bytes: Slice[u8],
+    limits: DescriptorLimits
+) -> Option[DescriptorEnumReservation] {
+    let record = match fields(in bytes, limits) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let start = descriptor_int32(in bytes, in record.as_slice(), RESERVATION_START);
+    let end = descriptor_int32(in bytes, in record.as_slice(), RESERVATION_END);
+    match (start, end) {
+        (Option::Some(first), Option::Some(last)) if first <= last =>
+            Option::Some(DescriptorEnumReservation::ReservedEnumNumbers(first, last)),
+        _ => Option::None,
+    }
+}
+
+fn enum_reservations_overlap(
+    in data: Slice[u8],
+    a: DescriptorEnumReservation,
+    b: DescriptorEnumReservation
+) -> bool {
+    match (a, b) {
+        (
+            DescriptorEnumReservation::ReservedEnumName(x),
+            DescriptorEnumReservation::ReservedEnumName(y)
+        ) =>
+            data[x.start..x.end].eq(in data[y.start..y.end]),
+        (
+            DescriptorEnumReservation::ReservedEnumNumbers(first, last),
+            DescriptorEnumReservation::ReservedEnumNumbers(other_first, other_last)
+        ) =>
+            first <= other_last && other_first <= last,
+        _ => false,
+    }
+}
+
+fn enum_reserves_value(
+    in data: Slice[u8],
+    reservation: DescriptorEnumReservation,
+    value: DescriptorEnumValue
+) -> bool {
+    match reservation {
+        DescriptorEnumReservation::ReservedEnumName(name) =>
+            data[name.start..name.end].eq(in data[value.name.start..value.name.end]),
+        DescriptorEnumReservation::ReservedEnumNumbers(first, last) =>
+            first <= value.number && value.number <= last,
+    }
+}
+
 fn read_enum_value(
     in data: Slice[u8],
     range: ByteRange,
@@ -1501,9 +1646,20 @@ fn read_enum_value(
     if !valid_name(in data[name.start..name.end], false) {
         return Option::None;
     }
+    match descriptor_int32(in bytes, in record.as_slice(), ENUM_VALUE_NUMBER) {
+        Option::Some(value) => Option::Some(DescriptorEnumValue { name: name, number: value }),
+        Option::None => Option::None,
+    }
+}
+
+fn descriptor_int32(
+    in bytes: Slice[u8],
+    in record: Slice[RawField],
+    field_number: u64
+) -> Option[i32] {
     let mut number: Option[i32] = Option::None;
-    for item in record.as_slice() {
-        if item.number == ENUM_VALUE_NUMBER {
+    for item in record {
+        if item.number == field_number {
             if number != Option::None {
                 return Option::None;
             }
@@ -1518,15 +1674,75 @@ fn read_enum_value(
             number = Option::Some(signed);
         }
     }
-    match number {
-        Option::Some(value) => Option::Some(DescriptorEnumValue { name: name, number: value }),
-        Option::None => Option::None,
-    }
+    number
 }
 
 test {
     use self::proto_bytes::{write_field};
     use self::proto_wire::{write_varint};
+
+    fn test_enum_reservations_retain_signed_inclusive_ranges_and_names() -> bool {
+        let negative = write_varint(int32_wire_encode(-1));
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(
+            in "\x0a\x27\x2a\x25\x0a\x01\x45\x12\x08\x0a\x04\x4c\x49\x56\x45\x10\x03\x22\x0d\x08"
+                .as_bytes()
+        );
+        source.extend(in negative.as_slice());
+        source.extend(in "\x10\x02\x2a\x07\x52\x45\x54\x49\x52\x45\x44".as_bytes());
+        let limits = enum_read_limits();
+        let graph = match read_descriptor_graph(in source.as_slice(), limits) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let enums = match read_descriptor_enums_with_reservations(
+            in source.as_slice(),
+            in graph,
+            limits,
+            1,
+            1,
+            2
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        for declaration in enums.declarations {
+            if declaration.reservations.try_get(0)
+                != Option::Some(DescriptorEnumReservation::ReservedEnumNumbers(-1, 2))
+            {
+                return false;
+            }
+            match declaration.reservations.try_get(1) {
+                Option::Some(DescriptorEnumReservation::ReservedEnumName(name)) =>
+                    if !source[name.start..name.end].eq(in "RETIRED".as_bytes())
+                {
+                    return false;
+                },
+                _ => return false,
+            }
+        }
+        enums.declarations.len() == 1
+            && read_descriptor_enums_with_reservations(
+                in source.as_slice(),
+                in graph,
+                limits,
+                1,
+                1,
+                1
+            )
+                == Option::None
+    }
+
+    fn test_enum_reservations_reject_overlap_and_active_values() -> bool {
+        let overlap = "\x0a\x1b\x2a\x19\x0a\x01\x45\x12\x08\x0a\x04\x4c\x49\x56\x45\x10\x03\x22\x04\x08\x04\x10\x06\x22\x04\x08\x06\x10\x08";
+        let active_number = "\x0a\x15\x2a\x13\x0a\x01\x45\x12\x08\x0a\x04\x4c\x49\x56\x45\x10\x03\x22\x04\x08\x01\x10\x03";
+        let active_name = "\x0a\x15\x2a\x13\x0a\x01\x45\x12\x08\x0a\x04\x4c\x49\x56\x45\x10\x03\x2a\x04\x4c\x49\x56\x45";
+        let reversed_range = "\x0a\x15\x2a\x13\x0a\x01\x45\x12\x08\x0a\x04\x4c\x49\x56\x45\x10\x03\x22\x04\x08\x09\x10\x04";
+        !enum_values_valid(in overlap.as_bytes())
+            && !enum_values_valid(in active_number.as_bytes())
+            && !enum_values_valid(in active_name.as_bytes())
+            && !enum_values_valid(in reversed_range.as_bytes())
+    }
 
     fn test_descriptor_enums_resolve_nested_names_and_signed_aliases() -> bool {
         let negative_wire = write_varint(int32_wire_encode(-1));
