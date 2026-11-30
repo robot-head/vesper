@@ -1,0 +1,167 @@
+use self::plan::{Plan, read_plan};
+use self::component::{component_id};
+use self::invocation::{encode_sources};
+use self::keys::{source_blob_digest};
+use self::snapshot::{stable_tree};
+
+const SOURCE_DOMAIN: u8 = 1;
+const BLOB_KIND: u8 = 1;
+const OBJECT_ID_BYTES: u64 = 34;
+const SNAPSHOT_PAIR_BYTES: u64 = 68;
+
+// IDs are component Artifact Blob, invocation Source Blob, then one Source
+// Tree per declared mount, in plan order. The caller retains the invocation
+// bytes to store them as the exact source blob used by the key.
+pub struct PreparedInputs {
+    pub ids: ChunkSeq[u8],
+    pub invocation: ChunkSeq[u8],
+}
+
+// Prepare deterministic identities using source-only invocation arguments.
+// `snapshot_pairs` contains two adjacent 34-byte Source Tree IDs per mount,
+// in plan order. The caller must ensure those IDs come from independent,
+// descriptor-safe captures of the corresponding host inputs. This does not
+// establish lockfile trust, verify Wasm beyond its header, or execute a step.
+pub fn prepare(
+    in plan: Plan,
+    step_index: u64,
+    in resolved_plugin: Slice[u8],
+    in expected_component_id: Slice[u8],
+    in component: Slice[u8],
+    in snapshot_pairs: Slice[u8],
+    max_component_bytes: u64,
+    max_invocation_bytes: u64,
+    max_args: u64,
+    max_mounts: u64
+) -> Option[PreparedInputs] {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if step.plugin.start > step.plugin.end
+        || step.plugin.end > plan.text.len()
+        || !plan.text[step.plugin.start..step.plugin.end].eq(in resolved_plugin)
+        || step.mounts_start > step.mounts_end
+        || step.mounts_end > plan.mounts.len()
+    {
+        return Option::None;
+    }
+    let mount_count = wrapping_sub(step.mounts_end, step.mounts_start);
+    if mount_count > max_mounts
+        || snapshot_pairs.len() % SNAPSHOT_PAIR_BYTES != 0
+        || snapshot_pairs.len() / SNAPSHOT_PAIR_BYTES != mount_count
+    {
+        return Option::None;
+    }
+    // Verify all pairs before hashing or returning any prepared identity.
+    for index in 0..mount_count {
+        let first = wrapping_mul(index, SNAPSHOT_PAIR_BYTES);
+        let second = wrapping_add(first, OBJECT_ID_BYTES);
+        let end = wrapping_add(second, OBJECT_ID_BYTES);
+        if !stable_tree(in snapshot_pairs[first..second], in snapshot_pairs[second..end]) {
+            return Option::None;
+        }
+    }
+    let component_identity = match component_id(in component, max_component_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if !component_identity.as_slice().eq(in expected_component_id) {
+        return Option::None;
+    }
+    let invocation = match encode_sources(in plan, step_index, max_args, max_invocation_bytes) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let invocation_digest = match source_blob_digest(
+        in invocation.as_slice(),
+        max_invocation_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut ids = ChunkSeq::new[u8]();
+    ids.extend(in component_identity.as_slice());
+    ids.push(SOURCE_DOMAIN);
+    ids.push(BLOB_KIND);
+    ids.extend(in invocation_digest.as_slice());
+    for index in 0..mount_count {
+        let first = wrapping_mul(index, SNAPSHOT_PAIR_BYTES);
+        ids.extend(in snapshot_pairs[first..wrapping_add(first, OBJECT_ID_BYTES)]);
+    }
+    Option::Some(PreparedInputs { ids: ids, invocation: invocation })
+}
+
+test {
+    fn example() -> Str {
+        "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@v/p\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@v/p\"\nentry=\"compile\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=1\ninputs=[{host=\"a\",guest=\"/in/a\"}]\nsources=[\"/in/a/x\"]\nemits_effects=[]\n"
+    }
+
+    fn test_prepares_component_invocation_and_snapshot_id() -> bool {
+        let source = example();
+        let plan = match read_plan(in source.as_bytes(), 512, 1, 4, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let component = "\0asm\x0d\0\x01\0";
+        let id = match component_id(in component.as_bytes(), 8) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut pair = ChunkSeq::new[u8]();
+        pair.resize(SNAPSHOT_PAIR_BYTES, 0);
+        pair.try_set(0, 1);
+        pair.try_set(1, 2);
+        pair.try_set(OBJECT_ID_BYTES, 1);
+        pair.try_set(wrapping_add(OBJECT_ID_BYTES, 1), 2);
+        let prepared = match prepare(
+            in plan,
+            0,
+            in "@v/p".as_bytes(),
+            in id.as_slice(),
+            in component.as_bytes(),
+            in pair.as_slice(),
+            8,
+            256,
+            1,
+            1
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        prepared.ids.len() == 102
+            && prepared.ids.try_get(OBJECT_ID_BYTES) == Option::Some(SOURCE_DOMAIN)
+            && prepared.ids.try_get(wrapping_add(OBJECT_ID_BYTES, 1)) == Option::Some(BLOB_KIND)
+            && prepared.invocation.len() > 0
+    }
+
+    fn test_rejects_mismatched_snapshots_before_hashing() -> bool {
+        let source = example();
+        let plan = match read_plan(in source.as_bytes(), 512, 1, 4, 512) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let component = "\0asm\x0d\0\x01\0";
+        let mut pair = ChunkSeq::new[u8]();
+        pair.resize(SNAPSHOT_PAIR_BYTES, 0);
+        pair.try_set(0, 1);
+        pair.try_set(1, 2);
+        pair.try_set(OBJECT_ID_BYTES, 1);
+        pair.try_set(wrapping_add(OBJECT_ID_BYTES, 1), 2);
+        pair.try_set(wrapping_add(OBJECT_ID_BYTES, 2), 1);
+        let empty = ChunkSeq::new[u8]();
+        prepare(
+            in plan,
+            0,
+            in "@v/p".as_bytes(),
+            in empty.as_slice(),
+            in component.as_bytes(),
+            in pair.as_slice(),
+            8,
+            256,
+            1,
+            1
+        )
+            == Option::None
+    }
+}
