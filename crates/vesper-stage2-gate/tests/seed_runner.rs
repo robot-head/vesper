@@ -1795,7 +1795,6 @@ fn main() -> u64 {
         _ => 0
     }
 }
-#[test]
 "#,
         );
         std::fs::write(
