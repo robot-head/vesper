@@ -1,0 +1,132 @@
+use self::plan::{Plan, read_plan};
+use @vesper-codegen/core::proto_message::{parse_message};
+use @vesper-codegen/core::proto_plugin::{compile_explicit_presence, CompileLimits, CompileOutput};
+
+const PLUGIN: Str = "@vesper-codegen/protobuf";
+const ENTRY: Str = "compile-proto";
+const PROFILE_OPTION: Str = "profile";
+
+pub copy enum PlanCompileError {
+    InvalidPlan,
+    CompileFailed,
+}
+
+// Compile one source from a validated manifest plan. The caller must read
+// `schema` from the declared guest source using verified snapshots and must
+// enforce component identity, sandboxing, and output confinement separately.
+// Multiple sources and additional options fail closed until supported.
+pub fn compile_one(
+    in plan: Plan,
+    step_index: u64,
+    in schema: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, PlanCompileError] {
+    let step = match plan.steps.try_get(step_index) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
+    };
+    if step.plugin.start > step.plugin.end
+        || step.plugin.end > plan.text.len()
+        || step.entry.start > step.entry.end
+        || step.entry.end > plan.text.len()
+        || !plan.text[step.plugin.start..step.plugin.end].eq(in PLUGIN.as_bytes())
+        || !plan.text[step.entry.start..step.entry.end].eq(in ENTRY.as_bytes())
+        || step.sources_start > step.sources_end
+        || step.sources_end > plan.sources.len()
+        || wrapping_sub(step.sources_end, step.sources_start) != 1
+        || step.options_start > step.options_end
+        || step.options_end > plan.options.len()
+        || wrapping_sub(step.options_end, step.options_start) != 1
+        || schema.len() > limits.max_schema_bytes
+    {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    let source = match plan.sources.try_get(step.sources_start) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
+    };
+    let option = match plan.options.try_get(step.options_start) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::InvalidPlan),
+    };
+    if source.start > source.end
+        || source.end > plan.text.len()
+        || option.name.start > option.name.end
+        || option.name.end > plan.text.len()
+        || option.value.start > option.value.end
+        || option.value.end > plan.text.len()
+        || !plan.text[option.name.start..option.name.end].eq(in PROFILE_OPTION.as_bytes())
+    {
+        return Result::Err(PlanCompileError::InvalidPlan);
+    }
+    let parsed = match parse_message(in schema) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(PlanCompileError::CompileFailed),
+    };
+    let mut bounded = limits;
+    if step.max_output_bytes < bounded.max_total_output_bytes {
+        bounded.max_total_output_bytes = step.max_output_bytes;
+    }
+    match compile_explicit_presence(
+        in plan.text[option.value.start..option.value.end],
+        in schema,
+        in plan.text[source.start..source.end],
+        in schema[parsed.package_start..parsed.package_end],
+        bounded
+    ) {
+        Result::Ok(value) => Result::Ok(value),
+        Result::Err(_) => Result::Err(PlanCompileError::CompileFailed),
+    }
+}
+
+test {
+    fn manifest() -> Str {
+        "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/protobuf\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/protobuf\"\nentry=\"compile-proto\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\"schemas\",guest=\"/in/proto\"}]\nsources=[\"/in/proto/a.proto\"]\nemits_effects=[]\noptions={profile=\"explicit-presence/1\"}\n"
+    }
+
+    fn test_plan_compiles_declared_source() -> bool {
+        let text = manifest();
+        let plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let schema = "package acme; message M { repeated uint32 n = 1; }";
+        let limits = CompileLimits {
+            max_schema_bytes: 128,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8704
+        };
+        match compile_one(in plan, 0, in schema.as_bytes(), limits) {
+            Result::Ok(value) => value.source.len() > 0 && value.source_map.len() > 0,
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_plan_enforces_step_output_limit() -> bool {
+        let text = manifest();
+        let mut plan = match read_plan(in text.as_bytes(), 1024, 1, 4, 1024) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut step = match plan.steps.try_get(0) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        step.max_output_bytes = 1;
+        if !plan.steps.try_set(0, step) {
+            return false;
+        }
+        let schema = "message M { bool flag = 1; }";
+        let limits = CompileLimits {
+            max_schema_bytes: 128,
+            max_fields: 1,
+            max_map_bytes: 512,
+            max_source_bytes: 8192,
+            max_total_output_bytes: 8704
+        };
+        compile_one(in plan, 0, in schema.as_bytes(), limits)
+            == Result::Err(PlanCompileError::CompileFailed)
+    }
+}
