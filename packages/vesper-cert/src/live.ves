@@ -212,6 +212,68 @@ fn add_rat(
 pub const RUP: u64 = 0;
 pub const RAT: u64 = 1;
 pub const DELETE: u64 = 2;
+// A nonempty addition with no explicit RAT targets can be either a RUP step
+// or a pure-pivot RAT step with a nonconflicting unit-propagation prefix.
+pub const RUP_OR_PURE_RAT: u64 = 3;
+
+fn negate(lit: u64) -> u64 {
+    if lit % 2 == 0 {
+        wrapping_add(lit, 1)
+    } else {
+        wrapping_sub(lit, 1)
+    }
+}
+
+fn contains(in values: ChunkSeq[u64], value: u64) -> bool {
+    for i in 0..values.len() {
+        if at(in values, i) == value {
+            return true;
+        }
+    }
+    false
+}
+
+// Validate the nonconflicting part of an LRAT hint chain under the
+// negation of the candidate. All hint IDs must refer to live clauses.
+fn unit_prefix(in replay: Replay, in candidate: ChunkSeq[u64], in hints: ChunkSeq[u64]) -> bool {
+    let db = database(in replay);
+    let refs = match indices(in db.ids, in hints) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut assigned = ChunkSeq::new[u64]();
+    for i in 0..candidate.len() {
+        let lit = at(in candidate, i);
+        if lit < FIRST_LITERAL || contains(in assigned, lit) {
+            return false;
+        }
+        let assumption = negate(lit);
+        if !contains(in assigned, assumption) {
+            assigned.push(assumption);
+        }
+    }
+    for i in 0..refs.len() {
+        let index = at(in refs, i);
+        let mut unit: u64 = 0;
+        for j in at(in db.offsets, index)..at(in db.offsets, wrapping_add(index, 1)) {
+            let lit = at(in db.literals, j);
+            if contains(in assigned, lit) {
+                return false;
+            }
+            if !contains(in assigned, negate(lit)) {
+                if unit != 0 && unit != lit {
+                    return false;
+                }
+                unit = lit;
+            }
+        }
+        if unit == 0 {
+            return false;
+        }
+        assigned.push(unit);
+    }
+    true
+}
 
 // Each event has a clause range (for DELETE, this contains clause IDs), a
 // RUP-hint range, and a RAT-target range. RAT hint ranges are indexed by
@@ -295,6 +357,23 @@ pub fn check(
             let hints = slice(in records.rup_hints, rup_start, rup_end);
             if !add_rup(inout replay, id, in clause, in hints) {
                 return false;
+            }
+        } else if kind == RUP_OR_PURE_RAT {
+            if clause.len() == 0 || pivot != at(in clause, 0) || target_start != target_end {
+                return false;
+            }
+            let hints = slice(in records.rup_hints, rup_start, rup_end);
+            if !add_rup(inout replay, id, in clause, in hints) {
+                if !unit_prefix(in replay, in clause, in hints) {
+                    return false;
+                }
+                let targets = ChunkSeq::new[u64]();
+                let mut offsets = ChunkSeq::new[u64]();
+                offsets.push(0);
+                let empty = ChunkSeq::new[u64]();
+                if !add_rat(inout replay, id, in clause, pivot, in targets, in offsets, in empty) {
+                    return false;
+                }
             }
         } else if kind == RAT {
             if rup_start != rup_end {
