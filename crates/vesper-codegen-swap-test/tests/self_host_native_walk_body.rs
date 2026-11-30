@@ -2818,7 +2818,9 @@ const MIN_LOCAL_FIELD_BODIES: u64 = 32;
 /// assigned to a field. `Wide` is too wide to split. A loop keeps each
 /// callee a call. `Holder` is a drop slot that owns a sequence: assigning
 /// it frees what it held first (`seq_drop_overwrite`), as does `s = ...`
-/// for a sequence slot.
+/// for a sequence slot. `set_items` replaces an owning field through an
+/// `inout` parameter, which the walk frees first (`drop_replaced`): the plan
+/// leaves it to the walk.
 const WHOLE_WRITES_SOURCE: &str = "
 copy struct Pair {
     lo: u64,
@@ -2930,10 +2932,24 @@ fn rebuilt(n: u64) -> u64 {
     h = make_holder(wrapping_add(n, 1));
     h.n
 }
+fn set_items(inout h: Holder, n: u64) {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        set_items(inout h, wrapping_sub(n, 1000));
+        return;
+    }
+    let items = fresh(n);
+    h.items = items;
+}
+fn owning_field(n: u64) -> u64 {
+    let mut h = make_holder(n);
+    set_items(inout h, wrapping_add(n, 1));
+    h.n
+}
 fn main() -> i64 {
     wrapping_i64(
         whole_call(7) ^ whole_built(9) ^ param_caller(11) ^ field_calls(13) ^ replaced(15)
-            ^ rebuilt(17)
+            ^ rebuilt(17) ^ owning_field(19)
     )
 }
 ";
