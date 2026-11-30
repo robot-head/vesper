@@ -6639,6 +6639,143 @@ fn vesper_split_element_bind_matches() {
     });
 }
 
+/// A destructuring `let` of names that are drop slots: each slot frees what
+/// it held, then holds its new value (`seq_drop_rebind`, `seq_drop_bound`).
+const DESTRUCTURE_DROP_SLOTS: &str = "
+struct Head {
+    names: ChunkSeq[u8],
+    n: u64
+}
+struct Dec {
+    seen: u64,
+    pending: bool
+}
+fn parse(n: u64) -> Result[Head, u64] {
+    if n > 100 {
+        return Result::Err(n);
+    }
+    let mut names = ChunkSeq::new[u8]();
+    for i in 0..n {
+        names.push(wrapping_u8(i));
+    }
+    Result::Ok(Head { names: names, n: n })
+}
+fn step(inout d: Dec, n: u64) -> u64 {
+    let parsed = parse(n);
+    match parsed {
+        Result::Ok(head) => {
+            d.seen = head.n;
+            d.pending = true;
+            1
+        },
+        Result::Err(e) => e,
+    }
+}
+fn halves(n: u64) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut a = ChunkSeq::new[u64]();
+    let mut b = ChunkSeq::new[u64]();
+    for i in 0..n {
+        a.push(i);
+        b.push(wrapping_mul(i, 2));
+    }
+    (a, b)
+}
+fn total(n: u64) -> u64 {
+    let (a, b) = halves(n);
+    wrapping_add(a.len(), b.len())
+}
+fn peek(in r: Result[Head, u64]) -> u64 {
+    match r {
+        Result::Ok(head) => head.n,
+        Result::Err(e) => e,
+    }
+}
+fn main() -> u64 {
+    let mut d = Dec { seen: 0, pending: false };
+    let r = wrapping_add(step(inout d, 3), step(inout d, 200));
+    let kept = parse(5);
+    let p = wrapping_add(peek(in kept), peek(in kept));
+    wrapping_add(wrapping_add(total(4), total(9)), wrapping_add(wrapping_add(r, p), d.seen))
+}
+";
+
+/// Destructuring binds of drop slots emitted from Vesper.
+const MIN_DESTRUCTURE_DROP_SLOTS_EMITTED: u64 = 8;
+
+#[test]
+fn vesper_destructure_drop_slots_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DESTRUCTURE_DROP_SLOTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("destructure_drop_slots", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "destructure_drop_slots: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_DESTRUCTURE_DROP_SLOTS_EMITTED,
+            "only {emitted} destructuring drop slot functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// An early `return` in a `match` arm whose value is a struct: the `return`
+/// is typed as the struct the arm stands for (`aggregate_hook`'s
+/// `None => return DECLINED` over a lent handle).
+const EXIT_TYPED_PRODUCT: &str = "
+copy struct Rec {
+    a: u64,
+    b: u64
+}
+fn first_sum(in xs: ChunkSeq[Rec]) -> u64 {
+    let r = match xs.try_get(0) {
+        Option::Some(r) => r,
+        Option::None => return 7,
+    };
+    wrapping_add(r.a, r.b)
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[Rec] = ChunkSeq::new[Rec]();
+    let empty = first_sum(in xs);
+    xs.push(Rec { a: 3, b: 4 });
+    wrapping_add(empty, first_sum(in xs))
+}
+";
+
+/// Early returns typed as structs emitted from Vesper.
+const MIN_EXIT_TYPED_PRODUCT_EMITTED: u64 = 6;
+
+#[test]
+fn vesper_exit_typed_as_struct_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(EXIT_TYPED_PRODUCT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("exit_typed_product", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "exit_typed_product: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_EXIT_TYPED_PRODUCT_EMITTED,
+            "only {emitted} struct-typed early return functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Fail::raise` whose `Never` result stands in a struct-typed `if`
 /// (#2962, prism's `decoder_core_new`): one branch raises, the other
 /// builds the struct, which holds sequences and is returned through the
@@ -9443,6 +9580,121 @@ fn vesper_fused_reads_around_handler_match() {
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
         let total = both("fused_reads_around_handler", &checked.world, true);
         eprintln!("fused_reads_around_handler: {}", total.summary());
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A narrow field projected out of a call's struct result (lint `act_path`,
+/// #3985): the walk coerces it once more where it is used, so the Vesper
+/// plan does too, with 0 CLIF/object/run differences.
+const NARROW_CALL_PROJECT: &str = "
+struct Row {
+    kind: u8,
+    a: u32,
+    b: u32,
+}
+fn row_at(i: u64) -> Row {
+    Row { kind: 1, a: 7, b: 9 }
+}
+fn row_path(first: u64, k: u32) -> u32 {
+    row_at(wrapping_add(first, widen_u64(k))).b
+}
+fn main() -> i64 {
+    widen_i64(row_path(3, 4))
+}
+";
+
+#[test]
+fn vesper_narrow_call_result_projections_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(NARROW_CALL_PROJECT);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the narrow call projection program does not build: {e}");
+        }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("narrow_call_project", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "narrow_call_project: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "row_path"),
+                "row_path should come from Vesper: {list:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `Isa::supported` of every profile (resonance `ramp_tick`, #3985): the
+/// body hook plans the operation as the module's answer, with 0
+/// CLIF/object/run differences.
+const ISA_SUPPORTED_PROFILES: &str = "
+fn pick(lanes: u64) -> u64 {
+    if lanes == 8 {
+        if Isa::supported[Avx2]() {
+            return 80;
+        }
+    }
+    if Isa::supported[Baseline128]() {
+        return 40;
+    }
+    if Isa::supported[Avx512]() {
+        return 50;
+    }
+    if Isa::supported[Sve2]() {
+        return 60;
+    }
+    if Isa::supported[Rvv1]() {
+        return 70;
+    }
+    0
+}
+fn main() -> u64 {
+    wrapping_add(pick(8), pick(4))
+}
+";
+
+#[test]
+fn vesper_isa_supported_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ISA_SUPPORTED_PROFILES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the Isa::supported program does not build: {e}");
+        }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("isa_supported", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "isa_supported: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "pick"),
+                "pick should come from Vesper: {list:?}"
+            );
+        }
         assert!(total.is_clean(), "{}", total.summary());
     });
 }

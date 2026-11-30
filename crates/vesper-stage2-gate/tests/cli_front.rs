@@ -110,6 +110,9 @@ fn commands(path: &str) -> Vec<Vec<String>> {
         s(&["emit", path, "--emit", "cst"]),
         s(&["emit", path, "--emit", "hir"]),
         s(&["emit", path, "--emit", "hir", "--no-ast-opt"]),
+        s(&["emit", path, "--emit", "ir"]),
+        s(&["emit", path, "--emit", "ir", "--no-ast-opt"]),
+        s(&["emit", path, "--emit", "ir", "--no-opt"]),
         s(&["emit", path, "--emit", "interface"]),
         s(&[
             "emit",
