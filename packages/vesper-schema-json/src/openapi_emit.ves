@@ -20,6 +20,9 @@ const SINGLE_MEMBER_OBJECT_TOKENS: u64 = 3;
 const TYPE_KEY: Str = "type";
 const MINIMUM_KEY: Str = "minimum";
 const MAXIMUM_KEY: Str = "maximum";
+const EXCLUSIVE_MINIMUM_KEY: Str = "exclusiveMinimum";
+const EXCLUSIVE_MAXIMUM_KEY: Str = "exclusiveMaximum";
+const MULTIPLE_OF_KEY: Str = "multipleOf";
 const FORMAT_KEY: Str = "format";
 const BOOLEAN_TYPE: Str = "boolean";
 const INTEGER_TYPE: Str = "integer";
@@ -37,6 +40,7 @@ copy struct IntegerSchema {
     width: IntegerWidth,
     minimum: Option[i64],
     maximum: Option[i64],
+    multiple_of: Option[i64],
 }
 
 copy enum ScalarParameter {
@@ -53,11 +57,26 @@ fn integer_bound(in doc: Doc, in source: Slice[u8], index: u64) -> Option[i64] {
     }
 }
 
+fn tighter_minimum(current: Option[i64], candidate: i64) -> Option[i64] {
+    match current {
+        Option::Some(value) if value >= candidate => current,
+        _ => Option::Some(candidate),
+    }
+}
+
+fn tighter_maximum(current: Option[i64], candidate: i64) -> Option[i64] {
+    match current {
+        Option::Some(value) if value <= candidate => current,
+        _ => Option::Some(candidate),
+    }
+}
+
 fn integer_schema(in doc: Doc, in source: Slice[u8]) -> Option[IntegerSchema] {
     let mut schema = IntegerSchema {
         width: IntegerWidth::Signed64,
         minimum: Option::None,
         maximum: Option::None,
+        multiple_of: Option::None,
     };
     let mut member: u64 = 1;
     while member < tok(in doc.tokens, ROOT).next {
@@ -66,17 +85,7 @@ fn integer_schema(in doc: Doc, in source: Slice[u8]) -> Option[IntegerSchema] {
             Option::None => return Option::None,
         };
         let value = wrapping_add(member, 1);
-        if key.as_slice().eq(in MINIMUM_KEY.as_bytes()) {
-            schema.minimum = integer_bound(in doc, in source, value);
-            if schema.minimum == Option::None {
-                return Option::None;
-            }
-        } else if key.as_slice().eq(in MAXIMUM_KEY.as_bytes()) {
-            schema.maximum = integer_bound(in doc, in source, value);
-            if schema.maximum == Option::None {
-                return Option::None;
-            }
-        } else if key.as_slice().eq(in FORMAT_KEY.as_bytes()) {
+        if key.as_slice().eq(in FORMAT_KEY.as_bytes()) {
             let format = match decoded_string(in doc, in source, value) {
                 Option::Some(value) => value,
                 Option::None => return Option::None,
@@ -87,19 +96,37 @@ fn integer_schema(in doc: Doc, in source: Slice[u8]) -> Option[IntegerSchema] {
                 return Option::None;
             }
         } else if !key.as_slice().eq(in TYPE_KEY.as_bytes()) {
-            return Option::None;
+            let bound = match integer_bound(in doc, in source, value) {
+                Option::Some(number) => number,
+                Option::None => return Option::None,
+            };
+            if key.as_slice().eq(in MINIMUM_KEY.as_bytes()) {
+                schema.minimum = tighter_minimum(schema.minimum, bound);
+            } else if key.as_slice().eq(in MAXIMUM_KEY.as_bytes()) {
+                schema.maximum = tighter_maximum(schema.maximum, bound);
+            } else if key.as_slice().eq(in EXCLUSIVE_MINIMUM_KEY.as_bytes()) {
+                let minimum = wrapping_add(bound, 1);
+                if minimum <= bound {
+                    return Option::None;
+                }
+                schema.minimum = tighter_minimum(schema.minimum, minimum);
+            } else if key.as_slice().eq(in EXCLUSIVE_MAXIMUM_KEY.as_bytes()) {
+                let maximum = wrapping_sub(bound, 1);
+                if maximum >= bound {
+                    return Option::None;
+                }
+                schema.maximum = tighter_maximum(schema.maximum, maximum);
+            } else if key.as_slice().eq(in MULTIPLE_OF_KEY.as_bytes()) && bound > 0 {
+                schema.multiple_of = Option::Some(bound);
+            } else {
+                return Option::None;
+            }
         }
         member = tok(in doc.tokens, value).next;
     }
     if schema.width == IntegerWidth::Signed32 {
-        schema.minimum = match schema.minimum {
-            Option::Some(value) if value > INT32_MIN => Option::Some(value),
-            _ => Option::Some(INT32_MIN),
-        };
-        schema.maximum = match schema.maximum {
-            Option::Some(value) if value < INT32_MAX => Option::Some(value),
-            _ => Option::Some(INT32_MAX),
-        };
+        schema.minimum = tighter_minimum(schema.minimum, INT32_MIN);
+        schema.maximum = tighter_maximum(schema.maximum, INT32_MAX);
     }
     match (schema.minimum, schema.maximum) {
         (Option::Some(minimum), Option::Some(maximum)) if minimum > maximum => Option::None,
@@ -453,7 +480,9 @@ fn emit_parameter_decoder(
 fn append_parameter_result(inout output: ChunkSeq[u8], scalar: ScalarParameter, required: bool) {
     match scalar {
         ScalarParameter::Integer(schema) =>
-            if schema.minimum != Option::None || schema.maximum != Option::None
+            if schema.minimum != Option::None
+                || schema.maximum != Option::None
+                || schema.multiple_of != Option::None
         {
             append_checked_integer_result(inout output, schema, required);
             return;
@@ -486,6 +515,14 @@ fn append_checked_integer_result(
     );
     append_bound(inout output, in "<", schema.minimum);
     append_bound(inout output, in ">", schema.maximum);
+    match schema.multiple_of {
+        Option::Some(divisor) => {
+            output.extend(in "if value % ".as_bytes());
+            put_decimal(inout output, wrapping_u64(divisor));
+            output.extend(in " != 0 { return Option::None; } ".as_bytes());
+        },
+        Option::None => (),
+    }
     if !required {
         output.extend(in "Option::Some(".as_bytes());
     }
@@ -748,7 +785,7 @@ test {
             };
             let unsupported = json {
                 "type": "integer",
-                "exclusiveMaximum": 12
+                "multipleOf": 0
             };
             let bounded = document_bytes(in bounded);
             let width = document_bytes(in width);
@@ -771,6 +808,7 @@ test {
                     width: IntegerWidth::Signed32,
                     minimum: Option::Some(-3),
                     maximum: Option::Some(12),
+                    multiple_of: Option::None,
                 }))
                 && width
                     == Option::Some(
@@ -778,6 +816,7 @@ test {
                             width: IntegerWidth::Signed32,
                             minimum: Option::Some(INT32_MIN),
                             maximum: Option::Some(INT32_MAX),
+                            multiple_of: Option::None,
                         })
                     )
                 && parameter_type(
@@ -790,6 +829,61 @@ test {
                 && parameter_type(
                     in unsupported.as_slice(),
                     SourceRange { start: 0, end: unsupported.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_integer_schema_intersects_exclusive_bounds_and_preserves_multiple() -> bool {
+        handle Fail[Error] in {
+            let schema = json {
+                "type": "integer",
+                "exclusiveMinimum": -3,
+                "minimum": -10,
+                "maximum": 20,
+                "exclusiveMaximum": 13,
+                "multipleOf": 2
+            };
+            let overflow = json {
+                "type": "integer",
+                "exclusiveMinimum": 9223372036854775807
+            };
+            let underflow = json {
+                "type": "integer",
+                "exclusiveMaximum": -9223372036854775808
+            };
+            let schema = document_bytes(in schema);
+            let overflow = document_bytes(in overflow);
+            let underflow = document_bytes(in underflow);
+            parameter_type(
+                in schema.as_slice(),
+                SourceRange { start: 0, end: schema.len() },
+                budget(),
+                true
+            )
+                == Option::Some(
+                    ScalarParameter::Integer(IntegerSchema {
+                        width: IntegerWidth::Signed64,
+                        minimum: Option::Some(-2),
+                        maximum: Option::Some(12),
+                        multiple_of: Option::Some(2),
+                    })
+                )
+                && parameter_type(
+                    in overflow.as_slice(),
+                    SourceRange { start: 0, end: overflow.len() },
+                    budget(),
+                    true
+                )
+                    == Option::None
+                && parameter_type(
+                    in underflow.as_slice(),
+                    SourceRange { start: 0, end: underflow.len() },
                     budget(),
                     true
                 )
