@@ -35,7 +35,7 @@ pub const WRAPPING_ADD: Str = "wrapping_add";
 pub const WRAPPING_SUB: Str = "wrapping_sub";
 const PRE: Str = "requires";
 const POST: Str = "ensures";
-const RESULT_NAME: Str = "result";
+pub const RESULT_NAME: Str = "result";
 const EFFECT_ROW: Str = "eff";
 const FAIL_EFFECT: Str = "Fail";
 const OVERFLOW_TYPE: Str = "ArithOverflow";
@@ -83,8 +83,13 @@ pub fn after_word_type(in tokens: @vesper/front::Tokens, in src: Slice[u8], prev
     let mut i = previous;
     if tokens.kind.try_get(i) == Option::Some(k_r_bracket()) {
         let mut depth: u64 = 1;
+        let last = i;
         while depth != 0 {
-            i = preceding(in tokens, i);
+            let before = preceding(in tokens, i);
+            if before >= i {
+                return false;
+            }
+            i = before;
             let k = tokens.kind.try_get(i).unwrap_or(k_eof());
             if k == k_eof() || k == k_l_brace() || k == k_r_brace() {
                 return false;
@@ -96,20 +101,36 @@ pub fn after_word_type(in tokens: @vesper/front::Tokens, in src: Slice[u8], prev
                 depth = wrapping_add(depth, 1);
             }
         }
-        i = preceding(in tokens, i);
-        if i >= tokens.kind.len()
-            || !src[w32(in tokens.start, i)..token_end(in tokens, i)].eq(in EFFECT_ROW.as_bytes())
-        {
+        let name = preceding(in tokens, i);
+        if name >= i {
             return false;
         }
-        i = preceding(in tokens, i);
+        if src[w32(in tokens.start, name)..token_end(in tokens, name)]
+            .eq(in EFFECT_ROW.as_bytes())
+        {
+            i = preceding(in tokens, name);
+        } else {
+            i = last;
+        }
     }
-    if i >= tokens.kind.len()
-        || word_width(in src[w32(in tokens.start, i)..token_end(in tokens, i)]) == 0
-    {
-        return false;
+    if tokens.kind.try_get(i) == Option::Some(k_r_bracket()) {
+        let value = preceding(in tokens, i);
+        let bracket = preceding(in tokens, value);
+        let ty = preceding(in tokens, bracket);
+        return ty < bracket
+            && bracket < value
+            && value < i
+            && word_width(in src[w32(in tokens.start, value)..token_end(in tokens, value)]) != 0
+            && tokens.kind.try_get(bracket) == Option::Some(k_l_bracket())
+            && src[w32(in tokens.start, ty)..token_end(in tokens, ty)]
+                .eq(in self::word_option::OPTION.as_bytes())
+            && tokens.kind.try_get(preceding(in tokens, ty))
+                == Option::Some(@vesper/front::kinds::k_arrow());
     }
-    tokens.kind.try_get(preceding(in tokens, i)) == Option::Some(@vesper/front::kinds::k_arrow())
+    i < tokens.kind.len()
+        && word_width(in src[w32(in tokens.start, i)..token_end(in tokens, i)]) != 0
+        && tokens.kind.try_get(preceding(in tokens, i))
+            == Option::Some(@vesper/front::kinds::k_arrow())
 }
 pub fn signature_width(in p: Parser, in src: Slice[u8]) -> u64 {
     let mut colon = false;
@@ -152,13 +173,15 @@ pub fn take_type(inout p: Parser, in src: Slice[u8], width: u64) -> bool {
     advance(inout p);
     true
 }
-struct WordGraph {
+pub struct WordGraph {
     memory: self::word_memory::Memory,
     bounds: ChunkSeq[Goal],
     g: Builder,
     width: u64,
     falsity: u64,
     result_bits: ChunkSeq[u64],
+    payload_name: Option[u32],
+    bound_guard: u64,
     allow_result: bool
 }
 fn expression(
@@ -189,7 +212,11 @@ fn expression(
                 break;
             }
         }
-        if w.allow_result && take_word(inout p, in src, in RESULT_NAME) {
+        if w.payload_name == Option::Some(sym) {
+            advance(inout p);
+            a.extend(in w.result_bits.as_slice());
+            a.truncate(w.width);
+        } else if w.allow_result && !p.option_result && take_word(inout p, in src, in RESULT_NAME) {
             a.extend(in w.result_bits.as_slice());
         } else if index < p.params.len() {
             advance(inout p);
@@ -227,7 +254,7 @@ fn expression(
                         failure: REFUTED,
                         wire: bound,
                         unconditional_wire: bound,
-                        activation: opposite(w.falsity),
+                        activation: w.bound_guard,
                         start: start,
                         end: p.last_end
                     });
@@ -342,11 +369,20 @@ fn expression(
     }
     Option::Some(a)
 }
-fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[u64] {
+fn view_suffix(inout p: Parser, in src: Slice[u8]) -> bool {
+    !take(inout p, @vesper/front::kinds::k_dot())
+        || (take_word(inout p, in src, in self::slice_word::VIEW)
+            && take(inout p, k_l_paren())
+            && take(inout p, k_r_paren()))
+}
+pub fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[u64] {
     let a = match expression(inout p, in src, inout w, 0, 0) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    if !view_suffix(inout p, in src) {
+        return Option::None;
+    }
     let k = kind(in p);
     let eq = k == k_eq_eq() || k == k_ne();
     if !eq && k != k_lt() && k != k_gt() && k != k_le() && k != k_ge() {
@@ -357,6 +393,9 @@ fn comparison(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
+    if !view_suffix(inout p, in src) {
+        return Option::None;
+    }
     let wire = if k == k_gt() || k == k_le() {
         predicate(inout w.g, in b, in a, true)
     } else {
@@ -421,6 +460,8 @@ pub fn verify(
         width: width,
         falsity: falsity,
         result_bits: ChunkSeq::new[u64](),
+        payload_name: Option::None,
+        bound_guard: opposite(falsity),
         allow_result: false
     };
     let mut after_body = p.pos;
@@ -463,7 +504,19 @@ pub fn verify(
         let signature_end = p.last_end;
         let clause_byte = w32(in p.tokens.start, p.pos);
         while kind(in p) != k_l_brace() && kind(in p) != k_eof() {
-            advance(inout p);
+            if take(inout p, @vesper/front::kinds::k_match()) {
+                if !take_word(inout p, in src, in RESULT_NAME) || !take(inout p, k_l_brace()) {
+                    return (name, invalid);
+                }
+                while kind(in p) != k_r_brace() && kind(in p) != k_eof() {
+                    advance(inout p);
+                }
+                if !take(inout p, k_r_brace()) {
+                    return (name, invalid);
+                }
+            } else {
+                advance(inout p);
+            }
         }
         let body_byte = w32(in p.tokens.start, p.pos);
         if !take(inout p, k_l_brace()) {
@@ -540,6 +593,7 @@ pub fn verify(
                 Option::None => return (name, invalid),
             };
             w.falsity = falsity;
+            w.bound_guard = opposite(falsity);
             w.memory = self::word_memory::empty(first_read, opposite(falsity));
         }
         end_byte = p.last_end;
@@ -564,6 +618,7 @@ pub fn verify(
             function_start,
             overflow_effect,
             bounds_effect,
+            p.option_result,
             inout w.memory,
             in p.sequence_params,
             sink mutable_bindings,
@@ -611,7 +666,15 @@ pub fn verify(
                 },
                 Option::None => {},
             }
-            let wire = match comparison(inout p, in src, inout w) {
+            let formula = if p.option_result
+                && post
+                && kind(in p) == @vesper/front::kinds::k_match()
+            {
+                self::word_option::postcondition(inout p, in src, inout w)
+            } else {
+                comparison(inout p, in src, inout w)
+            };
+            let wire = match formula {
                 Option::Some(v) => v,
                 Option::None => return (name, invalid),
             };
@@ -657,7 +720,11 @@ pub fn verify(
         return (name, unlocated(UNKNOWN));
     }
     for bound in w.bounds {
-        let bad = match conjunction(inout w.g, returns, opposite(bound.wire)) {
+        let active = match conjunction(inout w.g, returns, bound.activation) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+        let bad = match conjunction(inout w.g, active, opposite(bound.wire)) {
             Option::Some(v) => v,
             Option::None => return (name, invalid),
         };
@@ -665,7 +732,7 @@ pub fn verify(
             failure: REFUTED,
             wire: opposite(bad),
             unconditional_wire: bound.wire,
-            activation: returns,
+            activation: active,
             start: bound.start,
             end: bound.end
         });

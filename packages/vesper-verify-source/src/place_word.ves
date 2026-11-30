@@ -40,6 +40,7 @@ const BRANCH_WORDS: u64 = 3;
 const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 struct State {
+    result_width: u64,
     first_head: u64,
     bounds_effect: bool,
     slice_roots: ChunkSeq[u64],
@@ -105,6 +106,7 @@ pub fn result_word(
     base: u64,
     overflow_effect: bool,
     bounds_effect: bool,
+    optional: bool,
     inout memory: self::word_memory::Memory,
     in slices: ChunkSeq[bool],
     sink mutable_bindings: ChunkSeq[u64],
@@ -155,6 +157,11 @@ pub fn result_word(
     let mut writable = ChunkSeq::new[bool]();
     writable.resize(arity, false);
     let mut state = State {
+        result_width: if optional {
+            wrapping_add(width, 1)
+        } else {
+            width
+        },
         first_head: wrapping_mul(width, arity),
         bounds_effect: bounds_effect,
         slice_roots: slice_roots,
@@ -271,6 +278,7 @@ fn loop_step(
         // Backedges have no normal return. Their arbitrary result is
         // masked by the disjunction of all actual return paths.
         current.truncate(state.width);
+        current.resize(state.result_width, state.falsity);
         return Option::Some(LoopStep::Backedge(current));
     }
     state.entered = true;
@@ -334,7 +342,7 @@ fn return_value(
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    if value.len() == state.width {
+    if value.len() == state.result_width {
         Option::Some(value)
     } else {
         Option::None
@@ -423,6 +431,34 @@ fn path(
         let at = inst.a;
         let first = wrapping_add(at, 1);
         let mut bits = ChunkSeq::new[u64]();
+        if inst.op == Op::Data && state.result_width != state.width {
+            let present = match self::word_option::constructor(in l, inst, state.width) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if present {
+                let payload = l.program.op(wrapping_add(at, self::word_option::VALUE_OFFSET));
+                bits = match ssa(in state.keys, in state.words, payload) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                if bits.len() != state.width {
+                    return Option::None;
+                }
+            } else {
+                bits.resize(state.width, state.falsity);
+            }
+            bits.push(
+                if present {
+                    opposite(state.falsity)
+                } else {
+                    state.falsity
+                }
+            );
+            state.keys.push(widen_u64(inst.dest));
+            state.words.push(sink bits);
+            continue;
+        }
         if inst.op == Op::Unit && inst.n == 0 {
             state.keys.push(widen_u64(inst.dest));
             state.words.push(sink bits);
@@ -827,7 +863,7 @@ fn path(
         }
     }
     let mut result = ChunkSeq::new[u64]();
-    for i in 0.. state.width {
+    for i in 0.. state.result_width {
         if yes.try_get(i) == no.try_get(i) {
             match yes.try_get(i) {
                 Option::Some(v) => result.push(v),
