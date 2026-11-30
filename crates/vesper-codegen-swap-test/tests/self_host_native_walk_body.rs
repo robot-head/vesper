@@ -9181,7 +9181,63 @@ fn vesper_narrow_call_result_projections_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
-        assert!(emitted >= 2, "row_path should come from Vesper (got {emitted})");
+        assert!(
+            emitted >= 2,
+            "row_path should come from Vesper (got {emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `Isa::supported` of every profile (resonance `ramp_tick`, #3985): the
+/// body hook plans the operation as the module's answer, with 0
+/// CLIF/object/run differences.
+const ISA_SUPPORTED_PROFILES: &str = "
+fn pick(lanes: u64) -> u64 {
+    if lanes == 8 {
+        if Isa::supported[Avx2]() {
+            return 80;
+        }
+    }
+    if Isa::supported[Baseline128]() {
+        return 40;
+    }
+    if Isa::supported[Avx512]() {
+        return 50;
+    }
+    if Isa::supported[Sve2]() {
+        return 60;
+    }
+    if Isa::supported[Rvv1]() {
+        return 70;
+    }
+    0
+}
+fn main() -> u64 {
+    wrapping_add(pick(8), pick(4))
+}
+";
+
+#[test]
+fn vesper_isa_supported_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ISA_SUPPORTED_PROFILES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the Isa::supported program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("isa_supported", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "isa_supported: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(emitted >= 2, "pick should come from Vesper (got {emitted})");
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
