@@ -6,7 +6,7 @@ use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32};
 use @vesper/front::kinds::{
     k_eof, k_l_brace, k_r_brace, k_r_paren, k_l_paren, k_lower, k_int, k_plus, k_minus, k_lt, k_le,
-    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon
+    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon, k_dot, k_l_bracket, k_r_bracket
 };
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID};
 use @vesper/sundance::difference::{Edge, copy_edge};
@@ -18,6 +18,20 @@ const MAX_CONSTRAINTS: u64 = 256;
 // Bound decimal conversion before allocating a mathematical integer.
 const MAX_LITERAL_DIGITS: u64 = 1234;
 pub const INT_TYPE: Str = "Int";
+const SEQ_TYPE: Str = "Seq";
+const LENGTH: Str = "len";
+
+pub fn parameter_type(inout p: Parser, in src: Slice[u8]) -> bool {
+    let sequence = take_word(inout p, in src, in SEQ_TYPE);
+    if sequence && !take(inout p, k_l_bracket()) {
+        return false;
+    }
+    if !take_word(inout p, in src, in INT_TYPE) || (sequence && !take(inout p, k_r_bracket())) {
+        return false;
+    }
+    p.sequence_params.push(sequence);
+    true
+}
 
 pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
     let mut colon = false;
@@ -28,11 +42,11 @@ pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
             return false;
         }
         if !trivia_kind(k) {
-            if colon
-                && src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)]
-                    .eq(in INT_TYPE.as_bytes())
-            {
-                return true;
+            if colon {
+                let word = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
+                if word.eq(in INT_TYPE.as_bytes()) || word.eq(in SEQ_TYPE.as_bytes()) {
+                    return true;
+                }
             }
             colon = k == k_colon();
         }
@@ -44,7 +58,7 @@ struct Affine {
     coeff: ChunkSeq[i64],
     value: Int
 }
-fn parameter(inout p: Parser) -> Option[u64] {
+fn parameter(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
     if kind(in p) != k_lower() {
         return Option::None;
     }
@@ -52,6 +66,14 @@ fn parameter(inout p: Parser) -> Option[u64] {
     for i in 0..p.params.len() {
         if p.params.try_get(i) == Option::Some(sym) {
             advance(inout p);
+            if p.sequence_params.try_get(i).unwrap_or(false)
+                && !(take(inout p, k_dot())
+                    && take_word(inout p, in src, in LENGTH)
+                    && take(inout p, k_l_paren())
+                    && take(inout p, k_r_paren()))
+            {
+                return Option::None;
+            }
             return Option::Some(i);
         }
     }
@@ -80,12 +102,12 @@ fn add(
                 return false;
             }
         } else if kind(in p) == k_lower() {
-            let x = match parameter(inout p) {
+            let x = match parameter(inout p, in src) {
                 Option::Some(v) => v,
                 Option::None => return false,
             };
             let column = if take(inout p, k_star()) {
-                let y = match parameter(inout p) {
+                let y = match parameter(inout p, in src) {
                     Option::Some(v) => v,
                     Option::None => return false,
                 };
@@ -191,6 +213,13 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         Option::None => return (String::new(), invalid),
     };
     let mut required = ChunkSeq::new[Edge]();
+    // The length image of finite integer sequences is exactly the nonnegative
+    // integers, since each such length is realized by an all-zero sequence.
+    for i in 0..p.sequence_params.len() {
+        if p.sequence_params.try_get(i).unwrap_or(false) {
+            required.push(Edge { lhs: p.params.len(), rhs: i, bound: zero() });
+        }
+    }
     let mut goals = ChunkSeq::new[Clause]();
     let mut products = ChunkSeq::new[Product]();
     loop {
