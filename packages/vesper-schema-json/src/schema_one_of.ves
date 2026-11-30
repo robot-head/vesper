@@ -1,0 +1,486 @@
+use @vesper/serde::{Doc, Kind, Limits, doc_new};
+use @vesper/serde::index::{tok};
+use self::{JsonBudget, SourceRange, decoded_string, lookup_checked, parsed};
+use self::schema_emit::{boolean_domain, identifier, nullable_boolean_type, required_property};
+use self::typed_codec::{emit_typed_codec};
+
+const ROOT: u64 = 0;
+const ONE_OF_KEY: Str = "oneOf";
+const TYPE_KEY: Str = "type";
+const OBJECT_TYPE: Str = "object";
+const PROPERTIES_KEY: Str = "properties";
+const REQUIRED_KEY: Str = "required";
+const TRUE_LITERAL: Str = "true";
+const FALSE_LITERAL: Str = "false";
+const FALSE_SUFFIX: Str = "False";
+const TRUE_SUFFIX: Str = "True";
+const LINE_FEED: u8 = 10;
+
+fn json_limits(budget: JsonBudget) -> Limits {
+    Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes
+    }
+}
+
+fn union_array(in doc: Doc, in input: Slice[u8]) -> Option[u64] {
+    let root = tok(in doc.tokens, ROOT);
+    if root.kind != Kind::Object {
+        return Option::None;
+    }
+    let mut member: u64 = 1;
+    let mut array: Option[u64] = Option::None;
+    let mut saw_type = false;
+    while member < root.next {
+        let name = match decoded_string(in doc, in input, member) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        let value = wrapping_add(member, 1);
+        if name.as_slice().eq(in ONE_OF_KEY.as_bytes()) && array == Option::None {
+            array = Option::Some(value);
+        } else if name.as_slice().eq(in TYPE_KEY.as_bytes()) && !saw_type {
+            let kind = match decoded_string(in doc, in input, value) {
+                Option::Some(text) => text,
+                Option::None => return Option::None,
+            };
+            if !kind.as_slice().eq(in OBJECT_TYPE.as_bytes()) {
+                return Option::None;
+            }
+            saw_type = true;
+        } else {
+            return Option::None;
+        }
+        member = tok(in doc.tokens, value).next;
+    }
+    let index = match array {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if tok(in doc.tokens, index).kind != Kind::Array {
+        return Option::None;
+    }
+    Option::Some(index)
+}
+
+fn branch_tag(
+    in doc: Doc,
+    in input: Slice[u8],
+    branch: u64,
+    in discriminator: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64
+) -> Option[bool] {
+    if tok(in doc.tokens, branch).kind != Kind::Object {
+        return Option::None;
+    }
+    let (checked, properties) = lookup_checked(
+        in doc,
+        in input,
+        branch,
+        in PROPERTIES_KEY.as_bytes(),
+        budget.max_work
+    );
+    let properties = match properties {
+        Option::Some(value) if checked => value,
+        _ => return Option::None,
+    };
+    let (checked, tag) = lookup_checked(
+        in doc,
+        in input,
+        properties,
+        in discriminator,
+        budget.max_work
+    );
+    let tag = match tag {
+        Option::Some(value) if checked => value,
+        _ => return Option::None,
+    };
+    let (checked, required) = lookup_checked(
+        in doc,
+        in input,
+        branch,
+        in REQUIRED_KEY.as_bytes(),
+        budget.max_work
+    );
+    if !checked
+        || required_property(in doc, in input, required, in discriminator, max_fields)
+            != Option::Some(true)
+    {
+        return Option::None;
+    }
+    let nullable = match nullable_boolean_type(in doc, in input, tag, budget) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let (allow_false, allow_true, allow_null) = match boolean_domain(
+        in doc,
+        in input,
+        tag,
+        budget
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if allow_false == allow_true || (nullable && allow_null) {
+        return Option::None;
+    }
+    Option::Some(allow_true)
+}
+
+// Read exactly one Boolean discriminator from an object before decoding the
+// selected branch. Duplicate decoded property names fail lookup.
+pub fn read_boolean_discriminator(
+    in input: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget
+) -> Option[bool] {
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, json_limits(budget))
+        || tok(in doc.tokens, ROOT).kind != Kind::Object
+    {
+        return Option::None;
+    }
+    let (checked, index) = lookup_checked(in doc, in input, ROOT, in name, budget.max_work);
+    let token = match index {
+        Option::Some(value) if checked => tok(in doc.tokens, value),
+        _ => return Option::None,
+    };
+    if token.kind != Kind::Bool {
+        return Option::None;
+    }
+    let text = input[token.start..token.end];
+    if text.eq(in TRUE_LITERAL.as_bytes()) {
+        Option::Some(true)
+    } else if text.eq(in FALSE_LITERAL.as_bytes()) {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+fn branch_codec(
+    in doc: Doc,
+    in source: Slice[u8],
+    index: u64,
+    in name: Slice[u8],
+    in suffix: Str,
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let token = tok(in doc.tokens, index);
+    let span = SourceRange { start: token.start, end: token.end };
+    let mut branch_name = ChunkSeq::new[u8]();
+    branch_name.extend(in name);
+    branch_name.extend(in suffix.as_bytes());
+    emit_typed_codec(
+        in source,
+        span,
+        in branch_name.as_slice(),
+        budget,
+        max_fields,
+        max_output_bytes
+    )
+}
+
+fn codec_body_start(in source: Slice[u8]) -> Option[u64] {
+    let mut after_line = false;
+    for index in 0..source.len() {
+        let line_end = source.try_get(index) == Option::Some(LINE_FEED);
+        if line_end && after_line {
+            return Option::Some(wrapping_add(index, 1));
+        }
+        after_line = line_end;
+    }
+    Option::None
+}
+
+fn choice_type(inout output: ChunkSeq[u8], in name: Slice[u8]) {
+    output.extend(in "Choice".as_bytes());
+    output.extend(in name);
+}
+
+fn choice_variant(inout output: ChunkSeq[u8], in name: Slice[u8], in suffix: Str) {
+    choice_type(inout output, in name);
+    output.extend(in suffix.as_bytes());
+}
+
+fn write_variant(inout output: ChunkSeq[u8], in name: Slice[u8], in suffix: Str) {
+    output.extend(in "    ".as_bytes());
+    choice_variant(inout output, in name, in suffix);
+    output.extend(in "(Schema".as_bytes());
+    output.extend(in name);
+    output.extend(in suffix.as_bytes());
+    output.extend(in "),\n".as_bytes());
+}
+
+fn write_decode_arm(inout output: ChunkSeq[u8], in name: Slice[u8], in suffix: Str, in tag: Str) {
+    output.extend(in "        Option::Some(".as_bytes());
+    output.extend(in tag.as_bytes());
+    output.extend(in ") => match decode_".as_bytes());
+    output.extend(in name);
+    output.extend(in suffix.as_bytes());
+    output.extend(
+        in "(in data, budget, max_fields, max_declaration_bytes) {\n            Option::Some(value) => Option::Some("
+            .as_bytes()
+    );
+    choice_type(inout output, in name);
+    output.extend(in "::".as_bytes());
+    choice_variant(inout output, in name, in suffix);
+    output.extend(
+        in "(value)),\n            Option::None => Option::None,\n        },\n".as_bytes()
+    );
+}
+
+fn write_encode_arm(inout output: ChunkSeq[u8], in name: Slice[u8], in suffix: Str) {
+    output.extend(in "        ".as_bytes());
+    choice_type(inout output, in name);
+    output.extend(in "::".as_bytes());
+    choice_variant(inout output, in name, in suffix);
+    output.extend(in "(value) => encode_".as_bytes());
+    output.extend(in name);
+    output.extend(in suffix.as_bytes());
+    output.extend(
+        in "(in value, budget, max_fields, max_declaration_bytes, max_output_bytes),\n".as_bytes()
+    );
+}
+
+fn write_union(inout output: ChunkSeq[u8], in name: Slice[u8], in discriminator: Slice[u8]) {
+    output.extend(in "\npub copy enum ".as_bytes());
+    choice_type(inout output, in name);
+    output.extend(in " {\n".as_bytes());
+    write_variant(inout output, in name, in FALSE_SUFFIX);
+    write_variant(inout output, in name, in TRUE_SUFFIX);
+    output.extend(in "}\n\npub fn decode_".as_bytes());
+    output.extend(in name);
+    output.extend(
+        in "(in data: Slice[u8], budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64) -> Option["
+            .as_bytes()
+    );
+    choice_type(inout output, in name);
+    output.extend(in "] {\n    match read_boolean_discriminator(in data, in \"".as_bytes());
+    output.extend(in discriminator);
+    output.extend(in "\".as_bytes(), budget) {\n".as_bytes());
+    write_decode_arm(inout output, in name, in FALSE_SUFFIX, in FALSE_LITERAL);
+    write_decode_arm(inout output, in name, in TRUE_SUFFIX, in TRUE_LITERAL);
+    output
+        .extend(in "        Option::None => Option::None,\n    }\n}\n\npub fn encode_".as_bytes());
+    output.extend(in name);
+    output.extend(in "(in choice: ".as_bytes());
+    choice_type(inout output, in name);
+    output.extend(
+        in ", budget: JsonBudget, max_fields: u64, max_declaration_bytes: u64, max_output_bytes: u64) -> Option[ChunkSeq[u8]] {\n    match choice {\n"
+            .as_bytes()
+    );
+    write_encode_arm(inout output, in name, in FALSE_SUFFIX);
+    write_encode_arm(inout output, in name, in TRUE_SUFFIX);
+    output.extend(in "    }\n}\n".as_bytes());
+}
+
+// Emit a closed enum and typed codecs when both record branches have required,
+// singleton Boolean discriminator domains and those domains are disjoint.
+pub fn emit_boolean_one_of_codec(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    in discriminator: Slice[u8],
+    budget: JsonBudget,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    if schema.start > schema.end
+        || schema.end > input.len()
+        || name.len() > max_output_bytes
+        || discriminator.len() > max_output_bytes
+        || !identifier(in name)
+        || !identifier(in discriminator)
+    {
+        return Option::None;
+    }
+    let source = input[schema.start..schema.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, json_limits(budget)) {
+        return Option::None;
+    }
+    let index = match union_array(in doc, in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let array = tok(in doc.tokens, index);
+    let first = wrapping_add(index, 1);
+    if first >= array.next {
+        return Option::None;
+    }
+    let second = tok(in doc.tokens, first).next;
+    if second >= array.next || tok(in doc.tokens, second).next != array.next {
+        return Option::None;
+    }
+    let first_tag = match branch_tag(
+        in doc,
+        in source,
+        first,
+        in discriminator,
+        budget,
+        max_fields
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    if branch_tag(in doc, in source, second, in discriminator, budget, max_fields)
+        != Option::Some(!first_tag)
+    {
+        return Option::None;
+    }
+    let (no, yes) = if first_tag {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let no = match branch_codec(
+        in doc,
+        in source,
+        no,
+        in name,
+        in FALSE_SUFFIX,
+        budget,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let yes = match branch_codec(
+        in doc,
+        in source,
+        yes,
+        in name,
+        in TRUE_SUFFIX,
+        budget,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let body = match codec_body_start(in no.as_slice()) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    // Both record codecs must emit the same import preamble.
+    if codec_body_start(in yes.as_slice()) != Option::Some(body)
+        || !no[0..body].eq(in yes[0..body])
+    {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/schema-json::schema_one_of::{read_boolean_discriminator};\n"
+            .as_bytes()
+    );
+    output.extend(in no.as_slice());
+    output.extend(in "\n".as_bytes());
+    output.extend(in yes[body..yes.len()]);
+    write_union(inout output, in name, in discriminator);
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
+test {
+    use @vesper/serde::Error;
+    use @vesper/serde::json::{JsonWrite, Value, json};
+
+    fn budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 2048,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 1024,
+            max_total_string_bytes: 2048,
+            max_work: 50000,
+            max_index_bytes: 32768
+        }
+    }
+
+    fn bytes(in value: Value) -> ChunkSeq[u8] eff [Fail[Error]] {
+        let mut output = ChunkSeq::new[u8]();
+        value.write_json(inout output);
+        output
+    }
+
+    fn emit_choice(in schema: Slice[u8], limit: u64) -> Option[ChunkSeq[u8]] {
+        let span = SourceRange { start: 0, end: schema.len() };
+        emit_boolean_one_of_codec(
+            in schema,
+            span,
+            in "Flag".as_bytes(),
+            in "tag".as_bytes(),
+            budget(),
+            2,
+            limit
+        )
+    }
+
+    fn test_one_of_requires_distinct_required_boolean_tags() -> bool {
+        handle Fail[Error] in {
+            let yes = json {
+                "type": "object",
+                "properties": {
+                    "tag": {
+                        "type": "boolean",
+                        "const": true
+                    }
+                },
+                "required": ["tag"]
+            };
+            let no = json {
+                "type": "object",
+                "properties": {
+                    "tag": {
+                        "type": "boolean",
+                        "enum": [false]
+                    }
+                },
+                "required": ["tag"]
+            };
+            let unrequired = json {
+                "type": "object",
+                "properties": {
+                    "tag": {
+                        "type": "boolean",
+                        "const": false
+                    }
+                }
+            };
+            let valid = bytes(
+                in json {
+                    "oneOf": [yes, no]
+                }
+            );
+            let overlap = bytes(
+                in json {
+                    "oneOf": [yes, yes]
+                }
+            );
+            let missing = bytes(
+                in json {
+                    "oneOf": [yes, unrequired]
+                }
+            );
+            emit_choice(in valid.as_slice(), 8192) != Option::None
+                && emit_choice(in valid.as_slice(), 128) == Option::None
+                && emit_choice(in overlap.as_slice(), 8192) == Option::None
+                && emit_choice(in missing.as_slice(), 8192) == Option::None
+        } with {
+            return result => result,
+            raise(_error, _continuation) => false,
+        }
+    }
+}
