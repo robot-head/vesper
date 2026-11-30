@@ -253,8 +253,14 @@ pub model Selected: Score for Point {
     type Out = u64;
     fn score(in self) -> u64 { self.n *% 2 }
 }
-pub trait Read { fn read(in self) -> u64; }
-impl Read for Point { fn read(in self) -> u64 { self.n } }
+pub trait Read {
+    fn read(in self) -> u64;
+    fn bump(inout self);
+}
+impl Read for Point {
+    fn read(in self) -> u64 { self.n }
+    fn bump(inout self) { self.n = self.n +% 1; }
+}
 "#;
         std::fs::write(package.join("src/left.ves"), module).unwrap();
         std::fs::write(package.join("src/right.ves"), module).unwrap();
@@ -266,8 +272,9 @@ impl Read for Point { fn read(in self) -> u64 { self.n } }
 
         let boxed = source.replace(
             "left_value(a) +% right_value",
-            r#"let boxed: Box[dyn rhs::Read] = Box::new[dyn self::right::Read](b);
-    if boxed.read() == 11 { left_value(a) +% right_value } else { 0 }"#,
+            r#"let mut boxed: Box[dyn rhs::Read] = Box::new[dyn self::right::Read](b);
+    boxed.bump();
+    if boxed.read() == 12 { left_value(a) +% right_value } else { 0 }"#,
         );
         std::fs::write(package.join("src/lib.ves"), boxed).unwrap();
         let error = build_compiler_package_probe(&compiler, &dir).unwrap_err();
@@ -635,8 +642,8 @@ fn main() -> u64 {
     let mut ticket = Ticket { n: 38 };
     let mut values = ChunkSeq[u64]::new();
     (inout values).push(3);
-    let sink: u64 = 0;
-    (inout ticket).bump((in values).len() +% (sink | 3));
+    let r#sink: u64 = 0;
+    (inout ticket).bump((in values).len() +% (r#sink | 3));
     (sink ticket).finish()
 }
 "#;
@@ -688,6 +695,98 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_checks_explicit_argument_modes() {
+    with_large_stack(|| {
+        let dir = fresh("argument-modes");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn read(value: u64) -> u64 { value }
+fn read_generic[T: copy](value: T) -> T { value }
+fn main() -> u64 {
+    let mut value: u64 = 42;
+    let callback: copy fn(u64) -> u64 = |x| x;
+    read(value)
+}
+"#;
+        for (label, expression) in [
+            ("direct", "read(inout value)"),
+            ("generic", "read_generic(sink value)"),
+            ("indirect", "callback(inout value)"),
+        ] {
+            let invalid = source.replace("read(value)", expression);
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(error.contains("E0308 argument mode"), "{error}");
+        }
+        for (label, expression) in [("implicit", "read(value)"), ("explicit", "read(in value)")] {
+            let valid = source.replace("read(value)", expression);
+            let component = build(&compiler, &dir, label, &valid).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42
+            );
+        }
+
+        let required = r#"
+affine struct Payload { amount: u64 }
+fn take(sink payload: Payload) -> u64 { payload.amount }
+fn increment(inout value: u64) { value = value +% 1; }
+fn take_copy(sink value: u64) -> u64 { value }
+fn main() -> u64 {
+    let mut value = 19u64;
+    increment(inout value);
+    let payload = Payload { amount: 21 };
+    take(sink payload) +% take(Payload { amount: 1 }) +% take_copy(value)
+}
+"#;
+        for (label, from, to, diagnostic) in [
+            (
+                "missing-inout",
+                "increment(inout value)",
+                "increment(value)",
+                "E0314 mutating argument needs inout",
+            ),
+            (
+                "missing-sink",
+                "take(sink payload)",
+                "take(payload)",
+                "E0314 move from a non-copy place needs sink",
+            ),
+        ] {
+            let invalid = required.replace(from, to);
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(error.contains(diagnostic), "{error}");
+        }
+        let component = build(&compiler, &dir, "required", required).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let regional_indirect = r#"
+fn main() -> u64 {
+    region r(cap = 8) {
+        let callback: copy fn(inout u64) = |inout x| { x = x +% 1; };
+        let mut value = 41u64;
+        callback(inout value);
+        value
+    }
+}
+"#;
+        let missing = regional_indirect.replace("callback(inout value)", "callback(value)");
+        let error = build(&compiler, &dir, "region-indirect-missing", &missing).unwrap_err();
+        assert!(
+            error.contains("E0314 mutating argument needs inout"),
+            "{error}"
+        );
+        let component = build(&compiler, &dir, "region-indirect", regional_indirect).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
 fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
     with_large_stack(|| {
         let dir = fresh("call-sugar");
@@ -696,19 +795,25 @@ fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
         write_probe(
             &package,
             &manifest("call-sugar"),
-            r#"use self::helpers::{when as choose, twice};
+            r#"use self::helpers::{gather, when as choose, twice};
 fn touch(inout n: u64) -> u64 { n = n +% 1; 20 }
 fn main() -> u64 {
     let mut n = 0u64;
     let omitted = choose!(false, touch(inout n),);
     let repeated = twice!(touch(inout n));
-    1 +% n +% omitted +% repeated
+    gather!(1) +% n +% omitted +% repeated
 }
 "#,
         );
         std::fs::write(
             package.join("src/helpers.ves"),
-            r#"pub sugar when : call {
+            r#"pub sugar gather : call {
+    rule (gather!($value:expr)) => {{
+        let r#out = $value;
+        r#out
+    }}
+}
+pub sugar when : call {
     rule (when!($guard:expr_syntax, $body:expr_syntax,)) => {
         if $guard { $body } else { 0 }
     }
@@ -1339,6 +1444,37 @@ fn main() -> u64 {
                 "{name}"
             );
         }
+
+        let consuming = r#"
+linear struct Token { value: u64 }
+fn main() -> u64 {
+    region r(cap = 16) {
+        let mark = r.checkpoint();
+        let token = Token { value: 42 };
+        let boxed = r.box(sink token);
+        let Token { value } = r.take(sink boxed);
+        r.commit(sink mark);
+        value
+    }
+}
+"#;
+        for (label, marker) in [
+            ("region-box-missing-sink", "sink token"),
+            ("region-take-missing-sink", "sink boxed"),
+            ("region-commit-missing-sink", "sink mark"),
+        ] {
+            let invalid = consuming.replace(marker, marker.strip_prefix("sink ").unwrap());
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(
+                error.contains("E0314 move from a non-copy place needs sink"),
+                "{error}"
+            );
+        }
+        let component = build(&compiler, &dir, "region-consume", consuming).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
@@ -1673,10 +1809,16 @@ const SOURCE: Board = {
     Board { row, low }
 };
 const ROW: [u64; 2] = {
-    let word = 0x0123_4567_89ab_cdefu64;
+    let row = ORIGINAL.row;
+    let word = row[1];
     let first = word;
-    let word = 0xfedc_ba98_7654_323bu64;
+    let word = SECOND;
     [first, word]
+};
+const SECOND: u64 = ORIGINAL.row[0];
+const ORIGINAL: Board = Board {
+    row: [0xfedc_ba98_7654_323bu64, 0x0123_4567_89ab_cdefu64],
+    low: 0
 };
 fn main() -> u64 {
     let mut local = ALIAS;
@@ -2170,7 +2312,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 }
             }
         ";
-        let copy_take = "fn main() -> i64 { region r { let b = r.box(1); r.take(b) } }";
+        let copy_take = "fn main() -> i64 { region r { let b = r.box(1); r.take(sink b) } }";
         for (name, src, expected) in [
             (
                 "region-brands",
@@ -2237,7 +2379,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 "region-affine-move",
                 "affine struct A { v: i64 }
                  fn main() -> i64 { region r {
-                     let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(b); v
+                     let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(sink b); v
                  } }",
                 "E0303: use of moved place 'b'",
             ),
@@ -2246,7 +2388,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 "linear struct T { v: i64 }
                  fn main() -> i64 { region r {
                      let b = r.box(T { v: 1 }); let m = r.checkpoint();
-                     r.rewind(m); let T { v } = r.take(b); v
+                     r.rewind(sink m); let T { v } = r.take(sink b); v
                  } }",
                 "E0795: cannot rewind while the linear region payload 'b' is live",
             ),
