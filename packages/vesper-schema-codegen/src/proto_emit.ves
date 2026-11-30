@@ -122,6 +122,147 @@ pub fn emit_scalar_codec(
     Option::Some(output)
 }
 
+// Typed record conversion for flat singular booleans and unsigned integers.
+// Other scalar types fail closed until their bit conversions are emitted.
+pub fn emit_typed_scalar_codec(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let schema = match compile_scalar_schema(in source, max_source_bytes, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    for field in schema.as_slice() {
+        match field.kind {
+            ScalarKind::Bool | ScalarKind::U32 | ScalarKind::U64 | ScalarKind::Fixed32
+            | ScalarKind::Fixed64 =>
+                (),
+            _ => return Option::None,
+        }
+    }
+    // float and double share fixed-width wire kinds but are not integers.
+    for field in message.fields.as_slice() {
+        let spelling = source[field.type_start..field.type_end];
+        if spelling.eq(in "float".as_bytes()) || spelling.eq(in "double".as_bytes()) {
+            return Option::None;
+        }
+    }
+    let declaration = match emit_with_origins(in source, max_source_bytes, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = match emit_scalar_codec(
+        in source,
+        max_source_bytes,
+        max_fields,
+        max_output_bytes
+    ) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    output.extend(in "\n".as_bytes());
+    output.extend(in declaration.source.as_slice());
+    output.extend(in "\npub fn proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in "_encode_typed(in message: Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in ", max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[ScalarValue]();\n"
+            .as_bytes()
+    );
+    for item in schema.as_slice() {
+        for field in message.fields.as_slice() {
+            if item.number != field.number {
+                continue;
+            }
+            output.extend(in "    match message.pb_".as_bytes());
+            output.extend(in source[field.name_start..field.name_end]);
+            output.extend(
+                in " {\n        Option::Some(value) => values.push(ScalarValue { number: "
+                    .as_bytes()
+            );
+            emit_decimal(inout output, field.number);
+            output.extend(in ", value: ".as_bytes());
+            match item.kind {
+                ScalarKind::Bool => output.extend(in "if value { 1 } else { 0 }".as_bytes()),
+                ScalarKind::U32 | ScalarKind::Fixed32 =>
+                    output.extend(in "widen_u64(value)".as_bytes()),
+                _ => output.extend(in "value".as_bytes()),
+            }
+            output.extend(in " }),\n        Option::None => (),\n    }\n".as_bytes());
+        }
+    }
+    output.extend(in "    proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_encode(in values.as_slice(), max_bytes, max_fields)\n}\n\npub fn proto_".as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_decode_typed(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[Proto"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in "] {\n    let values = match proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_decode(in bytes, max_bytes, max_fields) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n"
+            .as_bytes()
+    );
+    for field in message.fields.as_slice() {
+        let ty = match scalar_type(in source[field.type_start..field.type_end]) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        output.extend(in "    let mut pb_".as_bytes());
+        output.extend(in source[field.name_start..field.name_end]);
+        output.extend(in ": Option[".as_bytes());
+        output.extend(in ty.as_bytes());
+        output.extend(in "] = Option::None;\n".as_bytes());
+    }
+    output.extend(in "    for item in values.as_slice() {\n".as_bytes());
+    for item in schema.as_slice() {
+        for field in message.fields.as_slice() {
+            if item.number != field.number {
+                continue;
+            }
+            output.extend(in "        if item.number == ".as_bytes());
+            emit_decimal(inout output, item.number);
+            output.extend(in " { pb_".as_bytes());
+            output.extend(in source[field.name_start..field.name_end]);
+            output.extend(in " = Option::Some(".as_bytes());
+            match item.kind {
+                ScalarKind::Bool => output.extend(in "item.value != 0".as_bytes()),
+                ScalarKind::U32 | ScalarKind::Fixed32 =>
+                    output.extend(in "wrapping_u32(item.value)".as_bytes()),
+                _ => output.extend(in "item.value".as_bytes()),
+            }
+            output.extend(in "); }\n".as_bytes());
+        }
+    }
+    output.extend(in "    }\n    Option::Some(Proto".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(in " {\n".as_bytes());
+    for field in message.fields.as_slice() {
+        output.extend(in "        pb_".as_bytes());
+        output.extend(in source[field.name_start..field.name_end]);
+        output.extend(in ": pb_".as_bytes());
+        output.extend(in source[field.name_start..field.name_end]);
+        output.extend(in ",\n".as_bytes());
+    }
+    output.extend(in "    })\n}\n".as_bytes());
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
+}
+
 struct Position {
     offset: u64,
     line: u64,
@@ -259,6 +400,34 @@ pub fn emit_with_origins(
 }
 
 test {
+    fn test_typed_scalar_subset_and_bounds() -> bool {
+        let source = "message M { bool flag = 7; uint32 count = 1; fixed64 total = 8; }";
+        let output = match emit_typed_scalar_codec(in source.as_bytes(), 128, 3, 8192) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if output.len() == 0
+            || emit_typed_scalar_codec(in source.as_bytes(), 128, 3, 1) != Option::None
+        {
+            return false;
+        }
+        let signed = "message M { int32 n = 1; }";
+        let float = "message M { float n = 1; }";
+        let repeated = "message M { repeated bool n = 1; }";
+        emit_typed_scalar_codec(in signed.as_bytes(), 128, 1, 8192) == Option::None
+            && emit_typed_scalar_codec(in float.as_bytes(), 128, 1, 8192) == Option::None
+            && emit_typed_scalar_codec(in repeated.as_bytes(), 128, 1, 8192) == Option::None
+    }
+
+    fn test_typed_boolean_output() -> bool {
+        let source = "message M { bool flag = 1; }";
+        let expected = "use @vesper-codegen/core::proto_scalar_codec::{ScalarField, ScalarKind, ScalarValue, encode, decode};\n\nfn proto_M_schema() -> ChunkSeq[ScalarField] {\n    let mut fields = ChunkSeq::new[ScalarField]();\n    fields.push(ScalarField { number: 1, kind: ScalarKind::Bool });\n    fields\n}\n\npub fn proto_M_encode(in values: Slice[ScalarValue], max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[u8]] {\n    let fields = proto_M_schema();\n    encode(in fields.as_slice(), in values, max_bytes, max_fields)\n}\n\npub fn proto_M_decode(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[ScalarValue]] {\n    let fields = proto_M_schema();\n    decode(in fields.as_slice(), in bytes, max_bytes, max_fields)\n}\n\npub copy struct ProtoM {\n    pub pb_flag: Option[bool],\n}\n\npub fn proto_M_encode_typed(in message: ProtoM, max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[u8]] {\n    let mut values = ChunkSeq::new[ScalarValue]();\n    match message.pb_flag {\n        Option::Some(value) => values.push(ScalarValue { number: 1, value: if value { 1 } else { 0 } }),\n        Option::None => (),\n    }\n    proto_M_encode(in values.as_slice(), max_bytes, max_fields)\n}\n\npub fn proto_M_decode_typed(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[ProtoM] {\n    let values = match proto_M_decode(in bytes, max_bytes, max_fields) {\n        Option::Some(value) => value,\n        Option::None => return Option::None,\n    };\n    let mut pb_flag: Option[bool] = Option::None;\n    for item in values.as_slice() {\n        if item.number == 1 { pb_flag = Option::Some(item.value != 0); }\n    }\n    Option::Some(ProtoM {\n        pb_flag: pb_flag,\n    })\n}\n";
+        match emit_typed_scalar_codec(in source.as_bytes(), 128, 1, 8192) {
+            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
     fn test_emits_ordered_scalar_codec() -> bool {
         let source = "message M { bool flag = 7; sint32 count = 1; }";
         let expected = "use @vesper-codegen/core::proto_scalar_codec::{ScalarField, ScalarKind, ScalarValue, encode, decode};\n\nfn proto_M_schema() -> ChunkSeq[ScalarField] {\n    let mut fields = ChunkSeq::new[ScalarField]();\n    fields.push(ScalarField { number: 1, kind: ScalarKind::S32 });\n    fields.push(ScalarField { number: 7, kind: ScalarKind::Bool });\n    fields\n}\n\npub fn proto_M_encode(in values: Slice[ScalarValue], max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[u8]] {\n    let fields = proto_M_schema();\n    encode(in fields.as_slice(), in values, max_bytes, max_fields)\n}\n\npub fn proto_M_decode(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[ScalarValue]] {\n    let fields = proto_M_schema();\n    decode(in fields.as_slice(), in bytes, max_bytes, max_fields)\n}\n";
