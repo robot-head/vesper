@@ -47,6 +47,11 @@ copy enum ItemType {
     Integer,
 }
 
+copy enum ArrayOutput {
+    ArrayDecoder,
+    ArrayCodec,
+}
+
 pub copy struct IntegerBounds {
     pub minimum: i64,
     pub maximum: i64,
@@ -548,7 +553,8 @@ pub fn emit_boolean_array_codec(
         in name,
         budget,
         max_output_bytes,
-        Option::Some(ItemType::Boolean)
+        Option::Some(ItemType::Boolean),
+        ArrayOutput::ArrayCodec
     )
 }
 
@@ -566,7 +572,8 @@ pub fn emit_integer_array_codec(
         in name,
         budget,
         max_output_bytes,
-        Option::Some(ItemType::Integer)
+        Option::Some(ItemType::Integer),
+        ArrayOutput::ArrayCodec
     )
 }
 
@@ -578,7 +585,33 @@ pub fn emit_scalar_array_codec(
     budget: JsonBudget,
     max_output_bytes: u64
 ) -> Option[ChunkSeq[u8]] {
-    emit_array_codec(in input, schema, in name, budget, max_output_bytes, Option::None)
+    emit_array_codec(
+        in input,
+        schema,
+        in name,
+        budget,
+        max_output_bytes,
+        Option::None,
+        ArrayOutput::ArrayCodec
+    )
+}
+
+pub fn emit_scalar_array_decoder(
+    in input: Slice[u8],
+    schema: SourceRange,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    emit_array_codec(
+        in input,
+        schema,
+        in name,
+        budget,
+        max_output_bytes,
+        Option::None,
+        ArrayOutput::ArrayDecoder
+    )
 }
 
 fn emit_array_codec(
@@ -587,7 +620,8 @@ fn emit_array_codec(
     in name: Slice[u8],
     budget: JsonBudget,
     max_output_bytes: u64,
-    expected: Option[ItemType]
+    expected: Option[ItemType],
+    kind: ArrayOutput
 ) -> Option[ChunkSeq[u8]] {
     if schema.start > schema.end
         || schema.end > input.len()
@@ -607,18 +641,6 @@ fn emit_array_codec(
     if expected != Option::None && expected != Option::Some(actual) {
         return Option::None;
     }
-    let max_item_bytes = match item {
-        ArrayItem::Boolean => FALSE_LITERAL.len(),
-        ArrayItem::Integer(items, _) => {
-            let lower = signed_decimal_bytes(items.minimum);
-            let upper = signed_decimal_bytes(items.maximum);
-            if lower > upper { lower } else { upper }
-        },
-    };
-    let size = match array_size_bound(bounds.maximum, max_item_bytes) {
-        Option::Some(value) => value,
-        Option::None => return Option::None,
-    };
     let constrained = match item {
         ArrayItem::Integer(items, divisor) if items != full_integer_bounds() || divisor != 1 =>
             Option::Some(items),
@@ -651,14 +673,31 @@ fn emit_array_codec(
         output.extend(in "IntegerBounds, ".as_bytes());
     }
     output.extend(in decode.as_bytes());
-    output.extend(in ", ".as_bytes());
-    output.extend(in encode.as_bytes());
+    if kind == ArrayOutput::ArrayCodec {
+        output.extend(in ", ".as_bytes());
+        output.extend(in encode.as_bytes());
+    }
     output.extend(in "};\n\n".as_bytes());
-    output.extend(in "pub const JSON_SIZE_BOUND_".as_bytes());
-    output.extend(in name);
-    output.extend(in ": u64 = ".as_bytes());
-    put_decimal(inout output, size);
-    output.extend(in ";\n\nfn bounds_".as_bytes());
+    if kind == ArrayOutput::ArrayCodec {
+        let max_item_bytes = match item {
+            ArrayItem::Boolean => FALSE_LITERAL.len(),
+            ArrayItem::Integer(items, _) => {
+                let lower = signed_decimal_bytes(items.minimum);
+                let upper = signed_decimal_bytes(items.maximum);
+                if lower > upper { lower } else { upper }
+            },
+        };
+        let size = match array_size_bound(bounds.maximum, max_item_bytes) {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        output.extend(in "pub const JSON_SIZE_BOUND_".as_bytes());
+        output.extend(in name);
+        output.extend(in ": u64 = ".as_bytes());
+        put_decimal(inout output, size);
+        output.extend(in ";\n\n".as_bytes());
+    }
+    output.extend(in "fn bounds_".as_bytes());
     output.extend(in name);
     output.extend(in "() -> ArrayBounds {\n    ArrayBounds { minimum: ".as_bytes());
     put_decimal(inout output, bounds.minimum);
@@ -686,19 +725,22 @@ fn emit_array_codec(
     if constrained != Option::None {
         append_item_bounds_call(inout output, in name, divisor);
     }
-    output.extend(in ")\n}\n\npub fn encode_".as_bytes());
-    output.extend(in name);
-    output.extend(in "(in values: Slice[".as_bytes());
-    output.extend(in value_type.as_bytes());
-    output.extend(in "], max_output_bytes: u64) -> Option[ChunkSeq[u8]] {\n    ".as_bytes());
-    output.extend(in encode.as_bytes());
-    output.extend(in "(in values, bounds_".as_bytes());
-    output.extend(in name);
-    output.extend(in "()".as_bytes());
-    if constrained != Option::None {
-        append_item_bounds_call(inout output, in name, divisor);
+    output.extend(in ")\n}\n".as_bytes());
+    if kind == ArrayOutput::ArrayCodec {
+        output.extend(in "\npub fn encode_".as_bytes());
+        output.extend(in name);
+        output.extend(in "(in values: Slice[".as_bytes());
+        output.extend(in value_type.as_bytes());
+        output.extend(in "], max_output_bytes: u64) -> Option[ChunkSeq[u8]] {\n    ".as_bytes());
+        output.extend(in encode.as_bytes());
+        output.extend(in "(in values, bounds_".as_bytes());
+        output.extend(in name);
+        output.extend(in "()".as_bytes());
+        if constrained != Option::None {
+            append_item_bounds_call(inout output, in name, divisor);
+        }
+        output.extend(in ", max_output_bytes)\n}\n".as_bytes());
     }
-    output.extend(in ", max_output_bytes)\n}\n".as_bytes());
     if output.len() > max_output_bytes {
         return Option::None;
     }
