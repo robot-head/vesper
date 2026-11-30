@@ -67,6 +67,50 @@ fn word_width(in text: Slice[u8]) -> u64 {
         0
     }
 }
+fn preceding(in tokens: @vesper/front::Tokens, index: u64) -> u64 {
+    let mut i = index;
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        if !trivia_kind(tokens.kind.try_get(i).unwrap_or(k_eof())) {
+            return i;
+        }
+    }
+    tokens.kind.len()
+}
+// A loader sees contracts before it has a typed module. Recognize the end
+// of the word return type, optionally followed by a complete effect row.
+pub fn after_word_type(in tokens: @vesper/front::Tokens, in src: Slice[u8], previous: u64) -> bool {
+    let mut i = previous;
+    if tokens.kind.try_get(i) == Option::Some(k_r_bracket()) {
+        let mut depth: u64 = 1;
+        while depth != 0 {
+            i = preceding(in tokens, i);
+            let k = tokens.kind.try_get(i).unwrap_or(k_eof());
+            if k == k_eof() || k == k_l_brace() || k == k_r_brace() {
+                return false;
+            }
+            if k == k_l_bracket() {
+                depth = wrapping_sub(depth, 1);
+            }
+            if k == k_r_bracket() {
+                depth = wrapping_add(depth, 1);
+            }
+        }
+        i = preceding(in tokens, i);
+        if i >= tokens.kind.len()
+            || !src[w32(in tokens.start, i)..token_end(in tokens, i)].eq(in EFFECT_ROW.as_bytes())
+        {
+            return false;
+        }
+        i = preceding(in tokens, i);
+    }
+    if i >= tokens.kind.len()
+        || word_width(in src[w32(in tokens.start, i)..token_end(in tokens, i)]) == 0
+    {
+        return false;
+    }
+    tokens.kind.try_get(preceding(in tokens, i)) == Option::Some(@vesper/front::kinds::k_arrow())
+}
 pub fn signature_width(in p: Parser, in src: Slice[u8]) -> u64 {
     let mut colon = false;
     let mut width: u64 = 0;
@@ -350,6 +394,7 @@ pub fn verify(
             return (name, invalid);
         }
         let mut depth: u64 = 1;
+        let mut mutable_bindings = ChunkSeq::new[u64]();
         while depth != 0 {
             if kind(in p) == k_eof() {
                 return (name, invalid);
@@ -359,6 +404,13 @@ pub fn verify(
             }
             if kind(in p) == k_r_brace() {
                 depth = wrapping_sub(depth, 1);
+            }
+            if kind(in p) == @vesper/front::kinds::k_let() {
+                advance(inout p);
+                if take_word(inout p, in src, in "mut") && kind(in p) == k_lower() {
+                    mutable_bindings.push(w32(in p.tokens.start, p.pos));
+                }
+                continue;
             }
             advance(inout p);
         }
@@ -383,6 +435,7 @@ pub fn verify(
             inout w.g,
             function_start,
             overflow_effect,
+            sink mutable_bindings,
             inout goals
         ) {
             Option::Some(v) => v,

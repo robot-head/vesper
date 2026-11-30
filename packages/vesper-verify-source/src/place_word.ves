@@ -21,6 +21,9 @@ const EQUAL: Str = "==";
 const READ_WORDS: u64 = 4;
 const BIND_WORDS: u64 = 5;
 const BIND_NAME: u64 = 4;
+const BIND_START: u64 = 2;
+const ASSIGN: Str = "=";
+const WRITE_WORDS: u64 = 3;
 const BINARY_WORDS: u64 = 3;
 const LITERAL_WORDS: u64 = 3;
 const RIGHT_OPERAND: u64 = 2;
@@ -35,6 +38,8 @@ const BRANCH_WORDS: u64 = 3;
 const NO_TARGET: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 struct State {
+    mutable_bindings: ChunkSeq[u64],
+    writable: ChunkSeq[bool],
     roots: ChunkSeq[u64],
     slots: ChunkSeq[ChunkSeq[u64]],
     keys: ChunkSeq[u64],
@@ -60,7 +65,9 @@ fn ssa(
     in words: ChunkSeq[ChunkSeq[u64]],
     key: u64
 ) -> Option[ChunkSeq[u64]] {
-    for i in 0..keys.len() {
+    let mut i = keys.len();
+    while i > 0 {
+        i = wrapping_sub(i, 1);
         if keys.try_get(i) == Option::Some(key) {
             match words.try_get(i) {
                 Option::Some(v) => {
@@ -83,6 +90,7 @@ pub fn result_word(
     inout g: Builder,
     base: u64,
     overflow_effect: bool,
+    sink mutable_bindings: ChunkSeq[u64],
     inout safety: ChunkSeq[Goal]
 ) -> Option[ChunkSeq[u64]] {
     if l.program.fn_count() != 1 {
@@ -116,7 +124,11 @@ pub fn result_word(
         }
         slots.push(sink argument);
     }
+    let mut writable = ChunkSeq::new[bool]();
+    writable.resize(arity, false);
     let mut state = State {
+        mutable_bindings: mutable_bindings,
+        writable: writable,
         roots: roots,
         slots: slots,
         keys: ChunkSeq::new[u64](),
@@ -162,6 +174,7 @@ fn path(
                 && !checked
                 && !dividing
                 && inst.op != Op::Bind
+                && inst.op != Op::Write
                 && !(inst.op == Op::Read && inst.has_token == 1 && inst.tin == inst.tout))
             || g.left.len() > MAX_SOURCE_GATES
         {
@@ -170,6 +183,46 @@ fn path(
         let at = inst.a;
         let first = wrapping_add(at, 1);
         let mut bits = ChunkSeq::new[u64]();
+        if inst.op == Op::Unit && inst.n == 0 {
+            state.keys.push(widen_u64(inst.dest));
+            state.words.push(sink bits);
+            continue;
+        }
+        if inst.op == Op::Write {
+            let source = wrapping_add(at, RIGHT_OPERAND);
+            if inst.n != WRITE_WORDS
+                || l.program.tag(at) != Tag::Name
+                || l.program.tag(first) != Tag::Name
+                || l.program.tag(source) != Tag::Value
+                || !l.ctx.names.spells(wrapping_u32(l.program.op(first)), in ASSIGN.as_bytes())
+            {
+                return Option::None;
+            }
+            let root = l.program.op(at);
+            let mut writable = false;
+            for j in 0.. state.roots.len() {
+                if state.roots.try_get(j) == Option::Some(root) {
+                    writable = state.writable.try_get(j).unwrap_or(false);
+                    break;
+                }
+            }
+            if !writable {
+                return Option::None;
+            }
+            let value = match ssa(in state.keys, in state.words, l.program.op(source)) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if value.len() != state.width {
+                return Option::None;
+            }
+            state.roots.push(root);
+            state.writable.push(true);
+            state.slots.push(sink value);
+            state.keys.push(widen_u64(inst.dest));
+            state.words.push(sink bits);
+            continue;
+        }
         if inst.op == Op::Bind {
             let slot = wrapping_add(at, BIND_NAME);
             if inst.n != BIND_WORDS
@@ -190,6 +243,15 @@ fn path(
                 Option::None => return Option::None,
             };
             state.roots.push(root);
+            let start = wrapping_add(state.base, l.program.op(wrapping_add(at, BIND_START)));
+            let mut writable = false;
+            for position in state.mutable_bindings {
+                if position == start {
+                    writable = true;
+                    break;
+                }
+            }
+            state.writable.push(writable);
             state.slots.push(sink value);
             continue;
         } else if inst.op == Op::Read {
@@ -387,6 +449,7 @@ fn path(
     state.keys.truncate(registers);
     state.words.truncate(registers);
     state.roots.truncate(locals);
+    state.writable.truncate(locals);
     state.slots.truncate(locals);
     let no = match path(in l, inout state, inout g, inout safety, l.program.op(no_at), no_path) {
         Option::Some(v) => v,
