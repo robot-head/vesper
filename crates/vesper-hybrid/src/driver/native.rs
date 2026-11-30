@@ -108,7 +108,7 @@ impl Session {
             Step::EmitIr => {
                 // Return codes for `emit_ir` in `packages/vesper-driver-passes/src/lib.ves`:
                 // 2 when `self.text` holds the lowering input of
-                // `emit_ir_json` (packages/vesper-driver-passes/src/ir.ves), 1 when it holds
+                // `emit_ir_json` (packages/vesper-driver-front/src/ir.ves), 1 when it holds
                 // `ir_words::program_json_input` for
                 // `@vesper/place-ir::place_ir_json_bytes`, 0 for the Rust
                 // `serde_json` fallback (unencodable >64-bit literal types).
@@ -244,7 +244,7 @@ impl Session {
                     &policy,
                     options,
                 )?;
-                let rendered = nv::render(&report, o.input(), &self.source);
+                let rendered = nv::render(&report, o.input(), self.source());
                 let names: Vec<_> = report.verifiers.iter().map(|v| v.name()).collect();
                 let mut record = vec![];
                 let mut put = |b: &[u8]| {
