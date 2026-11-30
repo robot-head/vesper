@@ -1,6 +1,10 @@
 use self::proto_message::{parse_message};
+use self::proto_compile::{compile_scalar_schema};
+use self::proto_scalar_codec::{ScalarKind};
 
 const NEWLINE: u8 = 10;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
 
 // A generated identifier's byte range and its source identifier's byte range.
 // Lines and byte columns are one-based; field_number is zero for the message.
@@ -17,6 +21,105 @@ pub copy struct Origin {
 pub struct EmittedMessage {
     pub source: ChunkSeq[u8],
     pub origins: ChunkSeq[Origin],
+}
+
+fn emit_decimal(inout output: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut remaining = value;
+    loop {
+        digits.push(wrapping_add(ASCII_ZERO, wrapping_u8(remaining % DECIMAL_BASE)));
+        remaining = remaining / DECIMAL_BASE;
+        if remaining == 0 {
+            break;
+        }
+    }
+    let mut index = digits.len();
+    while index > 0 {
+        index = wrapping_sub(index, 1);
+        match digits.try_get(index) {
+            Option::Some(digit) => output.push(digit),
+            Option::None => (),
+        }
+    }
+}
+
+fn scalar_variant(kind: ScalarKind) -> String {
+    match kind {
+        ScalarKind::U32 => "U32",
+        ScalarKind::U64 => "U64",
+        ScalarKind::Bool => "Bool",
+        ScalarKind::Fixed32 => "Fixed32",
+        ScalarKind::Fixed64 => "Fixed64",
+        ScalarKind::I32 => "I32",
+        ScalarKind::I64 => "I64",
+        ScalarKind::S32 => "S32",
+        ScalarKind::S64 => "S64",
+        ScalarKind::SFixed32 => "SFixed32",
+        ScalarKind::SFixed64 => "SFixed64",
+    }
+}
+
+// Emit generic value-based codec entry points for one flat, singular scalar
+// message. Values use ScalarValue's documented bit representation; typed
+// records, repeated fields, strings, nested messages, and framing remain
+// separate work. The generated module depends on @vesper-codegen/core.
+pub fn emit_scalar_codec(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_fields: u64,
+    max_output_bytes: u64
+) -> Option[ChunkSeq[u8]] {
+    let schema = match compile_scalar_schema(in source, max_source_bytes, max_fields) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let message = match parse_message(in source) {
+        Option::Some(value) => value,
+        Option::None => return Option::None,
+    };
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(
+        in "use @vesper-codegen/core::proto_scalar_codec::{ScalarField, ScalarKind, ScalarValue, encode, decode};\n\nfn proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_schema() -> ChunkSeq[ScalarField] {\n    let mut fields = ChunkSeq::new[ScalarField]();\n"
+            .as_bytes()
+    );
+    for field in schema.as_slice() {
+        output.extend(in "    fields.push(ScalarField { number: ".as_bytes());
+        emit_decimal(inout output, field.number);
+        output.extend(in ", kind: ScalarKind::".as_bytes());
+        let variant = scalar_variant(field.kind);
+        output.extend(in variant.as_bytes());
+        output.extend(in " });\n".as_bytes());
+    }
+    output.extend(in "    fields\n}\n\npub fn proto_".as_bytes());
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_encode(in values: Slice[ScalarValue], max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[u8]] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_schema();\n    encode(in fields.as_slice(), in values, max_bytes, max_fields)\n}\n\npub fn proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_decode(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[ScalarValue]] {\n    let fields = proto_"
+            .as_bytes()
+    );
+    output.extend(in source[message.name_start..message.name_end]);
+    output.extend(
+        in "_schema();\n    decode(in fields.as_slice(), in bytes, max_bytes, max_fields)\n}\n"
+            .as_bytes()
+    );
+    if output.len() > max_output_bytes {
+        return Option::None;
+    }
+    Option::Some(output)
 }
 
 struct Position {
@@ -156,6 +259,23 @@ pub fn emit_with_origins(
 }
 
 test {
+    fn test_emits_ordered_scalar_codec() -> bool {
+        let source = "message M { bool flag = 7; sint32 count = 1; }";
+        let expected = "use @vesper-codegen/core::proto_scalar_codec::{ScalarField, ScalarKind, ScalarValue, encode, decode};\n\nfn proto_M_schema() -> ChunkSeq[ScalarField] {\n    let mut fields = ChunkSeq::new[ScalarField]();\n    fields.push(ScalarField { number: 1, kind: ScalarKind::S32 });\n    fields.push(ScalarField { number: 7, kind: ScalarKind::Bool });\n    fields\n}\n\npub fn proto_M_encode(in values: Slice[ScalarValue], max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[u8]] {\n    let fields = proto_M_schema();\n    encode(in fields.as_slice(), in values, max_bytes, max_fields)\n}\n\npub fn proto_M_decode(in bytes: Slice[u8], max_bytes: u64, max_fields: u64) -> Option[ChunkSeq[ScalarValue]] {\n    let fields = proto_M_schema();\n    decode(in fields.as_slice(), in bytes, max_bytes, max_fields)\n}\n";
+        let actual = match emit_scalar_codec(in source.as_bytes(), 128, 2, 2048) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !actual.as_slice().eq(in expected.as_bytes()) {
+            return false;
+        }
+        if emit_scalar_codec(in source.as_bytes(), 128, 2, 1) != Option::None {
+            return false;
+        }
+        let repeated = "message M { repeated bool flag = 1; }";
+        emit_scalar_codec(in repeated.as_bytes(), 128, 1, 2048) == Option::None
+    }
+
     fn test_origins_map_identifiers_and_source_lines() -> bool {
         let input = "message M {\n  uint32 first = 7;\n  bool match = 9;\n}";
         let result = match emit_with_origins(in input.as_bytes(), 128, 2) {
