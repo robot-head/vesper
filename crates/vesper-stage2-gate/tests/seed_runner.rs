@@ -778,12 +778,9 @@ fn main() -> u64 {
         );
         std::fs::write(
             package.join("src/helpers.ves"),
-            r#"struct Value { r#out: u64 }
-pub sugar gather : call {
+            r#"pub sugar gather : call {
     rule (gather!($value:expr)) => {{
         let r#out = $value;
-        let item = Value { r#out };
-        let Value { r#out } = item;
         r#out
     }}
 }
