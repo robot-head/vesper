@@ -121,14 +121,65 @@ fn main() -> i64 { value(10) }
     );
     let invoke = || scratch.vesper().arg(&script).output().unwrap();
     let records = || {
-        fs::read_dir(scratch.0.join("cache/cas/derivations"))
-            .unwrap()
-            .map(Result::unwrap)
-            .map(|shard| fs::read_dir(shard.path()).unwrap().count())
-            .sum::<usize>()
+        let cas = vesper_loom_cas::Store::open(scratch.0.join("cache/cas")).unwrap();
+        let report = cas.verify_all().unwrap();
+        assert!(report.is_clean());
+        report.verified_derivations
+    };
+    let headers = || {
+        let mut result = Vec::new();
+        for shard in fs::read_dir(scratch.0.join("cache/cas/objects/v1/interface/blob")).unwrap() {
+            for file in fs::read_dir(shard.unwrap().path()).unwrap() {
+                result.push(fs::read(file.unwrap().path()).unwrap());
+            }
+        }
+        result.sort();
+        result
     };
     assert_code(invoke(), 10);
-    assert_eq!(records(), 2);
+    assert_eq!(records(), 3);
+    let original = headers();
+    assert_eq!(original.len(), 1);
+    let header: serde_json::Value =
+        ciborium::from_reader(original[0].strip_prefix(b"VESI\x01").unwrap()).unwrap();
+    assert_eq!(header["package"], "@test/leaf");
+    let value = &header["functions"]["test__leaf__value"];
+    assert_eq!(value["fip"], false);
+    assert_eq!(value["effects"]["instances"], serde_json::json!([]));
+    assert_eq!(value["native"]["result"]["name"], "i64");
+
+    let libraries = || {
+        let mut ids = Vec::new();
+        for shard in fs::read_dir(scratch.0.join("cache/cas/objects/v1/artifact/blob")).unwrap() {
+            for file in fs::read_dir(shard.unwrap().path()).unwrap() {
+                let file = file.unwrap();
+                let bytes = fs::read(file.path()).unwrap();
+                if let Some(payload) = bytes.strip_prefix(b"VLIB\x01") {
+                    let (length, contents) = payload.split_at(size_of::<u64>());
+                    let len = u64::from_le_bytes(length.try_into().unwrap()) as usize;
+                    let (header, object) = contents.split_at(len);
+                    assert!(header.starts_with(b"VESI\x01"));
+                    let offset = (bytes.len() - object.len()).next_multiple_of(align_of::<u64>());
+                    object::File::parse(&bytes[offset..]).unwrap();
+                    ids.push(file.file_name());
+                }
+            }
+        }
+        ids.sort();
+        ids
+    };
+    let first_library = libraries();
+    assert_eq!(first_library.len(), 1);
+    let original_script = fs::read_to_string(&script).unwrap();
+    // Move every dependency's global base as well as changing the caller.
+    let edited = original_script
+        .replace("fn main()", "// a longer caller\nfn main()")
+        .replace("value(10)", "value(12)");
+    fs::write(&script, edited).unwrap();
+    assert_code(invoke(), 12);
+    assert_eq!(libraries(), first_library);
+    assert_eq!(records(), 5);
+    fs::write(&script, original_script).unwrap();
 
     fs::write(
         &dependency,
@@ -136,7 +187,9 @@ fn main() -> i64 { value(10) }
     )
     .unwrap();
     assert_code(invoke(), 11);
-    assert_eq!(records(), 3);
+    assert_eq!(records(), 7);
+    assert_eq!(headers(), original);
+    assert_eq!(libraries().len(), 2);
 
     fs::write(
         &dependency,
@@ -144,7 +197,67 @@ fn main() -> i64 { value(10) }
     )
     .unwrap();
     assert_code(invoke(), 12);
-    assert_eq!(records(), 5);
+    assert_eq!(records(), 10);
+    assert_eq!(headers().len(), 2);
+
+    fs::write(&dependency, "pub fn value(in x: u32) -> i64 { 13 }\n").unwrap();
+    assert_code(invoke(), 13);
+    assert_eq!(records(), 13);
+    let scalar_headers = headers();
+    assert_eq!(scalar_headers.len(), 3);
+
+    // FIP requires body verification. It leaves scalar separate compilation.
+    fs::write(&dependency, "pub @fip fn value(in x: i64) -> i64 { x }\n").unwrap();
+    assert_code(invoke(), 10);
+    assert_eq!(headers(), scalar_headers);
+}
+
+#[test]
+fn a_private_edit_rebuilds_only_its_own_native_library() {
+    let scratch = Scratch::new();
+    for name in ["left", "right"] {
+        let package = scratch.0.join(name);
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::write(
+            package.join("Loom.toml"),
+            format!("[package]\nname = '@test/{name}'\nversion = '1.0.0'\nedition = '2026'\n"),
+        )
+        .unwrap();
+        fs::write(
+            package.join("src/lib.ves"),
+            format!("pub fn {name}() -> i64 {{ 1 }}\n"),
+        )
+        .unwrap();
+    }
+    let script = scratch.script(
+        "two-leaves.ves",
+        r#"//! ```loom
+//! [dependencies."@test/left"]
+//! version = "1"
+//! path = "left"
+//! [dependencies."@test/right"]
+//! version = "1"
+//! path = "right"
+//! ```
+use @test/left::left;
+use @test/right::right;
+fn main() -> i64 { wrapping_add(left(), right()) }
+"#,
+    );
+    let invoke = || scratch.vesper().arg(&script).output().unwrap();
+    assert_code(invoke(), 2);
+    let store = vesper_loom_cas::Store::open(scratch.0.join("cache/cas")).unwrap();
+    assert_eq!(store.verify_all().unwrap().verified_derivations, 4);
+
+    fs::write(
+        scratch.0.join("left/src/lib.ves"),
+        "fn private() -> i64 { 5 }\npub fn left() -> i64 { private() }\n",
+    )
+    .unwrap();
+    assert_code(invoke(), 6);
+    let report = store.verify_all().unwrap();
+    assert!(report.is_clean());
+    assert_eq!(report.verified_derivations, 6);
 }
 
 #[test]
@@ -407,12 +520,12 @@ fn main() -> i64 eff [Ffi[StdProcess]] {
     more.push(os_text(in "three"));
     let mut command = cmd"/usr/bin/printf '<%s>' {value} --label={value} *{more.as_slice()} '' {{tag}} {count}";
     stdio(inout command, stdout_stream(), capture());
-    match spawn(command) {
+    match spawn(sink command) {
         Result::Ok(child) => {
             let mut child = child;
             let _ = wait(inout child);
             let bytes = stdout(in child);
-            release(child);
+            release(sink child);
             match String::from_utf8(in bytes.as_slice()) {
                 Option::Some(text) => {
                     if text == "<;two words|><--label=;two words|><one two><three><><{tag}><7>" {
@@ -528,7 +641,7 @@ fn main() -> i64 eff [Ffi[StdProcess]] {
     }
 
     let fails = cmd"/usr/bin/false" | cmd"/usr/bin/sleep 30";
-    match run_checked_timeout(fails, Option::Some(1000)) {
+    match run_checked_timeout(sink fails, Option::Some(1000)) {
         Result::Err(PipelineError::PipelineStageFailed(stage, status)) => {
             if stage != 0 || status.code != 1 { return 11; }
         },
@@ -537,14 +650,14 @@ fn main() -> i64 eff [Ffi[StdProcess]] {
 
     let mut missing = pipeline(cmd"/vesper-no-such-pipeline-executable");
     pipe_append(inout missing, cmd"/usr/bin/sleep 30");
-    match run_checked(missing) {
+    match run_checked(sink missing) {
         Result::Err(PipelineError::PipelineSpawnFailed(stage, _)) => { if stage != 0 { return 13; } },
         _ => return 14,
     }
 
     let mut times_out = pipeline(cmd"/usr/bin/sleep 30");
     pipe_append(inout times_out, cmd"/usr/bin/cat");
-    match run_checked_timeout(times_out, Option::Some(20)) {
+    match run_checked_timeout(sink times_out, Option::Some(20)) {
         Result::Err(PipelineError::PipelineTimedOut) => 0,
         _ => 15,
     }

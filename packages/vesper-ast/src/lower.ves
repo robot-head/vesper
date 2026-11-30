@@ -19,7 +19,7 @@
 // that did not halt, only which tokens the recovery consumes, and those
 // paths are transliterated.
 
-use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use @vesper/check-data::names::{
     ARRAY_LENGTH_MARKER, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD, HANDLER_SELECTION,
     OR_PATTERN, PATTERN_REST, STRUCT_BASE
@@ -1046,7 +1046,7 @@ fn attr_paren_args(inout l: L) {
 }
 
 // `Parser::test_attr`.
-fn test_attr(inout l: L) -> bool {
+fn consume_test_attr(inout l: L) -> bool {
     if at(in l, k_at())
         && (at_word(in l, 1, w_test())
             || at_word(in l, 1, w_test_case())
@@ -1275,7 +1275,7 @@ fn declaration(inout l: L) -> u32 {
             fip = true;
             continue;
         }
-        if test_attr(inout l) {
+        if consume_test_attr(inout l) {
             has_test_attr = true;
             continue;
         }
@@ -1871,7 +1871,7 @@ fn const_pattern_lit(
         Option::Some(bounds) => bounds,
         Option::None => return none(),
     };
-    let (ok, n) = fold_member(in l, value, in ops, in known, bounds, name);
+    let (ok, n) = fold_member(in l.ast, value, in ops, in known, bounds, name);
     if ok {
         let negative = folded_integer_negative(n, bounds);
         lit(inout l, LIT_INT, negative, if negative { wrapping_sub(0, n) } else { n })
@@ -1930,11 +1930,11 @@ pub const FOLD_SUB: u64 = 1;
 pub const FOLD_MUL: u64 = 2;
 pub const FOLD_DIV: u64 = 3;
 pub const FOLD_REM: u64 = 4;
-const FOLD_AND: u64 = 5;
-const FOLD_OR: u64 = 6;
-const FOLD_XOR: u64 = 7;
-const FOLD_SHL: u64 = 8;
-const FOLD_SHR: u64 = 9;
+pub const FOLD_AND: u64 = 5;
+pub const FOLD_OR: u64 = 6;
+pub const FOLD_XOR: u64 = 7;
+pub const FOLD_SHL: u64 = 8;
+pub const FOLD_SHR: u64 = 9;
 pub const FOLD_WRAP_ADD: u64 = 10;
 pub const FOLD_WRAP_SUB: u64 = 11;
 pub const FOLD_WRAP_MUL: u64 = 12;
@@ -1944,7 +1944,26 @@ const FOLD_BOOL_OR: u64 = 15;
 const FOLD_BOOL_EQ: u64 = 16;
 const FOLD_BOOL_NE: u64 = 17;
 pub const FOLD_COMPLEMENT: u64 = 18;
-pub const FOLD_UNKNOWN: u64 = 19;
+pub const FOLD_SAT_ADD: u64 = 19;
+pub const FOLD_SAT_SUB: u64 = 20;
+pub const FOLD_SAT_MUL: u64 = 21;
+pub const FOLD_WRAP_SHL: u64 = 22;
+pub const FOLD_WRAP_SHR: u64 = 23;
+pub const FOLD_UNKNOWN: u64 = 24;
+const INTEGER_LITERAL_PREFIX: Str = "widen_";
+
+// A suffix fixes the kind of a parser-generated literal. Source casts
+// use the same operator with the original nonempty operand span.
+pub fn fold_integer_literal_suffix(in ast: Ast, op: u32, kind: u32, operand: u32) -> bool {
+    let value = expr_at(in ast, operand);
+    if kind == none() || value.kind != EX_LITERAL || value.start != value.end {
+        return false;
+    }
+    let mut spelling = String::new();
+    spelling.push_str(INTEGER_LITERAL_PREFIX);
+    let _ = ast.names.resolve_into(symbol_from_id(kind), inout spelling);
+    ast.names.symbol_eq(symbol_from_id(op), spelling.as_str())
+}
 
 pub fn fold_operator_spelling(op: u64) -> Str {
     match op {
@@ -1967,6 +1986,11 @@ pub fn fold_operator_spelling(op: u64) -> Str {
         FOLD_BOOL_EQ => "==",
         FOLD_BOOL_NE => "!=",
         FOLD_COMPLEMENT => "~",
+        FOLD_SAT_ADD => "+|",
+        FOLD_SAT_SUB => "-|",
+        FOLD_SAT_MUL => "*|",
+        FOLD_WRAP_SHL => "<<%",
+        FOLD_WRAP_SHR => ">>%",
         _ => "",
     }
 }
@@ -2028,16 +2052,16 @@ fn fold_boolean(
 
 // Evaluate typed integer operands and the earlier members of a value enum.
 fn fold_member(
-    in l: L,
+    in ast: Ast,
     e: u32,
     in ops: ChunkSeq[u32],
     in known: ChunkSeq[ConstantOperand],
     bounds: IntegerFoldBounds,
     kind: u32
 ) -> (bool, u64) {
-    let x = ex(in l, e);
+    let x = expr_at(in ast, e);
     if x.kind == EX_LITERAL {
-        let v = lit_at(in l.ast, x.a);
+        let v = lit_at(in ast, x.a);
         if v.kind != LIT_INT || v.hi != 0 {
             return (false, 0);
         }
@@ -2053,23 +2077,31 @@ fn fold_member(
         return (false, 0);
     }
     if x.kind == EX_BLOCK && x.a == 0 && x.b != none() {
-        return fold_member(in l, x.b, in ops, in known, bounds, kind);
+        return fold_member(in ast, x.b, in ops, in known, bounds, kind);
     }
-    if x.kind == EX_UNARY && bounds.signed {
-        let (ok, value) = fold_member(in l, x.b, in ops, in known, bounds, kind);
+    if x.kind == EX_UNARY && bounds.wrapping {
+        let (ok, value) = fold_member(in ast, x.b, in ops, in known, bounds, kind);
         if ok {
+            if fold_integer_literal_suffix(in ast, x.a, kind, x.b) {
+                return (true, value);
+            }
             return fold_integer_unary(fold_operator(in ops, x.a), value, bounds);
         }
     }
     if x.kind != EX_BINARY {
         return (false, 0);
     }
-    let (oka, a) = fold_member(in l, x.b, in ops, in known, bounds, kind);
-    let (okb, b) = fold_member(in l, x.c, in ops, in known, bounds, kind);
+    let op = fold_operator(in ops, x.a);
+    let (oka, a) = fold_member(in ast, x.b, in ops, in known, bounds, kind);
+    let (okb, b) = if bounds.wrapping && fold_is_shift(op) && expr_at(in ast, x.c).kind != EX_NAME {
+        fold_shift_literal(in ast, x.c, in ops)
+    } else {
+        fold_member(in ast, x.c, in ops, in known, bounds, kind)
+    };
     if !oka || !okb {
         return (false, 0);
     }
-    fold_integer_op(fold_operator(in ops, x.a), a, b, bounds)
+    fold_integer_op(op, a, b, bounds)
 }
 
 pub fn fold_operator(in ops: ChunkSeq[u32], name: u32) -> u64 {
@@ -2079,6 +2111,104 @@ pub fn fold_operator(in ops: ChunkSeq[u32], name: u32) -> u64 {
         }
     }
     FOLD_UNKNOWN
+}
+
+pub fn fold_is_shift(op: u64) -> bool {
+    op == FOLD_SHL || op == FOLD_SHR || op == FOLD_WRAP_SHL || op == FOLD_WRAP_SHR
+}
+
+// Each package AST owns its symbol ids. Unlike the package resolver's
+// interner, this table only needs the operators present in that AST.
+pub fn ast_fold_operators(in ast: Ast) -> ChunkSeq[u32] {
+    let mut ops = ChunkSeq::with_capacity[u32](FOLD_UNKNOWN);
+    for op in 0..FOLD_UNKNOWN {
+        let symbol = match ast.names.lookup(fold_operator_spelling(op)) {
+            Option::Some(name) => name.id(),
+            Option::None => none(),
+        };
+        ops.push(symbol);
+    }
+    ops
+}
+
+fn integer_literal_node(in ast: Ast, id: u32) -> u32 {
+    let mut node = expr_at(in ast, id);
+    while node.kind == EX_BLOCK && node.a == 0 && node.b != none() {
+        node = expr_at(in ast, node.b);
+    }
+    if node.kind == EX_LITERAL && lit_at(in ast, node.a).kind == LIT_INT {
+        node.a
+    } else {
+        none()
+    }
+}
+
+// Infer a one-word kind for literal arithmetic without an expected type.
+// References are left to the package plan or the checked constant pass.
+fn shift_literal_kind(
+    in ast: Ast,
+    id: u32,
+    in ops: ChunkSeq[u32]
+) -> Option[(IntegerFoldBounds, u32)] {
+    let node = expr_at(in ast, id);
+    if node.kind == EX_BLOCK && node.a == 0 && node.b != none() {
+        return shift_literal_kind(in ast, node.b, in ops);
+    }
+    if node.kind == EX_LITERAL {
+        let lit = lit_at(in ast, node.a);
+        if lit.kind != LIT_INT || lit.hi != 0 {
+            return Option::None;
+        }
+        let signed = lit.neg || lit.bits <= (MAX_U64 >>% 1);
+        return Option::Some((integer_fold_bounds_for_width(64, signed), none()));
+    }
+    if node.kind == EX_UNARY {
+        let op = fold_operator(in ops, node.a);
+        if op == FOLD_SUB || op == FOLD_COMPLEMENT {
+            return shift_literal_kind(in ast, node.b, in ops);
+        }
+        let sym = symbol_from_id(node.a);
+        let (start, end) = ast.names.span(sym);
+        let length = end -% start;
+        let suffix = ast.names.lookup_span(sym, INTEGER_LITERAL_PREFIX.len(), length)?;
+        if !fold_integer_literal_suffix(in ast, node.a, suffix.id(), node.b) {
+            return Option::None;
+        }
+        let mut kind_name = String::new();
+        let _ = ast.names.resolve_into(suffix, inout kind_name);
+        let bounds = integer_fold_bounds(kind_name.as_str())?;
+        return Option::Some((bounds, suffix.id()));
+    }
+    if node.kind == EX_BINARY {
+        let op = fold_operator(in ops, node.a);
+        let operand = if !fold_is_shift(op)
+            && integer_literal_node(in ast, node.b) != none()
+            && integer_literal_node(in ast, node.c) == none()
+        {
+            node.c
+        } else {
+            node.b
+        };
+        return shift_literal_kind(in ast, operand, in ops);
+    }
+    Option::None
+}
+
+pub fn fold_shift_literal(in ast: Ast, id: u32, in ops: ChunkSeq[u32]) -> (bool, u64) {
+    let bare = integer_literal_node(in ast, id);
+    if bare != none() {
+        let lit = lit_at(in ast, bare);
+        if lit.hi != 0 {
+            return (false, 0);
+        }
+        return fold_integer_operand(lit.neg, lit.bits, integer_fold_bounds_for_width(32, false));
+    }
+    let (bounds, kind) = match shift_literal_kind(in ast, id, in ops) {
+        Option::Some(value) => value,
+        Option::None => return (false, 0),
+    };
+    let known = ChunkSeq::new[ConstantOperand]();
+    fold_member(in ast, id, in ops, in known, bounds, kind)
 }
 
 pub fn fold_integer_op(op: u64, a: u64, b: u64, bounds: IntegerFoldBounds) -> (bool, u64) {
@@ -2101,36 +2231,32 @@ pub fn fold_integer_op(op: u64, a: u64, b: u64, bounds: IntegerFoldBounds) -> (b
         Some(a | b)
     } else if op == FOLD_XOR {
         Some(a ^ b)
-    } else if op == FOLD_SHL {
-        if b < 64 && b < bounds.width {
-            let amount = wrapping_u32(b);
-            let shifted = wrapping_shl_u64(a, amount);
-            if wrapping_shr_u64(shifted, amount) == a {
-                Some(shifted)
-            } else {
-                None
+    } else if op == FOLD_SHL && b < bounds.width {
+        let amount = wrapping_u32(b);
+        let shifted = wrapping_shl_u64(a, amount);
+        if bounds.wrapping || wrapping_shr_u64(shifted, amount) == a {
+            Some(shifted & bounds.maximum)
+        } else {
+            None
+        }
+    } else if op == FOLD_SHR && b < bounds.width {
+        Some(wrapping_shr_u64(a, wrapping_u32(b)))
+    } else if bounds.wrapping {
+        let cap = bounds.maximum;
+        let amount = wrapping_u32(b & (bounds.width -% 1));
+        match op {
+            FOLD_WRAP_ADD => Some((a +% b) & cap),
+            FOLD_WRAP_SUB => Some((a -% b) & cap),
+            FOLD_WRAP_MUL => Some((a *% b) & cap),
+            FOLD_WRAP_SHL => Some(wrapping_shl_u64(a, amount) & cap),
+            FOLD_WRAP_SHR => Some(wrapping_shr_u64(a, amount)),
+            FOLD_SAT_ADD | FOLD_SAT_MUL => {
+                let wide = if op == FOLD_SAT_ADD { a +| b } else { a *| b };
+                Some(if wide > cap { cap } else { wide })
             }
-        } else {
-            None
+            FOLD_SAT_SUB => Some(a -| b),
+            _ => None,
         }
-    } else if op == FOLD_SHR {
-        if b < 64 && b < bounds.width {
-            Some(wrapping_shr_u64(a, wrapping_u32(b)))
-        } else {
-            None
-        }
-    } else if bounds.wrapping
-        && (op == FOLD_WRAP_ADD || op == FOLD_WRAP_SUB || op == FOLD_WRAP_MUL)
-    {
-        let value = if op == FOLD_WRAP_ADD {
-            wrapping_add(a, b)
-        } else if op == FOLD_WRAP_SUB {
-            wrapping_sub(a, b)
-        } else {
-            wrapping_mul(a, b)
-        };
-        let mask = wrapping_shr_u64(MAX_U64, wrapping_u32(wrapping_sub(64, bounds.width)));
-        Some(value & mask)
     } else {
         None
     };
@@ -2157,13 +2283,17 @@ pub fn folded_integer_negative(value: u64, bounds: IntegerFoldBounds) -> bool {
 }
 
 pub fn fold_integer_unary(op: u64, value: u64, bounds: IntegerFoldBounds) -> (bool, u64) {
-    if !bounds.signed {
-        return (false, 0);
+    if op == FOLD_COMPLEMENT && bounds.wrapping {
+        return (
+            true,
+            if bounds.signed {
+                ~value
+            } else {
+                value ^ bounds.maximum
+            }
+        );
     }
-    if op == FOLD_COMPLEMENT {
-        return (true, ~value);
-    }
-    if op == FOLD_SUB && value != ~bounds.maximum {
+    if op == FOLD_SUB && (value == 0 || bounds.signed && value != ~bounds.maximum) {
         return (true, wrapping_sub(0, value));
     }
     (false, 0)
@@ -2198,18 +2328,38 @@ fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) ->
         Some(a ^ b)
     } else if op == FOLD_SHR && b >= 0 && wrapping_u64(b) < bounds.width {
         Some(wrapping_shr_i64(a, wrapping_u32(b)))
+    } else if op == FOLD_SAT_ADD || op == FOLD_SAT_SUB || op == FOLD_SAT_MUL {
+        let value = if op == FOLD_SAT_ADD {
+            a +| b
+        } else if op == FOLD_SAT_SUB {
+            a -| b
+        } else {
+            a *| b
+        };
+        return (
+            true,
+            wrapping_u64(
+                if value < min {
+                    min
+                } else if value > max {
+                    max
+                } else {
+                    value
+                }
+            )
+        );
     } else {
         let shift = wrapping_u32(wrapping_sub(64, bounds.width));
-        let value = if op == FOLD_WRAP_ADD {
-            wrapping_add(a, b)
-        } else if op == FOLD_WRAP_SUB {
-            wrapping_sub(a, b)
-        } else if op == FOLD_WRAP_MUL {
-            wrapping_mul(a, b)
-        } else if op == FOLD_SHL && b >= 0 && wrapping_u64(b) < bounds.width {
-            wrapping_shl_i64(a, wrapping_u32(b))
-        } else {
-            return (false, 0);
+        let amount = wrapping_u32(wrapping_u64(b) & (bounds.width -% 1));
+        let value = match op {
+            FOLD_WRAP_ADD => a +% b,
+            FOLD_WRAP_SUB => a -% b,
+            FOLD_WRAP_MUL => a *% b,
+            FOLD_WRAP_SHL => wrapping_shl_i64(a, amount),
+            FOLD_WRAP_SHR => wrapping_shr_i64(a, amount),
+            FOLD_SHL if b >= 0 && wrapping_u64(b) < bounds.width =>
+                wrapping_shl_i64(a, wrapping_u32(b)),
+            _ => return (false, 0),
         };
         return (true, wrapping_u64(wrapping_shr_i64(wrapping_shl_i64(value, shift), shift)));
     };
@@ -2280,7 +2430,7 @@ fn value_enum(inout l: L, name: u32) -> u32 {
                 mk(inout l, 11, start, end, plus, pn, on)
             }
         };
-        let (folds, v) = fold_member(in l, raw, in ops, in earlier, bounds, none());
+        let (folds, v) = fold_member(in l.ast, raw, in ops, in earlier, bounds, none());
         let value = if folds {
             let li = lit(inout l, 1, false, v);
             let vs = espan_start(in l, raw);
@@ -4547,15 +4697,11 @@ fn primary(inout l: L) -> u32 {
             };
             let kind = intern_text(inout l, suffix, end);
             l.buf.clear();
-            l.buf.push_str(
-                in (
-                    if token_kind == k_suffixed_int() {
-                        "widen_"
-                    } else {
-                        "nearest_"
-                    }
-                )
-            );
+            if token_kind == k_suffixed_int() {
+                l.buf.push_str(INTEGER_LITERAL_PREFIX);
+            } else {
+                l.buf.push_str("nearest_");
+            }
             push_name(inout l, kind);
             let op = intern_buf(inout l);
             let operand = mk(inout l, 1, start, start, li, none(), none());
@@ -5295,7 +5441,7 @@ fn syms_new(inout a: Ast) -> Syms {
 // `lower_source` of the UTF-8 text `source` (of `""` when it is not UTF-8).
 fn lower_utf8(in source: Slice[u8], defer_constants: bool) -> L {
     match String::from_utf8(in source) {
-        Option::Some(text) => lower_core_source(in text.as_str(), false, defer_constants),
+        Option::Some(text) => lower_core_bytes(in source, sink text, false, defer_constants),
         Option::None => lower_core_source(in "", false, defer_constants),
     }
 }
@@ -5324,7 +5470,21 @@ pub fn lower_source_perm(
     let et = lex(in "".as_bytes(), inout ed);
     let ep = parse_tokens(in "".as_bytes(), sink et, sink ed, 0, 0);
     let out_ast = ast_clone_in_heap(in raw.ast, inout tmp);
-    let out_constants = copy_seq[ConstantDecl](in raw.constants);
+    // Stage 2 stores aggregate sequence entries by address. Rebuild each
+    // declaration in the permanent heap before resetting the parse heap.
+    let mut out_constants = ChunkSeq::with_capacity[ConstantDecl](raw.constants.len());
+    for row in 0..raw.constants.len() {
+        if let Option::Some(declaration) = raw.constants.try_get(row) {
+            out_constants.push(ConstantDecl {
+                name: declaration.name,
+                ty: declaration.ty,
+                initializer: declaration.initializer,
+                function: declaration.function,
+                literal: declaration.literal,
+                untyped: declaration.untyped,
+            });
+        }
+    }
     let out_s = Syms {
         widen_character: raw.s.widen_character,
         widen_byte: raw.s.widen_byte,
@@ -5399,15 +5559,29 @@ pub fn lower_source_tests(in source: Str, defer_constants: bool) -> L {
 
 fn lower_core_source(in source: Str, include_tests: bool, defer_constants: bool) -> L {
     let b = source.as_bytes();
+    let mut text = String::new();
+    if b.len() <= max_source_bytes() {
+        text.push_str(in source);
+    }
+    lower_core_bytes(in b, sink text, include_tests, defer_constants)
+}
+
+// The package loader already owns the decoded text. Lex the same original
+// bytes and move that buffer into the AST lowering state.
+fn lower_core_bytes(
+    in b: Slice[u8],
+    sink text: String,
+    include_tests: bool,
+    defer_constants: bool
+) -> L {
     let mut a = ast_new();
     let s = syms_new(inout a);
-    let mut text = String::new();
     let mut d = diags_new();
     let oversized = b.len() > max_source_bytes();
+    let retained = if oversized { String::new() } else { text };
     let t = if oversized {
         lex(in "".as_bytes(), inout d)
     } else {
-        text.push_str(in source);
         lex(in b, inout d)
     };
     let p = if include_tests {
@@ -5417,7 +5591,7 @@ fn lower_core_source(in source: Str, include_tests: bool, defer_constants: bool)
     };
     let mut l = L {
         p: p,
-        text: text,
+        text: retained,
         ast: a,
         symmap: ChunkSeq::new[u32](),
         pos: 0,

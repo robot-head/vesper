@@ -1,7 +1,10 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
+mod bindings;
+use self::bindings::Bindings;
 use crate::ast::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::{
     LazyLock,
     atomic::{AtomicU64, Ordering},
@@ -673,7 +676,7 @@ impl Place {
 // absent rather than inventing a last use. Each binding retains at most four
 // source events and only bounded place paths.
 const MAX_MOVE_CAUSES: usize = 4;
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct MoveCause {
     path: Vec<String>,
     span: Span,
@@ -681,7 +684,7 @@ struct MoveCause {
 /// Inclusive bounds of an integer binding, tied to the write identity
 /// (`Binding::mutation`) they hold for: any write or invalidation renews that
 /// identity and so drops the range, as it drops exact facts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct IntRange {
     lo: i128,
     hi: i128,
@@ -747,7 +750,7 @@ struct HandlerFrame {
 }
 #[derive(Debug, Clone, Default)]
 struct Env {
-    bindings: BTreeMap<String, Binding>,
+    bindings: Bindings,
 }
 enum BranchJoin<'a> {
     If { then: &'a Env, otherwise: &'a Env },
@@ -760,12 +763,32 @@ fn mutation_stamp() -> u64 {
     NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
 }
 impl Env {
-    fn invalidate_borrowed_facts(&mut self) {
-        for binding in self.bindings.values_mut().filter(|b| b.pass != Pass::Sink) {
-            binding.mutation = mutation_stamp();
-            binding.integer = None;
-            binding.nonzero = false;
+    fn binding_mut(&mut self, name: &str) -> Option<&mut Binding> {
+        self.bindings.get_mut(name).map(Rc::make_mut)
+    }
+
+    fn edit_where(
+        &mut self,
+        keep: impl Fn(&str, &Binding) -> bool,
+        mut edit: impl FnMut(&mut Binding),
+    ) {
+        let before = self.bindings.clone();
+        for (name, binding) in before.iter() {
+            if keep(name, binding) {
+                edit(self.binding_mut(name).expect("existing binding"));
+            }
         }
+    }
+
+    fn invalidate_borrowed_facts(&mut self) {
+        self.edit_where(
+            |_, binding| binding.pass != Pass::Sink,
+            |binding| {
+                binding.mutation = mutation_stamp();
+                binding.integer = None;
+                binding.nonzero = false;
+            },
+        );
     }
 }
 #[derive(Clone, Copy)]
@@ -784,13 +807,72 @@ pub struct Checked {
 /// [`crate::pact_frontend`] into ordinary core functions and calls first;
 /// the returned World then contains only the existing core schema.
 pub fn check(module: &Module) -> Checked {
-    call_markers::require(|| check_module(module))
+    call_markers::require(|| check_module(module, None))
 }
 
-fn check_module(module: &Module) -> Checked {
+/// A check result and, when available, the Place IR validated against this world.
+/// The world is immutable for the lifetime of the retained IR.
+pub struct CheckedCompilation {
+    checked: Checked,
+    ir: Option<crate::ir::Program>,
+}
+
+/// Only the check that owns both values can attach a validated body.
+pub struct IrInput<'a> {
+    world: &'a World,
+    retained: Option<crate::ir::Program>,
+}
+
+impl<'a> IrInput<'a> {
+    /// Lower and validate this world through the backend's ordinary path.
+    pub fn from_world(world: &'a World) -> Self {
+        Self {
+            world,
+            retained: None,
+        }
+    }
+
+    pub fn world(&self) -> &'a World {
+        self.world
+    }
+
+    pub(crate) fn into_parts(self) -> (&'a World, Option<crate::ir::Program>) {
+        (self.world, self.retained)
+    }
+}
+
+impl std::ops::Deref for CheckedCompilation {
+    type Target = Checked;
+
+    fn deref(&self) -> &Checked {
+        &self.checked
+    }
+}
+
+impl CheckedCompilation {
+    pub fn new(module: &Module, retain_ir: bool) -> Self {
+        let mut ir = None;
+        let checked = call_markers::require(|| check_module(module, retain_ir.then_some(&mut ir)));
+        Self { checked, ir }
+    }
+
+    pub fn take_ir(&mut self, optimize: bool) -> Result<crate::ir::Program, String> {
+        crate::ir_opt_policy::prepare(self.ir_input(), optimize)
+    }
+
+    /// Take the lowering once, paired with the immutable world that validated it.
+    pub fn ir_input(&mut self) -> IrInput<'_> {
+        IrInput {
+            world: &self.checked.world,
+            retained: self.ir.take(),
+        }
+    }
+}
+
+fn check_module(module: &Module, retained: Option<&mut Option<crate::ir::Program>>) -> Checked {
     if module.symbolic_array_lengths || !module.type_aliases.is_empty() {
         return match crate::type_aliases::expand(module) {
-            Ok(expanded) => check(&expanded),
+            Ok(expanded) => check_module(&expanded, retained),
             Err(diagnostic) => Checked {
                 world: World::default(),
                 diagnostics: vec![diagnostic],
@@ -800,7 +882,7 @@ fn check_module(module: &Module) -> Checked {
     }
     // Untyped value enum members are literals at every use (§2.2).
     if let Some((module, diagnostics)) = crate::arrays::untyped_members(module) {
-        let mut checked = check(&module);
+        let mut checked = check_module(&module, retained);
         checked.diagnostics.extend(diagnostics);
         return checked;
     }
@@ -810,7 +892,7 @@ fn check_module(module: &Module) -> Checked {
         return checked;
     }
     let beacon = crate::trace_effects::with_prelude(module);
-    let mut checked = crate::pact_frontend::check_module(beacon.module());
+    let mut checked = crate::pact_frontend::check_source_module(beacon.module(), retained);
     beacon.check(&mut checked);
     // `use` imports resolve only through the package loader (lane F0).
     for u in &module.uses {
@@ -907,6 +989,14 @@ fn extract_receiver_modes(function: &mut Function, modes: &mut BTreeMap<(usize, 
 pub(crate) fn check_core(
     module: &Module,
     traits: Option<&dyn TraitCalls>,
+) -> (Checked, BTreeMap<(usize, usize), String>) {
+    check_core_with_ir(module, traits, None)
+}
+
+pub(crate) fn check_core_with_ir(
+    module: &Module,
+    traits: Option<&dyn TraitCalls>,
+    retained: Option<&mut Option<crate::ir::Program>>,
 ) -> (Checked, BTreeMap<(usize, usize), String>) {
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
@@ -1052,13 +1142,17 @@ pub(crate) fn check_core(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core(&for_sequences::desugar(module, &for_plans, after), traits);
+        return check_core_with_ir(
+            &for_sequences::desugar(module, &for_plans, after),
+            traits,
+            retained,
+        );
     }
     if let Some(module) = script_pipes
         .as_ref()
         .and_then(|sites| script_ops::lower_pipes(module, sites))
     {
-        return check_core(&module, traits);
+        return check_core_with_ir(&module, traits, retained);
     }
     if !view_args.is_empty() {
         let after = world
@@ -1070,7 +1164,7 @@ pub(crate) fn check_core(
             .unwrap_or(0)
             + 1;
         if let Some(module) = script_ops::lower_view_args(module, &view_args, after) {
-            return check_core(&module, traits);
+            return check_core_with_ir(&module, traits, retained);
         }
     }
     if !early_tries.is_empty() {
@@ -1083,7 +1177,11 @@ pub(crate) fn check_core(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core(&try_option::desugar(module, &early_tries, after), traits);
+        return check_core_with_ir(
+            &try_option::desugar(module, &early_tries, after),
+            traits,
+            retained,
+        );
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1098,7 +1196,7 @@ pub(crate) fn check_core(
         + 1;
     if struct_updates && diagnostics.is_empty() {
         match struct_updates::desugar(module, &world, after) {
-            Ok(Some(rewritten)) => return check_core(&rewritten, traits),
+            Ok(Some(rewritten)) => return check_core_with_ir(&rewritten, traits, retained),
             Ok(None) => diagnostics.push(Diagnostic::new(
                 "E0204",
                 "struct update could not be lowered",
@@ -1109,7 +1207,7 @@ pub(crate) fn check_core(
     }
     if let Some(rewritten) = crate::seq::element_paths::desugar(module, &world, &world.types, after)
     {
-        return check_core(&rewritten, traits);
+        return check_core_with_ir(&rewritten, traits, retained);
     }
     if traits.is_none() {
         {
@@ -1136,6 +1234,11 @@ pub(crate) fn check_core(
             let program = crate::ir::lower_world(&world);
             diagnostics.extend(crate::ir_check::validate(&world, &program));
             diagnostics.extend(crate::atomics::check_program(&world, &program));
+            if diagnostics.is_empty()
+                && let Some(slot) = retained
+            {
+                *slot = Some(program);
+            }
         }
     }
     (finish_check(world, diagnostics), resolved)
@@ -1219,7 +1322,7 @@ struct Checker<'a> {
     /// Loop, function and handler boundaries for `break`/`return`.
     control: Vec<loop_rules::ControlFrame>,
     /// Bindings each enclosing block has shadowed, innermost last.
-    shadowed: Vec<BTreeMap<String, Binding>>,
+    shadowed: Vec<BTreeMap<String, Rc<Binding>>>,
     /// Literal-initialized bindings typed from their uses.
     literals: literal_typing::LiteralTyping,
     /// Typed early-return forms of postfix `?`, rewritten after checking.
@@ -1656,7 +1759,7 @@ impl Checker<'_> {
                 .bindings
                 .insert(
                     p.name.clone(),
-                    Binding {
+                    Rc::new(Binding {
                         ty: bind_signature_capabilities(&p.ty, f),
                         pass: p.pass,
                         projections: p.projections.clone(),
@@ -1669,7 +1772,7 @@ impl Checker<'_> {
                         integer: None,
                         nonzero: false,
                         range: None,
-                    },
+                    }),
                 )
                 .is_some()
             {
@@ -1912,7 +2015,7 @@ impl Checker<'_> {
                     );
                     self.related(b.span.clone(), "linear aggregate binding introduced here");
                 }
-                if let Some(b) = env.bindings.get_mut(&p.root) {
+                if let Some(b) = env.binding_mut(&p.root) {
                     b.moved.push(p.path.clone());
                     // Keep error recovery unchanged, but failed move attempts
                     // are not witnesses of a preceding ownership transfer.
@@ -2266,7 +2369,7 @@ impl Checker<'_> {
                             }
                             self.bind(pat, &t, env);
                             if let PatternKind::Bind(n) = &pat.kind {
-                                let binding = env.bindings.get_mut(n).unwrap();
+                                let binding = env.binding_mut(n).unwrap();
                                 if bound_view {
                                     // A bound view shares its source.
                                     binding.pass = Pass::In;
@@ -2285,7 +2388,7 @@ impl Checker<'_> {
                                 }
                             }
                             for n in pattern_names(pat) {
-                                if let Some(binding) = env.bindings.get_mut(&n) {
+                                if let Some(binding) = env.binding_mut(&n) {
                                     binding.frozen = !*mutable;
                                 }
                             }
@@ -2631,7 +2734,7 @@ impl Checker<'_> {
                 let nonzero = fact.is_some_and(|n| n != 0) || (op == "=" && self.nonzero(r, env));
                 // A write to a field never establishes a fact about its root.
                 let range = value_bounds.filter(|_| op == "=" && p.path.is_empty());
-                if let Some(binding) = env.bindings.get_mut(&p.root) {
+                if let Some(binding) = env.binding_mut(&p.root) {
                     binding.mutation = mutation_stamp();
                     binding.integer = fact.filter(|_| p.path.is_empty());
                     binding.nonzero = nonzero && p.path.is_empty();
@@ -2736,7 +2839,7 @@ impl Checker<'_> {
                         .filter(|(name, binding)| {
                             original
                                 .bindings
-                                .get(*name)
+                                .get(name)
                                 .is_none_or(|old| old.span != binding.span)
                         })
                         .map(|(name, binding)| (name.clone(), binding.ty.clone(), binding.pass))
@@ -2765,15 +2868,15 @@ impl Checker<'_> {
                         .collect::<Vec<_>>();
                     let arm_body = if let Some((condition, guarded)) = body.match_guard() {
                         let mut guard_env = arm.clone();
-                        for (name, binding) in &mut guard_env.bindings {
-                            if original
-                                .bindings
-                                .get(name)
-                                .is_none_or(|old| old.span != binding.span)
-                            {
-                                binding.pass = Pass::In;
-                            }
-                        }
+                        guard_env.edit_where(
+                            |name, binding| {
+                                original
+                                    .bindings
+                                    .get(name)
+                                    .is_none_or(|old| old.span != binding.span)
+                            },
+                            |binding| binding.pass = Pass::In,
+                        );
                         self.expr_expected(
                             condition,
                             &mut guard_env,
@@ -2947,7 +3050,7 @@ impl Checker<'_> {
         }
         if let Some(before) = before {
             let mut moved = vec![];
-            for (n, b) in &env.bindings {
+            for (n, b) in env.bindings.iter() {
                 if let Some(old) = before.bindings.get(n)
                     && b.span == old.span
                 {
@@ -3013,12 +3116,48 @@ impl Checker<'_> {
                     .map(|(g, t)| (g.name.clone(), t.clone())),
             );
         }
-        if let Some(base) = base
-            && let Type::Named(owner, args) = self.peek_type(base, env)
-            && owner == a.name
-        {
-            for (generic, ty) in a.generics.iter().zip(args) {
-                vars.entry(generic.name.clone()).or_insert(ty);
+        if let Some(base) = base {
+            let mut ty = self.peek_type(base, env);
+            if ty == Type::Infer && a.generics.iter().any(|g| !vars.contains_key(&g.name)) {
+                // Discover the base's type while preserving the real check's
+                // replacement-first evaluation and ownership order.
+                let mut probe = self.clone();
+                let mut probe_env = env.clone();
+                ty = call_markers::collect(|| {
+                    let base_ty = probe.expr_expected(base, &mut probe_env, Usage::Own, expected);
+                    if let Type::Named(owner, args) = &base_ty
+                        && owner == &a.name
+                    {
+                        let mut context_vars = vars.clone();
+                        for (generic, ty) in a.generics.iter().zip(args) {
+                            context_vars
+                                .entry(generic.name.clone())
+                                .or_insert_with(|| ty.clone());
+                        }
+                        probe_env = env.clone();
+                        let before = probe.diagnostics.len();
+                        for (name, expr) in &fields {
+                            if let Some(field) = v.fields.iter().find(|field| field.name == *name) {
+                                let target = substitute(&field.ty, &context_vars);
+                                probe.expr_expected(expr, &mut probe_env, Usage::Own, &target);
+                            }
+                        }
+                        if probe.diagnostics.len() != before {
+                            // An unconstrained base can default its generic arguments.
+                            // Let incompatible replacements contextualize that base.
+                            return Type::Infer;
+                        }
+                    }
+                    base_ty
+                })
+                .0;
+            }
+            if let Type::Named(owner, args) = ty
+                && owner == a.name
+            {
+                for (generic, ty) in a.generics.iter().zip(args) {
+                    vars.entry(generic.name.clone()).or_insert(ty);
+                }
             }
         }
         let mut seen = BTreeSet::new();
@@ -4135,7 +4274,7 @@ impl Checker<'_> {
             );
             if param.pass == Pass::Inout {
                 if let Some(place) = &place
-                    && let Some(binding) = env.bindings.get_mut(&place.root)
+                    && let Some(binding) = env.binding_mut(&place.root)
                 {
                     binding.mutation = mutation_stamp();
                     binding.integer = None;
@@ -4569,7 +4708,7 @@ impl Checker<'_> {
         // the `handle` expression with them still in scope. The handler
         // checks afterwards that the body did not consume them.
         let catcher = target.and_then(|t| self.handler_frames.iter().rposition(|h| h.cap == t));
-        for (n, b) in &env.bindings {
+        for (n, b) in env.bindings.iter() {
             // An abort skips the drop of an affine `.vsys` handle with a
             // drop import (§16.3), so such a handle is kept off abortable
             // checkpoints as a linear value is.
@@ -4611,16 +4750,35 @@ impl Checker<'_> {
         }
     }
     fn merge(&mut self, env: &mut Env, branches: BranchJoin<'_>, span: Span) {
-        for (n, binding) in &mut env.bindings {
+        let before = env.bindings.clone();
+        for (n, binding) in before.iter() {
             let (left, right) = match branches {
                 BranchJoin::If { then, otherwise } => {
                     (then.bindings.get(n), otherwise.bindings.get(n))
                 }
-                BranchJoin::ShortCircuit { skipped } => (skipped.bindings.get(n), Some(&*binding)),
-                BranchJoin::AnotherExit { exit } => (Some(&*binding), exit.bindings.get(n)),
+                BranchJoin::ShortCircuit { skipped } => (skipped.bindings.get(n), Some(binding)),
+                BranchJoin::AnotherExit { exit } => (Some(binding), exit.bindings.get(n)),
             };
             if let (Some(x), Some(y)) = (left, right) {
-                if self.mode(&binding.ty) == Mode::Linear && x.moved != y.moved {
+                // A shared, unmoved binding retains all its facts except that a
+                // join materializes the hull of its bounds under its current stamp.
+                if Rc::ptr_eq(binding, x)
+                    && Rc::ptr_eq(binding, y)
+                    && binding.moved.is_empty()
+                    && binding.move_causes.is_empty()
+                {
+                    let range = Self::binding_bounds(binding).map(|(lo, hi)| IntRange {
+                        lo,
+                        hi,
+                        at: binding.mutation,
+                        looped: Self::loop_range(binding),
+                    });
+                    if range != binding.range {
+                        env.binding_mut(n).expect("existing binding").range = range;
+                    }
+                    continue;
+                }
+                if x.moved != y.moved && self.mode(&binding.ty) == Mode::Linear {
                     self.error(
                         "E0309",
                         format!("linear value '{n}' is consumed on only some control-flow paths"),
@@ -4691,6 +4849,16 @@ impl Checker<'_> {
                     }
                 });
                 let nonzero = x.nonzero && y.nonzero;
+                if binding.moved == moved
+                    && binding.move_causes == move_causes
+                    && binding.mutation == mutation
+                    && binding.range == range
+                    && binding.integer == integer
+                    && binding.nonzero == nonzero
+                {
+                    continue;
+                }
+                let binding = env.binding_mut(n).expect("existing binding");
                 binding.moved = moved;
                 binding.move_causes = move_causes;
                 binding.mutation = mutation;
@@ -4699,7 +4867,7 @@ impl Checker<'_> {
                 binding.nonzero = nonzero;
             } else {
                 // A missing branch binding cannot certify an unchanged value.
-                binding.mutation = mutation_stamp();
+                env.binding_mut(n).expect("existing binding").mutation = mutation_stamp();
             }
         }
     }
@@ -4951,7 +5119,7 @@ impl Checker<'_> {
                 | (ExprKind::Literal(Literal::Int(0)), ExprKind::Name(n)) => n,
                 _ => return,
             };
-            if let Some(binding) = env.bindings.get_mut(n) {
+            if let Some(binding) = env.binding_mut(n) {
                 match (op.as_str(), truth) {
                     ("!=", true) | ("==", false) => binding.nonzero = true,
                     ("==", true) | ("!=", false) => {
@@ -5057,7 +5225,7 @@ impl Checker<'_> {
                 }
                 _ => continue,
             }
-            if let Some(binding) = env.bindings.get_mut(n) {
+            if let Some(binding) = env.binding_mut(n) {
                 let looped = Self::loop_range(binding);
                 binding.range = Some(IntRange {
                     lo,
@@ -5078,7 +5246,7 @@ impl Checker<'_> {
     }
     /// Whether `e` names a `for` loop index in its range.
     fn loop_index(e: &Expr, env: &Env) -> bool {
-        matches!(&e.kind, ExprKind::Name(n) if env.bindings.get(n).is_some_and(Self::loop_range))
+        matches!(&e.kind, ExprKind::Name(n) if env.bindings.get(n).is_some_and(|b| Self::loop_range(b)))
     }
     fn binding_bounds(b: &Binding) -> Option<(i128, i128)> {
         let (mut lo, mut hi) = match &b.ty {
@@ -5190,7 +5358,7 @@ impl Checker<'_> {
                 }
                 env.bindings.insert(
                     n.clone(),
-                    Binding {
+                    Rc::new(Binding {
                         ty: ty.clone(),
                         pass,
                         projections: vec![],
@@ -5203,7 +5371,7 @@ impl Checker<'_> {
                         integer: None,
                         nonzero: false,
                         range: None,
-                    },
+                    }),
                 );
             }
             PatternKind::Literal(l) => {
@@ -5423,6 +5591,7 @@ impl Checker<'_> {
                     self.lent_captures.push((place, span.clone()));
                     let mut inner = b;
                     if inner.pass != Pass::In {
+                        let inner = Rc::make_mut(&mut inner);
                         inner.pass = Pass::In;
                         inner.projections.clear();
                         inner.projection_passes.clear();
@@ -5480,7 +5649,7 @@ impl Checker<'_> {
             }
             captured.bindings.insert(
                 p.name.clone(),
-                Binding {
+                Rc::new(Binding {
                     ty: ty.clone(),
                     pass: p.pass,
                     projections: p.projections.clone(),
@@ -5493,7 +5662,7 @@ impl Checker<'_> {
                     integer: None,
                     nonzero: false,
                     range: None,
-                },
+                }),
             );
         }
         let prefix = format!("c{}", span.start);
@@ -5682,24 +5851,26 @@ impl Checker<'_> {
         // `inout` callee made before it): forget the body's facts about every
         // place the body wrote.
         if !decl.linear {
-            for (n, b) in env.bindings.iter_mut() {
-                if outer
-                    .bindings
-                    .get(n)
-                    .is_some_and(|o| o.mutation != b.mutation)
-                {
+            env.edit_where(
+                |n, b| {
+                    outer
+                        .bindings
+                        .get(n)
+                        .is_some_and(|o| o.mutation != b.mutation)
+                },
+                |b| {
                     b.integer = None;
                     b.nonzero = false;
                     b.range = None;
-                }
-            }
+                },
+            );
         }
         let mut clause_env = Env::default();
         let mut free = clause_free_names(ret);
         for op in ops {
             free.extend(clause_free_names(op));
         }
-        for (name, b) in &outer.bindings {
+        for (name, b) in outer.bindings.iter() {
             if free.contains(name) {
                 // A `copy` value read through an `in` borrow is stable for
                 // the whole handler, so its snapshot is a plain copy
@@ -5800,7 +5971,7 @@ impl Checker<'_> {
                 self.bind_mode(p, &t, &mut local, pass);
                 if let Some(param) = sig.params.get(i) {
                     if let PatternKind::Bind(name) = &p.kind {
-                        if let Some(b) = local.bindings.get_mut(name) {
+                        if let Some(b) = local.binding_mut(name) {
                             b.projections.clone_from(&param.projections);
                             b.projection_passes.clone_from(&param.projection_passes);
                         }

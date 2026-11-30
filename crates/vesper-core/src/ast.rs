@@ -5,6 +5,9 @@ use std::{collections::BTreeSet, ops::Range};
 mod spans;
 pub use spans::VisitSpans;
 
+/// Ordinary infix operators fit inline. Longer user-defined spellings share their text.
+pub type InfixOperator = smol_str::SmolStr;
+
 pub type Span = Range<usize>;
 pub type TypeMap = std::collections::BTreeMap<(usize, usize), Type>;
 /// A supplied secondary source label. Its range and causal meaning are
@@ -619,12 +622,22 @@ pub enum Literal {
     ByteString(Vec<u8>),
 }
 
+/// Serializes the payload of `Literal::Float` without the variant wrapper.
+/// JSON sidecars use this to supply the payload to other IR emitters.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct FloatLiteralPayload(#[serde(serialize_with = "float_literal_serde::serialize")] pub f64);
+
 mod float_literal_serde {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
+    const HEX_PREFIX: &str = "0x";
+    const HEX_RADIX: u32 = 16;
+    const HEX_DIGITS: usize = (u64::BITS / HEX_RADIX.ilog2()) as usize;
+
     pub(super) fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() && !value.is_finite() {
-            serializer.serialize_str(&format!("0x{:016x}", value.to_bits()))
+            serializer.serialize_str(&format!("{HEX_PREFIX}{:0HEX_DIGITS$x}", value.to_bits()))
         } else {
             serializer.serialize_f64(*value)
         }
@@ -644,9 +657,9 @@ mod float_literal_serde {
             Float::Number(number) => Ok(number),
             Float::Bits(encoded) => {
                 let bits = encoded
-                    .strip_prefix("0x")
-                    .filter(|hex| hex.len() == (u64::BITS / 4) as usize)
-                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .strip_prefix(HEX_PREFIX)
+                    .filter(|hex| hex.len() == HEX_DIGITS)
+                    .and_then(|hex| u64::from_str_radix(hex, HEX_RADIX).ok())
                     .ok_or_else(|| D::Error::custom("invalid floating-point bit pattern"))?;
                 Ok(f64::from_bits(bits))
             }
@@ -776,8 +789,8 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     Try(Box<Expr>),
     Unary(String, Box<Expr>),
-    Binary(String, Box<Expr>, Box<Expr>),
-    Assign(String, Box<Expr>, Box<Expr>),
+    Binary(InfixOperator, Box<Expr>, Box<Expr>),
+    Assign(InfixOperator, Box<Expr>, Box<Expr>),
     If {
         condition: Box<Expr>,
         then: Box<Expr>,
@@ -969,4 +982,23 @@ pub fn substitute_effects(e: &Effects, vars: &std::collections::BTreeMap<String,
         ))
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExprKind;
+    use serde_json::json;
+
+    #[test]
+    fn infix_operator_spellings_round_trip_as_strings() {
+        let operand = json!({"kind": {"Name": "x"}, "span": {"start": 0, "end": 1}});
+        for (variant, spelling) in [
+            ("Assign", "+="),
+            ("Binary", ".+-------------------------------"),
+        ] {
+            let wire = json!({(variant): [spelling, operand, operand]});
+            let kind: ExprKind = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+        }
+    }
 }
