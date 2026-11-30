@@ -1,6 +1,6 @@
 use self::proto_message::{parse_message};
 use self::proto_compile::{compile_scalar_schema};
-use self::proto_scalar_codec::{ScalarKind};
+use self::proto_scalar_codec::{ScalarKind, ScalarField, ScalarValue, encode, decode};
 
 const NEWLINE: u8 = 10;
 const DECIMAL_BASE: u64 = 10;
@@ -122,8 +122,8 @@ pub fn emit_scalar_codec(
     Option::Some(output)
 }
 
-// Typed record conversion for flat singular booleans and unsigned integers.
-// Other scalar types fail closed until their bit conversions are emitted.
+// Typed record conversion for flat singular booleans and integers. Floating
+// point types fail closed until their bit conversions are emitted.
 pub fn emit_typed_scalar_codec(
     in source: Slice[u8],
     max_source_bytes: u64,
@@ -141,7 +141,8 @@ pub fn emit_typed_scalar_codec(
     for field in schema.as_slice() {
         match field.kind {
             ScalarKind::Bool | ScalarKind::U32 | ScalarKind::U64 | ScalarKind::Fixed32
-            | ScalarKind::Fixed64 =>
+            | ScalarKind::Fixed64 | ScalarKind::I32 | ScalarKind::I64 | ScalarKind::S32
+            | ScalarKind::S64 | ScalarKind::SFixed32 | ScalarKind::SFixed64 =>
                 (),
             _ => return Option::None,
         }
@@ -193,6 +194,10 @@ pub fn emit_typed_scalar_codec(
                 ScalarKind::Bool => output.extend(in "if value { 1 } else { 0 }".as_bytes()),
                 ScalarKind::U32 | ScalarKind::Fixed32 =>
                     output.extend(in "widen_u64(value)".as_bytes()),
+                ScalarKind::I32 | ScalarKind::S32 | ScalarKind::SFixed32 =>
+                    output.extend(in "widen_u64(wrapping_u32(value))".as_bytes()),
+                ScalarKind::I64 | ScalarKind::S64 | ScalarKind::SFixed64 =>
+                    output.extend(in "wrapping_u64(value)".as_bytes()),
                 _ => output.extend(in "value".as_bytes()),
             }
             output.extend(in " }),\n        Option::None => (),\n    }\n".as_bytes());
@@ -241,6 +246,10 @@ pub fn emit_typed_scalar_codec(
                 ScalarKind::Bool => output.extend(in "item.value != 0".as_bytes()),
                 ScalarKind::U32 | ScalarKind::Fixed32 =>
                     output.extend(in "wrapping_u32(item.value)".as_bytes()),
+                ScalarKind::I32 | ScalarKind::S32 | ScalarKind::SFixed32 =>
+                    output.extend(in "wrapping_i32(item.value)".as_bytes()),
+                ScalarKind::I64 | ScalarKind::S64 | ScalarKind::SFixed64 =>
+                    output.extend(in "wrapping_i64(item.value)".as_bytes()),
                 _ => output.extend(in "item.value".as_bytes()),
             }
             output.extend(in "); }\n".as_bytes());
@@ -400,6 +409,66 @@ pub fn emit_with_origins(
 }
 
 test {
+    fn test_signed_conversion_boundaries() -> bool {
+        let mut schema = ChunkSeq::new[ScalarField]();
+        schema.push(ScalarField { number: 1, kind: ScalarKind::I32 });
+        schema.push(ScalarField { number: 2, kind: ScalarKind::S32 });
+        schema.push(ScalarField { number: 3, kind: ScalarKind::SFixed32 });
+        schema.push(ScalarField { number: 4, kind: ScalarKind::I64 });
+        schema.push(ScalarField { number: 5, kind: ScalarKind::S64 });
+        schema.push(ScalarField { number: 6, kind: ScalarKind::SFixed64 });
+        let small: i32 = -2147483648;
+        let large: i64 = -9223372036854775808;
+        let mut values = ChunkSeq::new[ScalarValue]();
+        for n in 1..4 {
+            values.push(ScalarValue { number: n, value: widen_u64(wrapping_u32(small)) });
+        }
+        for n in 4..7 {
+            values.push(ScalarValue { number: n, value: wrapping_u64(large) });
+        }
+        let bytes = match encode(in schema.as_slice(), in values.as_slice(), 128, 6) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let decoded = match decode(in schema.as_slice(), in bytes.as_slice(), 128, 6) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        for item in decoded.as_slice() {
+            if item.number < 4 && wrapping_i32(item.value) != small {
+                return false;
+            }
+            if item.number >= 4 && wrapping_i64(item.value) != large {
+                return false;
+            }
+        }
+        decoded.len() == 6
+    }
+
+    fn includes(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
+        if needle.len() > haystack.len() {
+            return false;
+        }
+        for index in 0..wrapping_add(wrapping_sub(haystack.len(), needle.len()), 1) {
+            if haystack[index..wrapping_add(index, needle.len())].eq(in needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_signed_scalar_conversions_are_emitted() -> bool {
+        let source = "message Signed { int32 a = 1; sint32 b = 2; sfixed32 c = 3; int64 d = 4; sint64 e = 5; sfixed64 f = 6; }";
+        let output = match emit_typed_scalar_codec(in source.as_bytes(), 256, 6, 16384) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        includes(in output.as_slice(), in "widen_u64(wrapping_u32(value))".as_bytes())
+            && includes(in output.as_slice(), in "wrapping_u64(value)".as_bytes())
+            && includes(in output.as_slice(), in "wrapping_i32(item.value)".as_bytes())
+            && includes(in output.as_slice(), in "wrapping_i64(item.value)".as_bytes())
+    }
+
     fn test_typed_scalar_subset_and_bounds() -> bool {
         let source = "message M { bool flag = 7; uint32 count = 1; fixed64 total = 8; }";
         let output = match emit_typed_scalar_codec(in source.as_bytes(), 128, 3, 8192) {
@@ -411,11 +480,9 @@ test {
         {
             return false;
         }
-        let signed = "message M { int32 n = 1; }";
         let float = "message M { float n = 1; }";
         let repeated = "message M { repeated bool n = 1; }";
-        emit_typed_scalar_codec(in signed.as_bytes(), 128, 1, 8192) == Option::None
-            && emit_typed_scalar_codec(in float.as_bytes(), 128, 1, 8192) == Option::None
+        emit_typed_scalar_codec(in float.as_bytes(), 128, 1, 8192) == Option::None
             && emit_typed_scalar_codec(in repeated.as_bytes(), 128, 1, 8192) == Option::None
     }
 
