@@ -81,15 +81,16 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// lockstep/reject_type_mismatch.ves, lockstep/reject_unknown_operation.ves
 /// and self_host_check/linear_temporary.ves (all under tests/fixtures). It is
 /// 5150 since error-free programs answer `check` (#3934) and `emit hir
-/// --no-ast-opt`. The AST optimizer in Vesper (`emit hir` with it on) raises
-/// it to 5256 (`emit hir` answers 711 of the 1,008 sources' cases).
-const MIN_ANSWERED: usize = 5256;
+/// --no-ast-opt`, and 7141 since `emit --emit ir` answers (#4084). The AST
+/// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
+/// 1,008 sources' cases, measured before #4084).
+const MIN_ANSWERED: usize = 7141;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
 /// the same four sources as `OPTIMIZE_EQUAL_COST_TIES` of
-/// crates/vesper-hybrid/tests/driver.rs). Their answer may differ from the
-/// shipped compiler's.
+/// crates/vesper-hybrid/tests/driver.rs). Their stdout may differ from the
+/// shipped compiler's; the exit status and stderr may not.
 const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &[
     "examples/traits/shapes.ves",
     "tests/fixtures/bounded_generics/nested.ves",
@@ -258,7 +259,9 @@ fn cli_front_answers_as_the_shipped_compiler() {
                 && OPTIMIZE_EQUAL_COST_TIES
                     .iter()
                     .any(|t| args.iter().any(|a| a == t));
-            if ours != theirs && !tie {
+            // A tie may differ in the HIR on stdout only.
+            let same_status = ours.code == theirs.code && ours.stderr == theirs.stderr;
+            if ours != theirs && !(tie && same_status) {
                 differ.push(format!(
                     "vesper {}\n=== ours\n{}=== shipped\n{}",
                     args.join(" "),
