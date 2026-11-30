@@ -36,6 +36,114 @@ impl Drop for Temp {
     }
 }
 
+#[test]
+fn cached_helpers_keep_each_objects_relocations() {
+    const CACHE_ENV: &str = "VESPER_NATIVE_RUNTIME_CACHE";
+    const SOURCE: &str = "fn size(n: u64) -> u64 {
+        let mut values = ChunkSeq::new[u64](); values.push(n); values.len()
+    }";
+    let temp = Temp::new();
+    let store = temp.0.join("store");
+    let input = temp.0.join("main.ves");
+    let object = temp.0.join("main.o");
+    let emit = |cache: &std::path::Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vesper"))
+            .env(CACHE_ENV, cache)
+            .arg("emit")
+            .arg(&input)
+            .args(["--emit", "object", "-o"])
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read(&object).unwrap()
+    };
+    for entry in [
+        "fn main() -> u64 { size(1) }",
+        "fn extra() -> u64 { size(2) } fn main() -> u64 { wrapping_add(size(1), extra()) }",
+    ] {
+        fs::write(&input, format!("{SOURCE}\n{entry}")).unwrap();
+        let reference = emit(std::path::Path::new(""));
+        assert_eq!(emit(&store), reference);
+        assert_eq!(emit(&store), reference);
+    }
+    let report = vesper_loom_cas::Store::open(&store)
+        .unwrap()
+        .verify_all()
+        .unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert!(report.verified_derivations > 0);
+}
+
+#[test]
+fn cached_source_functions_survive_a_private_body_edit() {
+    use std::fmt::Write;
+    const HELPERS: u64 = 40;
+    let temp = Temp::new();
+    let input = temp.0.join("input.ves");
+    let object = temp.0.join("input.o");
+    let cache = temp.0.join("store");
+    let emit = |root: &std::path::Path, threads: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vesper"))
+            .env("VESPER_NATIVE_CODE_CACHE", root)
+            .env("VESPER_NATIVE_CODEGEN_THREADS", threads)
+            .arg("emit")
+            .arg(&input)
+            .args(["--emit", "object", "--no-opt", "-o"])
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read(&object).unwrap()
+    };
+    let derivations = || {
+        let report = vesper_loom_cas::Store::open(&cache)
+            .unwrap()
+            .verify_all()
+            .unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        report.verified_derivations
+    };
+    let mut helpers = String::new();
+    let mut body = String::from("fn main() -> u64 { let mut x:u64 = 1;");
+    for i in 0..HELPERS {
+        writeln!(
+            helpers,
+            "fn f{i}(x:u64) -> u64 {{ wrapping_mul(x,{}) }}",
+            i + 2
+        )
+        .unwrap();
+        writeln!(body, "x = f{i}(x);").unwrap();
+    }
+    let source = format!("{helpers}{body} x }}");
+    fs::write(&input, &source).unwrap();
+    let disabled = std::path::Path::new("");
+    let original = emit(disabled, "1");
+    assert_eq!(emit(&cache, "4"), original);
+    let cold = derivations();
+    assert!(cold >= HELPERS);
+    assert_eq!(emit(&cache, "1"), original);
+    assert_eq!(derivations(), cold);
+
+    fs::write(
+        &input,
+        source.replace("wrapping_mul(x,11)", "wrapping_add(x,111)"),
+    )
+    .unwrap();
+    let edited = emit(disabled, "4");
+    assert_ne!(edited, original);
+    assert_eq!(emit(&cache, "4"), edited);
+    assert_eq!(derivations(), cold + 1);
+}
+
 fn accepted(source: &str) -> check::Checked {
     let p = parser::parse(source);
     assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);

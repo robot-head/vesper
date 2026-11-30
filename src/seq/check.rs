@@ -95,7 +95,7 @@ impl Checker<'_> {
                 }
                 let t = self.expr(&a.expr, env, Usage::Own);
                 if !a.explicit {
-                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t);
+                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t, env);
                 }
                 if !is_seq_type(&t) && t != Type::Infer {
                     self.error(
@@ -170,7 +170,7 @@ impl Checker<'_> {
                 }
                 let t = self.expr_expected(&a.expr, env, Usage::Own, &first);
                 if !a.explicit {
-                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t);
+                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t, env);
                 }
                 self.expect_type(&first, &t, span);
                 continue;
@@ -260,7 +260,7 @@ impl Checker<'_> {
         // The places now hold other values: forget their facts, as an
         // `inout` argument of a call does.
         for (place, _) in &places {
-            if let Some(binding) = env.bindings.get_mut(&place.root) {
+            if let Some(binding) = env.binding_mut(&place.root) {
                 binding.mutation = super::mutation_stamp();
                 binding.integer = None;
                 binding.nonzero = false;
@@ -636,7 +636,7 @@ impl Checker<'_> {
                         SeqOp::Push | SeqOp::Set | SeqOp::SliceSet | SeqOp::TrySet
                     )
                 {
-                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t);
+                    self.record_place_marker(&a.expr, &span, Pass::Sink, &t, env);
                 }
                 self.expect_type(&elem_ty, &t, a.expr.span.clone());
             } else {
@@ -776,7 +776,7 @@ impl Checker<'_> {
             };
             let t = self.place(&p, env, Usage::Borrow(Pass::Inout), base.span.clone());
             self.types.insert((base.span.start, base.span.end), t);
-            if let Some(b) = env.bindings.get_mut(&p.root) {
+            if let Some(b) = env.binding_mut(&p.root) {
                 b.mutation = super::mutation_stamp();
             }
         } else {

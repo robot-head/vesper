@@ -4,7 +4,7 @@
 
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
 use self::ast_lower::{
-    HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
+    I128_SIGN_WORD, HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
 };
 use self::region_flow::{builtin_region};
 use self::guards::{guarded_arms_cover};
@@ -31,11 +31,14 @@ use @vesper/check-data::world::{
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/place-ir-lower::ast::{
-    BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ast, Ef,
-    Eop, Ex, FnR, Hd, PathR, Pm, Pt, MATCH_OR_LIMIT
+    Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS, Ef,
+    Eop, Ex, FnR, Hd, PathR, Pm, Pt, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, MATCH_OR_LIMIT, X_CALL,
+    X_FIELD, call_arg_is_receiver, call_arg_mode_explicit
 };
-use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled};
-use @vesper/ast::{EXPLICIT_PASS_BASE};
+use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled, seq_element_pass};
+use self::passing_modes::{
+    PassingFault, check_primitive_receiver_modes, receiver_mode_matches, write_passing_mode_fault
+};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
 use self::ffi::{OPEN_TYPE};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
@@ -46,9 +49,10 @@ use self::traits::{
     trait_info_new
 };
 use self::sugar_policy::{
-    POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan, caller_supplied,
-    captured_value_fault, contains, diagnose_policy_fault, effect_failure, empty_inputs,
-    failure_row, has_policy_at, primitive_failure, resolved_place_failure, resolved_span
+    CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
+    caller_supplied, codegen_effect_denied, has_codegen_policy_at, captured_value_fault, contains,
+    diagnose_policy_fault, effect_failure, empty_inputs, failure_row, has_policy_at,
+    primitive_failure, resolved_place_failure, resolved_span
 };
 
 const NONE32: u32 = 4294967295;
@@ -59,13 +63,11 @@ const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
 const X_STRUCT: u8 = 4;
-const X_FIELD: u8 = 5;
 const X_INDEX: u8 = 6;
 const X_UNARY: u8 = 7;
 const X_BINARY: u8 = 8;
 const X_ASSIGN: u8 = 9;
 const X_BLOCK: u8 = 10;
-const X_CALL: u8 = 11;
 const X_TRY: u8 = 12;
 const X_IF: u8 = 13;
 const X_MATCH: u8 = 14;
@@ -101,6 +103,9 @@ const LITERAL_PROBE_ROUNDS: u64 = 4;
 const LITERAL_RESERVE: u64 = 1024;
 // `fill(start, end, value)`, Rust's `FillRange`; `copy_within` takes as many.
 const SEQ_FILL_RANGE_ARGS: u64 = 3;
+const SWAP_OPERATION: Str = "swap";
+const REPLACE_OPERATION: Str = "replace";
+const CHUNK_SEQ_FINISH_OPERATION: Str = "ChunkSeq::finish";
 const REPLACE_VALUE_ARG: u64 = 1;
 
 copy struct ConstantTypeFault {
@@ -191,7 +196,7 @@ struct Tc {
     guard_fault: Option[GuardFault],
     unary_fault: Option[UnaryFault],
     or_pattern_fault: Option[OrPatternFault],
-    receiver_mode_fault: Option[Ex],
+    passing_mode_fault: Option[(Ex, u8)],
     callable_fault: Option[Ex],
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
@@ -274,7 +279,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         guard_fault: Option::None,
         unary_fault: Option::None,
         or_pattern_fault: Option::None,
-        receiver_mode_fault: Option::None,
+        passing_mode_fault: Option::None,
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
@@ -1637,6 +1642,7 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
             refine_annotation(inout tc.types, hint, actual)
         };
         constrain_literals(inout tc, in a, arg, payload);
+        check_argument_mode(inout tc, in a, e, 0, TyPass::Sink, payload);
         box_type(inout tc.types, tc.world.k, cap, payload)
     } else if is_op(in tc, method, in "checkpoint") {
         watermark_type(inout tc.types, tc.world.k, cap)
@@ -1647,6 +1653,12 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
         let arg = call_arg_expr(in a, e, 0);
         let boxed = check_expr(inout tc, in a, arg, tc.infer_ty);
         check_region_access(inout tc, cap, boxed, a.ex(arg), method, false);
+        let pass = if is_op(in tc, method, in "take") {
+            TyPass::Sink
+        } else {
+            TyPass::In
+        };
+        check_argument_mode(inout tc, in a, e, 0, pass, boxed);
         let payload = if tc.types.name(boxed) == box_name && tc.types.arity(boxed) == 2 {
             let payload = tc.types.arg(boxed, 1);
             check_region_payload(inout tc, in a, payload, a.ex(arg), method);
@@ -1676,6 +1688,7 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
         let arg = call_arg_expr(in a, e, 0);
         let mark = check_owned_expr(inout tc, in a, arg, tc.infer_ty);
         check_region_access(inout tc, cap, mark, a.ex(arg), method, true);
+        check_argument_mode(inout tc, in a, e, 0, TyPass::Sink, mark);
         op.result
     } else {
         for i in 0..e.n {
@@ -1718,16 +1731,18 @@ fn check_sugar_effect_operation(
         }
     }
     for i in 0..e.n {
-        let param = if i < op.param_count {
-            a.param(wrapping_add(op.param_start, i)).ty
+        let argument = call_arg_expr(in a, e, i);
+        if i < op.param_count {
+            let param = a.param(wrapping_add(op.param_start, i));
+            let wanted = substitute(inout tc.types, param.ty, in inferred);
+            let actual = check_expr(inout tc, in a, argument, wanted);
+            check_argument_mode(inout tc, in a, e, i, param.pass, actual);
+            infer(inout tc.types, tc.world.k, param.ty, actual, in generics, inout inferred);
         } else {
-            tc.infer_ty
-        };
-        let wanted = substitute(inout tc.types, param, in inferred);
-        let actual = check_expr(inout tc, in a, call_arg_expr(in a, e, i), wanted);
-        infer(inout tc.types, tc.world.k, param, actual, in generics, inout inferred);
+            let _ = check_expr(inout tc, in a, argument, tc.infer_ty);
+        }
     }
-    if tc.sugar.policies.regions.len() != 0 {
+    if tc.sugar.policies.regions.len() != 0 || has_codegen_policy_at(in tc.sugar, e.s0) {
         let mut args = ChunkSeq::new[u32]();
         for i in 0..generics.len() {
             let ty = inferred.get(u32_at(in generics, i));
@@ -1803,9 +1818,9 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
     if lookup_var(in tc, name) != NONE32 {
         return Option::None;
     }
-    let swap = is_op(in tc, name, in "swap");
-    let replace = is_op(in tc, name, in "replace");
-    let finish = is_op(in tc, name, in "ChunkSeq::finish");
+    let swap = is_op(in tc, name, in SWAP_OPERATION);
+    let replace = is_op(in tc, name, in REPLACE_OPERATION);
+    let finish = is_op(in tc, name, in CHUNK_SEQ_FINISH_OPERATION);
     if !(swap || replace || finish) {
         return Option::None;
     }
@@ -1818,6 +1833,7 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
     let first = call_arg_expr(in a, e, 0);
     let first_ty = check_expr(inout tc, in a, first, tc.infer_ty);
     let first_pass = if finish { TyPass::Sink } else { TyPass::Inout };
+    check_argument_mode(inout tc, in a, e, 0, first_pass, first_ty);
     match site {
         Option::Some(site) => check_sugar_resolved_place(inout tc, in a, site, first, first_pass),
         Option::None => {},
@@ -1830,6 +1846,8 @@ fn check_sugar_named_sequence(inout tc: Tc, in a: Ast, e: Ex, ce: Ex) -> Option[
     } else {
         let second = call_arg_expr(in a, e, 1);
         let second_ty = check_expr(inout tc, in a, second, first_ty);
+        let mode = if swap { TyPass::Inout } else { TyPass::Sink };
+        check_argument_mode(inout tc, in a, e, REPLACE_VALUE_ARG, mode, second_ty);
         let pass = if swap {
             TyPass::Inout
         } else {
@@ -1863,6 +1881,9 @@ fn note_sugar_violation(inout tc: Tc, violation: u64) {
 }
 
 fn check_sugar_call_row(inout tc: Tc, e: Ex, actual: u32) {
+    if codegen_effect_denied(in tc.sugar, in tc.names, in tc.types, e.s0, e.s1, actual) {
+        note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
+    }
     if tc.sugar.policies.regions.len() == 0 {
         return;
     }
@@ -1958,6 +1979,7 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
                 }
             }
             let pass = tc.types.param_pass(callable, i);
+            check_argument_mode(inout tc, in a, e, i, pass, actual);
             check_projected_value_argument(inout tc, in a, arg, pass, actual);
         }
     }
@@ -1985,6 +2007,7 @@ fn check_sugar_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, ce: Ex)
         let actual = check_expr(inout tc, in a, arg, want);
         if i < w(signature.n) {
             let pass = tc.types.param_pass(callable, i);
+            check_argument_mode(inout tc, in a, e, i, pass, actual);
             check_projected_value_argument(inout tc, in a, arg, pass, actual);
         }
     }
@@ -2015,14 +2038,19 @@ fn is_foreign_op(in tc: Tc, sym: u32) -> bool {
 // (`$open`) records the argument's own type, which ffi.ves
 // `close_foreign_ops` reads the slice lengths from.
 fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
+    if has_codegen_policy_at(in tc.sugar, e.s0) {
+        note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
+    }
     let open = tc.names.intern(in OPEN_TYPE.as_bytes());
     for ai in 0..e.n {
         let av = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1)));
         let mut pt = tc.infer_ty;
+        let mut pass = TyPass::In;
         if ai < op.param_count {
             match a.pms.try_get(wrapping_add(op.param_start, ai)) {
                 Option::Some(pm) => {
                     pt = pm.ty;
+                    pass = pm.pass;
                 },
                 Option::None => {},
             }
@@ -2030,7 +2058,10 @@ fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
         if tc.types.kind(pt) == TyKind::Named && tc.types.name(pt) == open {
             pt = tc.infer_ty;
         }
-        let _at = check_expr(inout tc, in a, av, pt);
+        let actual = check_expr(inout tc, in a, av, pt);
+        if ai < op.param_count {
+            check_argument_mode(inout tc, in a, e, ai, pass, actual);
+        }
         constrain_literals(inout tc, in a, av, pt);
     }
     record_span(inout tc, ce.s0, ce.s1, op.result);
@@ -2675,8 +2706,8 @@ fn check_fn_call(
     if ce.kind == X_FIELD && ce.c != 0 {
         if receiver != NONE64 && f.param_count != 0 {
             check_receiver_mode(inout tc, ce, a.param(f.param_start).pass);
-        } else if tc.receiver_mode_fault.is_none() {
-            tc.receiver_mode_fault = Option::Some(ce);
+        } else if tc.passing_mode_fault.is_none() {
+            tc.passing_mode_fault = Option::Some((ce, PassingFault::Receiver));
         }
     }
     check_region_call_row(inout tc, f.effects, e);
@@ -2700,6 +2731,7 @@ fn check_fn_call(
             if pi < f.param_count {
                 let pm = a.param(wrapping_add(f.param_start, pi));
                 let at = check_projected_argument(inout tc, in a, av, pm.ty, pm);
+                check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                 if check_projections {
                     arg_types.push(at);
                 }
@@ -2754,6 +2786,7 @@ fn check_fn_call(
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
+                    check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                     if check_projections {
                         arg_types.push(at);
                     }
@@ -2813,7 +2846,7 @@ fn check_fn_call(
             }
         }
     }
-    if tc.sugar.policies.regions.len() != 0 {
+    if tc.sugar.policies.regions.len() != 0 || has_codegen_policy_at(in tc.sugar, e.s0) {
         let call_row = substitute_row(inout tc.types, f.effects, in vars);
         check_sugar_call_row(inout tc, e, call_row);
     }
@@ -2823,65 +2856,55 @@ fn check_fn_call(
     rty
 }
 
-fn receiver_mode_matches(expr: Ex, pass: u8) -> bool {
-    expr.c == 0 || expr.c == wrapping_add(widen_u64(EXPLICIT_PASS_BASE), widen_u64(pass))
-}
-
 fn check_receiver_mode(inout tc: Tc, ce: Ex, expected: u8) {
-    if !receiver_mode_matches(ce, expected) && tc.receiver_mode_fault.is_none() {
-        tc.receiver_mode_fault = Option::Some(ce);
+    if !receiver_mode_matches(ce, expected) && tc.passing_mode_fault.is_none() {
+        tc.passing_mode_fault = Option::Some((ce, PassingFault::Receiver));
     }
 }
 
-const RECEIVER_DIAGNOSTIC_NEWLINE: u8 = b'\n';
-
-fn write_receiver_mode_fault(fault: Ex, inout output: ChunkSeq[u8]) {
-    output.extend(in "E0308 receiver mode does not match the method parameter at ".as_bytes());
-    push_decimal(inout output, fault.s0);
-    output.extend(in "..".as_bytes());
-    push_decimal(inout output, fault.s1);
-    output.push(RECEIVER_DIAGNOSTIC_NEWLINE);
-}
-
-fn check_primitive_receiver_modes(inout context: Ctx, in a: Ast, inout output: ChunkSeq[u8]) {
-    for i in 0..a.exs.len() {
-        let call = a.ex(i);
-        if call.kind != X_CALL {
-            continue;
-        }
-        let callee = a.ex(call.a);
-        if callee.kind != X_FIELD || callee.c == 0 {
-            continue;
-        }
-        let primitive = resolve_seq_call(inout context, in a, call, callee, false);
-        let method = n32(callee.b);
-        if primitive.matched && primitive.has_receiver {
-            let pass = if context.names.spells(method, in "try_get_mut".as_bytes())
-                || context.names.spells(method, in "as_slice_mut".as_bytes())
-            {
-                TyPass::Inout
-            } else {
-                primitive.receiver_pass
-            };
-            if !receiver_mode_matches(callee, pass) {
-                write_receiver_mode_fault(callee, inout output);
-            }
-        } else {
-            let tiled = resolve_tiled(inout context, in a, call, method, callee.a);
-            if tiled.matched && !receiver_mode_matches(callee, tiled.receiver_pass) {
-                write_receiver_mode_fault(callee, inout output);
-            }
-        }
-    }
-}
-const CALL_ARG_STRIDE: u64 = 2;
+const BINARY_INTRINSIC_ARGUMENTS: u64 = 2;
 
 fn call_arg_expr(in a: Ast, e: Ex, ai: u64) -> u64 {
-    u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, CALL_ARG_STRIDE), 1)))
+    u64_at(in a.xs, e.b +% ai *% CALL_ARG_WORDS +% CALL_ARG_VALUE_OFFSET)
+}
+
+fn call_arg_mode(in a: Ast, e: Ex, ai: u64) -> u64 {
+    a.x(e.b +% ai *% CALL_ARG_WORDS)
 }
 
 fn call_arg_is_shared(in a: Ast, e: Ex, ai: u64) -> bool {
-    u64_at(in a.xs, wrapping_add(e.b, wrapping_mul(ai, CALL_ARG_STRIDE))) == widen_u64(TyPass::In)
+    wrapping_u8(call_arg_mode(in a, e, ai)) == TyPass::In
+}
+
+fn call_argument_is_place(in tc: Tc, in a: Ast, id: u64) -> bool {
+    let mut value = a.ex(id);
+    while value.kind == X_FIELD || value.kind == X_INDEX {
+        value = a.ex(value.a);
+    }
+    value.kind == X_NAME && lookup_var(in tc, n32(value.a)) != NONE32
+}
+
+fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8, ty: u32) {
+    let written = call_arg_mode(in a, call, ai);
+    if tc.passing_mode_fault.is_some() || call_arg_is_receiver(written) {
+        return;
+    }
+    let value = call_arg_expr(in a, call, ai);
+    let site = a.ex(value);
+    if call_arg_mode_explicit(written) {
+        if wrapping_u8(written) != pass {
+            tc.passing_mode_fault = Option::Some((site, PassingFault::Argument));
+        }
+    } else if pass == TyPass::Inout {
+        tc.passing_mode_fault = Option::Some((site, PassingFault::MissingInout));
+    } else if pass == TyPass::Sink
+        && ty != NONE32
+        && tc.types.kind(ty) != TyKind::Infer
+        && call_argument_is_place(in tc, in a, value)
+        && projected_argument_pass(inout tc, in a, pass, ty) == TyPass::Sink
+    {
+        tc.passing_mode_fault = Option::Some((site, PassingFault::MissingSink));
+    }
 }
 
 // The name a call `e` calls when it is a plain name not bound as a local
@@ -3463,20 +3486,25 @@ fn literal_fits(in tc: Tc, in a: Ast, eid: u64, ty: u32) -> bool {
     if lit.kind != X_LITERAL || (lit.a != Lit::Int && lit.a != Lit::WideInt) {
         return false;
     }
+    // Place IR represents signed integers in two's complement. Recover the
+    // magnitude before applying an explicit negation or checking a target.
+    let encoded_negative = lit.a == Lit::Int && lit.c >= I128_SIGN_WORD;
+    let (lo, hi) = if encoded_negative {
+        (0 -% lit.b, if lit.b == 0 { 0 -% lit.c } else { ~lit.c })
+    } else {
+        (lit.b, lit.c)
+    };
+    let negative = (lo != 0 || hi != 0) && negative != encoded_negative;
     let named = tc.types.kind(ty) == TyKind::Named && tc.types.arity(ty) == 0;
     if named && tc.types.name(ty) == tc.world.k.u128_ {
-        return !negative || (lit.b == 0 && lit.c == 0);
+        return !negative;
     }
     if named && tc.types.name(ty) == tc.world.k.i128_ {
-        // The high word stays below the sign bit (`-2^127` aside).
-        return lit.c < I128_SIGN_WORD;
+        return hi < I128_SIGN_WORD || (negative && hi == I128_SIGN_WORD && lo == 0);
     }
     let (bits, signed) = int_kind(in tc.types, in tc.world, ty);
-    bits != 0 && int_fits(lit.b, lit.c, negative, bits, signed)
+    bits != 0 && int_fits(lo, hi, negative, bits, signed)
 }
-
-// The high word of 2^127, where an `i128`'s magnitude stops fitting.
-const I128_SIGN_WORD: u64 = 0x8000000000000000;
 
 fn is_float_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
     match a.exs.try_get(eid) {
@@ -3525,6 +3553,7 @@ fn check_math_call(inout tc: Tc, in a: Ast, e: Ex, callee: Ex, expected: u32) ->
         }
     }
     for i in 0..e.n {
+        check_argument_mode(inout tc, in a, e, i, TyPass::In, ty);
         if i != typed {
             let _ = check_expr(inout tc, in a, call_arg_expr(in a, e, i), ty);
         }
@@ -3589,7 +3618,7 @@ fn check_try(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
             let concrete = tc.types.named(result, in args);
             constrain_literals(inout tc, in a, e.a, concrete);
         }
-        if !early && sugar_applies(inout tc, e) {
+        if !early && (sugar_applies(inout tc, e) || has_codegen_policy_at(in tc.sugar, e.s0)) {
             let actual = failure_row(inout tc.names, inout tc.types, error);
             check_sugar_call_row(inout tc, e, actual);
         }
@@ -3977,8 +4006,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
             tc.types.named0(nm)
         }
     } else if e.kind == X_FIELD {
-        if e.c != 0 && tc.receiver_mode_fault.is_none() {
-            tc.receiver_mode_fault = Option::Some(e);
+        if e.c != 0 && tc.passing_mode_fault.is_none() {
+            tc.passing_mode_fault = Option::Some((e, PassingFault::Receiver));
         }
         let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
         let ft = field_step(inout tc.types, inout tc.names, in tc.world, bt, n32(e.b), false);
@@ -4670,7 +4699,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             return check_sugar_value_call(inout tc, in a, callable, e, ce);
                         }
                     }
-                    if tc.region_active {
+                    if tc.region_active || has_codegen_policy_at(in tc.sugar, e.s0) {
                         let callable = lookup_var(in tc, cname);
                         if callable != NONE32 && tc.types.kind(callable) == TyKind::Fn {
                             return check_sugar_value_call(inout tc, in a, callable, e, ce);
@@ -4688,7 +4717,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 tc.infer_ty
                             );
                             let mut rest = e;
-                            rest.b = wrapping_add(e.b, CALL_ARG_STRIDE);
+                            rest.b = wrapping_add(e.b, CALL_ARG_WORDS);
                             rest.n = wrapping_sub(e.n, 1);
                             match trait_call(inout tc, in a, tq, tm, recv, rest, ce, expected) {
                                 Option::Some(rt) => return rt,
@@ -4735,7 +4764,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     Option::None => {},
                                 }
                             }
-                            if authored && lookup_var(in tc, cname) == NONE32 {
+                            if local == NONE32 {
                                 match find_eop(in a, inout tc.names, cname) {
                                     Option::Some((ef, op)) => {
                                         certify_sugar_call(inout tc, eid);
@@ -4743,6 +4772,8 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     },
                                     Option::None => {},
                                 }
+                            }
+                            if authored && local == NONE32 {
                                 match check_sugar_named_sequence(inout tc, in a, e, ce) {
                                     Option::Some(result) => {
                                         certify_sugar_call(inout tc, eid);
@@ -4792,7 +4823,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             let reverse_same_int = adt == NONE32
                                 && same_int
                                 && !is_rot
-                                && e.n == CALL_ARG_STRIDE
+                                && e.n == BINARY_INTRINSIC_ARGUMENTS
                                 && tc.types.kind(expected) == TyKind::Infer
                                 && is_int_lit_expr(in tc, in a, call_arg_expr(in a, e, 0))
                                 && !is_int_lit_expr(in tc, in a, call_arg_expr(in a, e, 1));
@@ -4801,9 +4832,12 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 let at1 = check_expr(inout tc, in a, av1, tc.infer_ty);
                                 let av0 = call_arg_expr(in a, e, 0);
                                 arg0_ty = check_expr(inout tc, in a, av0, at1);
+                                check_argument_mode(inout tc, in a, e, 0, TyPass::In, arg0_ty);
+                                check_argument_mode(inout tc, in a, e, 1, TyPass::In, at1);
                             } else {
-                                let finish = is_op(in tc, cname, in "ChunkSeq::finish");
-                                let replace = is_op(in tc, cname, in "replace");
+                                let swap = is_op(in tc, cname, in SWAP_OPERATION);
+                                let finish = is_op(in tc, cname, in CHUNK_SEQ_FINISH_OPERATION);
+                                let replace = is_op(in tc, cname, in REPLACE_OPERATION);
                                 for ai in 0..e.n {
                                     let av = call_arg_expr(in a, e, ai);
                                     let mut pt = tc.infer_ty;
@@ -4847,9 +4881,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     }
                                     let raw_pass = a.x(wrapping_add(
                                         e.b,
-                                        wrapping_mul(ai, CALL_ARG_STRIDE)
+                                        wrapping_mul(ai, CALL_ARG_WORDS)
                                     ));
-                                    if raw_pass == widen_u64(TyPass::Inout) {
+                                    if wrapping_u8(raw_pass) == TyPass::Inout {
                                         check_projection_access(inout tc, in a, av, TyPass::Inout);
                                     }
                                     let consumes = adt != NONE32
@@ -4860,6 +4894,27 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     } else {
                                         check_expr(inout tc, in a, av, pt)
                                     };
+                                    if is_builtin {
+                                        check_argument_mode(inout tc, in a, e, ai, TyPass::In, at);
+                                    } else if swap || (replace && ai == 0) {
+                                        check_argument_mode(
+                                            inout tc,
+                                            in a,
+                                            e,
+                                            ai,
+                                            TyPass::Inout,
+                                            at
+                                        );
+                                    } else if consumes && adt == NONE32 {
+                                        check_argument_mode(
+                                            inout tc,
+                                            in a,
+                                            e,
+                                            ai,
+                                            TyPass::Sink,
+                                            at
+                                        );
+                                    }
                                     if ai == 0 {
                                         arg0_ty = at;
                                     }
@@ -4908,10 +4963,10 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 && e.m == 1
                             {
                                 named1(inout tc, tc.world.k.tiled_seq, n32(u64_at(in a.xs, e.c)))
-                            } else if is_op(in tc, cname, in "swap") {
+                            } else if is_op(in tc, cname, in SWAP_OPERATION) {
                                 // The place primitives (`SeqOp::Swap`, `SeqOp::Replace`).
                                 tc.unit_ty
-                            } else if is_op(in tc, cname, in "replace") {
+                            } else if is_op(in tc, cname, in REPLACE_OPERATION) {
                                 arg0_ty
                             } else if is_op(in tc, cname, in "String::new") {
                                 tc.types.named0(tc.names.intern(in "String".as_bytes()))
@@ -4999,7 +5054,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                     Option::None => {},
                                 }
                             }
-                            if sugar_applies(inout tc, e) {
+                            if sugar_applies(inout tc, e)
+                                || has_codegen_policy_at(in tc.sugar, e.s0)
+                            {
                                 let callable = field_step(
                                     inout tc.types,
                                     inout tc.names,
@@ -5030,13 +5087,21 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             if is_op(in tc, mname, in "len") && array_element(in tc, bt) != NONE32 {
                                 check_receiver_mode(inout tc, ce, TyPass::In);
                             }
+                            let chunk = tname == tc.world.k.chunk_seq;
                             for ai in 0..e.n {
-                                let av = u64_at(
-                                    in a.xs,
-                                    wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1))
-                                );
+                                let av = call_arg_expr(in a, e, ai);
                                 let pt = seq_arg_goal(inout tc, bt, mname, ai, e.n);
-                                let _at = check_expr(inout tc, in a, av, pt);
+                                let at = check_expr(inout tc, in a, av, pt);
+                                if chunk || tname == tc.world.k.slice {
+                                    if let Option::Some(pass) = seq_element_pass(
+                                        in tc.names,
+                                        mname,
+                                        ai,
+                                        chunk
+                                    ) {
+                                        check_argument_mode(inout tc, in a, e, ai, pass, at);
+                                    }
+                                }
                             }
                             let seq_result = seq_method_result(inout tc, bt, mname);
                             let rty = if seq_result != NONE32 {
@@ -5058,7 +5123,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 || is_op(in tc, mname, in "reserve")
                                 || is_op(in tc, mname, in "fill")
                                 || is_op(in tc, mname, in "fill_range")
-                                || is_op(in tc, mname, in "swap")
+                                || is_op(in tc, mname, in SWAP_OPERATION)
                                 || is_op(in tc, mname, in "push_str")
                             {
                                 tc.unit_ty
@@ -5079,7 +5144,7 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                                 let sl_nm = tc.names.intern(in "Slice".as_bytes());
                                 named1(inout tc, sl_nm, a0)
                             } else if (is_op(in tc, mname, in "get_or")
-                                || is_op(in tc, mname, in "replace"))
+                                || is_op(in tc, mname, in REPLACE_OPERATION))
                                 && tc.types.arity(bt) > 0
                             {
                                 tc.types.arg(bt, 0)
@@ -5149,12 +5214,19 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
                             return rty;
                         },
                     }
-                } else if ce.kind == X_INDEX || sugar_applies(inout tc, e) {
+                } else if ce.kind == X_INDEX
+                    || sugar_applies(inout tc, e)
+                    || has_codegen_policy_at(in tc.sugar, e.s0)
+                {
                     let callable = check_expr(inout tc, in a, e.a, tc.infer_ty);
                     if tc.types.kind(callable) == TyKind::Fn {
                         if sugar_applies(inout tc, e) {
                             certify_sugar_call(inout tc, eid);
                             return check_sugar_value_call(inout tc, in a, callable, e, ce);
+                        }
+                        if has_codegen_policy_at(in tc.sugar, e.s0) {
+                            let row = tc.types.node(callable).r2;
+                            check_sugar_call_row(inout tc, e, row);
                         }
                         return check_value_call(inout tc, in a, callable, e);
                     }
@@ -5168,6 +5240,9 @@ fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         for ai in 0..e.n {
             let av = u64_at(in a.xs, wrapping_add(e.b, wrapping_add(wrapping_mul(ai, 2), 1)));
             let _at = check_expr(inout tc, in a, av, tc.infer_ty);
+        }
+        if has_codegen_policy_at(in tc.sugar, e.s0) {
+            note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
         }
         expected
     } else {
@@ -5657,7 +5732,7 @@ fn check_fn_with_literal_typing(
     let guard_fault = tc.guard_fault;
     let unary_fault = tc.unary_fault;
     let or_pattern_fault = tc.or_pattern_fault;
-    let receiver_mode_fault = tc.receiver_mode_fault;
+    let passing_mode_fault = tc.passing_mode_fault;
     let callable_fault = tc.callable_fault;
     let projection_fault = tc.projection_fault;
     // The trait calls the run records, dropped with its spans on a rerun.
@@ -5684,7 +5759,7 @@ fn check_fn_with_literal_typing(
         tc.guard_fault = guard_fault;
         tc.unary_fault = unary_fault;
         tc.or_pattern_fault = or_pattern_fault;
-        tc.receiver_mode_fault = receiver_mode_fault;
+        tc.passing_mode_fault = passing_mode_fault;
         tc.callable_fault = callable_fault;
         tc.projection_fault = projection_fault;
         check_fn_body(inout tc, in a, f);
@@ -5704,7 +5779,7 @@ fn check_fn_with_literal_typing(
     tc.guard_fault = guard_fault;
     tc.unary_fault = unary_fault;
     tc.or_pattern_fault = or_pattern_fault;
-    tc.receiver_mode_fault = receiver_mode_fault;
+    tc.passing_mode_fault = passing_mode_fault;
     tc.callable_fault = callable_fault;
     tc.projection_fault = projection_fault;
     check_fn_body(inout tc, in a, f);
@@ -5753,7 +5828,7 @@ fn dummy_tc(k: Known) -> Tc {
         guard_fault: Option::None,
         unary_fault: Option::None,
         or_pattern_fault: Option::None,
-        receiver_mode_fault: Option::None,
+        passing_mode_fault: Option::None,
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
@@ -5825,7 +5900,7 @@ fn rebuild_tc(
         guard_fault: tc_guard_fault,
         unary_fault: tc_unary_fault,
         or_pattern_fault: tc_or_pattern_fault,
-        receiver_mode_fault: tc_receiver_mode_fault,
+        passing_mode_fault: tc_passing_mode_fault,
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
@@ -5940,7 +6015,7 @@ fn rebuild_tc(
         guard_fault: tc_guard_fault,
         unary_fault: tc_unary_fault,
         or_pattern_fault: tc_or_pattern_fault,
-        receiver_mode_fault: tc_receiver_mode_fault,
+        passing_mode_fault: tc_passing_mode_fault,
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
@@ -6104,7 +6179,7 @@ pub fn typecheck_ast_traits(
             || tc.guard_fault.is_some()
             || tc.unary_fault.is_some()
             || tc.or_pattern_fault.is_some()
-            || tc.receiver_mode_fault.is_some()
+            || tc.passing_mode_fault.is_some()
             || tc.callable_fault.is_some()
             || tc.projection_fault.is_some()
         {
@@ -6138,7 +6213,7 @@ pub fn typecheck_ast_traits(
             let mut dtc = dummy_tc(tc.world.k);
             swap(inout tc, inout dtc);
             let (ntc, next_perm) = rebuild_tc(
-                dtc,
+                sink dtc,
                 m,
                 tc_perm,
                 tc_perm_end,
@@ -6278,8 +6353,8 @@ pub fn typecheck_ast_traits(
         push_decimal(inout region_errors, fault.s1);
         region_errors.push(10);
     }
-    if let Option::Some(fault) = tc.receiver_mode_fault {
-        write_receiver_mode_fault(fault, inout region_errors);
+    if let Option::Some((site, kind)) = tc.passing_mode_fault {
+        write_passing_mode_fault(site, kind, inout region_errors);
     } else {
         check_primitive_receiver_modes(inout context, in a, inout region_errors);
     }
@@ -6576,7 +6651,7 @@ fn vector_family(in tc: Tc, qual: u32, m: u32) -> (u8, u8) {
         if is_op(in tc, m, in "extract") {
             return (VI_EXTRACT, 0);
         }
-        if is_op(in tc, m, in "replace") {
+        if is_op(in tc, m, in REPLACE_OPERATION) {
             return (VI_REPLACE, 0);
         }
         if is_op(in tc, m, in "shuffle") {

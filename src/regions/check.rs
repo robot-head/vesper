@@ -75,7 +75,7 @@ impl Checker<'_> {
         };
         let arity = match op {
             "checkpoint" | "used" => 0,
-            "box" | "get" | "take" | "rewind" | "commit" => 1,
+            "box" | "get" | crate::regions::TAKE_OPERATION | "rewind" | "commit" => 1,
             "set" => 2,
             _ => usize::MAX,
         };
@@ -114,7 +114,7 @@ impl Checker<'_> {
                     .unwrap_or(Type::Infer);
                 let actual = self.expr_expected(&args[0].expr, env, Usage::Own, &hint);
                 if !args[0].explicit {
-                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &actual);
+                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &actual, env);
                 }
                 if hint != Type::Infer {
                     self.expect_type(&hint, &actual, args[0].expr.span.clone());
@@ -133,15 +133,15 @@ impl Checker<'_> {
                 }
                 regions::box_type(&cap, payload)
             }
-            "get" | "set" | "take" => {
-                let usage = if op == "take" {
+            "get" | "set" | crate::regions::TAKE_OPERATION => {
+                let usage = if op == crate::regions::TAKE_OPERATION {
                     Usage::Own
                 } else {
                     Usage::Borrow(Pass::In)
                 };
                 let boxed = self.expr(&args[0].expr, env, usage);
-                if op == "take" && !args[0].explicit {
-                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &boxed);
+                if op == crate::regions::TAKE_OPERATION && !args[0].explicit {
+                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &boxed, env);
                 }
                 let Some((label, payload)) = regions::box_parts(&boxed) else {
                     if boxed != Type::Infer {
@@ -189,7 +189,7 @@ impl Checker<'_> {
                             .with_help("move an affine or linear payload out with take"),
                         );
                     }
-                    "take" if mode == Mode::Copy => {
+                    crate::regions::TAKE_OPERATION if mode == Mode::Copy => {
                         self.diagnostics.push(
                             Diagnostic::new(
                                 "E0794",
@@ -217,7 +217,7 @@ impl Checker<'_> {
             "rewind" | "commit" => {
                 let mark = self.expr(&args[0].expr, env, Usage::Own);
                 if !args[0].explicit {
-                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &mark);
+                    self.record_place_marker(&args[0].expr, &span, Pass::Sink, &mark, env);
                 }
                 match regions::watermark_label(&mark) {
                     Some(l) if l == cap => {}

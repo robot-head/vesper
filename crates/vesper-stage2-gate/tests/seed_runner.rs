@@ -253,8 +253,14 @@ pub model Selected: Score for Point {
     type Out = u64;
     fn score(in self) -> u64 { self.n *% 2 }
 }
-pub trait Read { fn read(in self) -> u64; }
-impl Read for Point { fn read(in self) -> u64 { self.n } }
+pub trait Read {
+    fn read(in self) -> u64;
+    fn bump(inout self);
+}
+impl Read for Point {
+    fn read(in self) -> u64 { self.n }
+    fn bump(inout self) { self.n = self.n +% 1; }
+}
 "#;
         std::fs::write(package.join("src/left.ves"), module).unwrap();
         std::fs::write(package.join("src/right.ves"), module).unwrap();
@@ -266,8 +272,9 @@ impl Read for Point { fn read(in self) -> u64 { self.n } }
 
         let boxed = source.replace(
             "left_value(a) +% right_value",
-            r#"let boxed: Box[dyn rhs::Read] = Box::new[dyn self::right::Read](b);
-    if boxed.read() == 11 { left_value(a) +% right_value } else { 0 }"#,
+            r#"let mut boxed: Box[dyn rhs::Read] = Box::new[dyn self::right::Read](b);
+    boxed.bump();
+    if boxed.read() == 12 { left_value(a) +% right_value } else { 0 }"#,
         );
         std::fs::write(package.join("src/lib.ves"), boxed).unwrap();
         let error = build_compiler_package_probe(&compiler, &dir).unwrap_err();
@@ -635,8 +642,8 @@ fn main() -> u64 {
     let mut ticket = Ticket { n: 38 };
     let mut values = ChunkSeq[u64]::new();
     (inout values).push(3);
-    let sink: u64 = 0;
-    (inout ticket).bump((in values).len() +% (sink | 3));
+    let r#sink: u64 = 0;
+    (inout ticket).bump((in values).len() +% (r#sink | 3));
     (sink ticket).finish()
 }
 "#;
@@ -688,6 +695,177 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_checks_explicit_argument_modes() {
+    with_large_stack(|| {
+        let dir = fresh("argument-modes");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn read(value: u64) -> u64 { value }
+fn read_generic[T: copy](value: T) -> T { value }
+fn main() -> u64 {
+    let mut value: u64 = 42;
+    let callback: copy fn(u64) -> u64 = |x| x;
+    read(value)
+}
+"#;
+        for (label, expression) in [
+            ("direct", "read(inout value)"),
+            ("generic", "read_generic(sink value)"),
+            ("indirect", "callback(inout value)"),
+        ] {
+            let invalid = source.replace("read(value)", expression);
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(error.contains("E0308 argument mode"), "{error}");
+        }
+        for (label, expression) in [("implicit", "read(value)"), ("explicit", "read(in value)")] {
+            let valid = source.replace("read(value)", expression);
+            let component = build(&compiler, &dir, label, &valid).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42
+            );
+        }
+
+        let required = r#"
+affine struct Payload { amount: u64 }
+fn take(sink payload: Payload) -> u64 { payload.amount }
+fn increment(inout value: u64) { value = value +% 1; }
+fn take_copy(sink value: u64) -> u64 { value }
+fn main() -> u64 {
+    let mut value = 19u64;
+    increment(inout value);
+    let payload = Payload { amount: 21 };
+    take(sink payload) +% take(Payload { amount: 1 }) +% take_copy(value)
+}
+"#;
+        for (label, from, to, diagnostic) in [
+            (
+                "missing-inout",
+                "increment(inout value)",
+                "increment(value)",
+                "E0314 mutating argument needs inout",
+            ),
+            (
+                "missing-sink",
+                "take(sink payload)",
+                "take(payload)",
+                "E0314 move from a non-copy place needs sink",
+            ),
+        ] {
+            let invalid = required.replace(from, to);
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(error.contains(diagnostic), "{error}");
+        }
+        let component = build(&compiler, &dir, "required", required).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let regional_indirect = r#"
+fn main() -> u64 {
+    region r(cap = 8) {
+        let callback: copy fn(inout u64) = |inout x| { x = x +% 1; };
+        let mut value = 41u64;
+        callback(inout value);
+        value
+    }
+}
+"#;
+        let missing = regional_indirect.replace("callback(inout value)", "callback(value)");
+        let error = build(&compiler, &dir, "region-indirect-missing", &missing).unwrap_err();
+        assert!(
+            error.contains("E0314 mutating argument needs inout"),
+            "{error}"
+        );
+        let component = build(&compiler, &dir, "region-indirect", regional_indirect).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let primitive = r#"
+fn main() -> u64 {
+    let mut left = 1u64;
+    let mut right = 41u64;
+    swap(inout left, inout right);
+    wrapping_add(in left, in right)
+}
+"#;
+        let missing = primitive.replace("swap(inout left", "swap(left");
+        let error = build(&compiler, &dir, "swap-missing", &missing).unwrap_err();
+        assert!(
+            error.contains("E0314 mutating argument needs inout"),
+            "{error}"
+        );
+        let wrong = primitive.replace("wrapping_add(in left", "wrapping_add(sink left");
+        let error = build(&compiler, &dir, "arithmetic-marked", &wrong).unwrap_err();
+        assert!(error.contains("E0308 argument mode"), "{error}");
+        let component = build(&compiler, &dir, "primitive-markers", primitive).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let sequence = r#"
+affine struct Payload { value: u64 }
+fn main() -> u64 {
+    let mut values = ChunkSeq::new[Payload]();
+    let item = Payload { value: 15 };
+    values.push(sink item);
+    values.push(Payload { value: 25 });
+    let mut copies = ChunkSeq::new[u64]();
+    let number = 40u64;
+    copies.push(number);
+    values.len() +% (copies[?0] ?? 0)
+}
+"#;
+        let missing = sequence.replace("values.push(sink item)", "values.push(item)");
+        let error = build(&compiler, &dir, "push-missing", &missing).unwrap_err();
+        assert!(
+            error.contains("E0314 move from a non-copy place needs sink"),
+            "{error}"
+        );
+        let component = build(&compiler, &dir, "sequence-markers", sequence).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let effect = r#"
+affine struct Payload { value: u64 }
+linear effect Publish {
+    fn send(sink payload: Payload) -> u64;
+}
+fn main() -> u64 {
+    handle Publish in {
+        let payload = Payload { value: 42 };
+        Publish::send(sink payload)
+    } with {
+        send(payload, resume) => resume(payload.value),
+    }
+}
+"#;
+        let labeled = effect
+            .replace("handle Publish in", "handle publisher: Publish in")
+            .replace("Publish::send", "publisher.send");
+        for (label, source) in [("effect", effect), ("labeled-effect", labeled.as_str())] {
+            let missing = source.replace("send(sink payload)", "send(payload)");
+            let error = build(&compiler, &dir, &format!("{label}-missing"), &missing).unwrap_err();
+            assert!(
+                error.contains("E0314 move from a non-copy place needs sink"),
+                "{error}"
+            );
+            let component = build(&compiler, &dir, label, source).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42
+            );
+        }
+    });
+}
+
+#[test]
 fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
     with_large_stack(|| {
         let dir = fresh("call-sugar");
@@ -696,19 +874,25 @@ fn stage2_expands_hygienic_call_sugar_with_lazy_syntax() {
         write_probe(
             &package,
             &manifest("call-sugar"),
-            r#"use self::helpers::{when as choose, twice};
+            r#"use self::helpers::{gather, when as choose, twice};
 fn touch(inout n: u64) -> u64 { n = n +% 1; 20 }
 fn main() -> u64 {
     let mut n = 0u64;
     let omitted = choose!(false, touch(inout n),);
     let repeated = twice!(touch(inout n));
-    1 +% n +% omitted +% repeated
+    gather!(1) +% n +% omitted +% repeated
 }
 "#,
         );
         std::fs::write(
             package.join("src/helpers.ves"),
-            r#"pub sugar when : call {
+            r#"pub sugar gather : call {
+    rule (gather!($value:expr)) => {{
+        let r#out = $value;
+        r#out
+    }}
+}
+pub sugar when : call {
     rule (when!($guard:expr_syntax, $body:expr_syntax,)) => {
         if $guard { $body } else { 0 }
     }
@@ -1036,6 +1220,47 @@ fn main() -> u64 {
         let error =
             build(&compiler, &dir, "overlapping-fixed-array-element", &invalid).unwrap_err();
         assert!(error.contains("E0301"), "{error}");
+
+        let dynamic = r#"
+copy struct Board { data: [u64; 2] }
+const START: Board = Board { data: [40, 11] };
+fn index(inout visits: u64) -> u64 {
+    visits = visits +% 1;
+    0
+}
+fn aborting(inout value: u64) eff [Fail[RuntimeError]] {
+    value = value +% 1;
+    Fail::raise(RuntimeError::IndexOutOfBounds)
+}
+fn main() -> u64 {
+    let mut local = START;
+    let mut visits = 0u64;
+    handle Fail[RuntimeError] in {
+        aborting(inout local.data[index(inout visits)]);
+    } with {
+        raise(_) => (),
+    };
+    if START.data[0] == 40 && local.data[1] == 11 { local.data[0] +% visits } else { 0 }
+}
+"#;
+        for (name, source, expected) in [
+            ("dynamic-index-writeback", dynamic.to_owned(), 42),
+            (
+                "dynamic-index-bounds",
+                dynamic.replace(
+                    "    0
+}", "    2
+}",
+                ),
+                41,
+            ),
+        ] {
+            let component = build(&compiler, &dir, name, &source).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                expected
+            );
+        }
     });
 }
 
@@ -1339,6 +1564,37 @@ fn main() -> u64 {
                 "{name}"
             );
         }
+
+        let consuming = r#"
+linear struct Token { value: u64 }
+fn main() -> u64 {
+    region r(cap = 16) {
+        let mark = r.checkpoint();
+        let token = Token { value: 42 };
+        let boxed = r.box(sink token);
+        let Token { value } = r.take(sink boxed);
+        r.commit(sink mark);
+        value
+    }
+}
+"#;
+        for (label, marker) in [
+            ("region-box-missing-sink", "sink token"),
+            ("region-take-missing-sink", "sink boxed"),
+            ("region-commit-missing-sink", "sink mark"),
+        ] {
+            let invalid = consuming.replace(marker, marker.strip_prefix("sink ").unwrap());
+            let error = build(&compiler, &dir, label, &invalid).unwrap_err();
+            assert!(
+                error.contains("E0314 move from a non-copy place needs sink"),
+                "{error}"
+            );
+        }
+        let component = build(&compiler, &dir, "region-consume", consuming).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
@@ -1371,6 +1627,46 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let arithmetic = r#"
+const WIDTH: u64 = (1u64 <<% 65) +| 0;
+const TAG: u8 = 255u8 << 1;
+const CEILING: u8 = 64u8 *| 4;
+const COMPLEMENT: u8 = ~0u8;
+const FLOOR: i8 = -120i8 -| 30;
+const PRODUCT: i8 = -80i8 *| 2;
+const SIGN: i8 = -4i8 >>% -7i8;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [1, 42];
+    match (254u8, 255u8, 255u8, -128i8, -128i8, -2i8) {
+        (TAG, CEILING, COMPLEMENT, FLOOR, PRODUCT, SIGN) => pair[1],
+        _ => 0
+    }
+}"#;
+        let component = build(&compiler, &dir, "typed-integer-folds", arithmetic).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let shift_count = r#"
+const WIDTH: u32 = b'\x02' :> u32;
+const TAG: u8 = 1 <<% (255 +| 2);
+const NARROW: u8 = 1 <<% (255u8 +| 2);
+const NEGATIVE: u8 = 1 <<% -7i16;
+const BY_NAME: u8 = 1 <<% COUNT;
+const COUNT: u8 = 1;
+fn dynamic() -> u8 { 1 <<% (255 +| 2) }
+fn main() -> u64 {
+    let items: [u64; WIDTH] = [0, 42];
+    match (2u8, 128u8, 2u8, 2u8, dynamic()) {
+        (TAG, NARROW, NEGATIVE, BY_NAME, TAG) => items[1],
+        _ => 0
+    }
+}"#;
+        let component = build(&compiler, &dir, "constant-shift-counts", shift_count).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
         for (label, source) in [
             (
                 "unknown-length",
@@ -1388,6 +1684,47 @@ fn main() -> u64 {
             let error = build(&compiler, &dir, label, source).unwrap_err();
             assert!(error.contains("E0221"), "{label}: {error}");
         }
+    });
+}
+
+#[test]
+fn stage2_executes_wide_integer_surface_operators() {
+    with_large_stack(|| {
+        let dir = fresh("wide-integer-operators");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn unsigned(a: u128, b: u128) -> (u128, u128, u128) { (a +| b, a -| b, a *| b) }
+fn signed(a: i128, b: i128) -> (i128, i128, i128) { (a +| b, a -| b, a *| b) }
+fn left(a: u128, amount: i16) -> u128 { a <<% amount }
+fn right(a: i128, amount: u128) -> i128 { a >>% amount }
+fn narrow(a: u8, amount: u128) -> u8 { a <<% amount }
+fn checked(a: u8, amount: i128) -> u8 eff [Fail[ArithOverflow]] { a >> amount }
+fn main() -> u64 {
+    let umax = 340282366920938463463374607431768211455u128;
+    let imax = 170141183460469231731687303715884105727i128;
+    let imin = -170141183460469231731687303715884105728i128;
+    let count = 18446744073709551617u128;
+    let (ua, _, um) = unsigned(umax, 2);
+    let (_, us, _) = unsigned(1, umax);
+    let (ia, _, _) = signed(imax, 2);
+    let (_, is_, im) = signed(imin, 2);
+    let (_, _, forward) = signed(imin, -1);
+    let (_, _, reverse) = signed(-1, imin);
+    let (_, _, normal) = signed(-3, 14);
+    let rejected = handle Fail[ArithOverflow] in { checked(42, imin) } with {
+        return _value => false,
+        raise(_error, _resume) => true,
+    };
+    if ua == umax && um == umax && us == 0 && ia == imax && is_ == imin && im == imin
+        && forward == imax && reverse == imax && normal == -42 && left(21, -127i16) == 42
+        && right(-84, count) == -42 && narrow(21, count) == 42u8 && rejected
+    { 42 } else { 0 }
+}"#;
+        let component = build(&compiler, &dir, "wide-integer-operators", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
@@ -1534,16 +1871,22 @@ fn main() -> u64 {
     let pair: [u64; WIDTH] = [20, 22];
     let (a, b) = pair;
     let signed: (i8, i8, i8) = (-6, -128, 31);
-    match (a +% b, true, signed) { (RESULT, ENABLED, (LOW, WRAPPED, MASK)) => RESULT, _ => 0 }
+    match (a +% b, true, signed, 2u64) {
+        (RESULT, ENABLED, (LOW, WRAPPED, MASK), WIDTH) => RESULT,
+        _ => 0
+    }
 }
-#[test]
 "#,
         );
         std::fs::write(
             package.join("src/numbers.ves"),
             "use self::raw::VALUE as seed;
 pub const BITS: u64 = (seed << 5) | 4;
-pub const N: u64 = seed +% 1;
+pub const N: u64 = {
+    let width: u64 = seed;
+    let width: u64 = width +% 1;
+    width
+};
 pub const DISABLED: bool = false;
 pub const START: i8 = 0 - 4;",
         )
@@ -1553,6 +1896,28 @@ pub const START: i8 = 0 - 4;",
             "pub const VALUE: u64 = INPUT; const INPUT: u64 = 1;",
         )
         .unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let imported = r#"
+use @vesper/cranelift::{Ty};
+use @vesper/cranelift::codes::{TyCode};
+fn main() -> u64 {
+    let ty = Ty { code: 5 };
+    if ty.code == TyCode::I128 && ty.code == @vesper/cranelift::codes::TyCode::I128 {
+        42
+    } else { 0 }
+}"#;
+        let manifest = support::packages::source_probe_manifest(
+            "imported-value-enum",
+            "@vesper/cranelift",
+            "packages/vesper-cranelift",
+            imported,
+        );
+        write_probe(&package, &manifest, imported);
         let component = build_compiler_package_probe(&compiler, &dir).unwrap();
         assert_eq!(
             support::run(&component, &support::Ctx::default()).unwrap(),
@@ -1673,10 +2038,16 @@ const SOURCE: Board = {
     Board { row, low }
 };
 const ROW: [u64; 2] = {
-    let word = 0x0123_4567_89ab_cdefu64;
+    let row = ORIGINAL.row;
+    let word = row[1];
     let first = word;
-    let word = 0xfedc_ba98_7654_323bu64;
+    let word = SECOND;
     [first, word]
+};
+const SECOND: u64 = ORIGINAL.row[0];
+const ORIGINAL: Board = Board {
+    row: [0xfedc_ba98_7654_323bu64, 0x0123_4567_89ab_cdefu64],
+    low: 0
 };
 fn main() -> u64 {
     let mut local = ALIAS;
@@ -1700,6 +2071,100 @@ fn main() -> u64 {
         ]
         .concat();
         assert!(core.windows(words.len()).any(|bytes| bytes == words));
+        let wide = r#"
+copy struct WideTable { first: u128, second: i128 }
+const FIRST: u128 = 0x1133557799bbddff0123456789abc001u128 +% 41u128;
+const SECOND: i128 = -0x00112233445566778899aabbccddeeffi128 -% 22i128;
+const TABLE: WideTable = WideTable { first: FIRST, second: SECOND };
+fn main() -> u64 {
+    let mut local = TABLE;
+    local.first = 0;
+    if local.first == 0u128 && TABLE.first == 0x1133557799bbddff0123456789abc02au128
+        && TABLE.second == -0x00112233445566778899aabbccddef15i128
+    { 42 } else { 0 }
+}
+"#;
+        let component = build(&compiler, &dir, "wide-static-tables", wide).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        for value in [
+            0x1133_5577_99bb_ddff_0123_4567_89ab_c02au128.to_le_bytes(),
+            (-0x0011_2233_4455_6677_8899_aabb_ccdd_ef15i128).to_le_bytes(),
+        ] {
+            assert!(core.windows(value.len()).any(|bytes| bytes == value));
+        }
+        let enums = r#"
+copy enum Reading { Missing, Sample(u128, f32) }
+const READING: Reading = Reading::Sample(340282366920938463463374607431768211455, -1.5);
+const MISSING: Reading = Reading::Missing;
+const OPT: Option[u64] = Option::Some(42);
+fn main() -> u64 {
+    match (READING, MISSING, OPT) {
+        (Reading::Sample(n, x), Reading::Missing, Option::Some(value)) =>
+            if n == 340282366920938463463374607431768211455 && x == -1.5f32 { value } else { 0 },
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "static-enum-tables", enums).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let payload = u64::from((-1.5f32).to_bits()).to_le_bytes();
+        assert!(core.windows(payload.len()).any(|bytes| bytes == payload));
+        let scalars = r#"
+const FLAT: f32 = (16_777_216.0 + 1.0) - 16_777_216.0;
+const NEGATIVE_ZERO: f32 = -0.0;
+const NAN: f64 = 0.0 / 0.0;
+const NEGATIVE_NAN: f64 = -NAN;
+const INF: f32 = 1.0 / 0.0;
+const TOTAL: f64 = 40.5 + 1.5;
+const NUMBERS: [f64; 2] = [TOTAL, TOTAL / 2.0];
+const NAME: Str = LABEL;
+const LABEL: Str = "ok";
+const WORDS: [u64; 2] = {
+    let value: u64 = 0x1234_5678_9abc_def0;
+    [value +% 1, ~value]
+};
+const TRUTH: bool = {
+    let x: bool = true;
+    !x || x
+};
+const SIGNED: [i64; 2] = {
+    let value: i64 = 37_014_234_111;
+    [-value, value]
+};
+fn main() -> u64 {
+    if FLAT == 0.0f32 && NEGATIVE_ZERO.to_bits() == 0x8000_0000u32
+        && NAN.to_bits() == 0x7ff8_0000_0000_0000u64
+        && NEGATIVE_NAN.to_bits() == 0xfff8_0000_0000_0000u64 && INF.to_bits() == 0x7f80_0000u32
+        && NUMBERS[0] == 42.0 && NUMBERS[1] == 21.0 && NAME.len() == 2
+        && TRUTH && WORDS[0] +% WORDS[1] == 0 && SIGNED[0] == -37_014_234_111i64 {
+        42
+    } else {
+        0
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "checked-scalar-tables", scalars).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        let values = [42.0f64.to_le_bytes(), 21.0f64.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
+        let word = 0x1234_5678_9abc_def0u64;
+        let values = [(word + 1).to_le_bytes(), (!word).to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
+        let word = 37_014_234_111i64;
+        let values = [(-word).to_le_bytes(), word.to_le_bytes()].concat();
+        assert!(core.windows(values.len()).any(|bytes| bytes == values));
     });
 }
 
@@ -2170,7 +2635,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 }
             }
         ";
-        let copy_take = "fn main() -> i64 { region r { let b = r.box(1); r.take(b) } }";
+        let copy_take = "fn main() -> i64 { region r { let b = r.box(1); r.take(sink b) } }";
         for (name, src, expected) in [
             (
                 "region-brands",
@@ -2237,7 +2702,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 "region-affine-move",
                 "affine struct A { v: i64 }
                  fn main() -> i64 { region r {
-                     let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(b); v
+                     let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(sink b); v
                  } }",
                 "E0303: use of moved place 'b'",
             ),
@@ -2246,7 +2711,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 "linear struct T { v: i64 }
                  fn main() -> i64 { region r {
                      let b = r.box(T { v: 1 }); let m = r.checkpoint();
-                     r.rewind(m); let T { v } = r.take(b); v
+                     r.rewind(sink m); let T { v } = r.take(sink b); v
                  } }",
                 "E0795: cannot rewind while the linear region payload 'b' is live",
             ),
