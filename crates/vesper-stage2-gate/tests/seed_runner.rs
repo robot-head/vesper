@@ -351,6 +351,35 @@ fn main() -> u64 {
 "#;
         let error = build(&compiler, &dir, "live-linear", invalid).unwrap_err();
         assert!(error.contains("E0302"), "{error}");
+
+        let closure = r#"
+linear struct Ticket { id: u64 }
+fn main() -> u64 {
+    let callback: [fn(Option[u64]) -> Option[u64]; 1] = [
+        |value: Option[u64]| -> Option[u64] {
+            let ticket = Ticket { id: 1 };
+            let Ticket { id } = ticket;
+            let n = value?;
+            Option::Some(n +% id)
+        }
+    ];
+    match (callback[0](Option::Some(41)), callback[0](Option::None)) {
+        (Option::Some(answer), Option::None) => answer,
+        _ => 0,
+    }
+}
+"#;
+        let component = build(&compiler, &dir, "closure-some-and-none", closure).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let invalid = closure.replace(
+            "let Ticket { id } = ticket;\n            let n = value?;",
+            "let n = value?;\n            let Ticket { id } = ticket;",
+        );
+        let error = build(&compiler, &dir, "closure-live-linear", &invalid).unwrap_err();
+        assert!(error.contains("E0302"), "{error}");
     });
 }
 
