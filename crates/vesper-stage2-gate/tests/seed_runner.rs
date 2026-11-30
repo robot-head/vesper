@@ -1627,6 +1627,46 @@ fn main() -> u64 {
             support::run(&component, &support::Ctx::default()).unwrap(),
             42
         );
+        let arithmetic = r#"
+const WIDTH: u64 = (1u64 <<% 65) +| 0;
+const TAG: u8 = 255u8 << 1;
+const CEILING: u8 = 64u8 *| 4;
+const COMPLEMENT: u8 = ~0u8;
+const FLOOR: i8 = -120i8 -| 30;
+const PRODUCT: i8 = -80i8 *| 2;
+const SIGN: i8 = -4i8 >>% -7i8;
+fn main() -> u64 {
+    let pair: [u64; WIDTH] = [1, 42];
+    match (254u8, 255u8, 255u8, -128i8, -128i8, -2i8) {
+        (TAG, CEILING, COMPLEMENT, FLOOR, PRODUCT, SIGN) => pair[1],
+        _ => 0
+    }
+}"#;
+        let component = build(&compiler, &dir, "typed-integer-folds", arithmetic).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let shift_count = r#"
+const WIDTH: u32 = b'\x02' :> u32;
+const TAG: u8 = 1 <<% (255 +| 2);
+const NARROW: u8 = 1 <<% (255u8 +| 2);
+const NEGATIVE: u8 = 1 <<% -7i16;
+const BY_NAME: u8 = 1 <<% COUNT;
+const COUNT: u8 = 1;
+fn dynamic() -> u8 { 1 <<% (255 +| 2) }
+fn main() -> u64 {
+    let items: [u64; WIDTH] = [0, 42];
+    match (2u8, 128u8, 2u8, 2u8, dynamic()) {
+        (TAG, NARROW, NEGATIVE, BY_NAME, TAG) => items[1],
+        _ => 0
+    }
+}"#;
+        let component = build(&compiler, &dir, "constant-shift-counts", shift_count).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
         for (label, source) in [
             (
                 "unknown-length",
@@ -1644,6 +1684,47 @@ fn main() -> u64 {
             let error = build(&compiler, &dir, label, source).unwrap_err();
             assert!(error.contains("E0221"), "{label}: {error}");
         }
+    });
+}
+
+#[test]
+fn stage2_executes_wide_integer_surface_operators() {
+    with_large_stack(|| {
+        let dir = fresh("wide-integer-operators");
+        let compiler = stage_a(&dir);
+        let source = r#"
+fn unsigned(a: u128, b: u128) -> (u128, u128, u128) { (a +| b, a -| b, a *| b) }
+fn signed(a: i128, b: i128) -> (i128, i128, i128) { (a +| b, a -| b, a *| b) }
+fn left(a: u128, amount: i16) -> u128 { a <<% amount }
+fn right(a: i128, amount: u128) -> i128 { a >>% amount }
+fn narrow(a: u8, amount: u128) -> u8 { a <<% amount }
+fn checked(a: u8, amount: i128) -> u8 eff [Fail[ArithOverflow]] { a >> amount }
+fn main() -> u64 {
+    let umax = 340282366920938463463374607431768211455u128;
+    let imax = 170141183460469231731687303715884105727i128;
+    let imin = -170141183460469231731687303715884105728i128;
+    let count = 18446744073709551617u128;
+    let (ua, _, um) = unsigned(umax, 2);
+    let (_, us, _) = unsigned(1, umax);
+    let (ia, _, _) = signed(imax, 2);
+    let (_, is_, im) = signed(imin, 2);
+    let (_, _, forward) = signed(imin, -1);
+    let (_, _, reverse) = signed(-1, imin);
+    let (_, _, normal) = signed(-3, 14);
+    let rejected = handle Fail[ArithOverflow] in { checked(42, imin) } with {
+        return _value => false,
+        raise(_error, _resume) => true,
+    };
+    if ua == umax && um == umax && us == 0 && ia == imax && is_ == imin && im == imin
+        && forward == imax && reverse == imax && normal == -42 && left(21, -127i16) == 42
+        && right(-84, count) == -42 && narrow(21, count) == 42u8 && rejected
+    { 42 } else { 0 }
+}"#;
+        let component = build(&compiler, &dir, "wide-integer-operators", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
     });
 }
 
@@ -1821,6 +1902,28 @@ pub const START: i8 = 0 - 4;",
             42
         );
 
+        let imported = r#"
+use @vesper/cranelift::{Ty};
+use @vesper/cranelift::codes::{TyCode};
+fn main() -> u64 {
+    let ty = Ty { code: 5 };
+    if ty.code == TyCode::I128 && ty.code == @vesper/cranelift::codes::TyCode::I128 {
+        42
+    } else { 0 }
+}"#;
+        let manifest = support::packages::source_probe_manifest(
+            "imported-value-enum",
+            "@vesper/cranelift",
+            "packages/vesper-cranelift",
+            imported,
+        );
+        write_probe(&package, &manifest, imported);
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
         use std::fmt::Write;
         let mut chain = String::new();
         let length = 1024;
@@ -1968,6 +2071,31 @@ fn main() -> u64 {
         ]
         .concat();
         assert!(core.windows(words.len()).any(|bytes| bytes == words));
+        let wide = r#"
+copy struct WideTable { first: u128, second: i128 }
+const FIRST: u128 = 0x1133557799bbddff0123456789abc001u128 +% 41u128;
+const SECOND: i128 = -0x00112233445566778899aabbccddeeffi128 -% 22i128;
+const TABLE: WideTable = WideTable { first: FIRST, second: SECOND };
+fn main() -> u64 {
+    let mut local = TABLE;
+    local.first = 0;
+    if local.first == 0u128 && TABLE.first == 0x1133557799bbddff0123456789abc02au128
+        && TABLE.second == -0x00112233445566778899aabbccddef15i128
+    { 42 } else { 0 }
+}
+"#;
+        let component = build(&compiler, &dir, "wide-static-tables", wide).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+        let core = vwasm::first_core_module(&component).expect("core module");
+        for value in [
+            0x1133_5577_99bb_ddff_0123_4567_89ab_c02au128.to_le_bytes(),
+            (-0x0011_2233_4455_6677_8899_aabb_ccdd_ef15i128).to_le_bytes(),
+        ] {
+            assert!(core.windows(value.len()).any(|bytes| bytes == value));
+        }
         let enums = r#"
 copy enum Reading { Missing, Sample(u128, f32) }
 const READING: Reading = Reading::Sample(340282366920938463463374607431768211455, -1.5);
