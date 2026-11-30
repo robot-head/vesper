@@ -738,7 +738,13 @@ impl<'a> Parser<'a> {
         }
     }
     fn bump(&mut self) -> String {
-        self.bump_token().to_owned()
+        let kind = self.kind();
+        let text = self.bump_token();
+        if kind == K::Lower {
+            lexer::lower_name(text).to_owned()
+        } else {
+            text.to_owned()
+        }
     }
     fn bump_token(&mut self) -> &'a str {
         self.trivia();

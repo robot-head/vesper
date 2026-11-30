@@ -644,6 +644,27 @@ fn main() -> u64 {
 }
 
 #[test]
+fn stage2_resolves_escaped_lower_names() {
+    with_large_stack(|| {
+        let dir = fresh("raw-identifiers");
+        let compiler = stage_a(&dir);
+        let source = r#"
+struct Record { r#out: u64 }
+fn read(r#in: Record) -> u64 { r#in.r#out }
+fn main() -> u64 {
+    let record = Record { r#out: 42 };
+    read(record)
+}
+"#;
+        let component = build(&compiler, &dir, "raw-identifiers", source).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+    });
+}
+
+#[test]
 fn stage2_checks_implicit_sequence_view_loans() {
     with_large_stack(|| {
         let dir = fresh("sequence-view-loans");

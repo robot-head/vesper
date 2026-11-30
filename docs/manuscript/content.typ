@@ -531,7 +531,7 @@ FieldPatList   ::= '..' ','?
                  | LowerIdent ( ':' Pat )? ( ',' FieldPatList? )? ;
 
 UpperIdent     ::= /[A-Z][A-Za-z0-9_]*/ ;
-LowerIdent     ::= /[a-z_][A-Za-z0-9_]*/ ;
+LowerIdent     ::= /[a-z_][A-Za-z0-9_]*/ | 'r#' /[a-z_][A-Za-z0-9_]*/ ;
 DecDigits      ::= /[0-9][0-9_]*/ ;
 IntLit         ::= ( DecDigits | /0[xX][0-9a-fA-F_]+/
                    | /0[bB][01][01_]*/ | /0[oO][0-7][0-7_]*/ ) IntKind? ;
@@ -546,6 +546,8 @@ ByteStringLit  ::= 'b' '"' ( RawASCII | ByteEscape )* '"' ;
 ```
 
 Within a numeric token, `_` is a separator and contributes no digit. Each decimal float component starts with a digit. For example, `1_000.5_00e-0_3` has the same value as `1000.500e-03`. An adjacent suffix fixes the literal's type in an expression or pattern. Separators may precede the suffix. For example, `0xff_u8` and `1u64` are typed integers, and `1.0f32` and `1f64` are typed floats. A signed integer suffix permits the kind's minimum as a negated literal. The magnitude and sign must fit the stated integer kind. A floating suffix rounds the decimal value directly to its stated width using ties to even, with overflow rounding to infinity.
+
+A lower-case identifier can begin with `r#` to use a keyword spelling as a name. For example, `r#in` has the name `in` in the binding table. Source locations and lossless syntax retain the prefix.
 
 Binary and octal integer literals require a digit immediately after the radix prefix. For example, `0b10_10` and `0o12` both denote ten. Array lengths can use these same integer spellings.
 
