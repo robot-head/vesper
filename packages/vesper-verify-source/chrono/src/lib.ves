@@ -42,13 +42,18 @@ fn args(inout text: ChunkSeq[u8], arity: u64, typed: bool) {
     }
 }
 fn append_name(inout text: ChunkSeq[u8], in bytes: Slice[u8], witness: Witness) {
-    text.extend(in bytes[witness.name_start..witness.name_end]);
+    append_span(inout text, in bytes, witness.name_start, witness.name_end);
 }
+fn append_span(inout text: ChunkSeq[u8], in bytes: Slice[u8], start: u64, end: u64) {
+    text.extend(in bytes[start..end]);
+}
+
 fn replay_metadata(
     in schema: Str,
     in source: Str,
     in report: Report,
-    in name: Slice[u8]
+    name_start: u64,
+    name_end: u64
 ) -> ChunkSeq[u8] {
     let mut metadata = ChunkSeq::new[u8]();
     metadata.extend(in schema.as_bytes());
@@ -57,7 +62,7 @@ fn replay_metadata(
     digest_hex(blake3(in source.as_bytes()), inout hash_text);
     metadata.extend(in hash_text.as_bytes());
     metadata.extend(in "\n".as_bytes());
-    metadata.extend(in name);
+    append_span(inout metadata, in source.as_bytes(), name_start, name_end);
     metadata.extend(in "\n".as_bytes());
     push_decimal(inout metadata, report.start);
     metadata.extend(in "..".as_bytes());
@@ -83,8 +88,13 @@ pub fn encode(in source: Str, in report: Report, witness: Witness) -> Option[Art
         boolean(inout pin, b);
         push_u64_le(inout tape, if b { 1 } else { 0 });
     }
-    let name = source.as_bytes()[witness.name_start..witness.name_end];
-    let metadata = replay_metadata(in SCHEMA, in source, in report, in name);
+    let metadata = replay_metadata(
+        in SCHEMA,
+        in source,
+        in report,
+        witness.name_start,
+        witness.name_end
+    );
     let mut key = String::new();
     digest_hex(blake3(in metadata.as_slice()), inout key);
     pin.extend(in ")\n    fn test_verify_".as_bytes());
@@ -187,12 +197,11 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
         || w.width < MIN_WORD_BITS
         || w.width > MAX_REPLAY_INPUT_BITS
         || (w.width & wrapping_sub(w.width, 1)) != 0
-        || w.arity > MAX_REPLAY_INPUT_BITS / w.width
+        || w.arity > MAX_REPLAY_INPUT_BITS
+        || wrapping_mul(w.arity, w.width) > MAX_REPLAY_INPUT_BITS
     {
         return Option::None;
     }
-    let bytes = source.as_bytes();
-    let name = bytes[w.name_start..w.name_end];
     let mut tape = ChunkSeq::new[u8]();
     let mut pin = ChunkSeq::new[u8]();
     pin.extend(in "test {\n    @test_case(".as_bytes());
@@ -204,7 +213,7 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
         push_decimal(inout pin, value);
         push_u64_le(inout tape, value);
     }
-    let metadata = replay_metadata(in WORD_SCHEMA, in source, in report, in name);
+    let metadata = replay_metadata(in WORD_SCHEMA, in source, in report, w.name_start, w.name_end);
     let mut key = String::new();
     digest_hex(blake3(in metadata.as_slice()), inout key);
     pin.extend(in ")\n    fn test_verify_".as_bytes());
@@ -220,7 +229,7 @@ pub fn encode_word(in source: Str, in report: Report, w: WordWitness) -> Option[
         pin.extend(in " { return true; }\n".as_bytes());
     }
     pin.extend(in "        let observed = ".as_bytes());
-    pin.extend(in name);
+    append_span(inout pin, in source.as_bytes(), w.name_start, w.name_end);
     pin.extend(in "(".as_bytes());
     word_args(inout pin, w, false);
     // Pin the concrete failing return for these arguments.
@@ -251,7 +260,7 @@ test {
             Option::Some(v) => v,
             Option::None => return false,
         };
-        let metadata = replay_metadata(in WORD_SCHEMA, in src, in report, in "bad".as_bytes());
+        let metadata = replay_metadata(in WORD_SCHEMA, in src, in report, w.name_start, w.name_end);
         let mut key = ChunkSeq::new[u8]();
         digest_bytes(blake3(in metadata.as_slice()), inout key);
         let opened = match open_bundle(
