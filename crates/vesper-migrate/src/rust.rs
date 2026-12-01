@@ -1397,6 +1397,95 @@ impl Analyzer {
                     } else {
                         PointerAccess::In
                     };
+                    #[cfg(feature = "vesper-port")]
+                    {
+                        let inner_kind = match &**inner {
+                            RTy::Scalar(_) => 0u8,
+                            RTy::Named(_) => 1,
+                            RTy::Slice(_) | RTy::Str => 2,
+                            _ => 3,
+                        };
+                        let is_known_struct =
+                            matches!(&**inner, RTy::Named(n) if self.structs.contains_key(n));
+                        match crate::binding::migrate_rust_classify_ref_param(
+                            p.static_ref,
+                            inner_kind,
+                            is_known_struct,
+                        ) {
+                            0 => sys_refuse(
+                                (
+                                    RefusalReason::PointerParameter,
+                                    format!(
+                                        "`{}`: a static or lifetime-bounded borrow may be kept by the callee, so it is not a `nocapture` pointer",
+                                        p.name
+                                    ),
+                                ),
+                                &mut sys_err,
+                            ),
+                            1 => {
+                                let RTy::Scalar(e) = &**inner else {
+                                    unreachable!("class 1 requires RTy::Scalar");
+                                };
+                                sys_params.push((
+                                    pname.clone(),
+                                    SysParam::Pointer {
+                                        pointee: SysPointee::Scalar(*e),
+                                        access,
+                                        nullable: false,
+                                    },
+                                ));
+                            }
+                            2 => {
+                                let RTy::Named(n) = &**inner else {
+                                    unreachable!("class 2 requires RTy::Named");
+                                };
+                                sys_params.push((
+                                    pname.clone(),
+                                    SysParam::Pointer {
+                                        pointee: SysPointee::Struct(n.clone()),
+                                        access,
+                                        nullable: false,
+                                    },
+                                ));
+                            }
+                            3 => {
+                                let RTy::Named(n) = &**inner else {
+                                    unreachable!("class 3 requires RTy::Named");
+                                };
+                                sys_refuse(
+                                    (
+                                        RefusalReason::PointerParameter,
+                                        format!(
+                                            "`{}`: borrowed `{n}` is not an integer or wire struct; point to its integer carrier",
+                                            p.name
+                                        ),
+                                    ),
+                                    &mut sys_err,
+                                );
+                            }
+                            4 => sys_refuse(
+                                (
+                                    RefusalReason::NotCAbi,
+                                    format!(
+                                        "`{}`: Rust slices are fat pointers, not C ABI values; use an annotated pointer and length",
+                                        p.name
+                                    ),
+                                ),
+                                &mut sys_err,
+                            ),
+                            _ => sys_refuse(
+                                (
+                                    RefusalReason::Aggregate,
+                                    format!(
+                                        "`{}`: borrowed aggregates are not modelled by .vsys",
+                                        p.name
+                                    ),
+                                ),
+                                &mut sys_err,
+                            ),
+                        }
+                    }
+                    #[cfg(not(feature = "vesper-port"))]
                     match &**inner {
                         _ if p.static_ref => sys_refuse(
                             (
@@ -1515,6 +1604,71 @@ impl Analyzer {
         matches!(t, RTy::Named(n) if self.enum_carriers.get(n).is_some_and(|c| c.is_ok()))
     }
 
+    #[cfg(feature = "vesper-port")]
+    fn sys_value(&self, t: &RTy) -> Result<SysValue, Why> {
+        let (rty_kind, enum_state) = match t {
+            RTy::Unit => (0u8, 0u8),
+            RTy::Scalar(_) => (1, 0),
+            RTy::Bool => (2, 0),
+            RTy::Prim(_, _) => (3, 0),
+            RTy::Named(n) => match self.enum_carriers.get(n) {
+                Some(Ok(_)) => (4, 1),
+                Some(Err(_)) => (4, 2),
+                None => (4, 0),
+            },
+            _ => (5, 0),
+        };
+        Ok(
+            match crate::binding::migrate_rust_classify_sys_value(rty_kind, enum_state) {
+                0 => SysValue::Unit,
+                1 => {
+                    let RTy::Scalar(s) = t else {
+                        unreachable!("class 1 requires RTy::Scalar");
+                    };
+                    SysValue::Scalar(*s)
+                }
+                2 => SysValue::Bool,
+                3 => {
+                    let RTy::Prim(p, r) = t else {
+                        unreachable!("class 3 requires RTy::Prim");
+                    };
+                    return Err((*r, format!("`{p}` has no .vsys carrier")));
+                }
+                4 => {
+                    let RTy::Named(n) = t else {
+                        unreachable!("class 4 requires RTy::Named");
+                    };
+                    SysValue::Enum(n.clone())
+                }
+                5 => {
+                    let RTy::Named(n) = t else {
+                        unreachable!("class 5 requires RTy::Named");
+                    };
+                    let Some(Err(r)) = self.enum_carriers.get(n) else {
+                        unreachable!("class 5 requires Err enum carrier");
+                    };
+                    return Err((r.reason, format!("enum `{n}`: {}", r.detail)));
+                }
+                6 => {
+                    let RTy::Named(n) = t else {
+                        unreachable!("class 6 requires RTy::Named");
+                    };
+                    return Err((
+                        RefusalReason::Aggregate,
+                        format!("struct `{n}` by value is not modelled by .vsys"),
+                    ));
+                }
+                _ => {
+                    return Err((
+                        RefusalReason::NotCAbi,
+                        format!("`{}` is not a C ABI value", t.vesper()),
+                    ));
+                }
+            },
+        )
+    }
+
+    #[cfg(not(feature = "vesper-port"))]
     fn sys_value(&self, t: &RTy) -> Result<SysValue, Why> {
         Ok(match t {
             RTy::Unit => SysValue::Unit,
@@ -1768,40 +1922,95 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
         let carrier = if let Some(d) = bad {
             Err(Refusal::new(&item, RefusalReason::UnsupportedType, d))
         } else {
-            let unsigned = reprs.iter().find_map(|r| match r.as_str() {
-                "u8" => Some(Scalar::U8),
-                "u16" => Some(Scalar::U16),
-                "u32" => Some(Scalar::U32),
-                "u64" => Some(Scalar::U64),
-                _ => None,
-            });
-            match unsigned {
-                Some(s) => {
-                    let max = if s.bits() == 64 {
-                        u64::MAX as i128
-                    } else {
-                        (1i128 << s.bits()) - 1
-                    };
-                    if variants.iter().all(|(_, v)| (0..=max).contains(v)) {
-                        Ok(s)
-                    } else {
-                        Err(Refusal::new(
-                            &item,
-                            RefusalReason::UnsupportedType,
-                            "discriminant outside the carrier range",
-                        ))
+            #[cfg(feature = "vesper-port")]
+            {
+                let mut buf = Vec::new();
+                let mut starts = Vec::with_capacity(reprs.len());
+                let mut lens = Vec::with_capacity(reprs.len());
+                for r in &reprs {
+                    starts.push(buf.len() as u64);
+                    lens.push(r.len() as u64);
+                    buf.extend_from_slice(r.as_bytes());
+                }
+                let mut discr_u64 = Vec::with_capacity(variants.len());
+                let mut discr_in_u64 = Vec::with_capacity(variants.len());
+                for (_, v) in &variants {
+                    match u64::try_from(*v) {
+                        Ok(u) => {
+                            discr_u64.push(u);
+                            discr_in_u64.push(1);
+                        }
+                        Err(_) => {
+                            discr_u64.push(0);
+                            discr_in_u64.push(0);
+                        }
                     }
                 }
-                None if reprs.iter().any(|r| r.starts_with('i')) => Err(Refusal::new(
-                    &item,
-                    RefusalReason::ImplementationDefinedCarrier,
-                    "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)",
-                )),
-                None => Err(Refusal::new(
-                    &item,
-                    RefusalReason::ImplementationDefinedCarrier,
-                    "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier",
-                )),
+                match crate::binding::migrate_rust_enum_carrier(
+                    &buf,
+                    &starts,
+                    &lens,
+                    &discr_u64,
+                    &discr_in_u64,
+                ) {
+                    1 => Ok(Scalar::U8),
+                    2 => Ok(Scalar::U16),
+                    3 => Ok(Scalar::U32),
+                    4 => Ok(Scalar::U64),
+                    5 => Err(Refusal::new(
+                        &item,
+                        RefusalReason::UnsupportedType,
+                        "discriminant outside the carrier range",
+                    )),
+                    6 => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)",
+                    )),
+                    _ => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier",
+                    )),
+                }
+            }
+            #[cfg(not(feature = "vesper-port"))]
+            {
+                let unsigned = reprs.iter().find_map(|r| match r.as_str() {
+                    "u8" => Some(Scalar::U8),
+                    "u16" => Some(Scalar::U16),
+                    "u32" => Some(Scalar::U32),
+                    "u64" => Some(Scalar::U64),
+                    _ => None,
+                });
+                match unsigned {
+                    Some(s) => {
+                        let max = if s.bits() == 64 {
+                            u64::MAX as i128
+                        } else {
+                            (1i128 << s.bits()) - 1
+                        };
+                        if variants.iter().all(|(_, v)| (0..=max).contains(v)) {
+                            Ok(s)
+                        } else {
+                            Err(Refusal::new(
+                                &item,
+                                RefusalReason::UnsupportedType,
+                                "discriminant outside the carrier range",
+                            ))
+                        }
+                    }
+                    None if reprs.iter().any(|r| r.starts_with('i')) => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)",
+                    )),
+                    None => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier",
+                    )),
+                }
             }
         };
         a.enum_carriers.insert(name.clone(), carrier.clone());
@@ -1821,29 +2030,97 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
         let mut fields = vec![];
         let mut wire_fields = vec![];
         let reprs = repr(&s.attrs);
-        let mut wire_err: Option<Refusal> = if reprs.iter().all(|r| r == "C") && !reprs.is_empty() {
-            None
+        #[cfg(feature = "vesper-port")]
+        let repr_class = {
+            let mut buf = Vec::new();
+            let mut starts = Vec::with_capacity(reprs.len());
+            let mut lens = Vec::with_capacity(reprs.len());
+            for r in &reprs {
+                starts.push(buf.len() as u64);
+                lens.push(r.len() as u64);
+                buf.extend_from_slice(r.as_bytes());
+            }
+            crate::binding::migrate_rust_classify_repr(&buf, &starts, &lens)
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let repr_class = if reprs.iter().all(|r| r == "C") && !reprs.is_empty() {
+            0u8
         } else if reprs.iter().any(|r| r == "C") {
-            Some(Refusal::new(
+            1u8
+        } else {
+            2u8
+        };
+        let mut wire_err: Option<Refusal> = match repr_class {
+            0 => None,
+            1 => Some(Refusal::new(
                 &item,
                 RefusalReason::WireLayout,
                 format!(
                     "#[repr({})] modifiers change size or alignment, which the wire declaration does not model",
                     reprs.join(", ")
                 ),
-            ))
-        } else {
-            Some(Refusal::new(
+            )),
+            _ => Some(Refusal::new(
                 &item,
                 RefusalReason::WireLayout,
                 "no #[repr(C)]: Rust struct layout is unspecified",
-            ))
+            )),
         };
         for f in s.fields.iter() {
             let fname = f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
             let ty = a
                 .rty(&f.ty, Some(name), 0)
                 .expect("refused structs were filtered");
+            #[cfg(feature = "vesper-port")]
+            let wire = {
+                let (kind, is_byte_elem, has_len, len_fits_usize) = match &ty {
+                    RTy::Scalar(_) => (0u8, false, false, false),
+                    RTy::Bool => (1, false, false, false),
+                    RTy::Named(n) if a.structs.contains_key(n) => (2, false, false, false),
+                    RTy::Array(e, n) => (
+                        3,
+                        matches!(**e, RTy::Scalar(Scalar::U8 | Scalar::I8)),
+                        true,
+                        usize::try_from(*n).is_ok(),
+                    ),
+                    _ => (6, false, false, false),
+                };
+                match crate::binding::migrate_c_classify_wire_type(
+                    kind,
+                    is_byte_elem,
+                    has_len,
+                    len_fits_usize,
+                ) {
+                    0 => {
+                        let RTy::Scalar(sc) = &ty else {
+                            unreachable!("class 0 requires RTy::Scalar");
+                        };
+                        let bits = u16::from(sc.bits());
+                        Some(WireType::Integer(if sc.signed() {
+                            Integer::signed(bits, Endian::Native)
+                        } else {
+                            Integer::unsigned(bits, Endian::Native)
+                        }))
+                    }
+                    1 => Some(WireType::Bool),
+                    2 => {
+                        let RTy::Named(n) = &ty else {
+                            unreachable!("class 2 requires RTy::Named");
+                        };
+                        Some(WireType::Struct(n.clone()))
+                    }
+                    3 => {
+                        let RTy::Array(_, n) = &ty else {
+                            unreachable!("class 3 requires RTy::Array");
+                        };
+                        Some(WireType::ByteArray(
+                            usize::try_from(*n).expect("len_fits_usize checked"),
+                        ))
+                    }
+                    _ => None,
+                }
+            };
+            #[cfg(not(feature = "vesper-port"))]
             let wire = match &ty {
                 RTy::Scalar(sc) => {
                     let bits = u16::from(sc.bits());

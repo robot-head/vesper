@@ -7,7 +7,8 @@ use @vesper/cert::arrangement::Link;
 use @vesper/cert::integer_receipt::{check as check_integer, valid_shape, write_values};
 use @vesper/cert::lrat_binary::check_rup;
 use @vesper/cert::mixed_receipt::{
-    Query as MixedQuery, check as check_mixed, database as mixed_database, encode as encode_mixed
+    Query as MixedQuery, check as check_mixed, database as mixed_database, encode as encode_mixed,
+    derive_arrangements
 };
 use @vesper/sundance::lrat::{encode, encode_arrays};
 use @vesper/sundance::combined_search::Witness as MixedProofs;
@@ -26,6 +27,7 @@ pub const MAX_RECEIPT_BYTES: u64 = 16777216;
 pub const KERNEL_VERSION: Str = "vesper-cert/boolean-rup-model/1";
 const WORD_KERNEL_VERSION: Str = "vesper-cert/aig-rup-model/1";
 const MIXED_KERNEL_VERSION: Str = "vesper-cert/euf-lia-rup/1";
+const DERIVED_MIXED_VERSION: Str = "vesper-cert/euf-lia-derived-rup/1";
 const INTEGER_KERNEL_VERSION: Str = "vesper-cert/exact-farkas/1";
 const SOURCE_FORMAT: Str = "vesper-source/boolean-contract/1";
 const COMPONENT_FORMAT: Str = "vesper-source/component/1";
@@ -70,6 +72,31 @@ pub struct Receipts {
     logic: ChunkSeq[u8],
     trust: ChunkSeq[u8],
 }
+
+pub copy struct ReceiptCursor {
+    position: u64,
+    end: u64,
+    hits: u64,
+    complete: bool
+}
+
+pub fn checkpoint(in tape: Receipts) -> ReceiptCursor {
+    ReceiptCursor {
+        position: tape.pos,
+        end: tape.output.len(),
+        hits: tape.hits,
+        complete: tape.complete
+    }
+}
+
+// Restore the append-only stream before retrying the same source query.
+pub fn rewind(inout tape: Receipts, cursor: ReceiptCursor) {
+    tape.pos = cursor.position;
+    tape.output.truncate(cursor.end);
+    tape.hits = cursor.hits;
+    tape.complete = cursor.complete;
+}
+
 pub fn disabled() -> Receipts {
     Receipts {
         trial: false,
@@ -202,7 +229,10 @@ fn remaining_output(in tape: Receipts) -> u64 {
 fn record_hit(inout tape: Receipts, entry: Record) {
     tape.hits = wrapping_add(tape.hits, 1);
     if tape.complete && wrapping_sub(entry.end, entry.start) <= remaining_output(in tape) {
-        tape.output.extend(in tape.input.as_slice()[entry.start..entry.end]);
+        for i in entry.start..entry.end {
+            let byte = tape.input.try_get(i).unwrap_or(0);
+            tape.output.push(byte);
+        }
     } else {
         tape.complete = false;
     }
@@ -230,8 +260,21 @@ fn replay(
         Option::Some(value) => value,
         Option::None => return UNKNOWN,
     };
+    let status = replay_status(in tape, entry, variables, in literals, in offsets);
+    if status != UNKNOWN {
+        record_hit(inout tape, entry);
+    }
+    status
+}
+fn replay_status(
+    in tape: Receipts,
+    entry: Record,
+    variables: u64,
+    in literals: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64]
+) -> u64 {
     let data = tape.input.as_slice();
-    let status = if entry.tag == MODEL && wrapping_sub(entry.end, entry.payload) == variables {
+    if entry.tag == MODEL && wrapping_sub(entry.end, entry.payload) == variables {
         let mut model = ChunkSeq::new[u64]();
         for i in entry.payload..entry.end {
             model.push(widen_u64(data.try_get(i).unwrap_or(0)));
@@ -247,11 +290,7 @@ fn replay(
         PROVED
     } else {
         UNKNOWN
-    };
-    if status != UNKNOWN {
-        record_hit(inout tape, entry);
     }
-    status
 }
 pub fn resolve(
     in tags: ChunkSeq[u64],
@@ -458,6 +497,7 @@ fn mixed_digest(
     in query: MixedQuery,
     in vc: Slice[u8],
     limits: MixedLimits,
+    derivation_budget: u64,
     in tape: Receipts
 ) -> Digest {
     let mut formula = ChunkSeq::new[u8]();
@@ -492,6 +532,12 @@ fn mixed_digest(
     if limits.arrangement_rounds > 0 {
         word(inout config, limits.arrangement_rounds);
     }
+    let version = if derivation_budget > 0 {
+        word(inout config, derivation_budget);
+        DERIVED_MIXED_VERSION
+    } else {
+        MIXED_KERNEL_VERSION
+    };
     config.extend(in tape.source.as_slice());
     key(
         in formula.as_slice(),
@@ -499,7 +545,7 @@ fn mixed_digest(
         in tape.logic.as_slice(),
         in tape.trust.as_slice(),
         in config.as_slice(),
-        in MIXED_KERNEL_VERSION.as_bytes()
+        in version.as_bytes()
     )
 }
 fn mixed_bytes(
@@ -542,7 +588,7 @@ pub fn resolve_mixed(
     limits: MixedLimits,
     inout tape: Receipts
 ) -> u64 {
-    mixed_refutation(in query, in vc, limits, inout tape, false)
+    mixed_refutation(in query, in query, in vc, limits, 0, inout tape, false)
 }
 
 // An alternative proof route may try another solver on an unresolved query.
@@ -553,26 +599,68 @@ pub fn try_resolve_mixed(
     limits: MixedLimits,
     inout tape: Receipts
 ) -> u64 {
-    mixed_refutation(in query, in vc, limits, inout tape, true)
+    mixed_refutation(in query, in query, in vc, limits, 0, inout tape, true)
+}
+
+pub fn try_resolve_derived_mixed(
+    in query: MixedQuery,
+    in vc: Slice[u8],
+    limits: MixedLimits,
+    derivation_budget: u64,
+    inout tape: Receipts
+) -> u64 {
+    let context = match derive_arrangements(in query, derivation_budget) {
+        Option::Some(v) => v,
+        Option::None => return UNKNOWN,
+    };
+    mixed_refutation(in context, in query, in vc, limits, derivation_budget, inout tape, true)
+}
+
+fn mixed_hit(in query: MixedQuery, in tape: Receipts, entry: Record) -> bool {
+    let input = tape.input.as_slice();
+    entry.tag == MIXED_REFUTATION && check_mixed(in query, in input[entry.payload..entry.end])
+}
+
+fn integer_hit(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in tape: Receipts,
+    entry: Record,
+    budget: u64
+) -> bool {
+    let rounded = entry.tag == ROUNDED_INTEGER_REFUTATION;
+    let input = tape.input.as_slice();
+    (rounded || entry.tag == INTEGER_REFUTATION)
+        && check_integer(
+            columns,
+            in coefficients,
+            in bounds,
+            rounded,
+            in input[entry.payload..entry.end],
+            budget
+        )
 }
 
 fn mixed_refutation(
     in query: MixedQuery,
+    in original: MixedQuery,
     in vc: Slice[u8],
     limits: MixedLimits,
+    derivation_budget: u64,
     inout tape: Receipts,
     fallback: bool
 ) -> u64 {
     let position = tape.pos;
     let mut token = ChunkSeq::new[u8]();
     if tape.enabled {
-        digest_bytes(mixed_digest(in query, in vc, limits, in tape), inout token);
+        digest_bytes(
+            mixed_digest(in original, in vc, limits, derivation_budget, in tape),
+            inout token
+        );
         match record(inout tape, in token.as_slice()) {
             Option::Some(entry) => {
-                let input = tape.input.as_slice();
-                if entry.tag == MIXED_REFUTATION
-                    && check_mixed(in query, in input[entry.payload..entry.end])
-                {
+                if mixed_hit(in query, in tape, entry) {
                     record_hit(inout tape, entry);
                     return PROVED;
                 }
@@ -717,17 +805,14 @@ pub fn resolve_integer(
                 token = key_bytes;
                 match record(inout tape, in token.as_slice()) {
                     Option::Some(entry) => {
-                        let rounded = entry.tag == ROUNDED_INTEGER_REFUTATION;
-                        if (rounded || entry.tag == INTEGER_REFUTATION)
-                            && check_integer(
-                                columns,
-                                in coefficients,
-                                in bounds,
-                                rounded,
-                                in tape.input.as_slice()[entry.payload..entry.end],
-                                budget
-                            )
-                        {
+                        if integer_hit(
+                            columns,
+                            in coefficients,
+                            in bounds,
+                            in tape,
+                            entry,
+                            budget
+                        ) {
                             record_hit(inout tape, entry);
                             return PROVED;
                         }
@@ -1006,6 +1091,57 @@ test {
             && resolve_mixed(in query, in new_vc, limits, inout mixed_counterexample) == UNKNOWN
             && mixed_counterexample.hits == 0
             && mixed_counterexample.output.len() == 0
+    }
+
+    fn test_derived_arrangements_rebuild_exact_receipts() -> bool {
+        let mut query = mixed_query();
+        // No equality atom is supplied for a and b. The original arithmetic
+        // premises still constrain these two columns to be equal.
+        let changed = query.kinds.try_set(0, INTEGER_ATOM);
+        let limits = MixedLimits {
+            links: 32,
+            lemmas: 16,
+            theory: 2048,
+            search: 2048,
+            arrangement_rounds: 2
+        };
+        let source = "unexpanded mixed closure".as_bytes();
+        let vc = "a equals b and f(a) differs from f(b)".as_bytes();
+        let mut cold = begin(in source, ChunkSeq::new[u8]());
+        if !changed
+            || try_resolve_derived_mixed(in query, in vc, limits, 128, inout cold) != PROVED
+            || cold.output.len() == 0
+        {
+            return false;
+        }
+        let mut warm = begin(in source, sink cold.output);
+        if try_resolve_derived_mixed(in query, in vc, limits, 128, inout warm) != PROVED
+            || warm.hits != 1
+        {
+            return false;
+        }
+        let mut changed_limits = begin(in source, sink warm.output);
+        if try_resolve_derived_mixed(in query, in vc, limits, 256, inout changed_limits) != PROVED
+            || changed_limits.hits != 0
+        {
+            return false;
+        }
+        let mut invalid = begin(in source, ChunkSeq::new[u8]());
+        // Before expansion, variable 6 does not exist.
+        let old = query.literals.try_get(0).unwrap_or(0);
+        let changed = query.literals.try_set(0, 12);
+        if !changed
+            || try_resolve_derived_mixed(in query, in vc, limits, 128, inout invalid) != UNKNOWN
+        {
+            return false;
+        }
+        let restored = query.literals.try_set(0, old);
+        let different = query.terms.symbols.try_set(3, 99);
+        let mut mutated = begin(in source, sink changed_limits.output);
+        restored
+            && different
+            && try_resolve_derived_mixed(in query, in vc, limits, 256, inout mutated) == UNKNOWN
+            && mutated.hits == 0
     }
 
     fn test_word_receipt_replays_and_refutes() -> bool {

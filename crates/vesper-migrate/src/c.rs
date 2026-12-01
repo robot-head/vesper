@@ -656,12 +656,74 @@ fn int_specifiers(spec: &[&TypeSpecifier]) -> CType {
 /// unsigned or long literals, and any intermediate value outside the `int`
 /// range (overflow is undefined, an out-of-range literal changes type), make
 /// the expression unsupported rather than silently computed in wider math.
-fn eval(e: &Expression, consts: &BTreeMap<String, i128>) -> Option<i128> {
-    let int = |v: i128| {
-        (i128::from(i32::MIN)..=i128::from(i32::MAX))
-            .contains(&v)
-            .then_some(v)
+#[cfg(feature = "vesper-port")]
+fn eval_int_literal(radix: u8, digits: &str) -> Option<i128> {
+    let mut out = [0u64];
+    crate::binding::migrate_c_eval_int_literal(radix, digits.as_bytes(), &mut out)
+        .then(|| i128::from(out[0]))
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn eval_int_literal(radix: u8, digits: &str) -> Option<i128> {
+    let v = if digits.is_empty() {
+        0
+    } else {
+        i128::from(u64::from_str_radix(digits, u32::from(radix)).ok()?)
     };
+    (i128::from(i32::MIN)..=i128::from(i32::MAX))
+        .contains(&v)
+        .then_some(v)
+}
+
+#[cfg(feature = "vesper-port")]
+fn eval_unary(is_minus: bool, v: i128) -> Option<i128> {
+    let v64 = i64::try_from(v).ok()?;
+    let mut out = [0u64];
+    crate::binding::migrate_c_eval_unary(is_minus, v64 as u64, &mut out)
+        .then(|| i128::from(out[0] as i64))
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn eval_unary(is_minus: bool, v: i128) -> Option<i128> {
+    let res = if is_minus { -v } else { v };
+    (i128::from(i32::MIN)..=i128::from(i32::MAX))
+        .contains(&res)
+        .then_some(res)
+}
+
+#[cfg(feature = "vesper-port")]
+fn eval_binary(op: &BinaryOperator, l: i128, r: i128) -> Option<i128> {
+    let kind = match op {
+        BinaryOperator::Plus => 0,
+        BinaryOperator::Minus => 1,
+        BinaryOperator::Multiply => 2,
+        BinaryOperator::ShiftLeft => 3,
+        BinaryOperator::BitwiseOr => 4,
+        _ => return None,
+    };
+    let l64 = i64::try_from(l).ok()?;
+    let r64 = i64::try_from(r).ok()?;
+    let mut out = [0u64];
+    crate::binding::migrate_c_eval_binary(kind, l64 as u64, r64 as u64, &mut out)
+        .then(|| i128::from(out[0] as i64))
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn eval_binary(op: &BinaryOperator, l: i128, r: i128) -> Option<i128> {
+    let v = match op {
+        BinaryOperator::Plus => l + r,
+        BinaryOperator::Minus => l - r,
+        BinaryOperator::Multiply => l * r,
+        BinaryOperator::ShiftLeft if l >= 0 && (0..31).contains(&r) => l << r,
+        BinaryOperator::BitwiseOr => l | r,
+        _ => return None,
+    };
+    (i128::from(i32::MIN)..=i128::from(i32::MAX))
+        .contains(&v)
+        .then_some(v)
+}
+
+fn eval(e: &Expression, consts: &BTreeMap<String, i128>) -> Option<i128> {
     match e {
         Expression::Constant(c) => match &c.node {
             Constant::Integer(i) => {
@@ -674,37 +736,26 @@ fn eval(e: &Expression, consts: &BTreeMap<String, i128>) -> Option<i128> {
                     IntegerBase::Hexadecimal => 16,
                     IntegerBase::Binary => 2,
                 };
-                let digits: &str = &i.number;
-                let v = if digits.is_empty() {
-                    0
-                } else {
-                    i128::from(u64::from_str_radix(digits, radix).ok()?)
-                };
-                int(v)
+                eval_int_literal(radix, &i.number)
             }
             _ => None,
         },
-        Expression::Identifier(id) => consts.get(&id.node.name).copied().and_then(int),
+        Expression::Identifier(id) => consts
+            .get(&id.node.name)
+            .copied()
+            .filter(|v| (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(v)),
         Expression::UnaryOperator(u) => {
             let v = eval(&u.node.operand.node, consts)?;
             match u.node.operator.node {
-                UnaryOperator::Minus => int(-v),
-                UnaryOperator::Plus => Some(v),
+                UnaryOperator::Minus => eval_unary(true, v),
+                UnaryOperator::Plus => eval_unary(false, v),
                 _ => None,
             }
         }
         Expression::BinaryOperator(b) => {
             let l = eval(&b.node.lhs.node, consts)?;
             let r = eval(&b.node.rhs.node, consts)?;
-            let v = match b.node.operator.node {
-                BinaryOperator::Plus => l + r,
-                BinaryOperator::Minus => l - r,
-                BinaryOperator::Multiply => l * r,
-                BinaryOperator::ShiftLeft if l >= 0 && (0..31).contains(&r) => l << r,
-                BinaryOperator::BitwiseOr => l | r,
-                _ => return None,
-            };
-            int(v)
+            eval_binary(&b.node.operator.node, l, r)
         }
         _ => None,
     }
@@ -1046,6 +1097,76 @@ impl Ctx {
     }
 }
 
+#[cfg(feature = "vesper-port")]
+fn wire_type(t: &CType) -> Result<WireType, (RefusalReason, String)> {
+    let (kind, is_byte_elem, has_len, len_fits_usize) = match t {
+        CType::Scalar(_) => (0u8, false, false, false),
+        CType::CBool => (1, false, false, false),
+        CType::Struct(_) => (2, false, false, false),
+        CType::Array { elem, len, .. } => (
+            3,
+            matches!(**elem, CType::Scalar(Scalar::U8 | Scalar::I8)),
+            len.is_some(),
+            len.is_some_and(|n| usize::try_from(n).is_ok()),
+        ),
+        CType::Enum(_) => (4, false, false, false),
+        CType::Pointer { .. } => (5, false, false, false),
+        CType::Void => (6, false, false, false),
+        CType::Refused(_, _) => (7, false, false, false),
+    };
+    match crate::binding::migrate_c_classify_wire_type(kind, is_byte_elem, has_len, len_fits_usize)
+    {
+        0 => {
+            let CType::Scalar(s) = t else {
+                unreachable!("class 0 requires CType::Scalar");
+            };
+            let bits = u16::from(s.bits());
+            Ok(if s.signed() {
+                WireType::Integer(Integer::signed(bits, Endian::Native))
+            } else {
+                WireType::Integer(Integer::unsigned(bits, Endian::Native))
+            })
+        }
+        1 => Ok(WireType::Bool),
+        2 => {
+            let CType::Struct(n) = t else {
+                unreachable!("class 2 requires CType::Struct");
+            };
+            Ok(WireType::Struct(n.clone()))
+        }
+        3 => {
+            let CType::Array { len: Some(n), .. } = t else {
+                unreachable!("class 3 requires sized CType::Array");
+            };
+            Ok(WireType::ByteArray(
+                usize::try_from(*n).expect("len_fits_usize checked"),
+            ))
+        }
+        4 => Err((RefusalReason::WireLayout, "array too large".to_string())),
+        5 => Err((
+            RefusalReason::WireLayout,
+            "only fixed-length byte arrays have wire layouts".into(),
+        )),
+        6 => Err((
+            RefusalReason::ImplementationDefinedCarrier,
+            "C enum field has an implementation-defined size".into(),
+        )),
+        7 => Err((
+            RefusalReason::Aggregate,
+            "pointer fields have no wire layout".into(),
+        )),
+        8 => Err((RefusalReason::UnsupportedType, "void field".into())),
+        9 => {
+            let CType::Refused(r, d) = t else {
+                unreachable!("class 9 requires CType::Refused");
+            };
+            Err((*r, d.clone()))
+        }
+        other => unreachable!("unexpected migrate_c_classify_wire_type class: {other}"),
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
 fn wire_type(t: &CType) -> Result<WireType, (RefusalReason, String)> {
     Ok(match t {
         CType::Scalar(s) => {
@@ -1087,19 +1208,70 @@ fn wire_type(t: &CType) -> Result<WireType, (RefusalReason, String)> {
     })
 }
 
-/// Map a C parameter list onto `.vsys` parameters and Vesper parameters.
-fn lift_function(
-    name: &str,
-    params: Vec<(String, CType)>,
-    decayed: &[bool],
-    ret: CType,
-    (nonnull_attr, returns_nonnull): &(NonnullAttr, bool),
-) -> Result<LiftedFunction, Refusal> {
-    let item = format!("fn {name}");
-    let refuse = |reason, detail: String| Refusal::new(&item, reason, detail);
-    // Resolve each pointer parameter's nullability from its qualifier and the
-    // function's `nonnull` attribute. GCC rejects attribute indices that are
-    // out of range or name a non-pointer; so does this lifter.
+#[cfg(feature = "vesper-port")]
+fn resolve_nonnull(
+    item: &str,
+    params: &[(String, CType)],
+    nonnull_attr: &NonnullAttr,
+) -> Result<Vec<bool>, Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
+    let is_pointer: Vec<u8> = params
+        .iter()
+        .map(|(_, ty)| u8::from(matches!(ty, CType::Pointer { .. })))
+        .collect();
+    let qual_nullability: Vec<u8> = params
+        .iter()
+        .map(|(_, ty)| match ty {
+            CType::Pointer {
+                nullability: Nullability::Nonnull,
+                ..
+            } => 1,
+            CType::Pointer {
+                nullability: Nullability::Nullable,
+                ..
+            } => 2,
+            _ => 0,
+        })
+        .collect();
+    let (nonnull_all, nonnull_indices): (bool, Vec<u64>) = match nonnull_attr {
+        NonnullAttr::None => (false, vec![]),
+        NonnullAttr::All => (true, vec![]),
+        NonnullAttr::Indices(set) => (false, set.iter().map(|&i| i as u64).collect()),
+    };
+    let mut out = vec![0u8; params.len()];
+    let packed = crate::binding::migrate_c_resolve_nonnull(
+        &is_pointer,
+        &qual_nullability,
+        nonnull_all,
+        &nonnull_indices,
+        &mut out,
+    );
+    let status = packed >> 32;
+    let payload = (packed & 0xFFFF_FFFF) as usize;
+    match status {
+        0 => Ok(out.into_iter().map(|b| b != 0).collect()),
+        1 => Err(refuse(
+            RefusalReason::BadAnnotation,
+            format!("`nonnull({payload})` does not name a pointer parameter"),
+        )),
+        2 => {
+            let pname = &params[payload].0;
+            Err(refuse(
+                RefusalReason::BadAnnotation,
+                format!("parameter `{pname}` is `_Nullable` but listed by `nonnull`"),
+            ))
+        }
+        _ => unreachable!("unexpected migrate_c_resolve_nonnull status: {status}"),
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn resolve_nonnull(
+    item: &str,
+    params: &[(String, CType)],
+    nonnull_attr: &NonnullAttr,
+) -> Result<Vec<bool>, Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
     if let NonnullAttr::Indices(set) = nonnull_attr {
         for i in set {
             if !matches!(params.get(i - 1), Some((_, CType::Pointer { .. }))) {
@@ -1128,6 +1300,203 @@ fn lift_function(
         }
         nonnull[i] = by_attr || *nullability == Nullability::Nonnull;
     }
+    Ok(nonnull)
+}
+
+#[cfg(feature = "vesper-port")]
+fn classify_ptr_param(pointee: &CType, next_is_len: bool, decayed: bool) -> u8 {
+    let (kind, is_byte) = match pointee {
+        CType::Scalar(s) => (0, matches!(s, Scalar::U8 | Scalar::I8)),
+        CType::Struct(_) => (1, false),
+        CType::Refused(_, _) => (2, false),
+        _ => (3, false),
+    };
+    crate::binding::migrate_c_classify_ptr_param(kind, is_byte, next_is_len, decayed)
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn classify_ptr_param(pointee: &CType, next_is_len: bool, decayed: bool) -> u8 {
+    match pointee {
+        CType::Scalar(_) | CType::Struct(_) => {}
+        CType::Refused(_, _) => return 2,
+        _ => return 3,
+    }
+    if next_is_len {
+        return 0;
+    }
+    if decayed {
+        return 4;
+    }
+    if matches!(pointee, CType::Scalar(Scalar::U8 | Scalar::I8)) {
+        return 5;
+    }
+    1
+}
+
+#[cfg(feature = "vesper-port")]
+fn lift_return(
+    item: &str,
+    ret: CType,
+    returns_nonnull: bool,
+) -> Result<(String, SysValue), Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
+    let (ret_kind, ptr_is_scalar, ptr_nonnull_qual) = match &ret {
+        CType::Void => (0u8, false, false),
+        CType::Scalar(_) => (1, false, false),
+        CType::Pointer {
+            pointee,
+            nullability,
+            ..
+        } => (
+            2,
+            matches!(**pointee, CType::Scalar(_)),
+            *nullability == Nullability::Nonnull,
+        ),
+        CType::Struct(_) => (3, false, false),
+        CType::CBool | CType::Enum(_) => (4, false, false),
+        CType::Array { .. } => (5, false, false),
+        CType::Refused(_, _) => (6, false, false),
+    };
+    let class = crate::binding::migrate_c_classify_ret(
+        ret_kind,
+        ptr_is_scalar,
+        ptr_nonnull_qual,
+        returns_nonnull,
+    );
+    match class {
+        0 => {
+            let mut buf = [0u8; 32];
+            let n = crate::binding::migrate_c_render_ret(0, &[], &mut buf) as usize;
+            Ok((
+                String::from_utf8_lossy(&buf[..n]).into_owned(),
+                SysValue::Unit,
+            ))
+        }
+        1 => {
+            let CType::Scalar(s) = ret else {
+                unreachable!("class 1 requires CType::Scalar");
+            };
+            let sname = s.name();
+            let mut buf = vec![0u8; sname.len() + 24];
+            let n = crate::binding::migrate_c_render_ret(1, sname.as_bytes(), &mut buf) as usize;
+            buf.truncate(n);
+            Ok((
+                String::from_utf8(buf).unwrap_or_default(),
+                SysValue::Scalar(s),
+            ))
+        }
+        2 | 3 => {
+            let CType::Pointer { pointee, .. } = ret else {
+                unreachable!("class 2/3 requires CType::Pointer");
+            };
+            let CType::Scalar(e) = *pointee else {
+                unreachable!("class 2/3 requires scalar pointee");
+            };
+            let sname = e.name();
+            let mut buf = vec![0u8; sname.len() + 32];
+            let n =
+                crate::binding::migrate_c_render_ret(class, sname.as_bytes(), &mut buf) as usize;
+            buf.truncate(n);
+            Ok((
+                String::from_utf8(buf).unwrap_or_default(),
+                SysValue::Address {
+                    pointee: e,
+                    nullable: class == 3,
+                },
+            ))
+        }
+        4 => Err(refuse(
+            RefusalReason::OpaquePointer,
+            "returns a non-scalar pointer".into(),
+        )),
+        5 => {
+            let CType::Struct(n) = ret else {
+                unreachable!("class 5 requires CType::Struct");
+            };
+            Err(refuse(
+                RefusalReason::Aggregate,
+                format!("returns struct `{n}` by value"),
+            ))
+        }
+        6 => Err(refuse(
+            RefusalReason::ImplementationDefinedCarrier,
+            "returns a C `_Bool`/enum".into(),
+        )),
+        7 => Err(refuse(
+            RefusalReason::UnsupportedType,
+            "returns an array".into(),
+        )),
+        8 => {
+            let CType::Refused(r, d) = ret else {
+                unreachable!("class 8 requires CType::Refused");
+            };
+            Err(refuse(r, format!("return type: {d}")))
+        }
+        _ => unreachable!("unexpected migrate_c_classify_ret class: {class}"),
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn lift_return(
+    item: &str,
+    ret: CType,
+    returns_nonnull: bool,
+) -> Result<(String, SysValue), Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
+    match ret {
+        CType::Void => Ok(("ForeignVal[Unit]".to_string(), SysValue::Unit)),
+        CType::Scalar(s) => Ok((format!("ForeignVal[{}]", s.name()), SysValue::Scalar(s))),
+        CType::Pointer {
+            pointee,
+            nullability,
+            ..
+        } => match *pointee {
+            CType::Scalar(e) => {
+                let nonnull = returns_nonnull || nullability == Nullability::Nonnull;
+                Ok((
+                    format!(
+                        "ForeignVal[{}[{}]]",
+                        if nonnull { "Ptr" } else { "NullablePtr" },
+                        e.name()
+                    ),
+                    SysValue::Address {
+                        pointee: e,
+                        nullable: !nonnull,
+                    },
+                ))
+            }
+            _ => Err(refuse(
+                RefusalReason::OpaquePointer,
+                "returns a non-scalar pointer".into(),
+            )),
+        },
+        CType::Struct(n) => Err(refuse(
+            RefusalReason::Aggregate,
+            format!("returns struct `{n}` by value"),
+        )),
+        CType::CBool | CType::Enum(_) => Err(refuse(
+            RefusalReason::ImplementationDefinedCarrier,
+            "returns a C `_Bool`/enum".into(),
+        )),
+        CType::Array { .. } => Err(refuse(
+            RefusalReason::UnsupportedType,
+            "returns an array".into(),
+        )),
+        CType::Refused(r, d) => Err(refuse(r, format!("return type: {d}"))),
+    }
+}
+
+/// Map a C parameter list onto `.vsys` parameters and Vesper parameters.
+fn lift_function(
+    name: &str,
+    params: Vec<(String, CType)>,
+    decayed: &[bool],
+    ret: CType,
+    (nonnull_attr, returns_nonnull): &(NonnullAttr, bool),
+) -> Result<LiftedFunction, Refusal> {
+    let item = format!("fn {name}");
+    let refuse = |reason, detail: String| Refusal::new(&item, reason, detail);
+    let nonnull = resolve_nonnull(&item, &params, nonnull_attr)?;
     let mut sys = vec![];
     let mut lifted = vec![];
     let mut assumptions = vec![];
@@ -1153,18 +1522,27 @@ fn lift_function(
             } => {
                 let next_is_len =
                     matches!(params.get(i + 1), Some((_, CType::Scalar(Scalar::Usize))));
-                let element = match &**pointee {
-                    CType::Scalar(e) => SysPointee::Scalar(*e),
-                    CType::Struct(n) => SysPointee::Struct(n.clone()),
-                    CType::Refused(r, d) => {
+                let class = classify_ptr_param(
+                    pointee,
+                    next_is_len,
+                    decayed.get(i).copied().unwrap_or(false),
+                );
+                let element = match (&**pointee, class) {
+                    (_, 2) => {
+                        let CType::Refused(r, d) = &**pointee else {
+                            unreachable!("class 2 requires CType::Refused");
+                        };
                         return Err(refuse(*r, format!("parameter `{pname}`: {d}")));
                     }
-                    _ => {
+                    (_, 3) => {
                         return Err(refuse(
                             RefusalReason::OpaquePointer,
                             format!("parameter `{pname}` has an opaque, void or nested pointee"),
                         ));
                     }
+                    (CType::Scalar(e), _) => SysPointee::Scalar(*e),
+                    (CType::Struct(n), _) => SysPointee::Struct(n.clone()),
+                    _ => unreachable!("classify_ptr_param handles non-scalar/non-struct"),
                 };
                 let nonnull = nonnull[i];
                 let shared = *pointee_const;
@@ -1173,7 +1551,7 @@ fn lift_function(
                 } else {
                     "nullable (`Option`) because the header does not declare it `nonnull`"
                 };
-                if next_is_len {
+                if class == 0 {
                     let access = if shared { Access::In } else { Access::Inout };
                     let len_name = &params[i + 1].0;
                     assumptions.push(format!(
@@ -1196,7 +1574,7 @@ fn lift_function(
                     i += 2;
                     continue;
                 }
-                if decayed.get(i).copied().unwrap_or(false) {
+                if class == 4 {
                     return Err(refuse(
                         RefusalReason::ArrayWithoutLength,
                         format!(
@@ -1204,7 +1582,7 @@ fn lift_function(
                         ),
                     ));
                 }
-                if matches!(element, SysPointee::Scalar(Scalar::U8 | Scalar::I8)) {
+                if class == 5 {
                     return Err(refuse(
                         RefusalReason::ArrayWithoutLength,
                         format!(
@@ -1269,55 +1647,7 @@ fn lift_function(
     if let Some(why) = crate::synth::aliasing_pair(&sys) {
         return Err(refuse(RefusalReason::AliasingPointers, why));
     }
-    let (result, sys_result) = match ret {
-        CType::Void => ("ForeignVal[Unit]".to_string(), SysValue::Unit),
-        CType::Scalar(s) => (format!("ForeignVal[{}]", s.name()), SysValue::Scalar(s)),
-        CType::Pointer {
-            pointee,
-            nullability,
-            ..
-        } => match *pointee {
-            CType::Scalar(e) => {
-                let nonnull = *returns_nonnull || nullability == Nullability::Nonnull;
-                (
-                    format!(
-                        "ForeignVal[{}[{}]]",
-                        if nonnull { "Ptr" } else { "NullablePtr" },
-                        e.name()
-                    ),
-                    SysValue::Address {
-                        pointee: e,
-                        nullable: !nonnull,
-                    },
-                )
-            }
-            _ => {
-                return Err(refuse(
-                    RefusalReason::OpaquePointer,
-                    "returns a non-scalar pointer".into(),
-                ));
-            }
-        },
-        CType::Struct(n) => {
-            return Err(refuse(
-                RefusalReason::Aggregate,
-                format!("returns struct `{n}` by value"),
-            ));
-        }
-        CType::CBool | CType::Enum(_) => {
-            return Err(refuse(
-                RefusalReason::ImplementationDefinedCarrier,
-                "returns a C `_Bool`/enum".into(),
-            ));
-        }
-        CType::Array { .. } => {
-            return Err(refuse(
-                RefusalReason::UnsupportedType,
-                "returns an array".into(),
-            ));
-        }
-        CType::Refused(r, d) => return Err(refuse(r, format!("return type: {d}"))),
-    };
+    let (result, sys_result) = lift_return(&item, ret, *returns_nonnull)?;
     Ok(LiftedFunction {
         name: name.to_owned(),
         params: lifted,
