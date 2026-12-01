@@ -598,6 +598,16 @@ pub const INST_PROJECT_COPY: u64 = 135;
 // payload offset (zeros otherwise), then the read kind of the receiver and
 // each value operand.
 pub const INST_ATOMIC: u64 = 136;
+// The arguments of an atomic call: the receiver, the values (none for a
+// load, two for a compare_exchange, else one) and the memory orders.
+const ATOMIC_RECEIVER_ARGS: u64 = 1;
+const ATOMIC_LOAD_VALUES: u64 = 0;
+const ATOMIC_VALUES: u64 = 1;
+const ATOMIC_CAS_VALUES: u64 = 2;
+const ATOMIC_ORDERS: u64 = 1;
+const ATOMIC_CAS_ORDERS: u64 = 2;
+// The private field of the prelude's `Atomic[T]`, which holds the cell.
+const ATOMIC_CELL_FIELD: Str = "cell";
 // A `bool` cell is one byte, as a `u8` is.
 const BOOL_BITS: u64 = 8;
 // A `compare_exchange` result's `Ok` payload offset when the layout names
@@ -3968,6 +3978,31 @@ impl Gen {
         false
     }
 
+    // Whether `receiver` is laid out as the atomic prelude's cell type: one
+    // field `cell` holding a `ChunkSeq`.
+    fn body_atomic_shape(inout self, receiver: u32) -> bool {
+        let mark = self.layouts.mark();
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            receiver
+        );
+        let cell_name = self.ctx.names.intern(in ATOMIC_CELL_FIELD.as_bytes());
+        let mut shaped = false;
+        if l != NONE32 {
+            let node = self.layouts.node(l);
+            if node.kind == L_PRODUCT && node.n == 1 {
+                let field = self.layouts.lfield(widen_u64(node.a));
+                let ft = default_type(inout self.ctx.types, field.ty);
+                shaped = field.name == cell_name && self.ctx.types.name(ft) == self.ctx.world.k.chunk_seq;
+            }
+        }
+        self.layouts.reset(mark);
+        shaped
+    }
+
     // An `Atomic[T]` call (`Codegen::atomic_call`): the receiver and the
     // value operands are read (`ops`); the order arguments are not. `code`
     // is the operation. False for a cell the walk refuses (wide integers,
@@ -3981,15 +4016,15 @@ impl Gen {
         inout extra: ChunkSeq[u64]
     ) -> bool {
         let values: u64 = if code == ATOMIC_LOAD {
-            0
+            ATOMIC_LOAD_VALUES
         } else if code == ATOMIC_CAS {
-            2
+            ATOMIC_CAS_VALUES
         } else {
-            1
+            ATOMIC_VALUES
         };
-        let orders: u64 = if code == ATOMIC_CAS { 2 } else { 1 };
+        let orders: u64 = if code == ATOMIC_CAS { ATOMIC_CAS_ORDERS } else { ATOMIC_ORDERS };
         let nargs = self.program.op(inc(i.a));
-        if nargs != add(add(1, values), orders) {
+        if nargs != add(add(ATOMIC_RECEIVER_ARGS, values), orders) {
             return false;
         }
         let after = add(add(i.a, CALL_ARGS), wrapping_mul(nargs, CALL_ARG_WORDS));
@@ -4006,6 +4041,12 @@ impl Gen {
         let receiver = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
         let rnode = self.ctx.types.node(receiver);
         if rnode.kind != TyKind::Named || rnode.n != 1 {
+            return false;
+        }
+        // Only the prelude's `Atomic[T] { cell: ChunkSeq[T] }` is intercepted
+        // (`atomics::intercepted`): a program's own type of that name keeps
+        // its methods.
+        if !self.body_atomic_shape(receiver) {
             return false;
         }
         let cell = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
@@ -4064,7 +4105,7 @@ impl Gen {
                 extra.push(0);
             }
         }
-        for m in 0..add(1, values) {
+        for m in 0..add(ATOMIC_RECEIVER_ARGS, values) {
             let vt = n32(u64_at(in h.vty, u64_at(in ops, m)));
             let vd = default_type(inout self.ctx.types, vt);
             let read = self.body_kind(vd);
