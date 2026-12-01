@@ -267,6 +267,55 @@ const PROGRAMS: &[(&str, &str)] = &[
          fn main() -> Option[(u64, u64, u8, u64)] { if Isa::supported[Baseline128]() { Some(handle Fail[RuntimeError] in { kernel() } with { return x => x, raise(e, k) => (0, 0, 0, 0), }) } else { None } }",
     ),
     (
+        // Lane `sqrt` and `mul_add` on random bit patterns and near-cancelling sums.
+        "vector_softfloat",
+        "fn step(sink s: u64) -> u64 { \
+         let a = s ^ wrapping_shl_u64(s, 13); \
+         let b = a ^ wrapping_shr_u64(a, 7); \
+         b ^ wrapping_shl_u64(b, 17) \
+         } \
+         fn near_one(s: u64) -> u64 { \
+         let e = wrapping_add(1019, wrapping_shr_u64(s, 60) & 7); \
+         (s & 9227875636482146303) | wrapping_shl_u64(e, 52) \
+         } \
+         fn near_one32(s: u64) -> u32 { \
+         let e = wrapping_add(123, wrapping_shr_u64(s, 60) & 7); \
+         wrapping_u32((s & 2155872255) | wrapping_shl_u64(e, 23)) \
+         } \
+         fn fold64(x: f64) -> u64 { if x != x { 0 } else { to_bits_f64(x) } } \
+         fn fold32(x: f32) -> u64 { if x != x { 0 } else { widen_u64(to_bits_f32(x)) } } \
+         fn kernel() -> (u64, u64, u64, u64) eff [Isa[Baseline128]] { \
+         let mut s: u64 = 88172645463325252; \
+         let mut fma64: u64 = 0; \
+         let mut sqrt64: u64 = 0; \
+         let mut fma32: u64 = 0; \
+         let mut sqrt32: u64 = 0; \
+         for i in 0..1500 { \
+         s = step(sink s); \
+         let x = if i % 2 == 0 { from_bits_f64(s) } else { from_bits_f64(near_one(s)) }; \
+         s = step(sink s); \
+         let y = from_bits_f64(near_one(s)); \
+         s = step(sink s); \
+         let z = if i % 3 == 0 { -(x * y) } else { from_bits_f64(near_one(s)) }; \
+         s = step(sink s); \
+         let x2 = from_bits_f64(near_one(s)); \
+         let r = Vec::mul_add(Vec::from[f64, 2](x, x2), Vec::from[f64, 2](y, y), Vec::from[f64, 2](z, x2)); \
+         fma64 = fma64 ^ fold64(Vec::extract(r, 0)) ^ wrapping_shl_u64(fold64(Vec::extract(r, 1)), 1); \
+         let q = Vec::sqrt(Vec::from[f64, 2](x, y)); \
+         sqrt64 = sqrt64 ^ fold64(Vec::extract(q, 0)) ^ wrapping_shl_u64(fold64(Vec::extract(q, 1)), 1); \
+         s = step(sink s); \
+         let u = if i % 2 == 0 { from_bits_f32(wrapping_u32(s)) } else { from_bits_f32(near_one32(s)) }; \
+         let v = from_bits_f32(near_one32(wrapping_shr_u64(s, 8))); \
+         let w = if i % 3 == 0 { -(u * v) } else { from_bits_f32(near_one32(wrapping_shr_u64(s, 16))) }; \
+         let r32 = Vec::mul_add(Vec::splat[f32, 4](u), Vec::splat[f32, 4](v), Vec::splat[f32, 4](w)); \
+         fma32 = fma32 ^ fold32(Vec::extract(r32, 0)); \
+         let q32 = Vec::sqrt(Vec::splat[f32, 4](u)); \
+         sqrt32 = sqrt32 ^ fold32(Vec::extract(q32, 3)); \
+         } \
+         (fma64, sqrt64, fma32, sqrt32) } \
+         fn main() -> Option[(u64, u64, u64, u64)] { if Isa::supported[Baseline128]() { Some(kernel()) } else { None } }",
+    ),
+    (
         // The bounds- and alignment-checked atomic loads and stores of a byte
         // sequence, on one element and on little-endian 32- and 64-bit words.
         "byte_atomics",
