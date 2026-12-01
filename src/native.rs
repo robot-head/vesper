@@ -5034,7 +5034,23 @@ impl<M: Module> Codegen<'_, '_, M> {
                         .any(|p| &p.name == *name && p.pass != Pass::Sink)
             })
             .collect::<Vec<_>>();
-        plan.len() == seqs.len()
+        // A `String` the body owns is a slot of its own header
+        // (`SeqDrop::Str`); a `sink` parameter has no storage and stays
+        // with the walk.
+        let strings = f
+            .locals
+            .iter()
+            .filter(|(name, ty)| {
+                crate::strings::is_string_type(ty) && !f.params.iter().any(|p| &p.name == *name)
+            })
+            .filter(|(name, _)| plan.contains_key(*name))
+            .count();
+        let string_param = f
+            .params
+            .iter()
+            .any(|p| plan.get(&p.name) == Some(&crate::fip::SeqDrop::Str));
+        !string_param
+            && plan.len() == seqs.len() + strings
             && seqs.iter().all(|(name, ty)| {
                 plan.get(*name) == Some(&crate::fip::SeqDrop::Seq)
                     && crate::seq::elem(ty).is_some_and(|e| !self.needs_drop(e))
