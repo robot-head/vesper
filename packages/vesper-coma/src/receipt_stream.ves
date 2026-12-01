@@ -1,8 +1,10 @@
 // One stream contains the obligations encountered in deterministic source
 // order. Each record is independently keyed and replayed on regenerated CNF.
 use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes};
+use @vesper-std/verify::Int;
 use @vesper/cert::{check_model};
 use @vesper/cert::arrangement::Link;
+use @vesper/cert::integer_receipt::{check as check_integer, valid_shape, write_values};
 use @vesper/cert::lrat_binary::check_rup;
 use @vesper/cert::mixed_receipt::{
     Query as MixedQuery, check as check_mixed, database as mixed_database, encode as encode_mixed
@@ -10,6 +12,7 @@ use @vesper/cert::mixed_receipt::{
 use @vesper/sundance::lrat::{encode, encode_arrays};
 use @vesper/sundance::combined_search::Witness as MixedProofs;
 use @vesper/sundance::shared_equality::refute as refute_mixed;
+use @vesper/sundance::big_lia::{find_integer_conflict, find_linear_conflict};
 use @vesper/sundance::bitvec::Builder;
 use @vesper/sundance::word_proof::{checked_query, constant_status, satisfiable_seeded, solve_query};
 use @vesper/sundance::cdcl::{SAT, UNSAT};
@@ -23,6 +26,7 @@ pub const MAX_RECEIPT_BYTES: u64 = 16777216;
 pub const KERNEL_VERSION: Str = "vesper-cert/boolean-rup-model/1";
 const WORD_KERNEL_VERSION: Str = "vesper-cert/aig-rup-model/1";
 const MIXED_KERNEL_VERSION: Str = "vesper-cert/euf-lia-rup/1";
+const INTEGER_KERNEL_VERSION: Str = "vesper-cert/exact-farkas/1";
 const SOURCE_FORMAT: Str = "vesper-source/boolean-contract/1";
 const COMPONENT_FORMAT: Str = "vesper-source/component/1";
 const WORD_BYTES: u64 = 8;
@@ -31,6 +35,8 @@ const DIGEST_BYTES: u64 = 32;
 const MODEL: u8 = 1;
 const REFUTATION: u8 = 2;
 const MIXED_REFUTATION: u8 = 3;
+const INTEGER_REFUTATION: u8 = 4;
+const ROUNDED_INTEGER_REFUTATION: u8 = 5;
 const HEADER_BYTES: u64 = DIGEST_BYTES + 1 + WORD_BYTES;
 
 pub copy struct MixedLimits {
@@ -548,6 +554,131 @@ pub fn resolve_mixed(
     PROVED
 }
 
+fn integer_token(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in vc: Slice[u8],
+    budget: u64,
+    in tape: Receipts
+) -> Option[ChunkSeq[u8]] {
+    if vc.len() > wrapping_sub(MAX_RECEIPT_BYTES, wrapping_mul(WORD_BYTES, 2)) {
+        return Option::None;
+    }
+    let mut formula = ChunkSeq::new[u8]();
+    word(inout formula, vc.len());
+    formula.extend(in vc);
+    word(inout formula, columns);
+    if !write_values(inout formula, in coefficients) || !write_values(inout formula, in bounds) {
+        return Option::None;
+    }
+    let mut config = ChunkSeq::new[u8]();
+    word(inout config, budget);
+    config.extend(in tape.source.as_slice());
+    let digest = key(
+        in formula.as_slice(),
+        in tape.program.as_slice(),
+        in tape.logic.as_slice(),
+        in tape.trust.as_slice(),
+        in config.as_slice(),
+        in INTEGER_KERNEL_VERSION.as_bytes()
+    );
+    let mut token = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout token);
+    Option::Some(token)
+}
+
+fn store_integer(
+    inout tape: Receipts,
+    in token: Slice[u8],
+    in weights: ChunkSeq[Int],
+    in divisors: ChunkSeq[Int]
+) {
+    if !tape.enabled || !tape.complete {
+        return;
+    }
+    let rounded = divisors.len() != 0;
+    let mut data = ChunkSeq::new[u8]();
+    if !write_values(inout data, in weights)
+        || (rounded && !write_values(inout data, in divisors))
+    {
+        tape.complete = false;
+        return;
+    }
+    let tag = if rounded {
+        ROUNDED_INTEGER_REFUTATION
+    } else {
+        INTEGER_REFUTATION
+    };
+    store_record(inout tape, in token, tag, in data.as_slice());
+}
+
+// Prove infeasibility of exactly the supplied inequalities, each of the form
+// sum(coefficients[row,j] * x_j) <= bounds[row]. The caller supplies the
+// original obligation bytes, including the goal before negation.
+pub fn resolve_integer(
+    columns: u64,
+    in coefficients: ChunkSeq[Int],
+    in bounds: ChunkSeq[Int],
+    in vc: Slice[u8],
+    budget: u64,
+    inout tape: Receipts
+) -> u64 {
+    if !valid_shape(columns, in coefficients, in bounds) {
+        return UNKNOWN;
+    }
+    let mut token = ChunkSeq::new[u8]();
+    if tape.enabled {
+        match integer_token(columns, in coefficients, in bounds, in vc, budget, in tape) {
+            Option::Some(key_bytes) => {
+                token = key_bytes;
+                match record(inout tape, in token.as_slice()) {
+                    Option::Some(entry) => {
+                        let rounded = entry.tag == ROUNDED_INTEGER_REFUTATION;
+                        if (rounded || entry.tag == INTEGER_REFUTATION)
+                            && check_integer(
+                                columns,
+                                in coefficients,
+                                in bounds,
+                                rounded,
+                                in tape.input.as_slice()[entry.payload..entry.end],
+                                budget
+                            )
+                        {
+                            record_hit(inout tape, entry);
+                            return PROVED;
+                        }
+                    },
+                    Option::None => {},
+                }
+            },
+            Option::None => {
+                tape.complete = false;
+            },
+        }
+    }
+    if let Option::Some(weights) = find_linear_conflict(
+        columns,
+        in coefficients,
+        in bounds,
+        budget,
+        budget
+    ) {
+        store_integer(inout tape, in token.as_slice(), in weights, in ChunkSeq::new[Int]());
+        return PROVED;
+    }
+    match find_integer_conflict(columns, in coefficients, in bounds, budget, budget, budget) {
+        Option::Some(proof) => {
+            store_integer(inout tape, in token.as_slice(), in proof.weights, in proof.divisors);
+            PROVED
+        },
+        Option::None => {
+            tape.complete = false;
+            UNKNOWN
+        },
+    }
+}
+
 test {
     use self::{ATOM, IMPLIES};
     use @vesper/sundance::word_proof::{conjunction, input_bit, opposite};
@@ -555,6 +686,81 @@ test {
     use @vesper/cert::combined_theory::{EUF_ATOM, INTEGER_ATOM};
     use @vesper/cert::theory::Terms;
     use @vesper/cert::arith_theory::Atoms;
+
+    use @vesper-std/verify::{from_i64, from_u64, subtract, zero};
+
+    fn test_exact_integer_receipt_rechecks_wide_bounds() -> bool {
+        let mut coefficients = ChunkSeq::new[Int]();
+        let scale = from_u64(9223372036854775808);
+        coefficients.push(subtract(in zero(), in scale));
+        coefficients.push(sink scale);
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(zero());
+        bounds.push(from_i64(-1));
+        let source = "wide arithmetic".as_bytes();
+        let vc = "wide arithmetic obligation".as_bytes();
+        let mut cold = begin(in source, ChunkSeq::new[u8]());
+        if resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout cold) != PROVED
+            || cold.output.try_get(DIGEST_BYTES) != Option::Some(INTEGER_REFUTATION)
+        {
+            return false;
+        }
+        let mut warm = begin(in source, sink cold.output);
+        if resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout warm) != PROVED
+            || warm.hits != 1
+        {
+            return false;
+        }
+        let mut corrupted = warm.output;
+        // Skip the count and length words to replace a decimal weight by zero.
+        let weight = wrapping_add(HEADER_BYTES, wrapping_mul(WORD_BYTES, 2));
+        let ok = corrupted.try_set(weight, 48);
+        let mut repaired = begin(in source, sink corrupted);
+        if !ok
+            || resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout repaired)
+                != PROVED
+            || repaired.hits != 0
+        {
+            return false;
+        }
+        let changed = bounds.try_set(1, zero());
+        let mut stale = begin(in source, sink repaired.output);
+        changed
+            && resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout stale) == UNKNOWN
+            && stale.hits == 0
+            && stale.output.len() == 0
+    }
+
+    fn test_rounded_integer_receipt_for_noninteger_solution() -> bool {
+        // The two inequalities admit x=1/2 over rationals.
+        let mut coefficients = ChunkSeq::new[Int]();
+        coefficients.push(from_i64(2));
+        coefficients.push(from_i64(-2));
+        let mut bounds = ChunkSeq::new[Int]();
+        bounds.push(from_i64(1));
+        bounds.push(from_i64(-1));
+        let source = "integer rounding".as_bytes();
+        let vc = "rounded arithmetic obligation".as_bytes();
+        let mut cold = begin(in source, ChunkSeq::new[u8]());
+        if resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout cold) != PROVED
+            || cold.output.try_get(DIGEST_BYTES) != Option::Some(ROUNDED_INTEGER_REFUTATION)
+        {
+            return false;
+        }
+        let mut warm = begin(in source, sink cold.output);
+        if resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout warm) != PROVED
+            || warm.hits != 1
+        {
+            return false;
+        }
+        let mut wrong_kind = warm.output;
+        let ok = wrong_kind.try_set(DIGEST_BYTES, INTEGER_REFUTATION);
+        let mut rejected = begin(in source, sink wrong_kind);
+        ok
+            && resolve_integer(1, in coefficients, in bounds, in vc, 65536, inout rejected)
+                == PROVED
+            && rejected.hits == 0
+    }
 
     fn mixed_query() -> MixedQuery {
         // a <= b, b <= a, and either f(a) != f(b) or !(0 <= 0).
