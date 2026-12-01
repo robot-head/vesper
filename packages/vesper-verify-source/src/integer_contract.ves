@@ -10,7 +10,7 @@ use @vesper/front::util::{w32};
 use @vesper/front::kinds::{
     k_eof, k_l_brace, k_r_brace, k_r_paren, k_l_paren, k_lower, k_int, k_plus, k_minus, k_lt, k_le,
     k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon, k_comma, k_dot, k_l_bracket, k_r_bracket,
-    k_colon_colon, k_ne
+    k_colon_colon, k_ne, k_match
 };
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID, DECREASES_REFUTED};
 use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_INPUT_LIMBS};
@@ -25,7 +25,7 @@ use @vesper-std/verify::{
 };
 
 const MAX_NESTING: u64 = 32;
-const MAX_CONSTRAINTS: u64 = 256;
+pub const MAX_CONSTRAINTS: u64 = 256;
 // Bound decimal conversion before allocating a mathematical integer.
 const MAX_LITERAL_DIGITS: u64 = 1234;
 pub const INT_TYPE: Str = "Int";
@@ -206,11 +206,14 @@ enum IntegerOption {
     IntegerOptionPresent(Affine)
 }
 
-fn option_column(in p: Parser) -> Option[u64] {
+pub fn option_column(in p: Parser) -> Option[u64] {
     if p.integer_option_count == 0 || kind(in p) != k_lower() {
         return Option::None;
     }
     let symbol = token_sym(in p.tokens, p.pos);
+    if self::integer_match::payload_column(in p, symbol) != Option::None {
+        return Option::None;
+    }
     for i in 0..p.params.len() {
         if p.params.try_get(i) == Option::Some(symbol)
             && p.integer_options.try_get(i).unwrap_or(0) != 0
@@ -221,12 +224,19 @@ fn option_column(in p: Parser) -> Option[u64] {
     Option::None
 }
 
+pub fn option_present(in p: Parser, column: u64) -> bool {
+    let index = p.integer_options.try_get(column).unwrap_or(0);
+    if index == 0 {
+        return false;
+    }
+    let bit = wrapping_shl_u64(1, wrapping_u32(wrapping_sub(index, 1)));
+    (p.integer_option_case & bit) != 0
+}
+
 fn option_term(inout p: Parser, in src: Slice[u8]) -> Option[IntegerOption] {
     if let Option::Some(column) = option_column(in p) {
-        let index = p.integer_options.try_get(column).unwrap_or(0);
-        let bit = wrapping_shl_u64(1, wrapping_u32(wrapping_sub(index, 1)));
         advance(inout p);
-        if (p.integer_option_case & bit) == 0 {
+        if !option_present(in p, column) {
             return Option::Some(IntegerOption::IntegerOptionAbsent);
         }
         let mut value = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
@@ -251,7 +261,7 @@ fn option_term(inout p: Parser, in src: Slice[u8]) -> Option[IntegerOption] {
     Option::Some(IntegerOption::IntegerOptionPresent(value))
 }
 
-fn constant_claim(origin: u64, valid: bool, inout rows: ChunkSeq[Edge]) {
+pub fn constant_claim(origin: u64, valid: bool, inout rows: ChunkSeq[Edge]) {
     let bound = from_i64(if valid { 0 } else { -1 });
     rows.push(Edge { lhs: origin, rhs: origin, bound: bound });
 }
@@ -327,6 +337,10 @@ fn parameter(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
         return Option::None;
     }
     let sym = token_sym(in p.tokens, p.pos);
+    if let Option::Some(column) = self::integer_match::payload_column(in p, sym) {
+        advance(inout p);
+        return Option::Some(column);
+    }
     for i in 0..p.params.len() {
         if p.params.try_get(i) == Option::Some(sym) {
             if p.integer_options.try_get(i).unwrap_or(0) != 0 {
@@ -741,7 +755,7 @@ fn comparison(
         && linear.len() == 0
 }
 
-fn comparison_rows(
+pub fn comparison_rows(
     inout p: Parser,
     in src: Slice[u8],
     inout guards: ChunkSeq[Edge],
@@ -749,6 +763,16 @@ fn comparison_rows(
     inout products: ChunkSeq[Product],
     inout linear: ChunkSeq[Row]
 ) -> bool {
+    if kind(in p) == k_match() {
+        return self::integer_match::comparison(
+            inout p,
+            in src,
+            inout guards,
+            inout rows,
+            inout products,
+            inout linear
+        );
+    }
     if option_column(in p) != Option::None || spells(in p, in src, in OPTION) {
         return option_comparison(inout p, in src, inout rows, inout linear);
     }
@@ -1279,6 +1303,9 @@ fn integer_predicate(in p: Parser) -> Option[u64] {
         return Option::None;
     }
     let symbol = token_sym(in p.tokens, p.pos);
+    if self::integer_match::payload_column(in p, symbol) != Option::None {
+        return Option::None;
+    }
     for name in p.params {
         if name == symbol {
             return Option::None;
