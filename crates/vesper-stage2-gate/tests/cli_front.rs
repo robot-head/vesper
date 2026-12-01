@@ -114,10 +114,15 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// 7672 since the wasm build reads packages at all (an OS, a lexical
 /// `canonicalize`, #4321), and 7686 since the Vesper checker answers the
 /// packages whose diagnostics it computes (the merged module), and 7714 since
-/// the post-checks run over it too. The AST
+/// the post-checks run over it too, and 7859 since `emit hir` and `emit ir`
+/// answer packages (and the gate runs those cases), and 7863 since a graph
+/// with sugar regions answers, and 7869 since its diagnostics print against
+/// the expanded text as the compiler's do. The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
-/// 1,008 sources' cases, measured before #4084).
-const MIN_ANSWERED: usize = 7714;
+/// 1,008 sources' cases, measured before #4084). The default
+/// `emit --emit ir` answers a program the AST optimizer leaves unchanged
+/// (#4222; +150 on the 7141 base).
+const MIN_ANSWERED: usize = 7869;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -229,6 +234,10 @@ fn package_commands(path: &str) -> Vec<Vec<String>> {
         s(&["check", path, "--json"]),
         s(&["check", path, "--include-tests"]),
         s(&["emit", path, "--emit", "cst"]),
+        s(&["emit", path, "--emit", "hir"]),
+        s(&["emit", path, "--emit", "hir", "--no-ast-opt"]),
+        s(&["emit", path, "--emit", "ir"]),
+        s(&["emit", path, "--emit", "ir", "--no-ast-opt"]),
     ]
 }
 
@@ -384,7 +393,8 @@ fn cli_front_answers_as_the_shipped_compiler() {
         }
         sources.extend(malformed);
 
-        let (mut answered, mut declined, mut differ) = (0usize, 0usize, Vec::new());
+        let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
+        let mut shown = Vec::new();
         let mut by_command: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let mut cases: Vec<Vec<String>> = sources.iter().flat_map(|s| commands(s)).collect();
         let packages = package_dirs(&repo);
@@ -424,12 +434,15 @@ fn cli_front_answers_as_the_shipped_compiler() {
             // A tie may differ in the HIR on stdout only.
             let same_status = ours.code == theirs.code && ours.stderr == theirs.stderr;
             if ours != theirs && !(tie && same_status) {
-                differ.push(format!(
-                    "vesper {}\n=== ours\n{}=== shipped\n{}",
-                    args.join(" "),
-                    show(&ours),
-                    show(&theirs)
-                ));
+                mismatches += 1;
+                if shown.len() < MAX_SHOWN {
+                    shown.push(format!(
+                        "vesper {}\n=== ours\n{}=== shipped\n{}",
+                        args.join(" "),
+                        show(&ours),
+                        show(&theirs)
+                    ));
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -437,19 +450,16 @@ fn cli_front_answers_as_the_shipped_compiler() {
             eprintln!("{command}: {yes} answered, {no} declined");
         }
         eprintln!(
-            "{answered} answered ({} differ), {declined} declined, over {} sources",
-            differ.len(),
+            "{answered} answered ({mismatches} differ), {declined} declined, over {} sources",
             sources.len()
         );
-        let shown: Vec<_> = differ.iter().take(MAX_SHOWN).cloned().collect();
         assert!(
-            differ.is_empty(),
-            "{} answers differ from the shipped compiler:\n{}",
-            differ.len(),
+            mismatches == 0,
+            "{mismatches} answers differ from the shipped compiler:\n{}",
             shown.join("\n")
         );
         assert!(
-            answered - differ.len() >= MIN_ANSWERED,
+            answered >= MIN_ANSWERED,
             "{answered} cases answered, fewer than {MIN_ANSWERED}"
         );
     });

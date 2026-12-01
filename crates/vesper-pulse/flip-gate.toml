@@ -1,12 +1,18 @@
 # The flip gate for vesper-pulse (#4218). The port-backed package links the
 # frame stack from vesper/src/frames.ves and the scheduler queues from
 # vesper/src/scheduler.ves, the pool's Rng from vesper/src/pool_rng.ves and
-# its scheduling policy from vesper/src/pool_policy.ves; FrameStack,
-# Scheduler and the pool forward to them. On Linux the epoll driver
-# is Vesper too (#4497): the Rust EpollDriver forwards to vesper/epoll, which
-# calls libc directly. The compiler links the Rust seed copy (seed/), which
-# keeps the Rust until self-hosting Stage 2. The threaded pool and the
-# io_uring, kqueue and IOCP drivers are still Rust.
+# its scheduling policy from vesper/src/pool_policy.ves and its lifecycle and wake decisions (live-count transitions, wake action, park timeout) from vesper/src/pool_lifecycle.ves; FrameStack,
+# Scheduler and the pool forward to them. The pool's run queues keep their
+# order in Vesper (vesper/src/pool_queue.ves) under Rust mutexes, replacing
+# crossbeam's lock-free deques until Atomic can cross the export ABI. On
+# Linux an idle worker sleeps on a futex whose system calls Vesper makes, and
+# the epoll and io_uring drivers are Vesper too (#4497): the futex and epoll are
+# exported by vesper/epoll and io_uring by vesper/uring, which call libc
+# directly. The compiler links the Rust seed copy (seed/), which keeps the Rust
+# until self-hosting Stage 2. The macOS kqueue driver is ported (vesper/kqueue)
+# but unrun: its differential needs macOS, so it is not part of this Linux
+# gate and Rust stays its default. The threaded pool and the IOCP driver are
+# still Rust.
 name = "vesper-pulse"
 lane = "SH6-13"
 env = { CARGO_PROFILE_DEV_DEBUG = "0", CARGO_PROFILE_TEST_DEBUG = "0" }
@@ -27,7 +33,9 @@ run = "cargo test --locked --release -p vesper-pulse -- --skip a_spawn_racing_sh
 # descriptors (reads and writes on pipes, a regular file and /dev/null,
 # wrong-direction and stream-offset requests, cancellation, queue capacities 1
 # to 64, polling) against the Rust driver, comparing every result, errno,
-# buffer, id and counter. The scheduler, pool Rng and epoll ones print the
+# buffer, id and counter; and 600 random io_uring sequences (the same requests,
+# compared at sync points, since the kernel runs them) against the Rust driver.
+# The scheduler, pool Rng, epoll and io_uring ones print the
 # "flip-gate differential" line the gate counts.
 [differential]
 run = "cargo test --locked --release -p vesper-pulse --lib port_differential -- --nocapture"
@@ -59,3 +67,26 @@ run = "cargo test --locked --release -p vesper-pulse --lib epoll::port_different
 [[abba]]
 workload = "pool_policy"
 run = "cargo test --locked --release -p vesper-pulse --lib pool_policy::port_differential::abba_pool_policy -- --ignored --nocapture"
+
+# 500 fibers pushed to one queue, then stolen in batches of 16 by another and
+# popped there.
+[[abba]]
+workload = "pool_queue"
+run = "cargo test --locked --release -p vesper-pulse --lib pool_queue::port_differential::abba_pool_queue -- --ignored --nocapture"
+
+# 1,000 worker rounds: the wake action, park timeout and should-wake test, and
+# every eighth round a live-count transition and a wake-target pick over 8 workers.
+[[abba]]
+workload = "pool_lifecycle"
+run = "cargo test --locked --release -p vesper-pulse --lib pool_lifecycle::port_differential::abba_pool_lifecycle -- --ignored --nocapture"
+
+# 300 hand-offs between two threads, each sleeping on the parker until its
+# turn (Linux; the other platforms keep the Condvar parker).
+[[abba]]
+workload = "parker"
+run = "cargo test --locked --release -p vesper-pulse --lib parker::port_differential::abba_parker -- --ignored --nocapture"
+
+# The same 200 rounds through the io_uring driver.
+[[abba]]
+workload = "uring"
+run = "cargo test --locked --release -p vesper-pulse --lib uring::port_differential::abba_uring -- --ignored --nocapture"
