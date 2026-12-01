@@ -12,8 +12,8 @@ use @vesper/sundance::word_proof::{
 };
 use self::{PARAMETER_WORDS, PARAM_PASS_OFFSET, PARAM_PROJECTIONS_OFFSET, PARAM_TYPE_OFFSET};
 use self::word_region::{
-    Action, Scope, Revoked, BOX_BYTES, BOX_IDENTITY_WORDS, MARK_IDENTITY_WORDS, NO_CHECKPOINT,
-    REGION_WORD_WIDTH
+    Action, Scope, Revoked, CheckpointState, BOX_BYTES, BOX_IDENTITY_WORDS, MARK_IDENTITY_WORDS,
+    NO_CHECKPOINT, REGION_WORD_WIDTH
 };
 use self::word_contract::{
     type_width, Goal, MAX_SOURCE_GATES, WRAPPING_ADD, WRAPPING_SUB, WRAPPING_MUL,
@@ -58,6 +58,7 @@ const DIAMOND_PREDECESSORS: u64 = 2;
 struct State {
     regions: ChunkSeq[Scope],
     revoked: ChunkSeq[Revoked],
+    checkpoints: ChunkSeq[CheckpointState],
     region_bytes: u64,
     result_width: u64,
     bound_index: u64,
@@ -229,6 +230,7 @@ pub fn return_paths(
     let mut state = State {
         regions: ChunkSeq::new[Scope](),
         revoked: ChunkSeq::new[Revoked](),
+        checkpoints: ChunkSeq::new[CheckpointState](),
         region_bytes: 0,
         result_width: if optional {
             wrapping_add(width, 1)
@@ -557,12 +559,12 @@ fn region_call(
         Action::RegionCheckpoint(cap) => {
             let (index, previous) = region_scope(in state, cap)?;
             let mut scope = previous;
-            if scope.checkpoint != NO_CHECKPOINT {
-                return Option::None;
-            }
-            scope.checkpoint = wrapping_add(widen_u64(inst.dest), 1);
-            scope.saved_bytes = scope.used;
-            scope.first_after_checkpoint = scope.next_box;
+            state.checkpoints.push(CheckpointState {
+                previous: scope.checkpoint,
+                saved_bytes: scope.used,
+                first_after_checkpoint: scope.next_box
+            });
+            scope.checkpoint = state.checkpoints.len();
             bits.push(scope.identity);
             bits.push(scope.checkpoint);
             if !state.regions.try_set(index, scope) {
@@ -580,17 +582,18 @@ fn region_call(
             {
                 return Option::None;
             }
+            let saved = state.checkpoints.try_get(wrapping_sub(scope.checkpoint, 1))?;
             if rewind {
-                scope.used = scope.saved_bytes;
-                if scope.first_after_checkpoint != scope.next_box {
+                scope.used = saved.saved_bytes;
+                if saved.first_after_checkpoint != scope.next_box {
                     state.revoked.push(Revoked {
                         identity: scope.identity,
-                        first: scope.first_after_checkpoint,
+                        first: saved.first_after_checkpoint,
                         after: scope.next_box
                     });
                 }
             }
-            scope.checkpoint = NO_CHECKPOINT;
+            scope.checkpoint = saved.previous;
             if !state.regions.try_set(index, scope) {
                 return Option::None;
             }
@@ -1382,6 +1385,7 @@ fn path(
     regions.extend(in state.regions.as_slice());
     let region_bytes = state.region_bytes;
     let revoked = state.revoked.len();
+    let checkpoints = state.checkpoints.len();
     if path(in l, inout state, inout g, inout memory, inout safety, yes, yes_path, stop)
         != Option::Some(true)
     {
@@ -1397,6 +1401,7 @@ fn path(
     state.regions = regions;
     state.region_bytes = region_bytes;
     state.revoked.truncate(revoked);
+    state.checkpoints.truncate(checkpoints);
     path(in l, inout state, inout g, inout memory, inout safety, no, no_path, stop)
 }
 fn comparison_wire(
