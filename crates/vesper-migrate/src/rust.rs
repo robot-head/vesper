@@ -573,11 +573,43 @@ impl Analyzer {
     }
 
     fn rty(&self, ty: &Type, self_ty: Option<&str>, depth: usize) -> Result<RTy, Why> {
-        if depth > 32 {
-            return Err((
-                RefusalReason::UnsupportedType,
-                "type nesting too deep".into(),
-            ));
+        let type_kind = match ty {
+            Type::ImplTrait(_) | Type::TraitObject(_) => 1u8,
+            Type::BareFn(_) => 2u8,
+            _ => 0u8,
+        };
+        #[cfg(feature = "vesper-port")]
+        let gate = crate::binding::migrate_rust_rty_gate(depth, type_kind);
+        #[cfg(not(feature = "vesper-port"))]
+        let gate = if depth > 32 {
+            1u8
+        } else if type_kind == 1 {
+            2u8
+        } else if type_kind == 2 {
+            3u8
+        } else {
+            0u8
+        };
+        match gate {
+            1 => {
+                return Err((
+                    RefusalReason::UnsupportedType,
+                    "type nesting too deep".into(),
+                ));
+            }
+            2 => {
+                return Err((
+                    RefusalReason::Generic,
+                    "`impl Trait`/`dyn Trait` has no concrete layout".into(),
+                ));
+            }
+            3 => {
+                return Err((
+                    RefusalReason::FunctionPointer,
+                    "function pointers are unsupported".into(),
+                ));
+            }
+            _ => {}
         }
         Ok(match ty {
             Type::Paren(p) => self.rty(&p.elem, self_ty, depth + 1)?,
@@ -590,22 +622,38 @@ impl Analyzer {
                     .collect::<Result<_, _>>()?,
             ),
             Type::Reference(r) => {
-                if let Some(lt) = &r.lifetime
-                    && lt.ident != "static"
-                    && mentions_lifetime(&r.elem, &lt.ident.to_string())
-                {
-                    {
-                        return Err((
-                            RefusalReason::SelfReferentialLifetime,
-                            format!(
-                                "`&'{}` borrows a referent that is itself parameterized by `'{}`",
-                                lt.ident, lt.ident
-                            ),
-                        ));
-                    }
+                let non_static_lt = r.lifetime.as_ref().filter(|lt| lt.ident != "static");
+                let elem_mentions = non_static_lt
+                    .is_some_and(|lt| mentions_lifetime(&r.elem, &lt.ident.to_string()));
+                #[cfg(feature = "vesper-port")]
+                let pre_status = crate::binding::migrate_rust_ref_check(
+                    non_static_lt.is_some(),
+                    elem_mentions,
+                    false,
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let pre_status = if non_static_lt.is_some() && elem_mentions {
+                    1u8
+                } else {
+                    0
+                };
+                if pre_status == 1 {
+                    let lt = non_static_lt.expect("status 1 requires non_static_lt");
+                    return Err((
+                        RefusalReason::SelfReferentialLifetime,
+                        format!(
+                            "`&'{}` borrows a referent that is itself parameterized by `'{}`",
+                            lt.ident, lt.ident
+                        ),
+                    ));
                 }
                 let inner = self.rty(&r.elem, self_ty, depth + 1)?;
-                if inner.contains_borrow() {
+                #[cfg(feature = "vesper-port")]
+                let post_status =
+                    crate::binding::migrate_rust_ref_check(false, false, inner.contains_borrow());
+                #[cfg(not(feature = "vesper-port"))]
+                let post_status = if inner.contains_borrow() { 2u8 } else { 0 };
+                if post_status == 2 {
                     return Err((
                         RefusalReason::BorrowingType,
                         "a borrow of a borrow cannot be made lifetime-free".into(),
@@ -634,18 +682,6 @@ impl Analyzer {
                     "array length is not an integer literal".into(),
                 ))?;
                 RTy::Array(Box::new(self.rty(&a.elem, self_ty, depth + 1)?), len)
-            }
-            Type::ImplTrait(_) | Type::TraitObject(_) => {
-                return Err((
-                    RefusalReason::Generic,
-                    "`impl Trait`/`dyn Trait` has no concrete layout".into(),
-                ));
-            }
-            Type::BareFn(_) => {
-                return Err((
-                    RefusalReason::FunctionPointer,
-                    "function pointers are unsupported".into(),
-                ));
             }
             Type::Path(p) if p.qself.is_none() => {
                 let seg = p
@@ -676,10 +712,16 @@ impl Analyzer {
                         }
                     }
                 } else if !matches!(seg.arguments, PathArguments::None) {
-                    return Err((
-                        RefusalReason::FunctionPointer,
-                        format!("`{name}(..)` closure trait types are unsupported"),
-                    ));
+                    #[cfg(feature = "vesper-port")]
+                    let arg_gate = crate::binding::migrate_rust_rty_gate(depth, 3);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let arg_gate = 4u8;
+                    if arg_gate == 4 {
+                        return Err((
+                            RefusalReason::FunctionPointer,
+                            format!("`{name}(..)` closure trait types are unsupported"),
+                        ));
+                    }
                 }
                 if args.iter().any(RTy::contains_borrow) {
                     return Err((
