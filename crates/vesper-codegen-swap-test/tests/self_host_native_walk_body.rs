@@ -10604,7 +10604,39 @@ fn gain(k: i64, n: u64) -> Box[dyn Proc] {
         gain(k, wrapping_sub(n, 1))
     }
 }
+trait Get {
+    fn get(in self) -> i64;
+}
+impl Get for i64 {
+    fn get(in self) -> i64 {
+        self
+    }
+}
+fn scalar(k: i64, n: u64) -> Box[dyn Get] {
+    if n == 0 {
+        Box::new(k)
+    } else {
+        scalar(k, wrapping_sub(n, 1))
+    }
+}
+struct Owner {
+    b: Box[i64]
+}
+impl Proc for Owner {
+    fn step(inout self, x: i64) -> i64 {
+        x
+    }
+}
+fn owner(k: i64, n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        Box::new(Owner { b: Box::new(k) })
+    } else {
+        owner(k, wrapping_sub(n, 1))
+    }
+}
 fn main() -> i64 {
+    let s = scalar(7, 1);
+    let mut o = owner(2, 1);
     let mut p = gain(3, 2);
     p.step(5)
 }
