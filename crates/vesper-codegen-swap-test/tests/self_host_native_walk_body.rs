@@ -11031,11 +11031,12 @@ fn vesper_project_copy_bodies_match() {
 /// value's address. A receiver read from a sequence element (`step_at`,
 /// `run_from`: still declined by the sequence arm) and a handler-effectful
 /// slot stay with the walk.
-const DYN_CALL_FUNCTIONS: [&str; 2] = ["apply", "twice"];
+const DYN_CALL_FUNCTIONS: [&str; 3] = ["apply", "twice", "look"];
 
 const DYN_CALL: &str = "
 trait Proc {
     fn step(inout self, x: i64) -> i64;
+    fn peek(in self, x: i64) -> i64;
 }
 struct Gain {
     k: i64
@@ -11043,6 +11044,9 @@ struct Gain {
 impl Proc for Gain {
     fn step(inout self, x: i64) -> i64 {
         wrapping_mul(x, self.k)
+    }
+    fn peek(in self, x: i64) -> i64 {
+        wrapping_add(x, self.k)
     }
 }
 struct Bias {
@@ -11052,9 +11056,15 @@ impl Proc for Bias {
     fn step(inout self, x: i64) -> i64 {
         wrapping_add(x, self.b)
     }
+    fn peek(in self, x: i64) -> i64 {
+        wrapping_sub(x, self.b)
+    }
 }
 fn apply(inout p: Box[dyn Proc], x: i64) -> i64 {
     p.step(x)
+}
+fn look(inout p: Box[dyn Proc], x: i64) -> i64 {
+    p.peek(x)
 }
 fn twice(inout p: Box[dyn Proc], x: i64) -> i64 {
     let y = p.step(x);
@@ -11078,7 +11088,7 @@ fn run_from(inout g: Graph, i: u64, v: i64) -> i64 eff [Fail[RuntimeError]] {
 fn main() -> i64 {
     let mut a: Box[dyn Proc] = Box::new(Gain { k: 3 });
     let mut b: Box[dyn Proc] = Box::new(Bias { b: 4 });
-    let x = wrapping_add(apply(inout a, 5), twice(inout b, 1));
+    let x = wrapping_add(wrapping_add(apply(inout a, 5), twice(inout b, 1)), look(inout a, 2));
     let mut procs = ChunkSeq::with_capacity[Box[dyn Proc]](2);
     procs.push(Box::new(Gain { k: 2 }));
     procs.push(Box::new(Bias { b: 7 }));
