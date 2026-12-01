@@ -42,6 +42,13 @@ pub(crate) mod pool_policy;
 #[path = "../port/pool_queue_binding.rs"]
 pub(crate) mod pool_queue;
 
+// The pool lifecycle's binding (`vesper/src/pool_lifecycle.ves`), generated and
+// committed like the others.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/pool_lifecycle_binding.rs"]
+pub(crate) mod pool_lifecycle;
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code, missing_docs, dead_code, clippy::all, non_camel_case_types)]
 #[rustfmt::skip]
