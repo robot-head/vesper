@@ -27,6 +27,7 @@ pub(crate) const KIND_FSM: u8 = 17;
 pub(crate) const KIND_INTERNAL: u8 = 18;
 pub(crate) const KIND_LEAF: u8 = 19;
 /// The kind of a page that was never used (all zero).
+#[cfg(test)]
 const KIND_UNUSED: u8 = 0;
 pub(crate) const META_PAGE: u64 = 0;
 pub(crate) const FSM_PAGE: u64 = 1;
@@ -72,6 +73,7 @@ pub(crate) fn page_lsn(b: &[u8]) -> u64 {
 pub(crate) fn set_page_lsn(b: &mut [u8], lsn: u64) {
     wr64(b, HDR_LSN, lsn);
 }
+#[cfg(test)]
 pub(crate) fn page_id(b: &[u8]) -> u64 {
     rd64(b, HDR_PAGE_ID)
 }
@@ -131,20 +133,28 @@ pub(crate) fn check_disk(b: &Page, id: u64) -> StoreResult<()> {
     }
     check_structure(b, id)
 }
+const STRUCT_ROUTE_META: u64 = 0;
+const STRUCT_ROUTE_FSM: u64 = 1;
+const STRUCT_ROUTE_INTERNAL: u64 = 2;
+const STRUCT_ROUTE_LEAF: u64 = 3;
+const STRUCT_ROUTE_UNUSED: u64 = 4;
+const STRUCT_ROUTE_BAD_ID: u64 = 5;
+
 /// Structural validation independent of the checksum (also applied to
 /// logged page images and after every redo).
 pub(crate) fn check_structure(b: &Page, id: u64) -> StoreResult<()> {
-    if page_id(b) != id {
-        return Err(corrupt(format!("page {id} holds page id {}", page_id(b))));
-    }
-    match kind(b) {
-        KIND_META if id == META_PAGE => Meta::decode(b).map(drop),
-        KIND_FSM if id == FSM_PAGE => decode_fsm(b).map(drop),
-        KIND_INTERNAL if id > FSM_PAGE => check_internal(b),
-        KIND_LEAF if id > FSM_PAGE => leaf_decode(b).map(drop),
-        // A freed page keeps whatever it held; a never-used one is zero.
-        KIND_UNUSED if id > FSM_PAGE => Ok(()),
-        k => Err(corrupt(format!("page {id} has unexpected kind {k}"))),
+    let mut detail = [0u64; 1];
+    match crate::port::binding::page_structure_route(b, id, &mut detail) {
+        STRUCT_ROUTE_META => Meta::decode(b).map(drop),
+        STRUCT_ROUTE_FSM => decode_fsm(b).map(drop),
+        STRUCT_ROUTE_INTERNAL => check_internal(b),
+        STRUCT_ROUTE_LEAF => leaf_decode(b).map(drop),
+        STRUCT_ROUTE_UNUSED => Ok(()),
+        STRUCT_ROUTE_BAD_ID => Err(corrupt(format!("page {id} holds page id {}", detail[0]))),
+        _ => Err(corrupt(format!(
+            "page {id} has unexpected kind {}",
+            detail[0]
+        ))),
     }
 }
 
@@ -754,8 +764,10 @@ const LEAF_CAPACITY_AT: usize = HDR_FLAGS;
 /// Leaves are the tree's level 0.
 pub(crate) const LEAF_LEVEL: u8 = 0;
 /// A directory entry: one u16 physical slot.
+#[cfg(test)]
 const DIR_ENTRY_BYTES: usize = size_of::<u16>();
 /// A tombstone flag: one byte per slot.
+#[cfg(test)]
 const TOMB_BYTES: usize = 1;
 /// A variable-width cell: u16 heap offset and u16 length.
 const VAR_CELL_BYTES: usize = 2 * size_of::<u16>();
@@ -763,41 +775,54 @@ const VAR_CELL_BYTES: usize = 2 * size_of::<u16>();
 #[cfg(test)]
 const LEAF_BUILD_SPARE: usize = 4;
 
+#[cfg(test)]
 fn bitmap(c: usize) -> usize {
     c.div_ceil(BYTE_BITS)
 }
+
+const LAYOUT_DIR_OFF: usize = 0;
+const LAYOUT_USED_OFF: usize = 1;
+const LAYOUT_KEYS_OFF: usize = 2;
+const LAYOUT_TOMB_OFF: usize = 3;
+const LAYOUT_END_OFF: usize = 4;
+const LAYOUT_COLS_OFF: usize = 5;
+const LAYOUT_COL_PAIR: usize = 2;
+const LAYOUT_MAX_WORDS: usize = LAYOUT_COLS_OFF + LEAF_MAX_COLS * LAYOUT_COL_PAIR;
+
 pub(crate) fn leaf_layout(types: &[ScalarType], c: usize) -> LeafLayout {
-    let mut at = LEAF_TYPES_AT + types.len();
-    at += at % DIR_ENTRY_BYTES;
-    let dir = at;
-    at += DIR_ENTRY_BYTES * c;
-    let used = at;
-    at += bitmap(c);
-    let keys = at;
-    at += KEY_BYTES * c;
-    let tomb = at;
-    at += TOMB_BYTES * c;
-    let mut cols = Vec::with_capacity(types.len());
-    for &t in types {
-        let nulls = at;
-        at += bitmap(c);
-        let s = store_of(t);
-        let data = at;
-        at += c * match s {
-            Store::Fixed(w) => w,
-            Store::Var => VAR_CELL_BYTES,
-        };
-        cols.push((nulls, data, s));
+    let n = types.len();
+    let mut tags_stack = [0u8; LEAF_MAX_COLS];
+    let mut words_stack = [0u64; LAYOUT_MAX_WORDS];
+    let mut tags_heap = Vec::new();
+    let mut words_heap = Vec::new();
+    let (tags, words) = if n <= LEAF_MAX_COLS {
+        (
+            &mut tags_stack[..n],
+            &mut words_stack[..LAYOUT_COLS_OFF + n * LAYOUT_COL_PAIR],
+        )
+    } else {
+        tags_heap.resize(n, 0);
+        words_heap.resize(LAYOUT_COLS_OFF + n * LAYOUT_COL_PAIR, 0);
+        (tags_heap.as_mut_slice(), words_heap.as_mut_slice())
+    };
+    for (slot, &t) in tags.iter_mut().zip(types.iter()) {
+        *slot = type_tag(t);
+    }
+    crate::port::binding::leaf_layout(tags, c as u64, words);
+    let mut cols = Vec::with_capacity(n);
+    for (i, &t) in types.iter().enumerate() {
+        let base = LAYOUT_COLS_OFF + i * LAYOUT_COL_PAIR;
+        cols.push((words[base] as usize, words[base + 1] as usize, store_of(t)));
     }
     LeafLayout {
         c,
         types: types.to_vec(),
-        dir,
-        used,
-        keys,
-        tomb,
+        dir: words[LAYOUT_DIR_OFF] as usize,
+        used: words[LAYOUT_USED_OFF] as usize,
+        keys: words[LAYOUT_KEYS_OFF] as usize,
+        tomb: words[LAYOUT_TOMB_OFF] as usize,
         cols,
-        end: at,
+        end: words[LAYOUT_END_OFF] as usize,
     }
 }
 const LEAF_MAX_COLS: usize = 128;
@@ -826,15 +851,19 @@ pub(crate) fn var_bytes(e: &Entry) -> usize {
 }
 /// Bytes one entry adds to a page with a tight capacity (for split choice).
 pub(crate) fn entry_bytes(types: &[ScalarType], e: &Entry) -> usize {
-    let fixed: usize = types
-        .iter()
-        .map(|&t| match store_of(t) {
-            Store::Fixed(w) => w,
-            Store::Var => VAR_CELL_BYTES,
-        })
-        .sum();
-    // dir + key + tomb + one bit per bitmap rounded up to a byte each.
-    DIR_ENTRY_BYTES + KEY_BYTES + TOMB_BYTES + fixed + 1 + types.len() + var_bytes(e)
+    let mut tags_stack = [0u8; LEAF_MAX_COLS];
+    let n = types.len();
+    let mut tags_heap = Vec::new();
+    let tags = if n <= LEAF_MAX_COLS {
+        &mut tags_stack[..n]
+    } else {
+        tags_heap.resize(n, 0);
+        tags_heap.as_mut_slice()
+    };
+    for (slot, &t) in tags.iter_mut().zip(types.iter()) {
+        *slot = type_tag(t);
+    }
+    crate::port::binding::leaf_entry_bytes(tags, var_bytes(e) as u64) as usize
 }
 
 pub(crate) fn leaf_types(b: &[u8]) -> StoreResult<Vec<ScalarType>> {
@@ -3403,6 +3432,321 @@ mod internal_differential {
         println!(
             "ABBA internal_set_key: median {:.3}x",
             ratios[ratios.len() / 2]
+        );
+    }
+
+    fn leaf_layout_reference(types: &[ScalarType], c: usize) -> LeafLayout {
+        let mut at = LEAF_TYPES_AT + types.len();
+        at += at % DIR_ENTRY_BYTES;
+        let dir = at;
+        at += DIR_ENTRY_BYTES * c;
+        let used = at;
+        at += bitmap(c);
+        let keys = at;
+        at += KEY_BYTES * c;
+        let tomb = at;
+        at += TOMB_BYTES * c;
+        let mut cols = Vec::with_capacity(types.len());
+        for &t in types {
+            let nulls = at;
+            at += bitmap(c);
+            let s = store_of(t);
+            let data = at;
+            at += c * match s {
+                Store::Fixed(w) => w,
+                Store::Var => VAR_CELL_BYTES,
+            };
+            cols.push((nulls, data, s));
+        }
+        LeafLayout {
+            c,
+            types: types.to_vec(),
+            dir,
+            used,
+            keys,
+            tomb,
+            cols,
+            end: at,
+        }
+    }
+
+    #[test]
+    fn vesper_leaf_layout_matches_reference() {
+        let all_types = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::F64,
+            ScalarType::Bool,
+            ScalarType::Text,
+            ScalarType::Bytes,
+        ];
+        for ncols in 1..=all_types.len() {
+            let types = &all_types[..ncols];
+            for c in [1usize, 7, 8, 9, 16, 63, 64, 250] {
+                let port = leaf_layout(types, c);
+                let ref_lay = leaf_layout_reference(types, c);
+                assert_eq!(port.c, ref_lay.c);
+                assert_eq!(port.types, ref_lay.types);
+                assert_eq!(port.dir, ref_lay.dir);
+                assert_eq!(port.used, ref_lay.used);
+                assert_eq!(port.keys, ref_lay.keys);
+                assert_eq!(port.tomb, ref_lay.tomb);
+                assert_eq!(port.cols, ref_lay.cols);
+                assert_eq!(port.end, ref_lay.end);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_leaf_layout() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        const WARMUP: usize = 3;
+        let types = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::Bool,
+            ScalarType::Text,
+        ];
+        let mut ratios = Vec::with_capacity(EPOCHS);
+        for epoch in 0..(WARMUP + EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(leaf_layout_reference(black_box(&types), 64));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(leaf_layout(black_box(&types), 64));
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(leaf_layout(black_box(&types), 64));
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(leaf_layout_reference(black_box(&types), 64));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA leaf_layout: median {:.3}x [{:.3}, {:.3}]",
+            ratios[ratios.len() / 2],
+            ratios[0],
+            ratios[ratios.len() - 1]
+        );
+    }
+
+    fn entry_bytes_reference(types: &[ScalarType], e: &Entry) -> usize {
+        let fixed: usize = types
+            .iter()
+            .map(|&t| match store_of(t) {
+                Store::Fixed(w) => w,
+                Store::Var => VAR_CELL_BYTES,
+            })
+            .sum();
+        DIR_ENTRY_BYTES + KEY_BYTES + TOMB_BYTES + fixed + 1 + types.len() + var_bytes(e)
+    }
+
+    #[test]
+    fn vesper_entry_bytes_matches_reference() {
+        let types = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::F64,
+            ScalarType::Bool,
+            ScalarType::Text,
+            ScalarType::Bytes,
+        ];
+        let e = Entry {
+            key: Key::version(1, 2),
+            tomb: false,
+            values: vec![
+                Value::U64(10),
+                Value::I64(-5),
+                Value::F64(1.5),
+                Value::Bool(true),
+                Value::Text("hello".into()),
+                Value::Bytes(vec![1, 2, 3]),
+            ],
+        };
+        assert_eq!(entry_bytes(&types, &e), entry_bytes_reference(&types, &e));
+        let empty = Entry {
+            key: Key::version(2, 3),
+            tomb: true,
+            values: Vec::new(),
+        };
+        assert_eq!(
+            entry_bytes(&[ScalarType::U64], &empty),
+            entry_bytes_reference(&[ScalarType::U64], &empty)
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_entry_bytes() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        const WARMUP: usize = 3;
+        let types = [
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::Bool,
+            ScalarType::Text,
+        ];
+        let e = Entry {
+            key: Key::version(1, 2),
+            tomb: false,
+            values: vec![
+                Value::U64(10),
+                Value::I64(-5),
+                Value::Bool(true),
+                Value::Text("hello".into()),
+            ],
+        };
+        let mut ratios = Vec::with_capacity(EPOCHS);
+        for epoch in 0..(WARMUP + EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(entry_bytes_reference(black_box(&types), black_box(&e)));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(entry_bytes(black_box(&types), black_box(&e)));
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(entry_bytes(black_box(&types), black_box(&e)));
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                black_box(entry_bytes_reference(black_box(&types), black_box(&e)));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA entry_bytes: median {:.3}x [{:.3}, {:.3}]",
+            ratios[ratios.len() / 2],
+            ratios[0],
+            ratios[ratios.len() - 1]
+        );
+    }
+
+    fn check_structure_reference(b: &Page, id: u64) -> StoreResult<()> {
+        if page_id(b) != id {
+            return Err(corrupt(format!("page {id} holds page id {}", page_id(b))));
+        }
+        match kind(b) {
+            KIND_META if id == META_PAGE => Meta::decode(b).map(drop),
+            KIND_FSM if id == FSM_PAGE => decode_fsm(b).map(drop),
+            KIND_INTERNAL if id > FSM_PAGE => check_internal(b),
+            KIND_LEAF if id > FSM_PAGE => leaf_decode(b).map(drop),
+            KIND_UNUSED if id > FSM_PAGE => Ok(()),
+            k => Err(corrupt(format!("page {id} has unexpected kind {k}"))),
+        }
+    }
+
+    #[test]
+    fn vesper_check_structure_matches_reference() {
+        let mut p = new_page();
+        format(&mut *p, 2, KIND_UNUSED, 0);
+        assert_eq!(
+            check_structure(&p, 2).is_ok(),
+            check_structure_reference(&p, 2).is_ok()
+        );
+        assert_eq!(
+            check_structure(&p, 3).err().map(|e| e.to_string()),
+            check_structure_reference(&p, 3)
+                .err()
+                .map(|e| e.to_string())
+        );
+        format(&mut *p, 0, KIND_LEAF, 0);
+        assert_eq!(
+            check_structure(&p, 0).err().map(|e| e.to_string()),
+            check_structure_reference(&p, 0)
+                .err()
+                .map(|e| e.to_string())
+        );
+        format(&mut *p, 5, KIND_INTERNAL, 1);
+        internal_build(&mut *p, 5, 1, &[6, 7], &[Key::version(1, 10)]);
+        assert_eq!(
+            check_structure(&p, 5).is_ok(),
+            check_structure_reference(&p, 5).is_ok()
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_check_structure() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        const WARMUP: usize = 3;
+        let mut p = new_page();
+        format(&mut *p, 2, KIND_UNUSED, 0);
+        let mut ratios = Vec::with_capacity(EPOCHS);
+        for epoch in 0..(WARMUP + EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                let _ = black_box(check_structure_reference(black_box(&p), 2));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                let _ = black_box(check_structure(black_box(&p), 2));
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ITERS {
+                let _ = black_box(check_structure(black_box(&p), 2));
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ITERS {
+                let _ = black_box(check_structure_reference(black_box(&p), 2));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA check_structure: median {:.3}x [{:.3}, {:.3}]",
+            ratios[ratios.len() / 2],
+            ratios[0],
+            ratios[ratios.len() - 1]
         );
     }
 }

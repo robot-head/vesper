@@ -4954,11 +4954,41 @@ fn spread(n: u64, k: u64) -> u64 {
     let p = ordered(n, k);
     wrapping_sub(p.hi, p.lo)
 }
+fn cells(n: u64) -> u64 {
+    let mut slots = ChunkSeq::new[Atomic[u64]]();
+    let mut marks = ChunkSeq::new[Atomic[bool]]();
+    for i in 0..n {
+        let slot: Atomic[u64] = Atomic::new(i);
+        slots.push(sink slot);
+        let mark: Atomic[bool] = Atomic::new(false);
+        marks.push(sink mark);
+    }
+    wrapping_add(slots.len(), marks.len())
+}
+struct Cells {
+    slots: ChunkSeq[Atomic[u64]],
+    mask: u64,
+}
+fn cells_new(n: u64) -> Cells {
+    let mut slots = ChunkSeq::new[Atomic[u64]]();
+    for i in 0..n {
+        let slot: Atomic[u64] = Atomic::new(i);
+        slots.push(sink slot);
+    }
+    Cells { slots: slots, mask: wrapping_sub(n, 1) }
+}
+fn cells_use(n: u64) -> u64 {
+    let c = cells_new(n);
+    cells_len(in c)
+}
+fn cells_len(in c: Cells) -> u64 {
+    wrapping_add(c.slots.len(), c.mask)
+}
 fn main() -> i64 {
     let h = handed(4);
     let total = sized(3) ^ longer(1, 2) ^ longer(5, 2) ^ rebound(7) ^ unused(9) ^ h.len()
         ^ temp_len(2) ^ temp_pair(5) ^ discarded(6) ^ chosen(2) ^ chosen(8) ^ matched(0)
-        ^ matched(1) ^ matched(6) ^ spread(3, 9) ^ spread(9, 3);
+        ^ matched(1) ^ matched(6) ^ spread(3, 9) ^ spread(9, 3) ^ cells(3) ^ cells_use(4);
     let raised = handle Fail[u64] in {
         too_long(2) ^ too_long(9) ^ relayed(1) ^ relayed(7)
     } with {
@@ -5005,7 +5035,7 @@ fn vesper_seq_drop_slots_match() {
 
 /// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
 /// settings, both comparisons of a JIT-running host.
-const MIN_SEQ_DROPS_EMITTED: u64 = 52;
+const MIN_SEQ_DROPS_EMITTED: u64 = 64;
 
 /// Early returns from a body with sequence drop slots (#2909, the hybrid
 /// codegen_control module's `build_vtable_data`): each `return` frees
@@ -8257,12 +8287,26 @@ fn pair(n: u64) -> u64 {
     wrapping_add(wrapping_mul(a.len(), 10), b.len())
 }
 
+fn take_field(inout m: Mach) -> u64 {
+    let old = replace(inout m.bytes, ChunkSeq::new[u8]());
+    old.len()
+}
+
+fn take_local(n: u64) -> u64 {
+    let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        a.push(i);
+    }
+    let old = replace(inout a, ChunkSeq::new[u64]());
+    wrapping_add(wrapping_mul(old.len(), 10), a.len())
+}
+
 fn main() -> i64 {
     let mut m = Mach { words: ChunkSeq::new[u64](), bytes: ChunkSeq::new[u8]() };
     m.words.push(1);
     m.words.push(2);
     m.words.push(3);
-    let r = exchange(inout m);
+    let r = wrapping_add(exchange(inout m), wrapping_add(take_field(inout m), take_local(5)));
     let mut rec = Rec { st: St { a: 1, b: 2, v: ChunkSeq::new[u64]() }, stage: St { a: 10, b: 20, v: ChunkSeq::new[u64]() } };
     let fl = wrapping_add(flip(inout rec), flip_local(3));
     wrapping_i64(wrapping_add(fl, wrapping_add(r, wrapping_add(pair(4), m.words.len()))))
@@ -8300,7 +8344,7 @@ fn vesper_seq_swaps_match() {
 
 /// `SEQ_SWAPS`' functions emitted from Vesper on this test's thread,
 /// both settings, both comparisons of a JIT-running host.
-const MIN_SEQ_SWAPS_EMITTED: u64 = 5;
+const MIN_SEQ_SWAPS_EMITTED: u64 = 12;
 
 /// `extend_ascii_lowercase` into a byte `ChunkSeq` that is lent `inout`, a
 /// local and a struct's field (response's `response_plan_header`), from a
@@ -10963,6 +11007,55 @@ fn vesper_wide_partial_division_matches() {
     });
 }
 
+/// `f32` slice elements (kinetic `ccd::gf32`/`sf32`): an `f32` is the low
+/// half of its eight-byte element, so `try_get` and `try_set` load and
+/// store it at the word stride.
+const F32_SLICE_ELEMENTS: &str = "
+fn gf32(in s: Slice[f32], i: u64) -> f32 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0.0,
+    }
+}
+fn sf32(inout s: Slice[f32], i: u64, v: f32) {
+    s.try_set(i, v);
+}
+fn main() -> u64 {
+    let mut w: ChunkSeq[f32] = ChunkSeq::new[f32]();
+    w.push(1.5);
+    w.push(2.5);
+    sf32(inout w.as_slice_mut(), 1, 4.0);
+    let a = gf32(in w.as_slice(), 0);
+    let b = gf32(in w.as_slice(), 1);
+    let c = gf32(in w.as_slice(), 9);
+    if a + b + c > 5.0 { 1 } else { 0 }
+}
+";
+
+#[test]
+fn vesper_f32_slice_elements_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(F32_SLICE_ELEMENTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("f32_slice_elements", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!(
+            "f32_slice_elements: {}; emitted from Vesper: {names:?}",
+            total.summary()
+        );
+        for f in ["gf32", "sf32"] {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A narrow field projected out of a call's struct result (lint `act_path`,
 /// #3985): the walk coerces it once more where it is used, so the Vesper
 /// plan does too, with 0 CLIF/object/run differences.
@@ -11848,6 +11941,93 @@ fn vesper_inout_enum_words_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A `Never` value returned from the tail of an endless `loop` (ignis
+/// `topological_order`): a one-word enum result, a struct result through
+/// the result pointer and a scalar.
+const DEAD_TAILS: &str = "
+copy enum Outcome {
+    Ordered,
+    Cyclic
+}
+
+struct Pair {
+    a: u64,
+    b: u64,
+}
+
+fn tail(n: u64) -> Outcome {
+    let mut k: u64 = 0;
+    loop {
+        if k > n {
+            return Outcome::Cyclic;
+        }
+        k = wrapping_add(k, 1);
+    }
+    Outcome::Cyclic
+}
+
+fn tail_pair(n: u64) -> Pair {
+    let mut k: u64 = 0;
+    loop {
+        if k > n {
+            return Pair { a: k, b: n };
+        }
+        k = wrapping_add(k, 1);
+    }
+    Pair { a: 0, b: 0 }
+}
+
+fn tail_num(n: u64) -> u64 {
+    let mut k: u64 = 0;
+    loop {
+        if k > n {
+            return k;
+        }
+        k = wrapping_add(k, 1);
+    }
+    7
+}
+
+fn main() -> i64 {
+    let c = match tail(3) { Outcome::Ordered => 1, Outcome::Cyclic => 2 };
+    let p = tail_pair(2);
+    wrapping_i64(wrapping_add(c, wrapping_add(tail_num(2), wrapping_add(p.a, p.b))))
+}
+";
+
+#[test]
+fn vesper_dead_tail_returns_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DEAD_TAILS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("dead_tails", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "dead_tails: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_DEAD_TAILS_EMITTED / 2
+        } else {
+            MIN_DEAD_TAILS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} dead tail functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `DEAD_TAILS`' functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_DEAD_TAILS_EMITTED: u64 = 16;
 
 /// Tuple patterns over a call result whose fields are a copy enum
 /// (`(decision, reason)`) or a struct holding sequences, enums and a

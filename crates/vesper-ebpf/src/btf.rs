@@ -584,6 +584,37 @@ impl BtfBuilder {
         kflag: bool,
         size_or_type: u32,
     ) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            const TYPE_HEADER_BYTES: usize = 12;
+            let mut hdr = [0u8; TYPE_HEADER_BYTES];
+            crate::port_binding::btf_type_header(
+                u64::from(name),
+                u64::from(kind),
+                u64::from(vlen),
+                kflag,
+                u64::from(size_or_type),
+                &mut hdr,
+            );
+            self.types.extend_from_slice(&hdr);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.header_reference(name, kind, vlen, kflag, size_or_type)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn header_reference(
+        &mut self,
+        name: u32,
+        kind: u32,
+        vlen: u32,
+        kflag: bool,
+        size_or_type: u32,
+    ) -> u32 {
         self.word(name);
         self.word(
             (kind << INFO_KIND_SHIFT)
@@ -596,6 +627,22 @@ impl BtfBuilder {
     }
 
     pub fn int(&mut self, name: &str, size: u32, signed: bool) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_int(n, u64::from(size), signed);
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.int_reference(name, size, signed)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn int_reference(&mut self, name: &str, size: u32, signed: bool) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_INT, 0, false, size);
         self.word((if signed { INT_SIGNED } else { 0 } << INT_ENCODING_SHIFT) | (size * u8::BITS));
@@ -607,6 +654,25 @@ impl BtfBuilder {
     }
 
     pub fn array(&mut self, elem: u32, index: u32, len: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let encoded = crate::port_binding::btf_encode_array(
+                u64::from(elem),
+                u64::from(index),
+                u64::from(len),
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.array_reference(elem, index, len)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn array_reference(&mut self, elem: u32, index: u32, len: u32) -> u32 {
         let t = self.header(0, KIND_ARRAY, 0, false, 0);
         self.word(elem);
         self.word(index);
@@ -616,6 +682,40 @@ impl BtfBuilder {
 
     /// `members`: (name, type, bit offset).
     pub fn structure(
+        &mut self,
+        name: &str,
+        union: bool,
+        size: u32,
+        members: &[(&str, u32, u32)],
+    ) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = members.iter().map(|m| u64::from(self.str(m.0))).collect();
+            let types: Vec<u64> = members.iter().map(|m| u64::from(m.1)).collect();
+            let offsets: Vec<u64> = members.iter().map(|m| u64::from(m.2)).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_aggregate(
+                n,
+                union,
+                false,
+                u64::from(size),
+                &names,
+                &types,
+                &offsets,
+                &[],
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.structure_reference(name, union, size, members)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn structure_reference(
         &mut self,
         name: &str,
         union: bool,
@@ -653,6 +753,41 @@ impl BtfBuilder {
         size: u32,
         members: &[(&str, u32, u32, u32)],
     ) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = members.iter().map(|m| u64::from(self.str(m.0))).collect();
+            let types: Vec<u64> = members.iter().map(|m| u64::from(m.1)).collect();
+            let offsets: Vec<u64> = members.iter().map(|m| u64::from(m.2)).collect();
+            let bitfields: Vec<u64> = members.iter().map(|m| u64::from(m.3)).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_aggregate(
+                n,
+                union,
+                true,
+                u64::from(size),
+                &names,
+                &types,
+                &offsets,
+                &bitfields,
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.aggregate_bits_reference(name, union, size, members)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn aggregate_bits_reference(
+        &mut self,
+        name: &str,
+        union: bool,
+        size: u32,
+        members: &[(&str, u32, u32, u32)],
+    ) -> u32 {
         let names: Vec<u32> = members.iter().map(|m| self.str(m.0)).collect();
         let n = self.str(name);
         let kind = if union { KIND_UNION } else { KIND_STRUCT };
@@ -666,6 +801,24 @@ impl BtfBuilder {
     }
 
     pub fn enumeration(&mut self, name: &str, size: u32, values: &[(&str, i64)]) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = values.iter().map(|v| u64::from(self.str(v.0))).collect();
+            let vals: Vec<u64> = values.iter().map(|v| v.1 as u64).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_enum(n, u64::from(size), &names, &vals);
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.enumeration_reference(name, size, values)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn enumeration_reference(&mut self, name: &str, size: u32, values: &[(&str, i64)]) -> u32 {
         let signed = values.iter().any(|v| v.1 < 0);
         let names: Vec<u32> = values.iter().map(|v| self.str(v.0)).collect();
         let n = self.str(name);
@@ -691,6 +844,24 @@ impl BtfBuilder {
     }
 
     pub fn func_proto(&mut self, ret: u32, params: &[(&str, u32)]) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = params.iter().map(|p| u64::from(self.str(p.0))).collect();
+            let types: Vec<u64> = params.iter().map(|p| u64::from(p.1)).collect();
+            let encoded =
+                crate::port_binding::btf_encode_func_proto(u64::from(ret), &names, &types);
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.func_proto_reference(ret, params)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn func_proto_reference(&mut self, ret: u32, params: &[(&str, u32)]) -> u32 {
         let names: Vec<u32> = params.iter().map(|p| self.str(p.0)).collect();
         let t = self.header(0, KIND_FUNC_PROTO, params.len() as u32, false, ret);
         for (p, nm) in params.iter().zip(names) {
@@ -706,6 +877,22 @@ impl BtfBuilder {
     }
 
     pub fn var(&mut self, name: &str, ty: u32, linkage: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_var(n, u64::from(ty), u64::from(linkage));
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.var_reference(name, ty, linkage)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn var_reference(&mut self, name: &str, ty: u32, linkage: u32) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_VAR, 0, false, ty);
         self.word(linkage);
@@ -714,6 +901,31 @@ impl BtfBuilder {
 
     /// `vars`: (var type id, offset, size).
     pub fn datasec(&mut self, name: &str, size: u32, vars: &[(u32, u32, u32)]) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let var_ids: Vec<u64> = vars.iter().map(|v| u64::from(v.0)).collect();
+            let offsets: Vec<u64> = vars.iter().map(|v| u64::from(v.1)).collect();
+            let sizes: Vec<u64> = vars.iter().map(|v| u64::from(v.2)).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_datasec(
+                n,
+                u64::from(size),
+                &var_ids,
+                &offsets,
+                &sizes,
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.datasec_reference(name, size, vars)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn datasec_reference(&mut self, name: &str, size: u32, vars: &[(u32, u32, u32)]) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_DATASEC, vars.len() as u32, false, size);
         for v in vars {
@@ -725,6 +937,29 @@ impl BtfBuilder {
     }
 
     pub fn finish(self) -> Vec<u8> {
+        #[cfg(vesper_port)]
+        {
+            let mut out =
+                Vec::with_capacity(BTF_HDR_LEN as usize + self.types.len() + self.strings.len());
+            let mut hdr = [0u8; BTF_HDR_LEN as usize];
+            crate::port_binding::btf_encode_header(
+                self.types.len() as u64,
+                self.strings.len() as u64,
+                &mut hdr,
+            );
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&self.types);
+            out.extend_from_slice(&self.strings);
+            out
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.finish_reference()
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn finish_reference(self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&BTF_MAGIC.to_le_bytes());
         out.push(BTF_VERSION);

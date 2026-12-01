@@ -38,7 +38,7 @@
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, debug_type, default_type};
+use @vesper/check-data::types::{TyKind, debug_type, default_type, display};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/place-ir::{FnRow, InstRow, Program};
@@ -305,6 +305,7 @@ const SEQ_EXTEND: u64 = 39;
 // size (not a scalar type code) follows.
 const ELEM_AGGREGATE: u64 = 1;
 const ELEM_SIGNED: u64 = 2;
+const ELEM_F32: u64 = 8;
 const ELEM_F64: u64 = 16;
 const ELEM_BITS_SHIFT: u64 = 8;
 // `codegen_swap::ty_code` of the one-word scalar lanes.
@@ -312,6 +313,7 @@ const TY_CODE_I8: u64 = 1;
 const TY_CODE_I16: u64 = 2;
 const TY_CODE_I32: u64 = 3;
 const TY_CODE_I64: u64 = 4;
+const TY_CODE_F32: u64 = 6;
 const TY_CODE_F64: u64 = 7;
 // A `String`'s `reserve` (`str_op`'s `Reserve`): the saturated length
 // it needs, grown through the sequence runtime when past the capacity.
@@ -433,6 +435,11 @@ const SEQ_POP_MEMORY: u64 = 68;
 
 // `String::clear`: the length word set to zero, as `str_op`'s `Clear`.
 const SEQ_STR_CLEAR: u64 = 69;
+// `replace(inout place, value)` of a `ChunkSeq` place: the form, then the
+// place as `body_swap_place` writes it; the new handle is the second operand.
+const SEQ_REPLACE: u64 = 70;
+const REPLACE_LABEL: Str = "Replace";
+const REPLACE_OPERANDS: u64 = 2;
 const STR_CLEAR_LABEL: Str = "Str(Clear)";
 const EXTEND_LOWER_LABEL: Str = "ExtendAsciiLowercase";
 const SUB_SLICE_OPERANDS: u64 = 3;
@@ -907,6 +914,10 @@ const TERM_RETURN_WORDS: u64 = 33;
 // `return` of a small enum kept in memory by a function that returns its
 // words in registers: the words read by the result's shape.
 const TERM_RETURN_MEMORY: u64 = 34;
+// A `Never` value returned from a function with a struct result:
+// `default_value`'s zeroed storage, copied to the result pointer or read as
+// the result's words.
+const TERM_RETURN_NEVER: u64 = 35;
 
 // `Codegen::data_into`'s word step, and its smallest storage.
 pub const WORD_BYTES: u64 = 8;
@@ -1690,6 +1701,18 @@ impl Gen {
     fn body_debug_hash(inout self, t: u32) -> u64 {
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         debug_type(in self.ctx.types, in self.ctx.names, t, inout text);
+        let mut hash = FNV_OFFSET;
+        for k in 0..text.len() {
+            hash = wrapping_mul(hash ^ widen_u64(text.try_get(k).unwrap_or(0)), FNV_PRIME);
+        }
+        hash
+    }
+
+    // `fnv1a64` of the Display text of `t`, defaulted: a drop tree's
+    // element hash, which names the element glue (`fnv1a64(&elem.to_string())`).
+    fn body_display_hash(inout self, t: u32) -> u64 {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        display(in self.ctx.types, in self.ctx.names, t, inout text);
         let mut hash = FNV_OFFSET;
         for k in 0..text.len() {
             hash = wrapping_mul(hash ^ widen_u64(text.try_get(k).unwrap_or(0)), FNV_PRIME);
@@ -3654,6 +3677,21 @@ impl Gen {
             extra.push(k);
             extra.push(temp);
             extra.push(stated);
+            // A whole `inout` sequence parameter assigned frees the handle
+            // it held first (`drop_replaced`), where `replace_drops` says it
+            // holds one; elements that own something stay with the walk.
+            let mut free_old = WRITE_KEEP_OLD;
+            let held_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
+            if self.body_inout_root(in h, widen_u64(n32(place))) && self.body_seq_type(held_ty) {
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(held_ty, 0));
+                if type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                if !self.enums.has_temporaries() || self.body_replaced(i) {
+                    free_old = WRITE_FREE_OLD;
+                }
+            }
+            extra.push(free_old);
             return true;
         }
         let local_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
@@ -4305,6 +4343,15 @@ impl Gen {
                 }
                 kind = INST_EXIT_SRET;
                 extra.push(self.body_product_size(h.result));
+                // An enum result's shape, as `TERM_RETURN_SRET` carries it:
+                // a frame that returns the words has no result pointer.
+                let mut shape: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if self.body_enum_shape(h.result, inout shape) {
+                    extra.push(inc(shape.len()));
+                    extra.extend(in shape.as_slice());
+                } else {
+                    extra.push(0);
+                }
             } else {
                 if self.body_fused_at(v) != NONE64 {
                     return false;
@@ -4956,7 +5003,11 @@ impl Gen {
                 }
             }
         }
-        // A call that returns `Never` does not come back (`NEVER_CALL`).
+        // A call that returns `Never` does not come back (`NEVER_CALL`): the
+        // walk traps after it in optimized code. That holds for a
+        // `Fail::raise` too, but only when its own type is `Never`; a raise
+        // inlined from a callee has the callee's result type, and the walk
+        // goes on in the failure exit's dead block alone.
         let mut kind_word = kind;
         if i.op == Op::Call && self.body_never(i.ty) {
             kind_word = kind | NEVER_CALL;
@@ -5450,7 +5501,7 @@ impl Gen {
                 }
                 stride = self.body_product_size(elem);
                 kind = PUSH_KIND_PRODUCT;
-            } else if lane != LANE_I64 && lane != LANE_F64 {
+            } else if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 {
                 return false;
             }
             if stride == 0 {
@@ -5496,7 +5547,10 @@ impl Gen {
                 // A struct or enum element with nothing to drop, copied a
                 // word at a time (`seq_store_elem`'s `copy_bytes`,
                 // connection's `plan.push(Action::Abandon { .. })`).
-                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                // An element that owns memory is moved in: the pushed value is
+                // a `sink` operand, so its slot is left empty (`seq_store_elem`
+                // copies the same bytes).
+                if self.body_lane(elem) != LANE_PRODUCT {
                     return false;
                 }
                 stride = self.body_product_size(elem);
@@ -5543,6 +5597,16 @@ impl Gen {
             }
             extra.push(size);
             return true;
+        }
+        if chunk
+            && n == REPLACE_OPERANDS
+            && self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
+        {
+            // `replace(inout place, value)` (`seq_place_primitive`): the
+            // old handle returned, the value stored in the place, a local
+            // or a field of one.
+            extra.push(SEQ_REPLACE);
+            return self.body_swap_place(in h, i, 0, inout extra);
         }
         if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
             let (stride, _) = self.body_elem(receiver);
@@ -6110,7 +6174,10 @@ impl Gen {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
         let lane = self.body_lane(elem);
         let en = self.ctx.types.node(elem);
-        if en.kind != TyKind::Named || en.n != 0 || (lane != LANE_I64 && lane != LANE_F64) {
+        if en.kind != TyKind::Named
+            || en.n != 0
+            || (lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64)
+        {
             return (0, 0);
         }
         let stride = if en.name == k.u8_ || en.name == k.bool_ {
@@ -6129,8 +6196,8 @@ impl Gen {
         {
             return (0, 0);
         }
-        // A four-byte float loads as a zero-extended word.
-        if lane == LANE_F64 && stride != STRIDE_WORD {
+        // An `f32` is the low half of its eight-byte element.
+        if (lane == LANE_F32 || lane == LANE_F64) && stride != STRIDE_WORD {
             return (0, 0);
         }
         (stride, lane)
@@ -6333,7 +6400,14 @@ impl Gen {
             // from memory, which the walk does.
             let returned = self.enums.returns(self.fi);
             let kept = self.body_words(in h, v);
-            if returned != 0 && kept == 0 && self.nested_depth == 0 {
+            // A `Never` value (the tail of an endless `loop`) is
+            // `default_value`'s storage, which the product return below
+            // reads.
+            let never = self.body_default(n32(u64_at(in h.vty, v)), h.result) != 0;
+            if returned != 0 && kept == 0 && self.nested_depth != 0 {
+                return false;
+            }
+            if returned != 0 && kept == 0 && !never {
                 // The value is in memory: `enum_words` reads its words by
                 // the result's shape (`exit_to`'s `INST_EXIT_MEMORY`).
                 let vt = n32(u64_at(in h.vty, v));
@@ -6359,7 +6433,7 @@ impl Gen {
                 o.extend(in offsets.as_slice());
                 return true;
             }
-            if returned != 0 || kept != 0 {
+            if kept != 0 {
                 if kept != returned {
                     return false;
                 }
@@ -6388,10 +6462,23 @@ impl Gen {
                     && vnode.n == 0
                     && !self.body_block_reached(f, bi);
                 // Copied to the result pointer unless built in it.
-                if d != 0 || (self.body_lane(vt) != LANE_PRODUCT && !dead_unit) {
+                // A `Never` value is `default_value`'s zeroed storage: copied
+                // to the result pointer, or read as the result's words.
+                // A payload enum's words read from that storage differ from
+                // the walk's by a value (the CLIF's numbering), so only a
+                // one-word result is taken.
+                if (never && returned > 1)
+                    || (!never && self.body_lane(vt) != LANE_PRODUCT && !dead_unit)
+                {
                     return false;
                 }
-                o.push(TERM_RETURN_SRET);
+                o.push(
+                    if never {
+                        TERM_RETURN_NEVER
+                    } else {
+                        TERM_RETURN_SRET
+                    }
+                );
                 o.push(v);
                 o.push(self.body_product_size(h.result));
                 // An enum result's shape (`own_scalar_join`): the words a
@@ -6670,7 +6757,13 @@ impl Gen {
             let seq = default_type(inout self.ctx.types, t);
             let elem = self.ctx.types.arg(seq, 0);
             if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
-                return self.drop_refused(DROP_ELEMENTS);
+                // Its elements are freed by the slot's drop tree
+                // (`body_seq_slot_tree`); one that tree cannot name stays
+                // with the walk.
+                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if !self.body_seq_slot_tree(seq, inout tree) {
+                    return self.drop_refused(DROP_ELEMENTS);
+                }
             }
             // A `sink` parameter is a slot too: its variable holds the
             // parameter, which a move out leaves empty.
@@ -7413,6 +7506,9 @@ impl Gen {
     // `lane`: its flags (signedness and integer bits, or an `f64`) and
     // `ty_code` of its scalar.
     fn body_elem_desc(in self, elem: u32, stride: u64, lane: u64) -> (u64, u64) {
+        if lane == LANE_F32 {
+            return (ELEM_F32, TY_CODE_F32);
+        }
         if lane == LANE_F64 {
             return (ELEM_F64, TY_CODE_F64);
         }
@@ -8346,6 +8442,16 @@ impl Gen {
                 graph_words.push(STRING_HEADER_BYTES);
                 graph_words.push(STRING_SLOT_TREE_WORDS);
                 graph_words.push(NODE_STR);
+            } else if drop != 0 && self.body_seq_type(t) && self.body_seq_owns_elements(t) {
+                // A sequence slot whose elements need a drop: no storage of
+                // its own (`OWNED_SLOT_SIZE`), its handle freed by the tree.
+                let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let seq_ty = default_type(inout self.ctx.types, t);
+                let _ = self.body_seq_slot_tree(seq_ty, inout tree);
+                graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT));
+                graph_words.push(OWNED_SLOT_SIZE);
+                graph_words.push(tree.len());
+                graph_words.extend(in tree.as_slice());
             } else if drop != 0 && !seq {
                 // A struct drop slot (#2909): its storage's size and its
                 // drop tree.

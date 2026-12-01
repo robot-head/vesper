@@ -750,3 +750,295 @@ pub fn func_info_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
     }
     r#out
 }
+
+const BTF_HDR_VERSION: u8 = 1;
+const BTF_HDR_FLAGS: u8 = 0;
+const BTF_MAGIC_OFF: u64 = 0;
+const BTF_VERSION_OFF: u64 = 2;
+const BTF_FLAGS_OFF: u64 = 3;
+const BTF_HDR_LEN_OFF: u64 = 4;
+const BTF_TYPE_OFF_OFF: u64 = 8;
+const BTF_TYPE_LEN_OFF: u64 = 12;
+const BTF_STR_OFF_OFF: u64 = 16;
+const BTF_STR_LEN_OFF: u64 = 20;
+
+fn put_u16_le(inout dst: Slice[u8], off: u64, v: u64) {
+    dst.try_set(off, wrapping_u8(v));
+    dst.try_set(wrapping_add(off, 1), wrapping_u8(v >> SHIFT_8));
+}
+
+fn put_u32_le(inout dst: Slice[u8], off: u64, v: u64) {
+    dst.try_set(off, wrapping_u8(v));
+    dst.try_set(wrapping_add(off, 1), wrapping_u8(v >> SHIFT_8));
+    dst.try_set(wrapping_add(off, 2), wrapping_u8(v >> SHIFT_16));
+    dst.try_set(wrapping_add(off, 3), wrapping_u8(v >> SHIFT_24));
+}
+
+pub fn encode_header(type_len: u64, str_len: u64, inout dst: Slice[u8]) {
+    put_u16_le(inout dst, BTF_MAGIC_OFF, BtfHeader::Magic);
+    dst.try_set(BTF_VERSION_OFF, BTF_HDR_VERSION);
+    dst.try_set(BTF_FLAGS_OFF, BTF_HDR_FLAGS);
+    put_u32_le(inout dst, BTF_HDR_LEN_OFF, BTF_HDR_LEN);
+    put_u32_le(inout dst, BTF_TYPE_OFF_OFF, 0);
+    put_u32_le(inout dst, BTF_TYPE_LEN_OFF, type_len);
+    put_u32_le(inout dst, BTF_STR_OFF_OFF, type_len);
+    put_u32_le(inout dst, BTF_STR_LEN_OFF, str_len);
+}
+
+const TYPE_NAME_OFF: u64 = 0;
+const TYPE_INFO_OFF: u64 = 4;
+const TYPE_SIZE_OFF: u64 = 8;
+
+pub fn type_header(
+    name: u64,
+    kind: u64,
+    vlen: u64,
+    kflag: bool,
+    size_or_type: u64,
+    inout dst: Slice[u8],
+) {
+    let kbit: u64 = if kflag { 1 << INFO_KFLAG_SHIFT } else { 0 };
+    let info = (kind << INFO_KIND_SHIFT) | (vlen & INFO_VLEN_MASK) | kbit;
+    put_u32_le(inout dst, TYPE_NAME_OFF, name);
+    put_u32_le(inout dst, TYPE_INFO_OFF, info);
+    put_u32_le(inout dst, TYPE_SIZE_OFF, size_or_type);
+}
+
+const U64_SIGN_SHIFT: u64 = 63;
+const U32_BITS_SHIFT: u64 = 32;
+const U32_MAX_U64: u64 = 4294967295;
+const I32_MIN_U64: u64 = 18446744071562067968;
+const KIND_ENUM_U64: u64 = 6;
+const KIND_ENUM64_U64: u64 = 19;
+
+fn push_u32_le(inout r#out: ChunkSeq[u8], w: u64) {
+    r#out.push(wrapping_u8(w));
+    r#out.push(wrapping_u8(w >> SHIFT_8));
+    r#out.push(wrapping_u8(w >> SHIFT_16));
+    r#out.push(wrapping_u8(w >> SHIFT_24));
+}
+
+pub fn encode_enum(
+    name: u64,
+    size: u64,
+    in names: Slice[u64],
+    in vals: Slice[u64],
+) -> ChunkSeq[u8] {
+    let n = vals.len();
+    let mut signed = false;
+    let mut wide = false;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let v = match vals.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let is_neg = (v >> U64_SIGN_SHIFT) != 0;
+        if is_neg {
+            signed = true;
+            if v < I32_MIN_U64 {
+                wide = true;
+            }
+        } else if v > U32_MAX_U64 {
+            wide = true;
+        }
+        i = wrapping_add(i, 1);
+    }
+    let kind = if wide { KIND_ENUM64_U64 } else { KIND_ENUM_U64 };
+    let kbit: u64 = if signed { 1 << INFO_KFLAG_SHIFT } else { 0 };
+    let info = (kind << INFO_KIND_SHIFT) | (n & INFO_VLEN_MASK) | kbit;
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_u32_le(inout r#out, name);
+    push_u32_le(inout r#out, info);
+    push_u32_le(inout r#out, size);
+    i = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let nm = match names.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let v = match vals.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        push_u32_le(inout r#out, nm);
+        push_u32_le(inout r#out, v);
+        if wide {
+            push_u32_le(inout r#out, v >> U32_BITS_SHIFT);
+        }
+        i = wrapping_add(i, 1);
+    }
+    r#out
+}
+
+const KIND_STRUCT_U64: u64 = 4;
+const KIND_UNION_U64: u64 = 5;
+
+pub fn encode_aggregate(
+    name: u64,
+    is_union: bool,
+    kflag: bool,
+    size: u64,
+    in names: Slice[u64],
+    in types: Slice[u64],
+    in offsets: Slice[u64],
+    in bitfields: Slice[u64],
+) -> ChunkSeq[u8] {
+    let n = names.len();
+    let kind = if is_union {
+        KIND_UNION_U64
+    } else {
+        KIND_STRUCT_U64
+    };
+    let kbit: u64 = if kflag { 1 << INFO_KFLAG_SHIFT } else { 0 };
+    let info = (kind << INFO_KIND_SHIFT) | (n & INFO_VLEN_MASK) | kbit;
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_u32_le(inout r#out, name);
+    push_u32_le(inout r#out, info);
+    push_u32_le(inout r#out, size);
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let nm = match names.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let ty = match types.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let off = match offsets.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let off_word = if kflag {
+            let bf = match bitfields.try_get(i) {
+                Option::Some(x) => x,
+                Option::None => 0,
+            };
+            (bf << MEMBER_BITFIELD_SHIFT) | (off & MEMBER_BIT_OFFSET_MASK)
+        } else {
+            off
+        };
+        push_u32_le(inout r#out, nm);
+        push_u32_le(inout r#out, ty);
+        push_u32_le(inout r#out, off_word);
+        i = wrapping_add(i, 1);
+    }
+    r#out
+}
+
+const KIND_FUNC_PROTO_U64: u64 = 13;
+const KIND_DATASEC_U64: u64 = 15;
+
+fn push_type_header(
+    inout r#out: ChunkSeq[u8],
+    name: u64,
+    kind: u64,
+    vlen: u64,
+    kflag: bool,
+    size_or_type: u64,
+) {
+    let kbit: u64 = if kflag { 1 << INFO_KFLAG_SHIFT } else { 0 };
+    let info = (kind << INFO_KIND_SHIFT) | (vlen & INFO_VLEN_MASK) | kbit;
+    push_u32_le(inout r#out, name);
+    push_u32_le(inout r#out, info);
+    push_u32_le(inout r#out, size_or_type);
+}
+
+pub fn encode_func_proto(ret: u64, in names: Slice[u64], in types: Slice[u64]) -> ChunkSeq[u8] {
+    let n = names.len();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_type_header(inout r#out, 0, KIND_FUNC_PROTO_U64, n, false, ret);
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let nm = match names.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let ty = match types.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        push_u32_le(inout r#out, nm);
+        push_u32_le(inout r#out, ty);
+        i = wrapping_add(i, 1);
+    }
+    r#out
+}
+
+pub fn encode_datasec(
+    name: u64,
+    size: u64,
+    in var_ids: Slice[u64],
+    in offsets: Slice[u64],
+    in sizes: Slice[u64],
+) -> ChunkSeq[u8] {
+    let n = var_ids.len();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_type_header(inout r#out, name, KIND_DATASEC_U64, n, false, size);
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let vid = match var_ids.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let off = match offsets.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let sz = match sizes.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        push_u32_le(inout r#out, vid);
+        push_u32_le(inout r#out, off);
+        push_u32_le(inout r#out, sz);
+        i = wrapping_add(i, 1);
+    }
+    r#out
+}
+
+const KIND_INT_U64: u64 = 1;
+const KIND_ARRAY_U64: u64 = 3;
+const KIND_VAR_U64: u64 = 14;
+const INT_SIGNED_U64: u64 = 1;
+const BYTE_BITS_SHIFT: u64 = 3;
+
+pub fn encode_int(name: u64, size: u64, signed: bool) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_type_header(inout r#out, name, KIND_INT_U64, 0, false, size);
+    let enc = if signed { INT_SIGNED_U64 } else { 0 };
+    push_u32_le(inout r#out, (enc << INT_ENCODING_SHIFT) | (size << BYTE_BITS_SHIFT));
+    r#out
+}
+
+pub fn encode_array(elem: u64, index: u64, len: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_type_header(inout r#out, 0, KIND_ARRAY_U64, 0, false, 0);
+    push_u32_le(inout r#out, elem);
+    push_u32_le(inout r#out, index);
+    push_u32_le(inout r#out, len);
+    r#out
+}
+
+pub fn encode_var(name: u64, ty: u64, linkage: u64) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_type_header(inout r#out, name, KIND_VAR_U64, 0, false, ty);
+    push_u32_le(inout r#out, linkage);
+    r#out
+}

@@ -16,7 +16,9 @@ Keep one quoted name per line: the differential reads this file.
 
 STAGE2_OBJECTS = [
     "arrays",
+    "atoms",
     "aura",
+    "bbr",
     "bench",
     "crucible",
     "flux",
@@ -30,10 +32,12 @@ STAGE2_OBJECTS = [
     "hybrid_codegen_export",
     "hybrid_codegen_seq",
     "hybrid_codegen_walk",
+    "hybrid_doc",
     "hybrid_fip",
     "hybrid_ir_opt",
     "hybrid_layout",
     "hybrid_stack_bound",
+    "kinetic",
     "kit",
     "loom_audit",
     "lean_syntax",
@@ -44,5 +48,7 @@ STAGE2_OBJECTS = [
     "response",
     "semver",
     "span",
+    "warp",
+    "wheel",
     "target",
 ]
