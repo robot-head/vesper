@@ -7868,6 +7868,246 @@ fn vesper_try_set_structs_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_TRY_SET_STRUCTS_EMITTED: u64 = 5;
 
+/// `try_set` and `set` of a float element into a slice lent `inout` and a
+/// `ChunkSeq` (kinetic's `diff_detect_contacts` writes `Slice[f64]`
+/// sweeps), in and past bounds.
+const FLOAT_STORES: &str = "
+fn put(inout s: Slice[f64], at: u64, x: f64) -> bool {
+    s.try_set(at, x)
+}
+
+fn put_checked(inout s: Slice[f64], at: u64, x: f64) eff [Fail[RuntimeError]] {
+    s.set(at, x);
+}
+
+fn fill_sweep(inout s: Slice[f64], n: u64) -> u64 {
+    let mut hits: u64 = 0;
+    for i in 0..n {
+        if s.try_set(i, 0.5) {
+            hits = wrapping_add(hits, 1);
+        }
+    }
+    hits
+}
+
+fn local(n: u64) -> u64 {
+    let mut s: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    for i in 0..n {
+        s.push(1.5);
+    }
+    let mut hits: u64 = 0;
+    for i in 0..wrapping_add(n, 2) {
+        if s.try_set(i, 2.5) {
+            hits = wrapping_add(hits, 1);
+        }
+    }
+    hits
+}
+
+fn main() -> i64 {
+    let mut s: ChunkSeq[f64] = ChunkSeq::new[f64]();
+    s.push(1.0);
+    s.push(2.0);
+    s.push(3.0);
+    let mut hits: u64 = local(4);
+    hits = wrapping_add(hits, fill_sweep(inout s.as_slice(), 5));
+    if put(inout s.as_slice(), 1, 4.0) {
+        hits = wrapping_add(hits, 10);
+    }
+    if put(inout s.as_slice(), 7, 4.0) {
+        hits = wrapping_add(hits, 100);
+    }
+    handle Fail[RuntimeError] in {
+        put_checked(inout s.as_slice(), 2, 6.0);
+    } with {
+        return v => (),
+        raise(e, k) => (),
+    };
+    wrapping_i64(hits)
+}
+";
+
+#[test]
+fn vesper_float_stores_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FLOAT_STORES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("float_stores", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "float_stores: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FLOAT_STORES_EMITTED / 2
+        } else {
+            MIN_FLOAT_STORES_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} float store functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FLOAT_STORES`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_FLOAT_STORES_EMITTED: u64 = 12;
+
+/// `swap` of two `ChunkSeq` places (ebpf's `interp_run`, forge's
+/// `fg_resolve`): a local with a field of a struct lent `inout`, and two
+/// locals.
+const SEQ_SWAPS: &str = "
+struct Mach {
+    words: ChunkSeq[u64],
+    bytes: ChunkSeq[u8],
+}
+
+fn exchange(inout m: Mach) -> u64 {
+    let mut w: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    w.push(7);
+    bytes.push(1);
+    bytes.push(2);
+    swap(inout w, inout m.words);
+    swap(inout bytes, inout m.bytes);
+    wrapping_add(w.len(), bytes.len())
+}
+
+fn pair(n: u64) -> u64 {
+    let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut b: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        a.push(i);
+    }
+    b.push(1);
+    swap(inout a, inout b);
+    wrapping_add(wrapping_mul(a.len(), 10), b.len())
+}
+
+fn main() -> i64 {
+    let mut m = Mach { words: ChunkSeq::new[u64](), bytes: ChunkSeq::new[u8]() };
+    m.words.push(1);
+    m.words.push(2);
+    m.words.push(3);
+    let r = exchange(inout m);
+    wrapping_i64(wrapping_add(r, wrapping_add(pair(4), m.words.len())))
+}
+";
+
+#[test]
+fn vesper_seq_swaps_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SEQ_SWAPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("seq_swaps", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "seq_swaps: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_SEQ_SWAPS_EMITTED / 2
+        } else {
+            MIN_SEQ_SWAPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} swap functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `SEQ_SWAPS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_SEQ_SWAPS_EMITTED: u64 = 3;
+
+/// `extend_ascii_lowercase` into a byte `ChunkSeq` that is lent `inout`, a
+/// local and a struct's field (response's `response_plan_header`), from a
+/// slice and a `ChunkSeq`, with and without room.
+const EXTEND_LOWERS: &str = "
+struct Head {
+    name: ChunkSeq[u8],
+}
+
+fn lower_into(inout s: ChunkSeq[u8], in src: Slice[u8]) -> u64 {
+    s.extend_ascii_lowercase(in src);
+    s.len()
+}
+
+fn lower_field(inout h: Head, in src: Slice[u8]) -> u64 {
+    h.name.extend_ascii_lowercase(in src);
+    h.name.len()
+}
+
+fn lower_local(in src: Slice[u8], n: u64) -> u64 {
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..n {
+        s.push(65);
+    }
+    s.extend_ascii_lowercase(in src);
+    s.len()
+}
+
+fn main() -> i64 {
+    let mut src: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    src.push(72);
+    src.push(105);
+    src.push(90);
+    let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut h = Head { name: ChunkSeq::new[u8]() };
+    let a = lower_into(inout s, in src.as_slice());
+    let b = lower_field(inout h, in src.as_slice());
+    let c = lower_local(in src.as_slice(), 20);
+    wrapping_i64(wrapping_add(a, wrapping_add(b, c)))
+}
+";
+
+#[test]
+fn vesper_extend_lowers_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(EXTEND_LOWERS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("extend_lowers", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "extend_lowers: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_EXTEND_LOWERS_EMITTED / 2
+        } else {
+            MIN_EXTEND_LOWERS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} lowercase extend functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `EXTEND_LOWERS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_EXTEND_LOWERS_EMITTED: u64 = 4;
+
 /// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
 /// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
 /// aegis's `sig_structure` (`try_copy_from` of a literal's bytes and of a
@@ -9544,6 +9784,42 @@ fn tail_len(in s: ChunkSeq[u64], lo: u64) -> u64 {
     t.len()
 }
 
+fn text_tail(in s: Str, lo: u64) -> u64 {
+    let t = s[lo..s.len()];
+    t.len()
+}
+
+fn string_mid(in s: String, lo: u64, hi: u64) -> u64 {
+    let t = s[lo..hi];
+    t.len()
+}
+
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn apply(in text: Str, in replace: Slice[u64], in pool: Str, output: u64) -> String {
+    let mut r#out = String::with_capacity(output);
+    let mut cursor: u64 = 0;
+    let mut at: u64 = 0;
+    let count = replace.len() / 3;
+    for i in 0..count {
+        let w = wrapping_mul(i, 3);
+        let start = word(in replace, w);
+        let end = word(in replace, wrapping_add(w, 1));
+        let len = word(in replace, wrapping_add(w, 2));
+        r#out.push_str(text[cursor..start]);
+        r#out.push_str(pool[at..wrapping_add(at, len)]);
+        at = wrapping_add(at, len);
+        cursor = end;
+    }
+    r#out.push_str(text[cursor..text.len()]);
+    r#out
+}
+
 fn main() -> i64 {
     let mut s: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..30 {
@@ -9554,7 +9830,11 @@ fn main() -> i64 {
     w.push(4);
     w.push(5);
     w.push(6);
-    wrapping_i64(find(in s.as_slice(), 2, 40, 9) ^ tail_len(in w, 1))
+    let mut r: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    r.push(1);
+    r.push(3);
+    r.push(2);
+    wrapping_i64(find(in s.as_slice(), 2, 40, 9) ^ tail_len(in w, 1) ^ text_tail(in \"hello\", 2) ^ string_mid(in \"world\", 1, 4) ^ apply(in \"hello world\", in r.as_slice(), in \"XYZ\", 16).len())
 }
 ";
 
