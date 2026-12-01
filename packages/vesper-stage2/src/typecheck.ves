@@ -76,6 +76,11 @@ const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 // that recording one during a function allocates nothing a reset would free
 // (`typecheck_ast_traits`).
 const TRAIT_CALL_ROWS: u64 = 65536;
+// The retained arena of rows a function recorded (`rebuild_tc`), and how
+// little of it may be left before the checker opens another one above, so
+// that a program with many functions keeps resetting per function.
+const TC_PERM_BYTES: u64 = 167772160;
+const TC_PERM_REFILL_BELOW: u64 = 41943040;
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
@@ -6511,9 +6516,9 @@ pub fn typecheck_ast_traits(
     let n_env = tc.env.len();
     let n_marks = tc.marks.len();
     let mut tc_perm_buf = ChunkSeq::new[u8]();
-    tc_perm_buf.reserve(167772160);
-    let tc_perm_end = stage2_heap_mark();
-    let mut tc_perm = wrapping_sub(tc_perm_end, 167772160);
+    tc_perm_buf.reserve(TC_PERM_BYTES);
+    let mut tc_perm_end = stage2_heap_mark();
+    let mut tc_perm = wrapping_sub(tc_perm_end, TC_PERM_BYTES);
     let mut m = tc_perm_end;
     tc.env.reserve(512);
     tc.marks.reserve(64);
@@ -6608,6 +6613,16 @@ pub fn typecheck_ast_traits(
             if tc_perm >= tc_perm_end {
                 tc_perm = tc_perm_end;
                 m = stage2_heap_mark();
+            } else if wrapping_sub(tc_perm_end, tc_perm) < TC_PERM_REFILL_BELOW {
+                // The arena is nearly full and the heap is back at `m`: the
+                // next one goes above it, so resets continue for the rest
+                // of the program.
+                let mut next_buf = ChunkSeq::new[u8]();
+                next_buf.reserve(TC_PERM_BYTES);
+                tc_perm_end = stage2_heap_mark();
+                tc_perm = wrapping_sub(tc_perm_end, TC_PERM_BYTES);
+                m = tc_perm_end;
+                tc_perm_buf = next_buf;
             }
         } else {
             // Table growth can exceed the remaining space in the retained
