@@ -656,12 +656,74 @@ fn int_specifiers(spec: &[&TypeSpecifier]) -> CType {
 /// unsigned or long literals, and any intermediate value outside the `int`
 /// range (overflow is undefined, an out-of-range literal changes type), make
 /// the expression unsupported rather than silently computed in wider math.
-fn eval(e: &Expression, consts: &BTreeMap<String, i128>) -> Option<i128> {
-    let int = |v: i128| {
-        (i128::from(i32::MIN)..=i128::from(i32::MAX))
-            .contains(&v)
-            .then_some(v)
+#[cfg(feature = "vesper-port")]
+fn eval_int_literal(radix: u8, digits: &str) -> Option<i128> {
+    let mut out = [0u64];
+    crate::binding::migrate_c_eval_int_literal(radix, digits.as_bytes(), &mut out)
+        .then(|| i128::from(out[0]))
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn eval_int_literal(radix: u8, digits: &str) -> Option<i128> {
+    let v = if digits.is_empty() {
+        0
+    } else {
+        i128::from(u64::from_str_radix(digits, u32::from(radix)).ok()?)
     };
+    (i128::from(i32::MIN)..=i128::from(i32::MAX))
+        .contains(&v)
+        .then_some(v)
+}
+
+#[cfg(feature = "vesper-port")]
+fn eval_unary(is_minus: bool, v: i128) -> Option<i128> {
+    let v64 = i64::try_from(v).ok()?;
+    let mut out = [0u64];
+    crate::binding::migrate_c_eval_unary(is_minus, v64 as u64, &mut out)
+        .then(|| i128::from(out[0] as i64))
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn eval_unary(is_minus: bool, v: i128) -> Option<i128> {
+    let res = if is_minus { -v } else { v };
+    (i128::from(i32::MIN)..=i128::from(i32::MAX))
+        .contains(&res)
+        .then_some(res)
+}
+
+#[cfg(feature = "vesper-port")]
+fn eval_binary(op: &BinaryOperator, l: i128, r: i128) -> Option<i128> {
+    let kind = match op {
+        BinaryOperator::Plus => 0,
+        BinaryOperator::Minus => 1,
+        BinaryOperator::Multiply => 2,
+        BinaryOperator::ShiftLeft => 3,
+        BinaryOperator::BitwiseOr => 4,
+        _ => return None,
+    };
+    let l64 = i64::try_from(l).ok()?;
+    let r64 = i64::try_from(r).ok()?;
+    let mut out = [0u64];
+    crate::binding::migrate_c_eval_binary(kind, l64 as u64, r64 as u64, &mut out)
+        .then(|| i128::from(out[0] as i64))
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn eval_binary(op: &BinaryOperator, l: i128, r: i128) -> Option<i128> {
+    let v = match op {
+        BinaryOperator::Plus => l + r,
+        BinaryOperator::Minus => l - r,
+        BinaryOperator::Multiply => l * r,
+        BinaryOperator::ShiftLeft if l >= 0 && (0..31).contains(&r) => l << r,
+        BinaryOperator::BitwiseOr => l | r,
+        _ => return None,
+    };
+    (i128::from(i32::MIN)..=i128::from(i32::MAX))
+        .contains(&v)
+        .then_some(v)
+}
+
+fn eval(e: &Expression, consts: &BTreeMap<String, i128>) -> Option<i128> {
     match e {
         Expression::Constant(c) => match &c.node {
             Constant::Integer(i) => {
@@ -674,37 +736,26 @@ fn eval(e: &Expression, consts: &BTreeMap<String, i128>) -> Option<i128> {
                     IntegerBase::Hexadecimal => 16,
                     IntegerBase::Binary => 2,
                 };
-                let digits: &str = &i.number;
-                let v = if digits.is_empty() {
-                    0
-                } else {
-                    i128::from(u64::from_str_radix(digits, radix).ok()?)
-                };
-                int(v)
+                eval_int_literal(radix, &i.number)
             }
             _ => None,
         },
-        Expression::Identifier(id) => consts.get(&id.node.name).copied().and_then(int),
+        Expression::Identifier(id) => consts
+            .get(&id.node.name)
+            .copied()
+            .filter(|v| (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(v)),
         Expression::UnaryOperator(u) => {
             let v = eval(&u.node.operand.node, consts)?;
             match u.node.operator.node {
-                UnaryOperator::Minus => int(-v),
-                UnaryOperator::Plus => Some(v),
+                UnaryOperator::Minus => eval_unary(true, v),
+                UnaryOperator::Plus => eval_unary(false, v),
                 _ => None,
             }
         }
         Expression::BinaryOperator(b) => {
             let l = eval(&b.node.lhs.node, consts)?;
             let r = eval(&b.node.rhs.node, consts)?;
-            let v = match b.node.operator.node {
-                BinaryOperator::Plus => l + r,
-                BinaryOperator::Minus => l - r,
-                BinaryOperator::Multiply => l * r,
-                BinaryOperator::ShiftLeft if l >= 0 && (0..31).contains(&r) => l << r,
-                BinaryOperator::BitwiseOr => l | r,
-                _ => return None,
-            };
-            int(v)
+            eval_binary(&b.node.operator.node, l, r)
         }
         _ => None,
     }
@@ -1087,19 +1138,70 @@ fn wire_type(t: &CType) -> Result<WireType, (RefusalReason, String)> {
     })
 }
 
-/// Map a C parameter list onto `.vsys` parameters and Vesper parameters.
-fn lift_function(
-    name: &str,
-    params: Vec<(String, CType)>,
-    decayed: &[bool],
-    ret: CType,
-    (nonnull_attr, returns_nonnull): &(NonnullAttr, bool),
-) -> Result<LiftedFunction, Refusal> {
-    let item = format!("fn {name}");
-    let refuse = |reason, detail: String| Refusal::new(&item, reason, detail);
-    // Resolve each pointer parameter's nullability from its qualifier and the
-    // function's `nonnull` attribute. GCC rejects attribute indices that are
-    // out of range or name a non-pointer; so does this lifter.
+#[cfg(feature = "vesper-port")]
+fn resolve_nonnull(
+    item: &str,
+    params: &[(String, CType)],
+    nonnull_attr: &NonnullAttr,
+) -> Result<Vec<bool>, Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
+    let is_pointer: Vec<u8> = params
+        .iter()
+        .map(|(_, ty)| u8::from(matches!(ty, CType::Pointer { .. })))
+        .collect();
+    let qual_nullability: Vec<u8> = params
+        .iter()
+        .map(|(_, ty)| match ty {
+            CType::Pointer {
+                nullability: Nullability::Nonnull,
+                ..
+            } => 1,
+            CType::Pointer {
+                nullability: Nullability::Nullable,
+                ..
+            } => 2,
+            _ => 0,
+        })
+        .collect();
+    let (nonnull_all, nonnull_indices): (bool, Vec<u64>) = match nonnull_attr {
+        NonnullAttr::None => (false, vec![]),
+        NonnullAttr::All => (true, vec![]),
+        NonnullAttr::Indices(set) => (false, set.iter().map(|&i| i as u64).collect()),
+    };
+    let mut out = vec![0u8; params.len()];
+    let packed = crate::binding::migrate_c_resolve_nonnull(
+        &is_pointer,
+        &qual_nullability,
+        nonnull_all,
+        &nonnull_indices,
+        &mut out,
+    );
+    let status = packed >> 32;
+    let payload = (packed & 0xFFFF_FFFF) as usize;
+    match status {
+        0 => Ok(out.into_iter().map(|b| b != 0).collect()),
+        1 => Err(refuse(
+            RefusalReason::BadAnnotation,
+            format!("`nonnull({payload})` does not name a pointer parameter"),
+        )),
+        2 => {
+            let pname = &params[payload].0;
+            Err(refuse(
+                RefusalReason::BadAnnotation,
+                format!("parameter `{pname}` is `_Nullable` but listed by `nonnull`"),
+            ))
+        }
+        _ => unreachable!("unexpected migrate_c_resolve_nonnull status: {status}"),
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
+fn resolve_nonnull(
+    item: &str,
+    params: &[(String, CType)],
+    nonnull_attr: &NonnullAttr,
+) -> Result<Vec<bool>, Refusal> {
+    let refuse = |reason, detail: String| Refusal::new(item, reason, detail);
     if let NonnullAttr::Indices(set) = nonnull_attr {
         for i in set {
             if !matches!(params.get(i - 1), Some((_, CType::Pointer { .. }))) {
@@ -1128,6 +1230,20 @@ fn lift_function(
         }
         nonnull[i] = by_attr || *nullability == Nullability::Nonnull;
     }
+    Ok(nonnull)
+}
+
+/// Map a C parameter list onto `.vsys` parameters and Vesper parameters.
+fn lift_function(
+    name: &str,
+    params: Vec<(String, CType)>,
+    decayed: &[bool],
+    ret: CType,
+    (nonnull_attr, returns_nonnull): &(NonnullAttr, bool),
+) -> Result<LiftedFunction, Refusal> {
+    let item = format!("fn {name}");
+    let refuse = |reason, detail: String| Refusal::new(&item, reason, detail);
+    let nonnull = resolve_nonnull(&item, &params, nonnull_attr)?;
     let mut sys = vec![];
     let mut lifted = vec![];
     let mut assumptions = vec![];
