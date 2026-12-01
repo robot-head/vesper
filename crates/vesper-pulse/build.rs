@@ -9,6 +9,9 @@ fn main() {
     vesper_port_harness::Port::new("pulse_scheduler", "vesper/src/scheduler.ves")
         .binding("port/scheduler_binding.rs")
         .build();
+    vesper_port_harness::Port::new("pulse_pool_rng", "vesper/src/pool_rng.ves")
+        .binding("port/pool_rng_binding.rs")
+        .build();
     // The Linux epoll driver: a second library that imports libc directly.
     // The build script runs on the host, so the target is asked for.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {

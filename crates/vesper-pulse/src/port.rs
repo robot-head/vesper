@@ -15,6 +15,13 @@ pub(crate) mod vesper;
 #[path = "../port/scheduler_binding.rs"]
 pub(crate) mod scheduler;
 
+// The pool Rng's binding (`vesper/src/pool_rng.ves`), generated and committed
+// like the others.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/pool_rng_binding.rs"]
+pub(crate) mod pool_rng;
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code, missing_docs, dead_code, clippy::all, non_camel_case_types)]
 #[rustfmt::skip]

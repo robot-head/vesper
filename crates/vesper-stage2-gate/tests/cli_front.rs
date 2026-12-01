@@ -58,6 +58,11 @@ const OPTION_CASES: &[&[&str]] = &[
     &["migrate", "--call-modes"],
     &["migrate", "--call-modes", "x.ves", "--bogus"],
     &["migrate", "--call-modes", "x.ves", "--write", "extra"],
+    &["migrate", "--usage-modes", "--help"],
+    &["migrate", "--usage-modes", "-h"],
+    &["migrate", "--usage-modes"],
+    &["migrate", "--usage-modes", "x.ves", "--bogus"],
+    &["migrate", "--usage-modes", "x.ves", "--write", "extra"],
     &["lint", "--help"],
     &["lint", "-h"],
     &["lint", "--bogus"],
@@ -108,10 +113,11 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// 7272 since the package load answers its manifest and I/O errors (#4224), and
 /// 7672 since the wasm build reads packages at all (an OS, a lexical
 /// `canonicalize`, #4321), and 7686 since the Vesper checker answers the
-/// packages whose diagnostics it computes (the merged module). The AST
+/// packages whose diagnostics it computes (the merged module), and 7714 since
+/// the post-checks run over it too. The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084).
-const MIN_ANSWERED: usize = 7686;
+const MIN_ANSWERED: usize = 7714;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -168,16 +174,25 @@ fn in_package(repo: &Path, path: &Path) -> bool {
         .any(|d| d.join("Loom.toml").is_file())
 }
 
+/// Read a test-data directory without dropping failed entries from the corpus.
+fn fixture_entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> + '_ {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("read fixture directory {}: {err}", dir.display()))
+        .map(move |entry| {
+            entry.unwrap_or_else(|err| panic!("read fixture entry in {}: {err}", dir.display()))
+        })
+}
+
 /// Every single-file source under the corpus roots, relative to `repo`, in
 /// path order.
 fn corpus(repo: &Path) -> Vec<String> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
+        for entry in fixture_entries(dir) {
+            let p = entry.path();
+            let kind = entry
+                .file_type()
+                .unwrap_or_else(|err| panic!("stat fixture {}: {err}", p.display()));
+            if kind.is_dir() || kind.is_symlink() && p.is_dir() {
                 walk(&p, out);
             } else if p.extension().is_some_and(|x| x == "ves") {
                 out.push(p);
@@ -192,7 +207,12 @@ fn corpus(repo: &Path) -> Vec<String> {
     files
         .into_iter()
         .filter(|p| !in_package(repo, p))
-        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_SOURCE_BYTES))
+        .filter(|p| {
+            p.metadata()
+                .unwrap_or_else(|err| panic!("stat fixture {}: {err}", p.display()))
+                .len()
+                <= MAX_SOURCE_BYTES
+        })
         .filter_map(|p| {
             p.strip_prefix(repo)
                 .ok()
@@ -217,12 +237,8 @@ fn package_commands(path: &str) -> Vec<Vec<String>> {
 fn package_dirs(repo: &Path) -> Vec<String> {
     let mut dirs = Vec::new();
     for root in PACKAGE_ROOTS {
-        let Ok(entries) = std::fs::read_dir(repo.join(root)) else {
-            continue;
-        };
         dirs.extend(
-            entries
-                .flatten()
+            fixture_entries(&repo.join(root))
                 .map(|e| e.path())
                 .filter(|p| p.join("Loom.toml").is_file()),
         );
@@ -235,6 +251,14 @@ fn package_dirs(repo: &Path) -> Vec<String> {
                 .map(|r| r.to_string_lossy().into_owned())
         })
         .collect()
+}
+
+#[test]
+#[should_panic(expected = "read fixture directory")]
+fn missing_cli_corpus_root_fails() {
+    let dir = fresh("missing-cli-corpus-root");
+    std::fs::remove_dir(&dir).unwrap();
+    corpus(&dir);
 }
 
 fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
@@ -350,13 +374,15 @@ fn cli_front_answers_as_the_shipped_compiler() {
         let mut sources: Vec<String> = corpus(&repo);
         let broken = dir.join("broken");
         std::fs::create_dir_all(&broken).unwrap();
-        for (i, rel) in corpus(&repo).iter().enumerate() {
+        let mut malformed = Vec::with_capacity(sources.len());
+        for (i, rel) in sources.iter().enumerate() {
             let mut text = std::fs::read(repo.join(rel)).unwrap();
             text.extend_from_slice(SYNTAX_ERROR.as_bytes());
             let path = broken.join(format!("{i}.ves"));
             std::fs::write(&path, text).unwrap();
-            sources.push(path.to_string_lossy().into_owned());
+            malformed.push(path.to_string_lossy().into_owned());
         }
+        sources.extend(malformed);
 
         let (mut answered, mut declined, mut differ) = (0usize, 0usize, Vec::new());
         let mut by_command: BTreeMap<String, (usize, usize)> = BTreeMap::new();
