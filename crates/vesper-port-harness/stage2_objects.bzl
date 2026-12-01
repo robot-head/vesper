@@ -30,6 +30,7 @@ STAGE2_OBJECTS = [
     "hybrid_codegen_export",
     "hybrid_codegen_seq",
     "hybrid_codegen_walk",
+    "hybrid_doc",
     "hybrid_fip",
     "hybrid_ir_opt",
     "hybrid_layout",
