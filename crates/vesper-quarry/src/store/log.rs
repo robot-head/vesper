@@ -28,8 +28,12 @@
 //! then *drops* the previous region from the header.
 use super::error::{corrupt, overflow, StoreError, StoreErrorKind, StoreResult};
 use crate::device::{Device, FileId};
-use crate::page::{crc32c, crc32c_update, CRC32C_XOR, PAGE_SIZE};
-use crate::wal::{FRAME_CRC, FRAME_HEADER, FRAME_LEN, FRAME_LSN};
+use crate::page::{crc32c, CRC_TABLES, PAGE_SIZE};
+#[cfg(test)]
+use crate::page::{crc32c_update, CRC32C_XOR};
+use crate::wal::FRAME_HEADER;
+#[cfg(test)]
+use crate::wal::{FRAME_CRC, FRAME_LEN, FRAME_LSN};
 use std::mem::size_of;
 
 pub const LOG_HEADER_BYTES: u64 = 128;
@@ -50,7 +54,9 @@ const LOG_HDR_CUR_REGION: usize = 6;
 const LOG_HDR_REGION_KIB: usize = 7;
 const LOG_HDR_VALID: u64 = 1;
 /// Region sizes: 64 KiB to 128 MiB.
+#[cfg(test)]
 pub(crate) const MIN_REGION_KIB: u32 = 64;
+#[cfg(test)]
 pub(crate) const MAX_REGION_KIB: u32 = 128 << 10;
 /// Region sizes are whole KiB: bytes = KiB << this.
 pub(crate) const KIB_SHIFT: u32 = 10;
@@ -112,35 +118,71 @@ impl StoreRecord {
         }
     }
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        const ENC_DIFF_HDR_BYTES: usize = 19;
+        const ENC_COMMIT_BYTES: usize = 17;
+        const ENC_RANGE_HDR_BYTES: usize = 4;
+        const ENC_RANGE_WORDS: usize = 2;
+
         match self {
             Self::PageImage { page, bytes } => {
-                out.push(TAG_PAGE_IMAGE as u8);
-                out.extend_from_slice(&page.to_le_bytes());
-                out.extend_from_slice(bytes);
+                let meta = [TAG_PAGE_IMAGE, *page, 0, 0];
+                let mut out = vec![0u8; IMAGE_BYTES_AT + bytes.len()];
+                crate::port::binding::store_log_record_encode(&meta, &[], bytes, &mut out);
+                out
             }
             Self::PageDiff {
                 page,
                 prev_lsn,
                 ranges,
             } => {
-                out.push(TAG_PAGE_DIFF as u8);
-                out.extend_from_slice(&page.to_le_bytes());
-                out.extend_from_slice(&prev_lsn.to_le_bytes());
-                out.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
-                for (offset, bytes) in ranges {
-                    out.extend_from_slice(&offset.to_le_bytes());
-                    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-                    out.extend_from_slice(bytes);
+                let meta = [TAG_PAGE_DIFF, *page, *prev_lsn, ranges.len() as u64];
+                let mut data_len = 0usize;
+                for (_, bytes) in ranges {
+                    data_len += bytes.len();
                 }
+                let total_len = ENC_DIFF_HDR_BYTES + ranges.len() * ENC_RANGE_HDR_BYTES + data_len;
+                let mut out = vec![0u8; total_len];
+                let mut stack_meta = [0u64; DEC_STACK_RANGES * ENC_RANGE_WORDS];
+                let mut heap_meta = Vec::new();
+                let ranges_meta: &mut [u64] = if ranges.len() <= DEC_STACK_RANGES {
+                    &mut stack_meta[..ranges.len() * ENC_RANGE_WORDS]
+                } else {
+                    heap_meta.resize(ranges.len() * ENC_RANGE_WORDS, 0);
+                    &mut heap_meta
+                };
+                for (i, (offset, bytes)) in ranges.iter().enumerate() {
+                    let base = i * ENC_RANGE_WORDS;
+                    ranges_meta[base] = *offset as u64;
+                    ranges_meta[base + 1] = bytes.len() as u64;
+                }
+                if ranges.len() == 1 {
+                    crate::port::binding::store_log_record_encode(
+                        &meta,
+                        ranges_meta,
+                        &ranges[0].1,
+                        &mut out,
+                    );
+                } else {
+                    let mut data = Vec::with_capacity(data_len);
+                    for (_, bytes) in ranges {
+                        data.extend_from_slice(bytes);
+                    }
+                    crate::port::binding::store_log_record_encode(
+                        &meta,
+                        ranges_meta,
+                        &data,
+                        &mut out,
+                    );
+                }
+                out
             }
             Self::Commit { txn, ts } => {
-                out.push(TAG_COMMIT as u8);
-                out.extend_from_slice(&txn.to_le_bytes());
-                out.extend_from_slice(&ts.to_le_bytes());
+                let meta = [TAG_COMMIT, *txn, *ts, 0];
+                let mut out = vec![0u8; ENC_COMMIT_BYTES];
+                crate::port::binding::store_log_record_encode(&meta, &[], &[], &mut out);
+                out
             }
         }
-        out
     }
     /// Strict decode: unknown tags, bad lengths, overlapping or out-of-page
     /// ranges and trailing bytes are `Corrupt`.
@@ -260,6 +302,7 @@ impl Header {
     }
 }
 
+#[cfg(test)]
 fn frame_crc(gen: u64, len: u32, lsn: u64, payload: &[u8]) -> u32 {
     let mut c = crc32c_update(CRC32C_XOR, &gen.to_le_bytes());
     c = crc32c_update(c, &len.to_le_bytes());
@@ -288,41 +331,43 @@ struct Frames {
 /// Reads frames of generation `gen` from `bytes` (a region) starting at LSN
 /// `base`, stopping at the first defect.
 fn read_frames(bytes: &[u8], gen: u64, base: u64) -> StoreResult<Frames> {
-    let mut at = 0usize;
-    let mut expected = base;
-    let mut records = Vec::new();
-    let tail = loop {
-        if at == bytes.len() {
-            break Some(LogTail::RegionEnd);
-        }
-        let Some(h) = bytes.get(at..at + FRAME_HEADER) else {
-            break Some(LogTail::TornHeader);
-        };
-        let len = u32::from_le_bytes(h[FRAME_LEN].try_into().expect("4"));
-        let lsn = u64::from_le_bytes(h[FRAME_LSN].try_into().expect("8"));
-        let crc = u32::from_le_bytes(h[FRAME_CRC].try_into().expect("4"));
-        if len as usize > MAX_LOG_PAYLOAD {
-            break Some(LogTail::Oversize);
-        }
-        let start = at + FRAME_HEADER;
-        let Some(payload) = bytes.get(start..start + len as usize) else {
-            break Some(LogTail::TornPayload);
-        };
-        if frame_crc(gen, len, lsn, payload) != crc {
-            break Some(LogTail::BadChecksum);
-        }
-        if lsn != expected {
-            break Some(LogTail::OutOfSequence);
-        }
-        records.push((lsn, StoreRecord::decode(payload)?));
-        expected = expected
-            .checked_add(1)
-            .ok_or_else(|| overflow("LSN exhausted"))?;
-        at = start + len as usize;
+    const SCAN_END: usize = 0;
+    const SCAN_TAIL: usize = 1;
+    const SCAN_FRAMES: usize = 3;
+    const SCAN_FRAME_WORDS: usize = 2;
+    const TAIL_NONE: u64 = 0;
+    const TAIL_TORN_HEADER: u64 = 1;
+    const TAIL_TORN_PAYLOAD: u64 = 2;
+    const TAIL_OVERSIZE: u64 = 3;
+    const TAIL_BAD_CHECKSUM: u64 = 4;
+    const TAIL_OUT_OF_SEQUENCE: u64 = 5;
+    const TAIL_LSN_EXHAUSTED: u64 = 6;
+
+    let max_frames = bytes.len() / FRAME_HEADER + 1;
+    let mut out = vec![0u64; SCAN_FRAMES + max_frames * SCAN_FRAME_WORDS];
+    let count = crate::port::binding::store_log_read_frames(bytes, gen, base, &CRC_TABLES, &mut out)
+        as usize;
+    let mut records = Vec::with_capacity(count);
+    for i in 0..count {
+        let slot = SCAN_FRAMES + i * SCAN_FRAME_WORDS;
+        let body = out[slot] as usize;
+        let len = out[slot + 1] as usize;
+        let lsn = base + i as u64;
+        records.push((lsn, StoreRecord::decode(&bytes[body..body + len])?));
+    }
+    let tail = match out[SCAN_TAIL] {
+        TAIL_NONE => Some(LogTail::RegionEnd),
+        TAIL_TORN_HEADER => Some(LogTail::TornHeader),
+        TAIL_OVERSIZE => Some(LogTail::Oversize),
+        TAIL_TORN_PAYLOAD => Some(LogTail::TornPayload),
+        TAIL_BAD_CHECKSUM => Some(LogTail::BadChecksum),
+        TAIL_OUT_OF_SEQUENCE => Some(LogTail::OutOfSequence),
+        TAIL_LSN_EXHAUSTED => return Err(overflow("LSN exhausted")),
+        _ => None,
     };
     Ok(Frames {
         records,
-        end: at as u64,
+        end: out[SCAN_END],
         tail,
     })
 }
@@ -541,11 +586,15 @@ impl StoreLog {
         let mut lsns = Vec::with_capacity(payloads.len());
         for payload in payloads {
             let lsn = self.next_lsn;
-            let len = payload.len() as u32;
-            self.buffer.extend_from_slice(&len.to_le_bytes());
-            self.buffer.extend_from_slice(&lsn.to_le_bytes());
-            self.buffer
-                .extend_from_slice(&frame_crc(self.cur_gen, len, lsn, &payload).to_le_bytes());
+            let mut hdr = [0u8; FRAME_HEADER];
+            crate::port::binding::wal_frame_header(
+                self.cur_gen,
+                lsn,
+                &payload,
+                &CRC_TABLES,
+                &mut hdr,
+            );
+            self.buffer.extend_from_slice(&hdr);
             self.buffer.extend_from_slice(&payload);
             self.next_lsn += 1;
             lsns.push(lsn);
@@ -776,6 +825,364 @@ mod header_differential {
         assert!(
             ci_hi <= FLIP_LIMIT,
             "ABBA 95% upper bound {ci_hi:.3}x exceeds {FLIP_LIMIT:.2}x"
+        );
+    }
+
+    fn record_encode_reference(rec: &StoreRecord) -> Vec<u8> {
+        let mut out = Vec::new();
+        match rec {
+            StoreRecord::PageImage { page, bytes } => {
+                out.push(TAG_PAGE_IMAGE as u8);
+                out.extend_from_slice(&page.to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            StoreRecord::PageDiff {
+                page,
+                prev_lsn,
+                ranges,
+            } => {
+                out.push(TAG_PAGE_DIFF as u8);
+                out.extend_from_slice(&page.to_le_bytes());
+                out.extend_from_slice(&prev_lsn.to_le_bytes());
+                out.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
+                for (offset, bytes) in ranges {
+                    out.extend_from_slice(&offset.to_le_bytes());
+                    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                    out.extend_from_slice(bytes);
+                }
+            }
+            StoreRecord::Commit { txn, ts } => {
+                out.push(TAG_COMMIT as u8);
+                out.extend_from_slice(&txn.to_le_bytes());
+                out.extend_from_slice(&ts.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn store_log_record_encode_matches_reference() {
+        let page_bytes: Vec<u8> = (0..PAGE_SIZE).map(|i| (i * 37) as u8).collect();
+        let records = [
+            StoreRecord::PageImage {
+                page: 42,
+                bytes: page_bytes,
+            },
+            StoreRecord::PageDiff {
+                page: 7,
+                prev_lsn: 999,
+                ranges: vec![(0, vec![1, 2, 3]), (128, vec![0xaa; 17]), (4096, vec![9])],
+            },
+            StoreRecord::PageDiff {
+                page: 8,
+                prev_lsn: 1000,
+                ranges: vec![(64, vec![0x55; 32])],
+            },
+            StoreRecord::Commit { txn: 123, ts: 456 },
+        ];
+        for (i, rec) in records.iter().enumerate() {
+            assert_eq!(rec.encode(), record_encode_reference(rec), "case {i}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_store_log_record_encode() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 2000;
+
+        let rec = StoreRecord::PageImage {
+            page: 42,
+            bytes: vec![0xab; PAGE_SIZE],
+        };
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(record_encode_reference(black_box(&rec)));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(black_box(&rec).encode());
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(black_box(&rec).encode());
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(record_encode_reference(black_box(&rec)));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA store_log_record_encode: median {:.3}x",
+            ratios[ratios.len() / 2]
+        );
+    }
+
+    fn read_frames_reference(bytes: &[u8], gen: u64, base: u64) -> StoreResult<Frames> {
+        let mut at = 0usize;
+        let mut expected = base;
+        let mut records = Vec::new();
+        let tail = loop {
+            if at == bytes.len() {
+                break Some(LogTail::RegionEnd);
+            }
+            let Some(h) = bytes.get(at..at + FRAME_HEADER) else {
+                break Some(LogTail::TornHeader);
+            };
+            let len = u32::from_le_bytes(h[FRAME_LEN].try_into().expect("4"));
+            let lsn = u64::from_le_bytes(h[FRAME_LSN].try_into().expect("8"));
+            let crc = u32::from_le_bytes(h[FRAME_CRC].try_into().expect("4"));
+            if len as usize > MAX_LOG_PAYLOAD {
+                break Some(LogTail::Oversize);
+            }
+            let start = at + FRAME_HEADER;
+            let Some(payload) = bytes.get(start..start + len as usize) else {
+                break Some(LogTail::TornPayload);
+            };
+            if frame_crc(gen, len, lsn, payload) != crc {
+                break Some(LogTail::BadChecksum);
+            }
+            if lsn != expected {
+                break Some(LogTail::OutOfSequence);
+            }
+            records.push((lsn, StoreRecord::decode(payload)?));
+            expected = expected
+                .checked_add(1)
+                .ok_or_else(|| overflow("LSN exhausted"))?;
+            at = start + len as usize;
+        };
+        Ok(Frames {
+            records,
+            end: at as u64,
+            tail,
+        })
+    }
+
+    fn build_frame(gen: u64, lsn: u64, rec: &StoreRecord) -> Vec<u8> {
+        let payload = rec.encode();
+        let len = payload.len() as u32;
+        let crc = frame_crc(gen, len, lsn, &payload);
+        let mut frame = Vec::with_capacity(FRAME_HEADER + payload.len());
+        frame.extend_from_slice(&len.to_le_bytes());
+        frame.extend_from_slice(&lsn.to_le_bytes());
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    #[test]
+    fn store_log_read_frames_matches_reference() {
+        let gen = 5u64;
+        let base = 10u64;
+        let mut region = Vec::new();
+        region.extend_from_slice(&build_frame(
+            gen,
+            10,
+            &StoreRecord::PageDiff {
+                page: 2,
+                prev_lsn: 1,
+                ranges: vec![(0, vec![1, 2, 3, 4])],
+            },
+        ));
+        region.extend_from_slice(&build_frame(
+            gen,
+            11,
+            &StoreRecord::Commit { txn: 3, ts: 99 },
+        ));
+
+        let fp = read_frames(&region, gen, base).unwrap();
+        let fr = read_frames_reference(&region, gen, base).unwrap();
+        assert_eq!(fp.records, fr.records);
+        assert_eq!(fp.end, fr.end);
+        assert_eq!(fp.tail, fr.tail);
+
+        // Bad checksum tail
+        let mut bad_crc = region.clone();
+        *bad_crc.last_mut().unwrap() ^= 1;
+        let fp = read_frames(&bad_crc, gen, base).unwrap();
+        let fr = read_frames_reference(&bad_crc, gen, base).unwrap();
+        assert_eq!(fp.records, fr.records);
+        assert_eq!(fp.end, fr.end);
+        assert_eq!(fp.tail, fr.tail);
+
+        // Torn header
+        let torn = &region[..region.len() - 1];
+        let fp = read_frames(torn, gen, base).unwrap();
+        let fr = read_frames_reference(torn, gen, base).unwrap();
+        assert_eq!(fp.records, fr.records);
+        assert_eq!(fp.end, fr.end);
+        assert_eq!(fp.tail, fr.tail);
+
+        // Out of sequence
+        let mut oos = region.clone();
+        oos.extend_from_slice(&build_frame(
+            gen,
+            99,
+            &StoreRecord::Commit { txn: 4, ts: 100 },
+        ));
+        let fp = read_frames(&oos, gen, base).unwrap();
+        let fr = read_frames_reference(&oos, gen, base).unwrap();
+        assert_eq!(fp.records, fr.records);
+        assert_eq!(fp.end, fr.end);
+        assert_eq!(fp.tail, fr.tail);
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_store_log_read_frames() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 200;
+
+        let gen = 5u64;
+        let base = 10u64;
+        let mut region = Vec::new();
+        for i in 0..8u64 {
+            region.extend_from_slice(&build_frame(
+                gen,
+                base + i,
+                &StoreRecord::PageDiff {
+                    page: 2 + i,
+                    prev_lsn: i,
+                    ranges: vec![(0, vec![0xaa; 64])],
+                },
+            ));
+        }
+
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(read_frames_reference(black_box(&region), gen, base).unwrap());
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(read_frames(black_box(&region), gen, base).unwrap());
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(read_frames(black_box(&region), gen, base).unwrap());
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(read_frames_reference(black_box(&region), gen, base).unwrap());
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA store_log_read_frames: median {:.3}x",
+            ratios[ratios.len() / 2]
+        );
+    }
+
+    fn frame_header_reference(gen: u64, lsn: u64, payload: &[u8]) -> [u8; FRAME_HEADER] {
+        let len = payload.len() as u32;
+        let crc = frame_crc(gen, len, lsn, payload);
+        let mut hdr = [0u8; FRAME_HEADER];
+        hdr[FRAME_LEN].copy_from_slice(&len.to_le_bytes());
+        hdr[FRAME_LSN].copy_from_slice(&lsn.to_le_bytes());
+        hdr[FRAME_CRC].copy_from_slice(&crc.to_le_bytes());
+        hdr
+    }
+
+    #[test]
+    fn store_log_frame_header_matches_reference() {
+        let payload = vec![0xab; 256];
+        let mut hdr = [0u8; FRAME_HEADER];
+        crate::port::binding::wal_frame_header(7, 42, &payload, &CRC_TABLES, &mut hdr);
+        assert_eq!(hdr, frame_header_reference(7, 42, &payload));
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_store_log_frame_header() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 2000;
+
+        let payload = vec![0xab; 256];
+        let mut hdr = [0u8; FRAME_HEADER];
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(frame_header_reference(7, 42, black_box(&payload)));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                crate::port::binding::wal_frame_header(
+                    7,
+                    42,
+                    black_box(&payload),
+                    &CRC_TABLES,
+                    black_box(&mut hdr),
+                );
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                crate::port::binding::wal_frame_header(
+                    7,
+                    42,
+                    black_box(&payload),
+                    &CRC_TABLES,
+                    black_box(&mut hdr),
+                );
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(frame_header_reference(7, 42, black_box(&payload)));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "ABBA store_log_frame_header: median {:.3}x",
+            ratios[ratios.len() / 2]
         );
     }
 }

@@ -702,8 +702,13 @@ impl StreamSet {
     }
 }
 
+const DOMAIN_OK: u64 = 0;
+
 pub(crate) fn signed(value: u64, column: &'static str) -> Result<i64, EncodeError> {
-    i64::try_from(value).map_err(|_| EncodeError::ValueOutOfRange { column })
+    if crate::binding::otap_check_signed_i64(value) != DOMAIN_OK {
+        return Err(EncodeError::ValueOutOfRange { column });
+    }
+    Ok(value as i64)
 }
 
 // ------------------------------------------------------------------ id encodings
@@ -1112,7 +1117,13 @@ fn default_group<T: Clone>(items: &[T]) -> [ResourceGroup<T>; 1] {
 
 /// The low `width` bytes of `v`, big-endian (an id column value).
 pub(crate) fn be(v: impl Into<u128>, width: usize) -> Vec<u8> {
-    v.into().to_be_bytes()[size_of::<u128>() - width..].to_vec()
+    let v = v.into();
+    let hi = (v >> u64::BITS) as u64;
+    let lo = v as u64;
+    let mut out = vec![0u8; width];
+    let written = crate::binding::otap_be_u128(hi, lo, width as u64, &mut out);
+    debug_assert_eq!(written as usize, width);
+    out
 }
 
 fn plan_traces(
@@ -1413,11 +1424,11 @@ impl<'a> HistogramPoint<'a> {
 
 /// Bucket counts and bounds of a histogram, up to its last nonzero bin.
 pub(crate) fn buckets(h: &FastLogHistogram) -> (Vec<u64>, Vec<f64>) {
-    let used = (0..HISTOGRAM_BINS)
-        .rev()
-        .find(|i| h.count(*i).unwrap_or(0) != 0)
-        .map_or(1, |last| last + 1);
-    let counts = (0..used).map(|i| h.count(i).unwrap_or(0)).collect();
+    let all_counts: Vec<u64> = (0..HISTOGRAM_BINS)
+        .map(|i| h.count(i).unwrap_or(0))
+        .collect();
+    let used = crate::binding::otap_histogram_used_bins(&all_counts) as usize;
+    let counts = all_counts[..used].to_vec();
     let bounds = (0..used - 1)
         .map(|i| FastLogHistogram::bin_range(i).expect("bin index").upper as f64)
         .collect();
@@ -1520,20 +1531,23 @@ impl MetricPoint<'_> {
 /// Data-point `parent_id`: the metric id, delta-encoded row by row (upstream
 /// number, histogram and exponential histogram decoders).
 fn point_parents(metric_of: &[u32], encoding: IdEncoding) -> Col {
-    let mut prev = 0;
+    if encoding == IdEncoding::Plain {
+        return Col::U16(metric_of.iter().map(|p| Some(*p as u16)).collect());
+    }
+    let mut raw = Vec::with_capacity(size_of_val(metric_of));
+    for &p in metric_of {
+        raw.extend_from_slice(&p.to_le_bytes());
+    }
+    let mut encoded = vec![0u8; raw.len()];
+    let status = crate::binding::otap_row_delta_encode(&raw, &mut encoded);
+    debug_assert_eq!(status, ID_OK);
     Col::U16(
-        metric_of
+        encoded
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
             .iter()
-            .map(|p| {
-                let v = if encoding == IdEncoding::Plain {
-                    *p
-                } else {
-                    let d = p - prev;
-                    prev = *p;
-                    d
-                };
-                Some(v as u16)
-            })
+            .copied()
+            .map(|b| Some(u32::from_le_bytes(b) as u16))
             .collect(),
     )
 }
@@ -1825,6 +1839,11 @@ pub const EXP_SCALE_RANGE: std::ops::RangeInclusive<i32> = -10..=20;
 /// Buckets per side of one exported exponential histogram point.
 pub const MAX_EXP_BUCKETS: usize = 16_384;
 
+const EXP_SIDE_OK: u64 = 0;
+const EXP_SIDE_TOO_MANY: u64 = 1;
+const EXP_SIDE_OFFSET_OVERFLOW: u64 = 2;
+const EXP_SIDE_COUNT_OVERFLOW: u64 = 3;
+
 fn check_exp_point(p: &ExpHistogramPoint) -> Result<(), EncodeError> {
     let bad = |what| Err(EncodeError::InvalidPoint(what));
     if !EXP_SCALE_RANGE.contains(&p.scale) {
@@ -1832,21 +1851,18 @@ fn check_exp_point(p: &ExpHistogramPoint) -> Result<(), EncodeError> {
     }
     let mut total = p.zero_count;
     for side in [&p.positive, &p.negative] {
-        if side.counts.len() > MAX_EXP_BUCKETS {
-            return bad("bucket_counts");
-        }
-        if i32::try_from(side.counts.len())
-            .ok()
-            .and_then(|l| side.offset.checked_add(l))
-            .is_none()
-        {
-            return bad("offset");
-        }
-        for c in &side.counts {
-            total = match total.checked_add(*c) {
-                Some(t) => t,
-                None => return bad("count"),
-            };
+        let max_offset_len = (i64::from(i32::MAX) - i64::from(side.offset)) as u64;
+        match crate::binding::otap_exp_side_check(
+            &side.counts,
+            MAX_EXP_BUCKETS as u64,
+            max_offset_len,
+            &mut total,
+        ) {
+            EXP_SIDE_OK => {}
+            EXP_SIDE_TOO_MANY => return bad("bucket_counts"),
+            EXP_SIDE_OFFSET_OVERFLOW => return bad("offset"),
+            EXP_SIDE_COUNT_OVERFLOW => return bad("count"),
+            _ => unreachable!("unexpected exp side check code"),
         }
     }
     if total != p.count {

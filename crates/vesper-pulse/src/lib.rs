@@ -22,7 +22,9 @@ pub mod iocp;
 #[cfg(target_os = "macos")]
 pub mod kqueue;
 mod parker;
+mod pin;
 pub mod pool;
+mod pool_deque;
 mod pool_lifecycle;
 mod pool_policy;
 mod pool_queue;

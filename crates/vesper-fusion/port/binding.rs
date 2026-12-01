@@ -5,15 +5,26 @@
 
 use vesper_port_abi::Abi;
 
+const _: () = assert!(<bool as Abi>::WORDS == 1);
+const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_fusion_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_fusion_seq_free(seq: i64) -> i64;
     fn vesper_fusion_live_allocations() -> i64;
+    fn vesper_fusion_fusion_check_activation(is_silu: i64, dtype: i64) -> i64;
+    fn vesper_fusion_fusion_check_binary_shape(a_dtype: i64, a_len: i64, b_dtype: i64, b_len: i64) -> i64;
+    fn vesper_fusion_fusion_check_handle(owner: i64, expected_owner: i64, index: i64, len: i64) -> i64;
     fn vesper_fusion_fusion_check_witness(words: *mut u64) -> i64;
+    fn vesper_fusion_fusion_count_live_non_inputs(seen: *mut u64, is_input: *mut u64) -> i64;
+    fn vesper_fusion_fusion_has_capacity(len: i64, max_len: i64) -> i64;
     fn vesper_fusion_fusion_parse_rewrites(text: *mut u64, mode: i64) -> i64;
+    fn vesper_fusion_fusion_reachable(c0: *mut u64, c1: *mut u64, root: i64, seen: *mut u64) -> i64;
     fn vesper_fusion_fusion_run(program: *mut u64, root: *mut u64, mode: i64) -> i64;
     fn vesper_fusion_fusion_source_term(bindings: *mut u64, root: *mut u64) -> i64;
+    fn vesper_fusion_fusion_valid_dim(len: i64, max_len: i64) -> i64;
+    fn vesper_fusion_fusion_valid_matrix_dims(rows: i64, cols: i64, max_elements: i64, quant_block: i64, is_quantized: i64) -> i64;
+    fn vesper_fusion_fusion_valid_name(name: *mut u64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `fusion`.
@@ -28,6 +39,33 @@ pub fn live_allocations() -> i64 {
     unsafe { vesper_fusion_live_allocations() }
 }
 
+/// Calls `fusion_check_activation` of the Vesper library `fusion` (`vesper_fusion_fusion_check_activation`).
+pub fn fusion_check_activation(is_silu: bool, dtype: u64) -> bool {
+    // SAFETY: `vesper_fusion_fusion_check_activation` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_check_activation(is_silu as i64, dtype as i64) };
+    raw != 0
+}
+
+/// Calls `fusion_check_binary_shape` of the Vesper library `fusion` (`vesper_fusion_fusion_check_binary_shape`).
+pub fn fusion_check_binary_shape(a_dtype: u64, a_len: u64, b_dtype: u64, b_len: u64) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_check_binary_shape` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_check_binary_shape(a_dtype as i64, a_len as i64, b_dtype as i64, b_len as i64) };
+    raw as u64
+}
+
+/// Calls `fusion_check_handle` of the Vesper library `fusion` (`vesper_fusion_fusion_check_handle`).
+pub fn fusion_check_handle(owner: u64, expected_owner: u64, index: u64, len: u64) -> bool {
+    // SAFETY: `vesper_fusion_fusion_check_handle` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_check_handle(owner as i64, expected_owner as i64, index as i64, len as i64) };
+    raw != 0
+}
+
 /// Calls `fusion_check_witness` of the Vesper library `fusion` (`vesper_fusion_fusion_check_witness`).
 pub fn fusion_check_witness(words: &[u64]) -> Vec<u64> {
     // SAFETY: `vesper_fusion_fusion_check_witness` has exactly this signature in the export ABI; every
@@ -37,6 +75,24 @@ pub fn fusion_check_witness(words: &[u64]) -> Vec<u64> {
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
+/// Calls `fusion_count_live_non_inputs` of the Vesper library `fusion` (`vesper_fusion_fusion_count_live_non_inputs`).
+pub fn fusion_count_live_non_inputs(seen: &[u8], is_input: &[u8]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_count_live_non_inputs` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(seen, |view_seen| vesper_port_abi::with_slice(is_input, |view_is_input| unsafe { vesper_fusion_fusion_count_live_non_inputs(view_seen, view_is_input) }));
+    raw as u64
+}
+
+/// Calls `fusion_has_capacity` of the Vesper library `fusion` (`vesper_fusion_fusion_has_capacity`).
+pub fn fusion_has_capacity(len: u64, max_len: u64) -> bool {
+    // SAFETY: `vesper_fusion_fusion_has_capacity` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_has_capacity(len as i64, max_len as i64) };
+    raw != 0
+}
+
 /// Calls `fusion_parse_rewrites` of the Vesper library `fusion` (`vesper_fusion_fusion_parse_rewrites`).
 pub fn fusion_parse_rewrites(text: &str, mode: u64) -> Vec<u64> {
     // SAFETY: `vesper_fusion_fusion_parse_rewrites` has exactly this signature in the export ABI; every
@@ -44,6 +100,15 @@ pub fn fusion_parse_rewrites(text: &str, mode: u64) -> Vec<u64> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(text, |view_text| unsafe { vesper_fusion_fusion_parse_rewrites(view_text, mode as i64) });
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `fusion_reachable` of the Vesper library `fusion` (`vesper_fusion_fusion_reachable`).
+pub fn fusion_reachable(c0: &[u64], c1: &[u64], root: u64, seen: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_reachable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(c0, |view_c0| vesper_port_abi::with_slice(c1, |view_c1| vesper_port_abi::with_slice_mut(seen, |view_seen| unsafe { vesper_fusion_fusion_reachable(view_c0, view_c1, root as i64, view_seen) })));
+    raw as u64
 }
 
 /// Calls `fusion_run` of the Vesper library `fusion` (`vesper_fusion_fusion_run`).
@@ -62,4 +127,31 @@ pub fn fusion_source_term(bindings: &str, root: &str) -> Vec<u64> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(bindings, |view_bindings| vesper_port_abi::with_str(root, |view_root| unsafe { vesper_fusion_fusion_source_term(view_bindings, view_root) }));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `fusion_valid_dim` of the Vesper library `fusion` (`vesper_fusion_fusion_valid_dim`).
+pub fn fusion_valid_dim(len: u64, max_len: u64) -> bool {
+    // SAFETY: `vesper_fusion_fusion_valid_dim` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_valid_dim(len as i64, max_len as i64) };
+    raw != 0
+}
+
+/// Calls `fusion_valid_matrix_dims` of the Vesper library `fusion` (`vesper_fusion_fusion_valid_matrix_dims`).
+pub fn fusion_valid_matrix_dims(rows: u64, cols: u64, max_elements: u64, quant_block: u64, is_quantized: bool) -> u64 {
+    // SAFETY: `vesper_fusion_fusion_valid_matrix_dims` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_fusion_fusion_valid_matrix_dims(rows as i64, cols as i64, max_elements as i64, quant_block as i64, is_quantized as i64) };
+    raw as u64
+}
+
+/// Calls `fusion_valid_name` of the Vesper library `fusion` (`vesper_fusion_fusion_valid_name`).
+pub fn fusion_valid_name(name: &[u8]) -> bool {
+    // SAFETY: `vesper_fusion_fusion_valid_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_fusion_fusion_valid_name(view_name) });
+    raw != 0
 }
