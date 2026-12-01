@@ -106,7 +106,7 @@ pub(super) fn lower(
         mode,
         span,
     } = header;
-    let mut bindings = Bindings::new(params, function_results, span);
+    let mut bindings = Bindings::new(params, function_results, span, Some(&item_type));
     if mode == Mode::Linear {
         for p in params {
             bindings
@@ -168,15 +168,7 @@ pub(super) fn lower(
         })
         .collect::<Vec<Vec<_>>>();
     if mode == Mode::Linear {
-        let linear = linear::Frame::new(
-            state_type.clone(),
-            generics,
-            &slots,
-            &live,
-            entry,
-            &effects,
-            span,
-        );
+        let linear = linear::Frame::new(state_type.clone(), generics, &slots, &live, entry, span);
         let next = linear.next_method(graph, &slots, &live, item_type, effects, span);
         return Ok(Lowered {
             entry: 0,
@@ -831,6 +823,7 @@ struct Bindings<'a> {
     function_results: &'a BTreeMap<String, Type>,
     ranges: BTreeMap<usize, RangeState>,
     generated_at: &'a Span,
+    item_type: Option<&'a Type>,
 }
 
 pub(super) fn infer_item_type(
@@ -839,7 +832,7 @@ pub(super) fn infer_item_type(
     function_results: &BTreeMap<String, Type>,
 ) -> Result<Type, Diagnostic> {
     let span = body.span.clone();
-    let mut bindings = Bindings::new(params, function_results, &span);
+    let mut bindings = Bindings::new(params, function_results, &span, None);
     bindings.rename(&mut body, &BTreeMap::new());
     let mut item_type = None;
     let mut integer = false;
@@ -894,6 +887,7 @@ impl<'a> Bindings<'a> {
         params: &[Param],
         function_results: &'a BTreeMap<String, Type>,
         generated_at: &'a Span,
+        item_type: Option<&'a Type>,
     ) -> Self {
         Self {
             locals: params
@@ -919,16 +913,11 @@ impl<'a> Bindings<'a> {
             function_results,
             ranges: BTreeMap::new(),
             generated_at,
+            item_type,
         }
     }
     fn rename(&mut self, value: &mut Expr, names: &Names) {
-        let mut visit = |value: &mut Expr, names: &Names| {
-            if let ExprKind::Name(name) = &mut value.kind
-                && let Some(fresh) = names.get(name)
-            {
-                name.clone_from(fresh);
-            }
-        };
+        let mut visit = rename_reference;
         match &mut value.kind {
             ExprKind::Block { statements, tail } => {
                 let mut names = names.clone();
@@ -968,29 +957,108 @@ impl<'a> Bindings<'a> {
                 then,
                 otherwise,
             } => {
-                walk_names(condition, &mut visit, &mut |_| true, names);
+                let prelude = self.suspending_operand(condition, Type::named("bool"), names);
                 self.rename(then, names);
                 if let Some(otherwise) = otherwise {
                     self.rename(otherwise, names);
                 }
+                self.prepend(value, prelude);
             }
-            ExprKind::Match { value, arms } => {
-                walk_names(value, &mut visit, &mut |_| true, names);
-                let ty = self.simple_type(value);
+            ExprKind::Match {
+                value: scrutinee,
+                arms,
+            } => {
+                let prelude = self.suspending_operand(scrutinee, Type::Infer, names);
+                let ty = self.simple_type(scrutinee);
                 for (pattern, arm) in arms {
                     let mut names = names.clone();
                     self.rename_pattern(pattern, &mut names, &ty, false);
                     self.rename(arm, &names);
                 }
+                self.prepend(value, prelude);
+            }
+            ExprKind::Binary(op, left, right)
+                if matches!(op.as_str(), "&&" | "||")
+                    && (contains_yield(left) || contains_yield(right)) =>
+            {
+                let ExprKind::Binary(op, left, right) =
+                    std::mem::replace(&mut value.kind, ExprKind::Tuple(vec![]))
+                else {
+                    unreachable!()
+                };
+                let and = op == "&&";
+                let boolean = |value| {
+                    Box::new(expr(
+                        ExprKind::Literal(Literal::Bool(value)),
+                        self.generated_at,
+                    ))
+                };
+                let constant = boolean(!and);
+                // Keep the right operand in a Boolean context even if the
+                // enclosing expression discards the result.
+                let right = Box::new(expr(
+                    ExprKind::If {
+                        condition: right,
+                        then: boolean(true),
+                        otherwise: Some(boolean(false)),
+                    },
+                    self.generated_at,
+                ));
+                let (then, otherwise) = if and {
+                    (right, constant)
+                } else {
+                    (constant, right)
+                };
+                value.kind = ExprKind::If {
+                    condition: left,
+                    then,
+                    otherwise: Some(otherwise),
+                };
+                self.rename(value, names);
+            }
+            ExprKind::Tuple(values) => {
+                let prefix = values.iter().rposition(contains_yield);
+                let prelude = self.split_operands(values.iter_mut(), prefix, names);
+                self.prepend(value, prelude);
+            }
+            ExprKind::Call { callee, args, .. }
+                if matches!(&callee.kind, ExprKind::Name(function)
+                    if !names.contains_key(function) && !self.params.contains_key(function)) =>
+            {
+                let prefix = args.iter().rposition(|arg| contains_yield(&arg.expr));
+                // Taking an operand early preserves sink semantics. A
+                // borrow would instead change the place and loan lifetime.
+                if let Some(last) = prefix
+                    && args[..=last].iter().any(|arg| {
+                        !matches!(arg.expr.kind, ExprKind::Literal(_))
+                            && (arg.pass != Pass::Sink
+                                || !arg.explicit
+                                || !arg.projections.is_empty())
+                    })
+                {
+                    walk_names(value, &mut visit, &mut |_| true, names);
+                    return;
+                }
+                let prelude =
+                    self.split_operands(args.iter_mut().map(|arg| &mut arg.expr), prefix, names);
+                self.prepend(value, prelude);
+            }
+            ExprKind::Unary(op, operand) if op == YIELD_MARKER => {
+                let ty = self.item_type.cloned().unwrap_or(Type::Infer);
+                let prelude = self.suspending_operand(operand, ty, names);
+                self.prepend(value, prelude);
             }
             ExprKind::Loop(body) => self.rename(body, names),
             ExprKind::For { pat, iter, body }
-                if contains_yield(body) && matches!(iter.kind, ExprKind::Range { .. }) =>
+                if matches!(iter.kind, ExprKind::Range { .. })
+                    && (contains_yield(body) || contains_yield(iter)) =>
             {
-                walk_names(iter, &mut visit, &mut |_| true, names);
-                let ExprKind::Range { start, end, .. } = &iter.kind else {
+                let ExprKind::Range { start, end, .. } = &mut iter.kind else {
                     unreachable!()
                 };
+                let prefix = [&**start, &**end].into_iter().rposition(contains_yield);
+                let prelude =
+                    self.split_operands([&mut **start, &mut **end].into_iter(), prefix, names);
                 let ty = if matches!(start.kind, ExprKind::Literal(Literal::Int(_))) {
                     self.simple_type(end)
                 } else {
@@ -1009,11 +1077,20 @@ impl<'a> Bindings<'a> {
                 let mut names = names.clone();
                 self.rename_pattern(pat, &mut names, &ty, false);
                 self.rename(body, &names);
+                self.prepend(value, prelude);
             }
             ExprKind::For { pat, iter, body } if contains_yield(body) => {
                 walk_names(iter, &mut visit, &mut |_| true, names);
                 let span = self.generated_at;
                 let mut ty = self.simple_type(iter);
+                if let Type::Named(sequence, items) = &ty
+                    && sequence == "ChunkSeq"
+                    && let [item] = items.as_slice()
+                    && matches!(iter.kind, ExprKind::Call { .. })
+                {
+                    value.kind = self.owned_sequence_loop(pat, iter, body, &ty, item, names);
+                    return;
+                }
                 let mut produced = self.method_result(&ty, "next");
                 if produced == Type::Infer {
                     let stream = self.method_result(&ty, "into_stream");
@@ -1057,7 +1134,11 @@ impl<'a> Bindings<'a> {
                 };
             }
             ExprKind::Unary(op, operand) if op == DELEGATE_MARKER => {
-                walk_names(operand, &mut visit, &mut |_| true, names);
+                if contains_yield(operand) {
+                    self.rename(operand, names);
+                } else {
+                    walk_names(operand, &mut visit, &mut |_| true, names);
+                }
                 let ty = self.simple_type(operand);
                 let span = value.span.clone();
                 let source = self.local(&ty, true, &span);
@@ -1087,6 +1168,65 @@ impl<'a> Bindings<'a> {
                 };
             }
             _ => walk_names(value, &mut visit, &mut |_| true, names),
+        }
+    }
+
+    /// Save the value of a suspending operand before entering its consumer.
+    /// The ordinary copier for names is sufficient when it stays in one step.
+    fn suspending_operand(
+        &mut self,
+        operand: &mut Expr,
+        expected: Type,
+        names: &Names,
+    ) -> Option<Statement> {
+        if !contains_yield(operand) {
+            walk_names(operand, &mut rename_reference, &mut |_| true, names);
+            return None;
+        }
+        self.rename(operand, names);
+        let ty = if expected == Type::Infer {
+            self.simple_type(operand)
+        } else {
+            expected
+        };
+        Some(self.capture_operand(operand, ty))
+    }
+
+    fn split_operands<'b>(
+        &mut self,
+        operands: impl Iterator<Item = &'b mut Expr>,
+        prefix: Option<usize>,
+        names: &Names,
+    ) -> Vec<Statement> {
+        let mut statements = Vec::new();
+        for (index, operand) in operands.enumerate() {
+            if prefix.is_some_and(|last| index <= last)
+                && !matches!(operand.kind, ExprKind::Literal(_))
+            {
+                self.rename(operand, names);
+                statements.push(self.capture_operand(operand, self.simple_type(operand)));
+            } else {
+                walk_names(operand, &mut rename_reference, &mut |_| true, names);
+            }
+        }
+        statements
+    }
+
+    fn capture_operand(&mut self, operand: &mut Expr, ty: Type) -> Statement {
+        let span = operand.span.clone();
+        let local = self.local(&ty, false, &span);
+        let value = std::mem::replace(operand, name(&local, self.generated_at));
+        bind(&local, ty, value, &span)
+    }
+
+    fn prepend(&self, value: &mut Expr, prelude: impl IntoIterator<Item = Statement>) {
+        let statements: Vec<_> = prelude.into_iter().collect();
+        if !statements.is_empty() {
+            let tail = std::mem::replace(value, expr(ExprKind::Tuple(vec![]), self.generated_at));
+            value.kind = ExprKind::Block {
+                statements,
+                tail: Some(Box::new(tail)),
+            };
         }
     }
 
@@ -1169,6 +1309,88 @@ impl<'a> Bindings<'a> {
             .unwrap_or(Type::Infer)
     }
 
+    fn owned_sequence_loop(
+        &mut self,
+        pat: &mut Pattern,
+        iter: &mut Expr,
+        body: &mut Expr,
+        sequence_ty: &Type,
+        item_ty: &Type,
+        names: &Names,
+    ) -> ExprKind {
+        let span = self.generated_at;
+        let mut scope = names.clone();
+        self.rename_pattern(pat, &mut scope, item_ty, false);
+        self.rename(body, &scope);
+        let sequence = self.local(sequence_ty, false, span);
+        let index_ty = Type::named("u64");
+        let index = self.local(&index_ty, true, span);
+        let option_ty = Type::Named("Option".into(), vec![item_ty.clone()]);
+        let polled = self.local(&option_ty, false, span);
+        let index_value = || name(&index, span);
+        let mut get = receiver_call(name(&sequence, span), Pass::In, "try_get", span);
+        if let ExprKind::Call { args, .. } = &mut get.kind {
+            args.push(Arg {
+                pass: Pass::In,
+                explicit: false,
+                expr: index_value(),
+                projections: vec![],
+            });
+        }
+        let advance = expr(
+            ExprKind::Assign(
+                "=".into(),
+                Box::new(index_value()),
+                Box::new(expr(
+                    ExprKind::Binary(
+                        "+%".into(),
+                        Box::new(index_value()),
+                        Box::new(integer(1, span)),
+                    ),
+                    span,
+                )),
+            ),
+            span,
+        );
+        let body = std::mem::replace(body, expr(ExprKind::Tuple(vec![]), span));
+        let iteration = expr(
+            ExprKind::Block {
+                statements: vec![Statement::Expr(advance)],
+                tail: Some(Box::new(body)),
+            },
+            span,
+        );
+        let (some, absent) = super::super::option_pattern_pair(pat.clone(), span);
+        let dispatch = expr(
+            ExprKind::Match {
+                value: Box::new(name(&polled, span)),
+                arms: vec![
+                    (some, iteration),
+                    (absent, expr(ExprKind::Break(None), span)),
+                ],
+            },
+            span,
+        );
+        let poll = expr(
+            ExprKind::Block {
+                // Evaluating the call separately from the match copies the
+                // element. No borrow of the sequence reaches the loop body.
+                statements: vec![bind(&polled, option_ty, get, span)],
+                tail: Some(Box::new(dispatch)),
+            },
+            span,
+        );
+        let iter = std::mem::replace(iter, expr(ExprKind::Tuple(vec![]), span));
+        let mut start = bind(&index, index_ty, integer(0, span), span);
+        if let Statement::Let { mutable, .. } = &mut start {
+            *mutable = true;
+        }
+        ExprKind::Block {
+            statements: vec![bind(&sequence, sequence_ty.clone(), iter, span), start],
+            tail: Some(Box::new(expr(ExprKind::Loop(Box::new(poll)), span))),
+        }
+    }
+
     fn owned_loop_finish(&self, ty: &Type, source: &str, span: &Span) -> Expr {
         let finish = expr(ExprKind::Break(None), span);
         let Some(close) = self.exhaust_owned(ty, source, span) else {
@@ -1207,6 +1429,14 @@ impl<'a> Bindings<'a> {
             },
             self.function_results,
         )
+    }
+}
+
+fn rename_reference(value: &mut Expr, names: &Names) {
+    if let ExprKind::Name(name) = &mut value.kind
+        && let Some(fresh) = names.get(name)
+    {
+        name.clone_from(fresh);
     }
 }
 

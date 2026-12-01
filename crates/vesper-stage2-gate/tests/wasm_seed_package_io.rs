@@ -1242,9 +1242,20 @@ pub gen fn items(value: u64) -> u64 {
     yield wrapping_u64(value);
 }
 
-gen fn bonus(value: u64) {
-    yield value;
-    yield 1;
+gen fn bonus[T: mod copy](sink value: T, sink another: T) {
+    let mut current: T = value;
+    yield current;
+    current = another;
+    yield current;
+}
+
+copy struct Point { x: u64, y: u64 }
+
+gen fn coordinates(sink point: Point) {
+    let mut current: Point = point;
+    yield current;
+    current.x = current.y;
+    yield current;
 }
 
 pub fn main() -> u64 {
@@ -1253,10 +1264,21 @@ pub fn main() -> u64 {
     for item in inout cursor {
         total = wrapping_add(total, item);
     }
-    let mut extra = bonus(2);
+    let mut extra = bonus(2u64, 1u64);
     for item in inout extra {
         total = wrapping_add(total, item);
     }
+    let mut flags = bonus(true, false);
+    match Stream::next(inout flags) {
+        Option::Some(true) => (),
+        _ => return 0,
+    };
+    let mut positions = coordinates(sink Point { x: 20, y: 22 });
+    let mut coordinate_sum: u64 = 0;
+    for point in inout positions {
+        coordinate_sum = wrapping_add(coordinate_sum, point.x);
+    }
+    if coordinate_sum != total { return 0; }
     match cursor.next() {
         Option::None => total,
         Option::Some(_) => 0,
@@ -1268,6 +1290,30 @@ pub fn main() -> u64 {
         assert_eq!(
             run(&component, &Ctx::default()).expect("run the Stage 2 generator"),
             PROBE_OK
+        );
+        let linear = "linear struct Ticket { value: u64 }
+            gen fn items[T: mod copy](sink value: T) -> T { yield value; }
+            pub fn main() -> u64 {
+                let mut cursor = items(sink Ticket { value: 42 });
+                match cursor.next() {
+                    Option::Some(ticket) => { let Ticket { value } = ticket; value },
+                    Option::None => 0,
+                }
+            }";
+        let stem = "generator-copy-bound";
+        let error = build(stem, &manifest(stem, &[], &[]), linear)
+            .expect_err("reject a linear item type in a copy-bounded generator");
+        assert!(error.contains("E0200"), "{error}");
+
+        let view = "copy struct View { text: Str }
+            gen fn items(sink view: View) -> u64 { yield view.text.len(); }
+            pub fn main() -> u64 { 0 }";
+        let stem = "generator-copy-record-with-view";
+        let error = build(stem, &manifest(stem, &[], &[]), view)
+            .expect_err("reject generator records that contain second-class views");
+        assert!(
+            error.contains("requires supported affine suspension points"),
+            "{error}"
         );
     });
 }
@@ -1282,14 +1328,16 @@ gen fn items(start: u64) {
         count = wrapping_add(count, 1);
         if count == 2 { continue; }
         if count == 5 { break; }
-        if count == 3 {
-            let total: u64 = {
-                total = wrapping_add(total, 2);
-                7
-            };
-            yield total;
-        } else {
-            yield count;
+        match count {
+            3 => {
+                let total: u64 = {
+                    total = wrapping_add(total, 2);
+                    7
+                };
+                if count == 3 { yield total; }
+            },
+            1 | 4 => { yield count; },
+            _ => { yield 100; },
         }
     }
     yield total;
@@ -1331,12 +1379,70 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_resumes_independent_inline_generators() {
+    const SOURCE: &str = r#"
+fn gen() -> u64 { 3 }
+
+pub fn main() -> u64 {
+    let mut total = gen();
+    let mut cursor = affine gen -> u64 {
+        let mut count: u64 = 19;
+        while count < 21 {
+            yield count;
+            count = wrapping_add(count, 1);
+        }
+    };
+    for item in inout cursor { total = wrapping_add(total, item); }
+    let mut flags = gen { yield true; yield false; };
+    if let Option::Some(true) = flags.next() {} else { return 0; }
+    if let Option::Some(false) = flags.next() {} else { return 0; }
+    if let Option::Some(_) = flags.next() { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    for item in gen -> u64 { yield 0; } { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("inline-generators", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 inline generators"),
+            PROBE_OK
+        );
+
+        let unsupported = [
+            (
+                "inline-generator-capture",
+                "pub fn main(value: u64) -> u64 {
+                    let _cursor = gen -> u64 { yield value; };
+                    0
+                }",
+            ),
+            (
+                "inline-generator-generic-scope",
+                "fn items[T: mod copy]() {
+                    let _cursor = gen -> T {};
+                }
+                pub fn main() -> u64 { 0 }",
+            ),
+        ];
+        for (stem, source) in unsupported {
+            let error = build(stem, &manifest(stem, &[], &[]), source)
+                .expect_err("reject inline generators that depend on enclosing scopes");
+            assert!(
+                error.contains("standalone inline generators require an independent body"),
+                "{error}"
+            );
+        }
+    });
+}
+
+#[test]
 fn stage2_drives_owned_streams_with_inherent_next() {
     const SOURCE: &str = r#"
-gen fn items(first: u64) -> u64 {
+gen fn items[T: mod copy](sink first: T, sink sentinel: T) -> T {
     yield first;
     yield first;
-    yield 50;
+    yield sentinel;
 }
 
 copy struct Cursor { current: u64 }
@@ -1359,7 +1465,7 @@ impl Pack {
 
 pub fn main() -> u64 {
     let mut total: u64 = 0;
-    for item in items(19) {
+    for item in items(19u64, 50u64) {
         if item == 50 { break; }
         total = wrapping_add(total, item);
         continue;

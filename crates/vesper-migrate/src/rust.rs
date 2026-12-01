@@ -391,8 +391,19 @@ fn load_dir(dir: &Path, limits: Limits) -> Result<Crate, MigrateError> {
         "crate".into(),
     )];
     while let Some((file, child_dir, _)) = queue.pop() {
-        files += 1;
-        if crate::exceeds_budget(files as u64, limits.files as u64) {
+        #[cfg(feature = "vesper-port")]
+        let files_exceeded = {
+            let mut c = [files as u64];
+            let res = crate::binding::migrate_bump_exceeds_budget(&mut c, limits.files as u64);
+            files = c[0] as usize;
+            res
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let files_exceeded = {
+            files += 1;
+            crate::exceeds_budget(files as u64, limits.files as u64)
+        };
+        if files_exceeded {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -1906,14 +1917,14 @@ impl Analyzer {
                             });
                         }
                         None => {
+                            #[cfg(feature = "vesper-port")]
+                            let null_id = crate::binding::migrate_ptr_null_note_id(!note.nullable);
+                            #[cfg(not(feature = "vesper-port"))]
+                            let null_id = if note.nullable { 0u8 } else { 1u8 };
                             assumptions.push(format!(
                                 "`{}` is a {} nocapture {} element (from annotation)",
                                 p.name,
-                                if note.nullable {
-                                    "nullable"
-                                } else {
-                                    "non-null"
-                                },
+                                if null_id == 0 { "nullable" } else { "non-null" },
                                 note.access.keyword()
                             ));
                             let param = SysParam::Pointer {
@@ -2376,8 +2387,19 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     };
     for m in &krate.modules {
         for item in &m.items {
-            count += 1;
-            if crate::exceeds_budget(count as u64, limits.items as u64) {
+            #[cfg(feature = "vesper-port")]
+            let items_exceeded = {
+                let mut c = [count as u64];
+                let res = crate::binding::migrate_bump_exceeds_budget(&mut c, limits.items as u64);
+                count = c[0] as usize;
+                res
+            };
+            #[cfg(not(feature = "vesper-port"))]
+            let items_exceeded = {
+                count += 1;
+                crate::exceeds_budget(count as u64, limits.items as u64)
+            };
+            if items_exceeded {
                 return Err(MigrateError::new(
                     ErrorKind::Limit,
                     None,

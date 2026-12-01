@@ -12,16 +12,18 @@
 //
 // Every export is named `<module>_<rust fn>`.
 use self::insn::{
-    AluOp, DecodeError, Encoded, Endian, Insn, JmpOp, RawInsn, decode, decode_all, encode,
-    slots_from_bytes, slots_to_bytes
+    AluOp, AtomicOp, DecodeError, Encoded, Endian, Insn, JmpOp, RawInsn, Size, atomic_fetches,
+    decode, decode_all, encode, insn_slots as insn_slots_impl, jmp_negate, jmp_swap, raw_class,
+    raw_from_bytes, raw_to_bytes, reg_is_valid, size_bytes, size_from_bytes, slots_from_bytes,
+    slots_to_bytes
 };
 use self::scalar::{
-    Scalar, Tnum, refine_jmp, scalar_add, scalar_alu, scalar_and, scalar_arsh, scalar_contains,
-    scalar_hull, scalar_includes, scalar_lsh, scalar_meet, scalar_mul, scalar_normalize, scalar_or,
-    scalar_rsh, scalar_sext, scalar_srange, scalar_sub, scalar_truncate, scalar_unknown_bits,
-    scalar_urange, scalar_xor, scalar_zext32, sext_imm, tnum_add, tnum_and, tnum_arsh,
-    tnum_contains, tnum_includes, tnum_intersect, tnum_lsh, tnum_or, tnum_range, tnum_rsh, tnum_sub,
-    tnum_truncate, tnum_xor
+    Scalar, Tnum, refine_jmp, scalar_add, scalar_alu, scalar_and, scalar_arsh, scalar_as_const,
+    scalar_contains, scalar_hull, scalar_includes, scalar_konst, scalar_lsh, scalar_meet,
+    scalar_mul, scalar_normalize, scalar_or, scalar_rsh, scalar_sext, scalar_srange, scalar_sub,
+    scalar_truncate, scalar_unknown_bits, scalar_urange, scalar_xor, scalar_zext32, sext_imm,
+    tnum_add, tnum_and, tnum_arsh, tnum_contains, tnum_includes, tnum_intersect, tnum_is_const,
+    tnum_lsh, tnum_or, tnum_range, tnum_rsh, tnum_sub, tnum_truncate, tnum_umax, tnum_umin, tnum_xor
 };
 use self::common::{sext_const};
 use self::concrete::{alu_concrete, cmp_concrete, endian};
@@ -32,18 +34,22 @@ use self::program::{
 };
 use self::btf::{
     c_identifier, encode_aggregate, encode_array, encode_datasec, encode_enum, encode_func_proto,
-    encode_header, encode_int, encode_var, func_info_bytes, parse_btf, subprog_starts, type_header
+    encode_func, encode_header, encode_int, encode_ptr, encode_var, func_info_bytes, parse_btf,
+    subprog_starts, type_header
 };
 use self::elf::{
     map_fields, maps_btf, needs_ext, parse_maps_btf, parse_section, program_section,
     section_name_index
 };
 use self::btf_ext::{build_ext, local_type_words, maps_from_btf, parse_ext};
-use self::interp::{Mach, clone_mach, map_has, map_key_spans, map_value, new_env, run_program};
+use self::interp::{
+    Mach, clone_mach, map_has, map_key_spans, map_value, new_env, ringbuf_next_record,
+    ringbuf_reader_check, run_program
+};
 use self::core::{
     access_string, combine, essential_name_len, field_value_word, filter_candidates,
     kind_compatible_tags, kind_flags, local_type_size, local_value, names_match_slices,
-    parse_array_index, patch_insn, target_value, values_over
+    parse_array_index, patch_insn, size_of, skip_mods, target_value, values_over
 };
 use self::callgraph::{check_stack};
 use self::verifier::{new_pools, Outcome, Pools, verify_program};
@@ -78,6 +84,46 @@ pub fn insn_slots_to_bytes(in slots: Slice[RawInsn]) -> ChunkSeq[u8] {
 
 pub fn insn_slots_from_bytes(in bytes: Slice[u8]) -> ChunkSeq[RawInsn] eff [Fail[DecodeError]] {
     slots_from_bytes(in bytes)
+}
+
+pub fn insn_raw_to_bytes(r: RawInsn, inout b: Slice[u8]) {
+    raw_to_bytes(r, inout b)
+}
+
+pub fn insn_raw_from_bytes(in b: Slice[u8]) -> RawInsn {
+    raw_from_bytes(in b)
+}
+
+pub fn insn_raw_class(r: RawInsn) -> u8 {
+    raw_class(r)
+}
+
+pub fn insn_jmp_negate(op: JmpOp) -> JmpOp {
+    jmp_negate(op)
+}
+
+pub fn insn_jmp_swap(op: JmpOp) -> JmpOp {
+    jmp_swap(op)
+}
+
+pub fn insn_size_bytes(s: Size) -> u32 {
+    size_bytes(s)
+}
+
+pub fn insn_size_from_bytes(n: u32) -> Option[Size] {
+    size_from_bytes(n)
+}
+
+pub fn insn_atomic_fetches(op: AtomicOp) -> bool {
+    atomic_fetches(op)
+}
+
+pub fn insn_reg_is_valid(n: u8) -> bool {
+    reg_is_valid(n)
+}
+
+pub fn insn_slots(i: Insn) -> usize {
+    insn_slots_impl(i)
 }
 
 // scalar.rs: Tnum
@@ -116,6 +162,26 @@ pub fn tnum_xor_of(a: Tnum, b: Tnum) -> Tnum {
 
 pub fn tnum_lsh_of(a: Tnum, s: u32) -> Tnum {
     tnum_lsh(a, s)
+}
+
+pub fn tnum_is_const_of(t: Tnum) -> bool {
+    tnum_is_const(t)
+}
+
+pub fn tnum_umin_of(t: Tnum) -> u64 {
+    tnum_umin(t)
+}
+
+pub fn tnum_umax_of(t: Tnum) -> u64 {
+    tnum_umax(t)
+}
+
+pub fn scalar_konst_of(v: u64) -> Scalar {
+    scalar_konst(v)
+}
+
+pub fn scalar_as_const_of(s: Scalar) -> Option[u64] {
+    scalar_as_const(s)
 }
 
 pub fn tnum_rsh_of(a: Tnum, s: u32) -> Tnum {
@@ -396,6 +462,16 @@ pub fn btf_parse(
     parse_btf(in btf, split, base_types, in base_strings)
 }
 
+pub fn btf_skip_mods(in tab: Slice[u64], in idx: Slice[u64], id: u64) -> u64 {
+    skip_mods(in tab, in idx, id)
+}
+
+pub fn btf_size_of(in tab: Slice[u64], in idx: Slice[u64], id: u64, inout out_size: u64) -> bool {
+    let (ok, sz) = size_of(in tab, in idx, id, 0);
+    out_size = sz;
+    ok
+}
+
 // core.rs
 
 pub fn core_local_value(
@@ -557,6 +633,19 @@ pub fn interp_map_key_spans(in m: Mach, map: u64) -> ChunkSeq[u64] {
     map_key_spans(in m, map)
 }
 
+pub fn interp_ringbuf_reader_check(data_len: u64, consumer: u64, producer: u64) -> u64 {
+    ringbuf_reader_check(data_len, consumer, producer)
+}
+
+pub fn interp_ringbuf_next_record(
+    in data: Slice[u8],
+    inout consumer: u64,
+    producer: u64,
+    inout status: u64
+) -> ChunkSeq[u8] {
+    ringbuf_next_record(in data, inout consumer, producer, inout status)
+}
+
 pub fn interp_run(
     in slots: Slice[RawInsn],
     in kf: Slice[u64],
@@ -711,6 +800,14 @@ pub fn btf_encode_array(elem: u64, index: u64, len: u64) -> ChunkSeq[u8] {
 
 pub fn btf_encode_var(name: u64, ty: u64, linkage: u64) -> ChunkSeq[u8] {
     encode_var(name, ty, linkage)
+}
+
+pub fn btf_encode_ptr(to: u64) -> ChunkSeq[u8] {
+    encode_ptr(to)
+}
+
+pub fn btf_encode_func(name: u64, proto: u64, linkage: u64) -> ChunkSeq[u8] {
+    encode_func(name, proto, linkage)
 }
 
 pub fn btf_ext_build_ext(

@@ -14,10 +14,10 @@
 //! returns `Corrupt`, never panics.
 use super::error::{corrupt, limit, StoreResult};
 #[cfg(test)]
-use crate::page::page_crc32c;
+use crate::page::{page_crc32c, HDR_FREE_SPACE, HDR_KIND, HDR_LEVEL, HDR_RIGHT_SIBLING};
 use crate::page::{
-    CRC_TABLES, HDR_CHECKSUM, HDR_FLAGS, HDR_FREE_SPACE, HDR_KIND, HDR_LEVEL, HDR_LSN, HDR_PAGE_ID,
-    HDR_RIGHT_SIBLING, HDR_SLOT_COUNT, HEADER_SIZE, PAGE_SIZE,
+    CRC_TABLES, HDR_CHECKSUM, HDR_FLAGS, HDR_LSN, HDR_PAGE_ID, HDR_SLOT_COUNT, HEADER_SIZE,
+    PAGE_SIZE,
 };
 use crate::{ColumnDef, ScalarType, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +52,7 @@ pub(crate) fn new_page() -> Box<Page> {
 pub(crate) fn rd16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
+#[cfg(test)]
 pub(crate) fn rd32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + size_of::<u32>()].try_into().expect("4"))
 }
@@ -62,17 +63,27 @@ pub(crate) fn rd64(b: &[u8], at: usize) -> u64 {
 pub(crate) fn wr16(b: &mut [u8], at: usize, v: u16) {
     b[at..at + size_of::<u16>()].copy_from_slice(&v.to_le_bytes());
 }
+#[cfg(test)]
 pub(crate) fn wr32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + size_of::<u32>()].copy_from_slice(&v.to_le_bytes());
 }
+#[cfg(test)]
 pub(crate) fn wr64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + size_of::<u64>()].copy_from_slice(&v.to_le_bytes());
 }
 
 pub(crate) fn page_lsn(b: &[u8]) -> u64 {
+    crate::port::binding::store_pages_lsn(b)
+}
+#[cfg(test)]
+pub(crate) fn page_lsn_reference(b: &[u8]) -> u64 {
     rd64(b, HDR_LSN)
 }
 pub(crate) fn set_page_lsn(b: &mut [u8], lsn: u64) {
+    crate::port::binding::store_pages_set_lsn(b, lsn);
+}
+#[cfg(test)]
+pub(crate) fn set_page_lsn_reference(b: &mut [u8], lsn: u64) {
     wr64(b, HDR_LSN, lsn);
 }
 #[cfg(test)]
@@ -80,19 +91,39 @@ pub(crate) fn page_id(b: &[u8]) -> u64 {
     rd64(b, HDR_PAGE_ID)
 }
 pub(crate) fn kind(b: &[u8]) -> u8 {
+    crate::port::binding::store_pages_kind(b) as u8
+}
+#[cfg(test)]
+pub(crate) fn kind_reference(b: &[u8]) -> u8 {
     b[HDR_KIND]
 }
 pub(crate) fn level(b: &[u8]) -> u8 {
+    crate::port::binding::store_pages_level(b) as u8
+}
+#[cfg(test)]
+pub(crate) fn level_reference(b: &[u8]) -> u8 {
     b[HDR_LEVEL]
 }
 /// Right sibling of a leaf (0: none). Internal nodes keep the field zero.
 pub(crate) fn sibling(b: &[u8]) -> u64 {
+    crate::port::binding::store_pages_sibling(b)
+}
+#[cfg(test)]
+pub(crate) fn sibling_reference(b: &[u8]) -> u64 {
     u64::from(rd32(b, HDR_RIGHT_SIBLING))
 }
 pub(crate) fn set_sibling(b: &mut [u8], id: u64) {
+    crate::port::binding::store_pages_set_sibling(b, id);
+}
+#[cfg(test)]
+pub(crate) fn set_sibling_reference(b: &mut [u8], id: u64) {
     wr32(b, HDR_RIGHT_SIBLING, id as u32);
 }
 pub(crate) fn count(b: &[u8]) -> usize {
+    crate::port::binding::page_slot_count(b) as usize
+}
+#[cfg(test)]
+pub(crate) fn count_reference(b: &[u8]) -> usize {
     rd16(b, HDR_SLOT_COUNT) as usize
 }
 #[cfg(test)]
@@ -100,6 +131,10 @@ fn set_count(b: &mut [u8], n: usize) {
     wr16(b, HDR_SLOT_COUNT, n as u16);
 }
 fn free_offset(b: &[u8]) -> usize {
+    crate::port::binding::store_pages_free_offset(b) as usize
+}
+#[cfg(test)]
+fn free_offset_reference(b: &[u8]) -> usize {
     rd16(b, HDR_FREE_SPACE) as usize
 }
 #[cfg(test)]
@@ -223,14 +258,59 @@ const META_BODY_AT: usize = META_LEN_AT + size_of::<u32>();
 const META_BODY_CAPACITY: usize = 256;
 
 // Column type tags of the meta page and of leaves.
+#[cfg(test)]
 const TAG_U64: u8 = 1;
+#[cfg(test)]
 const TAG_I64: u8 = 2;
+#[cfg(test)]
 const TAG_F64: u8 = 3;
+#[cfg(test)]
 const TAG_BOOL: u8 = 4;
+#[cfg(test)]
 const TAG_TEXT: u8 = 5;
+#[cfg(test)]
 const TAG_BYTES: u8 = 6;
 
+const SCALAR_U64: u64 = 0;
+const SCALAR_I64: u64 = 1;
+const SCALAR_F64: u64 = 2;
+const SCALAR_BOOL: u64 = 3;
+const SCALAR_TEXT: u64 = 4;
+const SCALAR_BYTES: u64 = 5;
+
+const TYPE_TAG_U64: u64 = 1;
+const TYPE_TAG_I64: u64 = 2;
+const TYPE_TAG_F64: u64 = 3;
+const TYPE_TAG_BOOL: u64 = 4;
+const TYPE_TAG_TEXT: u64 = 5;
+const TYPE_TAG_BYTES: u64 = 6;
+
 pub(crate) fn type_tag(t: ScalarType) -> u8 {
+    let code = match t {
+        ScalarType::U64 => SCALAR_U64,
+        ScalarType::I64 => SCALAR_I64,
+        ScalarType::F64 => SCALAR_F64,
+        ScalarType::Bool => SCALAR_BOOL,
+        ScalarType::Text => SCALAR_TEXT,
+        ScalarType::Bytes => SCALAR_BYTES,
+    };
+    crate::port::binding::store_pages_type_tag(code) as u8
+}
+pub(crate) fn tag_type(t: u8) -> Option<ScalarType> {
+    Some(
+        match crate::port::binding::store_pages_tag_type(u64::from(t)) {
+            TYPE_TAG_U64 => ScalarType::U64,
+            TYPE_TAG_I64 => ScalarType::I64,
+            TYPE_TAG_F64 => ScalarType::F64,
+            TYPE_TAG_BOOL => ScalarType::Bool,
+            TYPE_TAG_TEXT => ScalarType::Text,
+            TYPE_TAG_BYTES => ScalarType::Bytes,
+            _ => return None,
+        },
+    )
+}
+#[cfg(test)]
+pub(crate) fn type_tag_reference(t: ScalarType) -> u8 {
     match t {
         ScalarType::U64 => TAG_U64,
         ScalarType::I64 => TAG_I64,
@@ -240,7 +320,8 @@ pub(crate) fn type_tag(t: ScalarType) -> u8 {
         ScalarType::Bytes => TAG_BYTES,
     }
 }
-pub(crate) fn tag_type(t: u8) -> Option<ScalarType> {
+#[cfg(test)]
+pub(crate) fn tag_type_reference(t: u8) -> Option<ScalarType> {
     Some(match t {
         TAG_U64 => ScalarType::U64,
         TAG_I64 => ScalarType::I64,
@@ -4170,6 +4251,158 @@ mod internal_differential {
         ratios.sort_by(f64::total_cmp);
         println!(
             "store_pages::check_disk port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_type_tag_and_tag_type_match_reference() {
+        for &s in &[
+            ScalarType::U64,
+            ScalarType::I64,
+            ScalarType::F64,
+            ScalarType::Bool,
+            ScalarType::Text,
+            ScalarType::Bytes,
+        ] {
+            assert_eq!(type_tag(s), type_tag_reference(s));
+        }
+        for t in 0u8..=10u8 {
+            assert_eq!(tag_type(t), tag_type_reference(t));
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_type_tag() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(type_tag(black_box(ScalarType::Text)));
+        };
+        let rust = || {
+            let _ = black_box(type_tag_reference(black_box(ScalarType::Text)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::type_tag port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_tag_type() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(tag_type(black_box(TAG_TEXT)));
+        };
+        let rust = || {
+            let _ = black_box(tag_type_reference(black_box(TAG_TEXT)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::tag_type port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_header_accessors_match_reference() {
+        let mut p1 = new_page();
+        let mut p2 = new_page();
+        format(&mut *p1, 42, KIND_LEAF, 2);
+        *p2 = *p1;
+        set_page_lsn(&mut *p1, 987654321);
+        set_page_lsn_reference(&mut *p2, 987654321);
+        set_sibling(&mut *p1, 123);
+        set_sibling_reference(&mut *p2, 123);
+        assert_eq!(*p1, *p2);
+        assert_eq!(page_lsn(&*p1), page_lsn_reference(&*p1));
+        assert_eq!(kind(&*p1), kind_reference(&*p1));
+        assert_eq!(level(&*p1), level_reference(&*p1));
+        assert_eq!(sibling(&*p1), sibling_reference(&*p1));
+        assert_eq!(count(&*p1), count_reference(&*p1));
+        assert_eq!(free_offset(&*p1), free_offset_reference(&*p1));
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_header_accessors() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 11;
+        let mut p = new_page();
+        format(&mut *p, 42, KIND_LEAF, 2);
+        set_page_lsn(&mut *p, 987654321);
+        set_sibling(&mut *p, 123);
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box((
+                page_lsn(black_box(&*p)),
+                kind(black_box(&*p)),
+                sibling(black_box(&*p)),
+                free_offset(black_box(&*p)),
+            ));
+        };
+        let rust = || {
+            let _ = black_box((
+                page_lsn_reference(black_box(&*p)),
+                kind_reference(black_box(&*p)),
+                sibling_reference(black_box(&*p)),
+                free_offset_reference(black_box(&*p)),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!(
+            "store_pages::hdr_accessors port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

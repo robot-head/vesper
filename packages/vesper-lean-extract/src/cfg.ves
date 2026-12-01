@@ -185,9 +185,20 @@ impl Fun {
         }
     }
 
-    // Block `k` of the function.
+    // Block `k` of the function. A local exit returns the same result and
+    // updated inout parameters as a tail return.
     pub fn block(in self, in program: Program, k: u64) -> BlockRow {
-        program.block(add(self.row.b0, k))
+        let mut block = program.block(add(self.row.b0, k));
+        if block.term == Term::Unreachable && block.ic != 0 {
+            let last = program.inst(add(block.i0, block.ic -% 1));
+            if last.op == Op::Exit && program.op(inc(last.a)) == w(self.row.name) {
+                block.ic = block.ic -% 1;
+                block.term = Term::Return;
+                block.ta = last.a;
+                block.tn = 1;
+            }
+        }
+        block
     }
 }
 
@@ -427,6 +438,41 @@ pub fn takes(
 }
 
 // ----- liveness -----------------------------------------------------------------
+
+// A jump leaves an untargeted block so the lowerer can continue emitting.
+// Its placeholder values are never evaluated and need no Lean definition.
+pub fn reachable_blocks(in program: Program, in func: Fun) -> ChunkSeq[bool] {
+    let mut reached = ChunkSeq::new[bool]();
+    reached.resize(func.row.bc, false);
+    let mut pending = ChunkSeq::new[u64]();
+    pending.push(0);
+    loop {
+        let index = match pending.pop() {
+            Option::Some(index) => index,
+            Option::None => break,
+        };
+        if reached.try_get(index).unwrap_or(true) {
+            continue;
+        }
+        let _ = reached.try_set(index, true);
+        let block = func.block(in program, index);
+        if block.term == Term::Jump {
+            pending.push(program.op(block.ta));
+        } else if block.term == Term::Branch {
+            pending.push(program.op(inc(block.ta)));
+            pending.push(program.op(add(block.ta, 2)));
+        } else if block.term == Term::Match {
+            let count = program.op(inc(block.ta));
+            let mut at = add(block.ta, 2);
+            for _arm in 0..count {
+                at = pattern_end(in program, at);
+                pending.push(program.op(at));
+                at = inc(at);
+            }
+        }
+    }
+    reached
+}
 
 // `arm_bindings`: per block, the index of the pattern of its first
 // instruction when the block is a match arm and that instruction is a

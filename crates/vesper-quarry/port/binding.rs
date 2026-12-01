@@ -805,7 +805,9 @@ unsafe extern "C" {
     fn vesper_quarry_page_free_bytes(b: *mut u64) -> i64;
     fn vesper_quarry_page_insert(b: *mut u64, record: *mut u64) -> i64;
     fn vesper_quarry_page_new_slotted(b: *mut u64, page_id: i64, right_sibling: i64, table: *mut u64) -> i64;
+    fn vesper_quarry_page_read_range(b: *mut u64, slot: i64, out: *mut u64) -> i64;
     fn vesper_quarry_page_set_lsn(b: *mut u64, lsn: i64, table: *mut u64) -> i64;
+    fn vesper_quarry_page_slot_count(b: *mut u64) -> i64;
     fn vesper_quarry_page_slot_range(b: *mut u64, slot: i64, out: *mut u64) -> i64;
     fn vesper_quarry_page_structure_route(b: *mut u64, id: i64, dst: *mut u64) -> i64;
     fn vesper_quarry_page_update(b: *mut u64, slot: i64, record: *mut u64, scratch: *mut u64) -> i64;
@@ -816,7 +818,9 @@ unsafe extern "C" {
     fn vesper_quarry_set_rows(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_sl_check_append_group(payload_lens: *mut u64, region_used: i64, region_bytes: i64, next_lsn: i64) -> i64;
     fn vesper_quarry_sl_header_slot_offset(hseq: i64) -> i64;
+    fn vesper_quarry_sl_record_has_page(tag: i64) -> i64;
     fn vesper_quarry_sl_region_offset(region: i64, region_bytes: i64) -> i64;
+    fn vesper_quarry_sl_region_used(cur_end: i64, buf_len: i64) -> i64;
     fn vesper_quarry_store_limits_validate(pool_frames: i64, max_pages: i64, log_region_bytes: i64, max_active_txns: i64, max_txn_writes: i64, max_group_pages: i64, checkpoint_step_pages: i64, btree_fanout: i64, leaf_max_versions: i64) -> i64;
     fn vesper_quarry_store_log_header_decode(h: *mut u64, out_fields: *mut u64) -> i64;
     fn vesper_quarry_store_log_header_encode(fields: *mut u64, out: *mut u64) -> i64;
@@ -825,7 +829,16 @@ unsafe extern "C" {
     fn vesper_quarry_store_log_record_encode(meta: *mut u64, ranges_meta: *mut u64, data: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_store_pages_check_disk_route(b: *mut u64, id: i64, table: *mut u64, dst: *mut u64) -> i64;
     fn vesper_quarry_store_pages_format(b: *mut u64, id: i64, kind: i64, level: i64) -> i64;
+    fn vesper_quarry_store_pages_free_offset(b: *mut u64) -> i64;
+    fn vesper_quarry_store_pages_kind(b: *mut u64) -> i64;
+    fn vesper_quarry_store_pages_level(b: *mut u64) -> i64;
+    fn vesper_quarry_store_pages_lsn(b: *mut u64) -> i64;
     fn vesper_quarry_store_pages_seal(b: *mut u64, table: *mut u64) -> i64;
+    fn vesper_quarry_store_pages_set_lsn(b: *mut u64, lsn: i64) -> i64;
+    fn vesper_quarry_store_pages_set_sibling(b: *mut u64, id: i64) -> i64;
+    fn vesper_quarry_store_pages_sibling(b: *mut u64) -> i64;
+    fn vesper_quarry_store_pages_tag_type(tag: i64) -> i64;
+    fn vesper_quarry_store_pages_type_tag(scalar_type: i64) -> i64;
     fn vesper_quarry_vaggregate_rows(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_vexecute(result: *mut u64, prog: *mut u64, text: *mut u64, extra: *mut u64) -> i64;
     fn vesper_quarry_wal_check_reserve(used: i64, reserved: i64, need: i64, reserve: i64, max_bytes: i64) -> i64;
@@ -835,7 +848,12 @@ unsafe extern "C" {
     fn vesper_quarry_wal_encode_header(seq: i64, base_lsn: i64, table: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_wal_frame_header(seq: i64, lsn: i64, payload: *mut u64, table: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_wal_prepare_append(seq: i64, next_lsn: i64, payload: *mut u64, table: *mut u64, hdr: *mut u64) -> i64;
+    fn vesper_quarry_wal_record_has_page(tag: i64) -> i64;
+    fn vesper_quarry_wal_record_has_txn(tag: i64) -> i64;
+    fn vesper_quarry_wal_release(reserved: i64, bytes: i64) -> i64;
+    fn vesper_quarry_wal_resume_next_lsn(base_lsn: i64, record_count: i64) -> i64;
     fn vesper_quarry_wal_scan_frames(file: *mut u64, start: i64, seq: i64, expected: i64, table: *mut u64, out: *mut u64) -> i64;
+    fn vesper_quarry_wal_used(end_offset: i64, buf_len: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `quarry`.
@@ -1259,6 +1277,15 @@ pub fn page_new_slotted(b: &mut [u8], page_id: u64, right_sibling: u64, table: &
     { let _ = raw; }
 }
 
+/// Calls `page_read_range` of the Vesper library `quarry` (`vesper_quarry_page_read_range`).
+pub fn page_read_range(b: &[u8], slot: u64, out: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_page_read_range` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_page_read_range(view_b, slot as i64, view_out) }));
+    raw as u64
+}
+
 /// Calls `page_set_lsn` of the Vesper library `quarry` (`vesper_quarry_page_set_lsn`).
 pub fn page_set_lsn(b: &mut [u8], lsn: u64, table: &[u32]) -> () {
     // SAFETY: `vesper_quarry_page_set_lsn` has exactly this signature in the export ABI; every
@@ -1266,6 +1293,15 @@ pub fn page_set_lsn(b: &mut [u8], lsn: u64, table: &[u32]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(table, |view_table| unsafe { vesper_quarry_page_set_lsn(view_b, lsn as i64, view_table) }));
     { let _ = raw; }
+}
+
+/// Calls `page_slot_count` of the Vesper library `quarry` (`vesper_quarry_page_slot_count`).
+pub fn page_slot_count(b: &[u8]) -> u64 {
+    // SAFETY: `vesper_quarry_page_slot_count` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_quarry_page_slot_count(view_b) });
+    raw as u64
 }
 
 /// Calls `page_slot_range` of the Vesper library `quarry` (`vesper_quarry_page_slot_range`).
@@ -1360,12 +1396,30 @@ pub fn sl_header_slot_offset(hseq: u64) -> u64 {
     raw as u64
 }
 
+/// Calls `sl_record_has_page` of the Vesper library `quarry` (`vesper_quarry_sl_record_has_page`).
+pub fn sl_record_has_page(tag: u64) -> bool {
+    // SAFETY: `vesper_quarry_sl_record_has_page` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_sl_record_has_page(tag as i64) };
+    raw != 0
+}
+
 /// Calls `sl_region_offset` of the Vesper library `quarry` (`vesper_quarry_sl_region_offset`).
 pub fn sl_region_offset(region: u64, region_bytes: u64) -> u64 {
     // SAFETY: `vesper_quarry_sl_region_offset` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_quarry_sl_region_offset(region as i64, region_bytes as i64) };
+    raw as u64
+}
+
+/// Calls `sl_region_used` of the Vesper library `quarry` (`vesper_quarry_sl_region_used`).
+pub fn sl_region_used(cur_end: u64, buf_len: u64) -> u64 {
+    // SAFETY: `vesper_quarry_sl_region_used` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_sl_region_used(cur_end as i64, buf_len as i64) };
     raw as u64
 }
 
@@ -1441,6 +1495,42 @@ pub fn store_pages_format(b: &mut [u8], id: u64, kind: u64, level: u64) -> () {
     { let _ = raw; }
 }
 
+/// Calls `store_pages_free_offset` of the Vesper library `quarry` (`vesper_quarry_store_pages_free_offset`).
+pub fn store_pages_free_offset(b: &[u8]) -> u64 {
+    // SAFETY: `vesper_quarry_store_pages_free_offset` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_quarry_store_pages_free_offset(view_b) });
+    raw as u64
+}
+
+/// Calls `store_pages_kind` of the Vesper library `quarry` (`vesper_quarry_store_pages_kind`).
+pub fn store_pages_kind(b: &[u8]) -> u64 {
+    // SAFETY: `vesper_quarry_store_pages_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_quarry_store_pages_kind(view_b) });
+    raw as u64
+}
+
+/// Calls `store_pages_level` of the Vesper library `quarry` (`vesper_quarry_store_pages_level`).
+pub fn store_pages_level(b: &[u8]) -> u64 {
+    // SAFETY: `vesper_quarry_store_pages_level` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_quarry_store_pages_level(view_b) });
+    raw as u64
+}
+
+/// Calls `store_pages_lsn` of the Vesper library `quarry` (`vesper_quarry_store_pages_lsn`).
+pub fn store_pages_lsn(b: &[u8]) -> u64 {
+    // SAFETY: `vesper_quarry_store_pages_lsn` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_quarry_store_pages_lsn(view_b) });
+    raw as u64
+}
+
 /// Calls `store_pages_seal` of the Vesper library `quarry` (`vesper_quarry_store_pages_seal`).
 pub fn store_pages_seal(b: &mut [u8], table: &[u32]) -> () {
     // SAFETY: `vesper_quarry_store_pages_seal` has exactly this signature in the export ABI; every
@@ -1448,6 +1538,51 @@ pub fn store_pages_seal(b: &mut [u8], table: &[u32]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(table, |view_table| unsafe { vesper_quarry_store_pages_seal(view_b, view_table) }));
     { let _ = raw; }
+}
+
+/// Calls `store_pages_set_lsn` of the Vesper library `quarry` (`vesper_quarry_store_pages_set_lsn`).
+pub fn store_pages_set_lsn(b: &mut [u8], lsn: u64) -> () {
+    // SAFETY: `vesper_quarry_store_pages_set_lsn` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(b, |view_b| unsafe { vesper_quarry_store_pages_set_lsn(view_b, lsn as i64) });
+    { let _ = raw; }
+}
+
+/// Calls `store_pages_set_sibling` of the Vesper library `quarry` (`vesper_quarry_store_pages_set_sibling`).
+pub fn store_pages_set_sibling(b: &mut [u8], id: u64) -> () {
+    // SAFETY: `vesper_quarry_store_pages_set_sibling` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(b, |view_b| unsafe { vesper_quarry_store_pages_set_sibling(view_b, id as i64) });
+    { let _ = raw; }
+}
+
+/// Calls `store_pages_sibling` of the Vesper library `quarry` (`vesper_quarry_store_pages_sibling`).
+pub fn store_pages_sibling(b: &[u8]) -> u64 {
+    // SAFETY: `vesper_quarry_store_pages_sibling` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_quarry_store_pages_sibling(view_b) });
+    raw as u64
+}
+
+/// Calls `store_pages_tag_type` of the Vesper library `quarry` (`vesper_quarry_store_pages_tag_type`).
+pub fn store_pages_tag_type(tag: u64) -> u64 {
+    // SAFETY: `vesper_quarry_store_pages_tag_type` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_store_pages_tag_type(tag as i64) };
+    raw as u64
+}
+
+/// Calls `store_pages_type_tag` of the Vesper library `quarry` (`vesper_quarry_store_pages_type_tag`).
+pub fn store_pages_type_tag(scalar_type: u64) -> u64 {
+    // SAFETY: `vesper_quarry_store_pages_type_tag` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_store_pages_type_tag(scalar_type as i64) };
+    raw as u64
 }
 
 /// Calls `vaggregate_rows` of the Vesper library `quarry` (`vesper_quarry_vaggregate_rows`).
@@ -1533,11 +1668,56 @@ pub fn wal_prepare_append(seq: u64, next_lsn: u64, payload: &[u8], table: &[u32]
     raw as u64
 }
 
+/// Calls `wal_record_has_page` of the Vesper library `quarry` (`vesper_quarry_wal_record_has_page`).
+pub fn wal_record_has_page(tag: u64) -> bool {
+    // SAFETY: `vesper_quarry_wal_record_has_page` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_wal_record_has_page(tag as i64) };
+    raw != 0
+}
+
+/// Calls `wal_record_has_txn` of the Vesper library `quarry` (`vesper_quarry_wal_record_has_txn`).
+pub fn wal_record_has_txn(tag: u64) -> bool {
+    // SAFETY: `vesper_quarry_wal_record_has_txn` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_wal_record_has_txn(tag as i64) };
+    raw != 0
+}
+
+/// Calls `wal_release` of the Vesper library `quarry` (`vesper_quarry_wal_release`).
+pub fn wal_release(reserved: u64, bytes: u64) -> u64 {
+    // SAFETY: `vesper_quarry_wal_release` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_wal_release(reserved as i64, bytes as i64) };
+    raw as u64
+}
+
+/// Calls `wal_resume_next_lsn` of the Vesper library `quarry` (`vesper_quarry_wal_resume_next_lsn`).
+pub fn wal_resume_next_lsn(base_lsn: u64, record_count: u64) -> u64 {
+    // SAFETY: `vesper_quarry_wal_resume_next_lsn` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_wal_resume_next_lsn(base_lsn as i64, record_count as i64) };
+    raw as u64
+}
+
 /// Calls `wal_scan_frames` of the Vesper library `quarry` (`vesper_quarry_wal_scan_frames`).
 pub fn wal_scan_frames(file: &[u8], start: u64, seq: u64, expected: u64, table: &[u32], out: &mut [u64]) -> u64 {
     // SAFETY: `vesper_quarry_wal_scan_frames` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(file, |view_file| vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_wal_scan_frames(view_file, start as i64, seq as i64, expected as i64, view_table, view_out) })));
+    raw as u64
+}
+
+/// Calls `wal_used` of the Vesper library `quarry` (`vesper_quarry_wal_used`).
+pub fn wal_used(end_offset: u64, buf_len: u64) -> u64 {
+    // SAFETY: `vesper_quarry_wal_used` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_wal_used(end_offset as i64, buf_len as i64) };
     raw as u64
 }
