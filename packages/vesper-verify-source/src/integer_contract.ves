@@ -17,7 +17,9 @@ use @vesper/coma::receipt_stream::{Receipts, disabled};
 use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_INPUT_LIMBS};
 use @vesper/sundance::difference::{Edge, copy_edge};
 use @vesper/sundance::product_difference::{Product, Status, intern};
-use self::sequence_reads::{Endpoint, observe, at_most, less, element_bounds, decide};
+use self::sequence_reads::{
+    Endpoint, observe, at_most, less, element_bounds, decide, prove_mixed_reads
+};
 use self::linear_integer::{Row, Constraint, Conjunction, copy_row, contradiction};
 use self::word_option::{OPTION, SOME, NONE};
 use @vesper-std/verify::{
@@ -1057,6 +1059,12 @@ fn order_call(
     });
     true
 }
+fn negated_edge(in edge: Edge) -> Edge {
+    // For integers, the negation of x-y <= b is y-x <= -1-b.
+    let opposite = subtract(in from_i64(-1), in edge.bound);
+    Edge { lhs: edge.rhs, rhs: edge.lhs, bound: opposite }
+}
+
 fn obligation(
     in p: Parser,
     in products: ChunkSeq[Product],
@@ -1065,9 +1073,7 @@ fn obligation(
     budget: u64
 ) -> u64 {
     let count = required.len();
-    // For integers, the negation of x-y <= b is y-x <= -1-b.
-    let opposite = subtract(in from_i64(-1), in e.bound);
-    required.push(Edge { lhs: e.rhs, rhs: e.lhs, bound: opposite });
+    required.push(negated_edge(in e));
     let status = match decide(
         p.integer_origin,
         in products,
@@ -1084,6 +1090,40 @@ fn obligation(
     required.truncate(count);
     status
 }
+
+fn difference_obligation_with_receipts(
+    in p: Parser,
+    in products: ChunkSeq[Product],
+    inout required: ChunkSeq[Edge],
+    in edge: Edge,
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    if receipts.enabled
+        && products.len() == 0
+        && edge.lhs > p.integer_origin
+        && edge.rhs > p.integer_origin
+    {
+        let count = required.len();
+        required.push(negated_edge(in edge));
+        let proved = prove_mixed_reads(
+            p.integer_origin,
+            in p.observed_reads,
+            in p.sequence_aliases,
+            in required,
+            in vc,
+            budget,
+            inout receipts
+        );
+        required.truncate(count);
+        if proved {
+            return VERIFIED;
+        }
+    }
+    obligation(in p, in products, inout required, in edge, budget)
+}
+
 fn scoped_assertions(
     inout p: Parser,
     in src: Slice[u8],
@@ -1919,7 +1959,15 @@ fn check_body(
         }
         let status = match g.claim {
             Constraint::IntegerDifference(edge) => if linear_required.len() == 0 {
-                obligation(in p, in products, inout required, in edge, budget)
+                difference_obligation_with_receipts(
+                    in p,
+                    in products,
+                    inout required,
+                    in edge,
+                    in src[g.start..g.end],
+                    budget,
+                    inout receipts
+                )
             } else {
                 let claim = Option::Some(Constraint::IntegerDifference(copy_edge(in edge)));
                 contradiction(
