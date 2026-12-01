@@ -320,6 +320,20 @@ const PROGRAMS: &[(&str, &str)] = &[
          fn main() -> Option[(u64, u64, u64, u64)] { if Isa::supported[Baseline128]() { Some(kernel()) } else { None } }",
     ),
     (
+        // Products far below half the least subnormal round to zero, not to it.
+        "vector_underflow",
+        "fn main() -> Option[(u64, u64, u64)] { \
+         if Isa::supported[Baseline128]() { \
+         let t = from_bits_f64(3); \
+         let r = Vec::mul_add(Vec::splat[f64, 2](t), Vec::splat[f64, 2](t), Vec::splat[f64, 2](0.0)); \
+         let h = from_bits_f64(4503599627370496); \
+         let r2 = Vec::mul_add(Vec::splat[f64, 2](h), Vec::splat[f64, 2](h), Vec::splat[f64, 2](h)); \
+         let u = from_bits_f32(3u32); \
+         let r3 = Vec::mul_add(Vec::splat[f32, 4](u), Vec::splat[f32, 4](u), Vec::splat[f32, 4](0.0f32)); \
+         Some((to_bits_f64(Vec::extract(r, 0)), to_bits_f64(Vec::extract(r2, 1)), widen_u64(to_bits_f32(Vec::extract(r3, 2))))) } \
+         else { None } }",
+    ),
+    (
         // The bounds- and alignment-checked atomic loads and stores of a byte
         // sequence, on one element and on little-endian 32- and 64-bit words.
         "byte_atomics",

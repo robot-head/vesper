@@ -678,16 +678,77 @@ fn dyn_call_row(
     row
 }
 
+// The intrinsic codes of a vector site (vector.ves's `VI_*`).
+const VI_SPLAT: u64 = 1;
+const VI_FROM: u64 = 2;
+const VI_BINARY: u64 = 3;
+const VI_NOT: u64 = 4;
+const VI_UNARY: u64 = 5;
+const VI_MUL_ADD: u64 = 6;
+const VI_CONVERT: u64 = 7;
+const VI_SHIFT: u64 = 8;
+const VI_COMPARE: u64 = 9;
+const VI_SELECT: u64 = 10;
+const VI_MASK_BINARY: u64 = 11;
+const VI_MASK_NOT: u64 = 12;
+const VI_MASK_COUNT: u64 = 13;
+const VI_MASK_BITMASK: u64 = 14;
+const VI_MASK_ANY: u64 = 15;
+const VI_MASK_ALL: u64 = 16;
+const VI_REDUCE: u64 = 17;
+const VI_EXTRACT: u64 = 18;
+const VI_REPLACE: u64 = 19;
+const VI_SHUFFLE: u64 = 20;
+const VI_LOAD_MASKED: u64 = 21;
+const VI_IN_BOUNDS: u64 = 22;
+const VI_ACTIVE: u64 = 23;
+const VI_ISA_SUPPORTED: u64 = 24;
+// The operation codes within an intrinsic (vector.ves's sub-operation codes).
+const VB_ADD: u64 = 0;
+const VB_SUB: u64 = 1;
+const VB_MUL: u64 = 2;
+const VB_DIV: u64 = 3;
+const VB_MIN: u64 = 4;
+const VB_MAX: u64 = 5;
+const VB_AND: u64 = 6;
+const VB_OR: u64 = 7;
+const VB_XOR: u64 = 8;
+const VB_SATURATING_ADD: u64 = 9;
+const VB_SATURATING_SUB: u64 = 10;
+const VU_SQRT: u64 = 0;
+const VU_ABS: u64 = 1;
+const VU_NEG: u64 = 2;
+const VC_TO_BITS: u64 = 0;
+const VC_FROM_BITS: u64 = 1;
+const VC_WIDEN: u64 = 2;
+const VC_NARROW: u64 = 3;
+const VS_SHL: u64 = 0;
+const VS_SHR: u64 = 1;
+const VM_EQ: u64 = 0;
+const VM_NE: u64 = 1;
+const VM_LT: u64 = 2;
+const VM_LE: u64 = 3;
+const VM_GT: u64 = 4;
+const VM_GE: u64 = 5;
+const VK_AND: u64 = 0;
+const VK_OR: u64 = 1;
+const VK_XOR: u64 = 2;
+const VE_U8: u64 = 0;
+const VE_U32: u64 = 1;
+const VE_U64: u64 = 2;
+const VE_I64: u64 = 3;
+const VE_F32: u64 = 4;
+const VE_F64: u64 = 5;
 // The lane type words of a vector site (machine.ves's `VE_*`).
 fn vector_elem_word(elem: vesper::vector::Elem) -> u64 {
     use vesper::vector::Elem;
     match elem {
-        Elem::U8 => 0,
-        Elem::U32 => 1,
-        Elem::U64 => 2,
-        Elem::I64 => 3,
-        Elem::F32 => 4,
-        Elem::F64 => 5,
+        Elem::U8 => VE_U8,
+        Elem::U32 => VE_U32,
+        Elem::U64 => VE_U64,
+        Elem::I64 => VE_I64,
+        Elem::F32 => VE_F32,
+        Elem::F64 => VE_F64,
     }
 }
 
@@ -703,7 +764,7 @@ fn vector_site(op: &vesper::vector::VectorOp) -> Option<Vec<u64>> {
     let (intrinsic, shape, constants) = match op {
         VectorOp::IsaSupported(p) => {
             return Some(vec![
-                24,
+                VI_ISA_SUPPORTED,
                 u64::from(vesper::vector::host_enabled(*p)),
                 0,
                 0,
@@ -719,79 +780,79 @@ fn vector_site(op: &vesper::vector::VectorOp) -> Option<Vec<u64>> {
         } => (*intrinsic, *shape, constants),
     };
     let bin = |o: BinOp| match o {
-        BinOp::Add => 0,
-        BinOp::Sub => 1,
-        BinOp::Mul => 2,
-        BinOp::Div => 3,
-        BinOp::Min => 4,
-        BinOp::Max => 5,
-        BinOp::And => 6,
-        BinOp::Or => 7,
-        BinOp::Xor => 8,
-        BinOp::SaturatingAdd => 9,
-        BinOp::SaturatingSub => 10,
+        BinOp::Add => VB_ADD,
+        BinOp::Sub => VB_SUB,
+        BinOp::Mul => VB_MUL,
+        BinOp::Div => VB_DIV,
+        BinOp::Min => VB_MIN,
+        BinOp::Max => VB_MAX,
+        BinOp::And => VB_AND,
+        BinOp::Or => VB_OR,
+        BinOp::Xor => VB_XOR,
+        BinOp::SaturatingAdd => VB_SATURATING_ADD,
+        BinOp::SaturatingSub => VB_SATURATING_SUB,
     };
     let mut target = shape;
     let (code, sub) = match intrinsic {
-        I::Splat => (1, 0),
-        I::From => (2, 0),
-        I::Binary(o) => (3, bin(o)),
-        I::Not => (4, 0),
+        I::Splat => (VI_SPLAT, 0),
+        I::From => (VI_FROM, 0),
+        I::Binary(o) => (VI_BINARY, bin(o)),
+        I::Not => (VI_NOT, 0),
         I::Unary(o) => (
-            5,
+            VI_UNARY,
             match o {
-                UnaryOp::Sqrt => 0,
-                UnaryOp::Abs => 1,
-                UnaryOp::Neg => 2,
+                UnaryOp::Sqrt => VU_SQRT,
+                UnaryOp::Abs => VU_ABS,
+                UnaryOp::Neg => VU_NEG,
             },
         ),
-        I::MulAdd => (6, 0),
+        I::MulAdd => (VI_MUL_ADD, 0),
         I::Convert(c) => {
             target = c.result(shape)?;
             (
-                7,
+                VI_CONVERT,
                 match c {
-                    Conv::ToBits => 0,
-                    Conv::FromBits => 1,
-                    Conv::Widen => 2,
-                    Conv::Narrow => 3,
+                    Conv::ToBits => VC_TO_BITS,
+                    Conv::FromBits => VC_FROM_BITS,
+                    Conv::Widen => VC_WIDEN,
+                    Conv::Narrow => VC_NARROW,
                 },
             )
         }
         I::Shift(o) => (
-            8,
+            VI_SHIFT,
             match o {
-                ShiftOp::Shl => 0,
-                ShiftOp::Shr => 1,
+                ShiftOp::Shl => VS_SHL,
+                ShiftOp::Shr => VS_SHR,
             },
         ),
         I::Compare(o) => (
-            9,
+            VI_COMPARE,
             match o {
-                CmpOp::Eq => 0,
-                CmpOp::Ne => 1,
-                CmpOp::Lt => 2,
-                CmpOp::Le => 3,
-                CmpOp::Gt => 4,
-                CmpOp::Ge => 5,
+                CmpOp::Eq => VM_EQ,
+                CmpOp::Ne => VM_NE,
+                CmpOp::Lt => VM_LT,
+                CmpOp::Le => VM_LE,
+                CmpOp::Gt => VM_GT,
+                CmpOp::Ge => VM_GE,
             },
         ),
-        I::Select => (10, 0),
+        I::Select => (VI_SELECT, 0),
         I::MaskBinary(o) => (
-            11,
+            VI_MASK_BINARY,
             match o {
-                MaskOp::And => 0,
-                MaskOp::Or => 1,
-                MaskOp::Xor => 2,
+                MaskOp::And => VK_AND,
+                MaskOp::Or => VK_OR,
+                MaskOp::Xor => VK_XOR,
             },
         ),
-        I::MaskNot => (12, 0),
-        I::MaskCount => (13, 0),
-        I::MaskBitmask => (14, 0),
-        I::MaskAny => (15, 0),
-        I::MaskAll => (16, 0),
+        I::MaskNot => (VI_MASK_NOT, 0),
+        I::MaskCount => (VI_MASK_COUNT, 0),
+        I::MaskBitmask => (VI_MASK_BITMASK, 0),
+        I::MaskAny => (VI_MASK_ANY, 0),
+        I::MaskAll => (VI_MASK_ALL, 0),
         I::Reduce(o) => (
-            17,
+            VI_REDUCE,
             bin(match o {
                 ReduceOp::Add => BinOp::Add,
                 ReduceOp::Xor => BinOp::Xor,
@@ -801,12 +862,12 @@ fn vector_site(op: &vesper::vector::VectorOp) -> Option<Vec<u64>> {
                 ReduceOp::Max => BinOp::Max,
             }),
         ),
-        I::Extract => (18, 0),
-        I::Replace => (19, 0),
-        I::Shuffle => (20, 0),
-        I::LoadMasked => (21, 0),
-        I::InBounds => (22, 0),
-        I::Active => (23, 0),
+        I::Extract => (VI_EXTRACT, 0),
+        I::Replace => (VI_REPLACE, 0),
+        I::Shuffle => (VI_SHUFFLE, 0),
+        I::LoadMasked => (VI_LOAD_MASKED, 0),
+        I::InBounds => (VI_IN_BOUNDS, 0),
+        I::Active => (VI_ACTIVE, 0),
         I::Load | I::Store | I::StoreMasked | I::IsaSupported => return None,
     };
     let mut words = vec![
