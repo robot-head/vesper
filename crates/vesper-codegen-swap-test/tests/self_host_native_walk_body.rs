@@ -4187,6 +4187,14 @@ fn words(in w: Slice[u32], n: u64) -> u32 eff [Ffi[Probe]] {
 fn fill(inout b: Slice[u8]) eff [Ffi[Probe]] {
     Probe::probe_fill(inout b, 7);
 }
+fn fill_part(inout b: Slice[u8], from: u64) eff [Ffi[Probe]] {
+    let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    t.push(9);
+    let end = b.len();
+    if t.len() != 0 {
+        Probe::probe_fill(inout b[from..end], 9);
+    }
+}
 fn opened() -> bool eff [Ffi[Probe]] {
     match Probe::probe_new() {
         Some(c) => {
@@ -4274,6 +4282,9 @@ fn main() -> u64 eff [Ffi[Probe]] {
     let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
     v.push(1);
     fill(inout v.as_slice_mut());
+    v.push(3);
+    v.push(4);
+    fill_part(inout v.as_slice_mut(), 1);
     let mut ws: ChunkSeq[u32] = ChunkSeq::new[u32]();
     ws.push(2);
     let n = words(in ws.as_slice(), 1);
@@ -4586,7 +4597,7 @@ const MIN_FNPTRS_BODIES: u64 = 14;
 /// (a struct in its C layout lent `inout` and `in` to a pointer) and
 /// `put_once` (a sub-slice lent to C after the bounds check's branch, every
 /// argument read again before the call), at both optimizer settings.
-const MIN_FOREIGN_BODIES: u64 = 58;
+const MIN_FOREIGN_BODIES: u64 = 60;
 
 // #2654 slice 3: the `Option` results of `try_byte_at` and a slice's
 // `try_get`, kept as words or built in memory (`seq_option`).
@@ -11347,6 +11358,143 @@ fn vesper_dyn_call_bodies_match() {
             assert!(
                 names.iter().any(|n| n == f),
                 "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A tuple pattern over a call result whose fields are a struct holding a
+/// sequence (`(ok, body)`) or two copy structs with one name unused
+/// (`(q, _r)`), as `lock_json` and `do_analyze_pairs` write them.
+const BIND_FIELDS: &str = "
+copy struct W {
+    hi: u64,
+    lo: u64
+}
+fn divrem(a: W, d: u64) -> (W, W) {
+    (W { hi: a.hi, lo: wrapping_add(a.lo, d) }, W { hi: d, lo: a.lo })
+}
+fn first_quot(n: u64) -> u64 {
+    let mut c = W { hi: 1, lo: n };
+    let mut acc: u64 = 0;
+    for j in 0..3 {
+        let (q, r) = divrem(c, wrapping_add(j, 1));
+        c = q;
+        acc = wrapping_add(acc, wrapping_add(c.lo, j));
+    }
+    acc
+}
+fn read(n: u64) -> (bool, ChunkSeq[u8]) {
+    let mut s = ChunkSeq::new[u8]();
+    s.push(7);
+    (n > 3, s)
+}
+fn dump(n: u64) -> u64 {
+    let (ok, body) = read(n);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !ok {
+        r#out.push(33);
+    }
+    r#out.extend(in body.as_slice());
+    r#out.len()
+}
+fn main() -> u64 {
+    wrapping_add(first_quot(5), wrapping_add(dump(2), dump(9)))
+}
+";
+
+const BIND_FIELDS_FUNCTIONS: &[&str] = &["first_quot", "dump"];
+
+#[test]
+fn vesper_bind_fields_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(BIND_FIELDS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("bind_fields", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("bind_fields: {}; emitted {names:?}", total.summary());
+        for f in BIND_FIELDS_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A callee that borrows a scalar local `inout` and returns a small enum as
+/// words in registers (why-marker 11, ignis `graph_plan`): the call, the
+/// borrowed local restored, then the words defined. Recursion keeps the
+/// calls from being inlined.
+const INOUT_ENUM_WORDS: &str = "
+enum Step {
+    Done,
+    Next(u64)
+}
+fn advance(inout count: u64, x: u64, depth: u64) -> Step {
+    count = wrapping_add(count, 1);
+    if depth > 0 {
+        advance(inout count, x, wrapping_sub(depth, 1))
+    } else if x > 100 {
+        Step::Done
+    } else {
+        Step::Next(wrapping_mul(x, 2))
+    }
+}
+fn find(inout count: u64, x: u64) -> Option[u64] {
+    count = wrapping_add(count, 2);
+    if x > 50 {
+        Option::None
+    } else if x > 3 {
+        Option::Some(wrapping_add(x, count))
+    } else {
+        find(inout count, wrapping_add(x, 5))
+    }
+}
+fn walk(n: u64) -> u64 {
+    let mut count: u64 = 0;
+    let first = match advance(inout count, n, 2) {
+        Step::Done => 1,
+        Step::Next(v) => v,
+    };
+    let second = match find(inout count, n) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    wrapping_add(wrapping_add(first, second), count)
+}
+fn main() -> u64 {
+    wrapping_add(walk(2), wrapping_add(walk(70), walk(200)))
+}
+";
+
+const INOUT_ENUM_WORDS_FUNCTIONS: &[&str] = &["walk"];
+
+/// Builds of `walk`: two worlds, each optimized and not. The kept words
+/// exist on the optimize path only, so the others were emitted before.
+const INOUT_ENUM_WORDS_BUILDS: usize = 4;
+
+#[test]
+fn vesper_inout_enum_words_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INOUT_ENUM_WORDS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("inout_enum_words", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("inout_enum_words: {}; emitted {names:?}", total.summary());
+        for f in INOUT_ENUM_WORDS_FUNCTIONS {
+            let builds = names.iter().filter(|n| *n == f).count();
+            assert!(
+                builds >= INOUT_ENUM_WORDS_BUILDS,
+                "{f} came from Vesper in {builds} builds ({names:?})"
             );
         }
         assert!(total.is_clean(), "{}", total.summary());

@@ -56,7 +56,8 @@ use super::refusals::{
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
     DROP_SINK_PARAM, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
-    DROP_BIND_SCRUTINEE, DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, TEMP_NO_VALUE,
+    DROP_BIND_SCRUTINEE, DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, DROP_STRING,
+    TEMP_NO_VALUE,
     TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE,
     SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT,
     SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT, seq_label_code
@@ -288,6 +289,9 @@ const SEQ_RESIZE: u64 = 38;
 // and offsets from that local (none for the local itself).
 const SEQ_EXTEND: u64 = 39;
 // `seq_elem_desc`'s flag bits and the shift of its integer bit count.
+// `seq_elem_desc`'s aggregate flag: the element is a struct or enum whose
+// size (not a scalar type code) follows.
+const ELEM_AGGREGATE: u64 = 1;
 const ELEM_SIGNED: u64 = 2;
 const ELEM_F64: u64 = 16;
 const ELEM_BITS_SHIFT: u64 = 8;
@@ -834,6 +838,10 @@ pub const FUSED_SPLIT_LOCAL: u64 = 18446744073709551614;
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+
+// The size word of an `inout` call whose small enum result is kept in
+// registers (`scalar_call_words`): no storage, the result words follow.
+const KEPT_RESULT: u64 = 18446744073709551614;
 
 // The terminator codes (`Term`) the plan writes.
 const TERM_RETURN: u64 = 0;
@@ -2993,7 +3001,7 @@ impl Gen {
                 let fine = if self.layouts.aggregate(lf.layout) {
                     self.body_plain_product(lf.ty)
                 } else {
-                    self.body_register(lf.ty)
+                    self.body_register(lf.ty) || self.body_seq_type(lf.ty)
                 };
                 if !fine {
                     ok = false;
@@ -4456,16 +4464,18 @@ impl Gen {
                         // a scalar result).
                         let fails = kind == INST_FAIL_CALL;
                         let product = self.body_lane(i.ty) == LANE_PRODUCT;
-                        if kind == INST_WORDS_CALL {
-                            return false;
-                        }
+                        // A kept enum result (`scalar_call_words`) is no stored
+                        // aggregate: its size word is KEPT_RESULT, the words follow.
+                        let kept_call = kind == INST_WORDS_CALL;
 
                         kind = INST_INOUT_CALL;
                         if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                             return false;
                         }
                         extra.push(
-                            if product {
+                            if kept_call {
+                                KEPT_RESULT
+                            } else if product {
                                 self.body_product_size(i.ty)
                             } else {
                                 0
@@ -4541,7 +4551,7 @@ impl Gen {
                     }
                     // The result's words (`Codegen::scalar_call_words`): each
                     // word value and the kind it is coerced to.
-                    if kind == INST_WORDS_CALL {
+                    if kind == INST_WORDS_CALL || (kind == INST_INOUT_CALL && kept != 0) {
                         extra.push(kept);
                         for k in 0..kept {
                             let word = self.body_word(in h, dest, k);
@@ -4560,7 +4570,11 @@ impl Gen {
         // A kept enum is only made by a call or an `Option` result of a
         // sequence operation (`body_option`) and returned: any other
         // instruction that names one is left to the walk.
-        if kept != 0 && kind != INST_WORDS_CALL && kind != INST_SEQ {
+        if kept != 0
+            && kind != INST_WORDS_CALL
+            && kind != INST_INOUT_CALL
+            && kind != INST_SEQ
+        {
             return false;
         }
         for k in 0..ops.len() {
@@ -4809,7 +4823,7 @@ impl Gen {
             && (slice || chunk)
             && self.ctx.names.spells(label, in SUB_SLICE_LABEL.as_bytes())
         {
-            if kept != 0 || self.body_foreign_call_lends(widen_u64(i.dest)) {
+            if kept != 0 {
                 return false;
             }
             extra.push(SEQ_SUB_SLICE);
@@ -5278,7 +5292,8 @@ impl Gen {
             return true;
         }
         if chunk && n == 3 && label == ops_s.seq_resize {
-            let (stride, lane) = self.body_elem(receiver);
+            let (word_stride, lane) = self.body_elem(receiver);
+            let mut stride = word_stride;
             let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut l = self.body_receiver_local(in h, i);
             if l == NONE64 {
@@ -5286,11 +5301,28 @@ impl Gen {
                 // `self.flags.resize(..)`).
                 l = self.body_receiver_field(in h, i, inout steps);
             }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let mut flags: u64 = 0;
+            let mut ty: u64 = 0;
+            if stride == 0 {
+                // A struct or enum element with nothing to drop: the fill
+                // copies the value's words into each new element
+                // (`seq_elem_desc`'s aggregate form, expand_effect_aliases'
+                // `sizes.resize(..)`).
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                stride = self.body_product_size(elem);
+                flags = ELEM_AGGREGATE;
+                ty = stride;
+            } else {
+                let (word_flags, word_ty) = self.body_elem_desc(elem, stride, lane);
+                flags = word_flags;
+                ty = word_ty;
+            }
             if stride == 0 || l == NONE64 {
                 return false;
             }
-            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-            let (flags, ty) = self.body_elem_desc(elem, stride, lane);
             extra.push(SEQ_RESIZE);
             extra.push(stride);
             extra.push(flags);
@@ -6228,7 +6260,7 @@ impl Gen {
                 // (`fip::seq_drop_plan`'s `SeqDrop::Str`), which stays with
                 // the walk. One moved out (returned, passed by value) is
                 // no slot: the plan refuses a string read by `sink`.
-                return false;
+                return self.drop_refused(DROP_STRING);
             }
             let mut param = false;
             for j in 0..h.params.len() {
