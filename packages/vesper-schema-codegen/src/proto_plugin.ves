@@ -5,8 +5,9 @@ use self::proto_map::{
 };
 use self::proto_interop_repeated::{compile_repeated_layout, normalized_editions_source};
 use self::proto_message::{parse_message, Syntax};
-use self::proto_descriptor_graph::{DescriptorLimits, HARD_DEPTH};
+use self::proto_descriptor_graph::{DescriptorLimits, HARD_DEPTH, read_descriptor_graph};
 use self::proto_rpc_emit::{RpcEmitLimits, emit_descriptor_rpc, emit_rpc_with_origins};
+use self::proto_editions_rpc_emit::{emit_editions_unary_rpc};
 use self::proto_rpc_imports::{is_text_rpc_path};
 use self::proto_rpc_source::{RpcSource, rpc_source_with_origins};
 
@@ -71,6 +72,17 @@ pub fn lower_rpc_source(in schema: Slice[u8], limits: CompileLimits) -> Option[R
     rpc_source_with_origins(in schema, limits.max_fields, RPC_MAX_METHODS, limits.max_schema_bytes)
 }
 
+// Direct import leaves have no imports of their own. Resolve their fields
+// before combining files so a leaf cannot see sibling or entry declarations.
+pub fn lower_rpc_dependency(in schema: Slice[u8], limits: CompileLimits) -> Option[RpcSource] {
+    let parsed = lower_rpc_source(in schema, limits)?;
+    let _ = read_descriptor_graph(
+        in parsed.descriptors.as_slice(),
+        rpc_emit_limits(limits).descriptors
+    )?;
+    Option::Some(parsed)
+}
+
 // The caller supplies the complete descriptor set for the textual entry.
 // Method coordinates still index the entry's original input bytes.
 pub fn compile_resolved_rpc(
@@ -128,6 +140,27 @@ pub fn compile_rpc(
         };
     }
     match emit_descriptor_rpc(in schema, rpc_emit_limits(limits)) {
+        Option::Some(source) =>
+            Result::Ok(CompileOutput { source: source, source_map: ChunkSeq::new[u8]() }),
+        Option::None => Result::Err(CompileError::InvalidSchemaPathOrLimit),
+    }
+}
+
+// The Editions RPC invocation explicitly requests unknown-byte preservation.
+// This subset accepts a binary FileDescriptorSet and emits a source module.
+pub fn compile_editions_rpc(
+    in schema: Slice[u8],
+    in guest_path: Slice[u8],
+    limits: CompileLimits
+) -> Result[CompileOutput, CompileError] {
+    if schema.len() > limits.max_schema_bytes
+        || !@vesper-codegen/protobuf-contract::valid_guest_path(in guest_path)
+        || is_text_rpc_path(in guest_path)
+    {
+        return Result::Err(CompileError::InvalidSchemaPathOrLimit);
+    }
+    let policy = @vesper-codegen/protobuf-contract::PRESERVE_UNKNOWN_POLICY;
+    match emit_editions_unary_rpc(in schema, in policy.as_bytes(), rpc_emit_limits(limits)) {
         Option::Some(source) =>
             Result::Ok(CompileOutput { source: source, source_map: ChunkSeq::new[u8]() }),
         Option::None => Result::Err(CompileError::InvalidSchemaPathOrLimit),
@@ -318,6 +351,13 @@ pub fn compile_editions_wire(
 }
 
 test {
+    fn test_rpc_dependency_cannot_resolve_a_foreign_message() -> bool {
+        let local = "package local; message Parent { Child child = 1; } message Child { bool flag = 1; }";
+        let foreign = "package local; message Parent { .foreign.Child child = 1; }";
+        lower_rpc_dependency(in local.as_bytes(), limits()) != Option::None
+            && lower_rpc_dependency(in foreign.as_bytes(), limits()) == Option::None
+    }
+
     fn test_compiles_repeated_fields_with_presence_and_packing() -> bool {
         let schema = "edition = \"2024\";\npackage acme;\nmessage M {\nrepeated string title = 9;\nrepeated sint32 delta = 2 [features.repeated_field_encoding = EXPANDED];\nfixed32 id = 1 [features.field_presence = IMPLICIT];\n}";
         let mut budget = limits();
