@@ -1,0 +1,416 @@
+// A Set[bool] is completely determined by two membership propositions.
+// Each word below is one proposition over the bounded Boolean input table.
+use self::boolean_contract::{
+    Parser, Report, Postcondition, advance, kind, spells, take, take_word, token_spells, unlocated
+};
+use self::standard_import::{SORT_SET};
+use self::{MAX_BOOLEAN_PARAMETERS, check_boolean_lemma_with_receipts};
+use @vesper/coma::contract::{INVALID, VERIFIED};
+use @vesper/coma::receipt_stream::{Receipts};
+use @vesper/front::lex::{token_end, token_sym};
+use @vesper/front::util::{shl, w32};
+use @vesper/front::kinds::{
+    k_and, k_bang, k_colon, k_comma, k_dot, k_eof, k_eq, k_eq_eq, k_fn, k_gt, k_l_brace,
+    k_l_bracket, k_l_paren, k_lower, k_ne, k_or, k_r_brace, k_r_bracket, k_r_paren, k_tilde
+};
+
+pub const EMPTY: Str = "set_new";
+const BOOLEAN: Str = "bool";
+const INSERTED: Str = "inserted";
+const REMOVED: Str = "removed";
+const UNION: Str = "union";
+const INTERSECTION: Str = "intersection";
+const DIFFERENCE: Str = "difference";
+const CONTAINS: Str = "contains";
+const SET_EQUAL: Str = "=~=";
+const MEMBERSHIP_BITS: u64 = 2;
+const MAX_DEPTH: u64 = 48;
+const IMPLICATION: u64 = 1;
+const DISJUNCTION: u64 = 2;
+const CONJUNCTION: u64 = 3;
+const EQUALITY: u64 = 4;
+const TABLE_BITS: u64 = 64;
+const FULL_TABLE: u64 = 18446744073709551615;
+
+copy struct Binding {
+    name: u32,
+    index: u64,
+    set: bool
+}
+
+copy struct Members {
+    on_false: u64,
+    on_true: u64
+}
+
+struct Environment {
+    bindings: ChunkSeq[Binding],
+    assignments: u64,
+    domain: u64
+}
+
+pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
+    for i in p.pos..p.tokens.kind.len() {
+        let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
+        if k == k_l_brace() || k == k_eof() {
+            return false;
+        }
+        if token_spells(in p.tokens, i, in src, in SORT_SET)
+            || token_spells(in p.tokens, i, in src, in EMPTY)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct Signature {
+    name: String,
+    symbol: u32,
+    arity: u64,
+    environment: Environment
+}
+
+fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Signature] {
+    let _public = take_word(inout p, in src, in "pub");
+    if !take(inout p, k_fn()) || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let symbol = token_sym(in p.tokens, p.pos);
+    for previous in p.declared {
+        if previous == symbol {
+            return Option::None;
+        }
+    }
+    let name = match String::from_utf8(
+        in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)]
+    ) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    advance(inout p);
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let mut env = Environment { bindings: ChunkSeq::new[Binding](), assignments: 0, domain: 0 };
+    let mut arity = 0u64;
+    while kind(in p) != k_r_paren() {
+        let _borrow = take_word(inout p, in src, in "in");
+        let name = token_sym(in p.tokens, p.pos);
+        if binding(in env, name) != Option::None
+            || !take(inout p, k_lower())
+            || !take(inout p, k_colon())
+        {
+            return Option::None;
+        }
+        let set = take_word(inout p, in src, in SORT_SET);
+        if set && !take(inout p, k_l_bracket()) {
+            return Option::None;
+        }
+        if !take_word(inout p, in src, in BOOLEAN) || (set && !take(inout p, k_r_bracket())) {
+            return Option::None;
+        }
+        env.bindings.push(Binding { name: name, index: arity, set: set });
+        arity = wrapping_add(arity, if set { MEMBERSHIP_BITS } else { 1 });
+        if arity > MAX_BOOLEAN_PARAMETERS {
+            return Option::None;
+        }
+        if !take(inout p, k_comma()) {
+            break;
+        }
+    }
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    env.assignments = shl(1, wrapping_u32(arity));
+    env.domain = if env.assignments == TABLE_BITS {
+        FULL_TABLE
+    } else {
+        wrapping_sub(shl(1, wrapping_u32(env.assignments)), 1)
+    };
+    Option::Some(Signature { name: name, symbol: symbol, arity: arity, environment: env })
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> (String, Report) {
+    let invalid = unlocated(INVALID);
+    let sig = match signature(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return (String::new(), invalid),
+    };
+    let mut pre = sig.environment.domain;
+    let mut goals = ChunkSeq::new[Postcondition]();
+    loop {
+        let start = w32(in p.tokens.start, p.pos);
+        let post = take_word(inout p, in src, in "ensures");
+        if !post && !take_word(inout p, in src, in "requires") {
+            break;
+        }
+        let table = match formula(inout p, in src, in sig.environment, IMPLICATION, 0) {
+            Option::Some(v) => v,
+            Option::None => return (sig.name, invalid),
+        };
+        if post {
+            goals.push(Postcondition { table: table, start: start, end: p.last_end });
+        } else {
+            pre = pre & table;
+        }
+    }
+    if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
+        return (sig.name, invalid);
+    }
+    for goal in goals {
+        let status = check_boolean_lemma_with_receipts(
+            sig.arity,
+            pre,
+            goal.table,
+            budget,
+            inout receipts
+        );
+        if status != VERIFIED {
+            return (sig.name, Report { status: status, start: goal.start, end: goal.end });
+        }
+    }
+    p.declared.push(sig.symbol);
+    (sig.name, unlocated(VERIFIED))
+}
+
+fn input(in env: Environment, index: u64) -> u64 {
+    let mut table = 0u64;
+    for row in 0..env.assignments {
+        if (row & shl(1, wrapping_u32(index))) != 0 {
+            table = table | shl(1, wrapping_u32(row));
+        }
+    }
+    table
+}
+
+fn binding(in env: Environment, name: u32) -> Option[Binding] {
+    for b in env.bindings {
+        if b.name == name {
+            return Option::Some(b);
+        }
+    }
+    Option::None
+}
+
+fn element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u64] {
+    if take_word(inout p, in src, in "true") {
+        return Option::Some(env.domain);
+    }
+    if take_word(inout p, in src, in "false") {
+        return Option::Some(0);
+    }
+    match binding(in env, token_sym(in p.tokens, p.pos)) {
+        Option::Some(b) => {
+            if b.set || !take(inout p, k_lower()) {
+                Option::None
+            } else {
+                Option::Some(input(in env, b.index))
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[Members] {
+    if depth >= MAX_DEPTH {
+        return Option::None;
+    }
+    let nested = wrapping_add(depth, 1);
+    let mut members = if take_word(inout p, in src, in EMPTY) {
+        if !take(inout p, k_l_bracket())
+            || !take_word(inout p, in src, in BOOLEAN)
+            || !take(inout p, k_r_bracket())
+            || !take(inout p, k_l_paren())
+            || !take(inout p, k_r_paren())
+        {
+            return Option::None;
+        }
+        Members { on_false: 0, on_true: 0 }
+    } else {
+        match binding(in env, token_sym(in p.tokens, p.pos)) {
+            Option::Some(b) => {
+                if !b.set || !take(inout p, k_lower()) {
+                    return Option::None;
+                }
+                Members {
+                    on_false: input(in env, b.index),
+                    on_true: input(in env, wrapping_add(b.index, 1))
+                }
+            },
+            Option::None => return Option::None,
+        }
+    };
+    while kind(in p) == k_dot() {
+        let dot = p.pos;
+        let previous = p.last_end;
+        advance(inout p);
+        if spells(in p, in src, in CONTAINS) {
+            p.pos = dot;
+            p.last_end = previous;
+            break;
+        }
+        let insert = take_word(inout p, in src, in INSERTED);
+        let remove = !insert && take_word(inout p, in src, in REMOVED);
+        if insert || remove {
+            if !take(inout p, k_l_paren()) {
+                return Option::None;
+            }
+            let v = match element(inout p, in src, in env) {
+                Option::Some(x) => x,
+                Option::None => return Option::None,
+            };
+            let not_v = env.domain ^ v;
+            if insert {
+                members.on_true = members.on_true | v;
+                members.on_false = members.on_false | not_v;
+            } else {
+                members.on_true = members.on_true & not_v;
+                members.on_false = members.on_false & v;
+            }
+        } else {
+            let union = take_word(inout p, in src, in UNION);
+            let intersection = !union && take_word(inout p, in src, in INTERSECTION);
+            if !(union || intersection || take_word(inout p, in src, in DIFFERENCE))
+                || !take(inout p, k_l_paren())
+            {
+                return Option::None;
+            }
+            let _borrow = take_word(inout p, in src, in "in");
+            let rhs = match term(inout p, in src, in env, nested) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if union {
+                members.on_false = members.on_false | rhs.on_false;
+                members.on_true = members.on_true | rhs.on_true;
+            } else if intersection {
+                members.on_false = members.on_false & rhs.on_false;
+                members.on_true = members.on_true & rhs.on_true;
+            } else {
+                members.on_false = members.on_false & (env.domain ^ rhs.on_false);
+                members.on_true = members.on_true & (env.domain ^ rhs.on_true);
+            }
+        }
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+    }
+    Option::Some(members)
+}
+
+fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[u64] {
+    if depth >= MAX_DEPTH {
+        return Option::None;
+    }
+    let nested = wrapping_add(depth, 1);
+    if take(inout p, k_l_paren()) {
+        let result = formula(inout p, in src, in env, IMPLICATION, nested);
+        return if take(inout p, k_r_paren()) {
+            result
+        } else {
+            Option::None
+        };
+    }
+    if take(inout p, k_bang()) {
+        return match atom(inout p, in src, in env, nested) {
+            Option::Some(v) => Option::Some(env.domain ^ v),
+            Option::None => Option::None,
+        };
+    }
+    if let Option::Some(v) = element(inout p, in src, in env) {
+        return Option::Some(v);
+    }
+    let a = match term(inout p, in src, in env, nested) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if take(inout p, k_dot()) {
+        if !take_word(inout p, in src, in CONTAINS) || !take(inout p, k_l_paren()) {
+            return Option::None;
+        }
+        let v = match element(inout p, in src, in env) {
+            Option::Some(x) => x,
+            Option::None => return Option::None,
+        };
+        if !take(inout p, k_r_paren()) {
+            return Option::None;
+        }
+        return Option::Some((a.on_false & (env.domain ^ v)) | (a.on_true & v));
+    }
+    let begin = w32(in p.tokens.start, p.pos);
+    let operator = SET_EQUAL.as_bytes();
+    if !take(inout p, k_eq())
+        || !take(inout p, k_tilde())
+        || !take(inout p, k_eq())
+        || !src[begin..p.last_end].eq(in operator)
+    {
+        return Option::None;
+    }
+    match term(inout p, in src, in env, nested) {
+        Option::Some(b) =>
+            Option::Some(env.domain ^ ((a.on_false ^ b.on_false) | (a.on_true ^ b.on_true))),
+        Option::None => Option::None,
+    }
+}
+
+fn formula(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    min: u64,
+    depth: u64
+) -> Option[u64] {
+    let mut left = match atom(inout p, in src, in env, depth) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    loop {
+        let token = kind(in p);
+        let rank = if token == k_eq_eq()
+            && p.tokens.kind.try_get(wrapping_add(p.pos, 1)) == Option::Some(k_gt())
+        {
+            IMPLICATION
+        } else if token == k_or() {
+            DISJUNCTION
+        } else if token == k_and() {
+            CONJUNCTION
+        } else if token == k_eq_eq() || token == k_ne() {
+            EQUALITY
+        } else {
+            return Option::Some(left);
+        };
+        if rank < min {
+            return Option::Some(left);
+        }
+        advance(inout p);
+        if rank == IMPLICATION {
+            advance(inout p);
+        }
+        let next = if rank == IMPLICATION {
+            rank
+        } else {
+            wrapping_add(rank, 1)
+        };
+        let right = match formula(inout p, in src, in env, next, wrapping_add(depth, 1)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        left = if rank == IMPLICATION {
+            (env.domain ^ left) | right
+        } else if rank == DISJUNCTION {
+            left | right
+        } else if rank == CONJUNCTION {
+            left & right
+        } else if token == k_ne() {
+            left ^ right
+        } else {
+            env.domain ^ (left ^ right)
+        };
+    }
+}
