@@ -11,13 +11,16 @@
 //! equal the shipped compiler's byte for byte: exit status, stdout and
 //! stderr.
 //!
+//! Cargo's scheduled bootstrap job supplies [`DEFAULT_COMPILER_ENV`] as
+//! the reference compiler when [`REFERENCE_ENV`] is absent.
+//!
 //! The cases are every single-file `.ves` source under the corpus roots
 //! (outside a package), as `check`, `check --json`, `emit --emit cst` and
 //! `emit --emit interface` (with and without `--package`),
 //! and each one with a syntax error appended. Beside them run the
 //! option and usage cases of `lint`, `forge`, `doc` and `test` ([`OPTION_CASES`],
 //! @vesper/cli-engine-commands, #2921), whose engines the Rust-free `vesper`
-//! still refuses ([`ENGINE_REFUSED`], a decline too). The reference compiler is
+//! still refuses (also a decline). The reference compiler is
 //! [`REFERENCE_ENV`]; without it the test says so and passes, unless it
 //! runs under Bazel.
 mod support;
@@ -32,12 +35,13 @@ use support::*;
 const REFERENCE_ENV: &str = "VESPER";
 /// The Rust-free `vesper`, relative to the repository.
 const CLI_PACKAGE: &str = "packages/vesper-cli";
-/// What the Rust-free `vesper` says for a command it does not have yet
-/// (`NOT_YET` of packages/vesper-cli/src/main.ves).
-const NOT_YET: &str = "not yet in the Rust-free vesper";
-/// What the Rust-free `vesper` says for a command engine that is still the
-/// Rust compiler's (@vesper/driver-engines' refusals).
-const ENGINE_REFUSED: &str = "is not available in";
+/// The unimplemented pass and backend messages of the CLI front end.
+const PASS_NOT_YET: &str = "not yet in the Rust-free vesper (#2922)";
+const BACKEND_NOT_YET: &str = "this command's backend is not yet in the Rust-free vesper (#2922)";
+/// The rest of the CLI's message after a command name.
+const COMMAND_NOT_YET: &str = ": not yet in the Rust-free vesper (#2831)";
+/// The rest of the engine refusal after a command name.
+const ENGINE_REFUSED: &str = "` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)";
 /// Help, option and usage cases that run without an engine. The common CLI
 /// help is printed directly and by compile commands. The command-specific
 /// options are handled by @vesper/cli-engine-commands (#2921).
@@ -49,6 +53,11 @@ const OPTION_CASES: &[&[&str]] = &[
     &["check", "-h"],
     &["emit", "--help"],
     &["emit", "-h"],
+    &["migrate", "--call-modes", "--help"],
+    &["migrate", "--call-modes", "-h"],
+    &["migrate", "--call-modes"],
+    &["migrate", "--call-modes", "x.ves", "--bogus"],
+    &["migrate", "--call-modes", "x.ves", "--write", "extra"],
     &["lint", "--help"],
     &["lint", "-h"],
     &["lint", "--bogus"],
@@ -96,10 +105,12 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// and self_host_check/linear_temporary.ves (all under tests/fixtures). It is
 /// 5150 since error-free programs answer `check` (#3934) and `emit hir
 /// --no-ast-opt`, and 7141 since `emit --emit ir` answers (#4084). The AST
-/// 7272 since the package load answers its manifest and I/O errors (#4224). The AST
+/// 7272 since the package load answers its manifest and I/O errors (#4224), and
+/// 7672 since the wasm build reads packages at all (an OS, a lexical
+/// `canonicalize`, #4321). The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084).
-const MIN_ANSWERED: usize = 7272;
+const MIN_ANSWERED: usize = 7672;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -116,6 +127,8 @@ const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &[
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
+/// The reference compiler already built by the scheduled bootstrap job.
+const DEFAULT_COMPILER_ENV: &str = "VESPER_DEFAULT_COMPILER";
 
 /// The arguments of each case over one source path.
 fn commands(path: &str) -> Vec<Vec<String>> {
@@ -245,12 +258,82 @@ fn show(answer: &Answer) -> String {
     )
 }
 
+/// Declines print only the CLI's refusal. Source diagnostics can contain the
+/// same words in a displayed source line or path.
+fn is_decline(answer: &Answer, args: &[String]) -> bool {
+    if answer.code != 1 || !answer.stdout.is_empty() {
+        return false;
+    }
+    let Some(message) = std::str::from_utf8(&answer.stderr)
+        .ok()
+        .and_then(|stderr| stderr.strip_prefix("vesper: "))
+        .and_then(|stderr| stderr.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    matches!(message, PASS_NOT_YET | BACKEND_NOT_YET)
+        || args.first().is_some_and(|command| {
+            message.strip_suffix(COMMAND_NOT_YET) == Some(command.as_str())
+                || message
+                    .strip_prefix("`vesper ")
+                    .and_then(|rest| rest.strip_suffix(ENGINE_REFUSED))
+                    == Some(command.as_str())
+        })
+}
+
+#[test]
+fn distinguishes_refusals_from_source_diagnostics() {
+    let answer = |stderr: &str| Answer {
+        code: 1,
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    let check = [String::from("check")];
+    let lint = [String::from("lint")];
+    assert!(is_decline(
+        &answer("vesper: not yet in the Rust-free vesper (#2922)\n"),
+        &check
+    ));
+    assert!(is_decline(
+        &answer("vesper: this command's backend is not yet in the Rust-free vesper (#2922)\n"),
+        &check
+    ));
+    assert!(is_decline(
+        &answer("vesper: lint: not yet in the Rust-free vesper (#2831)\n"),
+        &lint
+    ));
+    assert!(is_decline(
+        &answer(
+            "vesper: `vesper lint` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n"
+        ),
+        &lint
+    ));
+    assert!(!is_decline(
+        &answer(
+            "[E0002] Error: expected identifier\n 1 │ fn broken( { // this operation is not available in legacy mode\nvesper: 1 syntax error(s)\n"
+        ),
+        &check
+    ));
+    assert!(!is_decline(
+        &answer("vesper: not yet in the Rust-free vesper (#2922).ves: No such file or directory\n"),
+        &check
+    ));
+}
+
 #[test]
 fn cli_front_answers_as_the_shipped_compiler() {
     with_large_stack(|| {
-        let Some(exe) = std::env::var_os(REFERENCE_ENV).map(PathBuf::from) else {
-            assert!(!bazel(), "{REFERENCE_ENV} must be set under Bazel");
-            eprintln!("skipped: set {REFERENCE_ENV} to the shipped vesper");
+        let Some(exe) = std::env::var_os(REFERENCE_ENV)
+            .or_else(|| std::env::var_os(DEFAULT_COMPILER_ENV))
+            .map(PathBuf::from)
+        else {
+            assert!(
+                !bazel(),
+                "set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} under Bazel"
+            );
+            eprintln!(
+                "skipped: set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} to the shipped vesper"
+            );
             return;
         };
         let exe = std::path::absolute(&exe).unwrap();
@@ -298,8 +381,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
                 .collect::<Vec<_>>()
                 .join(" ");
             let row = by_command.entry(key).or_default();
-            let stderr = String::from_utf8_lossy(&ours.stderr);
-            if ours.code == 1 && (stderr.contains(NOT_YET) || stderr.contains(ENGINE_REFUSED)) {
+            if is_decline(&ours, &args) {
                 declined += 1;
                 row.1 += 1;
                 continue;
