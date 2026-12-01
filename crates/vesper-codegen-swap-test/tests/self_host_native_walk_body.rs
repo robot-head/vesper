@@ -9452,6 +9452,19 @@ fn signed_seventh(x: i128) -> i128 {
 fn signed_rem(x: i128) -> i128 {
     x % 7
 }
+fn divmod_u128(a: u128) -> u64 {
+    let q = a / 10;
+    let r = a % 10;
+    wrapping_u64(q ^ r)
+}
+fn divmod_i128(a: i128) -> u64 {
+    let q = a / -7;
+    let r = a % -7;
+    wrapping_u64(q ^ r)
+}
+fn repeat_div_u128(a: u128) -> u128 {
+    wrapping_add(a / 11, a / 11)
+}
 fn product(a: u128, b: u128) -> u64 {
     match checked_mul_u128(a, b) {
         Option::Some(p) => wrapping_u64(p),
@@ -9470,6 +9483,7 @@ fn main() -> u64 {
     let mut s: u64 = wrapping_u64(tenth(big)) ^ wrapping_u64(digit(big)) ^ wrapping_u64(tenth(widen_u128(99)));
     s = s ^ wrapping_u64(by_wide(big)) ^ wrapping_u64(by_word(big)) ^ wrapping_u64(by_word(widen_u128(5)));
     s = s ^ wrapping_u64(signed_seventh(n)) ^ wrapping_u64(signed_rem(n)) ^ wrapping_u64(signed_rem(widen_i128(-30)));
+    s = s ^ divmod_u128(big) ^ divmod_i128(n) ^ wrapping_u64(repeat_div_u128(big));
     s = s ^ product(big, widen_u128(3)) ^ product(big, big) ^ product(widen_u128(0), big);
     s ^ signed_product(n, widen_i128(-1)) ^ signed_product(widen_i128(-5), widen_i128(6))
 }
@@ -11824,6 +11838,84 @@ fn vesper_bind_aggregate_fields_match() {
         let names = EMITTED_NAMES.with(|n| n.take());
         eprintln!("bind_aggregates: {}; emitted {names:?}", total.summary());
         for f in BIND_AGGREGATES_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Every operation of `Atomic[T]` on cells of several widths, signedness and
+/// `bool`: `Codegen::atomic_call` planned as `INST_ATOMIC`, the `Result` of a
+/// `compare_exchange` written through the call's home or fresh storage.
+const ATOMIC_OPS: &str = "
+fn mix(acc: u64, v: u64) -> u64 {
+    wrapping_add(wrapping_mul(acc, 1099511628211), v)
+}
+fn word_ops(c: Atomic[u64], acc: u64) -> u64 {
+    let a = mix(acc, c.swap(wrapping_u64(77), MemoryOrder::SeqCst));
+    let b = mix(a, c.fetch_add(wrapping_u64(5), MemoryOrder::SeqCst));
+    let d = mix(b, c.fetch_sub(wrapping_u64(2), MemoryOrder::SeqCst));
+    let e = mix(d, c.fetch_and(wrapping_u64(254), MemoryOrder::SeqCst));
+    let f = mix(e, c.fetch_or(wrapping_u64(1), MemoryOrder::SeqCst));
+    let g = mix(f, c.fetch_xor(wrapping_u64(8), MemoryOrder::SeqCst));
+    c.store(wrapping_u64(250), MemoryOrder::Release);
+    let h = mix(g, c.load(MemoryOrder::Acquire));
+    match c.compare_exchange(wrapping_u64(250), wrapping_u64(3), MemoryOrder::AcqRel, MemoryOrder::Acquire) {
+        Result::Ok(p) => mix(h, p),
+        Result::Err(p) => mix(h, wrapping_add(p, 1)),
+    }
+}
+fn narrow_ops(c: Atomic[i16], acc: u64) -> u64 {
+    let a = mix(acc, wrapping_u64(c.swap(wrapping_i16(-3), MemoryOrder::SeqCst)));
+    let b = mix(a, wrapping_u64(c.fetch_add(wrapping_i16(9), MemoryOrder::SeqCst)));
+    c.store(wrapping_i16(-40), MemoryOrder::Release);
+    let d = mix(b, wrapping_u64(c.load(MemoryOrder::Acquire)));
+    match c.compare_exchange(wrapping_i16(-40), wrapping_i16(6), MemoryOrder::AcqRel, MemoryOrder::Acquire) {
+        Result::Ok(p) => mix(d, wrapping_u64(p)),
+        Result::Err(p) => mix(d, wrapping_add(wrapping_u64(p), 1)),
+    }
+}
+fn byte_ops(c: Atomic[u8], acc: u64) -> u64 {
+    let a = mix(acc, wrapping_u64(c.fetch_xor(wrapping_u8(255), MemoryOrder::Relaxed)));
+    mix(a, wrapping_u64(c.load(MemoryOrder::Relaxed)))
+}
+fn flag_ops(f: Atomic[bool]) -> u64 {
+    let a = if f.swap(true, MemoryOrder::SeqCst) { 1 } else { 0 };
+    f.store(false, MemoryOrder::Release);
+    let b = if f.load(MemoryOrder::Acquire) { 2 } else { 0 };
+    wrapping_add(a, b)
+}
+fn main() -> u64 {
+    let w: Atomic[u64] = Atomic::new(wrapping_u64(9));
+    let n: Atomic[i16] = Atomic::new(wrapping_i16(4));
+    let b: Atomic[u8] = Atomic::new(wrapping_u8(7));
+    let f: Atomic[bool] = Atomic::new(false);
+    let x = word_ops(w, 7);
+    let y = narrow_ops(n, x);
+    let z = byte_ops(b, y);
+    wrapping_add(z, flag_ops(f))
+}
+";
+
+/// `main` owns its cells, whose drop slots the Rust gate keeps on the walk;
+/// the helpers that borrow them are what the differential compares.
+const ATOMIC_OPS_FUNCTIONS: &[&str] = &["word_ops", "narrow_ops", "byte_ops", "flag_ops"];
+
+#[test]
+fn vesper_atomic_operations_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ATOMIC_OPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("atomic_ops", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("atomic_ops: {}; emitted {names:?}", total.summary());
+        for f in ATOMIC_OPS_FUNCTIONS {
             assert!(
                 names.iter().any(|n| n == f),
                 "{f} was not emitted from Vesper ({names:?})"

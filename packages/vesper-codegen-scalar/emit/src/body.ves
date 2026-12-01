@@ -39,7 +39,8 @@
 
 use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
 use @vesper/cranelift::{
-    Block, FuncId, Ty, Value, Var, append_block_param, call_args, cc_eq, cc_ne, cc_sge, cc_sgt,
+    Block, FuncId, Ty, Value, Var, append_block_param, call_args, call_result, cc_eq, cc_ne,
+    cc_sge, cc_sgt,
     cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block, declare_var,
     def_var, import_function, ins_band, ins_band_imm, ins_binary, ins_bitcast, ins_bnot, ins_bor,
     ins_brif, ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz, ins_f32const,
@@ -63,6 +64,7 @@ use @vesper/cranelift::{
     linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
+use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
@@ -76,7 +78,10 @@ use @vesper/codegen-seq-emit::common::{
     zero
 };
 use @vesper/codegen-seq-emit::drops::{emit_drop_tree_words};
-use super::wide::{emit_wide_binary, emit_wide_surface, emit_wide_unary, integer_range_cast};
+use super::wide::{
+    emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded,
+    emit_wide_unary, integer_range_cast, wide_shift_by
+};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
     kind_unsigned, narrow_type, operand, planned, temp
@@ -535,6 +540,20 @@ const INST_DYN_BOX_NEW: u64 = 134;
 // `INST_PROJECT` of a struct or enum field: its words copied into zeroed
 // storage.
 const INST_PROJECT_COPY: u64 = 135;
+// `Codegen::atomic_call` of an `Atomic[T]` operation: the operation, the
+// cell's bit width and signedness, a `compare_exchange`'s `Result` size,
+// tags and payload offset, then the read kinds of the receiver and values.
+const INST_ATOMIC: u64 = 136;
+// An atomic cell's element widths.
+const ATOMIC_BITS_8: u64 = 8;
+const ATOMIC_BITS_16: u64 = 16;
+const ATOMIC_BITS_32: u64 = 32;
+// The offset of the element in a cell's sequence header `{len, cap, data}`
+// and of the header in the receiver (`atomic_call`'s two loads).
+const ATOMIC_HEADER_DATA: i32 = 16;
+// A call's order arguments after its values, for each operation shape.
+const ATOMIC_ORDERS: u64 = 1;
+const ATOMIC_CAS_ORDERS: u64 = 2;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 // `INST_WRITE_FIELD`'s `drop_old` word: free the field's old sequence handle.
@@ -718,6 +737,11 @@ pub const WBIN_WRAP_SSHR: u64 = 26;
 pub const WBIN_SAT_ADD: u64 = 27;
 pub const WBIN_SAT_SUB: u64 = 28;
 pub const WBIN_SAT_MUL: u64 = 29;
+// A `<<` or `>>` of a wide integer by a literal amount below its width: the
+// amount follows the instruction (`Codegen::wide_shift_const`).
+pub const WBIN_SHL_BY: u64 = 30;
+pub const WBIN_USHR_BY: u64 = 31;
+pub const WBIN_SSHR_BY: u64 = 32;
 // The 32-bit digits of `wide_div_words` (`Codegen::wide_div_words`): a
 // digit's bits, its base and mask, and the 64-bit word's top bit index.
 pub const DIGIT_BITS: i64 = 32;
@@ -1032,6 +1056,19 @@ fn body_operand(
 ) -> Value eff [Ffi[Cranelift]] {
     let v = use_var(inout b, var);
     body_coerce(inout b, v, kind, optimize)
+}
+
+// The Cranelift type of an atomic cell `bits` wide.
+fn atomic_cell_ty(bits: u64) -> Ty {
+    if bits == ATOMIC_BITS_8 {
+        ty_i8()
+    } else if bits == ATOMIC_BITS_16 {
+        ty_i16()
+    } else if bits == ATOMIC_BITS_32 {
+        ty_i32()
+    } else {
+        ty_i64()
+    }
 }
 
 fn word_kind_bits(kind: u64) -> u64 {
@@ -1501,6 +1538,9 @@ pub struct Body {
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
     discard: u32,
+    // Emitted 128-bit divisions (`(lhs, rhs, signed, start_block, join)` each)
+    // for host-side `fuse_wide_divisions`.
+    wide_divs: ChunkSeq[u64],
 }
 
 impl Body {
@@ -6264,6 +6304,7 @@ impl Body {
             let k0 = w.next();
             let k1 = w.next();
             let rk = w.next();
+            let by = if wide_shift_by(wb) { w.next() } else { 0 };
             let lv = temp(inout b, x);
             let rv = temp(inout b, y);
             let lhs = body_operand(inout b, lv, k0, self.optimize);
@@ -6281,7 +6322,11 @@ impl Body {
                     }
                 }
             }
-            let raw = emit_wide_surface(inout b, wb, lhs, rhs, k0, k1);
+            let raw = if wide_shift_by(wb) {
+                emit_wide_shift_by(inout b, wb, lhs, by)
+            } else {
+                emit_wide_surface_recorded(inout b, wb, lhs, rhs, k0, k1, inout self.wide_divs)
+            };
             if is_invalid(raw) {
                 return false;
             }
@@ -6448,6 +6493,81 @@ impl Body {
                 ins_store(inout b, PLAIN, stored, data, 0);
             }
             ptr
+        } else if kind == INST_ATOMIC {
+            // `Codegen::atomic_call` through the call's `ir_temp`s: the
+            // receiver `Atomic { cell }` -> sequence header -> element
+            // address, each value reduced to the cell's width, one atomic.
+            let code = w.next();
+            let bits = w.next();
+            let signed = w.next() != 0;
+            let receiver_size = w.next();
+            let size = w.next();
+            let ok_tag = w.next();
+            let err_tag = w.next();
+            let payload = w.next();
+            let orders = if code == AO_CAS { ATOMIC_CAS_ORDERS } else { ATOMIC_ORDERS };
+            let values = wrapping_sub(wrapping_sub(n, 1), orders);
+            let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..n {
+                temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+            }
+            let home = self.home_pointer(inout b, in m, dest);
+            let receiver_read = w.next();
+            // `Codegen::expr` of the receiver struct copies it: fresh storage,
+            // then the variable read.
+            let receiver = self.storage(inout b, in m, receiver_size);
+            let receiver_value = body_operand(
+                inout b,
+                Var { id: at32(in temps, 0) },
+                receiver_read,
+                self.optimize
+            );
+            self.copy_words(inout b, receiver_value, receiver, receiver_size);
+            let handle = ins_load(inout b, ty_i64(), mem_trusted(), receiver, 0);
+            let data = ins_load(inout b, ty_i64(), mem_trusted(), handle, ATOMIC_HEADER_DATA);
+            let cell_ty = atomic_cell_ty(bits);
+            let mut operands: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..values {
+                let read = w.next();
+                let raw = body_operand(
+                    inout b,
+                    Var { id: at32(in temps, wrapping_add(k, 1)) },
+                    read,
+                    self.optimize
+                );
+                operands.push(
+                    if bits == WORD_BITS {
+                        raw.id
+                    } else {
+                        ins_ireduce(inout b, cell_ty, raw).id
+                    }
+                );
+            }
+            let none = Value { id: invalid() };
+            let first = if values > 0 { Value { id: at32(in operands, 0) } } else { none };
+            let second = if values > 1 { Value { id: at32(in operands, 1) } } else { none };
+            let ptr = if code != AO_CAS {
+                none
+            } else if !is_invalid(home) {
+                home
+            } else {
+                self.zeroed(inout b, in m, size)
+            };
+            atomic_emit(
+                inout b,
+                code,
+                cell_ty.code,
+                signed,
+                data,
+                AtomicOperands {
+                    first: first,
+                    second: second,
+                    ptr: ptr,
+                    ok_tag: wrapping_i64(ok_tag),
+                    err_tag: wrapping_i64(err_tag),
+                    offset: wrapping_i32(payload)
+                }
+            )
         } else if kind == INST_PROJECT_COPY {
             // `Codegen::expr`'s `Field` arm of an aggregate field: the field's
             // address, then its words copied into zeroed storage.
@@ -7667,7 +7787,21 @@ pub const DECLINE_FREES_NO_RUNTIME: u64 = 11;
 // call is not one the walk makes directly, or BODY_ERROR when the words are
 // not a body plan (nothing is declined once emission starts).
 pub fn emit_body(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Cranelift]] {
-    emit_body_words(call_args(call), inout b, inout m)
+    let mut why: u64 = 0;
+    let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let answer = emit_body_words_why_divs(
+        call_args(call),
+        inout b,
+        inout m,
+        inout why,
+        inout wide_divs
+    );
+    if answer == HANDLED {
+        for k in 0..wide_divs.len() {
+            call_result(call, at64(in wide_divs, k));
+        }
+    }
+    answer
 }
 
 // `emit_body` over the request's words themselves: `[optimize, status,
@@ -7690,6 +7824,17 @@ pub fn emit_body_words_why(
     inout b: Builder,
     inout m: Module,
     inout why: u64
+) -> u64 eff [Ffi[Cranelift]] {
+    let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    emit_body_words_why_divs(sink args, inout b, inout m, inout why, inout wide_divs)
+}
+
+fn emit_body_words_why_divs(
+    sink args: ChunkSeq[u64],
+    inout b: Builder,
+    inout m: Module,
+    inout why: u64,
+    inout wide_divs: ChunkSeq[u64]
 ) -> u64 eff [Ffi[Cranelift]] {
     let count = args.len();
     let mut w = Words { args: args, at: 0 };
@@ -8007,6 +8152,7 @@ pub fn emit_body_words_why(
         hcap_names: ChunkSeq::new[u64](),
         hcap_slots: ChunkSeq::new[u64](),
         discard: invalid(),
+        wide_divs: ChunkSeq::new[u64](),
     };
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
@@ -8096,6 +8242,9 @@ pub fn emit_body_words_why(
     s.pre_views = pre_views;
     if !s.graph_rest(inout b, inout m, inout w, nb) {
         return BODY_ERROR;
+    }
+    for k in 0..s.wide_divs.len() {
+        wide_divs.push(at64(in s.wide_divs, k));
     }
     HANDLED
 }

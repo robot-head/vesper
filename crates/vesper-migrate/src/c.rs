@@ -779,16 +779,67 @@ impl Ctx {
         name_hint: Option<&str>,
     ) -> Result<(CType, bool), MigrateError> {
         let types: Vec<&TypeSpecifier> = types.into_iter().collect();
-        let ty = match types.as_slice() {
-            [] => CType::Refused(RefusalReason::UnsupportedType, "implicit int".into()),
-            [TypeSpecifier::Void] => CType::Void,
-            [TypeSpecifier::Bool] => CType::CBool,
-            [TypeSpecifier::Float | TypeSpecifier::Double]
-            | [TypeSpecifier::Long, TypeSpecifier::Double]
-            | [TypeSpecifier::TS18661Float(_)] => {
-                CType::Refused(RefusalReason::Floating, "floating point carrier".into())
+        let spec_kind = |t: &TypeSpecifier| -> u8 {
+            match t {
+                TypeSpecifier::Void => 1,
+                TypeSpecifier::Bool => 2,
+                TypeSpecifier::Float | TypeSpecifier::TS18661Float(_) => 3,
+                TypeSpecifier::Long => 4,
+                TypeSpecifier::Double => 5,
+                TypeSpecifier::TypedefName(_) => 6,
+                TypeSpecifier::Struct(_) => 7,
+                TypeSpecifier::Enum(_) => 8,
+                TypeSpecifier::Atomic(_) => 9,
+                _ => 0,
             }
-            [TypeSpecifier::TypedefName(id)] => {
+        };
+        let first_kind = types.first().map_or(0, |t| spec_kind(t));
+        let second_kind = types.get(1).map_or(0, |t| spec_kind(t));
+        let all_int_specs = types.iter().all(|t| {
+            matches!(
+                t,
+                TypeSpecifier::Signed
+                    | TypeSpecifier::Unsigned
+                    | TypeSpecifier::Char
+                    | TypeSpecifier::Short
+                    | TypeSpecifier::Int
+                    | TypeSpecifier::Long
+            )
+        });
+        #[cfg(feature = "vesper-port")]
+        let class = crate::binding::migrate_c_classify_base_type(
+            types.len(),
+            first_kind,
+            second_kind,
+            all_int_specs,
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let class = match types.len() {
+            0 => 0u8,
+            1 => match first_kind {
+                1 => 1,
+                2 => 2,
+                3 | 5 => 3,
+                6 => 4,
+                7 => 5,
+                8 => 6,
+                9 => 7,
+                _ if all_int_specs => 8,
+                _ => 9,
+            },
+            2 if first_kind == 4 && second_kind == 5 => 3,
+            _ if all_int_specs => 8,
+            _ => 9,
+        };
+        let ty = match class {
+            0 => CType::Refused(RefusalReason::UnsupportedType, "implicit int".into()),
+            1 => CType::Void,
+            2 => CType::CBool,
+            3 => CType::Refused(RefusalReason::Floating, "floating point carrier".into()),
+            4 => {
+                let TypeSpecifier::TypedefName(id) = types[0] else {
+                    unreachable!("class 4 requires TypedefName");
+                };
                 let n = &id.node.name;
                 if let Some(t) = builtin(n) {
                     t
@@ -801,8 +852,16 @@ impl Ctx {
                     )
                 }
             }
-            [TypeSpecifier::Struct(st)] => self.structure(&st.node, name_hint)?,
-            [TypeSpecifier::Enum(et)] => {
+            5 => {
+                let TypeSpecifier::Struct(st) = types[0] else {
+                    unreachable!("class 5 requires Struct");
+                };
+                self.structure(&st.node, name_hint)?
+            }
+            6 => {
+                let TypeSpecifier::Enum(et) = types[0] else {
+                    unreachable!("class 6 requires Enum");
+                };
                 let tag = et.node.identifier.as_ref().map(|i| i.node.name.clone());
                 let name = match tag.or_else(|| name_hint.map(str::to_owned)) {
                     Some(n) => n,
@@ -816,25 +875,11 @@ impl Ctx {
                 }
                 CType::Enum(name)
             }
-            [TypeSpecifier::Atomic(_)] => CType::Refused(
+            7 => CType::Refused(
                 RefusalReason::InteriorMutability,
                 "_Atomic types are shared mutable state".into(),
             ),
-            other
-                if other.iter().all(|t| {
-                    matches!(
-                        t,
-                        TypeSpecifier::Signed
-                            | TypeSpecifier::Unsigned
-                            | TypeSpecifier::Char
-                            | TypeSpecifier::Short
-                            | TypeSpecifier::Int
-                            | TypeSpecifier::Long
-                    )
-                }) =>
-            {
-                int_specifiers(other)
-            }
+            8 => int_specifiers(&types),
             _ => CType::Refused(
                 RefusalReason::UnsupportedType,
                 "unsupported type specifier".into(),
@@ -1975,7 +2020,32 @@ pub fn analyze_header(
         };
         let (base, base_const) = ctx.base_type(types, is_const, hint.as_deref())?;
         for d in declarators {
-            if let Some(DerivedDeclarator::KRFunction(_)) = d.derived.last().map(|x| &x.node) {
+            let is_kr_fn = matches!(
+                d.derived.last().map(|x| &x.node),
+                Some(DerivedDeclarator::KRFunction(_))
+            );
+            let is_fn = matches!(
+                d.derived.last().map(|x| &x.node),
+                Some(DerivedDeclarator::Function(_))
+            );
+            let is_typedef = storage == Some(StorageClassSpecifier::Typedef);
+            let is_static = storage == Some(StorageClassSpecifier::Static);
+            #[cfg(feature = "vesper-port")]
+            let action =
+                crate::binding::migrate_c_decl_action(is_kr_fn, is_fn, is_typedef, is_static);
+            #[cfg(not(feature = "vesper-port"))]
+            let action = if is_kr_fn {
+                1u8
+            } else if is_typedef {
+                if is_fn { 2 } else { 3 }
+            } else if !is_fn {
+                4
+            } else if is_static {
+                5
+            } else {
+                6
+            };
+            if action == 1 {
                 let name = match &d.kind.node {
                     DeclaratorKind::Identifier(i) => i.node.name.clone(),
                     _ => "<declarator>".into(),
@@ -1988,15 +2058,11 @@ pub fn analyze_header(
                 ));
                 continue;
             }
-            let is_fn = matches!(
-                d.derived.last().map(|x| &x.node),
-                Some(DerivedDeclarator::Function(_))
-            );
-            if storage == Some(StorageClassSpecifier::Typedef) {
+            if action == 2 || action == 3 {
                 ctx.count_item()?;
                 let (name, ty) = ctx.declarator(d, base.clone(), base_const);
                 let Some(name) = name else { continue };
-                if is_fn {
+                if action == 2 {
                     ctx.typedefs.insert(
                         name,
                         CType::Refused(RefusalReason::FunctionPointer, "function typedef".into()),
@@ -2010,7 +2076,7 @@ pub fn analyze_header(
                 }
                 continue;
             }
-            if !is_fn {
+            if action == 4 {
                 let name = match &d.kind.node {
                     DeclaratorKind::Identifier(i) => i.node.name.clone(),
                     _ => "<declarator>".into(),
@@ -2046,7 +2112,7 @@ pub fn analyze_header(
                 ));
             }
             let item = format!("fn {name}");
-            if storage == Some(StorageClassSpecifier::Static) {
+            if action == 5 {
                 ctx.refusals.push(Refusal::new(
                     item,
                     RefusalReason::UnsupportedItem,
@@ -2054,24 +2120,51 @@ pub fn analyze_header(
                 ));
                 continue;
             }
-            if fd.node.ellipsis == Ellipsis::Some {
-                ctx.refusals.push(Refusal::new(
-                    item,
-                    RefusalReason::Variadic,
-                    "variadic functions have no fixed ABI signature",
-                ));
-                continue;
-            }
-            if fd.node.parameters.len() > limits.parameters {
-                return Err(MigrateError::new(
-                    ErrorKind::Limit,
-                    None,
-                    format!("function `{name}` exceeds the parameter budget"),
-                ));
+            #[cfg(feature = "vesper-port")]
+            let proto_status = crate::binding::migrate_c_fn_proto_check(
+                fd.node.ellipsis == Ellipsis::Some,
+                fd.node.parameters.len() as u64,
+                limits.parameters as u64,
+                false,
+            );
+            #[cfg(not(feature = "vesper-port"))]
+            let proto_status = if fd.node.ellipsis == Ellipsis::Some {
+                1u8
+            } else if fd.node.parameters.len() > limits.parameters {
+                2
+            } else if fd.node.parameters.is_empty() {
+                3
+            } else {
+                0
+            };
+            match proto_status {
+                1 => {
+                    ctx.refusals.push(Refusal::new(
+                        item,
+                        RefusalReason::Variadic,
+                        "variadic functions have no fixed ABI signature",
+                    ));
+                    continue;
+                }
+                2 => {
+                    return Err(MigrateError::new(
+                        ErrorKind::Limit,
+                        None,
+                        format!("function `{name}` exceeds the parameter budget"),
+                    ));
+                }
+                3 => {
+                    ctx.refusals.push(Refusal::new(
+                        item,
+                        RefusalReason::UnsupportedItem,
+                        "`()` declares no prototype in C; write `(void)`",
+                    ));
+                    continue;
+                }
+                _ => {}
             }
             let mut params = vec![];
             let mut decayed = vec![];
-            let mut void_list = false;
             for (index, p) in fd.node.parameters.iter().enumerate() {
                 let mut pc = false;
                 let mut pt = vec![];
@@ -2101,7 +2194,6 @@ pub fn analyze_header(
                     None => (None, pbase),
                 };
                 if fd.node.parameters.len() == 1 && pname.is_none() && pty == CType::Void {
-                    void_list = true;
                     break;
                 }
                 // Array parameters decay to pointers.
@@ -2119,14 +2211,6 @@ pub fn analyze_header(
                 }
                 decayed.push(is_array);
                 params.push((pname.unwrap_or_else(|| format!("arg{index}")), pty));
-            }
-            if !void_list && params.is_empty() {
-                ctx.refusals.push(Refusal::new(
-                    item,
-                    RefusalReason::UnsupportedItem,
-                    "`()` declares no prototype in C; write `(void)`",
-                ));
-                continue;
             }
             let mut seen = BTreeSet::new();
             if let Some((dup, _)) = params.iter().find(|(n, _)| !seen.insert(n.clone())) {
