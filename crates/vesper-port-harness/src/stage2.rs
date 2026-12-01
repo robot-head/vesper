@@ -407,6 +407,8 @@ pub const EXE_OBJECT_TRAPPED: u64 = 4;
 /// the object (`OBJECT_PARKED` of @vesper/exe-builder).
 pub const EXE_OBJECT_PARKED: u64 = 7;
 
+const EXE_REQUEST_PHASE: &str = "request";
+
 /// The exe builder's phases after `request`, in order (#2931): each is one
 /// run of the builder that reads the files the phases before it parked
 /// beside the object. A package whose whole build outgrows Stage 2's 4 GiB
@@ -520,25 +522,33 @@ pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
     if whole.object != EXE_OBJECT_TRAPPED {
         return Ok(whole);
     }
-    let mut outcome = whole;
-    for phase in EXE_PHASES {
-        outcome = run_exe_builder(r, Some(phase))?;
-        if outcome.object != EXE_OBJECT_PARKED {
-            break;
+    run_exe_phases(r.object, None, |phase| run_exe_builder(r, Some(phase)))
+}
+
+/// Continue a parked request, or start with a request-only run for shipping.
+fn run_exe_phases(
+    object: &Path,
+    request: Option<&str>,
+    mut run: impl FnMut(&str) -> Result<ExeOutcome, String>,
+) -> Result<ExeOutcome, String> {
+    let result = (|| {
+        for phase in request.into_iter().chain(EXE_PHASES) {
+            let outcome = run(phase)?;
+            if outcome.object != EXE_OBJECT_PARKED {
+                return Ok(outcome);
+            }
         }
-    }
+        Err(format!(
+            "{}: the last phase parked its result",
+            object.display()
+        ))
+    })();
     for suffix in EXE_PHASE_SUFFIXES {
-        let mut parked = r.object.as_os_str().to_owned();
+        let mut parked = object.as_os_str().to_owned();
         parked.push(suffix);
         let _ = std::fs::remove_file(parked);
     }
-    if outcome.object == EXE_OBJECT_PARKED {
-        return Err(format!(
-            "{}: the last phase parked its result",
-            r.object.display()
-        ));
-    }
-    Ok(outcome)
+    result
 }
 
 /// One run of the exe builder: the whole build, or one phase.
@@ -549,7 +559,7 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
     let package = std::fs::canonicalize(&copy).map_err(|e| format!("{}: {e}", copy.display()))?;
     let status = r.scratch.join("vesper_exe.status");
     let _ = std::fs::remove_file(&status);
-    if phase.is_none() {
+    if phase.is_none() || phase == Some(EXE_REQUEST_PHASE) {
         // A plan from an earlier build of this object is not this one's.
         let mut stale = r.object.as_os_str().to_owned();
         stale.push(EXE_LINK_SUFFIX);
@@ -675,10 +685,10 @@ pub fn link_executable(
 }
 
 /// Builds `package` (a directory of regular files holding the declared
-/// package files and their dependencies) into the native executable `exe`: the exe
-/// builder's object (phased, see [`build_executable`]), then
-/// [`link_executable`]. `Err` says why no executable was made, including the
-/// exe builder's decline (#2931 front-end trap, native-lib refusals, #2918).
+/// package files and their dependencies) into the native executable `exe`.
+/// The compiler-sized package runs each guest phase in its own process,
+/// starting with `request`, then links with [`link_executable`].
+/// `Err` includes the first exe-builder decline or host failure.
 pub fn build_shipped(
     builder: &Path,
     wasmtime: &Path,
@@ -688,13 +698,16 @@ pub fn build_shipped(
     scratch: &Path,
 ) -> Result<(), String> {
     let object = scratch.join("shipped.o");
-    let built = build_executable(&ExeRequest {
+    let request = ExeRequest {
         builder,
         wasmtime,
         package,
         target,
         object: &object,
         scratch: &scratch.join("scratch"),
+    };
+    let built = run_exe_phases(&object, Some(EXE_REQUEST_PHASE), |phase| {
+        run_exe_builder(&request, Some(phase))
     })?;
     if built.object != BUILT {
         return Err(format!(
@@ -710,6 +723,98 @@ pub fn build_shipped(
 #[cfg(test)]
 mod link_tests {
     use super::*;
+
+    #[test]
+    fn runs_the_request_only_for_an_explicit_phased_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let object = dir.path().join("out.o");
+        let final_plan = vec![ExeLinkInput::Object(dir.path().join("foreign.o"))];
+        let object_phases = [
+            "walk",
+            "inline-input",
+            "inline",
+            "inline-apply",
+            "hoist",
+            "facts",
+            "main",
+            "object",
+        ];
+        for request in [Some(EXE_REQUEST_PHASE), None] {
+            let mut calls = Vec::new();
+            let outcome = run_exe_phases(&object, request, |phase| {
+                calls.push(phase.to_owned());
+                if phase == "object" {
+                    Ok(ExeOutcome {
+                        object: BUILT,
+                        error: String::new(),
+                        link: final_plan.clone(),
+                    })
+                } else {
+                    Ok(parse_exe_status("object 7\n").unwrap())
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                calls,
+                request.into_iter().chain(object_phases).collect::<Vec<_>>()
+            );
+            assert_eq!(outcome.object, BUILT);
+            assert_eq!(outcome.link, final_plan);
+        }
+    }
+
+    #[test]
+    fn a_phased_decline_stops_the_build_and_removes_parked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let object = dir.path().join("out.o");
+        let parked = dir.path().join("out.o.walk");
+        std::fs::write(&parked, []).unwrap();
+        let declined = parse_exe_status("object 6\nmissing foreign library").unwrap();
+        let mut calls = Vec::new();
+        let outcome = run_exe_phases(&object, Some(EXE_REQUEST_PHASE), |phase| {
+            calls.push(phase.to_owned());
+            if phase == EXE_REQUEST_PHASE {
+                Ok(parse_exe_status("object 7\n").unwrap())
+            } else {
+                Ok(declined.clone())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, [EXE_REQUEST_PHASE, "walk"]);
+        assert_eq!(outcome, declined);
+        assert!(!parked.exists());
+    }
+
+    #[test]
+    fn starting_a_request_discards_a_stale_link_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(package.join("Loom.toml"), "[package]\nname = \"example\"\n").unwrap();
+        let object = dir.path().join("out.o");
+        let link = dir.path().join("out.o.link");
+        let request = ExeRequest {
+            builder: &dir.path().join("builder.wasm"),
+            wasmtime: &dir.path().join("missing-runtime"),
+            package: &package,
+            target: "x86_64-unknown-linux-gnu",
+            object: &object,
+            scratch: &dir.path().join("scratch"),
+        };
+        for (phase, remains) in [
+            (None, false),
+            (Some(EXE_REQUEST_PHASE), false),
+            (Some("walk"), true),
+        ] {
+            std::fs::write(&link, "lib prior d\n").unwrap();
+            let err = run_exe_builder(&request, phase).unwrap_err();
+            assert!(
+                err.starts_with(&format!("{}: ", request.wasmtime.display())),
+                "{err}"
+            );
+            assert_eq!(link.exists(), remains);
+        }
+    }
 
     #[test]
     fn validates_link_plan_library_modes() {
