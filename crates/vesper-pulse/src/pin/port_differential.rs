@@ -11,6 +11,8 @@ const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 // Indices that wrap, sit at the ends and exceed any core count.
 const INDEXES: [usize; 9] = [0, 1, 2, 3, 7, 63, 64, 1000, usize::MAX];
 const MAX_REPORTED: u64 = 5;
+// The width of the subset mask, whose bits pick which allowed cores stay.
+const MASK_BITS: usize = u64::BITS as usize;
 const MIX_FIRST_SHIFT: u32 = 30;
 const MIX_SECOND_SHIFT: u32 = 27;
 const MIX_FINAL_SHIFT: u32 = 31;
@@ -90,7 +92,7 @@ fn vesper_pinning_matches_core_affinity() {
         let mut subset: Vec<usize> = all
             .iter()
             .enumerate()
-            .filter(|(k, _)| (mask >> (k % 64)) & 1 == 1)
+            .filter(|(k, _)| (mask >> (k % MASK_BITS)) & 1 == 1)
             .map(|(_, &c)| c)
             .collect();
         if subset.is_empty() {
