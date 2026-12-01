@@ -2912,3 +2912,207 @@ pub fn migrate_rust_enum_carrier(
     }
     carrier
 }
+
+// Rust raw pointer annotation validation & classification:
+// pointee_kind: 0=Scalar, 1=KnownStruct, 2=Other
+// Returns:
+// 0: Slice
+// 1: SinglePointer
+// 2: Refused(RawPointerWithoutAnnotation)
+// 3: Refused(BadAnnotation - *const annotated writes)
+// 4: Refused(OpaquePointer)
+// 5: Refused(BadAnnotation - len must name following usize parameter)
+pub fn migrate_rust_classify_raw_ptr(
+    has_note: bool,
+    note_writes: bool,
+    mutable: bool,
+    pointee_kind: u8,
+    has_len: bool,
+    next_matches_len_usize: bool,
+) -> u8 {
+    if !has_note {
+        return 2;
+    }
+    if note_writes && !mutable {
+        return 3;
+    }
+    if pointee_kind > 1 {
+        return 4;
+    }
+    if has_len {
+        if !next_matches_len_usize {
+            return 5;
+        }
+        return 0;
+    }
+    1
+}
+
+fn slice_ranges_eq(
+    in a: Slice[u8],
+    a_start: u64,
+    a_len: u64,
+    in b: Slice[u8],
+    b_start: u64,
+    b_len: u64,
+) -> bool {
+    if a_len != b_len {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < a_len {
+        let ba = match a.try_get(wrapping_add(a_start, i)) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let bb = match b.try_get(wrapping_add(b_start, i)) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if ba != bb {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// Returns the 0-based index of the first struct-pointee name not in `laid_out`,
+// or `u64::MAX` (`18446744073709551615`) if every struct pointee is laid out.
+pub fn migrate_synth_first_unlaid_pointee(
+    in laid_out_buf: Slice[u8],
+    in laid_out_starts: Slice[u64],
+    in laid_out_lens: Slice[u64],
+    in pointees_buf: Slice[u8],
+    in pointees_starts: Slice[u64],
+    in pointees_lens: Slice[u64],
+) -> u64 {
+    let n = pointees_starts.len();
+    let m = laid_out_starts.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let p_start = match pointees_starts.try_get(i) {
+            Some(v) => v,
+            None => 0,
+        };
+        let p_len = match pointees_lens.try_get(i) {
+            Some(v) => v,
+            None => 0,
+        };
+        let mut found = false;
+        let mut j: u64 = 0;
+        while j < m {
+            let l_start = match laid_out_starts.try_get(j) {
+                Some(v) => v,
+                None => 0,
+            };
+            let l_len = match laid_out_lens.try_get(j) {
+                Some(v) => v,
+                None => 0,
+            };
+            if slice_ranges_eq(in pointees_buf, p_start, p_len, in laid_out_buf, l_start, l_len) {
+                found = true;
+                break;
+            }
+            j = wrapping_add(j, 1);
+        }
+        if !found {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+    18446744073709551615
+}
+
+// Rust path type segment classification:
+// 0: InteriorMutability (Cell/RefCell/UnsafeCell/OnceCell/LazyCell/SyncUnsafeCell/Mutex/RwLock/OnceLock/LazyLock/Rc/Arc/Weak/Atomic*)
+// 1..=9: Scalar (u8, i8, u16, i16, u32, i32, u64, i64, usize)
+// 10: bool, 11: str, 12: isize, 13: u128|i128|char, 14: f32|f64
+// 15: String, 16: Vec|Option|Box, 17: Result, 18: Self, 19: Named/Other
+pub fn migrate_rust_path_type_tag(in name: Slice[u8]) -> u8 {
+    let n = name.len();
+    if n >= 6 && slice_eq_str(in name, 0, 6, in "Atomic") {
+        return 0;
+    }
+    if slice_eq_str(in name, 0, n, in "Cell")
+        || slice_eq_str(in name, 0, n, in "RefCell")
+        || slice_eq_str(in name, 0, n, in "UnsafeCell")
+        || slice_eq_str(in name, 0, n, in "OnceCell")
+        || slice_eq_str(in name, 0, n, in "LazyCell")
+        || slice_eq_str(in name, 0, n, in "SyncUnsafeCell")
+        || slice_eq_str(in name, 0, n, in "Mutex")
+        || slice_eq_str(in name, 0, n, in "RwLock")
+        || slice_eq_str(in name, 0, n, in "OnceLock")
+        || slice_eq_str(in name, 0, n, in "LazyLock")
+        || slice_eq_str(in name, 0, n, in "Rc")
+        || slice_eq_str(in name, 0, n, in "Arc")
+        || slice_eq_str(in name, 0, n, in "Weak")
+    {
+        return 0;
+    }
+    if slice_eq_str(in name, 0, n, in "u8") {
+        return 1;
+    }
+    if slice_eq_str(in name, 0, n, in "i8") {
+        return 2;
+    }
+    if slice_eq_str(in name, 0, n, in "u16") {
+        return 3;
+    }
+    if slice_eq_str(in name, 0, n, in "i16") {
+        return 4;
+    }
+    if slice_eq_str(in name, 0, n, in "u32") {
+        return 5;
+    }
+    if slice_eq_str(in name, 0, n, in "i32") {
+        return 6;
+    }
+    if slice_eq_str(in name, 0, n, in "u64") {
+        return 7;
+    }
+    if slice_eq_str(in name, 0, n, in "i64") {
+        return 8;
+    }
+    if slice_eq_str(in name, 0, n, in "usize") {
+        return 9;
+    }
+    if slice_eq_str(in name, 0, n, in "bool") {
+        return 10;
+    }
+    if slice_eq_str(in name, 0, n, in "str") {
+        return 11;
+    }
+    if slice_eq_str(in name, 0, n, in "isize") {
+        return 12;
+    }
+    if slice_eq_str(in name, 0, n, in "u128")
+        || slice_eq_str(in name, 0, n, in "i128")
+        || slice_eq_str(in name, 0, n, in "char")
+    {
+        return 13;
+    }
+    if slice_eq_str(in name, 0, n, in "f32") || slice_eq_str(in name, 0, n, in "f64") {
+        return 14;
+    }
+    if slice_eq_str(in name, 0, n, in "String") {
+        return 15;
+    }
+    if slice_eq_str(in name, 0, n, in "Vec")
+        || slice_eq_str(in name, 0, n, in "Option")
+        || slice_eq_str(in name, 0, n, in "Box")
+    {
+        return 16;
+    }
+    if slice_eq_str(in name, 0, n, in "Result") {
+        return 17;
+    }
+    if slice_eq_str(in name, 0, n, in "Self") {
+        return 18;
+    }
+    19
+}
