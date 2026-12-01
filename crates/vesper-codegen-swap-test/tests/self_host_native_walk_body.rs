@@ -5499,6 +5499,14 @@ fn tagged[T: mod copy](x: T, k: i64) -> i64 {
 fn first[T: mod copy](p: Pair[T]) -> T {
     p.a
 }
+fn early[T: mod copy](x: Option[T], k: i64) -> i64 {
+    match x {
+        Option::Some(v) => wrapping_add(k, 1),
+        _ => {
+            return 0;
+        },
+    }
+}
 fn swap[T: mod copy](p: Pair[T]) -> Pair[T] {
     Pair { a: p.b, b: p.a }
 }
@@ -5520,11 +5528,14 @@ fn main() -> i64 {
     let g: i64 = nth(p, 3);
     let q: Pair[u8] = swap(Pair { a: 1, b: 2 });
     let h: i64 = id(a);
+    let none: Option[u8] = Option::None;
+    let k1: i64 = early(Option::Some(3), 5);
+    let k2: i64 = early(none, 9);
     let dd: i64 = if d > 2.0 { 1 } else { 0 };
     let cc: i64 = if c { 1 } else { 0 };
     wrapping_add(
         wrapping_add(wrapping_add(a, widen_i64(b)), wrapping_add(cc, dd)),
-        wrapping_add(wrapping_add(e, f), wrapping_add(wrapping_add(g, h), widen_i64(q.a))),
+        wrapping_add(wrapping_add(e, f), wrapping_add(wrapping_add(g, h), wrapping_add(widen_i64(q.a), wrapping_add(k1, k2)))),
     )
 }
 ";
@@ -5565,7 +5576,7 @@ fn vesper_generic_instances_match() {
 /// four) at both optimizer settings, once per comparison (a JIT-running
 /// host compares each setting twice). The `Pair` instances wait on plain
 /// generic products in the planner (#2689).
-const MIN_GENERIC_INSTANCES: u64 = 14;
+const MIN_GENERIC_INSTANCES: u64 = 16;
 
 // #2653: a slice's `try_get` fused with its block's `match`
 // (`seq_native::fused_reads`): the bounds check and element address in
@@ -8134,6 +8145,146 @@ fn vesper_extend_lowers_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_EXTEND_LOWERS_EMITTED: u64 = 4;
 
+/// `String::clear` of an `inout` string, a local and a struct's field
+/// (kit's `note_clear`), with and without content.
+const STR_CLEARS: &str = "
+struct Note {
+    text: String,
+}
+
+fn clear_into(inout s: String) -> u64 {
+    s.clear();
+    s.len()
+}
+
+fn clear_field(inout n: Note) -> u64 {
+    n.text.clear();
+    n.text.len()
+}
+
+fn clear_local(in tail: Str) -> u64 {
+    let mut s = String::with_capacity(8);
+    s.push_str(tail);
+    s.clear();
+    s.push_str(\"b\");
+    s.len()
+}
+
+fn main() -> i64 {
+    let mut s = String::with_capacity(8);
+    s.push_str(\"xy\");
+    let mut n = Note { text: String::with_capacity(8) };
+    n.text.push_str(\"zw\");
+    let a = clear_into(inout s);
+    let b = clear_field(inout n);
+    let c = clear_local(in \"hello\");
+    wrapping_i64(wrapping_add(a, wrapping_add(b, c)))
+}
+";
+
+#[test]
+fn vesper_str_clears_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(STR_CLEARS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("str_clears", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "str_clears: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_STR_CLEARS_EMITTED / 2
+        } else {
+            MIN_STR_CLEARS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} string clear functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `STR_CLEARS`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_STR_CLEARS_EMITTED: u64 = 4;
+
+/// An array indexed through a value the walk holds as a pointer, not a
+/// place (kinetic's `aba`): a call's array result (`axis[0]`), a local
+/// array read for several elements, and a row of a nested array (`e[r][c]`).
+const ARRAY_COPY_BASES: &str = "
+fn get3(in v: [f64; 6], at: u64) -> [f64; 3] {
+    [v[at % 6], v[0], v[at % 5]]
+}
+
+fn from_call(in v: [f64; 6], at: u64) -> f64 {
+    let axis = get3(in v, at);
+    axis[0] * axis[1] + axis[2]
+}
+
+fn call_direct(in v: [f64; 6]) -> f64 {
+    get3(in v, 7)[1]
+}
+
+fn nested(c: f64) -> f64 {
+    let e: [[f64; 3]; 3] = [[1.0, 0.0, c], [0.0, 1.0, 0.0], [c, 0.0, 1.0]];
+    let mut s: f64 = 0.0;
+    for r in 0..3 {
+        for k in 0..3 {
+            s = s + e[r][k] * c;
+        }
+    }
+    s
+}
+
+fn main() -> i64 {
+    let v: [f64; 6] = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5];
+    let a = from_call(in v, 1);
+    let b = call_direct(in v);
+    let c = nested(2.0);
+    wrapping_i64(0)
+}
+";
+
+#[test]
+fn vesper_array_copy_bases_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(ARRAY_COPY_BASES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("array_copy_bases", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "array_copy_bases: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_ARRAY_COPY_BASES_EMITTED / 2
+        } else {
+            MIN_ARRAY_COPY_BASES_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} array copy-base functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `ARRAY_COPY_BASES`' functions emitted from Vesper on this test's thread,
+/// both settings, both comparisons of a JIT-running host.
+const MIN_ARRAY_COPY_BASES_EMITTED: u64 = 14;
+
 /// `pop` of a `ChunkSeq` whose `Option` result is dropped or kept in
 /// memory (lean_syntax's `truncate_scope`), through a field of a struct
 /// lent `inout`, and of struct elements.
@@ -10675,6 +10826,441 @@ fn vesper_box_bodies_match() {
         let names = EMITTED_NAMES.with(|n| n.take());
         eprintln!("box_tree: {}; emitted {names:?}", total.summary());
         for f in BOX_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `Box::new` typed `Box[dyn Trait]` of a value whose type needs no drop
+/// (#3987): the block holds the vtable address, then the value. Calls
+/// through the vtable and drops of the box stay with the walk.
+const DYN_BOX_FUNCTIONS: [&str; 1] = ["gain"];
+
+const DYN_BOX: &str = "
+trait Proc {
+    fn step(inout self, x: i64) -> i64;
+}
+struct Gain {
+    k: i64
+}
+impl Proc for Gain {
+    fn step(inout self, x: i64) -> i64 {
+        wrapping_mul(x, self.k)
+    }
+}
+fn gain(k: i64, n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        Box::new(Gain { k: k })
+    } else {
+        gain(k, wrapping_sub(n, 1))
+    }
+}
+trait Get {
+    fn get(in self) -> i64;
+}
+impl Get for i64 {
+    fn get(in self) -> i64 {
+        self
+    }
+}
+fn scalar(k: i64, n: u64) -> Box[dyn Get] {
+    if n == 0 {
+        Box::new(k)
+    } else {
+        scalar(k, wrapping_sub(n, 1))
+    }
+}
+struct Owner {
+    b: Box[i64]
+}
+impl Proc for Owner {
+    fn step(inout self, x: i64) -> i64 {
+        x
+    }
+}
+fn owner(k: i64, n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        Box::new(Owner { b: Box::new(k) })
+    } else {
+        owner(k, wrapping_sub(n, 1))
+    }
+}
+fn main() -> i64 {
+    let s = scalar(7, 1);
+    let mut o = owner(2, 1);
+    let mut p = gain(3, 2);
+    p.step(5)
+}
+";
+
+#[test]
+fn vesper_dyn_box_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DYN_BOX);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("dyn_box", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("dyn_box: {}; emitted {names:?}", total.summary());
+        for f in DYN_BOX_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `Box::new` typed `Box[dyn Trait]` of a value whose type owns a sequence
+/// (#3987): the vtable's word 0 holds `__vesper_dyn_drop_*`, a helper that
+/// frees the value's sequence.
+const DYN_BOX_DROP_FUNCTIONS: [&str; 1] = ["delay"];
+
+const DYN_BOX_DROP: &str = "
+trait Proc {
+    fn step(inout self, x: i64) -> i64;
+}
+struct Delay {
+    line: ChunkSeq[i64]
+}
+impl Proc for Delay {
+    fn step(inout self, x: i64) -> i64 {
+        x
+    }
+}
+fn delay(n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        let mut line = ChunkSeq::new[i64]();
+        line.push(1);
+        Box::new(Delay { line: line })
+    } else {
+        delay(wrapping_sub(n, 1))
+    }
+}
+fn main() -> i64 {
+    let mut p = delay(2);
+    p.step(5)
+}
+";
+
+#[test]
+fn vesper_dyn_box_drop_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DYN_BOX_DROP);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("dyn_box_drop", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("dyn_box_drop: {}; emitted {names:?}", total.summary());
+        for f in DYN_BOX_DROP_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A struct field projected out of a call's struct result (the warp
+/// recovery port's `scan(..).pto`): its words are copied into zeroed
+/// storage.
+const PROJECT_COPY_FUNCTIONS: [&str; 1] = ["inner_of"];
+
+const PROJECT_COPY: &str = "
+copy struct Inner {
+    a: u64,
+    b: u64
+}
+copy struct Outer {
+    x: u64,
+    inner: Inner
+}
+fn make(n: u64) -> Outer {
+    if n == 0 {
+        Outer { x: 1, inner: Inner { a: 2, b: 3 } }
+    } else {
+        make(wrapping_sub(n, 1))
+    }
+}
+fn inner_of(n: u64) -> Inner {
+    if n == 0 {
+        make(1).inner
+    } else {
+        inner_of(wrapping_sub(n, 1))
+    }
+}
+fn main() -> u64 {
+    let i = inner_of(2);
+    wrapping_add(i.a, i.b)
+}
+";
+
+#[test]
+fn vesper_project_copy_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(PROJECT_COPY);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("project_copy", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("project_copy: {}; emitted {names:?}", total.summary());
+        for f in PROJECT_COPY_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// An `inout` borrow of a split local that inlining left unused
+/// (codegen-export `read_iface`, #4667): an inlined cursor method reads and
+/// advances its `self.pos`, so the cursor splits into its word and the
+/// `inout` Read of it lends nothing. The walk still stores the words of that
+/// read; so does the Vesper plan, with 0 CLIF/object/run differences.
+const INOUT_SPLIT_CURSOR_READ: &str = "
+struct Cursor {
+    pos: u64,
+}
+impl Cursor {
+    fn word(inout self, in bytes: Slice[u8]) -> u64 {
+        let value = wrapping_add(bytes.len(), self.pos);
+        self.pos = wrapping_add(self.pos, 8);
+        value
+    }
+}
+fn read_cursor(in b: Slice[u8]) -> u64 {
+    let mut r = Cursor { pos: 0 };
+    let count = r.word(in b);
+    let total = r.word(in b);
+    wrapping_add(count, total)
+}
+fn main() -> u64 {
+    read_cursor(in \"abcd\".as_bytes())
+}
+";
+
+#[test]
+fn vesper_inout_split_cursor_reads_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INOUT_SPLIT_CURSOR_READ);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the split cursor program does not build: {e}");
+        }
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|n| n.borrow_mut().clear());
+        let total = both("inout_split_cursor_read", &checked.world, true);
+        eprintln!("inout_split_cursor_read: {}", total.summary());
+        let names = EMITTED_NAMES.with(|n| n.take());
+        let optimized = EMITTED_OPTIMIZED.with(|n| n.take());
+        for list in [&names, &optimized] {
+            assert!(
+                list.iter().any(|f| f == "read_cursor"),
+                "read_cursor should come from Vesper: {list:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `kafka_api::batch_head`'s shape: a `ChunkSeq` result built in a function
+/// with `handle Fail` blocks over `inout` cursor helpers, and a wrapper
+/// that only forwards to it.
+/// Times the handled-head fixture emits `head` from Vesper: optimize on and
+/// off, each built to an object and JIT-run.
+const HANDLED_HEAD_BUILDS: usize = 4;
+
+const HANDLED_HEAD: &str = "
+pub copy enum HeadErr {
+    Short,
+    Proto(u64),
+    Code(i64),
+}
+fn fail_short() eff [Fail[HeadErr]] {
+    Fail::raise(HeadErr::Short);
+}
+fn read_word(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[HeadErr]] {
+    match b.try_read_u32_be(at) {
+        Option::Some(x) => {
+            at = wrapping_add(at, 4);
+            wrapping_i64(widen_u64(x))
+        },
+        Option::None => {
+            fail_short();
+            0
+        },
+    }
+}
+fn read_byte(in b: Slice[u8], inout at: u64) -> i64 eff [Fail[HeadErr]] {
+    match b.try_get(at) {
+        Option::Some(x) => {
+            at = wrapping_add(at, 1);
+            wrapping_i64(widen_u64(x))
+        },
+        Option::None => {
+            fail_short();
+            0
+        },
+    }
+}
+pub fn head(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
+    let mut r#out = ChunkSeq::with_capacity[i64](4);
+    let mut at: u64 = at0;
+    let res = handle Fail[HeadErr] in {
+        let _ = read_word(in b, inout at);
+        let magic = read_byte(in b, inout at);
+        if magic != 2 { 4 } else { 0 }
+    } with {
+        return x => x,
+        raise(e, k) => 3,
+    };
+    r#out.push(res);
+    r#out
+}
+pub fn head_wrapper(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
+    head(in b, at0)
+}
+fn main() -> u64 {
+    let mut bytes = ChunkSeq::with_capacity[u8](16);
+    for i in 0..16 {
+        bytes.push(wrapping_u8(i));
+    }
+    let a = head_wrapper(in bytes.as_slice(), 0);
+    let c = head_wrapper(in bytes.as_slice(), 9);
+    wrapping_add(a.len(), c.len())
+}
+";
+
+#[test]
+fn vesper_handled_head_wrapper_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(HANDLED_HEAD);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("handled head", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!(
+            "handled head: {}; {} functions emitted from Vesper",
+            total.summary(),
+            names.len()
+        );
+        // `head` calls `read_word` and `read_byte` inside its handlers,
+        // lending the cursor `at` by the handler's alias of it (`$slotN_at`):
+        // it is emitted from Vesper only when those calls resolve their
+        // places.
+        let heads = names.iter().filter(|f| *f == "head").count();
+        assert_eq!(heads, HANDLED_HEAD_BUILDS, "{names:?}");
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A call through the vtable of a `Box[dyn Trait]` receiver (#3987): the
+/// slot is loaded from the table at the block's start and called with the
+/// value's address. A receiver read from a sequence element (`step_at`,
+/// `run_from`: still declined by the sequence arm) and a handler-effectful
+/// slot stay with the walk.
+const DYN_CALL_FUNCTIONS: [&str; 3] = ["apply", "twice", "look"];
+
+const DYN_CALL: &str = "
+trait Proc {
+    fn step(inout self, x: i64) -> i64;
+    fn peek(in self, x: i64) -> i64;
+}
+struct Gain {
+    k: i64
+}
+impl Proc for Gain {
+    fn step(inout self, x: i64) -> i64 {
+        wrapping_mul(x, self.k)
+    }
+    fn peek(in self, x: i64) -> i64 {
+        wrapping_add(x, self.k)
+    }
+}
+struct Bias {
+    b: i64
+}
+impl Proc for Bias {
+    fn step(inout self, x: i64) -> i64 {
+        wrapping_add(x, self.b)
+    }
+    fn peek(in self, x: i64) -> i64 {
+        wrapping_sub(x, self.b)
+    }
+}
+fn apply(inout p: Box[dyn Proc], x: i64) -> i64 {
+    p.step(x)
+}
+fn look(inout p: Box[dyn Proc], x: i64) -> i64 {
+    p.peek(x)
+}
+fn twice(inout p: Box[dyn Proc], x: i64) -> i64 {
+    let y = p.step(x);
+    p.step(y)
+}
+struct Graph {
+    procs: ChunkSeq[Box[dyn Proc]],
+    runs: u64
+}
+fn step_at(inout g: Graph, i: u64, v: i64) -> i64 eff [Fail[RuntimeError]] {
+    g.procs[i].step(v)
+}
+fn run_from(inout g: Graph, i: u64, v: i64) -> i64 eff [Fail[RuntimeError]] {
+    if i < g.procs.len() {
+        let w = g.procs[i].step(v);
+        run_from(inout g, wrapping_add(i, 1), w)
+    } else {
+        v
+    }
+}
+fn main() -> i64 {
+    let mut a: Box[dyn Proc] = Box::new(Gain { k: 3 });
+    let mut b: Box[dyn Proc] = Box::new(Bias { b: 4 });
+    let x = wrapping_add(wrapping_add(apply(inout a, 5), twice(inout b, 1)), look(inout a, 2));
+    let mut procs = ChunkSeq::with_capacity[Box[dyn Proc]](2);
+    procs.push(Box::new(Gain { k: 2 }));
+    procs.push(Box::new(Bias { b: 7 }));
+    let mut g = Graph { procs: procs, runs: 0 };
+    let y = handle Fail[RuntimeError] in {
+        wrapping_add(step_at(inout g, 1, 6), run_from(inout g, 0, 6))
+    } with {
+        return v => v,
+        raise(e, k) => 0
+    };
+    wrapping_add(x, y)
+}
+";
+
+#[test]
+fn vesper_dyn_call_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DYN_CALL);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("dyn_call", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("dyn_call: {}; emitted {names:?}", total.summary());
+        for f in DYN_CALL_FUNCTIONS {
             assert!(
                 names.iter().any(|n| n == f),
                 "{f} was not emitted from Vesper ({names:?})"
