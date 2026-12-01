@@ -1,20 +1,23 @@
-// A Set[bool] is completely determined by two membership propositions.
+// A Boolean collection has one cell per key. Sets use only membership;
+// maps additionally store a Boolean value in each present cell.
 // Each word below is one proposition over the bounded Boolean input table.
 use self::boolean_contract::{
     Parser, Report, Postcondition, advance, kind, spells, take, take_word, token_spells, unlocated
 };
-use self::standard_import::{SORT_SET};
+use self::standard_import::{SORT_MAP, SORT_SET};
 use self::{MAX_BOOLEAN_PARAMETERS, check_boolean_lemma_with_receipts};
-use @vesper/coma::contract::{INVALID, VERIFIED};
+use @vesper/coma::contract::{INVALID, VACUOUS, VERIFIED};
 use @vesper/coma::receipt_stream::{Receipts};
 use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::util::{shl, w32};
 use @vesper/front::kinds::{
-    k_and, k_bang, k_colon, k_comma, k_dot, k_eof, k_eq, k_eq_eq, k_fn, k_gt, k_l_brace,
-    k_l_bracket, k_l_paren, k_lower, k_ne, k_or, k_r_brace, k_r_bracket, k_r_paren, k_tilde
+    k_and, k_bang, k_colon, k_colon_colon, k_comma, k_dot, k_eof, k_eq, k_eq_eq, k_fn, k_gt,
+    k_l_brace, k_l_bracket, k_l_paren, k_lower, k_ne, k_or, k_r_brace, k_r_bracket, k_r_paren,
+    k_tilde
 };
 
 pub const EMPTY: Str = "set_new";
+pub const EMPTY_MAP: Str = "map_new";
 const BOOLEAN: Str = "bool";
 const INSERTED: Str = "inserted";
 const REMOVED: Str = "removed";
@@ -22,8 +25,16 @@ const UNION: Str = "union";
 const INTERSECTION: Str = "intersection";
 const DIFFERENCE: Str = "difference";
 const CONTAINS: Str = "contains";
+const GET: Str = "get";
+const OPTION: Str = "Option";
+const SOME: Str = "Some";
+const NONE: Str = "None";
 const SET_EQUAL: Str = "=~=";
 const MEMBERSHIP_BITS: u64 = 2;
+const MAP_BITS: u64 = 4;
+const FALSE_VALUE_OFFSET: u64 = 2;
+const TRUE_VALUE_OFFSET: u64 = 3;
+const MAX_FINITE_BITS: u64 = 8;
 const MAX_DEPTH: u64 = 48;
 const IMPLICATION: u64 = 1;
 const DISJUNCTION: u64 = 2;
@@ -35,18 +46,32 @@ const FULL_TABLE: u64 = 18446744073709551615;
 copy struct Binding {
     name: u32,
     index: u64,
-    set: bool
+    sort: Sort
 }
 
-copy struct Members {
-    on_false: u64,
-    on_true: u64
+copy enum Sort {
+    Element,
+    Set,
+    Map
+}
+
+copy struct Cell {
+    present: u64,
+    value: u64
+}
+
+copy struct Collection {
+    sort: Sort,
+    on_false: Cell,
+    on_true: Cell
 }
 
 struct Environment {
     bindings: ChunkSeq[Binding],
     assignments: u64,
-    domain: u64
+    domain: u64,
+    tabulated: u64,
+    fixed: u64
 }
 
 pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
@@ -57,6 +82,8 @@ pub fn detected(in p: Parser, in src: Slice[u8]) -> bool {
         }
         if token_spells(in p.tokens, i, in src, in SORT_SET)
             || token_spells(in p.tokens, i, in src, in EMPTY)
+            || token_spells(in p.tokens, i, in src, in SORT_MAP)
+            || token_spells(in p.tokens, i, in src, in EMPTY_MAP)
         {
             return true;
         }
@@ -92,7 +119,13 @@ fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Signature] {
     if !take(inout p, k_l_paren()) {
         return Option::None;
     }
-    let mut env = Environment { bindings: ChunkSeq::new[Binding](), assignments: 0, domain: 0 };
+    let mut env = Environment {
+        bindings: ChunkSeq::new[Binding](),
+        assignments: 0,
+        domain: 0,
+        tabulated: 0,
+        fixed: 0
+    };
     let mut arity = 0u64;
     while kind(in p) != k_r_paren() {
         let _borrow = take_word(inout p, in src, in "in");
@@ -103,16 +136,26 @@ fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Signature] {
         {
             return Option::None;
         }
-        let set = take_word(inout p, in src, in SORT_SET);
-        if set && !take(inout p, k_l_bracket()) {
+        let sort = if take_word(inout p, in src, in SORT_SET) {
+            Sort::Set
+        } else if take_word(inout p, in src, in SORT_MAP) {
+            Sort::Map
+        } else {
+            Sort::Element
+        };
+        if !read_sort(inout p, in src, sort) {
             return Option::None;
         }
-        if !take_word(inout p, in src, in BOOLEAN) || (set && !take(inout p, k_r_bracket())) {
-            return Option::None;
-        }
-        env.bindings.push(Binding { name: name, index: arity, set: set });
-        arity = wrapping_add(arity, if set { MEMBERSHIP_BITS } else { 1 });
-        if arity > MAX_BOOLEAN_PARAMETERS {
+        env.bindings.push(Binding { name: name, index: arity, sort: sort });
+        arity = wrapping_add(
+            arity,
+            match sort {
+                Sort::Set => MEMBERSHIP_BITS,
+                Sort::Map => MAP_BITS,
+                Sort::Element => 1,
+            }
+        );
+        if arity > MAX_FINITE_BITS {
             return Option::None;
         }
         if !take(inout p, k_comma()) {
@@ -122,13 +165,29 @@ fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Signature] {
     if !take(inout p, k_r_paren()) {
         return Option::None;
     }
-    env.assignments = shl(1, wrapping_u32(arity));
+    env.tabulated = if arity > MAX_BOOLEAN_PARAMETERS {
+        MAX_BOOLEAN_PARAMETERS
+    } else {
+        arity
+    };
+    env.assignments = shl(1, wrapping_u32(env.tabulated));
     env.domain = if env.assignments == TABLE_BITS {
         FULL_TABLE
     } else {
         wrapping_sub(shl(1, wrapping_u32(env.assignments)), 1)
     };
     Option::Some(Signature { name: name, symbol: symbol, arity: arity, environment: env })
+}
+
+fn read_sort(inout p: Parser, in src: Slice[u8], sort: Sort) -> bool {
+    if sort == Sort::Element {
+        return take_word(inout p, in src, in BOOLEAN);
+    }
+    take(inout p, k_l_bracket())
+        && take_word(inout p, in src, in BOOLEAN)
+        && (sort == Sort::Set
+            || (take(inout p, k_comma()) && take_word(inout p, in src, in BOOLEAN)))
+        && take(inout p, k_r_bracket())
 }
 
 pub fn check(
@@ -138,11 +197,44 @@ pub fn check(
     inout receipts: Receipts
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
-    let sig = match signature(inout p, in src) {
+    let mut sig = match signature(inout p, in src) {
         Option::Some(v) => v,
         Option::None => return (String::new(), invalid),
     };
-    let mut pre = sig.environment.domain;
+    let start = p.pos;
+    let previous = p.last_end;
+    let mut admitted = false;
+    let mut vacuous = invalid;
+    let slices = shl(1, wrapping_u32(wrapping_sub(sig.arity, sig.environment.tabulated)));
+    for slice in 0..slices {
+        p.pos = start;
+        p.last_end = previous;
+        sig.environment.fixed = slice;
+        let outcome = check_slice(inout p, in src, in sig.environment, budget, inout receipts);
+        if outcome.status == VACUOUS {
+            vacuous = outcome;
+        } else if outcome.status == VERIFIED {
+            admitted = true;
+        } else {
+            return (sig.name, outcome);
+        }
+    }
+    if !admitted {
+        return (sig.name, vacuous);
+    }
+    p.declared.push(sig.symbol);
+    (sig.name, unlocated(VERIFIED))
+}
+
+fn check_slice(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    let invalid = unlocated(INVALID);
+    let mut pre = env.domain;
     let mut goals = ChunkSeq::new[Postcondition]();
     loop {
         let start = w32(in p.tokens.start, p.pos);
@@ -150,9 +242,9 @@ pub fn check(
         if !post && !take_word(inout p, in src, in "requires") {
             break;
         }
-        let table = match formula(inout p, in src, in sig.environment, IMPLICATION, 0) {
+        let table = match formula(inout p, in src, in env, IMPLICATION, 0) {
             Option::Some(v) => v,
-            Option::None => return (sig.name, invalid),
+            Option::None => return invalid,
         };
         if post {
             goals.push(Postcondition { table: table, start: start, end: p.last_end });
@@ -161,25 +253,32 @@ pub fn check(
         }
     }
     if goals.len() == 0 || !take(inout p, k_l_brace()) || !take(inout p, k_r_brace()) {
-        return (sig.name, invalid);
+        return invalid;
     }
     for goal in goals {
         let status = check_boolean_lemma_with_receipts(
-            sig.arity,
+            env.tabulated,
             pre,
             goal.table,
             budget,
             inout receipts
         );
         if status != VERIFIED {
-            return (sig.name, Report { status: status, start: goal.start, end: goal.end });
+            return Report { status: status, start: goal.start, end: goal.end };
         }
     }
-    p.declared.push(sig.symbol);
-    (sig.name, unlocated(VERIFIED))
+    unlocated(VERIFIED)
 }
 
 fn input(in env: Environment, index: u64) -> u64 {
+    if index >= env.tabulated {
+        let pinned = shl(1, wrapping_u32(wrapping_sub(index, env.tabulated)));
+        return if (env.fixed & pinned) != 0 {
+            env.domain
+        } else {
+            0
+        };
+    }
     let mut table = 0u64;
     for row in 0..env.assignments {
         if (row & shl(1, wrapping_u32(index))) != 0 {
@@ -207,7 +306,7 @@ fn element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u6
     }
     match binding(in env, token_sym(in p.tokens, p.pos)) {
         Option::Some(b) => {
-            if b.set || !take(inout p, k_lower()) {
+            if b.sort != Sort::Element || !take(inout p, k_lower()) {
                 Option::None
             } else {
                 Option::Some(input(in env, b.index))
@@ -217,30 +316,48 @@ fn element(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u6
     }
 }
 
-fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[Members] {
+fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[Collection] {
     if depth >= MAX_DEPTH {
         return Option::None;
     }
     let nested = wrapping_add(depth, 1);
-    let mut members = if take_word(inout p, in src, in EMPTY) {
-        if !take(inout p, k_l_bracket())
-            || !take_word(inout p, in src, in BOOLEAN)
-            || !take(inout p, k_r_bracket())
+    let empty_set = take_word(inout p, in src, in EMPTY);
+    let empty_map = !empty_set && take_word(inout p, in src, in EMPTY_MAP);
+    let empty = Cell { present: 0, value: 0 };
+    let mut members = if empty_set || empty_map {
+        let sort = if empty_map { Sort::Map } else { Sort::Set };
+        if !read_sort(inout p, in src, sort)
             || !take(inout p, k_l_paren())
             || !take(inout p, k_r_paren())
         {
             return Option::None;
         }
-        Members { on_false: 0, on_true: 0 }
+        Collection { sort: sort, on_false: empty, on_true: empty }
     } else {
         match binding(in env, token_sym(in p.tokens, p.pos)) {
             Option::Some(b) => {
-                if !b.set || !take(inout p, k_lower()) {
+                if b.sort == Sort::Element || !take(inout p, k_lower()) {
                     return Option::None;
                 }
-                Members {
-                    on_false: input(in env, b.index),
-                    on_true: input(in env, wrapping_add(b.index, 1))
+                let is_map = b.sort == Sort::Map;
+                Collection {
+                    sort: b.sort,
+                    on_false: Cell {
+                        present: input(in env, b.index),
+                        value: if is_map {
+                            input(in env, wrapping_add(b.index, FALSE_VALUE_OFFSET))
+                        } else {
+                            0
+                        }
+                    },
+                    on_true: Cell {
+                        present: input(in env, wrapping_add(b.index, 1)),
+                        value: if is_map {
+                            input(in env, wrapping_add(b.index, TRUE_VALUE_OFFSET))
+                        } else {
+                            0
+                        }
+                    }
                 }
             },
             Option::None => return Option::None,
@@ -250,7 +367,7 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
         let dot = p.pos;
         let previous = p.last_end;
         advance(inout p);
-        if spells(in p, in src, in CONTAINS) {
+        if spells(in p, in src, in CONTAINS) || spells(in p, in src, in GET) {
             p.pos = dot;
             p.last_end = previous;
             break;
@@ -267,13 +384,27 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
             };
             let not_v = env.domain ^ v;
             if insert {
-                members.on_true = members.on_true | v;
-                members.on_false = members.on_false | not_v;
+                if members.sort == Sort::Map {
+                    if !take(inout p, k_comma()) {
+                        return Option::None;
+                    }
+                    let value = match element(inout p, in src, in env) {
+                        Option::Some(x) => x,
+                        Option::None => return Option::None,
+                    };
+                    members.on_true.value = select(v, value, members.on_true.value, env.domain);
+                    members.on_false.value = select(v, members.on_false.value, value, env.domain);
+                }
+                members.on_true.present = members.on_true.present | v;
+                members.on_false.present = members.on_false.present | not_v;
             } else {
-                members.on_true = members.on_true & not_v;
-                members.on_false = members.on_false & v;
+                members.on_true.present = members.on_true.present & not_v;
+                members.on_false.present = members.on_false.present & v;
             }
         } else {
+            if members.sort != Sort::Set {
+                return Option::None;
+            }
             let union = take_word(inout p, in src, in UNION);
             let intersection = !union && take_word(inout p, in src, in INTERSECTION);
             if !(union || intersection || take_word(inout p, in src, in DIFFERENCE))
@@ -286,15 +417,20 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
+            if rhs.sort != Sort::Set {
+                return Option::None;
+            }
             if union {
-                members.on_false = members.on_false | rhs.on_false;
-                members.on_true = members.on_true | rhs.on_true;
+                members.on_false.present = members.on_false.present | rhs.on_false.present;
+                members.on_true.present = members.on_true.present | rhs.on_true.present;
             } else if intersection {
-                members.on_false = members.on_false & rhs.on_false;
-                members.on_true = members.on_true & rhs.on_true;
+                members.on_false.present = members.on_false.present & rhs.on_false.present;
+                members.on_true.present = members.on_true.present & rhs.on_true.present;
             } else {
-                members.on_false = members.on_false & (env.domain ^ rhs.on_false);
-                members.on_true = members.on_true & (env.domain ^ rhs.on_true);
+                members.on_false.present = members.on_false.present
+                    & (env.domain ^ rhs.on_false.present);
+                members.on_true.present = members.on_true.present
+                    & (env.domain ^ rhs.on_true.present);
             }
         }
         if !take(inout p, k_r_paren()) {
@@ -302,6 +438,65 @@ fn term(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
         }
     }
     Option::Some(members)
+}
+
+fn select(condition: u64, yes: u64, no: u64, domain: u64) -> u64 {
+    (condition & yes) | ((domain ^ condition) & no)
+}
+
+fn read_key(inout p: Parser, in src: Slice[u8], in env: Environment) -> Option[u64] {
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let value = element(inout p, in src, in env);
+    if take(inout p, k_r_paren()) {
+        value
+    } else {
+        Option::None
+    }
+}
+
+fn lookup(collection: Collection, key: u64, domain: u64) -> Cell {
+    Cell {
+        present: select(key, collection.on_true.present, collection.on_false.present, domain),
+        value: select(key, collection.on_true.value, collection.on_false.value, domain)
+    }
+}
+
+fn differs(left: Cell, right: Cell) -> u64 {
+    (left.present ^ right.present) | (left.present & right.present & (left.value ^ right.value))
+}
+
+fn optional(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[Cell] {
+    if take_word(inout p, in src, in OPTION) {
+        if !take(inout p, k_colon_colon()) {
+            return Option::None;
+        }
+        if take_word(inout p, in src, in NONE) {
+            return Option::Some(Cell { present: 0, value: 0 });
+        }
+        if !take_word(inout p, in src, in SOME) {
+            return Option::None;
+        }
+        return match read_key(inout p, in src, in env) {
+            Option::Some(v) => Option::Some(Cell { present: env.domain, value: v }),
+            Option::None => Option::None,
+        };
+    }
+    let collection = match term(inout p, in src, in env, depth) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if collection.sort != Sort::Map
+        || !take(inout p, k_dot())
+        || !take_word(inout p, in src, in GET)
+    {
+        return Option::None;
+    }
+    match read_key(inout p, in src, in env) {
+        Option::Some(key) => Option::Some(lookup(collection, key, env.domain)),
+        Option::None => Option::None,
+    }
 }
 
 fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> Option[u64] {
@@ -326,22 +521,32 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
     if let Option::Some(v) = element(inout p, in src, in env) {
         return Option::Some(v);
     }
+    if spells(in p, in src, in OPTION) {
+        let left = match optional(inout p, in src, in env, nested) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        return compare_optional(inout p, in src, in env, left, nested);
+    }
     let a = match term(inout p, in src, in env, nested) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
     if take(inout p, k_dot()) {
-        if !take_word(inout p, in src, in CONTAINS) || !take(inout p, k_l_paren()) {
+        let membership = take_word(inout p, in src, in CONTAINS);
+        if !membership && (a.sort != Sort::Map || !take_word(inout p, in src, in GET)) {
             return Option::None;
         }
-        let v = match element(inout p, in src, in env) {
-            Option::Some(x) => x,
+        let key = match read_key(inout p, in src, in env) {
+            Option::Some(v) => v,
             Option::None => return Option::None,
         };
-        if !take(inout p, k_r_paren()) {
-            return Option::None;
-        }
-        return Option::Some((a.on_false & (env.domain ^ v)) | (a.on_true & v));
+        let cell = lookup(a, key, env.domain);
+        return if membership {
+            Option::Some(cell.present)
+        } else {
+            compare_optional(inout p, in src, in env, cell, nested)
+        };
     }
     let begin = w32(in p.tokens.start, p.pos);
     let operator = SET_EQUAL.as_bytes();
@@ -353,8 +558,41 @@ fn atom(inout p: Parser, in src: Slice[u8], in env: Environment, depth: u64) -> 
         return Option::None;
     }
     match term(inout p, in src, in env, nested) {
-        Option::Some(b) =>
-            Option::Some(env.domain ^ ((a.on_false ^ b.on_false) | (a.on_true ^ b.on_true))),
+        Option::Some(b) => {
+            if a.sort == b.sort {
+                Option::Some(
+                    env.domain ^ (differs(a.on_false, b.on_false) | differs(a.on_true, b.on_true))
+                )
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn compare_optional(
+    inout p: Parser,
+    in src: Slice[u8],
+    in env: Environment,
+    left: Cell,
+    depth: u64
+) -> Option[u64] {
+    let equal = take(inout p, k_eq_eq());
+    if !equal && !take(inout p, k_ne()) {
+        return Option::None;
+    }
+    match optional(inout p, in src, in env, depth) {
+        Option::Some(right) => {
+            let difference = differs(left, right);
+            Option::Some(
+                if equal {
+                    env.domain ^ difference
+                } else {
+                    difference
+                }
+            )
+        },
         Option::None => Option::None,
     }
 }
