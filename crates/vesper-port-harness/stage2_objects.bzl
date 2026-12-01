@@ -17,9 +17,11 @@ Keep one quoted name per line: the differential reads this file.
 STAGE2_OBJECTS = [
     "arrays",
     "fnptrs",
+    "grammar",
     "hybrid_codegen",
     "hybrid_codegen_calls",
     "hybrid_codegen_control",
+    "hybrid_codegen_export",
     "hybrid_fip",
     "hybrid_layout",
     "loom_audit",
