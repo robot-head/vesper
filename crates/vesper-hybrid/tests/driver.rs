@@ -1564,6 +1564,12 @@ fn wasm_build_matches_the_rust_pass() {
             "struct Holder[T] {} fn main(x: Holder[i64]) -> i64 { 42 }",
         ),
         ("unit-export.ves", "fn main() -> (Unit, i64) { ((), 42) }"),
+        ("tuple-unit-parameter.ves", "fn main(x: ()) -> u64 { 42 }"),
+        (
+            "tuple-unit-export.ves",
+            "fn main() -> ((), i64) { ((), 42) }",
+        ),
+        ("unit-result.ves", "fn main() -> () { () }"),
         ("never-export.ves", "fn main(x: (Never, i64)) -> i64 { 42 }"),
         ("generic-entry.ves", "fn main[T](in x: T) -> i64 { 42 }"),
         ("inout-entry.ves", "fn main(inout x: i64) -> i64 { x }"),
@@ -1680,6 +1686,8 @@ fn wasm_build_matches_the_rust_pass() {
                 || relative.ends_with("-inout-effect-argument.ves")
                 || relative.ends_with("/generic-effect-handler.ves")
                 || relative.ends_with("/unit-export.ves")
+                || relative.ends_with("/tuple-unit-parameter.ves")
+                || relative.ends_with("/tuple-unit-export.ves")
                 || relative.ends_with("/never-export.ves")
                 || relative.ends_with("/reachable-function-limit.ves")
                 || relative.ends_with("/float32-export.ves")
