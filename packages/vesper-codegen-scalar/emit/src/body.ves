@@ -735,6 +735,8 @@ const TERM_UNREACHABLE: u64 = 4;
 const TERM_RETURN_SRET: u64 = 32;
 // `return` of a small enum's words in registers (#2581).
 const TERM_RETURN_WORDS: u64 = 33;
+// A `Never` returned from a struct result: zeroed storage, copied or read.
+const TERM_RETURN_NEVER: u64 = 34;
 // `codegen_swap::body::NO_VALUE`: no result pointer.
 const NO_VALUE: u64 = 18446744073709551615;
 // `codegen_swap::body::RESULT_WORDS_SHIFT` (#2581): a register result's
@@ -6153,7 +6155,7 @@ impl Body {
             // `exit_to` of a struct result, then a block nothing reaches.
             self.drop_all(inout b, inout m);
             let size = w.next();
-            if !self.return_sret(inout b, at64(in ops, 0), size) {
+            if !self.return_sret(inout b, inout m, at64(in ops, 0), size, false) {
                 return false;
             }
             let dead = create_block(inout b);
@@ -7392,12 +7394,41 @@ impl Body {
     // `return` of struct value index `i` (`size` bytes) through the result
     // pointer: copied a word at a time unless it was built there, then the
     // word 0. False when the function has no result pointer.
-    fn return_sret(inout self, inout b: Builder, i: u64, size: u64) -> bool eff [Ffi[Cranelift]] {
+    fn return_sret(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        i: u64,
+        size: u64,
+        never: bool
+    ) -> bool eff [Ffi[Cranelift]] {
         if self.sret == invalid() {
-            return false;
+            if self.result_words == 0 {
+                return false;
+            }
+            // A register result kept in memory: its words read from the
+            // value's storage a word at a time (`Codegen::return_value`),
+            // `default_value`'s zeroed storage for a `Never`.
+            let from = if never {
+                self.zeroed(inout b, in m, size)
+            } else {
+                self.value(i)
+            };
+            let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..self.result_words {
+                let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
+                r#out.push(ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset)).id);
+            }
+            ins_return(inout b, in r#out.as_slice());
+            return true;
         }
-        if !has_call(in self.homes, i) {
-            let from = self.value(i);
+        if never || !has_call(in self.homes, i) {
+            // A `Never` value is `default_value`'s zeroed storage.
+            let from = if never {
+                self.zeroed(inout b, in m, size)
+            } else {
+                self.value(i)
+            };
             let to = Value { id: self.sret };
             let mut offset: u64 = 0;
             loop {
@@ -7483,7 +7514,7 @@ impl Body {
             self.emit_return_value(inout b, v);
             return true;
         }
-        if code == TERM_RETURN_SRET {
+        if code == TERM_RETURN_SRET || code == TERM_RETURN_NEVER {
             // A struct result: copied a word at a time to the result
             // pointer unless it was built there, then the word 0.
             let i = w.next();
@@ -7506,7 +7537,12 @@ impl Body {
                 // value's storage: by its shape on the optimize path
                 // (`Codegen::enum_words`), else a word at a time
                 // (`Codegen::return_value`).
-                let from = self.value(i);
+                // `default_value` of a `Never`: zeroed storage.
+                let from = if code == TERM_RETURN_NEVER {
+                    self.zeroed(inout b, in m, size)
+                } else {
+                    self.value(i)
+                };
                 if self.optimize && shape_words == self.result_words {
                     self.return_shape_words(inout b, from, in offsets);
                     return true;
@@ -7519,7 +7555,7 @@ impl Body {
                 ins_return(inout b, in r#out.as_slice());
                 return true;
             }
-            return self.return_sret(inout b, i, size);
+            return self.return_sret(inout b, inout m, i, size, code == TERM_RETURN_NEVER);
         }
         if code == TERM_RETURN_WORDS {
             // `ir_graph_at`'s return of a small enum kept as words

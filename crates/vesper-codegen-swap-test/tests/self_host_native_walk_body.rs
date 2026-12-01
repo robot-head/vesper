@@ -11774,3 +11774,90 @@ fn vesper_inout_enum_words_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+/// A `Never` value returned from the tail of an endless `loop` (ignis
+/// `topological_order`): a one-word enum result, a struct result through
+/// the result pointer and a scalar.
+const DEAD_TAILS: &str = "
+copy enum Outcome {
+    Ordered,
+    Cyclic
+}
+
+struct Pair {
+    a: u64,
+    b: u64,
+}
+
+fn tail(n: u64) -> Outcome {
+    let mut k: u64 = 0;
+    loop {
+        if k > n {
+            return Outcome::Cyclic;
+        }
+        k = wrapping_add(k, 1);
+    }
+    Outcome::Cyclic
+}
+
+fn tail_pair(n: u64) -> Pair {
+    let mut k: u64 = 0;
+    loop {
+        if k > n {
+            return Pair { a: k, b: n };
+        }
+        k = wrapping_add(k, 1);
+    }
+    Pair { a: 0, b: 0 }
+}
+
+fn tail_num(n: u64) -> u64 {
+    let mut k: u64 = 0;
+    loop {
+        if k > n {
+            return k;
+        }
+        k = wrapping_add(k, 1);
+    }
+    7
+}
+
+fn main() -> i64 {
+    let c = match tail(3) { Outcome::Ordered => 1, Outcome::Cyclic => 2 };
+    let p = tail_pair(2);
+    wrapping_i64(wrapping_add(c, wrapping_add(tail_num(2), wrapping_add(p.a, p.b))))
+}
+";
+
+#[test]
+fn vesper_dead_tail_returns_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DEAD_TAILS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("dead_tails", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "dead_tails: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_DEAD_TAILS_EMITTED / 2
+        } else {
+            MIN_DEAD_TAILS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} dead tail functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `DEAD_TAILS`' functions emitted from Vesper on this test's thread, both
+/// settings, both comparisons of a JIT-running host.
+const MIN_DEAD_TAILS_EMITTED: u64 = 16;
