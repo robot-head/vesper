@@ -52,6 +52,7 @@ use crate::{
     SysPointee, SysSignature, SysValue, lift::LegacyRustParamSummary,
 };
 
+#[cfg(not(feature = "vesper-port"))]
 const INTERIOR: &[&str] = &[
     "Cell",
     "RefCell",
@@ -686,12 +687,6 @@ impl Analyzer {
                         format!("`{name}` holds a borrow"),
                     ));
                 }
-                if INTERIOR.contains(&name.as_str()) || name.starts_with("Atomic") {
-                    return Err((
-                        RefusalReason::InteriorMutability,
-                        format!("`{name}` permits mutation through a shared reference"),
-                    ));
-                }
                 let scalar = |s| {
                     if args.is_empty() {
                         Ok(RTy::Scalar(s))
@@ -699,27 +694,61 @@ impl Analyzer {
                         Err((RefusalReason::UnsupportedType, "generic scalar".to_string()))
                     }
                 };
-                match name.as_str() {
-                    "u8" => scalar(Scalar::U8)?,
-                    "i8" => scalar(Scalar::I8)?,
-                    "u16" => scalar(Scalar::U16)?,
-                    "i16" => scalar(Scalar::I16)?,
-                    "u32" => scalar(Scalar::U32)?,
-                    "i32" => scalar(Scalar::I32)?,
-                    "u64" => scalar(Scalar::U64)?,
-                    "i64" => scalar(Scalar::I64)?,
-                    "usize" => scalar(Scalar::Usize)?,
-                    "bool" => RTy::Bool,
-                    "str" => RTy::Str,
-                    "isize" => RTy::Prim("isize".into(), RefusalReason::PlatformDependentWidth),
-                    "u128" | "i128" | "char" => {
-                        RTy::Prim(name.clone(), RefusalReason::UnsupportedType)
+                #[cfg(feature = "vesper-port")]
+                let path_tag = crate::binding::migrate_rust_path_type_tag(name.as_bytes());
+                #[cfg(not(feature = "vesper-port"))]
+                let path_tag = {
+                    if INTERIOR.contains(&name.as_str()) || name.starts_with("Atomic") {
+                        0u8
+                    } else {
+                        match name.as_str() {
+                            "u8" => 1,
+                            "i8" => 2,
+                            "u16" => 3,
+                            "i16" => 4,
+                            "u32" => 5,
+                            "i32" => 6,
+                            "u64" => 7,
+                            "i64" => 8,
+                            "usize" => 9,
+                            "bool" => 10,
+                            "str" => 11,
+                            "isize" => 12,
+                            "u128" | "i128" | "char" => 13,
+                            "f32" | "f64" => 14,
+                            "String" => 15,
+                            "Vec" | "Option" | "Box" => 16,
+                            "Result" => 17,
+                            "Self" => 18,
+                            _ => 19,
+                        }
                     }
-                    "f32" | "f64" => RTy::Prim(name.clone(), RefusalReason::Floating),
-                    "String" if args.is_empty() => RTy::Std("String".into(), vec![]),
-                    "Vec" | "Option" | "Box" if args.len() == 1 => RTy::Std(name.clone(), args),
-                    "Result" if args.len() == 2 => RTy::Std(name.clone(), args),
-                    "Self" => match self_ty {
+                };
+                match path_tag {
+                    0 => {
+                        return Err((
+                            RefusalReason::InteriorMutability,
+                            format!("`{name}` permits mutation through a shared reference"),
+                        ));
+                    }
+                    1 => scalar(Scalar::U8)?,
+                    2 => scalar(Scalar::I8)?,
+                    3 => scalar(Scalar::U16)?,
+                    4 => scalar(Scalar::I16)?,
+                    5 => scalar(Scalar::U32)?,
+                    6 => scalar(Scalar::I32)?,
+                    7 => scalar(Scalar::U64)?,
+                    8 => scalar(Scalar::I64)?,
+                    9 => scalar(Scalar::Usize)?,
+                    10 => RTy::Bool,
+                    11 => RTy::Str,
+                    12 => RTy::Prim("isize".into(), RefusalReason::PlatformDependentWidth),
+                    13 => RTy::Prim(name.clone(), RefusalReason::UnsupportedType),
+                    14 => RTy::Prim(name.clone(), RefusalReason::Floating),
+                    15 if args.is_empty() => RTy::Std("String".into(), vec![]),
+                    16 if args.len() == 1 => RTy::Std(name.clone(), args),
+                    17 if args.len() == 2 => RTy::Std(name.clone(), args),
+                    18 => match self_ty {
                         Some(s) => RTy::Named(s.to_owned()),
                         None => {
                             return Err((
@@ -1088,35 +1117,62 @@ impl Analyzer {
     ) -> Result<LiftedFunction, Refusal> {
         let item = format!("fn {display}");
         let refuse = |(r, d): Why| Refusal::new(&item, r, d);
-        if sig.asyncness.is_some() {
-            return Err(refuse((
-                RefusalReason::UnsupportedItem,
-                "async functions return opaque futures".into(),
-            )));
-        }
-        if sig.variadic.is_some() {
-            return Err(refuse((
-                RefusalReason::Variadic,
-                "variadic function".into(),
-            )));
-        }
-        if sig
+        #[cfg(feature = "vesper-port")]
+        let sig_status = crate::binding::migrate_rust_fn_sig_check(
+            sig.asyncness.is_some(),
+            sig.variadic.is_some(),
+            sig.generics
+                .params
+                .iter()
+                .any(|g| !matches!(g, syn::GenericParam::Lifetime(_))),
+            sig.generics.where_clause.is_some(),
+            sig.inputs.len() as u64,
+            limits.parameters as u64,
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let sig_status = if sig.asyncness.is_some() {
+            1u8
+        } else if sig.variadic.is_some() {
+            2
+        } else if sig
             .generics
             .params
             .iter()
             .any(|g| !matches!(g, syn::GenericParam::Lifetime(_)))
             || sig.generics.where_clause.is_some()
         {
-            return Err(refuse((
-                RefusalReason::Generic,
-                "type and const generics are not lifted".into(),
-            )));
-        }
-        if sig.inputs.len() > limits.parameters {
-            return Err(refuse((
-                RefusalReason::UnsupportedItem,
-                "parameter budget exceeded".into(),
-            )));
+            3
+        } else if sig.inputs.len() > limits.parameters {
+            4
+        } else {
+            0
+        };
+        match sig_status {
+            0 => {}
+            1 => {
+                return Err(refuse((
+                    RefusalReason::UnsupportedItem,
+                    "async functions return opaque futures".into(),
+                )));
+            }
+            2 => {
+                return Err(refuse((
+                    RefusalReason::Variadic,
+                    "variadic function".into(),
+                )));
+            }
+            3 => {
+                return Err(refuse((
+                    RefusalReason::Generic,
+                    "type and const generics are not lifted".into(),
+                )));
+            }
+            _ => {
+                return Err(refuse((
+                    RefusalReason::UnsupportedItem,
+                    "parameter budget exceeded".into(),
+                )));
+            }
         }
         let bounded_lifetimes: BTreeSet<String> = sig
             .generics
@@ -1240,25 +1296,101 @@ impl Analyzer {
             };
             match &p.ty {
                 RTy::Raw { mutable, inner } => {
-                    let Some(note) = notes.get(&p.name) else {
-                        return Err(refuse((
-                            RefusalReason::RawPointerWithoutAnnotation,
-                            format!(
-                                "parameter `{}` is a raw pointer; add `/// vesper-migrate: {} in|inout [len <param>]`",
-                                p.name, p.name
+                    #[cfg(feature = "vesper-port")]
+                    let note = {
+                        let note_opt = notes.get(&p.name);
+                        let (has_note, note_writes, has_len, next_ok) = match note_opt {
+                            Some(n) => (
+                                true,
+                                n.access.writes(),
+                                n.len.is_some(),
+                                n.len.as_ref().is_some_and(|len| {
+                                    raw.get(index + 1).is_some_and(|nxt| {
+                                        &nxt.name == len && nxt.ty == RTy::Scalar(Scalar::Usize)
+                                    })
+                                }),
                             ),
-                        )));
+                            None => (false, false, false, false),
+                        };
+                        let pointee_kind = match &**inner {
+                            RTy::Scalar(_) => 0u8,
+                            RTy::Named(n) if self.structs.contains_key(n) => 1,
+                            _ => 2,
+                        };
+                        match crate::binding::migrate_rust_classify_raw_ptr(
+                            has_note,
+                            note_writes,
+                            *mutable,
+                            pointee_kind,
+                            has_len,
+                            next_ok,
+                        ) {
+                            0 | 1 => note_opt.expect("class 0/1 has note"),
+                            2 => {
+                                return Err(refuse((
+                                    RefusalReason::RawPointerWithoutAnnotation,
+                                    format!(
+                                        "parameter `{}` is a raw pointer; add `/// vesper-migrate: {} in|inout [len <param>]`",
+                                        p.name, p.name
+                                    ),
+                                )));
+                            }
+                            3 => {
+                                let n = note_opt.expect("class 3 has note");
+                                return Err(refuse((
+                                    RefusalReason::BadAnnotation,
+                                    format!(
+                                        "`{}` is `*const` but annotated {}",
+                                        p.name,
+                                        n.access.keyword()
+                                    ),
+                                )));
+                            }
+                            4 => {
+                                return Err(refuse((
+                                    RefusalReason::OpaquePointer,
+                                    format!(
+                                        "annotated raw pointer `{}` must point to a fixed-width integer or a crate struct",
+                                        p.name
+                                    ),
+                                )));
+                            }
+                            _ => {
+                                let n = note_opt.expect("class 5 has note");
+                                let len = n.len.as_deref().unwrap_or("");
+                                return Err(refuse((
+                                    RefusalReason::BadAnnotation,
+                                    format!(
+                                        "`len {len}` must name the `usize` parameter that immediately follows `{}`",
+                                        p.name
+                                    ),
+                                )));
+                            }
+                        }
                     };
-                    if note.access.writes() && !mutable {
-                        return Err(refuse((
-                            RefusalReason::BadAnnotation,
-                            format!(
-                                "`{}` is `*const` but annotated {}",
-                                p.name,
-                                note.access.keyword()
-                            ),
-                        )));
-                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    let note = {
+                        let Some(note) = notes.get(&p.name) else {
+                            return Err(refuse((
+                                RefusalReason::RawPointerWithoutAnnotation,
+                                format!(
+                                    "parameter `{}` is a raw pointer; add `/// vesper-migrate: {} in|inout [len <param>]`",
+                                    p.name, p.name
+                                ),
+                            )));
+                        };
+                        if note.access.writes() && !mutable {
+                            return Err(refuse((
+                                RefusalReason::BadAnnotation,
+                                format!(
+                                    "`{}` is `*const` but annotated {}",
+                                    p.name,
+                                    note.access.keyword()
+                                ),
+                            )));
+                        }
+                        note
+                    };
                     let mode = if note.access == PointerAccess::In {
                         Mode::In
                     } else {
@@ -1281,17 +1413,20 @@ impl Analyzer {
                     };
                     match &note.len {
                         Some(len) => {
-                            let next = raw.get(index + 1);
-                            if !next.is_some_and(|n| {
-                                &n.name == len && n.ty == RTy::Scalar(Scalar::Usize)
-                            }) {
-                                return Err(refuse((
-                                    RefusalReason::BadAnnotation,
-                                    format!(
-                                        "`len {len}` must name the `usize` parameter that immediately follows `{}`",
-                                        p.name
-                                    ),
-                                )));
+                            #[cfg(not(feature = "vesper-port"))]
+                            {
+                                let next = raw.get(index + 1);
+                                if !next.is_some_and(|n| {
+                                    &n.name == len && n.ty == RTy::Scalar(Scalar::Usize)
+                                }) {
+                                    return Err(refuse((
+                                        RefusalReason::BadAnnotation,
+                                        format!(
+                                            "`len {len}` must name the `usize` parameter that immediately follows `{}`",
+                                            p.name
+                                        ),
+                                    )));
+                                }
                             }
                             skip_len = Some(len.clone());
                             assumptions.push(format!(
@@ -2185,20 +2320,28 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
             .as_ref()
             .is_some_and(|abi| abi.name.as_ref().is_none_or(|n| n.value() == "C"));
         let name = f.sig.ident.to_string();
-        let c_abi = if !abi_c {
-            Err(Refusal::new(
+        #[cfg(feature = "vesper-port")]
+        let abi_status = crate::binding::migrate_rust_c_abi_check(abi_c, no_mangle(&f.attrs));
+        #[cfg(not(feature = "vesper-port"))]
+        let abi_status = if !abi_c {
+            1u8
+        } else if !no_mangle(&f.attrs) {
+            2
+        } else {
+            0
+        };
+        let c_abi = match abi_status {
+            0 => Ok(()),
+            1 => Err(Refusal::new(
                 format!("fn {name}: vsys"),
                 RefusalReason::NotCAbi,
                 "not `extern \"C\"`; a C-ABI shim is needed before a .vsys entry exists",
-            ))
-        } else if !no_mangle(&f.attrs) {
-            Err(Refusal::new(
+            )),
+            _ => Err(Refusal::new(
                 format!("fn {name}: vsys"),
                 RefusalReason::NotCAbi,
                 "missing #[no_mangle]; the symbol name is mangled",
-            ))
-        } else {
-            Ok(())
+            )),
         };
         if !names.insert(name.clone()) {
             return Err(dup(&name));
