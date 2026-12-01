@@ -16,6 +16,7 @@ Keep one quoted name per line: the differential reads this file.
 
 STAGE2_OBJECTS = [
     "arrays",
+    "bbr",
     "flux",
     "fnptrs",
     "grammar",
@@ -34,4 +35,5 @@ STAGE2_OBJECTS = [
     "port_build",
     "semver",
     "span",
+    "wheel",
 ]
