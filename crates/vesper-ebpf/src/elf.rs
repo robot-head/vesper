@@ -67,6 +67,26 @@ pub fn section_name(t: ProgramType) -> &'static str {
 /// attach target when there is one (`kprobe/do_unlinkat`,
 /// `tracepoint/syscalls/sys_enter_openat`).
 pub fn program_section(prog: &Program) -> String {
+    #[cfg(vesper_port)]
+    {
+        let code = match prog.prog_type {
+            ProgramType::Xdp => SEC_XDP,
+            ProgramType::SchedCls => SEC_SCHED_CLS,
+            ProgramType::Tracepoint => SEC_TRACEPOINT,
+            ProgramType::Kprobe => SEC_KPROBE,
+        };
+        let bytes = crate::port_binding::elf_program_section(code, prog.attach.as_bytes());
+        String::from_utf8(bytes).expect("program_section produces valid UTF-8")
+    }
+    #[cfg(not(vesper_port))]
+    {
+        program_section_reference(prog)
+    }
+}
+
+/// Rust reference `program_section`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn program_section_reference(prog: &Program) -> String {
     if prog.attach.is_empty() {
         section_name(prog.prog_type).to_owned()
     } else {
@@ -74,9 +94,46 @@ pub fn program_section(prog: &Program) -> String {
     }
 }
 
+#[cfg(vesper_port)]
+const SEC_XDP: u64 = 0;
+#[cfg(vesper_port)]
+const SEC_SCHED_CLS: u64 = 1;
+#[cfg(vesper_port)]
+const SEC_TRACEPOINT: u64 = 2;
+#[cfg(vesper_port)]
+const SEC_KPROBE: u64 = 3;
+#[cfg(vesper_port)]
+const SEC_META_WORDS: usize = 2;
+
 /// Program type and attach target of a program section name (libbpf
 /// names, including the `classifier` and `tp` aliases).
 pub fn parse_section(name: &str) -> Option<(ProgramType, String)> {
+    #[cfg(vesper_port)]
+    {
+        let mut meta = [0u64; SEC_META_WORDS];
+        if crate::port_binding::elf_parse_section(name.as_bytes(), &mut meta) == 0 {
+            return None;
+        }
+        let t = match meta[0] {
+            SEC_XDP => ProgramType::Xdp,
+            SEC_SCHED_CLS => ProgramType::SchedCls,
+            SEC_TRACEPOINT => ProgramType::Tracepoint,
+            SEC_KPROBE => ProgramType::Kprobe,
+            _ => return None,
+        };
+        let attach_start = meta[1] as usize;
+        let attach = name.get(attach_start..).unwrap_or("").to_owned();
+        Some((t, attach))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        parse_section_reference(name)
+    }
+}
+
+/// Rust reference `parse_section`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn parse_section_reference(name: &str) -> Option<(ProgramType, String)> {
     let (head, attach) = match name.split_once('/') {
         Some((h, a)) => (h, a.to_owned()),
         None => (name, String::new()),
@@ -469,7 +526,26 @@ pub fn parse_maps_btf_reference(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfErr
 
 /// Whether the object needs function BTF and `.BTF.ext`: subprograms,
 /// kfunc calls, CO-RE relocations or line info.
-fn needs_ext(prog: &Program) -> bool {
+pub fn needs_ext(prog: &Program) -> bool {
+    #[cfg(vesper_port)]
+    {
+        let subprog_count = crate::btf::subprog_starts(prog).len() as u64;
+        crate::port_binding::elf_needs_ext(
+            prog.kfuncs.len() as u64,
+            prog.core_relos.len() as u64,
+            prog.lines.len() as u64,
+            subprog_count,
+        )
+    }
+    #[cfg(not(vesper_port))]
+    {
+        needs_ext_reference(prog)
+    }
+}
+
+/// Rust reference `needs_ext`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn needs_ext_reference(prog: &Program) -> bool {
     !prog.kfuncs.is_empty()
         || !prog.core_relos.is_empty()
         || !prog.lines.is_empty()
