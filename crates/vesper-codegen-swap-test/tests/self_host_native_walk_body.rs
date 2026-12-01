@@ -5035,7 +5035,7 @@ fn vesper_seq_drop_slots_match() {
 
 /// `SEQ_DROPS`'s functions emitted from Vesper on this test's thread, both
 /// settings, both comparisons of a JIT-running host.
-const MIN_SEQ_DROPS_EMITTED: u64 = 60;
+const MIN_SEQ_DROPS_EMITTED: u64 = 64;
 
 /// Early returns from a body with sequence drop slots (#2909, the hybrid
 /// codegen_control module's `build_vtable_data`): each `return` frees
