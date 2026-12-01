@@ -7960,6 +7960,7 @@ fn vesper_float_stores_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_FLOAT_STORES_EMITTED: u64 = 12;
 
+<<<<<<< HEAD
 /// `swap` of two `ChunkSeq` places (ebpf's `interp_run`, forge's
 /// `fg_resolve`): a local with a field of a struct lent `inout`, and two
 /// locals.
@@ -8108,6 +8109,8 @@ fn vesper_extend_lowers_match() {
 /// both settings, both comparisons of a JIT-running host.
 const MIN_EXTEND_LOWERS_EMITTED: u64 = 4;
 
+=======
+>>>>>>> origin/main
 /// `copy_from` and `try_copy_from` (#2653): resonance's `p_copy` (into a
 /// slice lent `inout`, raising `IndexOutOfBounds` when it does not fit),
 /// aegis's `sig_structure` (`try_copy_from` of a literal's bytes and of a
