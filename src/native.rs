@@ -5088,6 +5088,14 @@ impl<M: Module> Codegen<'_, '_, M> {
         if string_param {
             return false;
         }
+        // A function that returns through the failure exit leaves its
+        // aggregate slots with the walk (`DROP_FAILS`).
+        let aggregate_slot = plan
+            .values()
+            .any(|k| matches!(k, crate::fip::SeqDrop::Fields | crate::fip::SeqDrop::Owned));
+        if aggregate_slot && self.fail_record.is_some() {
+            return false;
+        }
         let planned = plan
             .values()
             .filter(|k| matches!(**k, crate::fip::SeqDrop::Seq | crate::fip::SeqDrop::Str))
@@ -5095,9 +5103,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         let strings = f
             .locals
             .iter()
-            .filter(|(name, ty)| {
-                crate::strings::is_string_type(ty) && plan.contains_key(*name)
-            })
+            .filter(|(name, ty)| crate::strings::is_string_type(ty) && plan.contains_key(*name))
             .count();
         planned == seqs.len() + strings
             && seqs.iter().all(|(name, ty)| {
