@@ -203,3 +203,180 @@ fn parse_maps_btf_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn subprog_starts_matches_the_rust_reference() {
+    use vesper_ebpf::btf::{subprog_starts, subprog_starts_reference};
+    use vesper_ebpf::insn::RawInsn;
+    use vesper_ebpf::program::{Program, ProgramType};
+
+    let insns = vec![
+        RawInsn::new(0x85, 0, 1, 0, 3),  // call +3 -> pc 4
+        RawInsn::new(0x18, 1, 4, 0, 4),  // ld_imm64 func +4 -> pc 6
+        RawInsn::new(0x00, 0, 0, 0, 0),  // ld_imm64 hi
+        RawInsn::new(0x95, 0, 0, 0, 0),  // exit
+        RawInsn::new(0x85, 0, 1, 0, 1),  // call +1 -> pc 6 (dup)
+        RawInsn::new(0x95, 0, 0, 0, 0),  // exit
+        RawInsn::new(0x85, 0, 1, 0, -3), // call -3 -> pc 4 (backward)
+        RawInsn::new(0x85, 0, 1, 0, 99), // out of bounds (ignored)
+        RawInsn::new(0x95, 0, 0, 0, 0),  // exit
+    ];
+    let prog = Program {
+        name: "test".into(),
+        prog_type: ProgramType::Xdp,
+        insns,
+        maps: vec![],
+        map_relocs: vec![],
+        functions: vec![],
+        kfuncs: vec![],
+        core_relos: vec![],
+        lines: vec![],
+        license: "GPL".into(),
+        attach: String::new(),
+    };
+    assert_eq!(subprog_starts(&prog), subprog_starts_reference(&prog));
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn subprog_starts_abba() {
+    use vesper_ebpf::btf::{subprog_starts, subprog_starts_reference};
+    use vesper_ebpf::insn::RawInsn;
+    use vesper_ebpf::program::{Program, ProgramType};
+
+    const ITERS: usize = 500;
+    const EPOCHS: usize = 15;
+    let insns = vec![
+        RawInsn::new(0x85, 0, 1, 0, 3),
+        RawInsn::new(0x18, 1, 4, 0, 4),
+        RawInsn::new(0x00, 0, 0, 0, 0),
+        RawInsn::new(0x95, 0, 0, 0, 0),
+        RawInsn::new(0x85, 0, 1, 0, 1),
+        RawInsn::new(0x95, 0, 0, 0, 0),
+        RawInsn::new(0x85, 0, 1, 0, -3),
+        RawInsn::new(0x95, 0, 0, 0, 0),
+    ];
+    let prog = Program {
+        name: "test".into(),
+        prog_type: ProgramType::Xdp,
+        insns,
+        maps: vec![],
+        map_relocs: vec![],
+        functions: vec![],
+        kfuncs: vec![],
+        core_relos: vec![],
+        lines: vec![],
+        license: "GPL".into(),
+        attach: String::new(),
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(subprog_starts(std::hint::black_box(&prog)));
+    };
+    let rust = || {
+        std::hint::black_box(subprog_starts_reference(std::hint::black_box(&prog)));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "subprog_starts port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn btf_ext_build_matches_the_rust_encoder() {
+    use vesper_ebpf::btf_ext::{build_ext, build_ext_reference};
+
+    let mut rng = Rng(0xbee7_e470);
+    for case in 0..200 {
+        let sec = rng.next() as u32;
+        let nf = rng.below(6);
+        let nl = rng.below(12);
+        let nc = rng.below(8);
+        let mut gen_recs = |n: usize| -> Vec<[u32; 4]> {
+            (0..n)
+                .map(|_| {
+                    [
+                        rng.next() as u32,
+                        rng.next() as u32,
+                        rng.next() as u32,
+                        rng.next() as u32,
+                    ]
+                })
+                .collect()
+        };
+        let fi = gen_recs(nf as usize);
+        let lines = gen_recs(nl as usize);
+        let core = gen_recs(nc as usize);
+        assert_eq!(
+            build_ext(sec, &fi, &lines, &core),
+            build_ext_reference(sec, &fi, &lines, &core),
+            "case {case}"
+        );
+    }
+    assert_eq!(
+        build_ext(1, &[], &[], &[]),
+        build_ext_reference(1, &[], &[], &[])
+    );
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_ext_build_abba() {
+    use vesper_ebpf::btf_ext::{build_ext, build_ext_reference};
+
+    const ITERS: usize = 500;
+    const EPOCHS: usize = 15;
+    let sec = 7u32;
+    let fi = vec![[0, 3, 0, 0], [32, 5, 0, 0]];
+    let lines = vec![[0, 10, 12, 1025], [8, 10, 14, 2049], [32, 10, 20, 3077]];
+    let core = vec![[16, 4, 18, 0], [40, 6, 22, 1]];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(build_ext(
+            std::hint::black_box(sec),
+            std::hint::black_box(&fi),
+            std::hint::black_box(&lines),
+            std::hint::black_box(&core),
+        ));
+    };
+    let rust = || {
+        std::hint::black_box(build_ext_reference(
+            std::hint::black_box(sec),
+            std::hint::black_box(&fi),
+            std::hint::black_box(&lines),
+            std::hint::black_box(&core),
+        ));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf_ext::build_ext port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
