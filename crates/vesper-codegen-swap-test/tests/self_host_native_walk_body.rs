@@ -5185,7 +5185,7 @@ fn vesper_field_write_drops_match() {
 
 /// `FIELD_WRITE_DROPS`' functions emitted from Vesper on this test's
 /// thread, both settings, both comparisons of a JIT-running host.
-const MIN_FIELD_WRITE_DROPS_EMITTED: u64 = 14;
+const MIN_FIELD_WRITE_DROPS_EMITTED: u64 = 24;
 
 /// Exits and failures of a function with sequence drop slots that returns
 /// a small enum's words (fmt `capture`, #4077): each `return` and each
