@@ -234,6 +234,12 @@ const EQ_NEGATED: u64 = 1;
 // A text comparison: the Cranelift condition code of its operator (the
 // planner's `STR_CMP_*`), applied to the operands' byte order.
 const INST_STR_CMP: u64 = 129;
+// The planner's `STR_CMP_*`.
+const STR_CMP_EQ: u64 = 0;
+const STR_CMP_NE: u64 = 1;
+const STR_CMP_LT: u64 = 2;
+const STR_CMP_GE: u64 = 3;
+const STR_CMP_GT: u64 = 4;
 // `codegen_scalar::body::INST_READ_FIELD_MOVED`: a field read, then its
 // words zeroed.
 const INST_READ_FIELD_MOVED: u64 = 130;
@@ -327,6 +333,9 @@ const NO_SWAP_LOCAL: u64 = 18446744073709551615;
 const SEQ_EXTEND_LOWER: u64 = 67;
 // `pop` with its `Option` in memory (#4621).
 const SEQ_POP_MEMORY: u64 = 68;
+
+// `String::clear`: the length word set to zero.
+const SEQ_STR_CLEAR: u64 = 69;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
 const SEQ_STR_PUSH_STR: u64 = 53;
 // A `String`'s `push_char` (#3407): `str_push_char`'s UTF-8 bytes appended,
@@ -492,10 +501,14 @@ const INST_BOX_NEW: u64 = 133;
 // A `Box::new` typed `Box[dyn T]` (#3987): the block holds the vtable
 // address, then the value; the table is data named by a hash of its types.
 const INST_DYN_BOX_NEW: u64 = 134;
+// `INST_PROJECT` of a struct or enum field: its words copied into zeroed
+// storage.
+const INST_PROJECT_COPY: u64 = 135;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 // `INST_WRITE_FIELD`'s `drop_old` word: free the field's old sequence handle.
 const WRITE_FREE_OLD: u64 = 1;
+const WRITE_DROP_TREE: u64 = 2;
 const INST_RANGE_CAST: u64 = 132;
 // Split struct locals (@vesper/codegen-scalar splits.ves, #2924).
 const INST_SPLIT_WORD: u64 = 38;
@@ -3361,6 +3374,11 @@ impl Body {
             str_append(inout b, inout m, x, data, n);
             return ins_iconst(inout b, ty_i64(), 0);
         }
+        if form == SEQ_STR_CLEAR {
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            ins_store(inout b, PLAIN, zero, x, STR_LEN);
+            return zero;
+        }
         if form == SEQ_STR_PUSH_CHAR {
             self.ensure_runtime(inout b, inout m);
             return str_push_char(inout b, inout m, x, y);
@@ -5031,10 +5049,20 @@ impl Body {
             let temp_kind = w.next();
             let stated = w.next();
             let drop_old = w.next();
+            let mut drop_tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            if drop_old == WRITE_DROP_TREE {
+                let tree_len = w.next();
+                for _ in 0..tree_len {
+                    drop_tree.push(w.next());
+                }
+            }
             let nsteps = w.next();
             // A value built in the destination (`aggregates::placed`)
             // makes the write itself nothing.
             if store >= STORE_AGGREGATE && self.is_placed(at64(in ops, 0)) {
+                if drop_old == WRITE_DROP_TREE {
+                    return false;
+                }
                 for _ in 0..nsteps {
                     let skipped = w.next();
                 }
@@ -5065,6 +5093,16 @@ impl Body {
                     self.ensure_runtime(inout b, inout m);
                     let held = ins_load(inout b, ty_i64(), PLAIN, field, 0);
                     seq_free(inout b, inout m, held);
+                } else if drop_old == WRITE_DROP_TREE {
+                    self.ensure_runtime(inout b, inout m);
+                    let mut pos: u64 = 0;
+                    emit_drop_tree_words(
+                        in drop_tree.as_slice(),
+                        inout pos,
+                        inout b,
+                        inout m,
+                        field
+                    );
                 }
                 if store >= STORE_AGGREGATE {
                     self.copy_words(inout b, value, field, wrapping_sub(store, STORE_AGGREGATE));
@@ -5603,11 +5641,32 @@ impl Body {
         } else if kind == INST_STR_CMP {
             // `Codegen::str_compare`: `emit_str_order` of the two headers,
             // then the operator's `icmp` against 0, as a word.
-            let cc = wrapping_u32(w.next());
+            let code = w.next();
+            let cc = if code == STR_CMP_EQ {
+                cc_eq()
+            } else if code == STR_CMP_NE {
+                cc_ne()
+            } else if code == STR_CMP_LT {
+                cc_slt()
+            } else if code == STR_CMP_GE {
+                cc_sge()
+            } else if code == STR_CMP_GT {
+                cc_sgt()
+            } else {
+                cc_sle()
+            };
+            let size0 = w.next();
+            let size1 = w.next();
+            // Each operand is copied first (`expr` of a name, `alloc_uninit`
+            // on the optimize path), as an aggregate comparison's are.
             let lv = temp(inout b, x);
             let rv = temp(inout b, y);
-            let lhs = use_var(inout b, lv);
-            let rhs = use_var(inout b, rv);
+            let lhs_from = use_var(inout b, lv);
+            let lhs = self.storage(inout b, in m, size0);
+            copy_words(inout b, lhs_from, lhs, size0);
+            let rhs_from = use_var(inout b, rv);
+            let rhs = self.storage(inout b, in m, size1);
+            copy_words(inout b, rhs_from, rhs, size1);
             let order = emit_str_order(inout b, lhs, rhs);
             let flag = ins_icmp_imm(inout b, cc, order, 0);
             ins_uextend(inout b, ty_i64(), flag)
@@ -6156,6 +6215,17 @@ impl Body {
                 ins_store(inout b, PLAIN, stored, data, 0);
             }
             ptr
+        } else if kind == INST_PROJECT_COPY {
+            // `Codegen::expr`'s `Field` arm of an aggregate field: the field's
+            // address, then its words copied into zeroed storage.
+            let off = w.next();
+            let size = w.next();
+            let base_var = temp(inout b, x);
+            let base = use_var(inout b, base_var);
+            let from = ins_iadd_imm(inout b, base, wrapping_i64(off));
+            let to = self.zeroed(inout b, in m, size);
+            self.copy_words(inout b, from, to, size);
+            to
         } else if kind == INST_PROJECT {
             let off = w.next();
             let flane = w.next();
