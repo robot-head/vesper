@@ -12,4 +12,7 @@ fn main() {
     vesper_port_harness::Port::new("pulse_pool_rng", "vesper/src/pool_rng.ves")
         .binding("port/pool_rng_binding.rs")
         .build();
+    vesper_port_harness::Port::new("pulse_pool_policy", "vesper/src/pool_policy.ves")
+        .binding("port/pool_policy_binding.rs")
+        .build();
 }

@@ -20,3 +20,10 @@ pub(crate) mod scheduler;
 #[rustfmt::skip]
 #[path = "../port/pool_rng_binding.rs"]
 pub(crate) mod pool_rng;
+
+// The pool policy's binding (`vesper/src/pool_policy.ves`), generated and
+// committed like the others.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/pool_policy_binding.rs"]
+pub(crate) mod pool_policy;
