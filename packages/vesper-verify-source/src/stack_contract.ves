@@ -1,29 +1,50 @@
-// Source Stack ceilings for the verified x86-64 Linux calling convention.
+// Source Stack ceilings for the verified Unix calling conventions.
 use @vesper/check-lower-input::{lowered_from_source};
 use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VERIFIED};
 use @vesper/front::{Tokens};
 use @vesper/front::kinds::{
     k_at, k_eof, k_fn, k_int, k_l_brace, k_l_bracket, k_l_paren, k_le, k_lower, k_r_brace,
-    k_r_bracket, k_r_paren, k_semi
+    k_r_bracket, k_r_paren, k_semi, k_whitespace
 };
 use @vesper/front::lex::{token_end, trivia_kind};
 use @vesper/front::parse::{integer_word};
 use @vesper/front::util::{w32};
-use @vesper/verified-codegen::stack::{x86_linux_stack_of_program};
+use @vesper/verified-codegen::stack::{verified_unix_stack_of_program};
 use self::boolean_contract::{
     Parser, Report, advance, erase_span, kind, take, take_word, token_spells, unlocated
 };
 use self::word_effects::{EFFECT_ROW};
 
 pub const STACK: Str = "Stack";
+const REQUIRES: Str = "requires";
+const ENSURES: Str = "ensures";
+
+pub copy struct Attached {
+    start: u64,
+    end: u64,
+    limit: u64
+}
 
 pub fn present(in tokens: Tokens, in src: Slice[u8]) -> bool {
     for i in 0..tokens.kind.len() {
-        if self::word_contract::at_named_grade(in tokens, in src, i, in STACK) {
+        if at_effect(in tokens, in src, i) {
             return true;
         }
     }
     false
+}
+
+pub fn at_effect(in tokens: Tokens, in src: Slice[u8], i: u64) -> bool {
+    if !token_spells(in tokens, i, in src, in EFFECT_ROW) {
+        return false;
+    }
+    let open = next(in tokens, i);
+    let resource = next(in tokens, open);
+    let grade = next(in tokens, resource);
+    at(in tokens, open) == k_l_bracket()
+        && token_spells(in tokens, resource, in src, in STACK)
+        && at(in tokens, grade) == k_at()
+        && at(in tokens, next(in tokens, grade)) == k_le()
 }
 
 fn at(in tokens: Tokens, i: u64) -> u8 {
@@ -122,13 +143,58 @@ fn measure(in source: Slice[u8], in entry: Str) -> Option[u64] {
     };
     let mut code = 0u64;
     match lowered_from_source(in text.as_str(), inout code) {
-        Option::Some(l) => x86_linux_stack_of_program(sink l.ctx, sink l.program, in entry),
+        Option::Some(l) => verified_unix_stack_of_program(sink l.ctx, sink l.program, in entry),
         Option::None => Option::None,
     }
 }
 
-fn measure_prefix(in source: Slice[u8], end: u64, in entry: Str) -> Option[u64] {
-    measure(in source[0..end], in entry)
+pub fn attached_grade(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout erased: ChunkSeq[u8]
+) -> Option[Attached] {
+    let mut function = p.pos;
+    if token_spells(in p.tokens, function, in src, in "pub") {
+        function = next(in p.tokens, function);
+    }
+    if at(in p.tokens, function) != k_fn() {
+        return Option::None;
+    }
+    let name_pos = next(in p.tokens, function);
+    let grade = grade_at(in p, in src, name_pos)?;
+    let saved_pos = p.pos;
+    let saved_end = p.last_end;
+    p.pos = grade;
+    let limit = ceiling(inout p, in src);
+    let after = p.pos;
+    let end = p.last_end;
+    let clause = token_spells(in p.tokens, after, in src, in REQUIRES)
+        || token_spells(in p.tokens, after, in src, in ENSURES);
+    p.pos = saved_pos;
+    p.last_end = saved_end;
+    if !clause {
+        return Option::None;
+    }
+    let bound = limit?;
+    let start = w32(in p.tokens.start, grade);
+    // Keep byte and token offsets stable for the ordinary contract parser.
+    erase_span(inout erased, start, end);
+    for token in grade..after {
+        let changed = p.tokens.kind.try_set(token, k_whitespace());
+    }
+    Option::Some(Attached { start: start, end: end, limit: bound })
+}
+
+pub fn check_attached(grade: Attached, in source: Slice[u8], end: u64, in entry: Str) -> Report {
+    let status = match measure(in source[0..end], in entry) {
+        Option::Some(bytes) => if bytes <= grade.limit {
+            VERIFIED
+        } else {
+            REFUTED
+        },
+        Option::None => UNKNOWN,
+    };
+    Report { status: status, start: grade.start, end: grade.end }
 }
 
 // The standalone grade sees earlier executable declarations in the same
@@ -170,10 +236,13 @@ pub fn check(
         return Option::Some((name, unlocated(INVALID)));
     }
     erase_span(inout erased, start, end);
-    let peak = measure_prefix(in erased.as_slice(), p.last_end, in name.as_str());
-    let status = match peak {
-        Option::Some(bytes) => if bytes <= limit { VERIFIED } else { REFUTED },
-        Option::None => UNKNOWN,
-    };
-    Option::Some((name, Report { status: status, start: start, end: end }))
+    let bytes = erased.as_slice();
+    let entry = name.as_str();
+    let report = check_attached(
+        Attached { start: start, end: end, limit: limit },
+        in bytes,
+        p.last_end,
+        in entry
+    );
+    Option::Some((name, report))
 }
