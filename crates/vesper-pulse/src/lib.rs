@@ -30,5 +30,7 @@ mod port;
 mod readiness;
 pub mod scheduler;
 pub mod select;
+#[cfg(all(vesper_port, test))]
+mod test_rng;
 #[cfg(target_os = "linux")]
 pub mod uring;
