@@ -55,6 +55,7 @@ pub(crate) fn rd32(b: &[u8], at: usize) -> u32 {
 pub(crate) fn rd64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + size_of::<u64>()].try_into().expect("8"))
 }
+#[cfg(test)]
 pub(crate) fn wr16(b: &mut [u8], at: usize, v: u16) {
     b[at..at + size_of::<u16>()].copy_from_slice(&v.to_le_bytes());
 }
@@ -90,12 +91,14 @@ pub(crate) fn set_sibling(b: &mut [u8], id: u64) {
 pub(crate) fn count(b: &[u8]) -> usize {
     rd16(b, HDR_SLOT_COUNT) as usize
 }
+#[cfg(test)]
 fn set_count(b: &mut [u8], n: usize) {
     wr16(b, HDR_SLOT_COUNT, n as u16);
 }
 fn free_offset(b: &[u8]) -> usize {
     rd16(b, HDR_FREE_SPACE) as usize
 }
+#[cfg(test)]
 fn set_free_offset(b: &mut [u8], v: usize) {
     wr16(b, HDR_FREE_SPACE, v as u16);
 }
@@ -172,14 +175,19 @@ pub(crate) struct Meta {
     pub tables: BTreeMap<String, TableMeta>,
     pub indexes: BTreeMap<String, IndexMeta>,
 }
+#[cfg(test)]
 const META_MAGIC: &[u8; 8] = b"QRYSTORE";
 /// Format 2 adds leaf right-sibling links and secondary indexes; format 1
 /// stores (no links) are rejected.
+#[cfg(test)]
 const META_FORMAT: u32 = 2;
 // The meta body: its u32 length, then the body, after the page header.
+#[cfg(test)]
 const META_LEN_AT: usize = HEADER_SIZE;
+#[cfg(test)]
 const META_BODY_AT: usize = META_LEN_AT + size_of::<u32>();
 /// Initial capacity of an encoded meta body.
+#[cfg(test)]
 const META_BODY_CAPACITY: usize = 256;
 
 // Column type tags of the meta page and of leaves.
@@ -289,45 +297,61 @@ impl Meta {
     }
     /// Writes the meta body into `b` (already formatted as the meta page).
     pub fn encode(&self, b: &mut [u8]) -> StoreResult<()> {
-        let mut out = Vec::with_capacity(META_BODY_CAPACITY);
-        out.extend_from_slice(META_MAGIC);
-        out.extend_from_slice(&META_FORMAT.to_le_bytes());
-        for v in [self.last_ts, self.page_count, self.catalog_revision] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.extend_from_slice(&self.next_table_id.to_le_bytes());
-        out.extend_from_slice(&(self.tables.len() as u16).to_le_bytes());
+        const META_ENC_TBL_STRIDE: usize = 6;
+        const META_ENC_IX_STRIDE: usize = 7;
+
+        let hdr = [
+            self.last_ts,
+            self.page_count,
+            self.catalog_revision,
+            u64::from(self.next_table_id),
+            self.tables.len() as u64,
+            self.indexes.len() as u64,
+        ];
+        let mut tables = Vec::with_capacity(self.tables.len() * META_ENC_TBL_STRIDE);
+        let mut cols = Vec::new();
+        let mut names = Vec::new();
         for (name, t) in &self.tables {
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&t.id.to_le_bytes());
-            out.extend_from_slice(&t.root.to_le_bytes());
-            out.extend_from_slice(&t.next_rowid.to_le_bytes());
-            out.extend_from_slice(&(t.columns.len() as u16).to_le_bytes());
+            let noff = names.len() as u64;
+            names.extend_from_slice(name.as_bytes());
+            tables.extend([
+                noff,
+                name.len() as u64,
+                u64::from(t.id),
+                t.root,
+                t.next_rowid,
+                t.columns.len() as u64,
+            ]);
             for c in &t.columns {
-                out.push(c.name.len() as u8);
-                out.extend_from_slice(c.name.as_bytes());
-                out.push(type_tag(c.ty));
-                out.push(u8::from(c.nullable));
+                let coff = names.len() as u64;
+                names.extend_from_slice(c.name.as_bytes());
+                cols.extend([
+                    coff,
+                    c.name.len() as u64,
+                    u64::from(type_tag(c.ty)),
+                    u64::from(c.nullable),
+                ]);
             }
         }
-        out.extend_from_slice(&(self.indexes.len() as u16).to_le_bytes());
+        let mut indexes = Vec::with_capacity(self.indexes.len() * META_ENC_IX_STRIDE);
         for (name, ix) in &self.indexes {
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&ix.id.to_le_bytes());
-            out.push(ix.table.len() as u8);
-            out.extend_from_slice(ix.table.as_bytes());
-            out.extend_from_slice(&(ix.column as u16).to_le_bytes());
-            out.extend_from_slice(&ix.root.to_le_bytes());
+            let noff = names.len() as u64;
+            names.extend_from_slice(name.as_bytes());
+            let toff = names.len() as u64;
+            names.extend_from_slice(ix.table.as_bytes());
+            indexes.extend([
+                noff,
+                name.len() as u64,
+                u64::from(ix.id),
+                toff,
+                ix.table.len() as u64,
+                ix.column as u64,
+                ix.root,
+            ]);
         }
-        if META_BODY_AT + out.len() > PAGE_SIZE {
+        if crate::port::binding::meta_encode(b, &hdr, &tables, &cols, &indexes, &names) != 0 {
             return Err(limit("catalog does not fit the meta page"));
         }
-        b[META_LEN_AT..PAGE_SIZE].fill(0);
-        wr32(b, META_LEN_AT, out.len() as u32);
-        b[META_BODY_AT..META_BODY_AT + out.len()].copy_from_slice(&out);
-        set_count(b, self.tables.len());
         Ok(())
     }
     pub fn decode(b: &[u8]) -> StoreResult<Self> {
@@ -690,6 +714,7 @@ const TOMB_BYTES: usize = 1;
 /// A variable-width cell: u16 heap offset and u16 length.
 const VAR_CELL_BYTES: usize = 2 * size_of::<u16>();
 /// Slots a rebuilt leaf gets beyond one and a half times its entries.
+#[cfg(test)]
 const LEAF_BUILD_SPARE: usize = 4;
 
 fn bitmap(c: usize) -> usize {
@@ -949,8 +974,26 @@ fn leaf_col_words(lay: &LeafLayout) -> Vec<u64> {
     cols
 }
 
+fn pack_entry(ncols: usize, e: &Entry, flat: &mut Vec<u64>, pool: &mut Vec<u8>) {
+    flat.extend([e.key.rowid, e.key.inv_ts, u64::from(e.tomb)]);
+    for c in 0..ncols {
+        let v = if e.tomb { &Value::Null } else { &e.values[c] };
+        let (kind, a, n) = match v {
+            Value::Null => (COL_NULL, 0, 0),
+            Value::U64(x) => (COL_FIXED, *x, 0),
+            Value::I64(x) => (COL_FIXED, *x as u64, 0),
+            Value::F64(x) => (COL_FIXED, x.to_bits(), 0),
+            Value::Bool(x) => (COL_FIXED, u64::from(*x), 0),
+            Value::Text(s) => (COL_VAR, pool.len() as u64, push_bytes(pool, s.as_bytes())),
+            Value::Bytes(x) => (COL_VAR, pool.len() as u64, push_bytes(pool, x)),
+        };
+        flat.extend([kind, a, n]);
+    }
+}
+
 /// Writes `entries[i]` into physical slot `slots[i]` in Vesper, growing the
 /// heap down from `top`; returns the new heap top.
+#[cfg(test)]
 fn write_entries(
     b: &mut [u8],
     lay: &LeafLayout,
@@ -962,24 +1005,7 @@ fn write_entries(
         Vec::with_capacity(entries.len() * (ENTRY_HEAD_WORDS + ENTRY_COL_WORDS * lay.cols.len()));
     let mut pool = Vec::new();
     for e in entries {
-        flat.extend([e.key.rowid, e.key.inv_ts, u64::from(e.tomb)]);
-        for c in 0..lay.cols.len() {
-            let v = if e.tomb { &Value::Null } else { &e.values[c] };
-            let (kind, a, n) = match v {
-                Value::Null => (COL_NULL, 0, 0),
-                Value::U64(x) => (COL_FIXED, *x, 0),
-                Value::I64(x) => (COL_FIXED, *x as u64, 0),
-                Value::F64(x) => (COL_FIXED, x.to_bits(), 0),
-                Value::Bool(x) => (COL_FIXED, u64::from(*x), 0),
-                Value::Text(s) => (
-                    COL_VAR,
-                    pool.len() as u64,
-                    push_bytes(&mut pool, s.as_bytes()),
-                ),
-                Value::Bytes(x) => (COL_VAR, pool.len() as u64, push_bytes(&mut pool, x)),
-            };
-            flat.extend([kind, a, n]);
-        }
+        pack_entry(lay.cols.len(), e, &mut flat, &mut pool);
     }
     crate::port::binding::leaf_write_entries(
         b,
@@ -1151,35 +1177,28 @@ pub(crate) fn leaf_build(
 ) -> bool {
     let n = entries.len();
     let var: usize = entries.iter().map(var_bytes).sum();
-    let ceiling = max_capacity(types).min(max_entries);
-    if n > ceiling {
-        return false;
+    let mut tags = [0u8; LEAF_MAX_COLS];
+    let ncols = types.len();
+    for (slot, &t) in tags[..ncols].iter_mut().zip(types.iter()) {
+        *slot = type_tag(t);
     }
-    let mut c = (n + n / 2 + LEAF_BUILD_SPARE).min(ceiling).max(n.max(1));
-    while c > n.max(1) && leaf_layout(types, c).end + var > PAGE_SIZE {
-        c -= 1;
+    let mut flat = Vec::with_capacity(n * (ENTRY_HEAD_WORDS + ENTRY_COL_WORDS * ncols));
+    let mut pool = Vec::with_capacity(var);
+    for e in entries {
+        pack_entry(ncols, e, &mut flat, &mut pool);
     }
-    let lay = leaf_layout(types, c);
-    if lay.end + var > PAGE_SIZE {
-        return false;
-    }
-    let sib = if kind(b) == KIND_LEAF { sibling(b) } else { 0 };
-    format(b, id, KIND_LEAF, LEAF_LEVEL);
-    set_sibling(b, sib);
-    wr16(b, LEAF_NCOLS_AT, types.len() as u16);
-    for (i, &t) in types.iter().enumerate() {
-        b[LEAF_TYPES_AT + i] = type_tag(t);
-    }
-    wr16(b, LEAF_CAPACITY_AT, c as u16);
-    let slots: Vec<u64> = (0..n as u64).collect();
-    let refs: Vec<&Entry> = entries.iter().collect();
-    let top = write_entries(b, &lay, &slots, &refs, PAGE_SIZE);
-    for pos in 0..n {
-        wr16(b, lay.dir + DIR_ENTRY_BYTES * pos, pos as u16);
-    }
-    set_count(b, n);
-    set_free_offset(b, top);
-    true
+    let mut cols = [0u64; LEAF_MAX_COLS * LEAF_COL_TRIPLE];
+    crate::port::binding::leaf_build(
+        b,
+        id,
+        &tags[..ncols],
+        n as u64,
+        max_entries as u64,
+        var as u64,
+        &flat,
+        &pool,
+        &mut cols[..ncols * LEAF_COL_TRIPLE],
+    ) != 0
 }
 /// Inserts `e` at directory position `pos` in place: reuses the lowest free
 /// physical slot and compacts the heap first when holes would make room.
@@ -1957,6 +1976,169 @@ mod leaf_differential {
         );
     }
 
+    fn meta_encode_reference(m: &Meta, b: &mut [u8]) -> StoreResult<()> {
+        let mut out = Vec::with_capacity(META_BODY_CAPACITY);
+        out.extend_from_slice(META_MAGIC);
+        out.extend_from_slice(&META_FORMAT.to_le_bytes());
+        for v in [m.last_ts, m.page_count, m.catalog_revision] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&m.next_table_id.to_le_bytes());
+        out.extend_from_slice(&(m.tables.len() as u16).to_le_bytes());
+        for (name, t) in &m.tables {
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&t.id.to_le_bytes());
+            out.extend_from_slice(&t.root.to_le_bytes());
+            out.extend_from_slice(&t.next_rowid.to_le_bytes());
+            out.extend_from_slice(&(t.columns.len() as u16).to_le_bytes());
+            for c in &t.columns {
+                out.push(c.name.len() as u8);
+                out.extend_from_slice(c.name.as_bytes());
+                out.push(type_tag(c.ty));
+                out.push(u8::from(c.nullable));
+            }
+        }
+        out.extend_from_slice(&(m.indexes.len() as u16).to_le_bytes());
+        for (name, ix) in &m.indexes {
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&ix.id.to_le_bytes());
+            out.push(ix.table.len() as u8);
+            out.extend_from_slice(ix.table.as_bytes());
+            out.extend_from_slice(&(ix.column as u16).to_le_bytes());
+            out.extend_from_slice(&ix.root.to_le_bytes());
+        }
+        if META_BODY_AT + out.len() > PAGE_SIZE {
+            return Err(limit("catalog does not fit the meta page"));
+        }
+        b[META_LEN_AT..PAGE_SIZE].fill(0);
+        wr32(b, META_LEN_AT, out.len() as u32);
+        b[META_BODY_AT..META_BODY_AT + out.len()].copy_from_slice(&out);
+        set_count(b, m.tables.len());
+        Ok(())
+    }
+
+    #[test]
+    fn meta_encode_matches_reference() {
+        let mut m = Meta::new();
+        m.last_ts = 99;
+        m.page_count = 42;
+        m.catalog_revision = 5;
+        m.next_table_id = 3;
+        m.tables.insert(
+            "users".into(),
+            TableMeta {
+                id: 1,
+                root: 4,
+                next_rowid: 100,
+                columns: vec![
+                    ColumnDef {
+                        name: "id".into(),
+                        ty: ScalarType::U64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "name".into(),
+                        ty: ScalarType::Text,
+                        nullable: true,
+                    },
+                ],
+            },
+        );
+        m.indexes.insert(
+            "idx_users_name".into(),
+            IndexMeta {
+                id: 2,
+                table: "users".into(),
+                column: 1,
+                root: 5,
+            },
+        );
+        let mut bp = new_page();
+        let mut br = new_page();
+        format(&mut bp[..], META_PAGE, KIND_META, 0);
+        format(&mut br[..], META_PAGE, KIND_META, 0);
+        m.encode(&mut bp[..]).unwrap();
+        meta_encode_reference(&m, &mut br[..]).unwrap();
+        assert_eq!(&bp[..], &br[..]);
+        assert_eq!(Meta::decode(&bp[..]).unwrap(), m);
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_meta_encode() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 1000;
+
+        let mut m = Meta::new();
+        m.last_ts = 99;
+        m.page_count = 42;
+        m.catalog_revision = 5;
+        m.next_table_id = 3;
+        m.tables.insert(
+            "users".into(),
+            TableMeta {
+                id: 1,
+                root: 4,
+                next_rowid: 100,
+                columns: vec![
+                    ColumnDef {
+                        name: "id".into(),
+                        ty: ScalarType::U64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "name".into(),
+                        ty: ScalarType::Text,
+                        nullable: true,
+                    },
+                ],
+            },
+        );
+        let mut bp = new_page();
+        let mut br = new_page();
+        format(&mut bp[..], META_PAGE, KIND_META, 0);
+        format(&mut br[..], META_PAGE, KIND_META, 0);
+
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                meta_encode_reference(&m, black_box(&mut br[..])).unwrap();
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                m.encode(black_box(&mut bp[..])).unwrap();
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                m.encode(black_box(&mut bp[..])).unwrap();
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                meta_encode_reference(&m, black_box(&mut br[..])).unwrap();
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!("ABBA meta_encode: median {:.3}x", ratios[ratios.len() / 2]);
+    }
+
     fn leaf_search_reference(b: &[u8], lay: &LeafLayout, key: Key) -> Result<usize, usize> {
         let (mut lo, mut hi) = (0, count(b));
         while lo < hi {
@@ -2637,6 +2819,172 @@ mod leaf_differential {
         ratios.sort_by(f64::total_cmp);
         let mid = ratios.len() / 2;
         println!("ABBA leaf_insert: median {:.3}x", ratios[mid]);
+    }
+
+    fn leaf_build_rust_reference(
+        b: &mut [u8],
+        id: u64,
+        types: &[ScalarType],
+        entries: &[Entry],
+        max_entries: usize,
+    ) -> bool {
+        let n = entries.len();
+        let var: usize = entries.iter().map(var_bytes).sum();
+        let ceiling = max_capacity(types).min(max_entries);
+        if n > ceiling {
+            return false;
+        }
+        let mut c = (n + n / 2 + LEAF_BUILD_SPARE).min(ceiling).max(n.max(1));
+        while c > n.max(1) && leaf_layout(types, c).end + var > PAGE_SIZE {
+            c -= 1;
+        }
+        let lay = leaf_layout(types, c);
+        if lay.end + var > PAGE_SIZE {
+            return false;
+        }
+        let sib = if kind(b) == KIND_LEAF { sibling(b) } else { 0 };
+        format(b, id, KIND_LEAF, LEAF_LEVEL);
+        set_sibling(b, sib);
+        wr16(b, LEAF_NCOLS_AT, types.len() as u16);
+        for (i, &t) in types.iter().enumerate() {
+            b[LEAF_TYPES_AT + i] = type_tag(t);
+        }
+        wr16(b, LEAF_CAPACITY_AT, c as u16);
+        let slots: Vec<u64> = (0..n as u64).collect();
+        let refs: Vec<&Entry> = entries.iter().collect();
+        let top = write_entries(b, &lay, &slots, &refs, PAGE_SIZE);
+        for pos in 0..n {
+            wr16(b, lay.dir + DIR_ENTRY_BYTES * pos, pos as u16);
+        }
+        set_count(b, n);
+        set_free_offset(b, top);
+        true
+    }
+
+    #[test]
+    fn leaf_build_matches_rust() {
+        let types = [ScalarType::U64, ScalarType::Text, ScalarType::Bytes];
+        let entries: Vec<Entry> = (0..8u64)
+            .map(|i| Entry {
+                key: Key {
+                    rowid: i * 10,
+                    inv_ts: 100 - i,
+                },
+                tomb: i == 5,
+                values: vec![
+                    Value::U64(i * 3),
+                    Value::Text(format!("row-{i}")),
+                    Value::Bytes(vec![i as u8; 6]),
+                ],
+            })
+            .collect();
+        let mut bp = new_page();
+        let mut br = new_page();
+        assert!(leaf_build(&mut bp[..], 42, &types, &entries, 32));
+        assert!(leaf_build_rust_reference(
+            &mut br[..],
+            42,
+            &types,
+            &entries,
+            32
+        ));
+        assert_eq!(&bp[..], &br[..], "initial build");
+
+        // Rebuild preserving existing right sibling.
+        set_sibling(&mut bp[..], 77);
+        set_sibling(&mut br[..], 77);
+        assert!(leaf_build(&mut bp[..], 42, &types, &entries[..3], 32));
+        assert!(leaf_build_rust_reference(
+            &mut br[..],
+            42,
+            &types,
+            &entries[..3],
+            32
+        ));
+        assert_eq!(&bp[..], &br[..], "rebuild preserving sibling");
+
+        // Overflow returns false.
+        assert!(!leaf_build(&mut bp[..], 42, &types, &entries, 4));
+        assert!(!leaf_build_rust_reference(
+            &mut br[..],
+            42,
+            &types,
+            &entries,
+            4
+        ));
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark; run in release with --ignored --nocapture"]
+    fn abba_leaf_build() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const ABBA_EPOCHS: usize = 30;
+        const ABBA_WARMUP: usize = 2;
+        const ABBA_ITERS: usize = 500;
+
+        let types = [ScalarType::U64, ScalarType::Text, ScalarType::Bytes];
+        let entries: Vec<Entry> = (0..8u64)
+            .map(|i| Entry {
+                key: Key {
+                    rowid: i * 10,
+                    inv_ts: 100,
+                },
+                tomb: false,
+                values: vec![
+                    Value::U64(i),
+                    Value::Text(format!("item-{i}")),
+                    Value::Bytes(vec![i as u8; 8]),
+                ],
+            })
+            .collect();
+        let mut bp = new_page();
+        let mut br = new_page();
+        let mut ratios = Vec::with_capacity(ABBA_EPOCHS);
+        for epoch in 0..(ABBA_WARMUP + ABBA_EPOCHS) {
+            let t0 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(leaf_build_rust_reference(
+                    black_box(&mut br[..]),
+                    1,
+                    &types,
+                    &entries,
+                    32,
+                ));
+            }
+            let r1 = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(leaf_build(black_box(&mut bp[..]), 1, &types, &entries, 32));
+            }
+            let p1 = t1.elapsed().as_nanos();
+
+            let t2 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(leaf_build(black_box(&mut bp[..]), 1, &types, &entries, 32));
+            }
+            let p2 = t2.elapsed().as_nanos();
+
+            let t3 = Instant::now();
+            for _ in 0..ABBA_ITERS {
+                black_box(leaf_build_rust_reference(
+                    black_box(&mut br[..]),
+                    1,
+                    &types,
+                    &entries,
+                    32,
+                ));
+            }
+            let r2 = t3.elapsed().as_nanos();
+
+            if epoch >= ABBA_WARMUP {
+                ratios.push((p1 + p2) as f64 / (r1 + r2) as f64);
+            }
+        }
+        ratios.sort_by(f64::total_cmp);
+        println!("ABBA leaf_build: median {:.3}x", ratios[ratios.len() / 2]);
     }
 }
 
