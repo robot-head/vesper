@@ -820,10 +820,8 @@ fn native_driver_prints_the_clif_the_default_compiler_prints() {
         answered >= CLIF_MIN_ANSWERED,
         "native-lib answered {answered}"
     );
-    assert!(
-        fell_back <= CLIF_MAX_RUST_FALLBACKS,
-        "{fell_back} fell back"
-    );
+    let excess_fallbacks = fell_back.saturating_sub(CLIF_MAX_RUST_FALLBACKS);
+    assert_eq!(excess_fallbacks, 0, "{fell_back} fell back");
 }
 
 /// The first line where two texts differ, for a failure message.
