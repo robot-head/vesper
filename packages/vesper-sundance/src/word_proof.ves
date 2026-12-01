@@ -117,20 +117,22 @@ fn saturating(
     }
 }
 
-fn small_division(
+fn restoring_division(
     inout g: Builder,
     in numerator: ChunkSeq[u64],
     in divisor: ChunkSeq[u64],
-    return_remainder: bool
+    return_remainder: bool,
+    symbolic: bool
 ) -> Option[ChunkSeq[u64]] {
     if numerator.len() != divisor.len() {
         return Option::None;
     }
-    let width = match @vesper/cert::bitvec::small_divisor_width(
+    let width = match @vesper/cert::bitvec::division_width(
         g.inputs,
         in g.left,
         in g.right,
-        in divisor
+        in divisor,
+        symbolic
     ) {
         Option::Some(v) => v,
         Option::None => return Option::None,
@@ -175,7 +177,7 @@ fn small_division(
         differences.extend(in difference.as_slice());
         remainders.extend(in remainder.as_slice());
     }
-    if !@vesper/cert::bitvec::check_small_division(
+    if !@vesper/cert::bitvec::check_division(
         g.inputs,
         in g.left,
         in g.right,
@@ -183,7 +185,8 @@ fn small_division(
         in divisor,
         in quotient,
         in differences,
-        in remainders
+        in remainders,
+        symbolic
     ) {
         return Option::None;
     }
@@ -192,6 +195,35 @@ fn small_division(
         Option::Some(remainder)
     } else {
         Option::Some(quotient)
+    }
+}
+
+// Symbolic byte divisions return a circuit valid on nonzero divisor
+// assignments. The caller checks that precondition under its path guard.
+pub fn unsigned_division_on_nonzero(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    remainder: bool
+) -> Option[ChunkSeq[u64]] {
+    division(inout g, in a, in b, remainder, true)
+}
+
+fn division(
+    inout g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    remainder: bool,
+    symbolic: bool
+) -> Option[ChunkSeq[u64]] {
+    let power_two = if remainder {
+        @vesper/cert::bitvec::power_two_remainder(g.inputs, in g.left, in g.right, in a, in b)
+    } else {
+        @vesper/cert::bitvec::power_two_quotient(g.inputs, in g.left, in g.right, in a, in b)
+    };
+    match power_two {
+        Option::Some(v) => Option::Some(v),
+        Option::None => restoring_division(inout g, in a, in b, remainder, symbolic),
     }
 }
 
@@ -242,16 +274,7 @@ fn build_word(
         return saturating(inout g, in a, in b, op == Operator::WordSaturatingSub);
     }
     if op == Operator::WordDiv || op == Operator::WordRemainder {
-        let remainder = op == Operator::WordRemainder;
-        let power_two = if remainder {
-            @vesper/cert::bitvec::power_two_remainder(g.inputs, in g.left, in g.right, in a, in b)
-        } else {
-            @vesper/cert::bitvec::power_two_quotient(g.inputs, in g.left, in g.right, in a, in b)
-        };
-        return match power_two {
-            Option::Some(v) => Option::Some(v),
-            Option::None => small_division(inout g, in a, in b, remainder),
-        };
+        return division(inout g, in a, in b, op == Operator::WordRemainder, false);
     }
     if op == Operator::WordAdd || op == Operator::WordSub {
         // At every fixed width, a - b = ~(~a + b).
