@@ -370,6 +370,15 @@ fn desugarings_and_limits_parse_the_same() {
         // An effect alias given arguments fails the expansion: the rows reached so far
         // are expanded and the failing row is left empty.
         "effect alias A = []; effect alias B = [A]; fn f() eff [B] {} fn g(x: fn() eff [A[u8]]) {} fn h() eff [A] {}",
+        // Error recovery: invalid cast targets fall back to i64, duplicate consts keep the last
+        // value, `while` without a condition, `(in x` and `.{` operands, bad handler qualifiers.
+        "fn>{x as|",
+        "const A u8 ticket1;const A=1",
+        "fn f() { while.a }",
+        "fn f() { (in x }",
+        "fn>{handle Fail]{()=:>",
+        "fn f() { handle Fail[] in { 1 } with { return v => v, zzz::raise(e, _) => 1 } }",
+        "fn f() { handle Fail[] in { f( } with { return v => v, raise(e, _) =self::> -1, } }",
         // Array types and literals, with splats of pure and impure operands.
         "fn f(a: [[u8; 3]; 2], b: [(u8, u16); 2], c: [u8; 0], d: [u8; 70000], e: [[u8; 300]; 300]) {}",
         "fn f() { [1; 3]; [-x; 2]; [a + b * c; 2]; [f(); 3]; [{ 1 }; 2]; [(1, 2); 2]; [x.y; 2]; [[0; 2]; 2]; [f(); 0]; [1; 70000] }",
