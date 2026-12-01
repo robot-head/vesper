@@ -16,7 +16,7 @@ use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_INPUT_LIMBS};
 use @vesper/sundance::difference::{Edge, copy_edge};
 use @vesper/sundance::product_difference::{Product, Status, intern};
 use self::sequence_reads::{Endpoint, observe, at_most, less, element_bounds, decide};
-use self::linear_integer::{Row, Constraint, copy_row, contradiction};
+use self::linear_integer::{Row, Constraint, Conjunction, copy_row, contradiction};
 use @vesper-std/verify::{
     Int, zero, from_decimal, from_i64, subtract, copy_int, multiply, div_rem, compare, absolute,
     limb_count, add as add_int
@@ -39,7 +39,7 @@ const EXTENSIONAL_EQUALITY: Str = "=~=";
 pub struct IntPredicate {
     symbol: u32,
     arity: u64,
-    rows: ChunkSeq[Edge],
+    rows: Conjunction,
 }
 
 pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
@@ -57,14 +57,21 @@ pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
     }
     let arity = p.params.len();
     p.integer_origin = arity;
-    let mut rows = ChunkSeq::new[Edge]();
+    let mut rows = self::linear_integer::empty();
     let mut guards = ChunkSeq::new[Edge]();
     let mut products = ChunkSeq::new[Product]();
     loop {
-        if !comparison(inout p, in src, inout guards, inout rows, inout products)
+        if !comparison_rows(
+            inout p,
+            in src,
+            inout guards,
+            inout rows.differences,
+            inout products,
+            inout rows.affine
+        )
             || guards.len() != 0
             || products.len() != 0
-            || rows.len() > MAX_CONSTRAINTS
+            || wrapping_add(rows.differences.len(), rows.affine.len()) > MAX_CONSTRAINTS
         {
             return false;
         }
@@ -81,15 +88,10 @@ pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
     true
 }
 
-pub fn latest_predicate(in p: Parser) -> Option[ChunkSeq[Edge]] {
+pub fn latest_predicate(in p: Parser) -> Option[Conjunction] {
     match p.int_predicates.try_get(wrapping_sub(p.int_predicates.len(), 1)) {
-        Option::Some(predicate) => {
-            let mut rows = ChunkSeq::new[Edge]();
-            for row in predicate.rows {
-                rows.push(copy_edge(in row));
-            }
-            Option::Some(rows)
-        },
+        Option::Some(predicate) =>
+            Option::Some(self::linear_integer::copy_conjunction(in predicate.rows)),
         Option::None => Option::None,
     }
 }
@@ -582,7 +584,7 @@ fn comparison_rows(
     inout linear: ChunkSeq[Row]
 ) -> bool {
     if let Option::Some(id) = integer_predicate(in p) {
-        return expand_predicate(inout p, in src, id, inout rows);
+        return expand_predicate(inout p, in src, id, inout rows, inout linear);
     }
     let mut expr = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
     if !add(inout p, in src, inout expr, inout products, inout guards, in from_i64(1), 0) {
@@ -596,43 +598,51 @@ fn comparison_rows(
     if !add(inout p, in src, inout expr, inout products, inout guards, in from_i64(-1), 0) {
         return false;
     }
-    let scaled = match difference_scale(in expr.coeff, p.integer_origin) {
-        Option::Some(v) => v,
-        Option::None => {
-            if expr.coeff.len() > p.integer_origin || products.len() != 0 {
-                return false;
-            }
-            if op == k_le() || op == k_lt() || op == k_eq_eq() {
-                let shift = from_i64(if op == k_lt() { -1 } else { 0 });
-                linear.push(linear_row(in expr, false, subtract(in shift, in expr.value)));
-            }
-            if op == k_ge() || op == k_gt() || op == k_eq_eq() {
-                let shift = from_i64(if op == k_gt() { -1 } else { 0 });
-                linear.push(linear_row(in expr, true, add_int(in expr.value, in shift)));
-            }
-            return true;
-        },
-    };
+    let scaled = difference_scale(in expr.coeff, p.integer_origin);
+    if let Option::None = scaled {
+        if expr.coeff.len() > p.integer_origin || products.len() != 0 {
+            return false;
+        }
+    }
     if op == k_le() || op == k_lt() || op == k_eq_eq() {
-        let strict = from_i64(if op == k_lt() { -1 } else { 0 });
-        let bound = match rounded_bound(subtract(in strict, in expr.value), in scaled.scale) {
-            Option::Some(v) => v,
-            Option::None => return false,
-        };
-        rows.push(Edge { lhs: scaled.plus, rhs: scaled.minus, bound: bound });
+        if !emit_row(in expr, in scaled, false, op == k_lt(), inout rows, inout linear) {
+            return false;
+        }
     }
     if op == k_ge() || op == k_gt() || op == k_eq_eq() {
-        let bound = if op == k_gt() {
-            let one = from_i64(1);
-            subtract(in expr.value, in one)
-        } else {
-            expr.value
-        };
-        let bound = match rounded_bound(sink bound, in scaled.scale) {
-            Option::Some(v) => v,
-            Option::None => return false,
-        };
-        rows.push(Edge { lhs: scaled.minus, rhs: scaled.plus, bound: bound });
+        return emit_row(in expr, in scaled, true, op == k_gt(), inout rows, inout linear);
+    }
+    true
+}
+
+fn emit_row(
+    in expr: Affine,
+    in scaled: Option[ScaledDifference],
+    reverse: bool,
+    strict: bool,
+    inout rows: ChunkSeq[Edge],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    let shift = from_i64(if strict { -1 } else { 0 });
+    let bound = if reverse {
+        add_int(in expr.value, in shift)
+    } else {
+        subtract(in shift, in expr.value)
+    };
+    match scaled {
+        Option::Some(d) => {
+            let rounded = match rounded_bound(sink bound, in d.scale) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let (lhs, rhs) = if reverse {
+                (d.minus, d.plus)
+            } else {
+                (d.plus, d.minus)
+            };
+            rows.push(Edge { lhs: lhs, rhs: rhs, bound: rounded });
+        },
+        Option::None => linear.push(linear_row(in expr, reverse, sink bound)),
     }
     true
 }
@@ -975,15 +985,7 @@ struct Measure {
 // The difference fragment represents an actual argument as a parameter plus
 // an integer constant. A constant argument uses the zero column.
 fn affine_argument(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
-    let mut expr = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
-    let mut products = ChunkSeq::new[Product]();
-    let mut guards = ChunkSeq::new[Edge]();
-    if !add(inout p, in src, inout expr, inout products, inout guards, in from_i64(1), 0)
-        || products.len() != 0
-        || guards.len() != 0
-    {
-        return Option::None;
-    }
+    let expr = argument_form(inout p, in src)?;
     let mut column = p.integer_origin;
     for i in 0..expr.coeff.len() {
         let factor = match expr.coeff.try_get(i) {
@@ -1000,6 +1002,19 @@ fn affine_argument(inout p: Parser, in src: Slice[u8]) -> Option[Endpoint] {
         }
     }
     Option::Some(Endpoint { column: column, offset: expr.value })
+}
+
+fn argument_form(inout p: Parser, in src: Slice[u8]) -> Option[Affine] {
+    let mut expr = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
+    let mut products = ChunkSeq::new[Product]();
+    let mut guards = ChunkSeq::new[Edge]();
+    if !add(inout p, in src, inout expr, inout products, inout guards, in from_i64(1), 0)
+        || products.len() != 0
+        || guards.len() != 0
+    {
+        return Option::None;
+    }
+    Option::Some(expr)
 }
 
 fn call_arguments(inout p: Parser, in src: Slice[u8], arity: u64) -> Option[ChunkSeq[Endpoint]] {
@@ -1092,32 +1107,99 @@ fn expand_predicate(
     inout p: Parser,
     in src: Slice[u8],
     id: u64,
-    inout rows: ChunkSeq[Edge]
+    inout rows: ChunkSeq[Edge],
+    inout linear: ChunkSeq[Row]
 ) -> bool {
     let arity = match p.int_predicates.try_get(id) {
         Option::Some(v) => v.arity,
         Option::None => return false,
     };
     advance(inout p);
-    let arguments = match call_arguments(inout p, in src, arity) {
+    if !take(inout p, k_l_paren()) {
+        return false;
+    }
+    let mut arguments = ChunkSeq::new[Affine]();
+    for i in 0..arity {
+        if i != 0 && !take(inout p, k_comma()) {
+            return false;
+        }
+        match argument_form(inout p, in src) {
+            Option::Some(v) => arguments.push(sink v),
+            Option::None => return false,
+        }
+    }
+    if !take(inout p, k_r_paren()) {
+        return false;
+    }
+    let predicate = match p.int_predicates.try_get(id) {
         Option::Some(v) => v,
         Option::None => return false,
     };
-    match p.int_predicates.try_get(id) {
-        Option::Some(predicate) => {
-            if wrapping_add(rows.len(), predicate.rows.len()) > MAX_CONSTRAINTS {
-                return false;
+    if wrapping_add(
+        wrapping_add(rows.len(), linear.len()),
+        wrapping_add(predicate.rows.differences.len(), predicate.rows.affine.len())
+    )
+        > MAX_CONSTRAINTS
+    {
+        return false;
+    }
+    for edge in predicate.rows.differences {
+        let mut expr = Affine {
+            coeff: ChunkSeq::new[Int](),
+            value: subtract(in zero(), in edge.bound)
+        };
+        if !substitute_argument(inout expr, in arguments, edge.lhs, in from_i64(1))
+            || !substitute_argument(inout expr, in arguments, edge.rhs, in from_i64(-1))
+            || !emit_substitution(in expr, p.integer_origin, inout rows, inout linear)
+        {
+            return false;
+        }
+    }
+    for row in predicate.rows.affine {
+        let mut expr = Affine {
+            coeff: ChunkSeq::new[Int](),
+            value: subtract(in zero(), in row.bound)
+        };
+        for column in 0..row.coefficients.len() {
+            match row.coefficients.try_get(column) {
+                Option::Some(factor) =>
+                    if !substitute_argument(inout expr, in arguments, column, in factor)
+                {
+                    return false;
+                },
+                Option::None => return false,
             }
-            for row in predicate.rows {
-                match substitute_edge(in arguments, arity, p.integer_origin, in row) {
-                    Option::Some(v) => rows.push(sink v),
-                    Option::None => return false,
-                }
-            }
-        },
-        Option::None => return false,
+        }
+        if !emit_substitution(in expr, p.integer_origin, inout rows, inout linear) {
+            return false;
+        }
     }
     true
+}
+
+fn substitute_argument(
+    inout expr: Affine,
+    in args: ChunkSeq[Affine],
+    column: u64,
+    in factor: Int
+) -> bool {
+    if column == args.len() || compare(in factor, in zero()) == 0 {
+        return true;
+    }
+    match args.try_get(column) {
+        Option::Some(arg) => accumulate_affine(inout expr, in arg, in factor),
+        Option::None => false,
+    }
+}
+
+fn emit_substitution(
+    in expr: Affine,
+    origin: u64,
+    inout rows: ChunkSeq[Edge],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    let scaled = difference_scale(in expr.coeff, origin);
+    emit_row(in expr, in scaled, false, false, inout rows, inout linear)
 }
 
 fn measure_status(status: u64) -> u64 {
