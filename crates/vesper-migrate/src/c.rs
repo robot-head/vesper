@@ -181,13 +181,22 @@ fn function_attributes<'a>(
                                 _ => BTreeSet::new(),
                             };
                             for arg in &a.arguments {
-                                let i = eval(&arg.node, consts)
-                                    .and_then(|v| usize::try_from(v).ok())
-                                    .filter(|v| *v >= 1)
-                                    .ok_or(
-                                        "`nonnull` arguments must be 1-based parameter indices",
-                                    )?;
-                                set.insert(i);
+                                let evaluated =
+                                    eval(&arg.node, consts).and_then(|v| i64::try_from(v).ok());
+                                let eval_ok = evaluated.is_some();
+                                let val = evaluated.unwrap_or(0);
+                                #[cfg(feature = "vesper-port")]
+                                let valid =
+                                    crate::binding::migrate_c_nonnull_arg_valid(eval_ok, val);
+                                #[cfg(not(feature = "vesper-port"))]
+                                let valid = eval_ok && val >= 1;
+                                if !valid {
+                                    return Err(
+                                        "`nonnull` arguments must be 1-based parameter indices"
+                                            .to_owned(),
+                                    );
+                                }
+                                set.insert(val as usize);
                             }
                             nonnull = NonnullAttr::Indices(set);
                         }
@@ -926,14 +935,31 @@ impl Ctx {
                     unreachable!("class 6 requires Enum");
                 };
                 let tag = et.node.identifier.as_ref().map(|i| i.node.name.clone());
-                let name = match tag.or_else(|| name_hint.map(str::to_owned)) {
-                    Some(n) => n,
-                    None => {
+                #[cfg(feature = "vesper-port")]
+                let name_src =
+                    crate::binding::migrate_c_tag_name_source(tag.is_some(), name_hint.is_some());
+                #[cfg(not(feature = "vesper-port"))]
+                let name_src = if tag.is_some() {
+                    0u8
+                } else if name_hint.is_some() {
+                    1
+                } else {
+                    2
+                };
+                let name = match name_src {
+                    0 => tag.expect("src 0 requires tag"),
+                    1 => name_hint.expect("src 1 requires name_hint").to_owned(),
+                    _ => {
                         self.anonymous += 1;
                         format!("anon_enum_{}", self.anonymous)
                     }
                 };
-                if !et.node.enumerators.is_empty() {
+                #[cfg(feature = "vesper-port")]
+                let has_body =
+                    crate::binding::migrate_c_enum_has_body(et.node.enumerators.len() as u64);
+                #[cfg(not(feature = "vesper-port"))]
+                let has_body = !et.node.enumerators.is_empty();
+                if has_body {
                     self.define_enum(&name, &et.node)?;
                 }
                 CType::Enum(name)
@@ -1017,9 +1043,21 @@ impl Ctx {
         name_hint: Option<&str>,
     ) -> Result<CType, MigrateError> {
         let tag = st.identifier.as_ref().map(|i| i.node.name.clone());
-        let name = match tag.clone().or_else(|| name_hint.map(str::to_owned)) {
-            Some(n) => n,
-            None => {
+        #[cfg(feature = "vesper-port")]
+        let name_src =
+            crate::binding::migrate_c_tag_name_source(tag.is_some(), name_hint.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let name_src = if tag.is_some() {
+            0u8
+        } else if name_hint.is_some() {
+            1
+        } else {
+            2
+        };
+        let name = match name_src {
+            0 => tag.clone().expect("src 0 requires tag"),
+            1 => name_hint.expect("src 1 requires name_hint").to_owned(),
+            _ => {
                 self.anonymous += 1;
                 format!("anon_struct_{}", self.anonymous)
             }

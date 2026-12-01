@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_decl_spec_kind(is_storage: i64, is_type_spec: i64, is_const_qual: i64) -> i64;
     fn vesper_migrate_migrate_c_declarator_check(kind: i64, has_fn_derived: i64, array_size_kind: i64, elem_is_array: i64) -> i64;
     fn vesper_migrate_migrate_c_enum_carrier_reason(has_bad_enumerator: i64) -> i64;
+    fn vesper_migrate_migrate_c_enum_has_body(enumerator_count: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_binary(op: i64, l: i64, r: i64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_eval_ident_in_i32(found: i64, fits_i64: i64, val: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_int_literal(radix: i64, digits: *mut u64, out_val: *mut u64) -> i64;
@@ -35,6 +36,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_ext_decl_kind(is_decl: i64, is_fn_def: i64) -> i64;
     fn vesper_migrate_migrate_c_fn_proto_check(is_variadic: i64, param_count: i64, param_limit: i64, void_list: i64) -> i64;
     fn vesper_migrate_migrate_c_int_specifiers(tags: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_nonnull_arg_valid(eval_ok: i64, val: i64) -> i64;
     fn vesper_migrate_migrate_c_nonnull_attr_step(current_kind: i64, empty_args: i64) -> i64;
     fn vesper_migrate_migrate_c_nullability(tags: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_param_action(param_count: i64, has_name: i64, is_void: i64, is_array: i64) -> i64;
@@ -44,6 +46,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_spec_qual_kind(is_type_spec: i64, is_const_qual: i64) -> i64;
     fn vesper_migrate_migrate_c_struct_field_check(has_declarator: i64, has_bit_width: i64) -> i64;
     fn vesper_migrate_migrate_c_struct_kind_action(is_union: i64, has_decls: i64) -> i64;
+    fn vesper_migrate_migrate_c_tag_name_source(has_tag: i64, has_hint: i64) -> i64;
     fn vesper_migrate_migrate_c_typedef_hint_ok(is_typedef: i64, decl_count: i64, first_derived_empty: i64, first_is_ident: i64) -> i64;
     fn vesper_migrate_migrate_check_nesting(source: *mut u64, limit: i64) -> i64;
     fn vesper_migrate_migrate_clamp_line_1based(line: i64) -> i64;
@@ -260,6 +263,15 @@ pub fn migrate_c_enum_carrier_reason(has_bad_enumerator: bool) -> u8 {
     raw as u8
 }
 
+/// Calls `migrate_c_enum_has_body` of the Vesper library `migrate` (`vesper_migrate_migrate_c_enum_has_body`).
+pub fn migrate_c_enum_has_body(enumerator_count: u64) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_enum_has_body` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_enum_has_body(enumerator_count as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_c_eval_binary` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_binary`).
 pub fn migrate_c_eval_binary(op: u8, l: u64, r: u64, out_val: &mut [u64]) -> bool {
     // SAFETY: `vesper_migrate_migrate_c_eval_binary` has exactly this signature in the export ABI; every
@@ -341,6 +353,15 @@ pub fn migrate_c_int_specifiers(tags: &[u8]) -> u8 {
     raw as u8
 }
 
+/// Calls `migrate_c_nonnull_arg_valid` of the Vesper library `migrate` (`vesper_migrate_migrate_c_nonnull_arg_valid`).
+pub fn migrate_c_nonnull_arg_valid(eval_ok: bool, val: i64) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_nonnull_arg_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_nonnull_arg_valid(eval_ok as i64, val as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_c_nonnull_attr_step` of the Vesper library `migrate` (`vesper_migrate_migrate_c_nonnull_attr_step`).
 pub fn migrate_c_nonnull_attr_step(current_kind: u8, empty_args: bool) -> u8 {
     // SAFETY: `vesper_migrate_migrate_c_nonnull_attr_step` has exactly this signature in the export ABI; every
@@ -419,6 +440,15 @@ pub fn migrate_c_struct_kind_action(is_union: bool, has_decls: bool) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_c_struct_kind_action(is_union as i64, has_decls as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_tag_name_source` of the Vesper library `migrate` (`vesper_migrate_migrate_c_tag_name_source`).
+pub fn migrate_c_tag_name_source(has_tag: bool, has_hint: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_tag_name_source` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_tag_name_source(has_tag as i64, has_hint as i64) };
     raw as u8
 }
 
