@@ -3,13 +3,14 @@
 // on differences, so any model can be translated to put this variable at zero.
 use self::scalar_view::{ScalarDomain, domain, bounds, take_view};
 use self::boolean_contract::{
-    Parser, Report, signature, unlocated, advance, kind, spells, take, take_word
+    Parser, Report, signature, unlocated, advance, kind, spells, take, take_word, token_spells
 };
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32};
 use @vesper/front::kinds::{
     k_eof, k_l_brace, k_r_brace, k_r_paren, k_l_paren, k_lower, k_int, k_plus, k_minus, k_lt, k_le,
-    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon, k_comma, k_dot, k_l_bracket, k_r_bracket
+    k_star, k_gt, k_ge, k_eq_eq, k_and, k_colon, k_comma, k_dot, k_l_bracket, k_r_bracket,
+    k_colon_colon, k_ne
 };
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID, DECREASES_REFUTED};
 use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_INPUT_LIMBS};
@@ -17,6 +18,7 @@ use @vesper/sundance::difference::{Edge, copy_edge};
 use @vesper/sundance::product_difference::{Product, Status, intern};
 use self::sequence_reads::{Endpoint, observe, at_most, less, element_bounds, decide};
 use self::linear_integer::{Row, Constraint, Conjunction, copy_row, contradiction};
+use self::word_option::{OPTION, SOME, NONE};
 use @vesper-std/verify::{
     Int, zero, from_decimal, from_i64, subtract, copy_int, multiply, div_rem, compare, absolute,
     limb_count, add as add_int
@@ -35,6 +37,9 @@ const DECREASES: Str = "decreases";
 const IF: Str = "if";
 const MAX_RECURSIVE_CALLS: u64 = 32;
 const EXTENSIONAL_EQUALITY: Str = "=~=";
+const MAX_OPTION_PARAMETERS: u64 = 4;
+const OPTION_PRESENT: Str = "is_some";
+const OPTION_ABSENT: Str = "is_none";
 
 pub struct IntPredicate {
     symbol: u32,
@@ -43,7 +48,7 @@ pub struct IntPredicate {
 }
 
 pub fn define_predicate(inout p: Parser, in src: Slice[u8]) -> bool {
-    if p.mutable_params != 0 || !take(inout p, k_l_brace()) {
+    if p.mutable_params != 0 || p.integer_option_count != 0 || !take(inout p, k_l_brace()) {
         return false;
     }
     for i in 0..p.integer_domains.len() {
@@ -97,6 +102,22 @@ pub fn latest_predicate(in p: Parser) -> Option[Conjunction] {
 }
 
 pub fn parameter_type(inout p: Parser, in src: Slice[u8]) -> bool {
+    if take_word(inout p, in src, in OPTION) {
+        if p.integer_option_count >= MAX_OPTION_PARAMETERS
+            || !take(inout p, k_l_bracket())
+            || !take_word(inout p, in src, in INT_TYPE)
+            || !take(inout p, k_r_bracket())
+        {
+            return false;
+        }
+        p.integer_option_count = wrapping_add(p.integer_option_count, 1);
+        p.integer_options.resize(wrapping_sub(p.params.len(), 1), 0);
+        p.integer_options.push(p.integer_option_count);
+        p.sequence_params.push(false);
+        p.word_elements.push(false);
+        p.integer_domains.push(sink ScalarDomain::MathematicalInteger);
+        return true;
+    }
     let sequence = take_word(inout p, in src, in SEQ_TYPE);
     if sequence {
         if !take(inout p, k_l_bracket()) {
@@ -141,7 +162,9 @@ pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
         if !trivia_kind(k) {
             if colon {
                 let word = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
-                if word.eq(in SEQ_TYPE.as_bytes()) {
+                if word.eq(in SEQ_TYPE.as_bytes())
+                    || (word.eq(in OPTION.as_bytes()) && is_int_option(in p, in src, i))
+                {
                     return true;
                 }
                 match domain(in word) {
@@ -155,10 +178,150 @@ pub fn has_integer(in p: Parser, in src: Slice[u8]) -> bool {
     }
     false
 }
+
+fn next_token(in p: Parser, at: u64) -> u64 {
+    let mut i = wrapping_add(at, 1);
+    while trivia_kind(p.tokens.kind.try_get(i).unwrap_or(k_eof())) {
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+fn is_int_option(in p: Parser, in src: Slice[u8], at: u64) -> bool {
+    let bracket = next_token(in p, at);
+    let element = next_token(in p, bracket);
+    let close = next_token(in p, element);
+    p.tokens.kind.try_get(bracket) == Option::Some(k_l_bracket())
+        && token_spells(in p.tokens, element, in src, in INT_TYPE)
+        && p.tokens.kind.try_get(close) == Option::Some(k_r_bracket())
+}
+
 struct Affine {
     coeff: ChunkSeq[Int],
     value: Int
 }
+
+enum IntegerOption {
+    IntegerOptionAbsent,
+    IntegerOptionPresent(Affine)
+}
+
+fn option_column(in p: Parser) -> Option[u64] {
+    if p.integer_option_count == 0 || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let symbol = token_sym(in p.tokens, p.pos);
+    for i in 0..p.params.len() {
+        if p.params.try_get(i) == Option::Some(symbol)
+            && p.integer_options.try_get(i).unwrap_or(0) != 0
+        {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn option_term(inout p: Parser, in src: Slice[u8]) -> Option[IntegerOption] {
+    if let Option::Some(column) = option_column(in p) {
+        let index = p.integer_options.try_get(column).unwrap_or(0);
+        let bit = wrapping_shl_u64(1, wrapping_u32(wrapping_sub(index, 1)));
+        advance(inout p);
+        if (p.integer_option_case & bit) == 0 {
+            return Option::Some(IntegerOption::IntegerOptionAbsent);
+        }
+        let mut value = Affine { coeff: ChunkSeq::new[Int](), value: zero() };
+        if !coefficient(inout value, column, in from_i64(1)) {
+            return Option::None;
+        }
+        return Option::Some(IntegerOption::IntegerOptionPresent(value));
+    }
+    if !take_word(inout p, in src, in OPTION) || !take(inout p, k_colon_colon()) {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in NONE) {
+        return Option::Some(IntegerOption::IntegerOptionAbsent);
+    }
+    if !take_word(inout p, in src, in SOME) || !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    let value = argument_form(inout p, in src)?;
+    if !take(inout p, k_r_paren()) {
+        return Option::None;
+    }
+    Option::Some(IntegerOption::IntegerOptionPresent(value))
+}
+
+fn constant_claim(origin: u64, valid: bool, inout rows: ChunkSeq[Edge]) {
+    let bound = from_i64(if valid { 0 } else { -1 });
+    rows.push(Edge { lhs: origin, rhs: origin, bound: bound });
+}
+
+fn option_comparison(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout rows: ChunkSeq[Edge],
+    inout linear: ChunkSeq[Row]
+) -> bool {
+    let left = match option_term(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let origin = p.integer_origin;
+    if take(inout p, k_dot()) {
+        let expected = take_word(inout p, in src, in OPTION_PRESENT);
+        if (!expected && !take_word(inout p, in src, in OPTION_ABSENT))
+            || !take(inout p, k_l_paren())
+            || !take(inout p, k_r_paren())
+        {
+            return false;
+        }
+        let present = match left {
+            IntegerOption::IntegerOptionAbsent => false,
+            IntegerOption::IntegerOptionPresent(_) => true,
+        };
+        constant_claim(origin, present == expected, inout rows);
+        return true;
+    }
+    let equal = take(inout p, k_eq_eq());
+    if !equal && !take(inout p, k_ne()) {
+        return false;
+    }
+    let right = match option_term(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    match left {
+        IntegerOption::IntegerOptionAbsent => {
+            let same = match right {
+                IntegerOption::IntegerOptionAbsent => true,
+                IntegerOption::IntegerOptionPresent(_) => false,
+            };
+            constant_claim(origin, same == equal, inout rows);
+            true
+        },
+        IntegerOption::IntegerOptionPresent(lhs) => match right {
+            IntegerOption::IntegerOptionAbsent => {
+                constant_claim(origin, !equal, inout rows);
+                true
+            },
+            IntegerOption::IntegerOptionPresent(rhs) => {
+                // Two Some constructors are equal exactly when their payloads
+                // are equal. Disequality needs a disjunction of linear rows.
+                if !equal {
+                    return false;
+                }
+                let mut difference = lhs;
+                if !accumulate_affine(inout difference, in rhs, in from_i64(-1)) {
+                    return false;
+                }
+                let scaled = difference_scale(in difference.coeff, origin);
+                emit_row(in difference, in scaled, false, false, inout rows, inout linear)
+                    && emit_row(in difference, in scaled, true, false, inout rows, inout linear)
+            },
+        },
+    }
+}
+
 fn parameter(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
     if kind(in p) != k_lower() {
         return Option::None;
@@ -166,6 +329,9 @@ fn parameter(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
     let sym = token_sym(in p.tokens, p.pos);
     for i in 0..p.params.len() {
         if p.params.try_get(i) == Option::Some(sym) {
+            if p.integer_options.try_get(i).unwrap_or(0) != 0 {
+                return Option::None;
+            }
             advance(inout p);
             let projected = match p.integer_domains.try_get(i) {
                 Option::Some(value) => match value {
@@ -583,6 +749,9 @@ fn comparison_rows(
     inout products: ChunkSeq[Product],
     inout linear: ChunkSeq[Row]
 ) -> bool {
+    if option_column(in p) != Option::None || spells(in p, in src, in OPTION) {
+        return option_comparison(inout p, in src, inout rows, inout linear);
+    }
     if let Option::Some(id) = integer_predicate(in p) {
         return expand_predicate(inout p, in src, id, inout rows, inout linear);
     }
@@ -1317,7 +1486,7 @@ fn guarded_call(
 pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let signature_start = w32(in p.tokens.start, p.pos);
-    let name = match signature(inout p, in src, true, true) {
+    let mut name = match signature(inout p, in src, true, true) {
         Option::Some(v) => v,
         Option::None => return (String::new(), invalid),
     };
@@ -1326,6 +1495,52 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     if p.integer_origin >= MAX_COLUMNS {
         return (name, invalid);
     }
+    if p.integer_option_count == 0 {
+        return check_body(inout p, in src, signature_start, signature_end, sink name, budget);
+    }
+    for sequence in p.sequence_params {
+        if sequence {
+            return (name, invalid);
+        }
+    }
+    let start = p.pos;
+    let cases = wrapping_shl_u64(1, wrapping_u32(p.integer_option_count));
+    let mut outcome = unlocated(VACUOUS);
+    // A None carries no facts about the payload column. A Some carries an
+    // arbitrary mathematical Int there; the two tags exhaust the input type.
+    for tag in 0..cases {
+        p.pos = start;
+        p.last_end = signature_end;
+        p.integer_option_case = tag;
+        p.ordered.truncate(0);
+        p.sequence_aliases.truncate(0);
+        let (next, result) = check_body(
+            inout p,
+            in src,
+            signature_start,
+            signature_end,
+            sink name,
+            budget
+        );
+        name = next;
+        if result.status == VERIFIED {
+            outcome = result;
+        } else if result.status != VACUOUS {
+            return (name, result);
+        }
+    }
+    (name, outcome)
+}
+
+fn check_body(
+    inout p: Parser,
+    in src: Slice[u8],
+    signature_start: u64,
+    signature_end: u64,
+    sink name: String,
+    budget: u64
+) -> (String, Report) {
+    let invalid = unlocated(INVALID);
     let base = p.params.len();
     p.ordered.resize(base, false);
     for i in 0..base {
@@ -1374,7 +1589,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         let linear_condition_start = linear_conditions.len();
         let quantified = post && take_word(inout p, in src, in self::integer_binders::UNIVERSAL);
         if quantified {
-            if !self::integer_binders::bind(inout p, in src) {
+            if p.integer_option_count != 0 || !self::integer_binders::bind(inout p, in src) {
                 return (name, invalid);
             }
             if take(inout p, k_l_paren()) {
@@ -1576,7 +1791,11 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     }
     let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
     if spells(in p, in src, in IF) {
-        if !decreases.present || products.len() != 0 || linear_required.len() != 0 {
+        if !decreases.present
+            || products.len() != 0
+            || linear_required.len() != 0
+            || p.integer_option_count != 0
+        {
             return (name, invalid);
         }
         for i in 0..p.params.len() {
