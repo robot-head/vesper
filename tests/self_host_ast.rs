@@ -1003,6 +1003,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         // Constants: every use becomes a call of `const$NAME`.
         "const A: u8 = 1; const B: [u8; 2] = [A; 2]; fn f() -> u8 { A + B.0 + g(A) } fn g(x: u8) -> u8 { let A = 1; x }",
         "const OP: u8 = (1 << 4) | (2 + 1); const BAD: u8 = (255 + 1) - 255; const SHIFT: u8 = 1 << 8; fn f(x: u8) -> u8 { match x { OP => 1, BAD => 2, SHIFT => 3, _ => 0 } }",
+        "const S: i128 = 3 + 4; const WIDE: i128 = -0x00112233445566778899aabbccddeeffi128 -% 22i128; const SH: i128 = (1i128 << 100) >> 3; const REF: i128 = SH + S; const DIV0: i128 = 1i128 / 0i128; const OVF: i128 = 170141183460469231731687303715884105727i128 + 1i128; const SAT: i128 = 170141183460469231731687303715884105727i128 +| 1i128; const MIN_NEG: i128 = -(-170141183460469231731687303715884105728i128); const MIN_REM: i128 = -170141183460469231731687303715884105728i128 % -1i128; const WSH: i128 = 1i128 <<% -1i128; fn f(x: i128) -> i128 { match x { S => WIDE, REF => SAT, _ => WSH } }",
         "pub const N: u64 = 0x10; impl S { fn f() -> u64 { N } } trait T { fn g(); } model M: T for S { fn g() { N; } }",
         "pub enum C: u8 { A, B = 4, D, E = C::D | 1, F = C::E << 2, G = C::F - 100, H = C::G + 1, } enum N: i32 { M = -2, O, P, Q = N::O + 1 } enum Z: u8 {} enum B: bool { T = true }",
         "enum E: u64 { A = 18446744073709551615, B, C = 1 << 64, D = 2 / 0, E = (1), F = { 3 } } fn f(x: u8) -> u8 { match (x, 1) { (E::A, C::B) | (LIMIT, _) => 1, (C::B(y), N::M) => y, _ => 2 } } const LIMIT: u8 = 3;",
