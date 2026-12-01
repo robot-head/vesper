@@ -1550,10 +1550,19 @@ impl Analyzer {
             }
         }
         for n in notes.keys() {
-            if !raw
-                .iter()
-                .any(|p| &p.name == n && matches!(p.ty, RTy::Raw { .. }))
-            {
+            let targets_raw = raw.iter().any(|p| {
+                let name_matches = &p.name == n;
+                let is_raw_ptr = matches!(p.ty, RTy::Raw { .. });
+                #[cfg(feature = "vesper-port")]
+                {
+                    crate::binding::migrate_rust_note_targets_raw_ptr(name_matches, is_raw_ptr)
+                }
+                #[cfg(not(feature = "vesper-port"))]
+                {
+                    name_matches && is_raw_ptr
+                }
+            });
+            if !targets_raw {
                 return Err(refuse((
                     RefusalReason::BadAnnotation,
                     format!("annotation names `{n}`, which is not a raw-pointer parameter"),
@@ -2099,7 +2108,18 @@ impl Analyzer {
     }
 
     fn is_copy_enum(&self, t: &RTy) -> bool {
-        matches!(t, RTy::Named(n) if self.enum_carriers.get(n).is_some_and(|c| c.is_ok()))
+        let (is_named, has_ok_carrier) = match t {
+            RTy::Named(n) => (true, self.enum_carriers.get(n).is_some_and(|c| c.is_ok())),
+            _ => (false, false),
+        };
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_is_copy_enum(is_named, has_ok_carrier)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            is_named && has_ok_carrier
+        }
     }
 
     #[cfg(feature = "vesper-port")]
