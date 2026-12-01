@@ -373,6 +373,8 @@ fn desugarings_and_limits_parse_the_same() {
         // Error recovery: invalid cast targets fall back to i64, duplicate consts keep the last
         // value, `while` without a condition, `(in x` and `.{` operands, bad handler qualifiers.
         "fn>{x as|",
+        // `r#` that starts no raw string or raw name lexes as the identifier `r`.
+        "fn f() { r#= 1; r#&&x; push(inout r#'out); r##x }",
         "const A u8 ticket1;const A=1",
         "fn f() { while.a }",
         "fn f() { (in x }",
