@@ -9,9 +9,9 @@
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at};
 use self::arith::{K_I64, K_U16, K_U32, K_U64, K_U8, is_signed};
 use self::machine::{
-    NONE64, M, Sl, Val, SITE_TILED, T_DATA, T_SEQ, agg, fail, find_labelled, item, kid, make,
-    new_seq, push_item, push_kid, put, put_sym, set_item, site, site_word, sq_at, stack_at, unit,
-    u64_val, val_at
+    NONE32, NONE64, M, Sl, Val, SITE_TILED, T_DATA, T_SEQ, agg, fail, find_labelled, item, kid,
+    make, new_seq, push_item, push_kid, put, put_sym, set_item, site, site_word, sq_at, stack_at,
+    unit, u64_val, val_at
 };
 use self::regions::{region_charge, region_ensure_open, region_is_open};
 
@@ -45,6 +45,8 @@ const TS_LABEL: u64 = 7;
 // serial), the bytes of rows charged so far and one row's charge.
 pub copy struct Ts {
     seq: u64,
+    adt: u32,
+    bound: bool,
     region: u64,
     charged: u64,
     row_charge: u64,
@@ -63,8 +65,31 @@ fn ts_index(in machine: M, seq: u64) -> u64 {
 fn ts_at(in machine: M, index: u64) -> Ts {
     match machine.tiles.try_get(index) {
         Option::Some(found) => found,
-        Option::None => Ts { seq: 0, region: 0, charged: 0, row_charge: 0 },
+        Option::None => Ts { seq: 0, adt: 0, bound: false, region: 0, charged: 0, row_charge: 0 },
     }
+}
+
+// A new tiled sequence of struct `adt`, not bound to a region.
+fn new_tiled(inout machine: M, adt: u32) -> Val {
+    let seq = new_seq(inout machine);
+    machine.tiles.push(Ts {
+        seq: seq.payload,
+        adt: adt,
+        bound: false,
+        region: 0,
+        charged: 0,
+        row_charge: 0
+    });
+    seq
+}
+
+// The struct of tiled sequence `seq`, or NONE32 for a `ChunkSeq`.
+pub fn tiled_adt(in machine: M, seq: u64) -> u32 {
+    let index = ts_index(in machine, seq);
+    if index == NONE64 {
+        return NONE32;
+    }
+    ts_at(in machine, index).adt
 }
 
 // The sequence of a `TiledSeq` operand.
@@ -107,7 +132,8 @@ fn tile_count(len: u64, width: u64) -> u64 {
 // `ensure_tiled_region_active`.
 fn ensure_active(inout machine: M, seq: u64) {
     let index = ts_index(in machine, seq);
-    if index == NONE64 || region_is_open(in machine, ts_at(in machine, index).region) {
+    let ts = ts_at(in machine, index);
+    if index == NONE64 || !ts.bound || region_is_open(in machine, ts.region) {
         return;
     }
     fail(inout machine, "tiled sequence region is no longer active");
@@ -120,6 +146,9 @@ fn charge(inout machine: M, seq: u64, needed: u64) {
         return;
     }
     let ts = ts_at(in machine, index);
+    if !ts.bound {
+        return;
+    }
     if !region_is_open(in machine, ts.region) {
         fail(inout machine, "tiled sequence region is no longer active");
         return;
@@ -132,7 +161,14 @@ fn charge(inout machine: M, seq: u64, needed: u64) {
         }
         let ok = machine.tiles.try_set(
             index,
-            Ts { seq: ts.seq, region: ts.region, charged: target, row_charge: ts.row_charge }
+            Ts {
+                seq: ts.seq,
+                adt: ts.adt,
+                bound: true,
+                region: ts.region,
+                charged: target,
+                row_charge: ts.row_charge
+            }
         );
     }
 }
@@ -182,11 +218,11 @@ pub fn tiled_op(inout machine: M, at: u64) -> Val {
     let arg1 = val_at(in machine.arg_vals, 1);
     let arg2 = val_at(in machine.arg_vals, 2);
     if code == TL_NEW {
-        return new_seq(inout machine);
+        return new_tiled(inout machine, adt);
     }
     if code == TL_WITH_CAPACITY {
         let cap = tiled_usize(inout machine, arg0, "capacity");
-        return new_seq(inout machine);
+        return new_tiled(inout machine, adt);
     }
     if code == TL_WITH_REGION {
         let cap = tiled_usize(inout machine, arg0, "capacity");
@@ -210,6 +246,8 @@ pub fn tiled_op(inout machine: M, at: u64) -> Val {
         let seq = new_seq(inout machine);
         machine.tiles.push(Ts {
             seq: seq.payload,
+            adt: adt,
+            bound: true,
             region: stack_at(in machine, found).serial,
             charged: 0,
             row_charge: site_word(in machine, add(at, TS_CHARGE))

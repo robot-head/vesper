@@ -806,6 +806,20 @@ const PROGRAMS: &[(&str, &str)] = &[
          apply(in Plain { v: 1 }, 10), apply(in Note { tag: 0 }, 10)) }",
     ),
     (
+        // A tiled sequence returned from `main` prints as `<TiledSeq[Cell] len=N>`.
+        "tiled_result_display",
+        r#"
+tiled(8) copy struct Cell { hot v: u64, cold note: u64 }
+
+fn main() -> (TiledSeq[Cell], u64) {
+    let mut s: TiledSeq[Cell] = TiledSeq::new[Cell]();
+    s.push(Cell { v: 1, note: 2 });
+    s.push(Cell { v: 3, note: 4 });
+    (s, 7)
+}
+"#,
+    ),
+    (
         // Tiled sequences (§12.5): rows pushed across several tiles, whole-row
         // `get`/`set`, and the `col_get`/`col_set` columns.
         "tiled_core_ops",
