@@ -860,50 +860,66 @@ fn ids(c: &C<'_>) -> Result<(Vec<Option<u32>>, u32), DecodeError> {
         _ => return Err(DecodeError::ColumnType(c.name)),
     })
 }
+const ID_OK: u64 = 0;
+const ID_OVERFLOW: u64 = 1;
+
 /// Delta (each non-null value adds to the previous non-null id) or plain.
 fn delta_ids(c: &C<'_>) -> Result<Vec<Option<u32>>, DecodeError> {
     let (values, max) = ids(c)?;
     if codec(c, Codec::Delta)? == Codec::Plain {
         return Ok(values);
     }
-    let mut acc = 0u32;
-    let mut first = true;
-    values
+    let mut raw = Vec::with_capacity(values.len() * size_of::<u32>());
+    let mut valid = Vec::with_capacity(values.len());
+    for v in &values {
+        valid.push(u8::from(v.is_some()));
+        raw.extend_from_slice(&v.unwrap_or(0).to_le_bytes());
+    }
+    let mut decoded = vec![0u8; raw.len()];
+    match crate::binding::otap_delta_decode(&raw, &valid, u64::from(max), &mut decoded) {
+        ID_OK => {}
+        ID_OVERFLOW => return Err(DecodeError::IdOverflow(c.name)),
+        _ => unreachable!("unexpected delta decode code"),
+    }
+    Ok(values
         .into_iter()
-        .map(|v| {
-            v.map(|d| {
-                acc = if first {
-                    d
-                } else {
-                    acc.checked_add(d)
-                        .filter(|a| *a <= max)
-                        .ok_or(DecodeError::IdOverflow(c.name))?
-                };
-                first = false;
-                Ok(acc)
+        .enumerate()
+        .map(|(i, v)| {
+            v.map(|_| {
+                let start = i * size_of::<u32>();
+                u32::from_le_bytes(
+                    decoded[start..start + size_of::<u32>()]
+                        .try_into()
+                        .expect("4 bytes"),
+                )
             })
-            .transpose()
         })
-        .collect()
+        .collect())
 }
 /// Quasi-delta: a difference to the previous row's id when `same(i)`.
 fn quasi_ids(c: &C<'_>, same: impl Fn(usize) -> bool) -> Result<Vec<u32>, DecodeError> {
     let (values, max) = ids(c)?;
     let quasi = codec(c, Codec::Quasi)? == Codec::Quasi;
-    let mut out: Vec<u32> = Vec::with_capacity(values.len());
+    let mut raw = Vec::with_capacity(values.len() * size_of::<u32>());
+    let mut same_mask = Vec::with_capacity(values.len());
     for (i, v) in values.into_iter().enumerate() {
         let v = v.ok_or(DecodeError::NullValue(c.name))?;
-        let id = if quasi && i > 0 && same(i) {
-            out[i - 1]
-                .checked_add(v)
-                .filter(|a| *a <= max)
-                .ok_or(DecodeError::IdOverflow(c.name))?
-        } else {
-            v
-        };
-        out.push(id);
+        raw.extend_from_slice(&v.to_le_bytes());
+        same_mask.push(u8::from(quasi && i > 0 && same(i)));
     }
-    Ok(out)
+    let mut decoded = vec![0u8; raw.len()];
+    match crate::binding::otap_quasi_decode(&raw, &same_mask, u64::from(max), &mut decoded) {
+        ID_OK => {}
+        ID_OVERFLOW => return Err(DecodeError::IdOverflow(c.name)),
+        _ => unreachable!("unexpected quasi decode code"),
+    }
+    Ok(decoded
+        .as_chunks::<{ size_of::<u32>() }>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect())
 }
 
 // ------------------------------------------------------------------ related data
@@ -1205,26 +1221,41 @@ struct MetricMeta {
 fn row_delta_parents(c: &C<'_>) -> Result<Vec<u32>, DecodeError> {
     let (raw, max) = ids(c)?;
     let plain = codec(c, Codec::Delta)? == Codec::Plain;
-    let mut acc = 0u32;
-    raw.into_iter()
-        .map(|v| {
-            let v = v.ok_or(DecodeError::NullValue("parent_id"))?;
-            acc = if plain {
-                v
-            } else {
-                acc.checked_add(v)
-                    .filter(|a| *a <= max)
-                    .ok_or(DecodeError::IdOverflow("parent_id"))?
-            };
-            Ok(acc)
-        })
-        .collect()
+    let mut bytes = Vec::with_capacity(raw.len() * size_of::<u32>());
+    for v in raw {
+        let v = v.ok_or(DecodeError::NullValue("parent_id"))?;
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    if plain {
+        return Ok(bytes
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect());
+    }
+    let mut decoded = vec![0u8; bytes.len()];
+    match crate::binding::otap_row_delta_decode(&bytes, u64::from(max), &mut decoded) {
+        ID_OK => Ok(decoded
+            .as_chunks::<{ size_of::<u32>() }>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect()),
+        ID_OVERFLOW => Err(DecodeError::IdOverflow("parent_id")),
+        _ => unreachable!("unexpected row delta decode code"),
+    }
 }
 
 fn checked_total(counts: &[u64], start: u64) -> Result<u64, DecodeError> {
-    counts.iter().try_fold(start, |acc, c| {
-        acc.checked_add(*c).ok_or(DecodeError::HistogramShape)
-    })
+    let mut total = 0u64;
+    match crate::binding::otap_checked_total(counts, start, &mut total) {
+        ID_OK => Ok(total),
+        ID_OVERFLOW => Err(DecodeError::HistogramShape),
+        _ => unreachable!("unexpected checked total code"),
+    }
 }
 
 /// An exponential histogram `positive`/`negative` struct column.

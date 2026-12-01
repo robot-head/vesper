@@ -766,10 +766,13 @@ unsafe extern "C" {
     fn vesper_quarry_fsm_decode(b: *mut u64, out_pages: *mut u64, out_count: *mut u64) -> i64;
     fn vesper_quarry_fsm_encode(b: *mut u64, pages: *mut u64) -> i64;
     fn vesper_quarry_internal_check(b: *mut u64) -> i64;
+    fn vesper_quarry_internal_insert(b: *mut u64, pos: i64, rowid: i64, inv_ts: i64, right: i64) -> i64;
+    fn vesper_quarry_internal_remove(b: *mut u64, i: i64) -> i64;
     fn vesper_quarry_internal_route(b: *mut u64, rowid: i64, inv_ts: i64) -> i64;
     fn vesper_quarry_leaf_check(b: *mut u64, seen: *mut u64, mask: *mut u64, cols: *mut u64) -> i64;
     fn vesper_quarry_leaf_compact(b: *mut u64, dir: i64, end_off: i64, var_cols: *mut u64, scratch: *mut u64) -> i64;
     fn vesper_quarry_leaf_garbage(b: *mut u64, dir: i64, var_cols: *mut u64) -> i64;
+    fn vesper_quarry_leaf_insert(b: *mut u64, c: i64, dir: i64, used: i64, keys: i64, tomb: i64, end_off: i64, cols: *mut u64, var_cols: *mut u64, scratch: *mut u64, pos: i64, need: i64, flat: *mut u64, pool: *mut u64) -> i64;
     fn vesper_quarry_leaf_max_capacity(type_tags: *mut u64) -> i64;
     fn vesper_quarry_leaf_read_entries(b: *mut u64, dir: i64, keys: i64, tomb: i64, cols: *mut u64, n: i64, out: *mut u64) -> i64;
     fn vesper_quarry_leaf_remove(b: *mut u64, dir: i64, used: i64, keys: i64, tomb: i64, end_off: i64, cols: *mut u64, pos: i64) -> i64;
@@ -873,6 +876,24 @@ pub fn internal_check(b: &[u8]) -> u64 {
     raw as u64
 }
 
+/// Calls `internal_insert` of the Vesper library `quarry` (`vesper_quarry_internal_insert`).
+pub fn internal_insert(b: &mut [u8], pos: u64, rowid: u64, inv_ts: u64, right: u64) -> () {
+    // SAFETY: `vesper_quarry_internal_insert` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(b, |view_b| unsafe { vesper_quarry_internal_insert(view_b, pos as i64, rowid as i64, inv_ts as i64, right as i64) });
+    { let _ = raw; }
+}
+
+/// Calls `internal_remove` of the Vesper library `quarry` (`vesper_quarry_internal_remove`).
+pub fn internal_remove(b: &mut [u8], i: u64) -> () {
+    // SAFETY: `vesper_quarry_internal_remove` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(b, |view_b| unsafe { vesper_quarry_internal_remove(view_b, i as i64) });
+    { let _ = raw; }
+}
+
 /// Calls `internal_route` of the Vesper library `quarry` (`vesper_quarry_internal_route`).
 pub fn internal_route(b: &[u8], rowid: u64, inv_ts: u64) -> u64 {
     // SAFETY: `vesper_quarry_internal_route` has exactly this signature in the export ABI; every
@@ -906,6 +927,15 @@ pub fn leaf_garbage(b: &[u8], dir: u64, var_cols: &[u64]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice(var_cols, |view_var_cols| unsafe { vesper_quarry_leaf_garbage(view_b, dir as i64, view_var_cols) }));
+    raw as u64
+}
+
+/// Calls `leaf_insert` of the Vesper library `quarry` (`vesper_quarry_leaf_insert`).
+pub fn leaf_insert(b: &mut [u8], c: u64, dir: u64, used: u64, keys: u64, tomb: u64, end_off: u64, cols: &[u64], var_cols: &[u64], scratch: &mut [u8], pos: u64, need: u64, flat: &[u64], pool: &[u8]) -> u64 {
+    // SAFETY: `vesper_quarry_leaf_insert` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(cols, |view_cols| vesper_port_abi::with_slice(var_cols, |view_var_cols| vesper_port_abi::with_slice_mut(scratch, |view_scratch| vesper_port_abi::with_slice(flat, |view_flat| vesper_port_abi::with_slice(pool, |view_pool| unsafe { vesper_quarry_leaf_insert(view_b, c as i64, dir as i64, used as i64, keys as i64, tomb as i64, end_off as i64, view_cols, view_var_cols, view_scratch, pos as i64, need as i64, view_flat, view_pool) }))))));
     raw as u64
 }
 
