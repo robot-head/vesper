@@ -5499,6 +5499,14 @@ fn tagged[T: mod copy](x: T, k: i64) -> i64 {
 fn first[T: mod copy](p: Pair[T]) -> T {
     p.a
 }
+fn early[T: mod copy](x: Option[T], k: i64) -> i64 {
+    match x {
+        Option::Some(v) => wrapping_add(k, 1),
+        _ => {
+            return 0;
+        },
+    }
+}
 fn swap[T: mod copy](p: Pair[T]) -> Pair[T] {
     Pair { a: p.b, b: p.a }
 }
@@ -5520,11 +5528,14 @@ fn main() -> i64 {
     let g: i64 = nth(p, 3);
     let q: Pair[u8] = swap(Pair { a: 1, b: 2 });
     let h: i64 = id(a);
+    let none: Option[u8] = Option::None;
+    let k1: i64 = early(Option::Some(3), 5);
+    let k2: i64 = early(none, 9);
     let dd: i64 = if d > 2.0 { 1 } else { 0 };
     let cc: i64 = if c { 1 } else { 0 };
     wrapping_add(
         wrapping_add(wrapping_add(a, widen_i64(b)), wrapping_add(cc, dd)),
-        wrapping_add(wrapping_add(e, f), wrapping_add(wrapping_add(g, h), widen_i64(q.a))),
+        wrapping_add(wrapping_add(e, f), wrapping_add(wrapping_add(g, h), wrapping_add(widen_i64(q.a), wrapping_add(k1, k2)))),
     )
 }
 ";
@@ -5565,7 +5576,7 @@ fn vesper_generic_instances_match() {
 /// four) at both optimizer settings, once per comparison (a JIT-running
 /// host compares each setting twice). The `Pair` instances wait on plain
 /// generic products in the planner (#2689).
-const MIN_GENERIC_INSTANCES: u64 = 14;
+const MIN_GENERIC_INSTANCES: u64 = 16;
 
 // #2653: a slice's `try_get` fused with its block's `match`
 // (`seq_native::fused_reads`): the bounds check and element address in
@@ -10675,6 +10686,142 @@ fn vesper_box_bodies_match() {
         let names = EMITTED_NAMES.with(|n| n.take());
         eprintln!("box_tree: {}; emitted {names:?}", total.summary());
         for f in BOX_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `Box::new` typed `Box[dyn Trait]` of a value whose type needs no drop
+/// (#3987): the block holds the vtable address, then the value. Calls
+/// through the vtable and drops of the box stay with the walk.
+const DYN_BOX_FUNCTIONS: [&str; 1] = ["gain"];
+
+const DYN_BOX: &str = "
+trait Proc {
+    fn step(inout self, x: i64) -> i64;
+}
+struct Gain {
+    k: i64
+}
+impl Proc for Gain {
+    fn step(inout self, x: i64) -> i64 {
+        wrapping_mul(x, self.k)
+    }
+}
+fn gain(k: i64, n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        Box::new(Gain { k: k })
+    } else {
+        gain(k, wrapping_sub(n, 1))
+    }
+}
+trait Get {
+    fn get(in self) -> i64;
+}
+impl Get for i64 {
+    fn get(in self) -> i64 {
+        self
+    }
+}
+fn scalar(k: i64, n: u64) -> Box[dyn Get] {
+    if n == 0 {
+        Box::new(k)
+    } else {
+        scalar(k, wrapping_sub(n, 1))
+    }
+}
+struct Owner {
+    b: Box[i64]
+}
+impl Proc for Owner {
+    fn step(inout self, x: i64) -> i64 {
+        x
+    }
+}
+fn owner(k: i64, n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        Box::new(Owner { b: Box::new(k) })
+    } else {
+        owner(k, wrapping_sub(n, 1))
+    }
+}
+fn main() -> i64 {
+    let s = scalar(7, 1);
+    let mut o = owner(2, 1);
+    let mut p = gain(3, 2);
+    p.step(5)
+}
+";
+
+#[test]
+fn vesper_dyn_box_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DYN_BOX);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("dyn_box", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("dyn_box: {}; emitted {names:?}", total.summary());
+        for f in DYN_BOX_FUNCTIONS {
+            assert!(
+                names.iter().any(|n| n == f),
+                "{f} was not emitted from Vesper ({names:?})"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `Box::new` typed `Box[dyn Trait]` of a value whose type owns a sequence
+/// (#3987): the vtable's word 0 holds `__vesper_dyn_drop_*`, a helper that
+/// frees the value's sequence.
+const DYN_BOX_DROP_FUNCTIONS: [&str; 1] = ["delay"];
+
+const DYN_BOX_DROP: &str = "
+trait Proc {
+    fn step(inout self, x: i64) -> i64;
+}
+struct Delay {
+    line: ChunkSeq[i64]
+}
+impl Proc for Delay {
+    fn step(inout self, x: i64) -> i64 {
+        x
+    }
+}
+fn delay(n: u64) -> Box[dyn Proc] {
+    if n == 0 {
+        let mut line = ChunkSeq::new[i64]();
+        line.push(1);
+        Box::new(Delay { line: line })
+    } else {
+        delay(wrapping_sub(n, 1))
+    }
+}
+fn main() -> i64 {
+    let mut p = delay(2);
+    p.step(5)
+}
+";
+
+#[test]
+fn vesper_dyn_box_drop_bodies_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(DYN_BOX_DROP);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("dyn_box_drop", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!("dyn_box_drop: {}; emitted {names:?}", total.summary());
+        for f in DYN_BOX_DROP_FUNCTIONS {
             assert!(
                 names.iter().any(|n| n == f),
                 "{f} was not emitted from Vesper ({names:?})"
