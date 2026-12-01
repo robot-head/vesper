@@ -31,6 +31,8 @@ mod port;
 mod readiness;
 pub mod scheduler;
 pub mod select;
+#[cfg(all(vesper_port, target_os = "linux"))]
+mod request_slab;
 #[cfg(vesper_port)]
 mod slab;
 #[cfg(all(vesper_port, test))]
