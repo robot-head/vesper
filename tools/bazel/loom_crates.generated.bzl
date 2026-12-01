@@ -93,6 +93,18 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
+    "crates/vesper-chrono": [
+        struct(
+            name = "perf_package_aarch64",
+            directory = "vesper-perf/aarch64",
+            vsys = ["perf.vsys"],
+        ),
+        struct(
+            name = "perf_package_x86_64",
+            directory = "vesper-perf/x86_64",
+            vsys = ["perf.vsys"],
+        ),
+    ],
     "crates/vesper-chrono/vesper": [
         struct(
             name = "package",
@@ -637,6 +649,11 @@ LOOM_CRATES = {
             name = "decoder_package",
             directory = "vesper/decoder",
             deps = ["//crates/vesper-prism:bytes_package"],
+        ),
+        struct(
+            name = "hpack_package",
+            directory = "vesper/hpack",
+            deps = ["//crates/vesper-prism-h3:port_package"],
         ),
         struct(
             name = "http2_package",
