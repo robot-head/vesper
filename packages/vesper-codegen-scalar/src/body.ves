@@ -305,6 +305,7 @@ const SEQ_EXTEND: u64 = 39;
 // size (not a scalar type code) follows.
 const ELEM_AGGREGATE: u64 = 1;
 const ELEM_SIGNED: u64 = 2;
+const ELEM_F32: u64 = 8;
 const ELEM_F64: u64 = 16;
 const ELEM_BITS_SHIFT: u64 = 8;
 // `codegen_swap::ty_code` of the one-word scalar lanes.
@@ -312,6 +313,7 @@ const TY_CODE_I8: u64 = 1;
 const TY_CODE_I16: u64 = 2;
 const TY_CODE_I32: u64 = 3;
 const TY_CODE_I64: u64 = 4;
+const TY_CODE_F32: u64 = 6;
 const TY_CODE_F64: u64 = 7;
 // A `String`'s `reserve` (`str_op`'s `Reserve`): the saturated length
 // it needs, grown through the sequence runtime when past the capacity.
@@ -433,6 +435,11 @@ const SEQ_POP_MEMORY: u64 = 68;
 
 // `String::clear`: the length word set to zero, as `str_op`'s `Clear`.
 const SEQ_STR_CLEAR: u64 = 69;
+// `replace(inout place, value)` of a `ChunkSeq` place: the form, then the
+// place as `body_swap_place` writes it; the new handle is the second operand.
+const SEQ_REPLACE: u64 = 70;
+const REPLACE_LABEL: Str = "Replace";
+const REPLACE_OPERANDS: u64 = 2;
 const STR_CLEAR_LABEL: Str = "Str(Clear)";
 const EXTEND_LOWER_LABEL: Str = "ExtendAsciiLowercase";
 const SUB_SLICE_OPERANDS: u64 = 3;
@@ -907,6 +914,10 @@ const TERM_RETURN_WORDS: u64 = 33;
 // `return` of a small enum kept in memory by a function that returns its
 // words in registers: the words read by the result's shape.
 const TERM_RETURN_MEMORY: u64 = 34;
+// A `Never` value returned from a function with a struct result:
+// `default_value`'s zeroed storage, copied to the result pointer or read as
+// the result's words.
+const TERM_RETURN_NEVER: u64 = 35;
 
 // `Codegen::data_into`'s word step, and its smallest storage.
 pub const WORD_BYTES: u64 = 8;
@@ -5462,7 +5473,7 @@ impl Gen {
                 }
                 stride = self.body_product_size(elem);
                 kind = PUSH_KIND_PRODUCT;
-            } else if lane != LANE_I64 && lane != LANE_F64 {
+            } else if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 {
                 return false;
             }
             if stride == 0 {
@@ -5558,6 +5569,16 @@ impl Gen {
             }
             extra.push(size);
             return true;
+        }
+        if chunk
+            && n == REPLACE_OPERANDS
+            && self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
+        {
+            // `replace(inout place, value)` (`seq_place_primitive`): the
+            // old handle returned, the value stored in the place, a local
+            // or a field of one.
+            extra.push(SEQ_REPLACE);
+            return self.body_swap_place(in h, i, 0, inout extra);
         }
         if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
             let (stride, _) = self.body_elem(receiver);
@@ -6125,7 +6146,10 @@ impl Gen {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
         let lane = self.body_lane(elem);
         let en = self.ctx.types.node(elem);
-        if en.kind != TyKind::Named || en.n != 0 || (lane != LANE_I64 && lane != LANE_F64) {
+        if en.kind != TyKind::Named
+            || en.n != 0
+            || (lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64)
+        {
             return (0, 0);
         }
         let stride = if en.name == k.u8_ || en.name == k.bool_ {
@@ -6144,8 +6168,8 @@ impl Gen {
         {
             return (0, 0);
         }
-        // A four-byte float loads as a zero-extended word.
-        if lane == LANE_F64 && stride != STRIDE_WORD {
+        // An `f32` is the low half of its eight-byte element.
+        if (lane == LANE_F32 || lane == LANE_F64) && stride != STRIDE_WORD {
             return (0, 0);
         }
         (stride, lane)
@@ -6348,7 +6372,14 @@ impl Gen {
             // from memory, which the walk does.
             let returned = self.enums.returns(self.fi);
             let kept = self.body_words(in h, v);
-            if returned != 0 && kept == 0 && self.nested_depth == 0 {
+            // A `Never` value (the tail of an endless `loop`) is
+            // `default_value`'s storage, which the product return below
+            // reads.
+            let never = self.body_default(n32(u64_at(in h.vty, v)), h.result) != 0;
+            if returned != 0 && kept == 0 && self.nested_depth != 0 {
+                return false;
+            }
+            if returned != 0 && kept == 0 && !never {
                 // The value is in memory: `enum_words` reads its words by
                 // the result's shape (`exit_to`'s `INST_EXIT_MEMORY`).
                 let vt = n32(u64_at(in h.vty, v));
@@ -6374,7 +6405,7 @@ impl Gen {
                 o.extend(in offsets.as_slice());
                 return true;
             }
-            if returned != 0 || kept != 0 {
+            if kept != 0 {
                 if kept != returned {
                     return false;
                 }
@@ -6403,10 +6434,23 @@ impl Gen {
                     && vnode.n == 0
                     && !self.body_block_reached(f, bi);
                 // Copied to the result pointer unless built in it.
-                if d != 0 || (self.body_lane(vt) != LANE_PRODUCT && !dead_unit) {
+                // A `Never` value is `default_value`'s zeroed storage: copied
+                // to the result pointer, or read as the result's words.
+                // A payload enum's words read from that storage differ from
+                // the walk's by a value (the CLIF's numbering), so only a
+                // one-word result is taken.
+                if (never && returned > 1)
+                    || (!never && self.body_lane(vt) != LANE_PRODUCT && !dead_unit)
+                {
                     return false;
                 }
-                o.push(TERM_RETURN_SRET);
+                o.push(
+                    if never {
+                        TERM_RETURN_NEVER
+                    } else {
+                        TERM_RETURN_SRET
+                    }
+                );
                 o.push(v);
                 o.push(self.body_product_size(h.result));
                 // An enum result's shape (`own_scalar_join`): the words a
@@ -7434,6 +7478,9 @@ impl Gen {
     // `lane`: its flags (signedness and integer bits, or an `f64`) and
     // `ty_code` of its scalar.
     fn body_elem_desc(in self, elem: u32, stride: u64, lane: u64) -> (u64, u64) {
+        if lane == LANE_F32 {
+            return (ELEM_F32, TY_CODE_F32);
+        }
         if lane == LANE_F64 {
             return (ELEM_F64, TY_CODE_F64);
         }
