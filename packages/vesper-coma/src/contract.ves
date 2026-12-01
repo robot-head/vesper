@@ -3,7 +3,7 @@ use self::receipt_stream::{Receipts, disabled};
 // the correctness formula for the function body; this module does not lower
 // source programs, infer state transitions, or prove termination.
 use self::{ATOM, NOT, AND, IMPLIES, negate_to_cnf};
-use self::discharge::{discharge, PROVED, COUNTEREXAMPLE};
+use self::discharge::{PROVED, COUNTEREXAMPLE};
 use self::recipe::{Formula, formula_new};
 
 const MAX_SPLIT_NODES: u64 = 4096;
@@ -116,36 +116,39 @@ fn retry_conjunction(
     in b: ChunkSeq[u64],
     pre: u64,
     correctness: u64,
-    budget: u64
+    budget: u64,
+    inout receipts: Receipts
 ) -> u64 {
-    if budget < CONJUNCT_COUNT
-        || tags.len() > MAX_SPLIT_NODES
-        || tags.try_get(correctness).unwrap_or(ATOM) != AND
-    {
-        return self::discharge::UNKNOWN;
-    }
     let left = a.try_get(correctness).unwrap_or(0);
     let right = b.try_get(correctness).unwrap_or(0);
     let child_budget = budget / CONJUNCT_COUNT;
     let first = conjunct_goal(in tags, in a, in b, pre, left);
     let first_root = wrapping_sub(first.tags.len(), 1);
-    let first_outcome = discharge(in first.tags, in first.a, in first.b, first_root, child_budget);
-    if first_outcome.status == COUNTEREXAMPLE {
+    let first_status = self::receipt_stream::resolve(
+        in first.tags,
+        in first.a,
+        in first.b,
+        first_root,
+        child_budget,
+        inout receipts
+    );
+    if first_status == COUNTEREXAMPLE {
         return COUNTEREXAMPLE;
     }
     let second = conjunct_goal(in tags, in a, in b, pre, right);
     let second_root = wrapping_sub(second.tags.len(), 1);
-    let second_outcome = discharge(
+    let second_status = self::receipt_stream::resolve(
         in second.tags,
         in second.a,
         in second.b,
         second_root,
-        child_budget
+        child_budget,
+        inout receipts
     );
-    if second_outcome.status == COUNTEREXAMPLE {
+    if second_status == COUNTEREXAMPLE {
         return COUNTEREXAMPLE;
     }
-    if first_outcome.status == PROVED && second_outcome.status == PROVED {
+    if first_status == PROVED && second_status == PROVED {
         return PROVED;
     }
     self::discharge::UNKNOWN
@@ -212,17 +215,34 @@ pub fn check_with_receipts(
     work_tags.push(IMPLIES);
     work_a.push(pre);
     work_b.push(correctness);
-    let mut status = self::receipt_stream::resolve(
-        in work_tags,
-        in work_a,
-        in work_b,
-        goal,
-        budget,
-        inout receipts
-    );
-    if status == self::discharge::UNKNOWN && !self::receipt_stream::is_seeded_trial(in receipts) {
-        status = retry_conjunction(in tags, in a, in b, pre, correctness, budget);
-    }
+    let can_split = budget >= CONJUNCT_COUNT
+        && tags.len() <= MAX_SPLIT_NODES
+        && tags.try_get(correctness).unwrap_or(ATOM) == AND
+        && !self::receipt_stream::is_seeded_trial(in receipts);
+    let status = if can_split {
+        let unsplit = self::receipt_stream::resolve_optional(
+            in work_tags,
+            in work_a,
+            in work_b,
+            goal,
+            budget,
+            inout receipts
+        );
+        if unsplit == self::discharge::UNKNOWN {
+            retry_conjunction(in tags, in a, in b, pre, correctness, budget, inout receipts)
+        } else {
+            unsplit
+        }
+    } else {
+        self::receipt_stream::resolve(
+            in work_tags,
+            in work_a,
+            in work_b,
+            goal,
+            budget,
+            inout receipts
+        )
+    };
     if status == PROVED {
         VERIFIED
     } else if status == COUNTEREXAMPLE {
@@ -234,6 +254,7 @@ pub fn check_with_receipts(
 
 test {
     use self::OR;
+    use self::discharge::discharge;
 
     fn add_node(inout graph: Formula, tag: u64, left: u64, right: u64) -> u64 {
         let node = graph.tags.len();
@@ -270,6 +291,40 @@ test {
         if check(in graph.tags, in graph.a, in graph.b, pre, correctness, budget) != VERIFIED {
             return false;
         }
+        let source = "split conjunction";
+        let mut cold = self::receipt_stream::begin(in source.as_bytes(), ChunkSeq::new[u8]());
+        if check_with_receipts(
+            in graph.tags,
+            in graph.a,
+            in graph.b,
+            pre,
+            correctness,
+            budget,
+            inout cold
+        )
+            != VERIFIED
+            || !cold.complete
+            || cold.hits != 0
+            || cold.output.len() == 0
+        {
+            return false;
+        }
+        let mut warm = self::receipt_stream::begin(in source.as_bytes(), sink cold.output);
+        if check_with_receipts(
+            in graph.tags,
+            in graph.a,
+            in graph.b,
+            pre,
+            correctness,
+            budget,
+            inout warm
+        )
+            != VERIFIED
+            || !warm.complete
+            || warm.hits != 3
+        {
+            return false;
+        }
         let mut trial = self::receipt_stream::seeded_trial(0);
         if check_with_receipts(
             in graph.tags,
@@ -292,7 +347,17 @@ test {
         }
         // The second branch becomes a raw atom and supplies a model.
         let changed = graph.b.try_set(correctness, mutant);
-        check(in graph.tags, in graph.a, in graph.b, pre, correctness, budget) == REFUTED
+        let mut edited = self::receipt_stream::begin(in source.as_bytes(), sink warm.output);
+        check_with_receipts(
+            in graph.tags,
+            in graph.a,
+            in graph.b,
+            pre,
+            correctness,
+            budget,
+            inout edited
+        )
+            == REFUTED
     }
 
     fn test_admission_refutation_and_vacuity() -> bool {
