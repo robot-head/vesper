@@ -724,11 +724,24 @@ fn field_value(
 
 /// libbpf's `bpf_core_names_match`: essential names equal; an anonymous
 /// target matches only an anonymous local.
-fn names_match(local: &str, target: &str) -> bool {
+pub fn names_match(local: &str, target: &str) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port_binding::core_names_match(local.as_bytes(), target.as_bytes())
+    }
+    #[cfg(not(vesper_port))]
+    {
+        names_match_reference(local, target)
+    }
+}
+
+/// Rust reference `names_match`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn names_match_reference(local: &str, target: &str) -> bool {
     if target.is_empty() {
         return local.is_empty();
     }
-    essential_name(local) == essential_name(target)
+    essential_name_reference(local) == essential_name_reference(target)
 }
 
 /// libbpf's `__bpf_core_types_match` (`TYPE_MATCHES`): the local type,
@@ -809,13 +822,89 @@ fn types_match(local: &LocalType, target: &Btf, id: u32, behind_ptr: bool, depth
 
 /// `name___flavor` → `name`.
 pub fn essential_name(n: &str) -> &str {
+    #[cfg(vesper_port)]
+    {
+        let len = crate::port_binding::core_essential_name_len(n.as_bytes()) as usize;
+        &n[..len.min(n.len())]
+    }
+    #[cfg(not(vesper_port))]
+    {
+        essential_name_reference(n)
+    }
+}
+
+/// Rust reference `essential_name`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn essential_name_reference(n: &str) -> &str {
     match n.find("___") {
         Some(i) => &n[..i],
         None => n,
     }
 }
 
-fn kind_compatible(local: &LocalType, target: &Btf, id: u32) -> bool {
+#[cfg(vesper_port)]
+const LOCAL_TAG_VOID: u64 = 0;
+#[cfg(vesper_port)]
+const LOCAL_TAG_INT: u64 = 1;
+#[cfg(vesper_port)]
+const LOCAL_TAG_PTR: u64 = 2;
+#[cfg(vesper_port)]
+const LOCAL_TAG_ARRAY: u64 = 3;
+#[cfg(vesper_port)]
+const LOCAL_TAG_STRUCT: u64 = 4;
+#[cfg(vesper_port)]
+const LOCAL_TAG_ENUM: u64 = 5;
+
+#[cfg(vesper_port)]
+const BTF_KIND_VOID: u64 = 0;
+#[cfg(vesper_port)]
+const BTF_KIND_INT: u64 = 1;
+#[cfg(vesper_port)]
+const BTF_KIND_PTR: u64 = 2;
+#[cfg(vesper_port)]
+const BTF_KIND_ARRAY: u64 = 3;
+#[cfg(vesper_port)]
+const BTF_KIND_STRUCT: u64 = 4;
+#[cfg(vesper_port)]
+const BTF_KIND_UNION: u64 = 5;
+#[cfg(vesper_port)]
+const BTF_KIND_ENUM: u64 = 6;
+#[cfg(vesper_port)]
+const BTF_KIND_OTHER: u64 = 255;
+
+/// Whether `local` and target `id` have compatible BTF kinds.
+pub fn kind_compatible(local: &LocalType, target: &Btf, id: u32) -> bool {
+    #[cfg(vesper_port)]
+    {
+        let (local_tag, local_union) = match local {
+            LocalType::Void => (LOCAL_TAG_VOID, false),
+            LocalType::Int { .. } => (LOCAL_TAG_INT, false),
+            LocalType::Ptr(_) => (LOCAL_TAG_PTR, false),
+            LocalType::Array { .. } => (LOCAL_TAG_ARRAY, false),
+            LocalType::Struct { union, .. } => (LOCAL_TAG_STRUCT, *union),
+            LocalType::Enum { .. } => (LOCAL_TAG_ENUM, false),
+        };
+        let target_kind = match target.get(target.skip_mods(id)) {
+            Some(BtfType::Void) => BTF_KIND_VOID,
+            Some(BtfType::Int { .. }) => BTF_KIND_INT,
+            Some(BtfType::Ptr { .. }) => BTF_KIND_PTR,
+            Some(BtfType::Array { .. }) => BTF_KIND_ARRAY,
+            Some(BtfType::Struct { union: false, .. }) => BTF_KIND_STRUCT,
+            Some(BtfType::Struct { union: true, .. }) => BTF_KIND_UNION,
+            Some(BtfType::Enum { .. }) => BTF_KIND_ENUM,
+            _ => BTF_KIND_OTHER,
+        };
+        crate::port_binding::core_kind_compatible(local_tag, local_union, target_kind)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        kind_compatible_reference(local, target, id)
+    }
+}
+
+/// Rust reference `kind_compatible`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn kind_compatible_reference(local: &LocalType, target: &Btf, id: u32) -> bool {
     let t = target.get(target.skip_mods(id));
     match (local, t) {
         (LocalType::Struct { union, .. }, Some(BtfType::Struct { union: u, .. })) => union == u,

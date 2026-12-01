@@ -142,7 +142,9 @@ use crate::{
 use btree::{Pager, TreeCfg};
 use error::{corrupt, limit, overflow};
 use frames::{lock, Core, Io, SharedFrame};
-use log::{StoreLog, KIB_SHIFT, MAX_REGION_KIB, MIN_REGION_KIB};
+use log::StoreLog;
+#[cfg(test)]
+use log::{KIB_SHIFT, MAX_REGION_KIB, MIN_REGION_KIB};
 use pages::{
     check_structure, decode_fsm, encode_fsm, format, kind, layout_of, leaf_compact, leaf_garbage,
     new_page, page_lsn, Entry, IndexMeta, Key, Meta, Page, TableMeta, CHECKSUM_BYTES, FIXED_PAGES,
@@ -159,32 +161,47 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 pub const MAX_ROW_BYTES: usize = 4096;
 
 /// Bounds of [`StoreLimits::pool_frames`].
+#[cfg(test)]
 const MIN_POOL_FRAMES: usize = 4;
+#[cfg(test)]
 const MAX_POOL_FRAMES: usize = 4096;
 /// Smallest [`StoreLimits::max_pages`]; the largest is [`FSM_CAPACITY`].
+#[cfg(test)]
 const MIN_PAGES: u64 = 8;
 /// Bounds of [`StoreLimits::log_region_bytes`], which the log header
 /// records in KiB.
+#[cfg(test)]
 const MIN_REGION_BYTES: u64 = (MIN_REGION_KIB as u64) << KIB_SHIFT;
+#[cfg(test)]
 const MAX_REGION_BYTES: u64 = (MAX_REGION_KIB as u64) << KIB_SHIFT;
 /// [`StoreLimits::log_region_bytes`] is a whole number of KiB.
+#[cfg(test)]
 const REGION_GRANULE: u64 = 1 << KIB_SHIFT;
 /// Largest [`StoreLimits::max_active_txns`].
+#[cfg(test)]
 const MAX_ACTIVE_TXNS: usize = 1024;
 /// Largest [`StoreLimits::max_txn_writes`].
+#[cfg(test)]
 const MAX_TXN_WRITES: usize = 100_000;
 /// Bounds of [`StoreLimits::max_group_pages`].
+#[cfg(test)]
 const MIN_GROUP_PAGES: usize = 8;
+#[cfg(test)]
 const MAX_GROUP_PAGES: usize = 4096;
 /// Largest [`StoreLimits::checkpoint_step_pages`].
+#[cfg(test)]
 const MAX_CHECKPOINT_STEP_PAGES: usize = 4096;
 /// Smallest [`StoreLimits::btree_fanout`]; the largest is [`INTERNAL_CAP`].
+#[cfg(test)]
 const MIN_FANOUT: usize = 3;
 /// Bounds of [`StoreLimits::leaf_max_versions`].
+#[cfg(test)]
 const MIN_LEAF_VERSIONS: usize = 2;
+#[cfg(test)]
 const MAX_LEAF_VERSIONS: usize = 4096;
 
 /// Changed byte ranges closer than this are merged into one diff range.
+#[cfg(test)]
 const DIFF_MERGE_GAP: usize = 8;
 /// A commit starts a checkpoint once `1 / CHECKPOINT_FILL_DIVISOR` of the
 /// current log region is used.
@@ -240,16 +257,17 @@ impl Default for StoreLimits {
 }
 impl StoreLimits {
     fn validate(self) -> StoreResult<()> {
-        let ok = (MIN_POOL_FRAMES..=MAX_POOL_FRAMES).contains(&self.pool_frames)
-            && (MIN_PAGES..=FSM_CAPACITY).contains(&self.max_pages)
-            && (MIN_REGION_BYTES..=MAX_REGION_BYTES).contains(&self.log_region_bytes)
-            && self.log_region_bytes.is_multiple_of(REGION_GRANULE)
-            && (1..=MAX_ACTIVE_TXNS).contains(&self.max_active_txns)
-            && (1..=MAX_TXN_WRITES).contains(&self.max_txn_writes)
-            && (MIN_GROUP_PAGES..=MAX_GROUP_PAGES).contains(&self.max_group_pages)
-            && (1..=MAX_CHECKPOINT_STEP_PAGES).contains(&self.checkpoint_step_pages)
-            && (MIN_FANOUT..=INTERNAL_CAP).contains(&self.btree_fanout)
-            && (MIN_LEAF_VERSIONS..=MAX_LEAF_VERSIONS).contains(&self.leaf_max_versions);
+        let ok = crate::port::binding::store_limits_validate(
+            self.pool_frames as u64,
+            self.max_pages,
+            self.log_region_bytes,
+            self.max_active_txns as u64,
+            self.max_txn_writes as u64,
+            self.max_group_pages as u64,
+            self.checkpoint_step_pages as u64,
+            self.btree_fanout as u64,
+            self.leaf_max_versions as u64,
+        );
         if ok {
             Ok(())
         } else {
@@ -801,29 +819,16 @@ impl<D: Device> Pager for Staging<'_, D> {
 /// Changed byte runs, skipping page LSN and checksum, merged across short
 /// equal gaps.
 fn diff(before: &[u8], after: &[u8]) -> Vec<(u16, Vec<u8>)> {
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < PAGE_SIZE {
-        if pages::diff_skips(i) || before[i] == after[i] {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < PAGE_SIZE && !pages::diff_skips(i) && before[i] != after[i] {
-            i += 1;
-        }
-        match ranges.last_mut() {
-            Some(last)
-                if start - last.1 < DIFF_MERGE_GAP && !(last.1..start).any(pages::diff_skips) =>
-            {
-                last.1 = i;
-            }
-            _ => ranges.push((start, i)),
-        }
-    }
-    ranges
-        .into_iter()
-        .map(|(s, e)| (s as u16, after[s..e].to_vec()))
+    let words = crate::port::binding::page_diff_ranges(before, after);
+    words
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[s, e]| {
+            let s = s as usize;
+            let e = e as usize;
+            (s as u16, after[s..e].to_vec())
+        })
         .collect()
 }
 
@@ -888,30 +893,12 @@ fn row_versions(p: &mut dyn Pager, root: u64, rowid: u64) -> StoreResult<Vec<(Ke
 /// snapshot (not yet visible) or is the newest version at or below some
 /// snapshot; then kept tombstones with nothing older are dropped too.
 fn collectable(versions: &[(Key, bool)], snapshots: &BTreeSet<u64>) -> Vec<Key> {
-    let newest = snapshots.iter().next_back().copied().unwrap_or(0);
-    let mut keep: Vec<bool> = versions.iter().map(|(k, _)| k.ts() > newest).collect();
-    for &s in snapshots {
-        if let Some(i) = versions.iter().position(|(k, _)| k.ts() <= s) {
-            keep[i] = true;
-        }
-    }
-    // A kept tombstone with no kept version below it reads the same as no
-    // version at all.
-    for i in (0..versions.len()).rev() {
-        if !keep[i] {
-            continue;
-        }
-        if versions[i].1 {
-            keep[i] = false;
-        } else {
-            break;
-        }
-    }
-    versions
-        .iter()
-        .zip(keep)
-        .filter(|(_, k)| !k)
-        .map(|((key, _), _)| *key)
+    let ts: Vec<u64> = versions.iter().map(|(k, _)| k.ts()).collect();
+    let tomb: Vec<u64> = versions.iter().map(|(_, t)| u64::from(*t)).collect();
+    let snaps: Vec<u64> = snapshots.iter().copied().collect();
+    crate::port::binding::gc_collectable(&ts, &tomb, &snaps)
+        .into_iter()
+        .map(|i| versions[i as usize].0)
         .collect()
 }
 
@@ -2743,5 +2730,281 @@ mod tests {
         assert!(s.core.page_count() > 2 * pages_before);
         assert!(seen > 6, "the walk saw the appended versions too");
         assert!(!s.poisoned());
+    }
+
+    fn store_limits_validate_reference(l: StoreLimits) -> StoreResult<()> {
+        let ok = (MIN_POOL_FRAMES..=MAX_POOL_FRAMES).contains(&l.pool_frames)
+            && (MIN_PAGES..=FSM_CAPACITY).contains(&l.max_pages)
+            && (MIN_REGION_BYTES..=MAX_REGION_BYTES).contains(&l.log_region_bytes)
+            && l.log_region_bytes.is_multiple_of(REGION_GRANULE)
+            && (1..=MAX_ACTIVE_TXNS).contains(&l.max_active_txns)
+            && (1..=MAX_TXN_WRITES).contains(&l.max_txn_writes)
+            && (MIN_GROUP_PAGES..=MAX_GROUP_PAGES).contains(&l.max_group_pages)
+            && (1..=MAX_CHECKPOINT_STEP_PAGES).contains(&l.checkpoint_step_pages)
+            && (MIN_FANOUT..=INTERNAL_CAP).contains(&l.btree_fanout)
+            && (MIN_LEAF_VERSIONS..=MAX_LEAF_VERSIONS).contains(&l.leaf_max_versions);
+        if ok {
+            Ok(())
+        } else {
+            Err(limit("store limits out of range"))
+        }
+    }
+
+    #[test]
+    fn vesper_store_limits_validate_matches_reference() {
+        let base = StoreLimits::default();
+        assert_eq!(base.validate(), store_limits_validate_reference(base));
+        let mut seed = 0x5704_e11a_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..200 {
+            let mut l = base;
+            match case % 9 {
+                0 => l.pool_frames = (next() % 5000) as usize,
+                1 => l.max_pages = next() % (FSM_CAPACITY + 100),
+                2 => l.log_region_bytes = next() % (MAX_REGION_BYTES + 2048),
+                3 => l.max_active_txns = (next() % 1200) as usize,
+                4 => l.max_txn_writes = (next() % 120_000) as usize,
+                5 => l.max_group_pages = (next() % 5000) as usize,
+                6 => l.checkpoint_step_pages = (next() % 5000) as usize,
+                7 => l.btree_fanout = (next() % 1000) as usize,
+                _ => l.leaf_max_versions = (next() % 5000) as usize,
+            }
+            assert_eq!(
+                l.validate(),
+                store_limits_validate_reference(l),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_store_limits_validate() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let l = StoreLimits::default();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(std::hint::black_box(l).validate());
+        };
+        let rust = || {
+            let _ = std::hint::black_box(store_limits_validate_reference(std::hint::black_box(l)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::limits_validate port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn collectable_reference(versions: &[(Key, bool)], snapshots: &BTreeSet<u64>) -> Vec<Key> {
+        let newest = snapshots.iter().next_back().copied().unwrap_or(0);
+        let mut keep: Vec<bool> = versions.iter().map(|(k, _)| k.ts() > newest).collect();
+        for &s in snapshots {
+            if let Some(i) = versions.iter().position(|(k, _)| k.ts() <= s) {
+                keep[i] = true;
+            }
+        }
+        for i in (0..versions.len()).rev() {
+            if !keep[i] {
+                continue;
+            }
+            if versions[i].1 {
+                keep[i] = false;
+            } else {
+                break;
+            }
+        }
+        versions
+            .iter()
+            .zip(keep)
+            .filter(|(_, k)| !k)
+            .map(|((key, _), _)| *key)
+            .collect()
+    }
+
+    #[test]
+    fn vesper_collectable_matches_reference() {
+        let mut seed = 0x0006_cc01_1ec7_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..200 {
+            let n = (next() % 20) as usize;
+            let mut ts = 1000u64;
+            let mut versions = Vec::with_capacity(n);
+            for _ in 0..n {
+                ts = ts.saturating_sub(1 + (next() % 10));
+                versions.push((Key::version(7, ts), next() % 3 == 0));
+            }
+            let m = (next() % 6) as usize;
+            let mut snapshots = BTreeSet::new();
+            for _ in 0..m {
+                snapshots.insert(next() % 1100);
+            }
+            assert_eq!(
+                collectable(&versions, &snapshots),
+                collectable_reference(&versions, &snapshots),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_collectable() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let versions: Vec<(Key, bool)> = (0..16)
+            .map(|i| (Key::version(1, 200 - i * 10), i % 4 == 0))
+            .collect();
+        let snapshots: BTreeSet<u64> = [50, 120, 180].into_iter().collect();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(collectable(
+                std::hint::black_box(&versions),
+                std::hint::black_box(&snapshots),
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(collectable_reference(
+                std::hint::black_box(&versions),
+                std::hint::black_box(&snapshots),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::collectable port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn diff_reference(before: &[u8], after: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < PAGE_SIZE {
+            if pages::diff_skips(i) || before[i] == after[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < PAGE_SIZE && !pages::diff_skips(i) && before[i] != after[i] {
+                i += 1;
+            }
+            match ranges.last_mut() {
+                Some(last)
+                    if start - last.1 < DIFF_MERGE_GAP
+                        && !(last.1..start).any(pages::diff_skips) =>
+                {
+                    last.1 = i;
+                }
+                _ => ranges.push((start, i)),
+            }
+        }
+        ranges
+            .into_iter()
+            .map(|(s, e)| (s as u16, after[s..e].to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn vesper_diff_matches_reference() {
+        let mut seed = 0x000d_1ff5_cafe_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..100 {
+            let mut before = vec![0u8; PAGE_SIZE];
+            let mut after = vec![0u8; PAGE_SIZE];
+            for _ in 0..(next() % 40) {
+                let at = (next() % PAGE_SIZE as u64) as usize;
+                let len = (1 + (next() % 16) as usize).min(PAGE_SIZE - at);
+                for j in at..at + len {
+                    after[j] = (next() & 0xff) as u8;
+                    if next() % 5 == 0 {
+                        before[j] = (next() & 0xff) as u8;
+                    }
+                }
+            }
+            assert_eq!(
+                diff(&before, &after),
+                diff_reference(&before, &after),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_diff() {
+        const ITERS: usize = 500;
+        const EPOCHS: usize = 15;
+        let before = vec![0u8; PAGE_SIZE];
+        let mut after = vec![0u8; PAGE_SIZE];
+        after[24..28].copy_from_slice(&[1, 2, 3, 4]);
+        after[4096..4120].fill(7);
+        after[16000..16010].fill(9);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(diff(
+                std::hint::black_box(&before),
+                std::hint::black_box(&after),
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(diff_reference(
+                std::hint::black_box(&before),
+                std::hint::black_box(&after),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::diff port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
