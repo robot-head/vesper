@@ -904,6 +904,11 @@ impl Words {
     }
 }
 
+// `INST_WIDE_BINARY`'s `/` and `%`: they carry a divisor raise descriptor.
+fn wide_division(wb: u64) -> bool {
+    wb == WBIN_UDIV || wb == WBIN_SDIV || wb == WBIN_UREM || wb == WBIN_SREM
+}
+
 fn at32(in s: ChunkSeq[u32], i: u64) -> u32 {
     match s.try_get(i) {
         Option::Some(v) => v,
@@ -5223,6 +5228,34 @@ impl Body {
                 if dropped != NO_LOCAL {
                     self.drop_free(inout b, inout m, dropped);
                 }
+                let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                for _ in 0..nsteps {
+                    offsets.push(w.next());
+                }
+                // A write that frees the old value does so first, from
+                // the field's address, which the store takes again
+                // (`drop_replaced`, then the assignment).
+                if drop_old == WRITE_FREE_OLD || drop_old == WRITE_DROP_TREE {
+                    let mut old = self.use_local(inout b, local);
+                    for k in 0..nsteps {
+                        old = ins_iadd_imm(inout b, old, wrapping_i64(at64(in offsets, k)));
+                    }
+                    if drop_old == WRITE_FREE_OLD {
+                        self.ensure_runtime(inout b, inout m);
+                        let held = ins_load(inout b, ty_i64(), PLAIN, old, 0);
+                        seq_free(inout b, inout m, held);
+                    } else {
+                        self.ensure_runtime(inout b, inout m);
+                        let mut pos: u64 = 0;
+                        emit_drop_tree_words(
+                            in drop_tree.as_slice(),
+                            inout pos,
+                            inout b,
+                            inout m,
+                            old
+                        );
+                    }
+                }
                 let value = if store >= STORE_AGGREGATE && self.optimize {
                     x
                 } else {
@@ -5238,24 +5271,8 @@ impl Body {
                     }
                 };
                 let mut field = self.use_local(inout b, local);
-                for _ in 0..nsteps {
-                    let off = w.next();
-                    field = ins_iadd_imm(inout b, field, wrapping_i64(off));
-                }
-                if drop_old == WRITE_FREE_OLD {
-                    self.ensure_runtime(inout b, inout m);
-                    let held = ins_load(inout b, ty_i64(), PLAIN, field, 0);
-                    seq_free(inout b, inout m, held);
-                } else if drop_old == WRITE_DROP_TREE {
-                    self.ensure_runtime(inout b, inout m);
-                    let mut pos: u64 = 0;
-                    emit_drop_tree_words(
-                        in drop_tree.as_slice(),
-                        inout pos,
-                        inout b,
-                        inout m,
-                        field
-                    );
+                for k in 0..nsteps {
+                    field = ins_iadd_imm(inout b, field, wrapping_i64(at64(in offsets, k)));
                 }
                 if store >= STORE_AGGREGATE {
                     self.copy_words(inout b, value, field, wrapping_sub(store, STORE_AGGREGATE));
@@ -6241,6 +6258,19 @@ impl Body {
             let rv = temp(inout b, y);
             let lhs = body_operand(inout b, lv, k0, self.optimize);
             let rhs = body_operand(inout b, rv, k1, self.optimize);
+            if wide_division(wb) {
+                // `check_divisor` of a partial `/` or `%` (`INST_CHECKED`'s
+                // divisor test) before the division.
+                let divisor = w.next();
+                if divisor != NO_RAISE {
+                    let size = w.next();
+                    let tag = w.next();
+                    let nonzero = ins_icmp_imm(inout b, cc_ne(), rhs, 0);
+                    if !self.raising(inout b, inout m, inout w, nonzero, false, divisor, size, tag) {
+                        return false;
+                    }
+                }
+            }
             let raw = emit_wide_surface(inout b, wb, lhs, rhs, k0, k1);
             if is_invalid(raw) {
                 return false;

@@ -5091,6 +5091,102 @@ fn vesper_exit_drops_match() {
 /// settings, both comparisons of a JIT-running host.
 const MIN_EXIT_DROPS_EMITTED: u64 = 14;
 
+/// Writes of an owning field (#4928, the hybrid codegen_scalar module's
+/// `room_new`): a struct slot, or an `inout` parameter, that takes a
+/// sequence in a field frees the sequence it held first (`drop_replaced`),
+/// unless the struct was moved out since it was last whole.
+const FIELD_WRITE_DROPS: &str = "
+struct Arena {
+    n: u64,
+    data: ChunkSeq[u64],
+    spare: ChunkSeq[u64],
+}
+fn fresh(n: u64) -> ChunkSeq[u64] {
+    // Recursive, so the optimizer keeps the calls to it.
+    if n > 1000 {
+        return fresh(wrapping_sub(n, 1000));
+    }
+    let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    s.push(n);
+    s
+}
+fn make(n: u64) -> Arena {
+    Arena { n: n, data: fresh(n), spare: fresh(wrapping_add(n, 1)) }
+}
+fn refill(inout a: Arena, n: u64) {
+    let d = fresh(n);
+    a.data = d;
+    a.n = n;
+}
+fn local_write(n: u64) -> u64 {
+    let mut a = make(n);
+    let d = fresh(wrapping_add(n, 2));
+    a.data = d;
+    a.n = wrapping_add(a.n, 1);
+    wrapping_add(a.n, a.data.len())
+}
+fn local_write_twice(n: u64) -> u64 {
+    let mut a = make(n);
+    let d = fresh(wrapping_add(n, 2));
+    a.data = d;
+    let e = fresh(wrapping_add(n, 3));
+    a.spare = e;
+    wrapping_add(a.data.len(), a.spare.len())
+}
+fn through_param(n: u64) -> u64 {
+    let mut a = make(n);
+    refill(inout a, wrapping_add(n, 4));
+    wrapping_add(a.n, a.data.len())
+}
+fn branchy(n: u64) -> u64 {
+    let mut a = make(n);
+    if n > 5 {
+        let d = fresh(n);
+        a.data = d;
+    }
+    wrapping_add(a.n, a.data.len())
+}
+fn main() -> i64 {
+    wrapping_i64(
+        local_write(3) ^ local_write(9) ^ local_write_twice(2) ^ through_param(5)
+            ^ branchy(1) ^ branchy(8)
+    )
+}
+";
+
+#[test]
+fn vesper_field_write_drops_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FIELD_WRITE_DROPS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("field_write_drops", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "field_write_drops: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        let min_emitted = if cross() {
+            MIN_FIELD_WRITE_DROPS_EMITTED / 2
+        } else {
+            MIN_FIELD_WRITE_DROPS_EMITTED
+        };
+        assert!(
+            emitted >= min_emitted,
+            "only {emitted} field write drop functions came from Vesper (expected {min_emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `FIELD_WRITE_DROPS`' functions emitted from Vesper on this test's
+/// thread, both settings, both comparisons of a JIT-running host.
+const MIN_FIELD_WRITE_DROPS_EMITTED: u64 = 24;
+
 /// Exits and failures of a function with sequence drop slots that returns
 /// a small enum's words (fmt `capture`, #4077): each `return` and each
 /// `fail` frees every slot before the words go back (`exit_to`'s
@@ -10735,6 +10831,46 @@ fn vesper_fused_reads_around_handler_match() {
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
         let total = both("fused_reads_around_handler", &checked.world, true);
         eprintln!("fused_reads_around_handler: {}", total.summary());
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A partial `u128` `/` inside a `Fail[RuntimeError]` handler (kinetic's
+/// `bignum::div128`): the plan tests the divisor and raises
+/// `DivisionByZero` before the one wide division, as `check_divisor` does.
+const WIDE_PARTIAL_DIVISION: &str = "
+fn div128(hi: u64, lo: u64, d: u64) -> u64 {
+    let n = wrapping_shl_u128(widen_u128(hi), 64) | widen_u128(lo);
+    handle Fail[RuntimeError] in {
+        wrapping_u64(n / widen_u128(d))
+    } with {
+        return v => v,
+        raise(e, k) => 7,
+    }
+}
+fn main() -> u64 {
+    wrapping_add(div128(3, 5, 9), div128(1, 2, 0))
+}
+";
+
+#[test]
+fn vesper_wide_partial_division_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(WIDE_PARTIAL_DIVISION);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("wide_partial_division", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.take());
+        eprintln!(
+            "wide_partial_division: {}; emitted from Vesper: {names:?}",
+            total.summary()
+        );
+        assert!(
+            names.iter().any(|n| n == "div128"),
+            "div128 was not emitted from Vesper ({names:?})"
+        );
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
