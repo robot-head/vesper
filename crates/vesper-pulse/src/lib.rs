@@ -21,13 +21,23 @@ pub mod io_driver;
 pub mod iocp;
 #[cfg(target_os = "macos")]
 pub mod kqueue;
+mod parker;
 pub mod pool;
+mod pool_lifecycle;
+mod pool_policy;
+mod pool_queue;
 mod pool_rng;
 #[cfg(vesper_port)]
 mod port;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod readiness;
+#[cfg(all(vesper_port, any(target_os = "linux", target_os = "macos")))]
+mod request_slab;
 pub mod scheduler;
 pub mod select;
+#[cfg(vesper_port)]
+mod slab;
+#[cfg(all(vesper_port, test))]
+mod test_rng;
 #[cfg(target_os = "linux")]
 pub mod uring;

@@ -19,7 +19,7 @@ use @vesper/verify-source::boolean_contract::{Report, has_contract, ordinary_mod
 use super::join;
 use super::fmt::ves_name;
 use super::verification_store::verify_source_with_trust;
-use super::verification_capsule::{ReplayPaths, empty_paths};
+use super::verification_capsule::{ReplayPaths, empty_paths, append_word_witness};
 use super::trusted_report::{TrustAudit, empty_trust_audit, add_audit, print_audit};
 use super::trigger_report::{TriggerReport, empty_triggers, add_triggers, print_triggers};
 use @vesper/verify-source::replay::{Capture, Witness, bit};
@@ -75,6 +75,11 @@ fn print_verify_help() eff [Ffi[StdFs], Fail[PrintFailed]] {
     print(
         stdout_stream(),
         in "Usage: vesper verify SOURCE_OR_PACKAGE [--json] [--check-stability] [--allow-trusted DIGEST]\n       vesper verify SOURCE --format [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n       vesper verify SOURCE --extract-lean [--proofs FILE.lean] [--theorem Name ...] [--contract-proof Function=Theorem --contract-witness Function=Theorem ...] [--allow-axiom Name ...] [--olean-store DIR|default] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\nThe default mode checks in-source contracts in a file or the active source directory of a Loom package. Every declaration must be supported and verified. --check-stability reruns native proofs with perturbed SAT decision order and polarity. Pass --allow-trusted DIGEST for each audited source axiom. Reports include the digest and span for every admitted or unapproved axiom. Native verification replays checked receipts from ~/.vesper/store/verification-v1 when available.\n--format: Kernel-check a formatter document-algebra comment-conservation model with Lean 4.35.0.\n--extract-lean (alias --extract): Extract a Lean 4 proof model from checked .ves source, compile and replay through the Lean 4.35.0 kernel, and audit axioms (sorryAx is always forbidden). Total fuel companions are noncomputable; original recursive executable definitions and their callers are omitted and listed in JSON.\n--proofs joins an explicit Lean proof script containing theorem proofs for the extracted model.\n--theorem selects theorem names to audit (default: theorems discovered in --proofs, or an internal model-compilation witness).\n--contract-proof binds an emitted function contract to a theorem; when used, every emitted contract must be covered. Each binding requires --contract-witness for the generated existential input precondition. This checks model partial correctness and inhabited input preconditions, not termination or native-code correspondence. Explicit contract admission permits only the three standard Lean axioms.\n--allow-axiom permits named axioms such as propext, Quot.sound, or Classical.choice.\n--olean-store stores audited .olean artifacts and compares cache hits with a fresh compilation in a Loom CAS directory (`default` is ~/.vesper/store).\n--emit-lean prints the generated Lean source only after compilation and kernel replay.\n--timeout bounds each Lean process (1 to 300 seconds; default 30).\nThe selected Lean toolchain and artifact parser remain trusted.\n"
+            .as_bytes()
+    );
+    print(
+        stdout_stream(),
+        in "\nStack ceilings measure finalized frames for verified x86-64, AArch64, and RV64 Unix targets.\n"
             .as_bytes()
     );
 }
@@ -232,9 +237,10 @@ fn source_outcome(
     inout policy: TrustPolicy
 ) -> Report eff [Ffi[StdFs], Ffi[StdEnv]] {
     if stable {
-        @vesper/verify-source::stability::check_with_trust(
+        @vesper/verify-source::stability::check_with_trust_and_replay(
             in text,
             DEFAULT_SEARCH_BUDGET,
+            inout capture,
             inout policy
         )
     } else {
@@ -441,6 +447,20 @@ fn package_check(
                         );
                     capture = Capture::Recorded(witness);
                 },
+                Capture::RecordedWord(w) => {
+                    let mut witness = w;
+                    witness
+                        .name_start = @vesper/verify-source::logic_interface::original(
+                            in linked,
+                            witness.name_start
+                        );
+                    witness
+                        .name_end = @vesper/verify-source::logic_interface::original(
+                            in linked,
+                            witness.name_end
+                        );
+                    capture = Capture::RecordedWord(witness);
+                },
                 _ => {},
             }
             if outcome.status != VERIFIED {
@@ -535,6 +555,18 @@ fn print_source_outcome(
                 Option::None => {},
             }
         },
+        Capture::RecordedWord(w) => {
+            let windows = os() == os_windows();
+            if let Option::Some(store) = super::verification_store::default_store(windows) {
+                path = super::verification_capsule::publish_word(
+                    in store.as_slice(),
+                    windows,
+                    in source,
+                    in outcome,
+                    w
+                );
+            }
+        },
         _ => {},
     }
     print_artifact_outcome(in outcome, in location, json, capture, in path, in audit, in triggers)
@@ -600,6 +632,7 @@ fn print_artifact_outcome(
         }
         match capture {
             Capture::Recorded(w) => append_witness(inout report, w, true),
+            Capture::RecordedWord(w) => append_word_witness(inout report, w, true),
             _ => {},
         }
         if paths.capsule.len() != 0 {
@@ -631,6 +664,7 @@ fn print_artifact_outcome(
         }
         match capture {
             Capture::Recorded(w) => append_witness(inout report, w, false),
+            Capture::RecordedWord(w) => append_word_witness(inout report, w, false),
             _ => {},
         }
         if paths.capsule.len() != 0 {

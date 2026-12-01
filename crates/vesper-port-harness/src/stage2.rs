@@ -150,7 +150,14 @@ fn build_port(r: &Request<'_>, precompiled: bool) -> Result<Outcome, String> {
 
 fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Outcome, String> {
     let status = r.scratch.join(format!("vesper_{}.status", r.library));
-    let _ = std::fs::remove_file(&status);
+    let trap = trap_path(r.scratch, r.library);
+    for diagnostic in [&status, &trap] {
+        match std::fs::remove_file(diagnostic) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", diagnostic.display())),
+        }
+    }
     for out in [r.object, r.interface, r.binding] {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -193,14 +200,52 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
         (Ok(()), Ok(text)) => parse_status(&text)
             .ok_or_else(|| format!("{}: malformed status {text:?}", status.display())),
         (Ok(()), Err(e)) => Err(format!("{}: {e}", status.display())),
-        // A run that trapped while building the object (Stage 2's memory
-        // ran out in native-lib) leaves a status naming that: the exports
-        // stand, and the object is declined.
+        // A trap in the object step leaves a status naming that: the
+        // exports stand, and the object is declined.
         (Err(e), Ok(text)) => parse_status(&text)
             .filter(|o| o.object == OBJECT_TRAPPED)
-            .ok_or(e),
+            .ok_or(e.clone())
+            .inspect(|_| {
+                // Keep why it trapped: a panic in native-lib's Cranelift
+                // component is not Stage 2 running out of memory.
+                let _ = std::fs::write(&trap, trap_reason(&e));
+            }),
         (Err(e), Err(_)) => Err(e),
     }
+}
+
+/// Where [`run_prepared`] keeps why a run trapped while building the object.
+fn trap_path(scratch: &Path, library: &str) -> PathBuf {
+    scratch.join(format!("vesper_{library}.trap"))
+}
+
+/// The marker of a Rust panic in the builder's output.
+const PANIC_MARKER: &str = "panicked at";
+/// The marker of a wasm trap in the builder's output.
+const TRAP_MARKER: &str = "wasm trap:";
+
+/// The line of a failed run that says why it trapped: a Rust panic and its
+/// message (the next line), else the wasm trap.
+fn trap_reason(error: &str) -> String {
+    let mut lines = error.lines();
+    while let Some(line) = lines.next() {
+        if line.contains(PANIC_MARKER) {
+            let message = lines.next().unwrap_or("").trim();
+            return format!("panic: {message}");
+        }
+    }
+    error
+        .lines()
+        .find(|l| l.contains(TRAP_MARKER))
+        .map(|l| l.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Why the builder's last run of `library` trapped in the object step, from
+/// the run that left `scratch`, when it did.
+pub fn trap_message(scratch: &Path, library: &str) -> Option<String> {
+    let text = std::fs::read_to_string(trap_path(scratch, library)).ok()?;
+    Some(text).filter(|t| !t.is_empty())
 }
 
 mod cache;
@@ -267,6 +312,52 @@ fn wrap_file(file: &Path, library: &str, dir: &Path) -> Result<PathBuf, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retry_discards_previous_status_and_trap() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().canonicalize().unwrap();
+        let status = dir.join("vesper_example.status");
+        std::fs::write(dir.join("Loom.toml"), "[package]\nname = \"example\"\n").unwrap();
+        std::fs::write(&status, "export 0\nobject 4\n").unwrap();
+        std::fs::write(trap_path(&dir, "example"), "panic: previous run").unwrap();
+        let missing_runtime = dir.join("missing-runtime");
+        let request = Request {
+            builder: &dir.join("builder.wasm"),
+            wasmtime: &missing_runtime,
+            package: &dir,
+            library: "example",
+            target: "x86_64-unknown-linux-gnu",
+            object: &dir.join("example.o"),
+            interface: &dir.join("example.json"),
+            binding: &dir.join("example.rs"),
+            rust_types: None,
+            scratch: &dir,
+        };
+        let error = run_prepared(&request, false, &dir).unwrap_err();
+        assert!(
+            error.starts_with(&format!("{}: ", missing_runtime.display())),
+            "{error}"
+        );
+        assert!(!status.exists());
+        assert_eq!(trap_message(&dir, "example"), None);
+    }
+
+    #[test]
+    fn a_trap_names_its_panic_or_its_wasm_trap() {
+        let panic = "thread '<unnamed>' (1) panicked at frontend.rs:504:21:\n\
+                     declared type of variable var63 doesn't match type of value v159\nnote: x";
+        assert_eq!(
+            trap_reason(panic),
+            "panic: declared type of variable var63 doesn't match type of value v159"
+        );
+        let bare = "Caused by:\n    2: wasm trap: wasm `unreachable` instruction executed\n";
+        assert_eq!(
+            trap_reason(bare),
+            "2: wasm trap: wasm `unreachable` instruction executed"
+        );
+        assert_eq!(trap_reason("no trap"), "");
+    }
 
     #[test]
     fn status_lines_parse() {

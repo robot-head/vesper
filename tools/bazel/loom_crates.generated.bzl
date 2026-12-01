@@ -93,18 +93,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-chrono": [
-        struct(
-            name = "perf_package_aarch64",
-            directory = "vesper-perf/aarch64",
-            vsys = ["perf.vsys"],
-        ),
-        struct(
-            name = "perf_package_x86_64",
-            directory = "vesper-perf/x86_64",
-            vsys = ["perf.vsys"],
-        ),
-    ],
     "crates/vesper-chrono/vesper": [
         struct(
             name = "package",
@@ -118,6 +106,18 @@ LOOM_CRATES = {
             name = "bundle_package",
             directory = "bundle",
             deps = ["//packages/vesper-std/hash:package"],
+        ),
+    ],
+    "crates/vesper-chrono": [
+        struct(
+            name = "perf_package_aarch64",
+            directory = "vesper-perf/aarch64",
+            vsys = ["perf.vsys"],
+        ),
+        struct(
+            name = "perf_package_x86_64",
+            directory = "vesper-perf/x86_64",
+            vsys = ["perf.vsys"],
         ),
     ],
     "crates/vesper-crucible": [
@@ -692,6 +692,21 @@ LOOM_CRATES = {
                 "pulse-windows-x86_64.vsys",
             ],
         ),
+        struct(
+            name = "epoll_package",
+            directory = "epoll",
+            deps = ["//crates/vesper-pulse/vesper:package"],
+        ),
+        struct(
+            name = "kqueue_package",
+            directory = "kqueue",
+            deps = ["//crates/vesper-pulse/vesper:package"],
+        ),
+        struct(
+            name = "uring_package",
+            directory = "uring",
+            deps = ["//crates/vesper-pulse/vesper:package"],
+        ),
     ],
     "crates/vesper-quarry": [
         struct(
@@ -731,6 +746,15 @@ LOOM_CRATES = {
         ),
     ],
     "crates/vesper-simd": [
+        struct(
+            name = "hybrid_native_package",
+            directory = "modules/native",
+            deps = [
+                "//crates/vesper-hybrid:hybrid_native_backend_package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
         struct(
             name = "port_package",
             directory = "vesper",
