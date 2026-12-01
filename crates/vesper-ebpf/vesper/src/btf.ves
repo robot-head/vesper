@@ -25,6 +25,8 @@
 // BTF (src/btf.rs, include/uapi/linux/btf.h): the header, its field
 // offsets, and the 12-byte `struct btf_type`.
 const BTF_HDR_LEN: u64 = 24;
+
+use super::insn::RawInsn;
 const HDR_VERSION: u64 = 2;
 const HDR_HDR_LEN: u64 = 4;
 const HDR_TYPE_OFF: u64 = 8;
@@ -573,4 +575,178 @@ pub fn name_span(in strs: Slice[u8], off: u64) -> (u64, u64) {
         e = wrapping_add(e, 1);
     }
     (off, wrapping_sub(e, off))
+}
+
+const OP_CALL: u8 = 133;
+const OP_LD_IMM64: u8 = 24;
+const PSEUDO_CALL: u8 = 1;
+const PSEUDO_FUNC: u8 = 4;
+const STARTS_INIT_CAP: u64 = 16;
+
+pub fn subprog_starts(in slots: Slice[RawInsn]) -> ChunkSeq[u64] {
+    let mut starts: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](STARTS_INIT_CAP);
+    starts.push(0);
+    let n = slots.len();
+    let mut pc: u64 = 0;
+    loop {
+        if pc >= n {
+            break;
+        }
+        match slots.try_get(pc) {
+            Option::Some(ins) => {
+                if (ins.code == OP_CALL && ins.src == PSEUDO_CALL)
+                    || (ins.code == OP_LD_IMM64 && ins.src == PSEUDO_FUNC)
+                {
+                    let base = wrapping_add(pc, 1);
+                    let imm = widen_i64(ins.imm);
+                    if imm >= 0 {
+                        let t = wrapping_add(base, wrapping_u64(imm));
+                        if t < n {
+                            starts.push(t);
+                        }
+                    } else {
+                        let back = wrapping_u64(wrapping_neg_i64(imm));
+                        if back <= base {
+                            starts.push(wrapping_sub(base, back));
+                        }
+                    }
+                }
+            }
+            Option::None => {}
+        }
+        pc = wrapping_add(pc, 1);
+    }
+    let m = starts.len();
+    if m <= 1 {
+        return starts;
+    }
+    let mut i: u64 = 1;
+    loop {
+        if i >= m {
+            break;
+        }
+        let key = match starts.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let prev = match starts.try_get(wrapping_sub(j, 1)) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if prev <= key {
+                break;
+            }
+            starts.try_set(j, prev);
+            j = wrapping_sub(j, 1);
+        }
+        starts.try_set(j, key);
+        i = wrapping_add(i, 1);
+    }
+    let mut write_idx: u64 = 1;
+    let mut prev_v = match starts.try_get(0) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let mut k: u64 = 1;
+    loop {
+        if k >= m {
+            break;
+        }
+        let cur = match starts.try_get(k) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if cur != prev_v {
+            if write_idx != k {
+                let _ = starts.try_set(write_idx, cur);
+            }
+            prev_v = cur;
+            write_idx = wrapping_add(write_idx, 1);
+        }
+        k = wrapping_add(k, 1);
+    }
+    starts.truncate(write_idx);
+    starts
+}
+
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const UTF8_CONT_MIN: u8 = 128;
+const UTF8_LEAD_MIN: u8 = 192;
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_24: u64 = 24;
+
+fn byte_at_u8(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn is_c_ident_byte(b: u8) -> bool {
+    (b >= ASCII_ZERO && b <= ASCII_NINE)
+        || (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z)
+        || (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z)
+        || b == ASCII_UNDERSCORE
+}
+
+pub fn c_identifier(in s: Slice[u8]) -> ChunkSeq[u8] {
+    let n = s.len();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if n == 0 {
+        r#out.push(ASCII_UNDERSCORE);
+        return r#out;
+    }
+    let first = byte_at_u8(in s, 0);
+    if first >= ASCII_ZERO && first <= ASCII_NINE {
+        r#out.push(ASCII_UNDERSCORE);
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let b = byte_at_u8(in s, i);
+        if b < UTF8_CONT_MIN || b >= UTF8_LEAD_MIN {
+            if is_c_ident_byte(b) {
+                r#out.push(b);
+            } else {
+                r#out.push(ASCII_UNDERSCORE);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    r#out
+}
+
+pub fn func_info_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let n = words.len();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let w = match words.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        r#out.push(wrapping_u8(w));
+        r#out.push(wrapping_u8(w >> SHIFT_8));
+        r#out.push(wrapping_u8(w >> SHIFT_16));
+        r#out.push(wrapping_u8(w >> SHIFT_24));
+        i = wrapping_add(i, 1);
+    }
+    r#out
 }

@@ -295,15 +295,13 @@ impl Checkpoint {
         ))
     }
     pub fn root_version(&self) -> Result<u64, TufError> {
-        Ok(parse_root(
+        Ok(parse_root_document(
             self.state
                 .roots
                 .last()
                 .ok_or_else(|| TufError("empty root chain".into()))?,
         )?
-        .signed
-        .version
-        .get())
+        .version)
     }
 }
 
@@ -1357,10 +1355,8 @@ async fn verify_target_inner(
         &limits,
     )?;
     let current = roots.last().expect("root chain is nonempty");
-    if parse_root(current)?
-        .signed
+    if parse_root_document(current)?
         .version
-        .get()
         .checked_add(limits.root_updates as u64)
         .is_none()
     {
@@ -1448,7 +1444,7 @@ async fn verify_target_inner(
             }
         }
     }
-    let start_root = parse_root(current)?.signed.version.get();
+    let start_root = parse_root_document(current)?.version;
     let final_root = repo.root().signed.version.get();
     for version in start_root + 1..=final_root {
         let bytes = fs::read(metadata.join(format!("{version}.root.json")))?;
@@ -1692,10 +1688,8 @@ fn reserve_checkpoint_budget(
     limits: &Limits,
 ) -> Result<(), TufError> {
     let mut upper = previous.clone();
-    let current_root = parse_root(upper.roots.last().expect("validated root chain"))?
-        .signed
-        .version
-        .get();
+    let current_root =
+        parse_root_document(upper.roots.last().expect("validated root chain"))?.version;
     for entry in fs::read_dir(metadata)? {
         let path = entry?.path();
         if let Some(version) = path
@@ -1976,25 +1970,14 @@ fn validate_root_chain(
     if roots.is_empty() || roots.len() > limits.root_updates || roots[0] != bootstrap {
         return fail("invalid checkpoint root chain");
     }
-    let mut old = bounded_root(bootstrap, limits)?;
-    old.signed
-        .verify_role(&old)
-        .map_err(|e| TufError(e.to_string()))?;
+    bound_json_bytes(bootstrap, limits, "invalid root JSON")?;
+    let mut old = verify_trusted_root(bootstrap)?;
     for bytes in &roots[1..] {
         if bytes.len() as u64 > limits.metadata_file_bytes {
             return fail("checkpoint root exceeds limit");
         }
-        let new = bounded_root(bytes, limits)?;
-        if old.signed.version.get().checked_add(1) != Some(new.signed.version.get()) {
-            return fail("nonconsecutive checkpoint roots");
-        }
-        old.signed
-            .verify_role(&new)
-            .map_err(|e| TufError(format!("root chain old threshold: {e}")))?;
-        new.signed
-            .verify_role(&new)
-            .map_err(|e| TufError(format!("root chain new threshold: {e}")))?;
-        old = new;
+        bound_json_bytes(bytes, limits, "invalid root JSON")?;
+        old = verify_root_update(&old, bytes)?;
     }
     Ok(())
 }
@@ -2010,28 +1993,90 @@ fn directory_url(path: &Path) -> Result<Url, TufError> {
     Ok(url)
 }
 
+const EXPIRY_OK: u64 = 0;
+const EXPIRY_LIMIT: u64 = 1;
+const EXPIRY_DEPTH_SHIFT: u32 = 1;
+const STACK_EXPIRY_NODES: usize = 16;
+
+enum ExpiryWords {
+    Stack {
+        buf: [u64; STACK_EXPIRY_NODES],
+        len: usize,
+    },
+    Heap(Vec<u64>),
+}
+
+impl ExpiryWords {
+    #[inline]
+    fn new() -> Self {
+        Self::Stack {
+            buf: [0; STACK_EXPIRY_NODES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, word: u64) {
+        match self {
+            Self::Stack { buf, len } => {
+                if *len < STACK_EXPIRY_NODES {
+                    buf[*len] = word;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(STACK_EXPIRY_NODES * 2);
+                    vec.extend_from_slice(&buf[..]);
+                    vec.push(word);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(word),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+fn pack_targets_expiry(
+    targets: &Targets,
+    now: jiff::Timestamp,
+    depth: usize,
+    words: &mut ExpiryWords,
+) {
+    let packed = ((depth as u64) << EXPIRY_DEPTH_SHIFT) | u64::from(now >= targets.expires);
+    words.push(packed);
+    if let Some(delegations) = &targets.delegations {
+        for role in &delegations.roles {
+            if let Some(child) = &role.targets {
+                pack_targets_expiry(&child.signed, now, depth + 1, words);
+            }
+        }
+    }
+}
+
 fn check_targets_expiry(
     targets: &Targets,
     now: jiff::Timestamp,
     depth: usize,
-    count: &mut usize,
+    _count: &mut usize,
     limits: &Limits,
 ) -> Result<(), TufError> {
-    *count += 1;
-    if depth > limits.directory_depth || *count > limits.roles {
-        return fail("delegation traversal limit exceeded");
+    let mut words = ExpiryWords::new();
+    pack_targets_expiry(targets, now, depth, &mut words);
+    match binding::tuf_check_targets_expiry(
+        words.as_slice(),
+        limits.directory_depth as u64,
+        limits.roles as u64,
+    ) {
+        EXPIRY_OK => Ok(()),
+        EXPIRY_LIMIT => fail("delegation traversal limit exceeded"),
+        _ => fail("targets or delegation expired during verification"),
     }
-    if now >= targets.expires {
-        return fail("targets or delegation expired during verification");
-    }
-    if let Some(delegations) = &targets.delegations {
-        for role in &delegations.roles {
-            if let Some(child) = &role.targets {
-                check_targets_expiry(&child.signed, now, depth + 1, count, limits)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn snapshot_tree(
@@ -2322,5 +2367,138 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    fn check_targets_expiry_reference(
+        targets: &Targets,
+        now: jiff::Timestamp,
+        depth: usize,
+        count: &mut usize,
+        limits: &Limits,
+    ) -> Result<(), TufError> {
+        *count += 1;
+        if depth > limits.directory_depth || *count > limits.roles {
+            return fail("delegation traversal limit exceeded");
+        }
+        if now >= targets.expires {
+            return fail("targets or delegation expired during verification");
+        }
+        if let Some(delegations) = &targets.delegations {
+            for role in &delegations.roles {
+                if let Some(child) = &role.targets {
+                    check_targets_expiry_reference(&child.signed, now, depth + 1, count, limits)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn next_u64(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *seed
+    }
+
+    fn build_targets_tree(
+        seed: &mut u64,
+        depth: usize,
+        max_depth: usize,
+        now: jiff::Timestamp,
+    ) -> Targets {
+        let expired = next_u64(seed).is_multiple_of(7);
+        let exp = if expired {
+            now - jiff::SignedDuration::from_secs(1)
+        } else {
+            now + jiff::SignedDuration::from_secs(60)
+        };
+        let mut targets = Targets::new("1.0.0".into(), NonZeroU64::new(1).unwrap(), exp);
+        if depth < max_depth {
+            let n_roles = (next_u64(seed) % 3) as usize;
+            for i in 0..n_roles {
+                let mut role: DelegatedRole = serde_json::from_value(serde_json::json!({
+                    "name": format!("role-{depth}-{i}"),
+                    "keyids": [],
+                    "threshold": 1,
+                    "paths": ["*"],
+                    "terminating": true
+                }))
+                .unwrap();
+                if !next_u64(seed).is_multiple_of(4) {
+                    role.targets = Some(Signed {
+                        signed: build_targets_tree(seed, depth + 1, max_depth, now),
+                        signatures: vec![],
+                    });
+                }
+                targets.delegations.as_mut().unwrap().roles.push(role);
+            }
+        }
+        targets
+    }
+
+    #[test]
+    fn targets_expiry_matches_rust_reference() {
+        let now: jiff::Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
+        let mut seed = 0x70f_e491_u64;
+        for case in 0..100 {
+            let max_depth = (case % 4) + 1;
+            let tree = build_targets_tree(&mut seed, 0, max_depth, now);
+            let limits = Limits {
+                directory_depth: (case % 3) + 1,
+                roles: (case % 5) + 1,
+                ..Limits::default()
+            };
+            let got =
+                check_targets_expiry(&tree, now, 0, &mut 0, &limits).map_err(|e| e.to_string());
+            let want = check_targets_expiry_reference(&tree, now, 0, &mut 0, &limits)
+                .map_err(|e| e.to_string());
+            assert_eq!(got, want, "case {case}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_targets_expiry() {
+        const ITERS: usize = 500;
+        const EPOCHS: usize = 15;
+        let now: jiff::Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let tree = build_targets_tree(&mut seed, 0, 3, now);
+        let limits = Limits::default();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(check_targets_expiry(
+                std::hint::black_box(&tree),
+                now,
+                0,
+                &mut 0,
+                &limits,
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(check_targets_expiry_reference(
+                std::hint::black_box(&tree),
+                now,
+                0,
+                &mut 0,
+                &limits,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::check_targets_expiry port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }

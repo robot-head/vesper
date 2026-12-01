@@ -158,6 +158,8 @@ const SITE_ELEMENT_BIND: u64 = 8;
 pub const SITE_TILED: u64 = 9;
 const SITE_VECTOR: u64 = 10;
 const SITE_VECTOR_IO: u64 = 11;
+// A call of the generated `Pinned::address` (no words).
+const SITE_FOREIGN_MEMORY: u64 = 12;
 // The words of a vector operation site after its kind: seven fixed words,
 // then the literal lane indices (their count is the seventh).
 const VECTOR_SITE_FIXED_WORDS: u64 = 7;
@@ -5100,6 +5102,10 @@ fn step(inout machine: M) {
         }
         suspend(inout machine, inst.dest, inst.ty);
         let callee_index = u64_at(in machine.aux, inst_id);
+        if site(in machine, inst_id, SITE_FOREIGN_MEMORY) != NONE64 {
+            fail(inout machine, "foreign memory is unsupported in the evaluator");
+            return;
+        }
         let stub_site = site(in machine, inst_id, SITE_STUB_CALL);
         if stub_site != NONE64 {
             stub_call(inout machine, stub_site);
@@ -5383,6 +5389,45 @@ pub fn drive_unsigned(inout machine: M, in inputs: Slice[u64]) -> Option[u64] {
         Option::None
     } else {
         Option::Some(machine.ret_value.payload)
+    }
+}
+
+// Return the entry's actual result and the local block that returned it.
+// Calls run through the ordinary frames and consume the same fuel as drive().
+pub fn drive_boolean(inout machine: M, in inputs: Slice[u64]) -> Option[(bool, u64)] {
+    if machine.declined || machine.failed {
+        return Option::None;
+    }
+    let f = func(in machine, machine.entry);
+    if f.param_count != inputs.len() {
+        return Option::None;
+    }
+    clear_entry_arguments(inout machine);
+    for i in 0..inputs.len() {
+        let p = param(in machine, add(f.param_start, i));
+        let ty = machine.ctx.types.node(p.ty);
+        let value = inputs.try_get(i)?;
+        if ty.kind != TyKind::Named
+            || ty.name != machine.ctx.world.k.bool_
+            || ty.n != 0
+            || p.pass != widen_u64(TyPass::In)
+            || value > 1
+        {
+            return Option::None;
+        }
+        machine.arg_vals.push(bool_val(value != 0));
+    }
+    drive_entry(inout machine);
+    let block = wrapping_sub(machine.frame.block, f.first_block);
+    if machine.failed
+        || machine.declined
+        || machine.ret_value.tag != T_BOOL
+        || machine.frame.func_index != machine.entry
+        || block >= machine.program.function(machine.entry).bc
+    {
+        Option::None
+    } else {
+        Option::Some((machine.ret_value.payload != 0, block))
     }
 }
 

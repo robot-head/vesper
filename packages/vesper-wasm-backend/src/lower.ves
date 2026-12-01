@@ -13,7 +13,10 @@ use self::enc::{Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, f
 use self::cfg::{Cfg, cfg_of, topological};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
 use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
-use self::err::{WErr, E_REGION_BOX_SCALAR, E_UNRESOLVED_EXTERNAL_CALL, werr, werr_syms};
+use self::err::{
+    WErr, E_EQUALITY_GENERIC_OP, E_INDEX_NON_TUPLE, E_PRIMITIVE_GENERIC_OP, E_REGION_BOX_SCALAR,
+    E_TRY_NON_RESULT, E_UNKNOWN_IR_OPERATION, E_UNRESOLVED_EXTERNAL_CALL, werr, werr_syms
+};
 use self::region_ops::{REGION_STATE_BYTES};
 use self::ir::{FnInfo, pattern_end};
 use self::module::{Builder, builder_new, wide_heap};
@@ -21,7 +24,7 @@ use self::atomics::{atomic_op};
 use self::fmod::{fmod_code};
 use self::floats::{f32_eq_code};
 use self::host::{
-    Host, declare_effects, host_new, host_fn, op_index, returns_handle, takes_handle, takes_meta
+    Host, declare_effects, host_new, host_fn, meta_param, op_index, returns_handle, takes_handle
 };
 use self::plan::{
     Cx, Handler, Inst, Plan, Shape, TVars, alias_of, captures, closure_operands, cmp_syms,
@@ -375,6 +378,8 @@ pub copy struct Cell {
     path: u64,
     // Wasm local holding the evaluated array index, or NONE32.
     index_local: u32,
+    // Encoded sequence element `(addr | (stride << 32)) + 1` from `elems`, or 0.
+    elem_entry: u64,
     // Wasm local holding the place's value when the call started. A call
     // that leaves the cell as it found it (a `push` that fit the buffer)
     // needs no writeback: writing an unchanged value copies every record on
@@ -1306,7 +1311,13 @@ impl L {
         }
         let shape = self.ctx.shape(ty);
         if shape.kind == SH_OPAQUE || shape.kind == SH_FUNCTION {
-            Fail::raise(werr(K_UNSUPPORTED, U_GENERIC_OPERATION, 130));
+            Fail::raise(werr_syms(
+                K_UNSUPPORTED,
+                U_GENERIC_OPERATION,
+                E_EQUALITY_GENERIC_OP,
+                0,
+                ty
+            ));
         }
         if shape.kind == SH_STR {
             return self.str_eq();
@@ -2680,9 +2691,9 @@ impl L {
             Fail::raise(werr_syms(
                 K_UNSUPPORTED,
                 U_GENERIC_OPERATION,
-                182,
-                self.cur_fn.inst.base,
-                0
+                E_PRIMITIVE_GENERIC_OP,
+                inst.base,
+                ty
             ));
         }
         shape.scalar
@@ -3013,7 +3024,13 @@ impl L {
             let index_id = self.ctx.ir.word(inc(operands));
             let base_ty = self.vty(base_id);
             if self.ctx.types.kind(base_ty) != TyKind::Tuple {
-                Fail::raise(werr(K_UNSUPPORTED, U_INDEX, 196));
+                Fail::raise(werr_syms(
+                    K_UNSUPPORTED,
+                    U_INDEX,
+                    E_INDEX_NON_TUPLE,
+                    self.cur_fn.inst.base,
+                    base_ty
+                ));
             }
             let base_val = self.value(base_id);
             let index_val = self.value(index_id);
@@ -3055,7 +3072,13 @@ impl L {
             let result_ty = self.vty(vid);
             let node = self.ctx.types.node(result_ty);
             if !(node.kind == TyKind::Named && node.name == self.ctx.syms.result && node.n == 2) {
-                Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 197));
+                Fail::raise(werr_syms(
+                    K_UNSUPPORTED,
+                    U_OPERATION,
+                    E_TRY_NON_RESULT,
+                    self.cur_fn.inst.base,
+                    result_ty
+                ));
             }
             let err_ty = self.ctx.types.arg(result_ty, 1);
             let dest = self.dest(dest_val);
@@ -3129,7 +3152,13 @@ impl L {
             let block = self.callable(slot, true, true, in values);
             self.set_value(dest_val, block);
         } else {
-            Fail::raise(werr(K_UNSUPPORTED, U_OPERATION, 200));
+            Fail::raise(werr_syms(
+                K_UNSUPPORTED,
+                U_OPERATION,
+                E_UNKNOWN_IR_OPERATION,
+                self.cur_fn.inst.base,
+                0
+            ));
         }
     }
 
@@ -3632,6 +3661,25 @@ impl L {
         value: u64,
         inout cells: ChunkSeq[Cell]
     ) -> Option[u32] eff [Fail[WErr]] {
+        let elem_entry = if value < self.cur_fn.elems.len() {
+            u64_at(in self.cur_fn.elems, value)
+        } else {
+            0
+        };
+        if elem_entry != 0 {
+            let val = self.value(value);
+            let cell = self.cell_alloc();
+            self.store(cell, 0, val);
+            cells.push(Cell {
+                cell: cell,
+                root: NONE32,
+                path: 0,
+                index_local: NONE32,
+                elem_entry: elem_entry,
+                orig: val,
+            });
+            return Option::Some(cell);
+        }
         let info = self.cur_fn.info;
         let row = self.ctx.ir.place_definition(info, value);
         if row == 0 {
@@ -3657,7 +3705,14 @@ impl L {
         let val = self.value(value);
         let cell = self.cell_alloc();
         self.store(cell, 0, val);
-        cells.push(Cell { cell: cell, root: root, path: path, index_local: index, orig: val });
+        cells.push(Cell {
+            cell: cell,
+            root: root,
+            path: path,
+            index_local: index,
+            elem_entry: 0,
+            orig: val,
+        });
         Option::Some(cell)
     }
 
@@ -3739,7 +3794,14 @@ impl L {
             let cell = self.cell_alloc();
             self.store(cell, 0, val);
             r#out.push(cell);
-            cells.push(Cell { cell: cell, root: root_sym, path: path, index_local: NONE32, orig: val });
+            cells.push(Cell {
+                cell: cell,
+                root: root_sym,
+                path: path,
+                index_local: NONE32,
+                elem_entry: 0,
+                orig: val,
+            });
         }
         r#out
     }
@@ -3755,15 +3817,24 @@ impl L {
                     self.cur_fn.code.get(cell.orig);
                     self.cur_fn.code.op(OP_I64_NE);
                     self.cur_fn.code.open(OP_IF);
-                    let segs = self.path_names(cell.path);
-                    if cell.index_local == NONE32 {
-                        self.write_place(cell.root, in segs, val);
+                    if cell.elem_entry != 0 {
+                        let addr = wrapping_u32(wrapping_sub(cell.elem_entry, 1) & LOW32);
+                        let stride = wrapping_shr_u64(wrapping_sub(cell.elem_entry, 1), 32);
+                        let zero = self.local();
+                        self.cur_fn.code.i64_const(0);
+                        self.cur_fn.code.set(zero);
+                        self.elem_store(addr, zero, stride, val);
                     } else {
-                        let (base, ty) = self.read_place(cell.root, in segs);
-                        let slots = self.ctx.slots(ty);
-                        let copy = self.shallow_aggregate_copy(base, slots);
-                        self.elem_store(copy, cell.index_local, ABI_SLOT_BYTES, val);
-                        self.write_place(cell.root, in segs, copy);
+                        let segs = self.path_names(cell.path);
+                        if cell.index_local == NONE32 {
+                            self.write_place(cell.root, in segs, val);
+                        } else {
+                            let (base, ty) = self.read_place(cell.root, in segs);
+                            let slots = self.ctx.slots(ty);
+                            let copy = self.shallow_aggregate_copy(base, slots);
+                            self.elem_store(copy, cell.index_local, ABI_SLOT_BYTES, val);
+                            self.write_place(cell.root, in segs, copy);
+                        }
                     }
                     self.cur_fn.code.op(OP_END);
                 },
@@ -3933,8 +4004,8 @@ impl L {
         }
         let mut meta = NONE32;
         let mut fresh = NONE32;
-        if takes_meta(host_op) {
-            meta = u32_at(in vals, 2);
+        if let Option::Some(param) = meta_param(host_op) {
+            meta = u32_at(in vals, param);
             let old = self.local();
             self.load(meta, 0);
             self.cur_fn.code.set(old);
@@ -3945,7 +4016,7 @@ impl L {
                 self.cur_fn.code.set(scratch);
                 self.store(fresh, wrapping_mul(word_idx, 8), scratch);
             }
-            let ok = args.try_set(2, fresh);
+            let ok = args.try_set(param, fresh);
         }
         for i in 0..args.len() {
             self.cur_fn.code.get(u32_at(in args, i));
@@ -4055,7 +4126,14 @@ impl L {
             let cell = self.alloc_block(ABI_SLOT_BYTES);
             self.store(cell, 0, val);
             r#out.push(cell);
-            cells.push(Cell { cell: cell, root: root_sym, path: path, index_local: NONE32, orig: val });
+            cells.push(Cell {
+                cell: cell,
+                root: root_sym,
+                path: path,
+                index_local: NONE32,
+                elem_entry: 0,
+                orig: val,
+            });
         }
         r#out
     }

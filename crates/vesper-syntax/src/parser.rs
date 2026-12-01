@@ -208,8 +208,54 @@ struct TraceSite {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parse {
     pub module: Module,
+    pub constants: Vec<ConstantDecl>,
     pub green: GreenNode,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A source constant's name and visibility. The item index refers to its
+/// type and initializer in the current module's checked representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstantDecl {
+    pub name: String,
+    pub public: bool,
+    pub item: usize,
+}
+
+impl ConstantDecl {
+    pub fn adapter<'a>(&self, module: &'a Module) -> Option<&'a Function> {
+        let Item::Function(function) = module.items.get(self.item)? else {
+            return None;
+        };
+        Some(function)
+    }
+
+    /// Rebuild declaration metadata for the older parser wire format.
+    pub fn from_adapters(module: &Module) -> Vec<Self> {
+        let mut public_names = None;
+        module
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(item, node)| {
+                let Item::Function(function) = node else {
+                    return None;
+                };
+                let name = function.name.strip_prefix(CONST_PREFIX)?.to_owned();
+                let public = public_names.get_or_insert_with(|| {
+                    module
+                        .public_items
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                });
+                Some(Self {
+                    name,
+                    public: public.contains(&function.name),
+                    item,
+                })
+            })
+            .collect()
+    }
 }
 impl Parse {
     pub fn syntax(&self) -> SyntaxNode {
@@ -347,6 +393,15 @@ pub fn parse_for_compilation(source: &str, include_tests: bool) -> Parse {
     parse_module(source, include_tests, SyntaxMode::Compilation)
 }
 
+/// Parse a module for package resolution, which binds constant names in scope.
+pub fn parse_for_package(source: &str, include_tests: bool) -> Parse {
+    if !include_tests && let Some(table) = PARSE_TABLE.get() {
+        // The installed reader still supplies the legacy checked AST.
+        return (table.parse)(source);
+    }
+    parse_module(source, include_tests, SyntaxMode::Package)
+}
+
 /// Keep names and patterns for the package resolver to interpret using
 /// the definition scopes of expanded sugar.
 pub fn parse_expanded_package(source: &str, include_tests: bool) -> Parse {
@@ -368,6 +423,7 @@ fn parse_module(source: &str, include_tests: bool, syntax: SyntaxMode) -> Parse 
             builder.finish_node();
             Parse {
                 module: Module::default(),
+                constants: vec![],
                 green: builder.finish(),
                 diagnostics: vec![limit.diagnostic(retained)],
             }
@@ -477,6 +533,7 @@ fn parse_module_profile(
         builder.finish_node();
         return Ok(Parse {
             module: Module::default(),
+            constants: vec![],
             green: builder.finish(),
             diagnostics,
         });
@@ -487,9 +544,10 @@ fn parse_module_profile(
     } else {
         Vec::new()
     };
+    let defer_constants = matches!(syntax, SyntaxMode::Package | SyntaxMode::ExpandedPackage);
     let mut p = Parser {
         surface,
-        defer_constants: syntax == SyntaxMode::ExpandedPackage,
+        defer_constants,
         template_scopes,
         group_ends,
         before_handler_in: false,
@@ -510,6 +568,7 @@ fn parse_module_profile(
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
+        new_constants: vec![],
         pending_bounds: vec![],
         limits,
         depth: 0,
@@ -525,6 +584,7 @@ fn parse_module_profile(
     };
     p.builder.start_node(MODULE);
     let mut module = Module::default();
+    let mut constants = vec![];
     while !p.at(K::Eof) {
         if include_tests && p.at_test_block() {
             p.builder.start_node(ITEM);
@@ -534,12 +594,12 @@ fn parse_module_profile(
                 if p.at_test_block() {
                     p.error("test blocks must be at module scope");
                 }
-                p.push_item(&mut module.items);
+                p.push_item(&mut module.items, &mut constants);
             }
             p.expect(K::RBrace);
             p.builder.finish_node();
         } else {
-            p.push_item(&mut module.items);
+            p.push_item(&mut module.items, &mut constants);
         }
     }
     p.trivia();
@@ -552,9 +612,10 @@ fn parse_module_profile(
     module.symbolic_array_lengths = p.symbolic_array_lengths;
     if p.halted {
         module = Module::default();
+        constants.clear();
     }
     if !surface {
-        if syntax != SyntaxMode::ExpandedPackage {
+        if !defer_constants {
             lower_const_uses(&mut module);
         }
         if !p.halted
@@ -583,6 +644,7 @@ fn parse_module_profile(
     }
     Ok(Parse {
         module,
+        constants,
         green,
         diagnostics: p.diagnostics,
     })
@@ -598,6 +660,7 @@ enum BracketType {
 enum SyntaxMode {
     Lossless,
     Compilation,
+    Package,
     ExpandedPackage,
 }
 
@@ -605,7 +668,10 @@ struct SyntaxBuilder(Option<GreenNodeBuilder<'static>>);
 
 impl SyntaxBuilder {
     fn new(mode: SyntaxMode) -> Self {
-        Self((mode != SyntaxMode::Compilation).then(GreenNodeBuilder::new))
+        Self(
+            matches!(mode, SyntaxMode::Lossless | SyntaxMode::ExpandedPackage)
+                .then(GreenNodeBuilder::new),
+        )
     }
 
     fn start_node(&mut self, kind: SyntaxKind) {
@@ -671,6 +737,7 @@ struct Parser<'a> {
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
+    new_constants: Vec<(String, bool)>,
     /// Trait bounds read by the latest `generics` call (`[T: Trait]`).
     pending_bounds: Vec<TraitBoundSyntax>,
     limits: ParseLimits,
@@ -1344,13 +1411,21 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn push_item(&mut self, items: &mut Vec<Item>) {
+    fn push_item(&mut self, items: &mut Vec<Item>, constants: &mut Vec<ConstantDecl>) {
         let before = self.pos;
+        let first = items.len();
         self.builder.start_node(ITEM);
         if let Some(item) = self.item() {
             items.push(item);
         }
         items.append(&mut self.extra_items);
+        constants.extend(self.new_constants.drain(..).enumerate().map(
+            |(offset, (name, public))| ConstantDecl {
+                name,
+                public,
+                item: first + offset,
+            },
+        ));
         self.builder.finish_node();
         if self.pos == before {
             self.error("expected a declaration");
@@ -1514,7 +1589,10 @@ impl<'a> Parser<'a> {
             self.error("@cli must precede a non-generic struct");
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
-            return Some((Item::Function(Box::new(self.const_item(start))), public));
+            return Some((
+                Item::Function(Box::new(self.const_item(start, public))),
+                public,
+            ));
         }
         if self.at_word(0, "type") {
             let alias = self.type_alias(start);
@@ -1632,7 +1710,7 @@ impl<'a> Parser<'a> {
                     if bracket {
                         self.error("a value enum takes no type parameters");
                     }
-                    let mut members = self.value_enum(&name);
+                    let mut members = self.value_enum(&name, public);
                     if members.is_empty() {
                         return None;
                     }
@@ -1942,7 +2020,7 @@ impl<'a> Parser<'a> {
     /// [`CONST_PREFIX`]`Name::A` and read as `Name::A`. A member without a
     /// value is the previous member's plus one (the first is 0), folded to a
     /// literal when the previous value is one.
-    fn value_enum(&mut self, name: &str) -> Vec<Item> {
+    fn value_enum(&mut self, name: &str, public: bool) -> Vec<Item> {
         // `enum Name: _ { .. }`: untyped members, integer literals that
         // take their type from each use.
         let repr = if self.at_word(0, "_") {
@@ -2005,8 +2083,11 @@ impl<'a> Parser<'a> {
             }
             previous = Some((member.clone(), n));
             let span = start..self.end();
+            let source_name = format!("{name}::{member}");
+            let adapter_name = format!("{CONST_PREFIX}{source_name}");
+            self.new_constants.push((source_name, public));
             members.push(Item::Function(Box::new(Function {
-                name: format!("{CONST_PREFIX}{name}::{member}"),
+                name: adapter_name,
                 fip: false,
                 generics: vec![],
                 params: vec![],
@@ -2031,7 +2112,7 @@ impl<'a> Parser<'a> {
     /// `const NAME: T = expr;` (§2.2 `ConstDecl`): the parameterless
     /// function [`CONST_PREFIX`]`NAME`, whose every use the checker reads
     /// as a call (`vesper::arrays`).
-    fn const_item(&mut self, start: usize) -> Function {
+    fn const_item(&mut self, start: usize, public: bool) -> Function {
         self.bump_token();
         let name = self.upper();
         self.expect(K::Colon);
@@ -2040,8 +2121,10 @@ impl<'a> Parser<'a> {
         let value = self.expr();
         self.expect(K::Semi);
         let span = start..self.end();
+        let adapter_name = format!("{CONST_PREFIX}{name}");
+        self.new_constants.push((name, public));
         Function {
-            name: format!("{CONST_PREFIX}{name}"),
+            name: adapter_name,
             fip: false,
             generics: vec![],
             params: vec![],
@@ -5129,16 +5212,42 @@ fn fold_untyped_integer(e: &Expr, name_value: &impl Fn(&str, &Span) -> Option<u6
     }
 }
 
+#[derive(Clone)]
+struct TypedConstantLiteral {
+    literal: Literal,
+    integer_kind: Option<vesper_core::numeric::IntegerKind>,
+    untyped: bool,
+}
+
+impl TypedConstantLiteral {
+    fn new(literal: Literal, ty: &Type) -> Self {
+        Self {
+            literal,
+            integer_kind: vesper_core::numeric::IntegerKind::from_type(ty),
+            untyped: *ty == Type::Infer,
+        }
+    }
+}
+
+type ConstantLookup<'a> = dyn Fn(&str, &Span) -> Option<TypedConstantLiteral> + 'a;
+
 fn fold_typed_integer(
     expr: &Expr,
     kind: vesper_core::numeric::IntegerKind,
-    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<i128> {
     use vesper_core::numeric::{Conversion, conversion, is_shift, wrapping_shift};
 
-    let reference = |name: &str| match lookup(name, &expr.span)? {
-        Literal::Int(value) => kind.fits(value).then_some(value),
-        _ => None,
+    let reference = |name: &str| {
+        let entry = lookup(name, &expr.span)?;
+        match entry.literal {
+            Literal::Int(value)
+                if (entry.untyped || entry.integer_kind == Some(kind)) && kind.fits(value) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
     };
     let fold = |operand: &Expr| fold_typed_integer(operand, kind, lookup);
     match &expr.kind {
@@ -5195,26 +5304,19 @@ fn fold_typed_integer(
 
 // Shift counts receive no contextual kind from their left operand. Unsuffixed
 // literal counts use u32, while an arithmetic expression computes at its own
-// inferred width. Known references come from the enclosing constant's scope.
+// inferred width. References supply their declared kind.
 fn fold_integer_shift_amount(
     expr: &Expr,
     enclosing: vesper_core::numeric::IntegerKind,
-    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<i128> {
     use vesper_core::numeric::IntegerKind;
 
     if let Some(n) = plain_integer_literal(expr) {
         return IntegerKind::U32.fits(n).then_some(n);
     }
-    let kind = inferred_constant_integer_kind(expr, enclosing)?;
-    let reference = |name: &str, span: &Span| {
-        if kind == enclosing {
-            lookup(name, span)
-        } else {
-            None
-        }
-    };
-    fold_typed_integer(expr, kind, &reference)
+    let kind = inferred_constant_integer_kind(expr, enclosing, lookup)?;
+    fold_typed_integer(expr, kind, lookup)
 }
 
 fn plain_integer_literal(expr: &Expr) -> Option<i128> {
@@ -5230,17 +5332,34 @@ fn plain_integer_literal(expr: &Expr) -> Option<i128> {
 fn inferred_constant_integer_kind(
     expr: &Expr,
     enclosing: vesper_core::numeric::IntegerKind,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<vesper_core::numeric::IntegerKind> {
     use vesper_core::numeric::{Conversion, IntegerKind, conversion, is_shift, wrapping_shift};
 
     match &expr.kind {
         ExprKind::Literal(Literal::Int(n)) => Some(IntegerKind::default_for(*n)),
-        ExprKind::Name(_) | ExprKind::Call { .. } => Some(enclosing),
+        ExprKind::Name(name) => {
+            let entry = lookup(name, &expr.span)?;
+            entry.integer_kind.or(entry.untyped.then_some(enclosing))
+        }
+        ExprKind::Call {
+            callee,
+            types,
+            args,
+        } if types.is_empty()
+            && args.is_empty()
+            && callee.span.is_empty()
+            && let ExprKind::Name(name) = &callee.kind
+            && name.starts_with(CONST_PREFIX) =>
+        {
+            let entry = lookup(name, &expr.span)?;
+            entry.integer_kind.or(entry.untyped.then_some(enclosing))
+        }
         ExprKind::Block { statements, tail } if statements.is_empty() => {
-            inferred_constant_integer_kind(tail.as_deref()?, enclosing)
+            inferred_constant_integer_kind(tail.as_deref()?, enclosing, lookup)
         }
         ExprKind::Unary(op, operand) if matches!(op.as_str(), "-" | "~") => {
-            inferred_constant_integer_kind(operand, enclosing)
+            inferred_constant_integer_kind(operand, enclosing, lookup)
         }
         ExprKind::Unary(op, _) => match conversion(op)? {
             (Conversion::Widen, kind) => Some(kind),
@@ -5252,9 +5371,9 @@ fn inferred_constant_integer_kind(
                 && plain_integer_literal(left).is_some()
                 && plain_integer_literal(right).is_none()
             {
-                inferred_constant_integer_kind(right, enclosing)
+                inferred_constant_integer_kind(right, enclosing, lookup)
             } else {
-                inferred_constant_integer_kind(left, enclosing)
+                inferred_constant_integer_kind(left, enclosing, lookup)
             }
         }
         _ => None,
@@ -5294,14 +5413,14 @@ pub fn const_literal(f: &Function) -> Option<Literal> {
 fn const_literal_with(
     declared_type: &Type,
     body: &Expr,
-    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<Literal> {
     if let ExprKind::Block { statements, tail } = &body.kind {
         let tail = tail.as_deref()?;
         if statements.is_empty() {
             return const_literal_with(declared_type, tail, lookup);
         }
-        let mut bindings = std::collections::BTreeMap::<&str, Literal>::new();
+        let mut bindings = std::collections::BTreeMap::<&str, TypedConstantLiteral>::new();
         for statement in statements {
             let Statement::Let {
                 pat:
@@ -5324,7 +5443,7 @@ fn const_literal_with(
                 bindings.get(name).cloned().or_else(|| lookup(name, span))
             };
             let literal = const_literal_with(ty, value, &scoped)?;
-            bindings.insert(name.as_str(), literal);
+            bindings.insert(name.as_str(), TypedConstantLiteral::new(literal, ty));
         }
         let scoped =
             |name: &str, span: &Span| bindings.get(name).cloned().or_else(|| lookup(name, span));
@@ -5339,9 +5458,12 @@ fn const_literal_with(
         return Some(Literal::Int(n));
     }
     if *declared_type == Type::Infer {
-        let lookup_int = |name: &str, span: &Span| match lookup(name, span)? {
-            Literal::Int(n) => u64::try_from(n).ok(),
-            _ => None,
+        let lookup_int = |name: &str, span: &Span| {
+            let entry = lookup(name, span)?;
+            match entry.literal {
+                Literal::Int(n) if entry.untyped => u64::try_from(n).ok(),
+                _ => None,
+            }
         };
         return fold_untyped_integer(body, &lookup_int).map(|n| Literal::Int(i128::from(n)));
     }
@@ -5354,11 +5476,11 @@ fn const_literal_with(
     }
 }
 
-fn constant_boolean(expr: &Expr, lookup: &dyn Fn(&str, &Span) -> Option<Literal>) -> Option<bool> {
+fn constant_boolean(expr: &Expr, lookup: &ConstantLookup<'_>) -> Option<bool> {
     match &expr.kind {
         ExprKind::Literal(Literal::Bool(value)) => Some(*value),
-        ExprKind::Name(name) => match lookup(name, &expr.span) {
-            Some(Literal::Bool(value)) => Some(value),
+        ExprKind::Name(name) => match lookup(name, &expr.span)?.literal {
+            Literal::Bool(value) => Some(value),
             _ => None,
         },
         ExprKind::Call {
@@ -5370,8 +5492,8 @@ fn constant_boolean(expr: &Expr, lookup: &dyn Fn(&str, &Span) -> Option<Literal>
             && callee.span.is_empty()
             && let ExprKind::Name(name) = &callee.kind =>
         {
-            match lookup(name, &expr.span) {
-                Some(Literal::Bool(value)) => Some(value),
+            match lookup(name, &expr.span)?.literal {
+                Literal::Bool(value) => Some(value),
                 _ => None,
             }
         }

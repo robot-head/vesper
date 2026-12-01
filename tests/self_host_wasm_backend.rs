@@ -906,6 +906,51 @@ fn checked_indexes_run_like_the_evaluator() {
 }
 
 #[test]
+fn mutable_seq_indexed_inout_runs_like_the_evaluator() {
+    port_runs_like_evaluator(&[
+        "
+        fn set(inout x: u64) { x = wrapping_add(x, 10); }
+        fn go() -> u64 eff [Fail[RuntimeError]] {
+            let mut s = ChunkSeq::new[u64]();
+            s.push(5);
+            s.push(20);
+            set(inout s[0]);
+            wrapping_add(s[0], s[1])
+        }
+        fn main() -> u64 {
+            handle Fail[RuntimeError] in { go() } with {
+                return v => v,
+                raise(_, _) => 0,
+            }
+        }
+        ",
+        "
+        fn bump(inout x: u8) { x = wrapping_add(x, 7u8); }
+        fn edit_slice(inout sl: Slice[u64]) eff [Fail[RuntimeError]] {
+            bump_word(inout sl[1]);
+        }
+        fn bump_word(inout x: u64) { x = wrapping_add(x, 3); }
+        fn go() -> u64 eff [Fail[RuntimeError]] {
+            let mut b = ChunkSeq::new[u8]();
+            b.push(10u8);
+            bump(inout b[0]);
+            let mut s = ChunkSeq::new[u64]();
+            s.push(1);
+            s.push(2);
+            edit_slice(inout s.as_slice_mut());
+            wrapping_add(widen_u64(b[0]), s[1])
+        }
+        fn main() -> u64 {
+            handle Fail[RuntimeError] in { go() } with {
+                return v => v,
+                raise(_, _) => 0,
+            }
+        }
+        ",
+    ]);
+}
+
+#[test]
 fn implicit_sequence_views_run_like_the_evaluator() {
     port_runs_like_evaluator(&["
         fn len[T: copy](in b: Slice[T]) -> u64 { b.len() }
@@ -998,4 +1043,53 @@ fn loops_run_like_the_evaluator() {
         }
     }
     eprintln!("{ran} loop compilations ran like the evaluator");
+}
+
+#[test]
+fn refusal_diagnostics_match_rust() {
+    let refusal_entry = package().entry("wasm_backend_refusal_text", true);
+    let cases = [
+        ("float32 export", "fn main(x: f32) -> f32 { x }"),
+        (
+            "unknown ir operation",
+            "fn main() -> u64 { if Isa::supported[Baseline128]() { let v: Vec[i64, 2] = Vec::splat(1); } 0 }",
+        ),
+        (
+            "equality generic op",
+            "fn id(x: i64) -> i64 { x } fn main() -> u64 { let a = id; let b = id; if a == b { 1 } else { 0 } }",
+        ),
+        (
+            "first class continuation",
+            "linear effect Ask { fn ask() -> i64; }
+             fn main() -> i64 {
+                 handle Ask in { Ask::ask() } with {
+                     return x => x,
+                     ask(k) => { let j = k; j(7) },
+                 }
+             }",
+        ),
+    ];
+    for (label, source) in cases {
+        let parsed = vesper::parser::parse(source);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{label}: {:?}",
+            parsed.diagnostics
+        );
+        let checked = vesper::check::check(&parsed.module);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "{label}: {:?}",
+            checked.diagnostics
+        );
+        for options in configs() {
+            let rust_err = wasm_backend::compile(&checked.world, "main", &options)
+                .expect_err(&format!("{label}: expected Rust refusal"));
+            let rust_text = rust_err.to_string();
+            let program = backend_program(&checked.world, &options).expect("program");
+            let input = wasm_input(&checked.world, &program, "main", &options).expect("input");
+            let vesper_text = refusal_entry.text(&input);
+            assert_eq!(vesper_text, rust_text, "{label}");
+        }
+    }
 }

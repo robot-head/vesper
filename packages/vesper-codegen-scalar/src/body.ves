@@ -51,12 +51,15 @@ use super::{
     kind_unsigned
 };
 use super::blocks::{layout};
+use super::fields::{NODE_STR};
 use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
-    DROP_SINK_PARAM, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
-    DROP_BIND_SCRUTINEE, DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, DROP_STRING,
+    DROP_SINK_PARAM, DROP_INST, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
+    DROP_BIND_SCRUTINEE, DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, DROP_OWNED_LOCAL,
+    DROP_OWNED_PARAM, DROP_STRING,
+    DROP_WRITE_COMPOUND, DROP_WRITE_OWNING, DROP_WRITE_UNRESOLVED,
     TEMP_NO_VALUE,
     TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE,
     SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT,
@@ -112,6 +115,15 @@ pub const RUNTIME_FREES: u64 = 4;
 pub const DROP_SLOT: u64 = 262144;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 pub const FIELDS_SLOT: u64 = 524288;
+// A string drop slot's storage (`seq::HEADER_BYTES`: length, capacity and
+// data words) and its drop tree: the one `NODE_STR` word.
+const STRING_HEADER_BYTES: u64 = 24;
+const STRING_SLOT_TREE_WORDS: u64 = 1;
+// Where a local's kind word carries its name's symbol (above the flags): the
+// emitter finds the local a preheader view names by it (`PREHEADER_NAMED`),
+// since the rewritten graph this plan lists its locals of has locals the
+// program's own graph lacks, and the index of the program's does not match.
+pub const LOCAL_NAME_SHIFT: u64 = 32;
 // The storage size of a struct slot that is a by-value parameter
 // (`SeqDrop::Owned`): none, as it is the parameter's own pointer.
 const OWNED_SLOT_SIZE: u64 = 0;
@@ -709,6 +721,9 @@ const MATCH_FIELDS: u64 = 16;
 // (`seq_fused_exhaustive`), and the match then has no trap.
 const MATCH_FUSED: u64 = 6;
 const MATCH_JUMP: u64 = 7;
+// An arm on a text literal (`pattern_condition`'s `Literal::String`): the
+// target, then the literal's byte count and packed words (`SEQ_LITERAL`).
+const MATCH_STR: u64 = 8;
 const FUSED_SOME: u64 = 0;
 const FUSED_NONE: u64 = 1;
 const FUSED_ANY: u64 = 2;
@@ -839,6 +854,10 @@ pub const FUSED_SPLIT_LOCAL: u64 = 18446744073709551614;
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 
+// The size word of an `inout` call whose small enum result is kept in
+// registers (`scalar_call_words`): no storage, the result words follow.
+const KEPT_RESULT: u64 = 18446744073709551614;
+
 // The terminator codes (`Term`) the plan writes.
 const TERM_RETURN: u64 = 0;
 const TERM_JUMP: u64 = 1;
@@ -851,6 +870,9 @@ const TERM_RETURN_SRET: u64 = 32;
 const MAX_ENUM_WORDS: u64 = 4;
 // `return` of a small enum's words in registers (#2581).
 const TERM_RETURN_WORDS: u64 = 33;
+// `return` of a small enum kept in memory by a function that returns its
+// words in registers: the words read by the result's shape.
+const TERM_RETURN_MEMORY: u64 = 34;
 
 // `Codegen::data_into`'s word step, and its smallest storage.
 pub const WORD_BYTES: u64 = 8;
@@ -902,6 +924,11 @@ const KIND_I32: u32 = 8;
 
 fn kind_wide(k: u32) -> bool {
     k == KIND_WIDE_I128 || k == KIND_WIDE_U128
+}
+
+// `INST_WIDE_BINARY`'s `/` and `%`: they carry a divisor raise descriptor.
+fn wide_division(wb: u64) -> bool {
+    wb == WBIN_UDIV || wb == WBIN_SDIV || wb == WBIN_UREM || wb == WBIN_SREM
 }
 
 // The kinds below 64 bits that `coerce` reduces: u8, u16, u32, i8, i16,
@@ -2274,13 +2301,12 @@ impl Gen {
                 WBIN_SAT_MUL
             } else if (op == ops_s.slash || op == ops_s.percent)
                 && !overflow
-                && !self.ctx.world.is_partial(i.s0, i.s1)
-                && self.wide_divisions == 0
             {
-                // `Codegen::wide_divide`: a nonzero divisor and no
-                // `MIN / -1` to raise. The walk fuses a repeat of a
-                // division (`fuse_wide_divisions`), so a plan takes one.
-                self.wide_divisions = 1;
+                // `Codegen::wide_divide` after `check_divisor`: no
+                // `MIN / -1` to raise; a partial division tests its
+                // divisor first and raises `DivisionByZero`. The host
+                // fuses repeats (`fuse_wide_divisions`) from emitted division records.
+                self.wide_divisions = wrapping_add(self.wide_divisions, 1);
                 if op == ops_s.slash {
                     if unsigned { WBIN_UDIV } else { WBIN_SDIV }
                 } else if unsigned {
@@ -2311,6 +2337,17 @@ impl Gen {
             extra.push(k0);
             extra.push(k1);
             extra.push(rk);
+            if wide_division(wb) {
+                if self.ctx.world.is_partial(i.s0, i.s1) {
+                    let raised =
+                        self.body_raise(in h, ops_s.runtime_error, ops_s.division_by_zero, inout extra);
+                    if !raised {
+                        return false;
+                    }
+                } else {
+                    extra.push(NO_RAISE);
+                }
+            }
             return true;
         }
         if l0 == LANE_I64
@@ -2997,7 +3034,7 @@ impl Gen {
                 let fine = if self.layouts.aggregate(lf.layout) {
                     self.body_plain_product(lf.ty)
                 } else {
-                    self.body_register(lf.ty)
+                    self.body_register(lf.ty) || self.body_seq_type(lf.ty)
                 };
                 if !fine {
                     ok = false;
@@ -3203,7 +3240,15 @@ impl Gen {
             }
         } else {
             // `pattern_condition` of `()` is no product: left to the walk.
-            if !self.body_plain_product(t) || (tuple && (n == 0 || n > field_count)) {
+            // A destructuring bind loads each field as `bind_ir` does (an
+            // aggregate field is its address), so the fields' own shapes
+            // matter only to a condition, which compares them.
+            let shaped = if bind {
+                self.layouts.node(l).kind == L_PRODUCT
+            } else {
+                self.body_plain_product(t)
+            };
+            if !shaped || (tuple && (n == 0 || n > field_count)) {
                 self.layouts.reset(mark);
                 return NONE64;
             }
@@ -3354,22 +3399,27 @@ impl Gen {
             return false;
         }
         // A place that owns something frees what it replaces first
-        // (`drop_replaced`), which the plan does not emit; a whole drop
-        // slot is freed by the write itself (`seq_drop_overwrite`).
+        // (`drop_replaced`); a whole drop slot is freed by the write itself
+        // (`seq_drop_overwrite`).
         let whole_slot = fields.len() == 0 && self.body_drop_bit(u64_at(in parts, 0)) != 0;
         let owned_ty = default_type(inout self.ctx.types, field_ty);
         let mut drop_old = WRITE_KEEP_OLD;
         let mut drop_tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if !whole_slot && type_needs_drop(inout self.ctx, owned_ty) {
-            // A sequence field of an `inout` parameter always holds
-            // something to free (`replace_drops` counts a borrowed root as
-            // replaced), so the write frees its handle first. Other
-            // owners stay with the walk.
-            if self.body_free_replaced(in h, u64_at(in parts, 0), fields.len(), owned_ty) {
+            // The write frees the old value only where `replace_drops`
+            // says it holds one (a moved-out local's place holds none); an
+            // input without the facts cannot tell.
+            let known = self.enums.has_temporaries();
+            if known && !self.body_replaced(i) {
+                drop_old = WRITE_KEEP_OLD;
+            } else if self.body_free_replaced(in h, u64_at(in parts, 0), fields.len(), owned_ty, known) {
+                // A sequence field of an `inout` parameter always holds
+                // something to free (`replace_drops` counts a borrowed root
+                // as replaced), so the write frees its handle first.
                 drop_old = WRITE_FREE_OLD;
-            } else if self.body_inout_root(in h, u64_at(in parts, 0)) {
-                // An `inout` root holds the old value to free through the
-                // drop tree of its owning fields (`drop_in_place`).
+            } else if known || self.body_inout_root(in h, u64_at(in parts, 0)) {
+                // The place holds the old value to free through the drop
+                // tree of its owning fields (`drop_in_place`).
                 let mut tree_size: u64 = 0;
                 if !self.body_fields_tree(owned_ty, inout drop_tree, inout tree_size) {
                     return false;
@@ -3421,6 +3471,22 @@ impl Gen {
     // `owned_ty` that owns memory frees the old value with one handle free:
     // the root is an `inout` parameter and the field a `ChunkSeq` whose
     // elements own nothing.
+    // Whether write `i` of the function frees what it replaces
+    // (`EnumWords::replaced`, by the block and instruction defining its
+    // value).
+    fn body_replaced(in self, i: InstRow) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.program.inst(add(row.i0, ii)).dest == i.dest {
+                    return self.enums.replaced(self.fi, bi, ii);
+                }
+            }
+        }
+        false
+    }
+
     // Whether local `root` is an `inout` parameter, which a write always
     // replaces a held value through (`replace_drops`).
     fn body_inout_root(in self, in h: Header, root: u64) -> bool {
@@ -3432,11 +3498,20 @@ impl Gen {
         false
     }
 
-    fn body_free_replaced(inout self, in h: Header, root: u64, depth: u64, owned_ty: u32) -> bool {
+    fn body_free_replaced(
+        inout self,
+        in h: Header,
+        root: u64,
+        depth: u64,
+        owned_ty: u32,
+        known: bool
+    ) -> bool {
         if depth == 0 || !self.body_seq_type(owned_ty) {
             return false;
         }
-        if !self.body_inout_root(in h, root) {
+        // The `replace_drops` facts say the place holds a sequence to
+        // free whatever its root is; without them only an `inout` root does.
+        if !known && !self.body_inout_root(in h, root) {
             return false;
         }
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(owned_ty, 0));
@@ -4247,7 +4322,10 @@ impl Gen {
                 // Rust `bind_ir` (#2830).
                 let lkind = self.program.op(add(inc(i.a), PAT_LIT_KIND_OFFSET));
                 let vlane = self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, 0))));
-                if lkind == Lit::String || vlane == 0 || vlane > LANE_I128 {
+                let scrutinee = n32(u64_at(in h.vty, u64_at(in ops, 0)));
+                let sty = default_type(inout self.ctx.types, scrutinee);
+                let text = lkind == Lit::String && vlane == LANE_PRODUCT && self.is_text(sty);
+                if !text && (lkind == Lit::String || vlane == 0 || vlane > LANE_I128) {
                     return false;
                 }
                 extra.push(NO_LOCAL);
@@ -4460,16 +4538,18 @@ impl Gen {
                         // a scalar result).
                         let fails = kind == INST_FAIL_CALL;
                         let product = self.body_lane(i.ty) == LANE_PRODUCT;
-                        if kind == INST_WORDS_CALL {
-                            return false;
-                        }
+                        // A kept enum result (`scalar_call_words`) is no stored
+                        // aggregate: its size word is KEPT_RESULT, the words follow.
+                        let kept_call = kind == INST_WORDS_CALL;
 
                         kind = INST_INOUT_CALL;
                         if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                             return false;
                         }
                         extra.push(
-                            if product {
+                            if kept_call {
+                                KEPT_RESULT
+                            } else if product {
                                 self.body_product_size(i.ty)
                             } else {
                                 0
@@ -4545,7 +4625,7 @@ impl Gen {
                     }
                     // The result's words (`Codegen::scalar_call_words`): each
                     // word value and the kind it is coerced to.
-                    if kind == INST_WORDS_CALL {
+                    if kind == INST_WORDS_CALL || (kind == INST_INOUT_CALL && kept != 0) {
                         extra.push(kept);
                         for k in 0..kept {
                             let word = self.body_word(in h, dest, k);
@@ -4564,7 +4644,11 @@ impl Gen {
         // A kept enum is only made by a call or an `Option` result of a
         // sequence operation (`body_option`) and returned: any other
         // instruction that names one is left to the walk.
-        if kept != 0 && kind != INST_WORDS_CALL && kind != INST_SEQ {
+        if kept != 0
+            && kind != INST_WORDS_CALL
+            && kind != INST_INOUT_CALL
+            && kind != INST_SEQ
+        {
             return false;
         }
         for k in 0..ops.len() {
@@ -6011,6 +6095,32 @@ impl Gen {
             // from memory, which the walk does.
             let returned = self.enums.returns(self.fi);
             let kept = self.body_words(in h, v);
+            if returned != 0 && kept == 0 && self.nested_depth == 0 {
+                // The value is in memory: `enum_words` reads its words by
+                // the result's shape (`exit_to`'s `INST_EXIT_MEMORY`).
+                let vt = n32(u64_at(in h.vty, v));
+                let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                // The `()` tail of an endless `loop` (no edge reaches the
+                // block) reads its words from the zero value, as the walk
+                // does there.
+                let vd = default_type(inout self.ctx.types, vt);
+                let vnode = self.ctx.types.node(vd);
+                let dead_unit = vnode.kind == TyKind::Tuple
+                    && vnode.n == 0
+                    && !self.body_block_reached(f, bi);
+                if self.body_default(vt, h.result) != 0
+                    || (self.body_lane(vt) != LANE_PRODUCT && !dead_unit)
+                    || !self.body_enum_shape(h.result, inout offsets)
+                    || inc(offsets.len()) != returned
+                {
+                    return false;
+                }
+                o.push(TERM_RETURN_MEMORY);
+                o.push(v);
+                o.push(returned);
+                o.extend(in offsets.as_slice());
+                return true;
+            }
             if returned != 0 || kept != 0 {
                 if kept != returned {
                     return false;
@@ -6119,6 +6229,8 @@ impl Gen {
             if vlane == 0 {
                 return false;
             }
+            let vdefault = default_type(inout self.ctx.types, vty);
+            let vtext = self.is_text(vdefault);
             let narms = self.program.op(inc(ta));
             let mut arms_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut p = add(ta, 2);
@@ -6172,6 +6284,12 @@ impl Gen {
                     } else if lkind == Lit::Float && vlane == LANE_F64 {
                         akind = MATCH_F64;
                         payload = lo;
+                    } else if lkind == Lit::String
+                        && vlane == LANE_PRODUCT
+                        && vtext
+                        && self.body_words(in h, v) == 0
+                    {
+                        akind = MATCH_STR;
                     } else {
                         return false;
                     }
@@ -6187,6 +6305,14 @@ impl Gen {
                         arms_words.push(hi);
                     }
                     arms_words.push(target);
+                    if akind == MATCH_STR {
+                        // The literal's count and words, without `SEQ_LITERAL`'s form.
+                        let mut lit: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                        self.body_literal(SEQ_LITERAL, n32(lo), inout lit);
+                        for k in 1..lit.len() {
+                            arms_words.push(u64_at(in lit, k));
+                        }
+                    }
                     continue;
                 } else {
                     return false;
@@ -6247,10 +6373,16 @@ impl Gen {
                 && !self.body_static_string_local(f, name)
             {
                 // A `String` the body owns is a drop slot of its own
-                // (`fip::seq_drop_plan`'s `SeqDrop::Str`), which stays with
-                // the walk. One moved out (returned, passed by value) is
-                // no slot: the plan refuses a string read by `sink`.
-                return self.drop_refused(DROP_STRING);
+                // (`fip::seq_drop_plan`'s `SeqDrop::Str`): its header's
+                // storage, freed as a one-string struct slot is. One moved
+                // out (returned, passed by value) is no slot: the plan
+                // refuses a string read by `sink`. A `sink` parameter stays
+                // with the walk.
+                if self.body_is_param(in h, name) {
+                    return self.drop_refused(DROP_STRING);
+                }
+                slots.push(name);
+                continue;
             }
             let mut param = false;
             for j in 0..h.params.len() {
@@ -6274,7 +6406,7 @@ impl Gen {
                     let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
                     let mut size: u64 = 0;
                     if !self.body_fields_tree(t, inout tree, inout size) {
-                        return self.drop_refused(DROP_OWNED_AGGREGATE);
+                        return self.drop_refused(DROP_OWNED_PARAM);
                     }
                     slots.push(name);
                     continue;
@@ -6289,7 +6421,7 @@ impl Gen {
                     let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
                     let mut size: u64 = 0;
                     if !self.body_fields_tree(t, inout tree, inout size) {
-                        return self.drop_refused(DROP_OWNED_AGGREGATE);
+                        return self.drop_refused(DROP_OWNED_LOCAL);
                     }
                     slots.push(name);
                 }
@@ -6351,24 +6483,30 @@ impl Gen {
                         // write does as a binding does); an owning field
                         // stays with the walk.
                         let place = n32(self.program.op(i.a));
-                        let mut plain = false;
                         if !self.body_has_dot(place) {
-                            plain = n32(self.program.op(inc(i.a))) == self.ops.assign;
+                            if n32(self.program.op(inc(i.a))) != self.ops.assign {
+                                return self.drop_refused(DROP_WRITE_COMPOUND);
+                            }
                         } else {
                             let written = self.body_value(
                                 in h,
                                 self.program.op(add(i.a, WRITE_VALUE))
                             );
-                            if written != NONE64 {
-                                let written_ty = default_type(
-                                    inout self.ctx.types,
-                                    n32(u64_at(in h.vty, written))
-                                );
-                                plain = !type_needs_drop(inout self.ctx, written_ty);
+                            if written == NONE64 {
+                                return self.drop_refused(DROP_WRITE_UNRESOLVED);
                             }
-                        }
-                        if !plain {
-                            return self.drop_refused(DROP_WRITE);
+                            let written_ty = default_type(
+                                inout self.ctx.types,
+                                n32(u64_at(in h.vty, written))
+                            );
+                            // The write arm frees what an owning field holds
+                            // where `replace_drops` says so; without those
+                            // facts it stays with the walk.
+                            if type_needs_drop(inout self.ctx, written_ty)
+                                && !self.enums.has_temporaries()
+                            {
+                                return self.drop_refused(DROP_WRITE_OWNING);
+                            }
                         }
                     }
                     // A struct slot's fields are read in place, one that
@@ -7963,7 +8101,14 @@ impl Gen {
                 0
             };
             let drop = self.body_drop_bit(name);
-            if drop != 0 && !seq && !self.body_string_type(t) {
+            if drop != 0 && self.body_string_type(t) {
+                // A string drop slot: storage for its 24-byte header and a
+                // drop tree of the one string (`NODE_STR`).
+                graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT);
+                graph_words.push(STRING_HEADER_BYTES);
+                graph_words.push(STRING_SLOT_TREE_WORDS);
+                graph_words.push(NODE_STR);
+            } else if drop != 0 && !seq {
                 // A struct drop slot (#2909): its storage's size and its
                 // drop tree.
                 let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -7974,12 +8119,14 @@ impl Gen {
                 if self.body_is_param(in h, name) {
                     size = OWNED_SLOT_SIZE;
                 }
-                graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT);
+                graph_words.push(
+                    self.body_kind(t) | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT)
+                );
                 graph_words.push(size);
                 graph_words.push(tree.len());
                 graph_words.extend(in tree.as_slice());
             } else {
-                graph_words.push(self.body_kind(t) | home | drop);
+                graph_words.push(self.body_kind(t) | home | drop | (name << LOCAL_NAME_SHIFT));
             }
             // A split local's words (`split_declare`), each a variable of
             // its lane.
