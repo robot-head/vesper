@@ -32,6 +32,7 @@
 //     sizes of a Rust `Value` and a Rust `Vec<Value>` (the row executor
 //     charges them exactly as the Rust executor did).
 
+use self::gc::collectable as gc_collectable_impl;
 use self::limits::{
     db_limits_validate as db_limits_validate_impl,
     pool_limits_validate as pool_limits_validate_impl,
@@ -49,29 +50,35 @@ use self::util::{ex, lim, raw};
 use self::ddl::{ddl_apply_q};
 use self::plan::{optimize_q, prepare_q};
 use self::entry::{execute_q, set_rows_q};
-use self::btree::descend_step as btree_descend_step_impl;
+use self::btree::{descend_step as btree_descend_step_impl, latch_key as btree_latch_key_impl};
 use self::internal::{
     build as internal_build_impl, check as internal_check_impl, insert as internal_insert_impl,
     remove as internal_remove_impl, route as internal_route_impl, set_key as internal_set_key_impl
 };
 use self::leaf::{
     build as leaf_build_impl, check as leaf_check_impl, compact as leaf_compact_impl,
-    garbage as leaf_garbage_impl, insert as leaf_insert_impl,
-    max_capacity as leaf_max_capacity_impl, read_entries as leaf_read_entries_impl,
-    remove as leaf_remove_impl, search as leaf_search_impl,
+    entry_bytes as leaf_entry_bytes_impl, garbage as leaf_garbage_impl, insert as leaf_insert_impl,
+    layout as leaf_layout_impl, max_capacity as leaf_max_capacity_impl,
+    read_entries as leaf_read_entries_impl, remove as leaf_remove_impl, search as leaf_search_impl,
     split_candidates as leaf_split_candidates_impl, write_entries as leaf_write_entries_impl
 };
 use self::vector::{vaggregate_rows_q, vexecute_q};
 use self::paths::{access_paths_q};
 use self::page::{
-    insert as page_insert_impl, slot_range as page_slot_range_impl, update as page_update_impl,
+    crc32c_bytes as page_crc32c_bytes_impl, diff_ranges as page_diff_ranges_impl,
+    free_bytes as page_free_bytes_impl, insert as page_insert_impl,
+    page_crc32c_table as page_crc32c_impl, slot_range as page_slot_range_impl,
+    structure_route as page_structure_route_impl, update as page_update_impl,
     used_bytes as page_used_bytes_impl, validate as page_validate_impl
 };
 use self::index::{compare as index_compare_impl, prefix as index_prefix_impl};
 use self::wal::{
+    check_append_group as sl_check_append_group_impl, check_reserve as wal_check_reserve_impl,
     decode as wal_decode_impl, decode_header as wal_decode_header_impl, encode as wal_encode_impl,
     encode_header as wal_encode_header_impl, frame_header as wal_frame_header_impl,
-    scan_frames as wal_scan_frames_impl, scan_store_log_frames as sl_read_frames_impl
+    prepare_append as wal_prepare_append_impl, scan_frames as wal_scan_frames_impl,
+    scan_store_log_frames as sl_read_frames_impl,
+    sl_header_slot_offset as sl_header_slot_offset_impl, sl_region_offset as sl_region_offset_impl
 };
 
 // One SQL token. kind: Word 1 (a, b = pool range of the lowercase word),
@@ -384,8 +391,16 @@ pub fn page_used_bytes(in b: Slice[u8]) -> u64 {
     page_used_bytes_impl(in b)
 }
 
+pub fn page_free_bytes(in b: Slice[u8]) -> u64 {
+    page_free_bytes_impl(in b)
+}
+
 pub fn page_slot_range(in b: Slice[u8], slot: u64, inout r#out: Slice[u64]) -> u64 {
     page_slot_range_impl(in b, slot, inout r#out)
+}
+
+pub fn page_diff_ranges(in before: Slice[u8], in after: Slice[u8]) -> ChunkSeq[u64] {
+    page_diff_ranges_impl(in before, in after)
 }
 
 pub fn db_limits_validate(
@@ -399,6 +414,14 @@ pub fn db_limits_validate(
 
 pub fn pool_limits_validate(frames: u64, pins: u64) -> bool {
     pool_limits_validate_impl(frames, pins)
+}
+
+pub fn gc_collectable(
+    in ts: Slice[u64],
+    in tomb: Slice[u64],
+    in snaps: Slice[u64]
+) -> ChunkSeq[u64] {
+    gc_collectable_impl(in ts, in tomb, in snaps)
 }
 
 pub fn store_limits_validate(
@@ -436,6 +459,37 @@ pub fn page_update(
     inout scratch: Slice[u8]
 ) -> u64 {
     page_update_impl(inout b, slot, in record, inout scratch)
+}
+
+pub fn wal_check_reserve(used: u64, reserved: u64, need: u64, reserve: u64, max_bytes: u64) -> u64 {
+    wal_check_reserve_impl(used, reserved, need, reserve, max_bytes)
+}
+
+pub fn wal_prepare_append(
+    seq: u64,
+    next_lsn: u64,
+    in payload: Slice[u8],
+    in table: Slice[u32],
+    inout hdr: Slice[u8]
+) -> u64 {
+    wal_prepare_append_impl(seq, next_lsn, in payload, in table, inout hdr)
+}
+
+pub fn sl_check_append_group(
+    in payload_lens: Slice[u64],
+    region_used: u64,
+    region_bytes: u64,
+    next_lsn: u64
+) -> u64 {
+    sl_check_append_group_impl(in payload_lens, region_used, region_bytes, next_lsn)
+}
+
+pub fn sl_region_offset(region: u64, region_bytes: u64) -> u64 {
+    sl_region_offset_impl(region, region_bytes)
+}
+
+pub fn sl_header_slot_offset(hseq: u64) -> u64 {
+    sl_header_slot_offset_impl(hseq)
 }
 
 pub fn wal_encode(
@@ -489,6 +543,10 @@ pub fn wal_scan_frames(
 // words and result codes are documented there.
 pub fn btree_descend_step(in b: Slice[u8], inout st: Slice[u64]) -> u64 {
     btree_descend_step_impl(in b, inout st)
+}
+
+pub fn btree_latch_key(in b: Slice[u8], inout r#out: Slice[u64]) {
+    btree_latch_key_impl(in b, inout r#out)
 }
 
 pub fn internal_route(in b: Slice[u8], rowid: u64, inv_ts: u64) -> u64 {
@@ -627,6 +685,26 @@ pub fn leaf_build(
 
 pub fn leaf_split_candidates(in sizes: Slice[u64], leaf_max: u64) -> ChunkSeq[u64] {
     leaf_split_candidates_impl(in sizes, leaf_max)
+}
+
+pub fn leaf_layout(in type_tags: Slice[u8], c: u64, inout dst: Slice[u64]) {
+    leaf_layout_impl(in type_tags, c, inout dst)
+}
+
+pub fn leaf_entry_bytes(in type_tags: Slice[u8], var_len: u64) -> u64 {
+    leaf_entry_bytes_impl(in type_tags, var_len)
+}
+
+pub fn page_crc32c(in b: Slice[u8], in table: Slice[u32]) -> u64 {
+    page_crc32c_impl(in b, in table)
+}
+
+pub fn page_crc32c_bytes(in b: Slice[u8], in table: Slice[u32]) -> u64 {
+    page_crc32c_bytes_impl(in b, in table)
+}
+
+pub fn page_structure_route(in b: Slice[u8], id: u64, inout dst: Slice[u64]) -> u64 {
+    page_structure_route_impl(in b, id, inout dst)
 }
 
 pub fn leaf_write_entries(

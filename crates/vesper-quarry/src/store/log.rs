@@ -41,6 +41,7 @@ pub const LOG_HEADER_BYTES: u64 = 128;
 const MAGIC: &[u8; 8] = b"QRYWAL02";
 const LOG_HDR_SLOT_LEN: usize = 64;
 /// Header slots; header sequences alternate between them.
+#[cfg(test)]
 const LOG_HDR_SLOTS: u64 = 2;
 const LOG_HDR_CRC_OFF: usize = 60;
 const LOG_HDR_FIELD_LEN: usize = 8;
@@ -390,7 +391,7 @@ pub(crate) struct StoreLog {
 }
 
 fn region_offset(region: u8, region_bytes: u64) -> u64 {
-    LOG_HEADER_BYTES + u64::from(region) * region_bytes
+    crate::port::binding::sl_region_offset(u64::from(region), region_bytes)
 }
 
 /// Reads the log. `Ok(None)`: no valid header (a new or destroyed log).
@@ -536,7 +537,7 @@ impl StoreLog {
         };
         dev.write_at(
             FileId::Wal,
-            (hseq % LOG_HDR_SLOTS) * LOG_HDR_SLOT_LEN as u64,
+            crate::port::binding::sl_header_slot_offset(hseq),
             &header.encode(),
         )?;
         dev.sync(FileId::Wal)?;
@@ -562,27 +563,33 @@ impl StoreLog {
     /// Buffers a group of records atomically (all or none fit the region)
     /// and returns the LSN of each.
     pub fn append_group(&mut self, records: &[StoreRecord]) -> StoreResult<Vec<u64>> {
+        const APPEND_OK: u64 = 0;
+        const APPEND_LIMIT: u64 = 1;
+        const APPEND_LOG_FULL: u64 = 2;
         let payloads: Vec<Vec<u8>> = records.iter().map(StoreRecord::encode).collect();
-        let bytes: u64 = payloads
-            .iter()
-            .map(|p| (FRAME_HEADER + p.len()) as u64)
-            .sum();
-        if payloads.iter().any(|p| p.len() > MAX_LOG_PAYLOAD) {
-            return Err(StoreError::new(
-                StoreErrorKind::Limit,
-                "log record too large",
-            ));
+        let lens: Vec<u64> = payloads.iter().map(|p| p.len() as u64).collect();
+        match crate::port::binding::sl_check_append_group(
+            &lens,
+            self.region_used(),
+            self.region_bytes,
+            self.next_lsn,
+        ) {
+            APPEND_OK => {}
+            APPEND_LIMIT => {
+                return Err(StoreError::new(
+                    StoreErrorKind::Limit,
+                    "log record too large",
+                ));
+            }
+            APPEND_LOG_FULL => {
+                return Err(StoreError::new(
+                    StoreErrorKind::LogFull,
+                    "commit group does not fit the log region",
+                ));
+            }
+            _ => return Err(overflow("LSN exhausted")),
         }
-        if self.region_used() + bytes > self.region_bytes {
-            return Err(StoreError::new(
-                StoreErrorKind::LogFull,
-                "commit group does not fit the log region",
-            ));
-        }
-        let last = self
-            .next_lsn
-            .checked_add(payloads.len() as u64)
-            .ok_or_else(|| overflow("LSN exhausted"))?;
+        let last = self.next_lsn + payloads.len() as u64;
         let mut lsns = Vec::with_capacity(payloads.len());
         for payload in payloads {
             let lsn = self.next_lsn;
@@ -1183,6 +1190,160 @@ mod header_differential {
         println!(
             "ABBA store_log_frame_header: median {:.3}x",
             ratios[ratios.len() / 2]
+        );
+    }
+
+    fn check_append_group_reference(
+        lens: &[u64],
+        region_used: u64,
+        region_bytes: u64,
+        next_lsn: u64,
+    ) -> StoreResult<()> {
+        let bytes: u64 = lens.iter().map(|&l| FRAME_HEADER as u64 + l).sum();
+        if lens.iter().any(|&l| l > MAX_LOG_PAYLOAD as u64) {
+            return Err(StoreError::new(
+                StoreErrorKind::Limit,
+                "log record too large",
+            ));
+        }
+        if region_used + bytes > region_bytes {
+            return Err(StoreError::new(
+                StoreErrorKind::LogFull,
+                "commit group does not fit the log region",
+            ));
+        }
+        next_lsn
+            .checked_add(lens.len() as u64)
+            .ok_or_else(|| overflow("LSN exhausted"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn vesper_append_group_check_matches_reference() {
+        let cases: &[(&[u64], u64, u64, u64)] = &[
+            (&[], 0, 1024, 1),
+            (&[16, 32, 64], 100, 1024, 5),
+            (&[MAX_LOG_PAYLOAD as u64], 0, 65536, 1),
+            (&[MAX_LOG_PAYLOAD as u64 + 1], 0, 65536, 1),
+            (&[100, 200], 900, 1024, 10),
+            (&[16, 16], 0, 65536, u64::MAX),
+        ];
+        for &(lens, used, cap, lsn) in cases {
+            let got = match crate::port::binding::sl_check_append_group(lens, used, cap, lsn) {
+                0 => Ok(()),
+                1 => Err(StoreErrorKind::Limit),
+                2 => Err(StoreErrorKind::LogFull),
+                _ => Err(StoreErrorKind::Overflow),
+            };
+            let want = check_append_group_reference(lens, used, cap, lsn).map_err(|e| e.kind);
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_append_group_check() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let lens = [64u64, 128, 256, 32];
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(crate::port::binding::sl_check_append_group(
+                black_box(&lens),
+                1024,
+                65536,
+                42,
+            ));
+        };
+        let rust = || {
+            let _ = black_box(check_append_group_reference(
+                black_box(&lens),
+                1024,
+                65536,
+                42,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store_log::append_group_check port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn region_offset_reference(region: u8, region_bytes: u64) -> u64 {
+        LOG_HEADER_BYTES + u64::from(region) * region_bytes
+    }
+
+    fn header_slot_offset_reference(hseq: u64) -> u64 {
+        (hseq % LOG_HDR_SLOTS) * LOG_HDR_SLOT_LEN as u64
+    }
+
+    #[test]
+    fn vesper_offsets_match_reference() {
+        for region in [0u8, 1] {
+            for rbytes in [0u64, 4096, 1 << 20] {
+                assert_eq!(
+                    region_offset(region, rbytes),
+                    region_offset_reference(region, rbytes)
+                );
+            }
+        }
+        for hseq in 0..8u64 {
+            assert_eq!(
+                crate::port::binding::sl_header_slot_offset(hseq),
+                header_slot_offset_reference(hseq)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_offsets() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let time = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = black_box(region_offset(black_box(1), black_box(1 << 20)));
+            let _ = black_box(crate::port::binding::sl_header_slot_offset(black_box(7)));
+        };
+        let rust = || {
+            let _ = black_box(region_offset_reference(black_box(1), black_box(1 << 20)));
+            let _ = black_box(header_slot_offset_reference(black_box(7)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store_log::offsets port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
         );
     }
 }

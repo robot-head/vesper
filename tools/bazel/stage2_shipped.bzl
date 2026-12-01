@@ -22,6 +22,15 @@ exe builder links @vesper/cli. Nothing builds it by default (`manual`).
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
+# The compiler-sized shipping runs in #2931 hit the local guard at up to
+# 14.4 GiB resident. Reserve 15 GiB for local scheduling, above the cloud
+# action budget so this action runs by itself there.
+STAGE2_SHIPPED_MEMORY_MB = 15360
+STAGE2_SHIPPED_CPUS = 1
+
+def _stage2_shipped_resources(_os_name, _input_count):
+    return {"memory": STAGE2_SHIPPED_MEMORY_MB, "cpu": STAGE2_SHIPPED_CPUS}
+
 def _stage2_shipped_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
     # Every declared package file, not only the sources Stage 2 reads: the
@@ -34,6 +43,7 @@ def _stage2_shipped_impl(ctx):
         "".join(["%s\t%s\n" % (f.path, f.short_path) for f in files]),
     )
     builder = ctx.file.exe_builder
+    archive = ctx.file.cranelift_archive
     args = ctx.actions.args()
     args.add("--stage2-exe")
     args.add(ctx.executable._wasmtime)
@@ -45,10 +55,14 @@ def _stage2_shipped_impl(ctx):
         executable = ctx.executable._port_tool,
         tools = [ctx.executable._wasmtime],
         arguments = [args],
-        inputs = files + [builder, manifest],
+        inputs = files + [archive, builder, manifest],
         outputs = [ctx.outputs.out],
+        # The host linker resolves the static name from the guest's link plan
+        # in this declared archive directory.
+        env = {"LIBRARY_PATH": archive.dirname},
         mnemonic = "Stage2Shipped",
         progress_message = "Building %s with the Stage 2 exe builder" % ctx.attr.package.label,
+        resource_set = _stage2_shipped_resources,
         use_default_shell_env = True,
     )
     return [DefaultInfo(files = depset([ctx.outputs.out]), executable = ctx.outputs.out)]
@@ -59,6 +73,12 @@ stage2_shipped = rule(
     attrs = {
         "out": attr.output(mandatory = True, doc = "The executable (`shipped-stage2/vesper`)."),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True, doc = "//packages/vesper-cli:package."),
+        "cranelift_archive": attr.label(
+            allow_single_file = [".a", ".lib"],
+            cfg = "exec",
+            mandatory = True,
+            doc = "Native Cranelift C-ABI static library for the host linker.",
+        ),
         "exe_builder": attr.label(
             allow_single_file = [".wasm"],
             mandatory = True,

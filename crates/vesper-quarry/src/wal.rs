@@ -19,9 +19,9 @@
 //! log ends at the first torn, mismatching or out-of-sequence frame.
 use crate::device::{Device, FileId};
 use crate::durable::{DbError, DbErrorKind};
-use crate::page::{CRC_TABLES, PAGE_SIZE};
 #[cfg(test)]
 use crate::page::{crc32c, crc32c_update};
+use crate::page::{CRC_TABLES, PAGE_SIZE};
 use std::mem::size_of;
 #[cfg(test)]
 use std::ops::Range;
@@ -236,18 +236,7 @@ impl LogRecord {
             DECODE_TOO_LONG => return Err(corrupt("log byte string too long")),
             _ => return Err(corrupt("truncated log record")),
         }
-        let [
-            tag,
-            txn,
-            prev,
-            page,
-            undo_next,
-            slot,
-            b1_off,
-            b1_len,
-            b2_off,
-            b2_len,
-        ] = meta;
+        let [tag, txn, prev, page, undo_next, slot, b1_off, b1_len, b2_off, b2_len] = meta;
         let b1 = payload[b1_off as usize..(b1_off + b1_len) as usize].to_vec();
         match tag {
             TAG_PAGE_IMAGE => Ok(Self::PageImage { page, bytes: b1 }),
@@ -471,6 +460,29 @@ impl Wal {
     /// Checks that `need` more bytes plus `reserve` future bytes fit, then
     /// holds `reserve` until `release`.
     pub fn reserve(&mut self, need: u64, reserve: u64) -> Result<(), DbError> {
+        const RESERVE_OK: u64 = 0;
+        const RESERVE_OVERFLOW: u64 = 1;
+        match crate::port::binding::wal_check_reserve(
+            self.used(),
+            self.reserved,
+            need,
+            reserve,
+            self.max_bytes,
+        ) {
+            RESERVE_OK => {
+                self.reserved += reserve;
+                Ok(())
+            }
+            RESERVE_OVERFLOW => Err(DbError::new(DbErrorKind::Overflow, "log size")),
+            _ => Err(DbError::new(
+                DbErrorKind::LogFull,
+                "write-ahead log limit reached; commit or abort and checkpoint",
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    fn reserve_reference(&mut self, need: u64, reserve: u64) -> Result<(), DbError> {
         let total = self
             .used()
             .checked_add(self.reserved)
@@ -491,6 +503,31 @@ impl Wal {
     }
     /// Buffers one record and returns its LSN. Space is checked by callers.
     pub fn append(&mut self, record: &LogRecord) -> Result<u64, DbError> {
+        const APPEND_OK: u64 = 0;
+        const APPEND_LIMIT: u64 = 1;
+        let payload = record.encode();
+        let lsn = self.next_lsn;
+        let mut header = [0u8; FRAME_HEADER];
+        match crate::port::binding::wal_prepare_append(
+            self.seq,
+            lsn,
+            &payload,
+            &CRC_TABLES,
+            &mut header,
+        ) {
+            APPEND_OK => {
+                self.buffer.extend_from_slice(&header);
+                self.buffer.extend_from_slice(&payload);
+                self.next_lsn = lsn + 1;
+                Ok(lsn)
+            }
+            APPEND_LIMIT => Err(DbError::new(DbErrorKind::Limit, "log record too large")),
+            _ => Err(DbError::new(DbErrorKind::Overflow, "LSN exhausted")),
+        }
+    }
+
+    #[cfg(test)]
+    fn append_reference(&mut self, record: &LogRecord) -> Result<u64, DbError> {
         let payload = record.encode();
         if payload.len() > MAX_PAYLOAD {
             return Err(DbError::new(DbErrorKind::Limit, "log record too large"));
@@ -833,6 +870,154 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "wal::header_codec port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_reserve_matches_reference() {
+        for (max_bytes, cases) in [
+            (
+                1000u64,
+                &[
+                    (0u64, 0u64),
+                    (100, 200),
+                    (500, 200),
+                    (1, 0),
+                    (u64::MAX, 0),
+                    (0, u64::MAX),
+                ][..],
+            ),
+            (
+                u64::MAX,
+                &[(100, 200), (u64::MAX - 200, 1), (0, u64::MAX)][..],
+            ),
+        ] {
+            let mut a = Wal::at(1, 1, 1, HEADER_BYTES, max_bytes);
+            let mut b = Wal::at(1, 1, 1, HEADER_BYTES, max_bytes);
+            for &(need, res) in cases {
+                assert_eq!(
+                    a.reserve(need, res).map_err(|e| e.kind),
+                    b.reserve_reference(need, res).map_err(|e| e.kind)
+                );
+                assert_eq!(a.reserved(), b.reserved());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_reserve() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut w = Wal::at(1, 1, 1, HEADER_BYTES, 1_000_000);
+            let _ = std::hint::black_box(
+                w.reserve(std::hint::black_box(64), std::hint::black_box(128)),
+            );
+        };
+        let rust = || {
+            let mut w = Wal::at(1, 1, 1, HEADER_BYTES, 1_000_000);
+            let _ = std::hint::black_box(
+                w.reserve_reference(std::hint::black_box(64), std::hint::black_box(128)),
+            );
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "wal::reserve port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    #[test]
+    fn vesper_append_matches_reference() {
+        let mut a = Wal::at(3, 1, 1, HEADER_BYTES, 1_000_000);
+        let mut b = Wal::at(3, 1, 1, HEADER_BYTES, 1_000_000);
+        for rec in [
+            LogRecord::Commit { txn: 1, prev: 0 },
+            LogRecord::Insert {
+                txn: 1,
+                prev: 1,
+                page: 7,
+                slot: 0,
+                after: vec![1; 32],
+            },
+            LogRecord::Update {
+                txn: 2,
+                prev: 0,
+                page: 8,
+                slot: 1,
+                before: vec![0; MAX_PAYLOAD],
+                after: vec![1; 16],
+            },
+        ] {
+            assert_eq!(
+                a.append(&rec).map_err(|e| e.kind),
+                b.append_reference(&rec).map_err(|e| e.kind)
+            );
+            assert_eq!(a.buffer, b.buffer);
+            assert_eq!(a.next_lsn(), b.next_lsn());
+        }
+        let mut ao = Wal::at(1, 1, u64::MAX, HEADER_BYTES, 1_000_000);
+        let mut bo = Wal::at(1, 1, u64::MAX, HEADER_BYTES, 1_000_000);
+        let rec = LogRecord::Commit { txn: 9, prev: 0 };
+        assert_eq!(
+            ao.append(&rec).map_err(|e| e.kind),
+            bo.append_reference(&rec).map_err(|e| e.kind)
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_append() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let rec = LogRecord::Insert {
+            txn: 1,
+            prev: 0,
+            page: 7,
+            slot: 0,
+            after: vec![1; 64],
+        };
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut w = Wal::at(1, 1, 1, HEADER_BYTES, 1_000_000);
+            let _ = std::hint::black_box(w.append(std::hint::black_box(&rec)));
+        };
+        let rust = || {
+            let mut w = Wal::at(1, 1, 1, HEADER_BYTES, 1_000_000);
+            let _ = std::hint::black_box(w.append_reference(std::hint::black_box(&rec)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "wal::append port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

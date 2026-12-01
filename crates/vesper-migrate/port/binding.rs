@@ -14,24 +14,47 @@ unsafe extern "C" {
     fn vesper_migrate_seq_free(seq: i64) -> i64;
     fn vesper_migrate_live_allocations() -> i64;
     fn vesper_migrate_migrate_aliasing_pair(classes: *mut u64, flags: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_apply_spec_null(is_ptr: i64, spec_null: i64, ptr_null: i64) -> i64;
     fn vesper_migrate_migrate_c_attr_tag(name: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_builtin_tag(name: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_classify_base_type(spec_count: i64, first_kind: i64, second_kind: i64, all_int_specs: i64) -> i64;
     fn vesper_migrate_migrate_c_classify_nonptr_param(ctype_kind: i64) -> i64;
     fn vesper_migrate_migrate_c_classify_ptr_param(pointee_kind: i64, is_byte_scalar: i64, next_is_len: i64, decayed: i64) -> i64;
     fn vesper_migrate_migrate_c_classify_ret(ret_kind: i64, ptr_pointee_is_scalar: i64, ptr_nonnull_qual: i64, returns_nonnull: i64) -> i64;
     fn vesper_migrate_migrate_c_classify_wire_type(ctype_kind: i64, is_byte_elem: i64, has_len: i64, len_fits_usize: i64) -> i64;
+    fn vesper_migrate_migrate_c_decl_action(is_kr_fn: i64, is_fn: i64, is_typedef: i64, is_static: i64) -> i64;
+    fn vesper_migrate_migrate_c_decl_spec_kind(is_storage: i64, is_type_spec: i64, is_const_qual: i64) -> i64;
+    fn vesper_migrate_migrate_c_declarator_check(kind: i64, has_fn_derived: i64, array_size_kind: i64, elem_is_array: i64) -> i64;
+    fn vesper_migrate_migrate_c_enum_carrier_reason(has_bad_enumerator: i64) -> i64;
+    fn vesper_migrate_migrate_c_enum_has_body(enumerator_count: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_binary(op: i64, l: i64, r: i64, out_val: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_eval_ident_in_i32(found: i64, fits_i64: i64, val: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_int_literal(radix: i64, digits: *mut u64, out_val: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_eval_int_radix(is_unsigned: i64, size_is_int: i64, is_imaginary: i64, base_kind: i64) -> i64;
     fn vesper_migrate_migrate_c_eval_unary(is_minus: i64, v: i64, out_val: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_eval_unary_op(is_minus: i64, is_plus: i64) -> i64;
+    fn vesper_migrate_migrate_c_ext_decl_kind(is_decl: i64, is_fn_def: i64) -> i64;
+    fn vesper_migrate_migrate_c_fn_proto_check(is_variadic: i64, param_count: i64, param_limit: i64, void_list: i64) -> i64;
     fn vesper_migrate_migrate_c_int_specifiers(tags: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_nonnull_arg_valid(eval_ok: i64, val: i64) -> i64;
+    fn vesper_migrate_migrate_c_nonnull_attr_step(current_kind: i64, empty_args: i64) -> i64;
     fn vesper_migrate_migrate_c_nullability(tags: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_param_action(param_count: i64, has_name: i64, is_void: i64, is_array: i64) -> i64;
+    fn vesper_migrate_migrate_c_param_spec_kind(is_type_spec: i64, qual_kind: i64) -> i64;
     fn vesper_migrate_migrate_c_render_ret(ret_class: i64, scalar_name: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_resolve_nonnull(is_pointer: *mut u64, qual_nullability: *mut u64, nonnull_all: i64, nonnull_indices: *mut u64, out_nonnull: *mut u64) -> i64;
+    fn vesper_migrate_migrate_c_spec_qual_kind(is_type_spec: i64, is_const_qual: i64) -> i64;
+    fn vesper_migrate_migrate_c_struct_field_check(has_declarator: i64, has_bit_width: i64) -> i64;
+    fn vesper_migrate_migrate_c_struct_kind_action(is_union: i64, has_decls: i64) -> i64;
+    fn vesper_migrate_migrate_c_tag_name_source(has_tag: i64, has_hint: i64) -> i64;
+    fn vesper_migrate_migrate_c_typedef_hint_ok(is_typedef: i64, decl_count: i64, first_derived_empty: i64, first_is_ident: i64) -> i64;
     fn vesper_migrate_migrate_check_nesting(source: *mut u64, limit: i64) -> i64;
+    fn vesper_migrate_migrate_clamp_line_1based(line: i64) -> i64;
     fn vesper_migrate_migrate_exceeds_budget(count: i64, limit: i64) -> i64;
     fn vesper_migrate_migrate_filter_directives(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_hex_encode(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_lift_mode(is_owned_move: i64, is_unique_borrow: i64, whole_value_access: i64, has_reads: i64, has_muts: i64) -> i64;
+    fn vesper_migrate_migrate_mode_keyword_id(mode: i64) -> i64;
     fn vesper_migrate_migrate_package_name(manifest: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_parse_annotation_line(line: *mut u64, out_spans: *mut u64) -> i64;
     fn vesper_migrate_migrate_redefines(text: *mut u64, name: *mut u64) -> i64;
@@ -60,18 +83,42 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_rust_classify_repr(buf: *mut u64, starts: *mut u64, lens: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_classify_sys_value(rty_kind: i64, enum_state: i64) -> i64;
     fn vesper_migrate_migrate_rust_enum_carrier(buf: *mut u64, starts: *mut u64, lens: *mut u64, discr_u64: *mut u64, discr_in_u64: *mut u64) -> i64;
+    fn vesper_migrate_migrate_rust_enum_discr_action(has_explicit: i64, parsed_ok: i64) -> i64;
     fn vesper_migrate_migrate_rust_enum_shape_check(has_generics: i64, has_data_variant: i64, is_empty: i64) -> i64;
     fn vesper_migrate_migrate_rust_fn_sig_check(is_async: i64, is_variadic: i64, has_non_lifetime_generic: i64, has_where_clause: i64, param_count: i64, param_limit: i64) -> i64;
+    fn vesper_migrate_migrate_rust_generic_arg_kind(arg_kind: i64) -> i64;
     fn vesper_migrate_migrate_rust_impl_method_check(is_conditional: i64, receiver_refused: i64, generic_impl: i64) -> i64;
+    fn vesper_migrate_migrate_rust_impl_target_ok(has_methods: i64, is_struct: i64, is_enum: i64) -> i64;
+    fn vesper_migrate_migrate_rust_is_cfg_attr(ident: *mut u64) -> i64;
+    fn vesper_migrate_migrate_rust_is_copy_enum(is_named: i64, has_ok_carrier: i64) -> i64;
+    fn vesper_migrate_migrate_rust_is_no_mangle_attr(path_ident: *mut u64, inner_tokens: *mut u64, has_inner_list: i64) -> i64;
+    fn vesper_migrate_migrate_rust_item_action(item_kind: i64, is_public: i64, is_conditional: i64, is_inherent_impl: i64) -> i64;
+    fn vesper_migrate_migrate_rust_local_path_action(is_local_path: i64, is_refused: i64, is_alias: i64, is_known_item: i64, has_args: i64) -> i64;
+    fn vesper_migrate_migrate_rust_mod_action(is_pub_mod: i64, has_path: i64, is_conditional: i64, has_inline: i64, resolve: i64, flat_is_file: i64) -> i64;
+    fn vesper_migrate_migrate_rust_note_targets_raw_ptr(name_matches: i64, is_raw_ptr: i64) -> i64;
     fn vesper_migrate_migrate_rust_owned_param_mode(is_copy_value: i64, is_copy_enum: i64) -> i64;
+    fn vesper_migrate_migrate_rust_param_use_safe_name(is_receiver: i64) -> i64;
+    fn vesper_migrate_migrate_rust_parse_array_len(is_lit_int: i64, digits: *mut u64, out_val: *mut u64) -> i64;
     fn vesper_migrate_migrate_rust_pat_check(is_ident: i64, has_by_ref: i64, has_subpat: i64) -> i64;
+    fn vesper_migrate_migrate_rust_path_arity_check(path_tag: i64, arg_count: i64, args_contain_borrow: i64, has_self_ty: i64) -> i64;
     fn vesper_migrate_migrate_rust_path_type_tag(name: *mut u64) -> i64;
+    fn vesper_migrate_migrate_rust_raw_pointee_kind(is_scalar: i64, is_known_struct: i64) -> i64;
     fn vesper_migrate_migrate_rust_receiver_check(has_self_ty: i64, has_colon_token: i64) -> i64;
     fn vesper_migrate_migrate_rust_ref_check(has_non_static_lt: i64, elem_mentions_lt: i64, inner_contains_borrow: i64) -> i64;
+    fn vesper_migrate_migrate_rust_ref_retention_step(depth: i64, ty_kind: i64, lt_static_or_bounded: i64, is_local_path: i64, has_alias: i64) -> i64;
+    fn vesper_migrate_migrate_rust_refused_item_kind(is_enum: i64, is_struct: i64) -> i64;
+    fn vesper_migrate_migrate_rust_return_check(is_raw_ptr: i64, contains_borrow: i64) -> i64;
+    fn vesper_migrate_migrate_rust_rty_contains_borrow(ty_kind: i64, child_has_borrow: i64) -> i64;
     fn vesper_migrate_migrate_rust_rty_gate(depth: i64, type_kind: i64) -> i64;
+    fn vesper_migrate_migrate_rust_rty_is_copy_value(ty_kind: i64) -> i64;
     fn vesper_migrate_migrate_rust_scan_action(expr_kind: i64, is_compound_binop: i64, is_ref_mut: i64, is_unique: i64) -> i64;
+    fn vesper_migrate_migrate_rust_struct_field_check(rty_ok: i64, contains_borrow: i64) -> i64;
     fn vesper_migrate_migrate_rust_struct_shape_check(has_lifetimes: i64, has_generics: i64, is_tuple: i64) -> i64;
+    fn vesper_migrate_migrate_rust_sys_result_ok(has_err: i64, has_result: i64) -> i64;
+    fn vesper_migrate_migrate_rust_sys_value_action(ty_kind: i64, enum_carrier_state: i64) -> i64;
     fn vesper_migrate_migrate_safe_idents_underscores(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_underscores: *mut u64) -> i64;
+    fn vesper_migrate_migrate_saturating_add_u64(a: i64, b: i64) -> i64;
+    fn vesper_migrate_migrate_shadow_report_agreed(has_divergence: i64, has_isolation_failure: i64) -> i64;
     fn vesper_migrate_migrate_sorted_paths_antichain(buf: *mut u64, starts: *mut u64, lens: *mut u64, out_indices: *mut u64) -> i64;
     fn vesper_migrate_migrate_splitmix64_below_or_eq(state_buf: *mut u64, max: i64) -> i64;
     fn vesper_migrate_migrate_splitmix64_bytes(state_buf: *mut u64, max_len: i64, prefix: *mut u64, out: *mut u64) -> i64;
@@ -79,7 +126,12 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_strip_comments(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_synth_first_unlaid_pointee(laid_out_buf: *mut u64, laid_out_starts: *mut u64, laid_out_lens: *mut u64, pointees_buf: *mut u64, pointees_starts: *mut u64, pointees_lens: *mut u64) -> i64;
     fn vesper_migrate_migrate_synth_pointee_matches(parsed_is_struct: i64, rendered_is_struct: i64, names_eq: i64, decls_match: i64) -> i64;
+    fn vesper_migrate_migrate_synth_roundtrip_param_match(parsed_kind: i64, sig_kind: i64, value_eq: i64, access_eq: i64, nullable_eq: i64, pointee_eq: i64) -> i64;
+    fn vesper_migrate_migrate_synth_sys_spec_check(kind: i64, flag_a: i64, flag_b: i64) -> i64;
     fn vesper_migrate_migrate_synth_value_matches(rendered_kind: i64, parsed_kind: i64, names_eq: i64, nullable_eq: i64) -> i64;
+    fn vesper_migrate_migrate_sys_param_slice_kind(param_kind: i64) -> i64;
+    fn vesper_migrate_migrate_sys_param_use_scalar_slice(is_scalar: i64, nullable: i64) -> i64;
+    fn vesper_migrate_migrate_wire_layout_ok(has_err: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `migrate`.
@@ -103,6 +155,15 @@ pub fn migrate_aliasing_pair(classes: &[u64], flags: &[u8]) -> u64 {
     raw as u64
 }
 
+/// Calls `migrate_c_apply_spec_null` of the Vesper library `migrate` (`vesper_migrate_migrate_c_apply_spec_null`).
+pub fn migrate_c_apply_spec_null(is_ptr: bool, spec_null: u8, ptr_null: u8) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_apply_spec_null` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_apply_spec_null(is_ptr as i64, spec_null as i64, ptr_null as i64) };
+    raw as u8
+}
+
 /// Calls `migrate_c_attr_tag` of the Vesper library `migrate` (`vesper_migrate_migrate_c_attr_tag`).
 pub fn migrate_c_attr_tag(name: &[u8]) -> u8 {
     // SAFETY: `vesper_migrate_migrate_c_attr_tag` has exactly this signature in the export ABI; every
@@ -118,6 +179,15 @@ pub fn migrate_c_builtin_tag(name: &[u8]) -> u8 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_migrate_migrate_c_builtin_tag(view_name) });
+    raw as u8
+}
+
+/// Calls `migrate_c_classify_base_type` of the Vesper library `migrate` (`vesper_migrate_migrate_c_classify_base_type`).
+pub fn migrate_c_classify_base_type(spec_count: usize, first_kind: u8, second_kind: u8, all_int_specs: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_classify_base_type` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_classify_base_type(spec_count as i64, first_kind as i64, second_kind as i64, all_int_specs as i64) };
     raw as u8
 }
 
@@ -157,12 +227,66 @@ pub fn migrate_c_classify_wire_type(ctype_kind: u8, is_byte_elem: bool, has_len:
     raw as u8
 }
 
+/// Calls `migrate_c_decl_action` of the Vesper library `migrate` (`vesper_migrate_migrate_c_decl_action`).
+pub fn migrate_c_decl_action(is_kr_fn: bool, is_fn: bool, is_typedef: bool, is_static: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_decl_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_decl_action(is_kr_fn as i64, is_fn as i64, is_typedef as i64, is_static as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_decl_spec_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_c_decl_spec_kind`).
+pub fn migrate_c_decl_spec_kind(is_storage: bool, is_type_spec: bool, is_const_qual: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_decl_spec_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_decl_spec_kind(is_storage as i64, is_type_spec as i64, is_const_qual as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_declarator_check` of the Vesper library `migrate` (`vesper_migrate_migrate_c_declarator_check`).
+pub fn migrate_c_declarator_check(kind: u8, has_fn_derived: bool, array_size_kind: u8, elem_is_array: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_declarator_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_declarator_check(kind as i64, has_fn_derived as i64, array_size_kind as i64, elem_is_array as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_enum_carrier_reason` of the Vesper library `migrate` (`vesper_migrate_migrate_c_enum_carrier_reason`).
+pub fn migrate_c_enum_carrier_reason(has_bad_enumerator: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_enum_carrier_reason` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_enum_carrier_reason(has_bad_enumerator as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_enum_has_body` of the Vesper library `migrate` (`vesper_migrate_migrate_c_enum_has_body`).
+pub fn migrate_c_enum_has_body(enumerator_count: u64) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_enum_has_body` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_enum_has_body(enumerator_count as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_c_eval_binary` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_binary`).
 pub fn migrate_c_eval_binary(op: u8, l: u64, r: u64, out_val: &mut [u64]) -> bool {
     // SAFETY: `vesper_migrate_migrate_c_eval_binary` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_migrate_migrate_c_eval_binary(op as i64, l as i64, r as i64, view_out_val) });
+    raw != 0
+}
+
+/// Calls `migrate_c_eval_ident_in_i32` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_ident_in_i32`).
+pub fn migrate_c_eval_ident_in_i32(found: bool, fits_i64: bool, val: u64) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_eval_ident_in_i32` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_eval_ident_in_i32(found as i64, fits_i64 as i64, val as i64) };
     raw != 0
 }
 
@@ -175,6 +299,15 @@ pub fn migrate_c_eval_int_literal(radix: u8, digits: &[u8], out_val: &mut [u64])
     raw != 0
 }
 
+/// Calls `migrate_c_eval_int_radix` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_int_radix`).
+pub fn migrate_c_eval_int_radix(is_unsigned: bool, size_is_int: bool, is_imaginary: bool, base_kind: u8) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_eval_int_radix` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_eval_int_radix(is_unsigned as i64, size_is_int as i64, is_imaginary as i64, base_kind as i64) };
+    raw as u8
+}
+
 /// Calls `migrate_c_eval_unary` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_unary`).
 pub fn migrate_c_eval_unary(is_minus: bool, v: u64, out_val: &mut [u64]) -> bool {
     // SAFETY: `vesper_migrate_migrate_c_eval_unary` has exactly this signature in the export ABI; every
@@ -182,6 +315,33 @@ pub fn migrate_c_eval_unary(is_minus: bool, v: u64, out_val: &mut [u64]) -> bool
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_migrate_migrate_c_eval_unary(is_minus as i64, v as i64, view_out_val) });
     raw != 0
+}
+
+/// Calls `migrate_c_eval_unary_op` of the Vesper library `migrate` (`vesper_migrate_migrate_c_eval_unary_op`).
+pub fn migrate_c_eval_unary_op(is_minus: bool, is_plus: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_eval_unary_op` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_eval_unary_op(is_minus as i64, is_plus as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_ext_decl_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_c_ext_decl_kind`).
+pub fn migrate_c_ext_decl_kind(is_decl: bool, is_fn_def: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_ext_decl_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_ext_decl_kind(is_decl as i64, is_fn_def as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_fn_proto_check` of the Vesper library `migrate` (`vesper_migrate_migrate_c_fn_proto_check`).
+pub fn migrate_c_fn_proto_check(is_variadic: bool, param_count: u64, param_limit: u64, void_list: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_fn_proto_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_fn_proto_check(is_variadic as i64, param_count as i64, param_limit as i64, void_list as i64) };
+    raw as u8
 }
 
 /// Calls `migrate_c_int_specifiers` of the Vesper library `migrate` (`vesper_migrate_migrate_c_int_specifiers`).
@@ -193,12 +353,48 @@ pub fn migrate_c_int_specifiers(tags: &[u8]) -> u8 {
     raw as u8
 }
 
+/// Calls `migrate_c_nonnull_arg_valid` of the Vesper library `migrate` (`vesper_migrate_migrate_c_nonnull_arg_valid`).
+pub fn migrate_c_nonnull_arg_valid(eval_ok: bool, val: i64) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_nonnull_arg_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_nonnull_arg_valid(eval_ok as i64, val as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_c_nonnull_attr_step` of the Vesper library `migrate` (`vesper_migrate_migrate_c_nonnull_attr_step`).
+pub fn migrate_c_nonnull_attr_step(current_kind: u8, empty_args: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_nonnull_attr_step` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_nonnull_attr_step(current_kind as i64, empty_args as i64) };
+    raw as u8
+}
+
 /// Calls `migrate_c_nullability` of the Vesper library `migrate` (`vesper_migrate_migrate_c_nullability`).
 pub fn migrate_c_nullability(tags: &[u8]) -> u8 {
     // SAFETY: `vesper_migrate_migrate_c_nullability` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(tags, |view_tags| unsafe { vesper_migrate_migrate_c_nullability(view_tags) });
+    raw as u8
+}
+
+/// Calls `migrate_c_param_action` of the Vesper library `migrate` (`vesper_migrate_migrate_c_param_action`).
+pub fn migrate_c_param_action(param_count: u64, has_name: bool, is_void: bool, is_array: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_param_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_param_action(param_count as i64, has_name as i64, is_void as i64, is_array as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_param_spec_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_c_param_spec_kind`).
+pub fn migrate_c_param_spec_kind(is_type_spec: bool, qual_kind: u8) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_param_spec_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_param_spec_kind(is_type_spec as i64, qual_kind as i64) };
     raw as u8
 }
 
@@ -220,12 +416,66 @@ pub fn migrate_c_resolve_nonnull(is_pointer: &[u8], qual_nullability: &[u8], non
     raw as u64
 }
 
+/// Calls `migrate_c_spec_qual_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_c_spec_qual_kind`).
+pub fn migrate_c_spec_qual_kind(is_type_spec: bool, is_const_qual: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_spec_qual_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_spec_qual_kind(is_type_spec as i64, is_const_qual as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_struct_field_check` of the Vesper library `migrate` (`vesper_migrate_migrate_c_struct_field_check`).
+pub fn migrate_c_struct_field_check(has_declarator: bool, has_bit_width: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_struct_field_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_struct_field_check(has_declarator as i64, has_bit_width as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_struct_kind_action` of the Vesper library `migrate` (`vesper_migrate_migrate_c_struct_kind_action`).
+pub fn migrate_c_struct_kind_action(is_union: bool, has_decls: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_struct_kind_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_struct_kind_action(is_union as i64, has_decls as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_tag_name_source` of the Vesper library `migrate` (`vesper_migrate_migrate_c_tag_name_source`).
+pub fn migrate_c_tag_name_source(has_tag: bool, has_hint: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_c_tag_name_source` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_tag_name_source(has_tag as i64, has_hint as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_c_typedef_hint_ok` of the Vesper library `migrate` (`vesper_migrate_migrate_c_typedef_hint_ok`).
+pub fn migrate_c_typedef_hint_ok(is_typedef: bool, decl_count: u64, first_derived_empty: bool, first_is_ident: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_c_typedef_hint_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_c_typedef_hint_ok(is_typedef as i64, decl_count as i64, first_derived_empty as i64, first_is_ident as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_check_nesting` of the Vesper library `migrate` (`vesper_migrate_migrate_check_nesting`).
 pub fn migrate_check_nesting(source: &[u8], limit: u64) -> u64 {
     // SAFETY: `vesper_migrate_migrate_check_nesting` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(source, |view_source| unsafe { vesper_migrate_migrate_check_nesting(view_source, limit as i64) });
+    raw as u64
+}
+
+/// Calls `migrate_clamp_line_1based` of the Vesper library `migrate` (`vesper_migrate_migrate_clamp_line_1based`).
+pub fn migrate_clamp_line_1based(line: u64) -> u64 {
+    // SAFETY: `vesper_migrate_migrate_clamp_line_1based` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_clamp_line_1based(line as i64) };
     raw as u64
 }
 
@@ -262,6 +512,15 @@ pub fn migrate_lift_mode(is_owned_move: bool, is_unique_borrow: bool, whole_valu
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_lift_mode(is_owned_move as i64, is_unique_borrow as i64, whole_value_access as i64, has_reads as i64, has_muts as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_mode_keyword_id` of the Vesper library `migrate` (`vesper_migrate_migrate_mode_keyword_id`).
+pub fn migrate_mode_keyword_id(mode: u8) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_mode_keyword_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_mode_keyword_id(mode as i64) };
     raw as u8
 }
 
@@ -517,6 +776,15 @@ pub fn migrate_rust_enum_carrier(buf: &[u8], starts: &[u64], lens: &[u64], discr
     raw as u8
 }
 
+/// Calls `migrate_rust_enum_discr_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_enum_discr_action`).
+pub fn migrate_rust_enum_discr_action(has_explicit: bool, parsed_ok: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_enum_discr_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_enum_discr_action(has_explicit as i64, parsed_ok as i64) };
+    raw as u8
+}
+
 /// Calls `migrate_rust_enum_shape_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_enum_shape_check`).
 pub fn migrate_rust_enum_shape_check(has_generics: bool, has_data_variant: bool, is_empty: bool) -> u8 {
     // SAFETY: `vesper_migrate_migrate_rust_enum_shape_check` has exactly this signature in the export ABI; every
@@ -535,6 +803,15 @@ pub fn migrate_rust_fn_sig_check(is_async: bool, is_variadic: bool, has_non_life
     raw as u8
 }
 
+/// Calls `migrate_rust_generic_arg_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_generic_arg_kind`).
+pub fn migrate_rust_generic_arg_kind(arg_kind: u8) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_generic_arg_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_generic_arg_kind(arg_kind as i64) };
+    raw as u8
+}
+
 /// Calls `migrate_rust_impl_method_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_impl_method_check`).
 pub fn migrate_rust_impl_method_check(is_conditional: bool, receiver_refused: bool, generic_impl: bool) -> u8 {
     // SAFETY: `vesper_migrate_migrate_rust_impl_method_check` has exactly this signature in the export ABI; every
@@ -542,6 +819,78 @@ pub fn migrate_rust_impl_method_check(is_conditional: bool, receiver_refused: bo
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_impl_method_check(is_conditional as i64, receiver_refused as i64, generic_impl as i64) };
     raw as u8
+}
+
+/// Calls `migrate_rust_impl_target_ok` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_impl_target_ok`).
+pub fn migrate_rust_impl_target_ok(has_methods: bool, is_struct: bool, is_enum: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_impl_target_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_impl_target_ok(has_methods as i64, is_struct as i64, is_enum as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_rust_is_cfg_attr` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_is_cfg_attr`).
+pub fn migrate_rust_is_cfg_attr(ident: &[u8]) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_is_cfg_attr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(ident, |view_ident| unsafe { vesper_migrate_migrate_rust_is_cfg_attr(view_ident) });
+    raw != 0
+}
+
+/// Calls `migrate_rust_is_copy_enum` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_is_copy_enum`).
+pub fn migrate_rust_is_copy_enum(is_named: bool, has_ok_carrier: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_is_copy_enum` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_is_copy_enum(is_named as i64, has_ok_carrier as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_rust_is_no_mangle_attr` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_is_no_mangle_attr`).
+pub fn migrate_rust_is_no_mangle_attr(path_ident: &[u8], inner_tokens: &[u8], has_inner_list: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_is_no_mangle_attr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(path_ident, |view_path_ident| vesper_port_abi::with_slice(inner_tokens, |view_inner_tokens| unsafe { vesper_migrate_migrate_rust_is_no_mangle_attr(view_path_ident, view_inner_tokens, has_inner_list as i64) }));
+    raw != 0
+}
+
+/// Calls `migrate_rust_item_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_item_action`).
+pub fn migrate_rust_item_action(item_kind: u8, is_public: bool, is_conditional: bool, is_inherent_impl: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_item_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_item_action(item_kind as i64, is_public as i64, is_conditional as i64, is_inherent_impl as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_local_path_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_local_path_action`).
+pub fn migrate_rust_local_path_action(is_local_path: bool, is_refused: bool, is_alias: bool, is_known_item: bool, has_args: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_local_path_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_local_path_action(is_local_path as i64, is_refused as i64, is_alias as i64, is_known_item as i64, has_args as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_mod_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_mod_action`).
+pub fn migrate_rust_mod_action(is_pub_mod: bool, has_path: bool, is_conditional: bool, has_inline: bool, resolve: bool, flat_is_file: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_mod_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_mod_action(is_pub_mod as i64, has_path as i64, is_conditional as i64, has_inline as i64, resolve as i64, flat_is_file as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_note_targets_raw_ptr` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_note_targets_raw_ptr`).
+pub fn migrate_rust_note_targets_raw_ptr(name_matches: bool, is_raw_ptr: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_note_targets_raw_ptr` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_note_targets_raw_ptr(name_matches as i64, is_raw_ptr as i64) };
+    raw != 0
 }
 
 /// Calls `migrate_rust_owned_param_mode` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_owned_param_mode`).
@@ -553,6 +902,24 @@ pub fn migrate_rust_owned_param_mode(is_copy_value: bool, is_copy_enum: bool) ->
     raw as u8
 }
 
+/// Calls `migrate_rust_param_use_safe_name` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_param_use_safe_name`).
+pub fn migrate_rust_param_use_safe_name(is_receiver: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_param_use_safe_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_param_use_safe_name(is_receiver as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_rust_parse_array_len` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_parse_array_len`).
+pub fn migrate_rust_parse_array_len(is_lit_int: bool, digits: &[u8], out_val: &mut [u64]) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_parse_array_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(digits, |view_digits| vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_migrate_migrate_rust_parse_array_len(is_lit_int as i64, view_digits, view_out_val) }));
+    raw != 0
+}
+
 /// Calls `migrate_rust_pat_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_pat_check`).
 pub fn migrate_rust_pat_check(is_ident: bool, has_by_ref: bool, has_subpat: bool) -> u8 {
     // SAFETY: `vesper_migrate_migrate_rust_pat_check` has exactly this signature in the export ABI; every
@@ -562,12 +929,30 @@ pub fn migrate_rust_pat_check(is_ident: bool, has_by_ref: bool, has_subpat: bool
     raw as u8
 }
 
+/// Calls `migrate_rust_path_arity_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_path_arity_check`).
+pub fn migrate_rust_path_arity_check(path_tag: u8, arg_count: u64, args_contain_borrow: bool, has_self_ty: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_path_arity_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_path_arity_check(path_tag as i64, arg_count as i64, args_contain_borrow as i64, has_self_ty as i64) };
+    raw as u8
+}
+
 /// Calls `migrate_rust_path_type_tag` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_path_type_tag`).
 pub fn migrate_rust_path_type_tag(name: &[u8]) -> u8 {
     // SAFETY: `vesper_migrate_migrate_rust_path_type_tag` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(name, |view_name| unsafe { vesper_migrate_migrate_rust_path_type_tag(view_name) });
+    raw as u8
+}
+
+/// Calls `migrate_rust_raw_pointee_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_raw_pointee_kind`).
+pub fn migrate_rust_raw_pointee_kind(is_scalar: bool, is_known_struct: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_raw_pointee_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_raw_pointee_kind(is_scalar as i64, is_known_struct as i64) };
     raw as u8
 }
 
@@ -589,6 +974,42 @@ pub fn migrate_rust_ref_check(has_non_static_lt: bool, elem_mentions_lt: bool, i
     raw as u8
 }
 
+/// Calls `migrate_rust_ref_retention_step` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_ref_retention_step`).
+pub fn migrate_rust_ref_retention_step(depth: usize, ty_kind: u8, lt_static_or_bounded: bool, is_local_path: bool, has_alias: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_ref_retention_step` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_ref_retention_step(depth as i64, ty_kind as i64, lt_static_or_bounded as i64, is_local_path as i64, has_alias as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_refused_item_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_refused_item_kind`).
+pub fn migrate_rust_refused_item_kind(is_enum: bool, is_struct: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_refused_item_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_refused_item_kind(is_enum as i64, is_struct as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_return_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_return_check`).
+pub fn migrate_rust_return_check(is_raw_ptr: bool, contains_borrow: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_return_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_return_check(is_raw_ptr as i64, contains_borrow as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_rty_contains_borrow` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_rty_contains_borrow`).
+pub fn migrate_rust_rty_contains_borrow(ty_kind: u8, child_has_borrow: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_rty_contains_borrow` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_rty_contains_borrow(ty_kind as i64, child_has_borrow as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_rust_rty_gate` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_rty_gate`).
 pub fn migrate_rust_rty_gate(depth: usize, type_kind: u8) -> u8 {
     // SAFETY: `vesper_migrate_migrate_rust_rty_gate` has exactly this signature in the export ABI; every
@@ -598,12 +1019,30 @@ pub fn migrate_rust_rty_gate(depth: usize, type_kind: u8) -> u8 {
     raw as u8
 }
 
+/// Calls `migrate_rust_rty_is_copy_value` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_rty_is_copy_value`).
+pub fn migrate_rust_rty_is_copy_value(ty_kind: u8) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_rty_is_copy_value` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_rty_is_copy_value(ty_kind as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_rust_scan_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_scan_action`).
 pub fn migrate_rust_scan_action(expr_kind: u8, is_compound_binop: bool, is_ref_mut: bool, is_unique: bool) -> u8 {
     // SAFETY: `vesper_migrate_migrate_rust_scan_action` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_rust_scan_action(expr_kind as i64, is_compound_binop as i64, is_ref_mut as i64, is_unique as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_rust_struct_field_check` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_struct_field_check`).
+pub fn migrate_rust_struct_field_check(rty_ok: bool, contains_borrow: bool) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_struct_field_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_struct_field_check(rty_ok as i64, contains_borrow as i64) };
     raw as u8
 }
 
@@ -616,6 +1055,24 @@ pub fn migrate_rust_struct_shape_check(has_lifetimes: bool, has_generics: bool, 
     raw as u8
 }
 
+/// Calls `migrate_rust_sys_result_ok` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_sys_result_ok`).
+pub fn migrate_rust_sys_result_ok(has_err: bool, has_result: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_rust_sys_result_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_sys_result_ok(has_err as i64, has_result as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_rust_sys_value_action` of the Vesper library `migrate` (`vesper_migrate_migrate_rust_sys_value_action`).
+pub fn migrate_rust_sys_value_action(ty_kind: u8, enum_carrier_state: u8) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_rust_sys_value_action` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_rust_sys_value_action(ty_kind as i64, enum_carrier_state as i64) };
+    raw as u8
+}
+
 /// Calls `migrate_safe_idents_underscores` of the Vesper library `migrate` (`vesper_migrate_migrate_safe_idents_underscores`).
 pub fn migrate_safe_idents_underscores(buf: &[u8], starts: &[u64], lens: &[u64], out_underscores: &mut [u64]) -> u64 {
     // SAFETY: `vesper_migrate_migrate_safe_idents_underscores` has exactly this signature in the export ABI; every
@@ -623,6 +1080,24 @@ pub fn migrate_safe_idents_underscores(buf: &[u8], starts: &[u64], lens: &[u64],
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(buf, |view_buf| vesper_port_abi::with_slice(starts, |view_starts| vesper_port_abi::with_slice(lens, |view_lens| vesper_port_abi::with_slice_mut(out_underscores, |view_out_underscores| unsafe { vesper_migrate_migrate_safe_idents_underscores(view_buf, view_starts, view_lens, view_out_underscores) }))));
     raw as u64
+}
+
+/// Calls `migrate_saturating_add_u64` of the Vesper library `migrate` (`vesper_migrate_migrate_saturating_add_u64`).
+pub fn migrate_saturating_add_u64(a: u64, b: u64) -> u64 {
+    // SAFETY: `vesper_migrate_migrate_saturating_add_u64` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_saturating_add_u64(a as i64, b as i64) };
+    raw as u64
+}
+
+/// Calls `migrate_shadow_report_agreed` of the Vesper library `migrate` (`vesper_migrate_migrate_shadow_report_agreed`).
+pub fn migrate_shadow_report_agreed(has_divergence: bool, has_isolation_failure: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_shadow_report_agreed` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_shadow_report_agreed(has_divergence as i64, has_isolation_failure as i64) };
+    raw != 0
 }
 
 /// Calls `migrate_sorted_paths_antichain` of the Vesper library `migrate` (`vesper_migrate_migrate_sorted_paths_antichain`).
@@ -688,11 +1163,56 @@ pub fn migrate_synth_pointee_matches(parsed_is_struct: bool, rendered_is_struct:
     raw != 0
 }
 
+/// Calls `migrate_synth_roundtrip_param_match` of the Vesper library `migrate` (`vesper_migrate_migrate_synth_roundtrip_param_match`).
+pub fn migrate_synth_roundtrip_param_match(parsed_kind: u8, sig_kind: u8, value_eq: bool, access_eq: bool, nullable_eq: bool, pointee_eq: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_synth_roundtrip_param_match` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_synth_roundtrip_param_match(parsed_kind as i64, sig_kind as i64, value_eq as i64, access_eq as i64, nullable_eq as i64, pointee_eq as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_synth_sys_spec_check` of the Vesper library `migrate` (`vesper_migrate_migrate_synth_sys_spec_check`).
+pub fn migrate_synth_sys_spec_check(kind: u8, flag_a: bool, flag_b: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_synth_sys_spec_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_synth_sys_spec_check(kind as i64, flag_a as i64, flag_b as i64) };
+    raw != 0
+}
+
 /// Calls `migrate_synth_value_matches` of the Vesper library `migrate` (`vesper_migrate_migrate_synth_value_matches`).
 pub fn migrate_synth_value_matches(rendered_kind: u8, parsed_kind: u8, names_eq: bool, nullable_eq: bool) -> bool {
     // SAFETY: `vesper_migrate_migrate_synth_value_matches` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_synth_value_matches(rendered_kind as i64, parsed_kind as i64, names_eq as i64, nullable_eq as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_sys_param_slice_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_sys_param_slice_kind`).
+pub fn migrate_sys_param_slice_kind(param_kind: u8) -> u8 {
+    // SAFETY: `vesper_migrate_migrate_sys_param_slice_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_sys_param_slice_kind(param_kind as i64) };
+    raw as u8
+}
+
+/// Calls `migrate_sys_param_use_scalar_slice` of the Vesper library `migrate` (`vesper_migrate_migrate_sys_param_use_scalar_slice`).
+pub fn migrate_sys_param_use_scalar_slice(is_scalar: bool, nullable: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_sys_param_use_scalar_slice` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_sys_param_use_scalar_slice(is_scalar as i64, nullable as i64) };
+    raw != 0
+}
+
+/// Calls `migrate_wire_layout_ok` of the Vesper library `migrate` (`vesper_migrate_migrate_wire_layout_ok`).
+pub fn migrate_wire_layout_ok(has_err: bool) -> bool {
+    // SAFETY: `vesper_migrate_migrate_wire_layout_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_migrate_migrate_wire_layout_ok(has_err as i64) };
     raw != 0
 }

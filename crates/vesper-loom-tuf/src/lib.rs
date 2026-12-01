@@ -46,6 +46,43 @@ const KEY_KIND_RSA_PSS_SHA256: u64 = 3;
 /// Length of a TUF key id (SHA-256 of the canonical key).
 pub const KEYID_LEN: usize = 32;
 
+/// Checkpoint `State::schema_version` written and accepted (`SCHEMA_V2` of `@vesper/loom-tuf`).
+const CHECKPOINT_SCHEMA_VERSION: u32 = 2;
+/// Longest accepted `repository_id`, in bytes.
+const MAX_REPOSITORY_ID_BYTES: usize = 256;
+
+// TUF role names, `_type` tags and metadata filenames.
+const TARGETS_ROLE: &str = "targets";
+const SNAPSHOT_TYPE: &str = "snapshot";
+const METADATA_EXTENSION: &str = "json";
+const ROOT_METADATA: &str = "root.json";
+const TIMESTAMP_METADATA: &str = "timestamp.json";
+const SNAPSHOT_METADATA: &str = "snapshot.json";
+const TARGETS_METADATA: &str = "targets.json";
+/// Joins a version to a metadata filename (`VERSION.FILENAME`, as consistent snapshots
+/// and versioned roots name their files).
+const VERSION_SEPARATOR: char = '.';
+/// `tough`'s datastore file holding its latest known (clock) time.
+const TOUGH_CLOCK_SAMPLE: &str = "latest_known_time.json";
+
+// Private staging directories of one verification.
+const STAGING_METADATA_DIR: &str = "metadata";
+const STAGING_TARGETS_DIR: &str = "targets";
+const STAGING_DATASTORE_DIR: &str = "state";
+
+/// Capacity multiplier when a fixed stack buffer spills to the heap or a heap buffer regrows.
+const SPILL_GROWTH: usize = 2;
+
+/// `VERSION.FILENAME`, the name of a versioned metadata file.
+fn versioned_name(version: impl std::fmt::Display, name: &str) -> String {
+    format!("{version}{VERSION_SEPARATOR}{name}")
+}
+
+/// `ROLE.json`, the snapshot `meta` key and filename of a role.
+fn role_metadata_name(role: &str) -> String {
+    format!("{role}.{METADATA_EXTENSION}")
+}
+
 #[cfg(unix)]
 pub mod state;
 #[cfg(unix)]
@@ -144,6 +181,8 @@ const CK_ERR_ESCAPE: u64 = 3;
 const CK_STACK_ROOTS_FLAT: usize = 8192;
 const CK_STACK_ROOTS_MAX: usize = 16;
 const CK_STACK_ROLES_MAX: usize = 32;
+/// Words of one role-name span: its start and end offsets.
+const CK_ROLE_SPAN_WORDS: usize = 2;
 
 impl Checkpoint {
     /// Decode only the bounded wire structure. Authenticity/identity/floors are checked by verify_target.
@@ -154,7 +193,7 @@ impl Checkpoint {
         let mut out = [0u64; CK_OUT_LEN];
         let mut stack_roots = [0u8; CK_STACK_ROOTS_FLAT];
         let mut stack_root_lens = [0u64; CK_STACK_ROOTS_MAX];
-        let mut stack_role_spans = [0u64; CK_STACK_ROLES_MAX * 2];
+        let mut stack_role_spans = [0u64; CK_STACK_ROLES_MAX * CK_ROLE_SPAN_WORDS];
         let mut stack_role_vers = [0u64; CK_STACK_ROLES_MAX];
 
         let mut heap_roots = Vec::new();
@@ -171,13 +210,13 @@ impl Checkpoint {
             &mut stack_role_vers,
         );
         let (roots_flat, root_lens, role_spans, role_vers) = if rc == CK_ERR_CAPACITY {
-            let mut roots_cap = bytes.len().max(CK_STACK_ROOTS_FLAT * 2);
-            let mut rcnt_cap = CK_STACK_ROOTS_MAX * 2;
-            let mut role_cap = CK_STACK_ROLES_MAX * 2;
+            let mut roots_cap = bytes.len().max(CK_STACK_ROOTS_FLAT * SPILL_GROWTH);
+            let mut rcnt_cap = CK_STACK_ROOTS_MAX * SPILL_GROWTH;
+            let mut role_cap = CK_STACK_ROLES_MAX * SPILL_GROWTH;
             loop {
                 heap_roots.resize(roots_cap, 0);
                 heap_root_lens.resize(rcnt_cap, 0);
-                heap_role_spans.resize(role_cap * 2, 0);
+                heap_role_spans.resize(role_cap * CK_ROLE_SPAN_WORDS, 0);
                 heap_role_vers.resize(role_cap, 0);
                 let retry_rc = binding::tuf_parse_checkpoint_json(
                     bytes,
@@ -206,9 +245,9 @@ impl Checkpoint {
                 if retry_rc != CK_ERR_CAPACITY {
                     return Err(TufError("invalid checkpoint: malformed JSON".into()));
                 }
-                roots_cap *= 2;
-                rcnt_cap *= 2;
-                role_cap *= 2;
+                roots_cap *= SPILL_GROWTH;
+                rcnt_cap *= SPILL_GROWTH;
+                role_cap *= SPILL_GROWTH;
             }
         } else if rc == CK_ERR_ESCAPE {
             let wire: CheckpointWire = serde_json::from_slice(bytes)
@@ -246,7 +285,10 @@ impl Checkpoint {
         let role_count = out[CK_OUT_ROLE_COUNT] as usize;
         let mut role_versions = BTreeMap::new();
         for k in 0..role_count {
-            let name = span_str(role_spans[k * 2], role_spans[k * 2 + 1])?;
+            let name = span_str(
+                role_spans[k * CK_ROLE_SPAN_WORDS],
+                role_spans[k * CK_ROLE_SPAN_WORDS + 1],
+            )?;
             role_versions.insert(name, role_vers[k]);
         }
 
@@ -449,6 +491,16 @@ impl RoleKeyKind {
             RoleKeyKind::RsaPssSha256 => KEY_KIND_RSA_PSS_SHA256,
         }
     }
+
+    /// The kind a `@vesper/loom-tuf` key-kind code names, if any.
+    fn from_code(code: u64) -> Option<Self> {
+        match code {
+            KEY_KIND_ED25519 => Some(RoleKeyKind::Ed25519),
+            KEY_KIND_ECDSA_P256 => Some(RoleKeyKind::EcdsaP256),
+            KEY_KIND_RSA_PSS_SHA256 => Some(RoleKeyKind::RsaPssSha256),
+            _ => None,
+        }
+    }
 }
 
 /// A decoded verification key of a root or delegation.
@@ -520,6 +572,7 @@ pub enum CanonicalJsonError {
     Float,
 }
 
+const CANON_OK: u64 = 0;
 const CANON_INVALID: u64 = 1;
 const CANON_FLOAT: u64 = 2;
 
@@ -529,7 +582,7 @@ const CANON_FLOAT: u64 = 2;
 pub fn canonical_json(document: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
     let mut out = Vec::new();
     match binding::tuf_canonical_json(document, &mut out) {
-        QUORUM_OK => Ok(out),
+        CANON_OK => Ok(out),
         CANON_FLOAT => Err(CanonicalJsonError::Float),
         CANON_INVALID => Err(CanonicalJsonError::Invalid),
         _ => Err(CanonicalJsonError::Invalid),
@@ -540,19 +593,15 @@ pub fn canonical_json(document: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
 /// its signatures: the fewest of 0, 3, 6 or 9 fractional digits that keep the
 /// value, always `Z`.
 fn expires_text(ts: jiff::Timestamp) -> String {
-    const MILLI: i32 = 1_000_000;
-    const MICRO: i32 = 1_000;
-    let nanos = ts.subsec_nanosecond();
-    let precision = if nanos == 0 {
-        0
-    } else if nanos % MILLI == 0 {
-        3
-    } else if nanos % MICRO == 0 {
-        6
-    } else {
-        9
-    };
+    let precision =
+        binding::tuf_expires_precision(u64::from(ts.subsec_nanosecond().unsigned_abs())) as usize;
     format!("{ts:.precision$}")
+}
+
+/// The canonical-JSON text of the `expires` field with `value`.
+#[cfg(test)]
+fn expires_field(value: &str) -> String {
+    format!("\"expires\":\"{value}\"")
 }
 
 /// The signed payload with `expires` in the form `tough` signs. The field is
@@ -561,17 +610,12 @@ fn expires_text(ts: jiff::Timestamp) -> String {
 /// signature fail to verify, never verify.
 fn normalize_expires(payload: Vec<u8>, raw: &str, ts: jiff::Timestamp) -> Vec<u8> {
     let normalized = expires_text(ts);
-    if normalized == raw {
-        return payload;
+    let mut out = Vec::new();
+    if binding::tuf_normalize_expires(&payload, raw.as_bytes(), normalized.as_bytes(), &mut out) {
+        out
+    } else {
+        payload
     }
-    let field = format!("\"expires\":\"{raw}\"").into_bytes();
-    let Some(at) = payload.windows(field.len()).position(|w| w == field) else {
-        return payload;
-    };
-    let mut out = payload[..at].to_vec();
-    out.extend_from_slice(format!("\"expires\":\"{normalized}\"").as_bytes());
-    out.extend_from_slice(&payload[at + field.len()..]);
-    out
 }
 
 /// A decoded `keys` entry of root or delegation metadata.
@@ -593,13 +637,11 @@ const KEY_DECODE_INVALID: u64 = 0;
 pub fn decode_key(key_json: &[u8]) -> Option<DecodedKey> {
     let mut public = Vec::new();
     let mut id = Vec::new();
-    let kind = match binding::tuf_decode_key(key_json, &mut public, &mut id) {
-        KEY_KIND_ED25519 => RoleKeyKind::Ed25519,
-        KEY_KIND_ECDSA_P256 => RoleKeyKind::EcdsaP256,
-        KEY_KIND_RSA_PSS_SHA256 => RoleKeyKind::RsaPssSha256,
-        KEY_DECODE_INVALID => return None,
-        _ => return None,
-    };
+    let code = binding::tuf_decode_key(key_json, &mut public, &mut id);
+    if code == KEY_DECODE_INVALID {
+        return None;
+    }
+    let kind = RoleKeyKind::from_code(code)?;
     Some(DecodedKey {
         id: id.try_into().ok()?,
         kind,
@@ -639,8 +681,28 @@ pub struct ParsedRoot {
 }
 
 const ROOT_OK: u64 = 0;
+// Head words of `tuf_parse_root`.
+const ROOT_NUM_VERSION: usize = 0;
+const ROOT_NUM_CONSISTENT: usize = 1;
+const ROOT_NUM_KEY_COUNT: usize = 2;
+const ROOT_NUM_ROLE_COUNT: usize = 3;
+const ROOT_NUM_PAYLOAD_LEN: usize = 4;
+const ROOT_NUM_EXPIRES_LEN: usize = 5;
 const ROOT_HEAD_WORDS: usize = 6;
+/// Words per key after the head: its kind (in a run of kinds) and its length (in a run of lengths).
+const ROOT_KEY_WORDS: usize = 2;
+// Fields of one role entry.
+const ROOT_ROLE_FIELD_ROLE: usize = 0;
+const ROOT_ROLE_FIELD_THRESHOLD: usize = 1;
+const ROOT_ROLE_FIELD_KEYID_COUNT: usize = 2;
 const ROOT_ROLE_FIELDS: usize = 3;
+
+// Role codes of `tuf_parse_root`.
+const ROLE_ROOT: u64 = 1;
+const ROLE_SNAPSHOT: u64 = 2;
+const ROLE_TARGETS: u64 = 3;
+const ROLE_TIMESTAMP: u64 = 4;
+const ROLE_DELEGATED_TARGETS: u64 = 5;
 
 /// Parses a `root.json` (the `signed` root, `signatures` as an array) with
 /// `@vesper/loom-tuf`, as `tough` reads `Signed<Root>`: every key must be a
@@ -665,14 +727,14 @@ pub fn parse_root_document(doc: &[u8]) -> Result<ParsedRoot, TufError> {
         Ok(head.to_vec())
     };
     let (version, consistent, key_count, role_count, payload_len, expires_len) = (
-        nums[0],
-        nums[1],
-        nums[2] as usize,
-        nums[3] as usize,
-        nums[4] as usize,
-        nums[5] as usize,
+        nums[ROOT_NUM_VERSION],
+        nums[ROOT_NUM_CONSISTENT],
+        nums[ROOT_NUM_KEY_COUNT] as usize,
+        nums[ROOT_NUM_ROLE_COUNT] as usize,
+        nums[ROOT_NUM_PAYLOAD_LEN] as usize,
+        nums[ROOT_NUM_EXPIRES_LEN] as usize,
     );
-    if nums.len() != ROOT_HEAD_WORDS + 2 * key_count + ROOT_ROLE_FIELDS * role_count {
+    if nums.len() != ROOT_HEAD_WORDS + ROOT_KEY_WORDS * key_count + ROOT_ROLE_FIELDS * role_count {
         return Err(bad());
     }
     let mut rest = blob.as_slice();
@@ -684,7 +746,7 @@ pub fn parse_root_document(doc: &[u8]) -> Result<ParsedRoot, TufError> {
     let payload = normalize_expires(payload, &expires, parsed_expires);
     let expires = parsed_expires;
     let kinds = &nums[ROOT_HEAD_WORDS..ROOT_HEAD_WORDS + key_count];
-    let lens = &nums[ROOT_HEAD_WORDS + key_count..ROOT_HEAD_WORDS + 2 * key_count];
+    let lens = &nums[ROOT_HEAD_WORDS + key_count..ROOT_HEAD_WORDS + ROOT_KEY_WORDS * key_count];
     let mut ids = Vec::with_capacity(key_count);
     for _ in 0..key_count {
         let id: [u8; KEYID_LEN] = take(&mut rest, KEYID_LEN)?.try_into().map_err(|_| bad())?;
@@ -692,12 +754,7 @@ pub fn parse_root_document(doc: &[u8]) -> Result<ParsedRoot, TufError> {
     }
     let mut keys = Vec::with_capacity(key_count);
     for ((id, kind), len) in ids.into_iter().zip(kinds).zip(lens) {
-        let kind = match *kind {
-            KEY_KIND_ED25519 => RoleKeyKind::Ed25519,
-            KEY_KIND_ECDSA_P256 => RoleKeyKind::EcdsaP256,
-            KEY_KIND_RSA_PSS_SHA256 => RoleKeyKind::RsaPssSha256,
-            _ => return Err(bad()),
-        };
+        let kind = RoleKeyKind::from_code(*kind).ok_or_else(bad)?;
         keys.push(DecodedKey {
             id,
             kind,
@@ -705,22 +762,23 @@ pub fn parse_root_document(doc: &[u8]) -> Result<ParsedRoot, TufError> {
         });
     }
     let mut roles = Vec::with_capacity(role_count);
-    for fields in nums[ROOT_HEAD_WORDS + 2 * key_count..].chunks(ROOT_ROLE_FIELDS) {
-        let role = match fields[0] {
-            1 => RootRole::Root,
-            2 => RootRole::Snapshot,
-            3 => RootRole::Targets,
-            4 => RootRole::Timestamp,
-            5 => RootRole::DelegatedTargets,
+    for fields in nums[ROOT_HEAD_WORDS + ROOT_KEY_WORDS * key_count..].chunks(ROOT_ROLE_FIELDS) {
+        let role = match fields[ROOT_ROLE_FIELD_ROLE] {
+            ROLE_ROOT => RootRole::Root,
+            ROLE_SNAPSHOT => RootRole::Snapshot,
+            ROLE_TARGETS => RootRole::Targets,
+            ROLE_TIMESTAMP => RootRole::Timestamp,
+            ROLE_DELEGATED_TARGETS => RootRole::DelegatedTargets,
             _ => return Err(bad()),
         };
-        let mut keyids = Vec::with_capacity(fields[2] as usize);
-        for _ in 0..fields[2] {
+        let keyid_count = fields[ROOT_ROLE_FIELD_KEYID_COUNT];
+        let mut keyids = Vec::with_capacity(keyid_count as usize);
+        for _ in 0..keyid_count {
             keyids.push(take(&mut rest, KEYID_LEN)?.try_into().map_err(|_| bad())?);
         }
         roles.push(RootRoleKeys {
             role,
-            threshold: fields[1],
+            threshold: fields[ROOT_ROLE_FIELD_THRESHOLD],
             keyids,
         });
     }
@@ -746,6 +804,12 @@ pub struct ParsedSignature {
 }
 
 const SIGS_OK: u64 = 0;
+// Words of `tuf_parse_signatures`: the count, then a keyid length and a sig length per entry.
+const SIGS_NUM_COUNT: usize = 0;
+const SIGS_HEAD_WORDS: usize = 1;
+const SIGS_ENTRY_KEYID_LEN: usize = 0;
+const SIGS_ENTRY_SIG_LEN: usize = 1;
+const SIGS_ENTRY_WORDS: usize = 2;
 
 /// Reads the `signatures` array of a signed metadata document with
 /// `@vesper/loom-tuf`, as `tough` reads `Vec<Signature>`.
@@ -756,14 +820,17 @@ pub fn parse_signatures(doc: &[u8]) -> Result<Vec<ParsedSignature>, TufError> {
     if binding::tuf_parse_signatures(doc, &mut nums, &mut blob) != SIGS_OK || nums.is_empty() {
         return Err(bad());
     }
-    let count = nums[0] as usize;
-    if nums.len() != 1 + 2 * count {
+    let count = nums[SIGS_NUM_COUNT] as usize;
+    if nums.len() != SIGS_HEAD_WORDS + SIGS_ENTRY_WORDS * count {
         return Err(bad());
     }
     let mut rest = blob.as_slice();
     let mut sigs = Vec::with_capacity(count);
-    for lens in nums[1..].chunks(2) {
-        let (id_len, sig_len) = (lens[0] as usize, lens[1] as usize);
+    for lens in nums[SIGS_HEAD_WORDS..].chunks(SIGS_ENTRY_WORDS) {
+        let (id_len, sig_len) = (
+            lens[SIGS_ENTRY_KEYID_LEN] as usize,
+            lens[SIGS_ENTRY_SIG_LEN] as usize,
+        );
         if rest.len() < id_len + sig_len {
             return Err(bad());
         }
@@ -875,7 +942,18 @@ pub struct ParsedMetaRole {
 }
 
 const META_OK: u64 = 0;
+// Head words of `tuf_parse_meta_role`.
+const META_NUM_VERSION: usize = 0;
+const META_NUM_EXPIRES_LEN: usize = 1;
+const META_NUM_PAYLOAD_LEN: usize = 2;
+const META_NUM_COUNT: usize = 3;
 const META_HEAD_WORDS: usize = 4;
+// Words of one `meta` entry.
+const META_ENTRY_NAME_LEN: usize = 0;
+const META_ENTRY_VERSION: usize = 1;
+const META_ENTRY_FLAGS: usize = 2;
+const META_ENTRY_LENGTH: usize = 3;
+const META_ENTRY_SHA_LEN: usize = 4;
 const META_ENTRY_WORDS: usize = 5;
 const META_HAS_LENGTH: u64 = 1;
 const META_HAS_HASHES: u64 = 2;
@@ -894,10 +972,10 @@ pub fn parse_meta_role(doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
         return Err(bad());
     }
     let (version, expires_len, payload_len, count) = (
-        nums[0],
-        nums[1] as usize,
-        nums[2] as usize,
-        nums[3] as usize,
+        nums[META_NUM_VERSION],
+        nums[META_NUM_EXPIRES_LEN] as usize,
+        nums[META_NUM_PAYLOAD_LEN] as usize,
+        nums[META_NUM_COUNT] as usize,
     );
     if nums.len() != META_HEAD_WORDS + META_ENTRY_WORDS * count
         || blob.len() < payload_len + expires_len
@@ -914,11 +992,11 @@ pub fn parse_meta_role(doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
     let mut files = Vec::with_capacity(count);
     for entry in nums[META_HEAD_WORDS..].chunks(META_ENTRY_WORDS) {
         let (name_len, file_version, flags, length, sha_len) = (
-            entry[0] as usize,
-            entry[1],
-            entry[2],
-            entry[3],
-            entry[4] as usize,
+            entry[META_ENTRY_NAME_LEN] as usize,
+            entry[META_ENTRY_VERSION],
+            entry[META_ENTRY_FLAGS],
+            entry[META_ENTRY_LENGTH],
+            entry[META_ENTRY_SHA_LEN] as usize,
         );
         if rest.len() < name_len + sha_len {
             return Err(bad());
@@ -960,7 +1038,7 @@ fn verify_meta_role(
 /// and `meta` holds exactly one entry, `snapshot.json`.
 pub fn verify_timestamp(root: &ParsedRoot, doc: &[u8]) -> Result<ParsedMetaRole, TufError> {
     let parsed = verify_meta_role(root, RootRole::Timestamp, doc)?;
-    if parsed.files.len() != 1 || parsed.files[0].name != "snapshot.json" {
+    if parsed.files.len() != 1 || parsed.files[0].name != SNAPSHOT_METADATA {
         return fail("timestamp meta must hold exactly snapshot.json");
     }
     Ok(parsed)
@@ -1017,9 +1095,31 @@ pub struct ParsedTargets {
 }
 
 const TGT_OK: u64 = 0;
+// Head words of `tuf_parse_targets`.
+const TGT_NUM_VERSION: usize = 0;
+const TGT_NUM_EXPIRES_LEN: usize = 1;
+const TGT_NUM_PAYLOAD_LEN: usize = 2;
+const TGT_NUM_TARGET_COUNT: usize = 3;
+const TGT_NUM_HAS_DELEGATIONS: usize = 4;
+const TGT_NUM_KEY_COUNT: usize = 5;
+const TGT_NUM_ROLE_COUNT: usize = 6;
 const TGT_HEAD_WORDS: usize = 7;
+// Words of one target entry.
+const TGT_ENTRY_NAME_LEN: usize = 0;
+const TGT_ENTRY_LENGTH: usize = 1;
+const TGT_ENTRY_SHA_LEN: usize = 2;
 const TGT_ENTRY_WORDS: usize = 3;
+// Words of one delegation key.
+const TGT_KEY_KIND: usize = 0;
+const TGT_KEY_PUBLIC_LEN: usize = 1;
 const TGT_KEY_WORDS: usize = 2;
+// Words of one delegated role.
+const TGT_ROLE_NAME_LEN: usize = 0;
+const TGT_ROLE_THRESHOLD: usize = 1;
+const TGT_ROLE_TERMINATING: usize = 2;
+const TGT_ROLE_KEYID_COUNT: usize = 3;
+const TGT_ROLE_PATH_KIND: usize = 4;
+const TGT_ROLE_PATH_COUNT: usize = 5;
 const TGT_ROLE_WORDS: usize = 6;
 
 const TGT_PATH_NONE: u64 = 0;
@@ -1038,13 +1138,13 @@ pub fn parse_targets_document(doc: &[u8]) -> Result<ParsedTargets, TufError> {
     {
         return Err(bad());
     }
-    let version = nums[0];
-    let expires_len = nums[1] as usize;
-    let payload_len = nums[2] as usize;
-    let target_count = nums[3] as usize;
-    let has_delegations = nums[4] != 0;
-    let key_count = nums[5] as usize;
-    let role_count = nums[6] as usize;
+    let version = nums[TGT_NUM_VERSION];
+    let expires_len = nums[TGT_NUM_EXPIRES_LEN] as usize;
+    let payload_len = nums[TGT_NUM_PAYLOAD_LEN] as usize;
+    let target_count = nums[TGT_NUM_TARGET_COUNT] as usize;
+    let has_delegations = nums[TGT_NUM_HAS_DELEGATIONS] != 0;
+    let key_count = nums[TGT_NUM_KEY_COUNT] as usize;
+    let role_count = nums[TGT_NUM_ROLE_COUNT] as usize;
 
     let entry_start = TGT_HEAD_WORDS;
     let key_start = entry_start + TGT_ENTRY_WORDS * target_count;
@@ -1055,7 +1155,7 @@ pub fn parse_targets_document(doc: &[u8]) -> Result<ParsedTargets, TufError> {
     }
     let total_paths: usize = nums[role_start..path_lens_start]
         .chunks(TGT_ROLE_WORDS)
-        .map(|r| r[5] as usize)
+        .map(|r| r[TGT_ROLE_PATH_COUNT] as usize)
         .sum();
     if nums.len() != path_lens_start + total_paths {
         return Err(bad());
@@ -1081,9 +1181,9 @@ pub fn parse_targets_document(doc: &[u8]) -> Result<ParsedTargets, TufError> {
 
     let mut targets = Vec::with_capacity(target_count);
     for entry in nums[entry_start..key_start].chunks(TGT_ENTRY_WORDS) {
-        let name_len = entry[0] as usize;
-        let length = entry[1];
-        let sha_len = entry[2] as usize;
+        let name_len = entry[TGT_ENTRY_NAME_LEN] as usize;
+        let length = entry[TGT_ENTRY_LENGTH];
+        let sha_len = entry[TGT_ENTRY_SHA_LEN] as usize;
         let name = String::from_utf8(take(&mut rest, name_len)?).map_err(|_| bad())?;
         let sha256 = take(&mut rest, sha_len)?;
         targets.push(TargetEntry {
@@ -1104,28 +1204,23 @@ pub fn parse_targets_document(doc: &[u8]) -> Result<ParsedTargets, TufError> {
             .into_iter()
             .zip(nums[key_start..role_start].chunks(TGT_KEY_WORDS))
         {
-            let kind = match kfields[0] {
-                KEY_KIND_ED25519 => RoleKeyKind::Ed25519,
-                KEY_KIND_ECDSA_P256 => RoleKeyKind::EcdsaP256,
-                KEY_KIND_RSA_PSS_SHA256 => RoleKeyKind::RsaPssSha256,
-                _ => return Err(bad()),
-            };
+            let kind = RoleKeyKind::from_code(kfields[TGT_KEY_KIND]).ok_or_else(bad)?;
             keys.push(DecodedKey {
                 id,
                 kind,
-                public: take(&mut rest, kfields[1] as usize)?,
+                public: take(&mut rest, kfields[TGT_KEY_PUBLIC_LEN] as usize)?,
             });
         }
         let path_lens = &nums[path_lens_start..];
         let mut path_idx = 0usize;
         let mut roles = Vec::with_capacity(role_count);
         for rfields in nums[role_start..path_lens_start].chunks(TGT_ROLE_WORDS) {
-            let name_len = rfields[0] as usize;
-            let threshold = rfields[1];
-            let terminating = rfields[2] != 0;
-            let rkid_count = rfields[3] as usize;
-            let path_kind = rfields[4];
-            let path_count = rfields[5] as usize;
+            let name_len = rfields[TGT_ROLE_NAME_LEN] as usize;
+            let threshold = rfields[TGT_ROLE_THRESHOLD];
+            let terminating = rfields[TGT_ROLE_TERMINATING] != 0;
+            let rkid_count = rfields[TGT_ROLE_KEYID_COUNT] as usize;
+            let path_kind = rfields[TGT_ROLE_PATH_KIND];
+            let path_count = rfields[TGT_ROLE_PATH_COUNT] as usize;
             let name = String::from_utf8(take(&mut rest, name_len)?).map_err(|_| bad())?;
             let mut rkeyids = Vec::with_capacity(rkid_count);
             for _ in 0..rkid_count {
@@ -1287,7 +1382,7 @@ async fn verify_target_inner(
         limits,
     } = request;
     if repository_id.is_empty()
-        || repository_id.len() > 256
+        || repository_id.len() > MAX_REPOSITORY_ID_BYTES
         || repository_id.chars().any(char::is_control)
     {
         return fail("invalid repository identity");
@@ -1331,7 +1426,7 @@ async fn verify_target_inner(
         .as_ref()
         .map(|checkpoint| checkpoint.state.clone())
         .unwrap_or_else(|| State {
-            schema_version: 2,
+            schema_version: CHECKPOINT_SCHEMA_VERSION,
             repository_id: repository_id.clone(),
             bootstrap_sha256: bootstrap_sha256.clone(),
             roots: roots.clone(),
@@ -1343,8 +1438,8 @@ async fn verify_target_inner(
     *progress = Some(make_checkpoint(initial, &limits)?);
 
     let staging = tempfile::tempdir()?;
-    let metadata = staging.path().join("metadata");
-    let targets = staging.path().join("targets");
+    let metadata = staging.path().join(STAGING_METADATA_DIR);
+    let targets = staging.path().join(STAGING_TARGETS_DIR);
     let mut files = 0;
     snapshot_tree(&metadata_dir, &metadata, &limits, true, &mut files)?;
     snapshot_tree(&targets_dir, &targets, &limits, false, &mut files)?;
@@ -1362,7 +1457,7 @@ async fn verify_target_inner(
     {
         return fail("root update version overflow");
     }
-    let datastore = staging.path().join("state");
+    let datastore = staging.path().join(STAGING_DATASTORE_DIR);
     fs::create_dir(&datastore)?;
     let loader =
         RepositoryLoader::new(current, directory_url(&metadata)?, directory_url(&targets)?);
@@ -1418,7 +1513,7 @@ async fn verify_target_inner(
         limits: &limits,
         count: 0,
     }
-    .check(&repo.targets().signed, "targets", 0)?;
+    .check(&repo.targets().signed, TARGETS_ROLE, 0)?;
     let role_versions: BTreeMap<_, _> = repo
         .snapshot()
         .signed
@@ -1447,7 +1542,7 @@ async fn verify_target_inner(
     let start_root = parse_root_document(current)?.version;
     let final_root = repo.root().signed.version.get();
     for version in start_root + 1..=final_root {
-        let bytes = fs::read(metadata.join(format!("{version}.root.json")))?;
+        let bytes = fs::read(metadata.join(versioned_name(version, ROOT_METADATA)))?;
         roots.push(bytes);
     }
     validate_root_chain(&roots, &bootstrap_root, &limits)?;
@@ -1486,7 +1581,7 @@ async fn verify_target_inner(
     }
     let now = jiff::Timestamp::now();
     let last_clock: jiff::Timestamp =
-        serde_json::from_slice(&fs::read(datastore.join("latest_known_time.json"))?)
+        serde_json::from_slice(&fs::read(datastore.join(TOUGH_CLOCK_SAMPLE))?)
             .map_err(|e| TufError(format!("invalid private clock sample: {e}")))?;
     let progress_time: jiff::Timestamp = progress
         .as_ref()
@@ -1516,7 +1611,7 @@ async fn verify_target_inner(
         roles: role_versions.clone(),
     };
     let state = State {
-        schema_version: 2,
+        schema_version: CHECKPOINT_SCHEMA_VERSION,
         repository_id,
         bootstrap_sha256,
         roots,
@@ -1669,7 +1764,7 @@ fn validate_limits(l: &Limits) -> Result<(), TufError> {
 }
 
 fn make_checkpoint(mut state: State, limits: &Limits) -> Result<Checkpoint, TufError> {
-    state.schema_version = 2;
+    state.schema_version = CHECKPOINT_SCHEMA_VERSION;
     let checkpoint = Checkpoint {
         checksum: state_checksum(&state)?,
         state,
@@ -1679,6 +1774,13 @@ fn make_checkpoint(mut state: State, limits: &Limits) -> Result<Checkpoint, TufE
     }
     Ok(checkpoint)
 }
+
+/// The widest `verified_at` a checkpoint can carry, used to size its wire budget.
+const LATEST_VERIFIED_AT: &str = "9999-12-31T23:59:59.999999999Z";
+
+// Tough reserializes accepted metadata, so a private copy may outgrow its source file.
+const PRIVATE_METADATA_EXPANSION: u64 = 4;
+const PRIVATE_METADATA_SLACK_BYTES: u64 = 1024;
 
 /// Reserve enough wire space for every root/floor this immutable snapshot could authenticate.
 /// This runs before Tough, so a later accepted step cannot exceed the configured return budget.
@@ -1695,7 +1797,8 @@ fn reserve_checkpoint_budget(
         if let Some(version) = path
             .file_name()
             .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_suffix(".root.json"))
+            .and_then(|n| n.strip_suffix(ROOT_METADATA))
+            .and_then(|n| n.strip_suffix(VERSION_SEPARATOR))
             .and_then(|n| n.parse::<u64>().ok())
             && version > current_root
         {
@@ -1703,7 +1806,7 @@ fn reserve_checkpoint_budget(
         }
         let value: serde_json::Value =
             serde_json::from_slice(&fs::read(&path)?).map_err(|e| TufError(e.to_string()))?;
-        if value["signed"]["_type"] == "snapshot"
+        if value["signed"]["_type"] == SNAPSHOT_TYPE
             && let Some(meta) = value["signed"]["meta"].as_object()
         {
             for name in meta.keys() {
@@ -1719,7 +1822,7 @@ fn reserve_checkpoint_budget(
     }
     upper.timestamp_version = u64::MAX;
     upper.snapshot_version = u64::MAX;
-    upper.verified_at = "9999-12-31T23:59:59.999999999Z".into();
+    upper.verified_at = LATEST_VERIFIED_AT.into();
     make_checkpoint(upper, limits).map(|_| ())
 }
 
@@ -1731,8 +1834,8 @@ fn private_file(path: &Path, limits: &Limits) -> Result<Option<Vec<u8>>, TufErro
             // original repository files already passed the strict source-file ceiling.
             let ceiling = limits
                 .metadata_file_bytes
-                .saturating_mul(4)
-                .saturating_add(1024);
+                .saturating_mul(PRIVATE_METADATA_EXPANSION)
+                .saturating_add(PRIVATE_METADATA_SLACK_BYTES);
             file.take(ceiling.saturating_add(1))
                 .read_to_end(&mut bytes)?;
             if bytes.len() as u64 > ceiling {
@@ -1750,7 +1853,7 @@ fn refresh_progress_clock(
     limits: &Limits,
     progress: &mut Option<Checkpoint>,
 ) -> Result<(), TufError> {
-    let bytes = private_file(&datastore.join("latest_known_time.json"), limits)?
+    let bytes = private_file(&datastore.join(TOUGH_CLOCK_SAMPLE), limits)?
         .ok_or_else(|| TufError("missing private clock sample".into()))?;
     let sampled: jiff::Timestamp = serde_json::from_slice(&bytes)
         .map_err(|e| TufError(format!("invalid private clock sample: {e}")))?;
@@ -1781,7 +1884,7 @@ fn harvest_progress(
     progress: &mut Option<Checkpoint>,
 ) -> Result<(), TufError> {
     let clock_result = refresh_progress_clock(datastore, limits, progress);
-    let Some(root_bytes) = private_file(&datastore.join("root.json"), limits)? else {
+    let Some(root_bytes) = private_file(&datastore.join(ROOT_METADATA), limits)? else {
         return clock_result;
     };
     let persisted_root = bounded_root(&root_bytes, limits)?;
@@ -1795,8 +1898,11 @@ fn harvest_progress(
         return fail("private root version rollback");
     }
     for version in old_root.signed.version.get() + 1..=persisted_root.signed.version.get() {
-        let bytes = private_file(&metadata.join(format!("{version}.root.json")), limits)?
-            .ok_or_else(|| TufError("missing authenticated root chain member".into()))?;
+        let bytes = private_file(
+            &metadata.join(versioned_name(version, ROOT_METADATA)),
+            limits,
+        )?
+        .ok_or_else(|| TufError("missing authenticated root chain member".into()))?;
         state.roots.push(bytes);
     }
     validate_root_chain(&state.roots, bootstrap, limits)?;
@@ -1805,7 +1911,7 @@ fn harvest_progress(
     }
     // Root authentication survives expiry or any subsequent metadata failure.
     *progress = Some(make_checkpoint(state.clone(), limits)?);
-    let Some(timestamp_bytes) = private_file(&datastore.join("timestamp.json"), limits)? else {
+    let Some(timestamp_bytes) = private_file(&datastore.join(TIMESTAMP_METADATA), limits)? else {
         return clock_result;
     };
     let timestamp: Signed<Timestamp> = serde_json::from_slice(&timestamp_bytes)
@@ -1817,7 +1923,7 @@ fn harvest_progress(
     let pin = timestamp
         .signed
         .meta
-        .get("snapshot.json")
+        .get(SNAPSHOT_METADATA)
         .ok_or_else(|| TufError("private timestamp lacks snapshot pin".into()))?;
     if timestamp.signed.meta.len() != 1 || timestamp.signed.expires < started {
         return fail("invalid accepted timestamp metadata");
@@ -1832,7 +1938,7 @@ fn harvest_progress(
     // cannot be retrieved or verified. Do not wait for a complete snapshot before retaining it.
     state.snapshot_version = pin.version.get();
     *progress = Some(make_checkpoint(state.clone(), limits)?);
-    let Some(snapshot_bytes) = private_file(&datastore.join("snapshot.json"), limits)? else {
+    let Some(snapshot_bytes) = private_file(&datastore.join(SNAPSHOT_METADATA), limits)? else {
         return clock_result;
     };
     let snapshot: Signed<Snapshot> = serde_json::from_slice(&snapshot_bytes)
@@ -1843,14 +1949,14 @@ fn harvest_progress(
         .map_err(|e| TufError(format!("private snapshot authentication: {e}")))?;
     if snapshot.signed.version != pin.version
         || snapshot.signed.expires < started
-        || !snapshot.signed.meta.contains_key("targets.json")
+        || !snapshot.signed.meta.contains_key(TARGETS_METADATA)
     {
         return fail("invalid accepted snapshot metadata");
     }
     let name = if persisted_root.signed.consistent_snapshot {
-        format!("{}.snapshot.json", pin.version)
+        versioned_name(pin.version, SNAPSHOT_METADATA)
     } else {
-        "snapshot.json".into()
+        SNAPSHOT_METADATA.into()
     };
     let original = private_file(&metadata.join(name), limits)?
         .ok_or_else(|| TufError("missing pinned snapshot source".into()))?;
@@ -1902,7 +2008,7 @@ impl MetadataLengthCheck<'_> {
         if depth > self.limits.directory_depth || self.count > self.limits.roles {
             return fail("metadata length traversal exceeds limit");
         }
-        let key = format!("{role_name}.json");
+        let key = role_metadata_name(role_name);
         let pin = self
             .snapshot
             .meta
@@ -1912,9 +2018,9 @@ impl MetadataLengthCheck<'_> {
             // Match Tough's role-name escaping while retaining escapes in the filesystem filename.
             let encoded = percent_encode_role(role_name);
             let filename = if self.consistent {
-                format!("{}.{encoded}.json", pin.version)
+                versioned_name(pin.version, &role_metadata_name(&encoded))
             } else {
-                format!("{encoded}.json")
+                role_metadata_name(&encoded)
             };
             let bytes = private_file(&self.metadata.join(filename), self.limits)?
                 .ok_or_else(|| TufError(format!("missing loaded metadata source: {key}")))?;
@@ -1934,7 +2040,10 @@ impl MetadataLengthCheck<'_> {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    const HEX_PAIR_STRIDE: usize = 2;
+    let mut out = vec![0u8; bytes.len() * HEX_PAIR_STRIDE];
+    binding::tuf_hex_digest(bytes, &mut out);
+    String::from_utf8(out).unwrap_or_default()
 }
 fn validate_checkpoint(
     old: &Checkpoint,
@@ -1953,7 +2062,7 @@ fn validate_checkpoint(
         old.state.role_versions.len() as u64,
         limits.roles as u64,
         old.state.role_versions.values().any(|x| *x == 0),
-        old.state.role_versions.contains_key("targets.json"),
+        old.state.role_versions.contains_key(TARGETS_METADATA),
     ) || old.state.repository_id != repository
         || old.state.bootstrap_sha256 != bootstrap_hash
         || old.checksum != state_checksum(&old.state)?
@@ -1967,15 +2076,26 @@ fn validate_root_chain(
     bootstrap: &[u8],
     limits: &Limits,
 ) -> Result<(), TufError> {
-    if roots.is_empty() || roots.len() > limits.root_updates || roots[0] != bootstrap {
-        return fail("invalid checkpoint root chain");
+    const ROOT_CHAIN_OK: u64 = 0;
+    const ROOT_CHAIN_INVALID: u64 = 1;
+    let head_matches = roots
+        .first()
+        .is_some_and(|head| head.as_slice() == bootstrap);
+    let tail_lens: Vec<u64> = roots.iter().skip(1).map(|r| r.len() as u64).collect();
+    match binding::tuf_check_root_chain_bounds(
+        roots.len() as u64,
+        limits.root_updates as u64,
+        head_matches,
+        &tail_lens,
+        limits.metadata_file_bytes,
+    ) {
+        ROOT_CHAIN_OK => {}
+        ROOT_CHAIN_INVALID => return fail("invalid checkpoint root chain"),
+        _ => return fail("checkpoint root exceeds limit"),
     }
     bound_json_bytes(bootstrap, limits, "invalid root JSON")?;
     let mut old = verify_trusted_root(bootstrap)?;
     for bytes in &roots[1..] {
-        if bytes.len() as u64 > limits.metadata_file_bytes {
-            return fail("checkpoint root exceeds limit");
-        }
         bound_json_bytes(bytes, limits, "invalid root JSON")?;
         old = verify_root_update(&old, bytes)?;
     }
@@ -2023,7 +2143,7 @@ impl ExpiryWords {
                     buf[*len] = word;
                     *len += 1;
                 } else {
-                    let mut vec = Vec::with_capacity(STACK_EXPIRY_NODES * 2);
+                    let mut vec = Vec::with_capacity(STACK_EXPIRY_NODES * SPILL_GROWTH);
                     vec.extend_from_slice(&buf[..]);
                     vec.push(word);
                     *self = Self::Heap(vec);
@@ -2111,6 +2231,12 @@ fn snapshot_tree(
     let mut total = 0;
     copy_directory(&source, output, limits, metadata, files, &mut total, 0)
 }
+/// The superuser's uid.
+#[cfg(unix)]
+const ROOT_UID: u32 = 0;
+/// Group- and world-write permission bits.
+#[cfg(unix)]
+const GROUP_OTHER_WRITE_BITS: u32 = 0o022;
 /// Returns whether `link` is a symlink an unprivileged process cannot create or replace: the
 /// link and its parent directory are owned by root, and the parent is not group- or
 /// world-writable. This admits operating-system links such as macOS's `/var`, `/tmp` and `/etc`
@@ -2123,11 +2249,11 @@ fn trusted_system_link(link: &Path) -> Result<bool, TufError> {
     };
     let info = fs::symlink_metadata(link)?;
     let parent_info = fs::symlink_metadata(parent)?;
-    Ok(info.uid() == 0
+    Ok(info.uid() == ROOT_UID
         && parent_info.is_dir()
         && !is_link(&parent_info)
-        && parent_info.uid() == 0
-        && parent_info.mode() & 0o022 == 0)
+        && parent_info.uid() == ROOT_UID
+        && parent_info.mode() & GROUP_OTHER_WRITE_BITS == 0)
 }
 #[cfg(not(unix))]
 fn trusted_system_link(_link: &Path) -> Result<bool, TufError> {
@@ -2137,7 +2263,8 @@ fn is_link(info: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if info.file_attributes() & 0x400 != 0 {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return true;
         }
     }
@@ -2206,7 +2333,8 @@ fn copy_directory(
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
-                options.custom_flags(0x00200000);
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
             let file = options.open(entry.path())?;
             let opened = file.metadata()?;
@@ -2244,7 +2372,7 @@ fn preflight_metadata(directory: &Path, limits: &Limits) -> Result<(), TufError>
     let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
+        if path.extension().is_none_or(|ext| ext != METADATA_EXTENSION) {
             return fail("metadata contains a non-JSON file");
         }
         let raw = fs::read(&path)?;
@@ -2271,7 +2399,7 @@ fn preflight_metadata(directory: &Path, limits: &Limits) -> Result<(), TufError>
             // or a consistent-snapshot version. Conservatively attach both aliases;
             // dropping the raw name would disconnect genuine outgoing graph edges.
             let mut stems = vec![stem];
-            if let Some((version, name)) = stem.split_once('.')
+            if let Some((version, name)) = stem.split_once(VERSION_SEPARATOR)
                 && version.parse::<u64>().is_ok()
             {
                 stems.push(name);
@@ -2304,6 +2432,11 @@ fn preflight_metadata(directory: &Path, limits: &Limits) -> Result<(), TufError>
     check_graph_depth_port(&graph, limits)
 }
 
+// Adjacency words of `tuf_check_graph_depth`: the node count, then per node its child
+// count and child ids (a capacity hint assumes one child each).
+const GRAPH_HEAD_WORDS: usize = 1;
+const GRAPH_NODE_WORDS_HINT: usize = 2;
+
 fn check_graph_depth_port(
     graph: &BTreeMap<String, Vec<String>>,
     limits: &Limits,
@@ -2316,7 +2449,7 @@ fn check_graph_depth_port(
         ids.insert(name.as_str(), idx as u64);
     }
     let node_count = graph.len() as u64;
-    let mut adj_words = Vec::with_capacity(1 + graph.len() * 2);
+    let mut adj_words = Vec::with_capacity(GRAPH_HEAD_WORDS + graph.len() * GRAPH_NODE_WORDS_HINT);
     adj_words.push(node_count);
     for children in graph.values() {
         adj_words.push(children.len() as u64);
@@ -2496,6 +2629,312 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "tuf::check_targets_expiry port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn normalize_expires_reference(payload: Vec<u8>, raw: &str, ts: jiff::Timestamp) -> Vec<u8> {
+        let normalized = expires_text(ts);
+        if normalized == raw {
+            return payload;
+        }
+        let field = expires_field(raw).into_bytes();
+        let Some(at) = payload.windows(field.len()).position(|w| w == field) else {
+            return payload;
+        };
+        let mut out = payload[..at].to_vec();
+        out.extend_from_slice(expires_field(&normalized).as_bytes());
+        out.extend_from_slice(&payload[at + field.len()..]);
+        out
+    }
+
+    #[test]
+    fn vesper_normalize_expires_matches_reference() {
+        let ts: jiff::Timestamp = "2030-01-02T03:04:05.123000000Z".parse().unwrap();
+        let cases = [
+            (
+                br#"{"_type":"root","expires":"2030-01-02T03:04:05.123000Z","version":1}"#.to_vec(),
+                "2030-01-02T03:04:05.123000Z",
+            ),
+            (
+                br#"{"_type":"root","expires":"2030-01-02T03:04:05.123Z","version":1}"#.to_vec(),
+                "2030-01-02T03:04:05.123Z",
+            ),
+            (
+                br#"{"_type":"root","version":1}"#.to_vec(),
+                "2030-01-02T03:04:05.123000Z",
+            ),
+            (b"".to_vec(), "2030-01-02T03:04:05.123000Z"),
+        ];
+        for (payload, raw) in cases {
+            assert_eq!(
+                normalize_expires(payload.clone(), raw, ts),
+                normalize_expires_reference(payload, raw, ts),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_normalize_expires() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let ts: jiff::Timestamp = "2030-01-02T03:04:05.123000000Z".parse().unwrap();
+        let raw = "2030-01-02T03:04:05.123000Z";
+        let payload =
+            br#"{"_type":"root","expires":"2030-01-02T03:04:05.123000Z","version":1}"#.to_vec();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(normalize_expires(
+                std::hint::black_box(payload.clone()),
+                raw,
+                ts,
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(normalize_expires_reference(
+                std::hint::black_box(payload.clone()),
+                raw,
+                ts,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::normalize_expires port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn hex_digest_reference(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn vesper_hex_digest_matches_reference() {
+        let cases: [&[u8]; 4] = [
+            b"",
+            b"\x00",
+            b"\x01\x09\x0a\x0f\x10\x9f\xa0\xff",
+            &[0x5a; 32],
+        ];
+        for bytes in cases {
+            assert_eq!(hex_digest(bytes), hex_digest_reference(bytes));
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_hex_digest() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let bytes = [0xab_u8; 32];
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(hex_digest(std::hint::black_box(&bytes)));
+        };
+        let rust = || {
+            std::hint::black_box(hex_digest_reference(std::hint::black_box(&bytes)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::hex_digest port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn expires_text_reference(ts: jiff::Timestamp) -> String {
+        const MILLI: i32 = 1_000_000;
+        const MICRO: i32 = 1_000;
+        const MILLI_DIGITS: usize = 3;
+        const MICRO_DIGITS: usize = 6;
+        const NANO_DIGITS: usize = 9;
+        let nanos = ts.subsec_nanosecond();
+        let precision = if nanos == 0 {
+            0
+        } else if nanos % MILLI == 0 {
+            MILLI_DIGITS
+        } else if nanos % MICRO == 0 {
+            MICRO_DIGITS
+        } else {
+            NANO_DIGITS
+        };
+        format!("{ts:.precision$}")
+    }
+
+    #[test]
+    fn vesper_expires_text_matches_reference() {
+        for s in [
+            "2030-01-02T03:04:05Z",
+            "2030-01-02T03:04:05.123Z",
+            "2030-01-02T03:04:05.123456Z",
+            "2030-01-02T03:04:05.123456789Z",
+            "1969-12-31T23:59:59.500Z",
+        ] {
+            let ts: jiff::Timestamp = s.parse().unwrap();
+            assert_eq!(expires_text(ts), expires_text_reference(ts), "ts={s}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_expires_text() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let ts: jiff::Timestamp = "2030-01-02T03:04:05.123456Z".parse().unwrap();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(expires_text(std::hint::black_box(ts)));
+        };
+        let rust = || {
+            std::hint::black_box(expires_text_reference(std::hint::black_box(ts)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::expires_text port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn check_root_chain_bounds_reference(
+        roots: &[Vec<u8>],
+        bootstrap: &[u8],
+        limits: &Limits,
+    ) -> Result<(), TufError> {
+        if roots.is_empty() || roots.len() > limits.root_updates || roots[0] != bootstrap {
+            return fail("invalid checkpoint root chain");
+        }
+        for bytes in &roots[1..] {
+            if bytes.len() as u64 > limits.metadata_file_bytes {
+                return fail("checkpoint root exceeds limit");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vesper_root_chain_bounds_matches_reference() {
+        let limits = Limits {
+            root_updates: 3,
+            metadata_file_bytes: 16,
+            ..Limits::default()
+        };
+        let boot = b"boot";
+        let cases: &[Vec<Vec<u8>>] = &[
+            vec![],
+            vec![b"other".to_vec()],
+            vec![boot.to_vec()],
+            vec![boot.to_vec(), b"ok1".to_vec(), b"ok2".to_vec()],
+            vec![boot.to_vec(), b"1".to_vec(), b"2".to_vec(), b"3".to_vec()],
+            vec![boot.to_vec(), vec![b'x'; 17]],
+        ];
+        for roots in cases {
+            let tail_lens: Vec<u64> = roots.iter().skip(1).map(|r| r.len() as u64).collect();
+            let head_matches = roots.first().is_some_and(|h| h.as_slice() == boot);
+            let got: Result<(), &str> = match binding::tuf_check_root_chain_bounds(
+                roots.len() as u64,
+                limits.root_updates as u64,
+                head_matches,
+                &tail_lens,
+                limits.metadata_file_bytes,
+            ) {
+                0 => Ok(()),
+                1 => Err("invalid checkpoint root chain"),
+                _ => Err("checkpoint root exceeds limit"),
+            };
+            let want = check_root_chain_bounds_reference(roots, boot, &limits).map_err(|e| {
+                if e.0.contains("exceeds") {
+                    "checkpoint root exceeds limit"
+                } else {
+                    "invalid checkpoint root chain"
+                }
+            });
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_root_chain_bounds() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let limits = Limits::default();
+        let boot = b"boot";
+        let roots = vec![boot.to_vec(), b"r2".to_vec(), b"r3".to_vec()];
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let tail_lens: Vec<u64> = roots.iter().skip(1).map(|r| r.len() as u64).collect();
+            let head_matches = roots.first().is_some_and(|h| h.as_slice() == boot);
+            let _ = std::hint::black_box(binding::tuf_check_root_chain_bounds(
+                roots.len() as u64,
+                limits.root_updates as u64,
+                head_matches,
+                &tail_lens,
+                limits.metadata_file_bytes,
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(check_root_chain_bounds_reference(
+                std::hint::black_box(&roots),
+                boot,
+                &limits,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::root_chain_bounds port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]
