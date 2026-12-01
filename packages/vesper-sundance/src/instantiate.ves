@@ -97,15 +97,21 @@ pub struct Witness {
     pub instances: ChunkSeq[Instance],
     pub proof: Refutation
 }
+pub copy struct MultiplicativeMatch {
+    pub term: u64,
+    pub axiom: u64,
+    pub instances: u64
+}
 pub struct QuantifierResult {
     pub witness: Option[Witness],
     pub trigger_growth: TriggerGrowth,
-    pub multiplicative_term: Option[u64]
+    pub multiplicative_term: Option[u64],
+    pub multiplicative_match: Option[MultiplicativeMatch]
 }
 struct MatchCounts {
     enabled: bool,
     counts: FlatTable[u64, u64],
-    multiplicative: Option[u64]
+    multiplicative: Option[MultiplicativeMatch]
 }
 fn match_counts(enabled: bool) -> MatchCounts {
     MatchCounts {
@@ -114,14 +120,19 @@ fn match_counts(enabled: bool) -> MatchCounts {
         multiplicative: Option::None
     }
 }
-fn count_match(inout matches: MatchCounts, term: u64) {
+fn count_match(inout matches: MatchCounts, term: u64, axiom: u64) {
     if !matches.enabled || matches.multiplicative != Option::None {
         return;
     }
     let count = wrapping_add(matches.counts.get(term).unwrap_or(0), 1);
     let old = matches.counts.insert(term, count);
     if count > MULTIPLICATIVE_INSTANCES {
-        matches.multiplicative = Option::Some(term);
+        matches
+            .multiplicative = Option::Some(MultiplicativeMatch {
+                term: term,
+                axiom: axiom,
+                instances: count
+            });
     }
 }
 
@@ -371,7 +382,7 @@ fn add_instances(
                             return false;
                         }
                         instances.push(sink instance);
-                        count_match(inout matches, g);
+                        count_match(inout matches, g, i);
                         if instances.len() >= limit
                             || wrapping_sub(instances.len(), start) >= batch_size
                         {
@@ -451,6 +462,34 @@ pub fn refute_diagnosed(
     search_budget: u64,
     analysis_budget: u64
 ) -> QuantifierResult {
+    refute_diagnosed_scheduled(
+        in input,
+        in offsets,
+        in t,
+        in sorts,
+        in axioms,
+        instance_limit,
+        match_budget,
+        search_budget,
+        analysis_budget,
+        DEFAULT_BATCH_SIZE,
+        false
+    )
+}
+
+pub fn refute_diagnosed_scheduled(
+    in input: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    in t: Terms,
+    in sorts: ChunkSeq[u64],
+    in axioms: ChunkSeq[Schema],
+    instance_limit: u64,
+    match_budget: u64,
+    search_budget: u64,
+    analysis_budget: u64,
+    batch_size: u64,
+    reverse: bool
+) -> QuantifierResult {
     let trigger_growth = analyze(in axioms, analysis_budget);
     let mut matches = match_counts(true);
     let witness = refute_tracking(
@@ -462,14 +501,18 @@ pub fn refute_diagnosed(
         instance_limit,
         match_budget,
         search_budget,
-        DEFAULT_BATCH_SIZE,
-        false,
+        batch_size,
+        reverse,
         inout matches
     );
     QuantifierResult {
         witness: witness,
         trigger_growth: trigger_growth,
-        multiplicative_term: matches.multiplicative
+        multiplicative_term: match matches.multiplicative {
+            Option::Some(m) => Option::Some(m.term),
+            Option::None => Option::None
+        },
+        multiplicative_match: matches.multiplicative
     }
 }
 
@@ -716,6 +759,13 @@ test {
             && refute(in one(2), in ends, in t, in sorts, in axioms, 1, 128, 128) == Option::None
     }
 
+    fn multiplicative_at(location: Option[MultiplicativeMatch], axiom: u64) -> bool {
+        match location {
+            Option::Some(m) => m.term == 1 && m.axiom == axiom && m.instances == 6,
+            Option::None => false,
+        }
+    }
+
     fn test_multiplicative_warning_preserves_a_checked_refutation() -> bool {
         let mut t = terms();
         t.atom_left.clear();
@@ -754,6 +804,76 @@ test {
         );
         if result.multiplicative_term != Option::Some(1) {
             return false;
+        }
+        if !multiplicative_at(result.multiplicative_match, 5) {
+            return false;
+        }
+        let limited = refute_diagnosed_scheduled(
+            in input,
+            in ends,
+            in t,
+            in sorts,
+            in axioms,
+            5,
+            4096,
+            256,
+            512,
+            2,
+            true
+        );
+        match limited.multiplicative_match {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        match limited.witness {
+            Option::Some(_) => {},
+            Option::None => return false,
+        }
+        let reversed = refute_diagnosed_scheduled(
+            in input,
+            in ends,
+            in t,
+            in sorts,
+            in axioms,
+            6,
+            4096,
+            256,
+            512,
+            6,
+            true
+        );
+        if !multiplicative_at(reversed.multiplicative_match, 0) {
+            return false;
+        }
+        match reversed.witness {
+            Option::Some(_) => {},
+            Option::None => return false,
+        }
+        // A single disjunctive goal needs all six instances. The warning
+        // must count across solves when no batch can hold all of them.
+        let disjunction = two(0, input.len());
+        let incremental = refute_diagnosed_scheduled(
+            in input,
+            in disjunction,
+            in t,
+            in sorts,
+            in axioms,
+            6,
+            4096,
+            256,
+            512,
+            2,
+            true
+        );
+        match incremental.multiplicative_match {
+            Option::Some(m) => if m.term != 1 || m.instances != 6 {
+                return false;
+            },
+            Option::None => return false,
+        }
+        match incremental.witness {
+            Option::Some(_) => {},
+            Option::None => return false,
         }
         match result.witness {
             Option::Some(v) =>
