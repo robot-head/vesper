@@ -1,4 +1,4 @@
-// Check a conjunction of difference inequalities over mathematical Int.
+// Check conjunctions of exact inequalities over mathematical Int.
 // A distinguished variable represents zero. All constraints depend only
 // on differences, so any model can be translated to put this variable at zero.
 use self::scalar_view::{ScalarDomain, domain, bounds, take_view};
@@ -16,6 +16,7 @@ use @vesper/sundance::big_lia::MAX_COLUMNS;
 use @vesper/sundance::difference::{Edge, copy_edge};
 use @vesper/sundance::product_difference::{Product, Status, intern};
 use self::sequence_reads::{Endpoint, observe, at_most, less, element_bounds, decide};
+use self::linear_integer::{Row, Constraint, copy_row, contradiction};
 use @vesper-std/verify::{
     Int, zero, from_decimal, from_i64, to_i64, subtract, copy_int, multiply, div_rem, add as add_int
 };
@@ -521,6 +522,19 @@ fn comparison(
     inout rows: ChunkSeq[Edge],
     inout products: ChunkSeq[Product]
 ) -> bool {
+    let mut linear = ChunkSeq::new[Row]();
+    comparison_rows(inout p, in src, inout guards, inout rows, inout products, inout linear)
+        && linear.len() == 0
+}
+
+fn comparison_rows(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout guards: ChunkSeq[Edge],
+    inout rows: ChunkSeq[Edge],
+    inout products: ChunkSeq[Product],
+    inout linear: ChunkSeq[Row]
+) -> bool {
     if let Option::Some(id) = integer_predicate(in p) {
         return expand_predicate(inout p, in src, id, inout rows);
     }
@@ -539,7 +553,20 @@ fn comparison(
     }
     let scaled = match difference_scale(in expr.coeff, p.integer_origin) {
         Option::Some(v) => v,
-        Option::None => return false,
+        Option::None => {
+            if expr.coeff.len() > p.integer_origin || products.len() != 0 {
+                return false;
+            }
+            if op == k_le() || op == k_lt() || op == k_eq_eq() {
+                let shift = from_i64(if op == k_lt() { -1 } else { 0 });
+                linear.push(linear_row(in expr, false, subtract(in shift, in expr.value)));
+            }
+            if op == k_ge() || op == k_gt() || op == k_eq_eq() {
+                let shift = from_i64(if op == k_gt() { -1 } else { 0 });
+                linear.push(linear_row(in expr, true, add_int(in expr.value, in shift)));
+            }
+            return true;
+        },
     };
     if op == k_le() || op == k_lt() || op == k_eq_eq() {
         let strict = from_i64(if op == k_lt() { -1 } else { 0 });
@@ -564,15 +591,41 @@ fn comparison(
     }
     true
 }
+
+fn linear_row(in expr: Affine, negate: bool, sink bound: Int) -> Row {
+    let mut coefficients = ChunkSeq::new[Int]();
+    for value in expr.coeff {
+        let coefficient = from_i64(value);
+        coefficients.push(
+            if negate {
+                subtract(in zero(), in coefficient)
+            } else {
+                coefficient
+            }
+        );
+    }
+    Row { coefficients: coefficients, bound: bound }
+}
+
 struct Clause {
     start: u64,
     end: u64,
     condition_start: u64,
     condition_end: u64,
-    edge: Edge
+    linear_condition_start: u64,
+    linear_condition_end: u64,
+    claim: Constraint
 }
 fn unconditional(start: u64, end: u64, sink edge: Edge) -> Clause {
-    Clause { start: start, end: end, condition_start: 0, condition_end: 0, edge: edge }
+    Clause {
+        start: start,
+        end: end,
+        condition_start: 0,
+        condition_end: 0,
+        linear_condition_start: 0,
+        linear_condition_end: 0,
+        claim: Constraint::IntegerDifference(edge)
+    }
 }
 fn starts_extensional(in p: Parser) -> bool {
     if kind(in p) != k_lower() {
@@ -656,7 +709,9 @@ fn extensional(
             end: p.last_end,
             condition_start: position,
             condition_end: conditions.len(),
-            edge: copy_edge(in edge)
+            linear_condition_start: 0,
+            linear_condition_end: 0,
+            claim: Constraint::IntegerDifference(copy_edge(in edge))
         });
     }
     true
@@ -748,7 +803,9 @@ fn order_call(
         end: p.last_end,
         condition_start: position,
         condition_end: conditions.len(),
-        edge: Edge { lhs: x, rhs: y, bound: zero() }
+        linear_condition_start: 0,
+        linear_condition_end: 0,
+        claim: Constraint::IntegerDifference(Edge { lhs: x, rhs: y, bound: zero() })
     });
     true
 }
@@ -1120,6 +1177,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         p.sequence_aliases.push(i);
     }
     let mut required = ChunkSeq::new[Edge]();
+    let mut linear_required = ChunkSeq::new[Row]();
     // The length image of finite integer sequences is exactly the nonnegative
     // integers, since each such length is realized by an all-zero sequence.
     for i in 0..p.sequence_params.len() {
@@ -1131,6 +1189,8 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     let mut goals = ChunkSeq::new[Clause]();
     let mut products = ChunkSeq::new[Product]();
     let mut conditions = ChunkSeq::new[Edge]();
+    let mut linear_conditions = ChunkSeq::new[Row]();
+    let mut linear_active = false;
     let mut decreases = Measure {
         present: false,
         term: Endpoint { column: p.integer_origin, offset: zero() },
@@ -1154,7 +1214,9 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
             break;
         }
         let mut edges = ChunkSeq::new[Edge]();
+        let mut rows = ChunkSeq::new[Row]();
         let condition_start = conditions.len();
+        let linear_condition_start = linear_conditions.len();
         let quantified = post && take_word(inout p, in src, in self::integer_binders::UNIVERSAL);
         if quantified {
             if !self::integer_binders::bind(inout p, in src) {
@@ -1163,9 +1225,16 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
             if take(inout p, k_l_paren()) {
                 loop {
                     let mut defined = ChunkSeq::new[Edge]();
-                    if !comparison(inout p, in src, inout defined, inout conditions, inout products)
+                    if !comparison_rows(
+                        inout p,
+                        in src,
+                        inout defined,
+                        inout conditions,
+                        inout products,
+                        inout linear_conditions
+                    )
                         || defined.len() != 0
-                        || conditions.len() > MAX_CONSTRAINTS
+                        || wrapping_add(conditions.len(), linear_conditions.len()) > MAX_CONSTRAINTS
                     {
                         return (name, invalid);
                     }
@@ -1229,10 +1298,17 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 },
                 Option::None => {},
             }
-            if !comparison(inout p, in src, inout guards, inout edges, inout products)
+            if !comparison_rows(
+                inout p,
+                in src,
+                inout guards,
+                inout edges,
+                inout products,
+                inout rows
+            )
                 || wrapping_add(
-                    wrapping_add(required.len(), goals.len()),
-                    wrapping_add(edges.len(), guards.len())
+                    wrapping_add(wrapping_add(required.len(), linear_required.len()), goals.len()),
+                    wrapping_add(wrapping_add(edges.len(), rows.len()), guards.len())
                 )
                     > MAX_CONSTRAINTS
             {
@@ -1266,12 +1342,20 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 for e in edges {
                     required.push(copy_edge(in e));
                 }
+                for row in rows {
+                    linear_required.push(copy_row(in row));
+                }
                 edges.truncate(0);
+                rows.truncate(0);
             }
             if !take(inout p, k_and()) {
                 break;
             }
         }
+        linear_active = linear_active
+            || linear_required.len() != 0
+            || rows.len() != 0
+            || linear_conditions.len() != 0;
         if post {
             if quantified {
                 if !take(inout p, k_r_paren()) {
@@ -1282,18 +1366,42 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 p.word_elements.truncate(base);
                 p.integer_domains.truncate(base);
             }
-            for e in edges {
+            let condition_end = conditions.len();
+            let linear_condition_end = linear_conditions.len();
+            let end = p.last_end;
+            for edge in edges {
                 goals.push(Clause {
                     start: start,
-                    end: p.last_end,
+                    end: end,
                     condition_start: condition_start,
-                    condition_end: if quantified {
-                        conditions.len()
-                    } else {
-                        condition_start
-                    },
-                    edge: copy_edge(in e)
+                    condition_end: condition_end,
+                    linear_condition_start: linear_condition_start,
+                    linear_condition_end: linear_condition_end,
+                    claim: Constraint::IntegerDifference(copy_edge(in edge))
                 });
+            }
+            for row in rows {
+                goals.push(Clause {
+                    start: start,
+                    end: end,
+                    condition_start: condition_start,
+                    condition_end: condition_end,
+                    linear_condition_start: linear_condition_start,
+                    linear_condition_end: linear_condition_end,
+                    claim: Constraint::IntegerLinear(copy_row(in row))
+                });
+            }
+        }
+    }
+    if linear_active {
+        // Integer assignments to abstract products or sequence observations
+        // do not by themselves witness feasible source inputs.
+        if products.len() != 0 {
+            return (name, invalid);
+        }
+        for sequence in p.sequence_params {
+            if sequence {
+                return (name, invalid);
             }
         }
     }
@@ -1313,7 +1421,7 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     }
     let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
     if spells(in p, in src, in IF) {
-        if !decreases.present || products.len() != 0 {
+        if !decreases.present || products.len() != 0 || linear_required.len() != 0 {
             return (name, invalid);
         }
         for i in 0..p.params.len() {
@@ -1346,18 +1454,34 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
         return (name, invalid);
     }
     element_bounds(in p.observed_reads, p.integer_origin, inout required);
-    match decide(
-        p.integer_origin,
-        in products,
-        in p.observed_reads,
-        in p.ordered,
-        in p.sequence_aliases,
-        inout required,
-        budget
-    ) {
-        Status::ProductModel => {},
-        Status::ProductConflict => return (name, unlocated(VACUOUS)),
-        Status::ProductUnknown => return (name, unlocated(UNKNOWN)),
+    if linear_required.len() != 0 {
+        let status = contradiction(
+            p.integer_origin,
+            in required,
+            in linear_required,
+            in Option::None,
+            budget
+        );
+        if status == VERIFIED {
+            return (name, unlocated(VACUOUS));
+        }
+        if status != REFUTED {
+            return (name, unlocated(UNKNOWN));
+        }
+    } else {
+        match decide(
+            p.integer_origin,
+            in products,
+            in p.observed_reads,
+            in p.ordered,
+            in p.sequence_aliases,
+            inout required,
+            budget
+        ) {
+            Status::ProductModel => {},
+            Status::ProductConflict => return (name, unlocated(VACUOUS)),
+            Status::ProductUnknown => return (name, unlocated(UNKNOWN)),
+        }
     }
     for g in goals {
         let original = required.len();
@@ -1367,8 +1491,27 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
                 Option::None => return (name, invalid),
             }
         }
-        let status = obligation(in p, in products, inout required, in g.edge, budget);
+        let linear_original = linear_required.len();
+        for i in g.linear_condition_start..g.linear_condition_end {
+            match linear_conditions.try_get(i) {
+                Option::Some(row) => linear_required.push(copy_row(in row)),
+                Option::None => return (name, invalid),
+            }
+        }
+        let status = match g.claim {
+            Constraint::IntegerDifference(edge) => if linear_required.len() == 0 {
+                obligation(in p, in products, inout required, in edge, budget)
+            } else {
+                let claim = Option::Some(Constraint::IntegerDifference(copy_edge(in edge)));
+                contradiction(p.integer_origin, in required, in linear_required, in claim, budget)
+            },
+            Constraint::IntegerLinear(row) => {
+                let claim = Option::Some(Constraint::IntegerLinear(copy_row(in row)));
+                contradiction(p.integer_origin, in required, in linear_required, in claim, budget)
+            },
+        };
         required.truncate(original);
+        linear_required.truncate(linear_original);
         if status != VERIFIED {
             return (name, Report { status: status, start: g.start, end: g.end });
         }
@@ -1376,7 +1519,12 @@ pub fn check(inout p: Parser, in src: Slice[u8], budget: u64) -> (String, Report
     if decreases.present {
         let origin = Endpoint { column: p.integer_origin, offset: zero() };
         let nonnegative = at_most(in origin, in decreases.term);
-        let status = obligation(in p, in products, inout required, in nonnegative, budget);
+        let status = if linear_required.len() == 0 {
+            obligation(in p, in products, inout required, in nonnegative, budget)
+        } else {
+            let claim = Option::Some(Constraint::IntegerDifference(nonnegative));
+            contradiction(p.integer_origin, in required, in linear_required, in claim, budget)
+        };
         if status != VERIFIED {
             return (
                 name,
