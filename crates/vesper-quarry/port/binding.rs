@@ -762,11 +762,13 @@ unsafe extern "C" {
     fn vesper_quarry_Q_drop(value: *mut u64) -> i64;
     fn vesper_quarry_access_paths(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_btree_descend_step(b: *mut u64, st: *mut u64) -> i64;
+    fn vesper_quarry_btree_latch_key(b: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_db_limits_validate(pool_frames: i64, max_pages: i64, max_wal_bytes: i64, max_active_txns: i64) -> i64;
     fn vesper_quarry_ddl_apply(result: *mut u64, meta: *mut u64, text: *mut u64, revision: i64, sql: *mut u64, limits: *mut u64) -> i64;
     fn vesper_quarry_execute(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_fsm_decode(b: *mut u64, out_pages: *mut u64, out_count: *mut u64) -> i64;
     fn vesper_quarry_fsm_encode(b: *mut u64, pages: *mut u64) -> i64;
+    fn vesper_quarry_gc_collectable(ts: *mut u64, tomb: *mut u64, snaps: *mut u64) -> i64;
     fn vesper_quarry_index_compare(tag_a: i64, word_a: i64, bytes_a: *mut u64, tag_b: i64, word_b: i64, bytes_b: *mut u64) -> i64;
     fn vesper_quarry_index_prefix(tag: i64, word: i64, bytes: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_internal_build(b: *mut u64, id: i64, lvl: i64, children: *mut u64, keys: *mut u64) -> i64;
@@ -789,6 +791,7 @@ unsafe extern "C" {
     fn vesper_quarry_meta_decode(b: *mut u64, out_hdr: *mut u64, out_tables: *mut u64, out_cols: *mut u64, out_indexes: *mut u64) -> i64;
     fn vesper_quarry_meta_encode(b: *mut u64, hdr: *mut u64, tables: *mut u64, cols: *mut u64, indexes: *mut u64, names: *mut u64) -> i64;
     fn vesper_quarry_optimize(result: *mut u64, plan: *mut u64) -> i64;
+    fn vesper_quarry_page_diff_ranges(before: *mut u64, after: *mut u64) -> i64;
     fn vesper_quarry_page_insert(b: *mut u64, record: *mut u64) -> i64;
     fn vesper_quarry_page_slot_range(b: *mut u64, slot: i64, out: *mut u64) -> i64;
     fn vesper_quarry_page_update(b: *mut u64, slot: i64, record: *mut u64, scratch: *mut u64) -> i64;
@@ -844,6 +847,15 @@ pub fn btree_descend_step(b: &[u8], st: &mut [u64]) -> u64 {
     raw as u64
 }
 
+/// Calls `btree_latch_key` of the Vesper library `quarry` (`vesper_quarry_btree_latch_key`).
+pub fn btree_latch_key(b: &[u8], out: &mut [u64]) -> () {
+    // SAFETY: `vesper_quarry_btree_latch_key` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_quarry_btree_latch_key(view_b, view_out) }));
+    { let _ = raw; }
+}
+
 /// Calls `db_limits_validate` of the Vesper library `quarry` (`vesper_quarry_db_limits_validate`).
 pub fn db_limits_validate(pool_frames: u64, max_pages: u64, max_wal_bytes: u64, max_active_txns: u64) -> bool {
     // SAFETY: `vesper_quarry_db_limits_validate` has exactly this signature in the export ABI; every
@@ -889,6 +901,15 @@ pub fn fsm_encode(b: &mut [u8], pages: &[u64]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(b, |view_b| vesper_port_abi::with_slice(pages, |view_pages| unsafe { vesper_quarry_fsm_encode(view_b, view_pages) }));
     { let _ = raw; }
+}
+
+/// Calls `gc_collectable` of the Vesper library `quarry` (`vesper_quarry_gc_collectable`).
+pub fn gc_collectable(ts: &[u64], tomb: &[u64], snaps: &[u64]) -> Vec<u64> {
+    // SAFETY: `vesper_quarry_gc_collectable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(ts, |view_ts| vesper_port_abi::with_slice(tomb, |view_tomb| vesper_port_abi::with_slice(snaps, |view_snaps| unsafe { vesper_quarry_gc_collectable(view_ts, view_tomb, view_snaps) })));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
 /// Calls `index_compare` of the Vesper library `quarry` (`vesper_quarry_index_compare`).
@@ -1088,6 +1109,15 @@ pub fn optimize(plan: &[u64]) -> Q {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(plan, |view_plan| unsafe { vesper_quarry_optimize(result.as_mut_ptr(), view_plan) });
     unsafe { Q::from_words(&result[0..]) }
+}
+
+/// Calls `page_diff_ranges` of the Vesper library `quarry` (`vesper_quarry_page_diff_ranges`).
+pub fn page_diff_ranges(before: &[u8], after: &[u8]) -> Vec<u64> {
+    // SAFETY: `vesper_quarry_page_diff_ranges` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(before, |view_before| vesper_port_abi::with_slice(after, |view_after| unsafe { vesper_quarry_page_diff_ranges(view_before, view_after) }));
+    unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
 /// Calls `page_insert` of the Vesper library `quarry` (`vesper_quarry_page_insert`).
