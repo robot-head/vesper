@@ -20,7 +20,7 @@ use std::{
 };
 use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
 
-const SEQUENCES: u64 = 600;
+const SEQUENCES: u64 = 800;
 const STEPS: u64 = 40;
 const OPERATIONS: u64 = 11;
 const SYNC_EVERY_STEPS: u64 = 10;
@@ -30,7 +30,11 @@ const PIPES: usize = 3;
 const MAX_REQUEST_BYTES: u64 = 9;
 const FILE_BYTES: usize = 64;
 const MAX_FILE_OFFSET: u64 = 80;
+/// Offsets at which a file read still lies inside the seeded bytes.
+const FILE_READ_SPAN: u64 = FILE_BYTES as u64 - MAX_REQUEST_BYTES;
 const STREAM_OFFSET_ONE_IN: u64 = 6;
+/// Cancelled ids start at the next unissued id: an id that may have completed
+/// inline would race its own cancellation.
 const BOGUS_ID_SPREAD: u64 = 12;
 const MIN_COVERAGE: u64 = 500;
 const BOGUS_ID_ONE_IN: u64 = 4;
@@ -224,15 +228,23 @@ fn script(rng: &mut Rng, next_id: u64, cancelable: &[u64]) -> Step {
             } else {
                 Operation::Write
             };
+            let target = if rng.below(2) == 0 {
+                Target::File
+            } else {
+                Target::Null
+            };
+            // File reads stay inside the seeded bytes and file writes land
+            // past them, so a punted write never races an earlier read.
+            let offset = match (&target, &op) {
+                (Target::File, Operation::Read) => rng.below(FILE_READ_SPAN),
+                (Target::File, _) => FILE_BYTES as u64 + rng.below(MAX_FILE_OFFSET),
+                _ => rng.below(MAX_FILE_OFFSET),
+            };
             Step::Submit {
-                target: if rng.below(2) == 0 {
-                    Target::File
-                } else {
-                    Target::Null
-                },
+                target,
                 op,
                 bytes: bytes(rng),
-                offset: rng.below(MAX_FILE_OFFSET),
+                offset,
             }
         }
         6 => Step::Feed {
@@ -241,7 +253,7 @@ fn script(rng: &mut Rng, next_id: u64, cancelable: &[u64]) -> Step {
         },
         7 | 8 => Step::Cancel {
             id: if cancelable.is_empty() || rng.below(BOGUS_ID_ONE_IN) == 0 {
-                1 + rng.below(next_id + BOGUS_ID_SPREAD)
+                next_id + rng.below(BOGUS_ID_SPREAD)
             } else {
                 cancelable[rng.below(cancelable.len() as u64) as usize]
             },
