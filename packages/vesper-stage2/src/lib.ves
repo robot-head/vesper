@@ -1,5 +1,6 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
 
+use @vesper/ast::{Ast, ast_clone_in_heap};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
@@ -62,6 +63,7 @@ use self::sugar_policy::{
 };
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
 use self::linear::{LinearCode, check_linear, check_region_linear, write_linear_fault};
+pub use self::memory_profile::{profile_heap};
 use self::region_flow::{builtin_region, check_region_rewinds};
 use self::region_signatures::{check_region_signatures};
 
@@ -90,7 +92,7 @@ pub fn sugar_policy_access_valid(
 pub fn sugar_policy_exports_valid(
     inout assembly: Assembly,
     in mods: ChunkSeq[AssembledModule]
-) -> bool {
+) -> bool eff [Ffi[StdFs]] {
     let mut problem: Option[PolicyFailure] = Option::None;
     let mut sugar = match policy_inputs(in assembly, in mods, inout problem) {
         Option::Some(sugar) => sugar,
@@ -599,6 +601,7 @@ pub fn stage2_lower_dir_with(
         in root_extra,
         in discovered,
         false,
+        false,
         inout err
     )
 }
@@ -611,6 +614,7 @@ pub fn stage2_lower_dir_with_discovery(
     in root_extra: Slice[u8],
     in discovered: Option[PackageGraph],
     ast_optimize: bool,
+    profile: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
@@ -622,6 +626,7 @@ pub fn stage2_lower_dir_with_discovery(
         in discovered,
         in generated,
         ast_optimize,
+        profile,
         inout err
     )
 }
@@ -643,6 +648,7 @@ pub fn stage2_lower_dir_with_codegen(
         in NO_ROOT_EXTRA.as_bytes(),
         in discovered,
         in generated,
+        false,
         false,
         inout err
     )
@@ -731,8 +737,10 @@ fn lower_dir_with_modules(
     in discovered: Option[PackageGraph],
     in generated: ChunkSeq[GeneratedModule],
     ast_optimize: bool,
+    profile: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
+    profile_heap(profile, in "read_foreign_declarations");
     // The `.vsys` imports (ffi.ves), as `ffi_lowering::check_module` reads them.
     let mut foreign = if foreign_sources.len() == 0 {
         foreign_none()
@@ -746,6 +754,7 @@ fn lower_dir_with_modules(
         }
     };
     let mut generated_indices = ChunkSeq::new[u64]();
+    profile_heap(profile, in "encode_package_graph");
     let graph = if generated.len() == 0 {
         load_graph_compact_with(in root_dir, in os, in root_extra, true, false, in discovered)
     } else {
@@ -762,6 +771,7 @@ fn lower_dir_with_modules(
             return Option::None;
         },
     };
+    profile_heap(profile, in "assemble_modules");
     let front = assemble_native_front(in encoded.as_slice(), true, sink foreign);
     // The lowerings reset the heap, so they answer their error text by
     // value; `err`'s cell was made before the front's mark and survives.
@@ -779,7 +789,13 @@ fn lower_dir_with_modules(
             },
         };
     }
-    let (lowered, why) = lower_assembled_dir(sink front, in generated, in generated_indices);
+    let (lowered, why) = lower_assembled_dir(
+        sink front,
+        in generated,
+        in generated_indices,
+        profile,
+        false
+    );
     err.extend(in why.as_slice());
     lowered
 }
@@ -861,10 +877,24 @@ pub fn library_declarations_shared(in front: LibraryFront) -> bool {
 /// request inputs. The lower reclaims its assembly arena, which frees the
 /// cell of an `inout` argument made at the call, so the error text (empty
 /// when it succeeds) is answered by value.
-pub fn stage2_lower_library_front(sink front: LibraryFront) -> (Option[Lowered], ChunkSeq[u8]) {
+pub fn stage2_lower_library_front(
+    sink front: LibraryFront
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
-    lower_assembled_dir(sink front, in generated, in indices)
+    lower_assembled_dir(sink front, in generated, in indices, false, false)
+}
+
+// The checked world of `front`, with none of the lowering after it: what the
+// AST optimizer reads (`optimize_library_front`). The place-IR lowering is
+// the largest part of what a whole lowering keeps, and nothing reads it
+// before the optimized package is lowered again.
+fn check_library_front(
+    sink front: LibraryFront
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let generated = ChunkSeq::new[GeneratedModule]();
+    let indices = ChunkSeq::new[u64]();
+    lower_assembled_dir(sink front, in generated, in indices, false, true)
 }
 
 /// The front of a library built with the AST optimizer on (`vesper build
@@ -874,7 +904,9 @@ pub fn stage2_lower_library_front(sink front: LibraryFront) -> (Option[Lowered],
 /// (its checked world gives the types), and the answer is the same
 /// package assembled again with each module's AST optimized
 /// (`optimize_checked`), its shared declarations collected afresh.
-pub fn optimize_library_front(sink front: LibraryFront) -> (Option[LibraryFront], ChunkSeq[u8]) {
+pub fn optimize_library_front(
+    sink front: LibraryFront
+) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let shared = has_declarations(in front);
     let retain = front.scratch != 0;
     // The first lowering resets the heap to the front's mark, which frees
@@ -896,7 +928,7 @@ pub fn optimize_library_front(sink front: LibraryFront) -> (Option[LibraryFront]
         scratch: mark,
         encoded: ChunkSeq::new[u8]()
     };
-    let (first_lowered, first_why) = stage2_lower_library_front(sink unmarked);
+    let (first_lowered, first_why) = check_library_front(sink unmarked);
     let mut first = match first_lowered {
         Option::Some(l) => l,
         Option::None => return (Option::None, first_why),
@@ -932,8 +964,15 @@ pub fn optimize_library_front(sink front: LibraryFront) -> (Option[LibraryFront]
                     },
                 };
                 let OptimizerTypes { ast: typed_ast, codes: codes, inferred: inferred } = rows;
+                // The optimizer's scratch is dead once its AST is out, and a
+                // package of hundreds of modules would keep it all: the
+                // result is copied into a hole reserved below the scratch.
+                let mut hole = ChunkSeq::new[u8]();
+                hole.reserve(MODULE_KEEP_BYTES);
+                let scratch = stage2_heap_mark();
                 let (ast2, _changed) = optimize_checked(sink typed_ast, in codes, in inferred);
-                mods.push(sink AssembledModule { ast: ast2, file: file, base: base });
+                let kept = keep_module_ast(sink ast2, scratch);
+                mods.push(sink AssembledModule { ast: kept, file: file, base: base });
             },
             Option::None => break,
         }
@@ -955,6 +994,34 @@ pub fn optimize_library_front(sink front: LibraryFront) -> (Option[LibraryFront]
     (Option::Some(front), ChunkSeq::new[u8]())
 }
 
+// The most an optimized module's AST may take to be kept below its scratch.
+const MODULE_KEEP_BYTES: u64 = 33554432;
+
+// `ast` copied into the hole reserved just below `scratch`, with the heap
+// reset to the copy's end so the scratch above it is freed. Without Stage
+// 2's heap, or when the copy does not fit the hole, `ast` stays where it is.
+fn keep_module_ast(sink ast: Ast, scratch: u64) -> Ast {
+    if scratch == 0 || scratch < MODULE_KEEP_BYTES {
+        return ast;
+    }
+    let keep = wrapping_sub(scratch, MODULE_KEEP_BYTES);
+    let mut note = String::new();
+    // Copied to the top of the heap first, which measures the copy, so that
+    // a copy that would not fit the hole never writes past `scratch`.
+    let top = stage2_heap_mark();
+    let measured = ast_clone_in_heap(in ast, inout note);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if wrapping_add(need, LOAD_KEEP_SLACK) > MODULE_KEEP_BYTES {
+        return measured;
+    }
+    let s_front = stage2_heap_swap(keep);
+    let copied = ast_clone_in_heap(in ast, inout note);
+    let keep_after = stage2_heap_mark();
+    let _ = stage2_heap_swap(s_front);
+    stage2_heap_reset(keep_after);
+    copied
+}
+
 fn has_declarations(in front: LibraryFront) -> bool {
     match front.declarations {
         Option::Some(_) => true,
@@ -965,8 +1032,10 @@ fn has_declarations(in front: LibraryFront) -> bool {
 fn lower_assembled_dir(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
-    in generated_indices: ChunkSeq[u64]
-) -> (Option[Lowered], ChunkSeq[u8]) {
+    in generated_indices: ChunkSeq[u64],
+    profile: bool,
+    check_only: bool
+) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     // The error text is answered by value: `move_lowered_front` resets the
     // heap to the front's mark, which frees the cell of an `inout` argument
     // a caller made above it. Errors before the reset go to `err`; those
@@ -987,6 +1056,7 @@ fn lower_assembled_dir(
         append_parse_diagnostics(in a, inout err);
         return (Option::None, err);
     }
+    profile_heap(profile, in "read_module_policies");
     let mut policy_problem: Option[PolicyFailure] = Option::None;
     let mut sugar = match policy_inputs(in a, in mods, inout policy_problem) {
         Option::Some(sugar) => sugar,
@@ -998,10 +1068,20 @@ fn lower_assembled_dir(
             return (Option::None, err);
         },
     };
+    profile_heap(profile, in "collect_and_elaborate_traits");
     let prepared = match declarations {
-        Option::Some(p) => plain_traits_front(sink p, in mods, inout foreign, in "", inout err),
+        Option::Some(p) =>
+            plain_traits_front(sink p, in mods, inout foreign, in "", profile, inout err),
         Option::None =>
-            front_with_traits(in mods, inout foreign, in "", false, Option::None, inout err),
+            front_with_traits(
+                in mods,
+                inout foreign,
+                in "",
+                false,
+                Option::None,
+                profile,
+                inout err
+            ),
     };
     let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match prepared {
         Option::Some(front) => front,
@@ -1043,6 +1123,7 @@ fn lower_assembled_dir(
         err.extend(in meta.diagnostics.as_slice());
         return (Option::None, err);
     }
+    profile_heap(profile, in "move_frontend_tables");
     let (ir_ast, names0, types0, world0, sugar, dyn_out) = move_lowered_front(
         sink ir_ast,
         sink names0,
@@ -1053,6 +1134,7 @@ fn lower_assembled_dir(
         front_perm,
         m_front
     );
+    profile_heap(profile, in "typecheck");
     let mut err = ChunkSeq::new[u8]();
     let (names, types, world, call_rows, call_pairs, bad_sugar) = typecheck_ast(
         in ir_ast,
@@ -1072,6 +1154,7 @@ fn lower_assembled_dir(
         },
         Option::None => {},
     }
+    profile_heap(profile, in "prepare_native_lowering");
     // Native lowering reads the operations that may fail.
     let (names, types, world) = record_failure_ops(in ir_ast, sink names, sink types, sink world);
     // The later passes rewrite the moved AST in place.
@@ -1100,6 +1183,18 @@ fn lower_assembled_dir(
         tmap: ChunkSeq::new[u32](),
         nmap: ChunkSeq::new[u32]()
     };
+    if check_only {
+        let low = l_new(sink c, sink ir_ast);
+        let checked = Lowered {
+            low: low,
+            call_rows: call_rows,
+            call_pairs: call_pairs,
+            foreign: foreign,
+            dyn_out: dyn_out
+        };
+        return (Option::Some(checked), ChunkSeq::new[u8]());
+    }
+    profile_heap(profile, in "check_linearity");
     let linear_fault = check_region_linear(in ir_ast, inout c);
     if linear_fault.code != LinearCode::None {
         write_linear_fault(in c.names, linear_fault, inout err);
@@ -1113,6 +1208,7 @@ fn lower_assembled_dir(
     if err.len() != 0 {
         return (Option::None, err);
     }
+    profile_heap(profile, in "lower_place_ir");
     lower_all(inout low);
     rows_of_nested(inout low, top_fns);
     let lowered = Lowered {
@@ -1153,12 +1249,14 @@ fn front_with_traits(
     in entry_name: Str,
     specialize_generics: bool,
     prelude: Option[u32],
+    profile: bool,
     inout err: ChunkSeq[u8]
-) -> Option[(IrAst, Names, Types, World, DynOut)] {
+) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     // The heap mark before the first pass (0 without Stage 2's heap).
     let scratch = stage2_heap_mark();
     let mut names0 = names_new();
     let types0 = types_new(inout names0);
+    profile_heap(profile, in "collect_first_pass");
     let mut first = collect_program_traits(in mods, sink names0, sink types0, sink mono_plan_new());
     check_region_signatures(inout first, inout err);
     if err.len() != 0 {
@@ -1175,19 +1273,29 @@ fn front_with_traits(
             }
         }
     }
+    profile_heap(profile, in "build_first_ir_ast");
     if !instances {
         record_native_prelude(inout first, prelude);
-        return lower_plain_traits(sink first, in mods, inout foreign, in entry_name, inout err);
+        return lower_plain_traits(
+            sink first,
+            in mods,
+            inout foreign,
+            in entry_name,
+            profile,
+            inout err
+        );
     }
     let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
         sink first,
         in mods,
-        in ""
+        in "",
+        profile
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
         return Option::None;
     }
+    profile_heap(profile, in "typecheck_first_pass");
     let (names2, types2, _world2, _rows, _pairs, _bad, calls, tr2) = typecheck_ast_traits(
         in ir1,
         sink names1,
@@ -1202,6 +1310,7 @@ fn front_with_traits(
     }
     let mut names = names2;
     let mut types = types2;
+    profile_heap(profile, in "plan_trait_instances");
     let plan = match mono_plan(in ir1, in tr2, in calls, inout names, inout types) {
         Option::Some(plan) => plan,
         Option::None => {
@@ -1210,6 +1319,7 @@ fn front_with_traits(
         },
     };
     let dyn_objects = dyn_out(in plan, in tr2, inout names);
+    profile_heap(profile, in "compact_first_pass");
     let (names_k, types_k, plan_k, dyn_k) = keep_first_pass(
         scratch,
         sink names,
@@ -1217,13 +1327,16 @@ fn front_with_traits(
         sink plan,
         sink dyn_objects
     );
+    profile_heap(profile, in "collect_second_pass");
     let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
     record_native_prelude(inout second, prelude);
     add_foreign_decls(inout second, inout foreign);
+    profile_heap(profile, in "build_second_ir_ast");
     let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
         sink second,
         in mods,
-        in entry_name
+        in entry_name,
+        profile
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
@@ -1237,15 +1350,16 @@ fn plain_traits_front(
     in mods: ChunkSeq[AssembledModule],
     inout foreign: Foreign,
     in entry_name: Str,
+    profile: bool,
     inout err: ChunkSeq[u8]
-) -> Option[(IrAst, Names, Types, World, DynOut)] {
+) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     let mut first = collected;
     first.tr.active = true;
     check_region_signatures(inout first, inout err);
     if err.len() != 0 {
         return Option::None;
     }
-    lower_plain_traits(sink first, in mods, inout foreign, in entry_name, inout err)
+    lower_plain_traits(sink first, in mods, inout foreign, in entry_name, profile, inout err)
 }
 
 fn lower_plain_traits(
@@ -1253,14 +1367,16 @@ fn lower_plain_traits(
     in mods: ChunkSeq[AssembledModule],
     inout foreign: Foreign,
     in entry_name: Str,
+    profile: bool,
     inout err: ChunkSeq[u8]
-) -> Option[(IrAst, Names, Types, World, DynOut)] {
+) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     let mut first = collected;
     add_foreign_decls(inout first, inout foreign);
     let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
         sink first,
         in mods,
-        in entry_name
+        in entry_name,
+        profile
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
@@ -1467,6 +1583,7 @@ fn stage2_lower_entry_impl(
         in entry_name,
         native,
         prelude,
+        false,
         inout detail
     ) {
         Option::Some(front) => front,

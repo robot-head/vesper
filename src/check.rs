@@ -3,6 +3,7 @@ mod bindings;
 use self::bindings::Bindings;
 use crate::ast::*;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{
@@ -56,6 +57,7 @@ pub use world_mode::AdtTable;
 pub mod call_markers;
 
 const TRY_OPERAND: &str = "'?' requires Result[T, E], or Option[T] in a function returning Option";
+const STRUCT_UPDATE_PROBE_LIMIT: usize = 64;
 #[path = "seq/check.rs"]
 mod seq_rules;
 #[path = "strings/check.rs"]
@@ -486,6 +488,7 @@ impl World {
                 os_view_params: None,
                 view_args: BTreeMap::new(),
                 struct_updates: false,
+                struct_update_probes: None,
             };
             c.function_with_literal_typing(&func_norm);
             let Checker {
@@ -995,11 +998,37 @@ pub(crate) fn check_core(
     check_core_with_ir(module, traits, None)
 }
 
+/// One round of [`check_core_with_ir`]: the result, or the module a
+/// desugaring rewrote it into, to check next.
+enum Round {
+    Done((Checked, SourceTable<String>)),
+    Again(Module),
+}
+
+/// Checks `module`, re-checking each desugared rewrite of it until none
+/// applies. Each round's world and checker state are dropped before the
+/// next round starts, so only one round is live at a time.
 pub(crate) fn check_core_with_ir(
     module: &Module,
     traits: Option<&dyn TraitCalls>,
-    retained: Option<&mut Option<crate::ir::Program>>,
+    mut retained: Option<&mut Option<crate::ir::Program>>,
 ) -> (Checked, SourceTable<String>) {
+    let mut round = check_core_round(module, traits, retained.as_deref_mut());
+    loop {
+        match round {
+            Round::Done(result) => return result,
+            Round::Again(next) => {
+                round = check_core_round(&next, traits, retained.as_deref_mut());
+            }
+        }
+    }
+}
+
+fn check_core_round(
+    module: &Module,
+    traits: Option<&dyn TraitCalls>,
+    retained: Option<&mut Option<crate::ir::Program>>,
+) -> Round {
     // Module constants (§2.2): every use is a call of the constant.
     let with_consts = crate::arrays::lower_consts(module);
     let module = with_consts.as_ref().unwrap_or(module);
@@ -1073,6 +1102,7 @@ pub(crate) fn check_core_with_ir(
             os_view_params: views.as_ref().map(|(_, sites)| sites),
             view_args: BTreeMap::new(),
             struct_updates: false,
+            struct_update_probes: None,
         };
         c.declarations();
         for f in world.functions.values() {
@@ -1132,7 +1162,7 @@ pub(crate) fn check_core_with_ir(
         .iter()
         .any(|d| matches!(d.code.as_str(), "E0143" | "E0144"))
     {
-        return (finish_check(world, diagnostics), resolved);
+        return Round::Done((finish_check(world, diagnostics), resolved));
     }
     if !for_plans.is_empty() {
         // Check the index loops `for` over a sequence means instead
@@ -1145,17 +1175,13 @@ pub(crate) fn check_core_with_ir(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core_with_ir(
-            &for_sequences::desugar(module, &for_plans, after),
-            traits,
-            retained,
-        );
+        return Round::Again(for_sequences::desugar(module, &for_plans, after));
     }
     if let Some(module) = script_pipes
         .as_ref()
         .and_then(|sites| script_ops::lower_pipes(module, sites))
     {
-        return check_core_with_ir(&module, traits, retained);
+        return Round::Again(module);
     }
     if !view_args.is_empty() {
         let after = world
@@ -1167,7 +1193,7 @@ pub(crate) fn check_core_with_ir(
             .unwrap_or(0)
             + 1;
         if let Some(module) = script_ops::lower_view_args(module, &view_args, after) {
-            return check_core_with_ir(&module, traits, retained);
+            return Round::Again(module);
         }
     }
     if !early_tries.is_empty() {
@@ -1180,11 +1206,7 @@ pub(crate) fn check_core_with_ir(
             .max()
             .unwrap_or(0)
             + 1;
-        return check_core_with_ir(
-            &try_option::desugar(module, &early_tries, after),
-            traits,
-            retained,
-        );
+        return Round::Again(try_option::desugar(module, &early_tries, after));
     }
     // Field paths through sequence elements and calls that borrow two
     // elements of one sequence mean element views (§13): check those
@@ -1199,7 +1221,7 @@ pub(crate) fn check_core_with_ir(
         + 1;
     if struct_updates && diagnostics.is_empty() {
         match struct_updates::desugar(module, &world, after) {
-            Ok(Some(rewritten)) => return check_core_with_ir(&rewritten, traits, retained),
+            Ok(Some(rewritten)) => return Round::Again(rewritten),
             Ok(None) => diagnostics.push(Diagnostic::new(
                 "E0204",
                 "struct update could not be lowered",
@@ -1210,7 +1232,7 @@ pub(crate) fn check_core_with_ir(
     }
     if let Some(rewritten) = crate::seq::element_paths::desugar(module, &world, &world.types, after)
     {
-        return check_core_with_ir(&rewritten, traits, retained);
+        return Round::Again(rewritten);
     }
     if traits.is_none() {
         {
@@ -1244,7 +1266,7 @@ pub(crate) fn check_core_with_ir(
             }
         }
     }
-    (finish_check(world, diagnostics), resolved)
+    Round::Done((finish_check(world, diagnostics), resolved))
 }
 
 fn finish_check(world: World, mut diagnostics: Vec<Diagnostic>) -> Checked {
@@ -1264,6 +1286,7 @@ struct Checker<'a> {
     world: &'a World,
     diagnostics: Vec<Diagnostic>,
     struct_updates: bool,
+    struct_update_probes: Option<Rc<Cell<usize>>>,
     types: layered::Layered<Type>,
     calls: layered::Layered<BTreeMap<String, Type>>,
     moves: BTreeMap<(usize, usize), Vec<Place>>,
@@ -3118,50 +3141,71 @@ impl Checker<'_> {
                 a.generics
                     .iter()
                     .zip(args)
+                    .filter(|(_, ty)| **ty != Type::Infer)
                     .map(|(g, t)| (g.name.clone(), t.clone())),
             );
         }
         if let Some(base) = base {
             let mut ty = self.peek_type(base, env);
-            if ty == Type::Infer && a.generics.iter().any(|g| !vars.contains_key(&g.name)) {
+            if ty == Type::Infer
+                && !fields.is_empty()
+                && a.generics.iter().any(|g| !vars.contains_key(&g.name))
+            {
                 // Discover the base's type while preserving the real check's
-                // replacement-first evaluation and ownership order.
-                let mut probe = self.clone();
-                let mut probe_env = env.clone();
-                ty = call_markers::collect(|| {
-                    let base_ty = probe.expr_expected(base, &mut probe_env, Usage::Own, expected);
-                    if let Type::Named(owner, args) = &base_ty
-                        && owner == &a.name
-                    {
-                        let mut context_vars = vars.clone();
-                        for (generic, ty) in a.generics.iter().zip(args) {
-                            context_vars
-                                .entry(generic.name.clone())
-                                .or_insert_with(|| ty.clone());
-                        }
-                        probe_env = env.clone();
+                // replacement-first evaluation and ownership order. Nested
+                // probes share the same budget.
+                let budget = self
+                    .struct_update_probes
+                    .clone()
+                    .unwrap_or_else(|| Rc::new(Cell::new(STRUCT_UPDATE_PROBE_LIMIT)));
+                if let Some(remaining) = budget.get().checked_sub(1) {
+                    budget.set(remaining);
+                    let mut probe = self.clone();
+                    probe.struct_update_probes = Some(Rc::clone(&budget));
+                    let mut probe_env = env.clone();
+                    ty = call_markers::collect(|| {
                         let before = probe.diagnostics.len();
-                        for (name, expr) in &fields {
-                            if let Some(field) = v.fields.iter().find(|field| field.name == *name) {
-                                let target = substitute(&field.ty, &context_vars);
-                                probe.expr_expected(expr, &mut probe_env, Usage::Own, &target);
-                            }
-                        }
-                        if probe.diagnostics.len() != before {
-                            // An unconstrained base can default its generic arguments.
-                            // Let incompatible replacements contextualize that base.
+                        let base_ty =
+                            probe.expr_expected(base, &mut probe_env, Usage::Own, expected);
+                        if budget.get() == 0 || probe.diagnostics.len() != before {
                             return Type::Infer;
                         }
-                    }
-                    base_ty
-                })
-                .0;
+                        if let Type::Named(owner, args) = &base_ty
+                            && owner == &a.name
+                        {
+                            let mut context_vars = vars.clone();
+                            for (generic, ty) in a.generics.iter().zip(args) {
+                                context_vars
+                                    .entry(generic.name.clone())
+                                    .or_insert_with(|| ty.clone());
+                            }
+                            probe_env = env.clone();
+                            for (name, expr) in &fields {
+                                if let Some(field) =
+                                    v.fields.iter().find(|field| field.name == *name)
+                                {
+                                    let target = substitute(&field.ty, &context_vars);
+                                    probe.expr_expected(expr, &mut probe_env, Usage::Own, &target);
+                                }
+                            }
+                            if budget.get() == 0 || probe.diagnostics.len() != before {
+                                // An unconstrained base can default its generic arguments.
+                                // Let incompatible replacements contextualize that base.
+                                return Type::Infer;
+                            }
+                        }
+                        base_ty
+                    })
+                    .0;
+                }
             }
             if let Type::Named(owner, args) = ty
                 && owner == a.name
             {
                 for (generic, ty) in a.generics.iter().zip(args) {
-                    vars.entry(generic.name.clone()).or_insert(ty);
+                    if ty != Type::Infer {
+                        vars.entry(generic.name.clone()).or_insert(ty);
+                    }
                 }
             }
         }

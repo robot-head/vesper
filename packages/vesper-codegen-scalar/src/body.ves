@@ -48,15 +48,19 @@ use super::{
     FOP_FROM_BITS_F64,
     FOP_MAX, FOP_MIN, FOP_NEAREST_F32, FOP_NEAREST_F64, FOP_ROUND, FOP_SAT_BASE, FOP_SQRT,
     FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get, kind_bits,
-    kind_unsigned
+    kind_unsigned, ATOMIC_CAS, ATOMIC_LOAD
 };
 use super::blocks::{layout};
+use super::fields::{NODE_STR};
 use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
-    DROP_SINK_PARAM, DROP_INST, DROP_WRITE, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
-    DROP_BIND_SCRUTINEE, DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, TEMP_NO_VALUE,
+    DROP_SINK_PARAM, DROP_INST, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT,
+    DROP_BIND_SCRUTINEE, DROP_ARM_BINDS, DROP_ARM_PATTERN, DROP_OWNED_AGGREGATE, DROP_OWNED_LOCAL,
+    DROP_OWNED_PARAM, DROP_STRING,
+    DROP_WRITE_COMPOUND, DROP_WRITE_OWNING, DROP_WRITE_UNRESOLVED,
+    TEMP_NO_VALUE,
     TEMP_AT_ENTRY, TEMP_NOT_SEQ, TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE,
     SEQ_RECEIVER_OTHER, SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT,
     SEQ_WHY_LABEL_SHIFT, SEQ_WHY_RECEIVER_SHIFT, seq_label_code
@@ -111,6 +115,15 @@ pub const RUNTIME_FREES: u64 = 4;
 pub const DROP_SLOT: u64 = 262144;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 pub const FIELDS_SLOT: u64 = 524288;
+// A string drop slot's storage (`seq::HEADER_BYTES`: length, capacity and
+// data words) and its drop tree: the one `NODE_STR` word.
+const STRING_HEADER_BYTES: u64 = 24;
+const STRING_SLOT_TREE_WORDS: u64 = 1;
+// Where a local's kind word carries its name's symbol (above the flags): the
+// emitter finds the local a preheader view names by it (`PREHEADER_NAMED`),
+// since the rewritten graph this plan lists its locals of has locals the
+// program's own graph lacks, and the index of the program's does not match.
+pub const LOCAL_NAME_SHIFT: u64 = 32;
 // The storage size of a struct slot that is a by-value parameter
 // (`SeqDrop::Owned`): none, as it is the parameter's own pointer.
 const OWNED_SLOT_SIZE: u64 = 0;
@@ -139,6 +152,17 @@ pub const INST_FAIL_CALL: u64 = 41;
 // `UNREACHABLE_TRAP_CODE`) and goes on in a block nothing reaches. The
 // emitter's `NEVER_CALL`.
 const NEVER_CALL: u64 = 1099511627776;
+// The emitter's `NO_READ` (see there): set on the repeated `Get` of a
+// vtable call's element receiver and on the call.
+const NO_READ: u64 = 2199023255552;
+// The emitter's `REFRESH_ONLY`: a record that only reads operands.
+const REFRESH_ONLY: u64 = 8796093022208;
+// A plan record's words: kind, destination, kind of value, location, then
+// the operand count and the operands.
+const RECORD_OPERANDS: u64 = 4;
+const RECORD_OPERANDS_AT: u64 = 5;
+// The emitter's `REPLAYED`: set on every instruction planned again.
+const REPLAYED: u64 = 4398046511104;
 // An explicit `Fail::raise` of a value (#2657): through the failure record,
 // or to the handler in scope.
 pub const INST_RAISE: u64 = 44;
@@ -277,7 +301,11 @@ const SEQ_RESIZE: u64 = 38;
 // and offsets from that local (none for the local itself).
 const SEQ_EXTEND: u64 = 39;
 // `seq_elem_desc`'s flag bits and the shift of its integer bit count.
+// `seq_elem_desc`'s aggregate flag: the element is a struct or enum whose
+// size (not a scalar type code) follows.
+const ELEM_AGGREGATE: u64 = 1;
 const ELEM_SIGNED: u64 = 2;
+const ELEM_F32: u64 = 8;
 const ELEM_F64: u64 = 16;
 const ELEM_BITS_SHIFT: u64 = 8;
 // `codegen_swap::ty_code` of the one-word scalar lanes.
@@ -285,6 +313,7 @@ const TY_CODE_I8: u64 = 1;
 const TY_CODE_I16: u64 = 2;
 const TY_CODE_I32: u64 = 3;
 const TY_CODE_I64: u64 = 4;
+const TY_CODE_F32: u64 = 6;
 const TY_CODE_F64: u64 = 7;
 // A `String`'s `reserve` (`str_op`'s `Reserve`): the saturated length
 // it needs, grown through the sequence runtime when past the capacity.
@@ -565,6 +594,34 @@ pub const INST_DYN_BOX_NEW: u64 = 134;
 // `INST_PROJECT` of a field that is itself a struct or enum kept in memory:
 // the field's words copied into zeroed storage (`Codegen::expr`'s `Field` arm).
 pub const INST_PROJECT_COPY: u64 = 135;
+// An `Atomic[T]` operation (`atomics::OPS`, `Codegen::atomic_call`): one
+// Cranelift atomic on the element of the receiver's cell. The words are the
+// operation, the cell's bit width and signedness, the receiver's size, then
+// for a `compare_exchange` its `Result` storage size, `Ok` and `Err` tags and
+// payload offset (zeros otherwise), then the read kind of the receiver and
+// each value operand.
+pub const INST_ATOMIC: u64 = 136;
+// The arguments of an atomic call: the receiver, the values (none for a
+// load, two for a compare_exchange, else one) and the memory orders.
+const ATOMIC_RECEIVER_ARGS: u64 = 1;
+const ATOMIC_LOAD_VALUES: u64 = 0;
+const ATOMIC_VALUES: u64 = 1;
+const ATOMIC_CAS_VALUES: u64 = 2;
+const ATOMIC_ORDERS: u64 = 1;
+const ATOMIC_CAS_ORDERS: u64 = 2;
+// The private field of the prelude's `Atomic[T]`, which holds the cell.
+const ATOMIC_CELL_FIELD: Str = "cell";
+// A `bool` cell is one byte, as a `u8` is.
+const BOOL_BITS: u64 = 8;
+// A `compare_exchange` result's `Ok` payload offset when the layout names
+// none (`atomic_call`'s `map_or(8, ..)`).
+const ATOMIC_DEFAULT_PAYLOAD: u64 = 8;
+// The words an operation without a `Result` carries in place of the size,
+// the two tags and the payload offset.
+const ATOMIC_NO_RESULT_WORDS: u64 = 4;
+// `compare_exchange`'s result variants.
+const RESULT_OK: Str = "Ok";
+const RESULT_ERR: Str = "Err";
 // A struct field read by value (#2811): `Codegen::expr`'s `Field` arm
 // copies its words from the field's address into fresh zeroed storage.
 pub const INST_READ_FIELD_COPY: u64 = 36;
@@ -694,6 +751,9 @@ const MATCH_FIELDS: u64 = 16;
 // (`seq_fused_exhaustive`), and the match then has no trap.
 const MATCH_FUSED: u64 = 6;
 const MATCH_JUMP: u64 = 7;
+// An arm on a text literal (`pattern_condition`'s `Literal::String`): the
+// target, then the literal's byte count and packed words (`SEQ_LITERAL`).
+const MATCH_STR: u64 = 8;
 const FUSED_SOME: u64 = 0;
 const FUSED_NONE: u64 = 1;
 const FUSED_ANY: u64 = 2;
@@ -785,6 +845,12 @@ const WBIN_WRAP_SSHR: u64 = 26;
 const WBIN_SAT_ADD: u64 = 27;
 const WBIN_SAT_SUB: u64 = 28;
 const WBIN_SAT_MUL: u64 = 29;
+// `<<` and `>>` by a literal amount below the width (`wide_shift_const`).
+const WBIN_SHL_BY: u64 = 30;
+const WBIN_USHR_BY: u64 = 31;
+const WBIN_SSHR_BY: u64 = 32;
+// The bits of a wide integer.
+const WIDE_BITS: u64 = 128;
 
 const PAT_LIT_HI_OFFSET: u64 = 5;
 
@@ -824,6 +890,10 @@ pub const FUSED_SPLIT_LOCAL: u64 = 18446744073709551614;
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 
+// The size word of an `inout` call whose small enum result is kept in
+// registers (`scalar_call_words`): no storage, the result words follow.
+const KEPT_RESULT: u64 = 18446744073709551614;
+
 // The terminator codes (`Term`) the plan writes.
 const TERM_RETURN: u64 = 0;
 const TERM_JUMP: u64 = 1;
@@ -836,6 +906,9 @@ const TERM_RETURN_SRET: u64 = 32;
 const MAX_ENUM_WORDS: u64 = 4;
 // `return` of a small enum's words in registers (#2581).
 const TERM_RETURN_WORDS: u64 = 33;
+// `return` of a small enum kept in memory by a function that returns its
+// words in registers: the words read by the result's shape.
+const TERM_RETURN_MEMORY: u64 = 34;
 
 // `Codegen::data_into`'s word step, and its smallest storage.
 pub const WORD_BYTES: u64 = 8;
@@ -887,6 +960,11 @@ const KIND_I32: u32 = 8;
 
 fn kind_wide(k: u32) -> bool {
     k == KIND_WIDE_I128 || k == KIND_WIDE_U128
+}
+
+// `INST_WIDE_BINARY`'s `/` and `%`: they carry a divisor raise descriptor.
+fn wide_division(wb: u64) -> bool {
+    wb == WBIN_UDIV || wb == WBIN_SDIV || wb == WBIN_UREM || wb == WBIN_SREM
 }
 
 // The kinds below 64 bits that `coerce` reduces: u8, u16, u32, i8, i16,
@@ -2135,6 +2213,21 @@ impl Gen {
         NONE64
     }
 
+    // The amount of IR value `v` when an integer literal defines it, else
+    // `NONE64` (`Codegen::constant_of` of an `iconst`).
+    fn body_literal_amount(in self, v: u64) -> u64 {
+        let f = self.program.function(self.fi);
+        let at = self.body_def_index(f, v);
+        if at == NONE64 {
+            return NONE64;
+        }
+        let inst = self.program.inst(at);
+        if inst.op != Op::Const || self.program.op(inst.a) != Lit::Int {
+            return NONE64;
+        }
+        self.program.op(inc(inst.a))
+    }
+
     fn body_binary(
         inout self,
         in h: Header,
@@ -2181,6 +2274,33 @@ impl Gen {
                 extra.push(k0);
                 extra.push(k1);
                 extra.push(rk);
+                return true;
+            }
+            if op == ops_s.shl || op == ops_s.shr {
+                // `Codegen::shift`: an amount the checker could not prove
+                // below the width is tested first, which stays with the walk.
+                if l1 != LANE_I64 || self.ctx.world.may_overflow(i.s0, i.s1) {
+                    return false;
+                }
+                let amount = self.body_literal_amount(self.program.op(add(i.a, 2)));
+                let by = amount != NONE64 && amount != 0 && amount < WIDE_BITS;
+                let wb = if op == ops_s.shl {
+                    if by { WBIN_SHL_BY } else { WBIN_SHL }
+                } else if unsigned {
+                    if by { WBIN_USHR_BY } else { WBIN_USHR }
+                } else if by {
+                    WBIN_SSHR_BY
+                } else {
+                    WBIN_SSHR
+                };
+                kind = INST_WIDE_BINARY;
+                extra.push(wb);
+                extra.push(k0);
+                extra.push(k1);
+                extra.push(rk);
+                if by {
+                    extra.push(amount);
+                }
                 return true;
             }
             let bit_word = get(in self.tables.bit_builtins, op);
@@ -2259,13 +2379,12 @@ impl Gen {
                 WBIN_SAT_MUL
             } else if (op == ops_s.slash || op == ops_s.percent)
                 && !overflow
-                && !self.ctx.world.is_partial(i.s0, i.s1)
-                && self.wide_divisions == 0
             {
-                // `Codegen::wide_divide`: a nonzero divisor and no
-                // `MIN / -1` to raise. The walk fuses a repeat of a
-                // division (`fuse_wide_divisions`), so a plan takes one.
-                self.wide_divisions = 1;
+                // `Codegen::wide_divide` after `check_divisor`: no
+                // `MIN / -1` to raise; a partial division tests its
+                // divisor first and raises `DivisionByZero`. The host
+                // fuses repeats (`fuse_wide_divisions`) from emitted division records.
+                self.wide_divisions = wrapping_add(self.wide_divisions, 1);
                 if op == ops_s.slash {
                     if unsigned { WBIN_UDIV } else { WBIN_SDIV }
                 } else if unsigned {
@@ -2296,6 +2415,17 @@ impl Gen {
             extra.push(k0);
             extra.push(k1);
             extra.push(rk);
+            if wide_division(wb) {
+                if self.ctx.world.is_partial(i.s0, i.s1) {
+                    let raised =
+                        self.body_raise(in h, ops_s.runtime_error, ops_s.division_by_zero, inout extra);
+                    if !raised {
+                        return false;
+                    }
+                } else {
+                    extra.push(NO_RAISE);
+                }
+            }
             return true;
         }
         if l0 == LANE_I64
@@ -2982,7 +3112,7 @@ impl Gen {
                 let fine = if self.layouts.aggregate(lf.layout) {
                     self.body_plain_product(lf.ty)
                 } else {
-                    self.body_register(lf.ty)
+                    self.body_register(lf.ty) || self.body_seq_type(lf.ty)
                 };
                 if !fine {
                     ok = false;
@@ -3188,7 +3318,15 @@ impl Gen {
             }
         } else {
             // `pattern_condition` of `()` is no product: left to the walk.
-            if !self.body_plain_product(t) || (tuple && (n == 0 || n > field_count)) {
+            // A destructuring bind loads each field as `bind_ir` does (an
+            // aggregate field is its address), so the fields' own shapes
+            // matter only to a condition, which compares them.
+            let shaped = if bind {
+                self.layouts.node(l).kind == L_PRODUCT
+            } else {
+                self.body_plain_product(t)
+            };
+            if !shaped || (tuple && (n == 0 || n > field_count)) {
                 self.layouts.reset(mark);
                 return NONE64;
             }
@@ -3339,22 +3477,27 @@ impl Gen {
             return false;
         }
         // A place that owns something frees what it replaces first
-        // (`drop_replaced`), which the plan does not emit; a whole drop
-        // slot is freed by the write itself (`seq_drop_overwrite`).
+        // (`drop_replaced`); a whole drop slot is freed by the write itself
+        // (`seq_drop_overwrite`).
         let whole_slot = fields.len() == 0 && self.body_drop_bit(u64_at(in parts, 0)) != 0;
         let owned_ty = default_type(inout self.ctx.types, field_ty);
         let mut drop_old = WRITE_KEEP_OLD;
         let mut drop_tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
         if !whole_slot && type_needs_drop(inout self.ctx, owned_ty) {
-            // A sequence field of an `inout` parameter always holds
-            // something to free (`replace_drops` counts a borrowed root as
-            // replaced), so the write frees its handle first. Other
-            // owners stay with the walk.
-            if self.body_free_replaced(in h, u64_at(in parts, 0), fields.len(), owned_ty) {
+            // The write frees the old value only where `replace_drops`
+            // says it holds one (a moved-out local's place holds none); an
+            // input without the facts cannot tell.
+            let known = self.enums.has_temporaries();
+            if known && !self.body_replaced(i) {
+                drop_old = WRITE_KEEP_OLD;
+            } else if self.body_free_replaced(in h, u64_at(in parts, 0), fields.len(), owned_ty, known) {
+                // A sequence field of an `inout` parameter always holds
+                // something to free (`replace_drops` counts a borrowed root
+                // as replaced), so the write frees its handle first.
                 drop_old = WRITE_FREE_OLD;
-            } else if self.body_inout_root(in h, u64_at(in parts, 0)) {
-                // An `inout` root holds the old value to free through the
-                // drop tree of its owning fields (`drop_in_place`).
+            } else if known || self.body_inout_root(in h, u64_at(in parts, 0)) {
+                // The place holds the old value to free through the drop
+                // tree of its owning fields (`drop_in_place`).
                 let mut tree_size: u64 = 0;
                 if !self.body_fields_tree(owned_ty, inout drop_tree, inout tree_size) {
                     return false;
@@ -3406,6 +3549,22 @@ impl Gen {
     // `owned_ty` that owns memory frees the old value with one handle free:
     // the root is an `inout` parameter and the field a `ChunkSeq` whose
     // elements own nothing.
+    // Whether write `i` of the function frees what it replaces
+    // (`EnumWords::replaced`, by the block and instruction defining its
+    // value).
+    fn body_replaced(in self, i: InstRow) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.program.inst(add(row.i0, ii)).dest == i.dest {
+                    return self.enums.replaced(self.fi, bi, ii);
+                }
+            }
+        }
+        false
+    }
+
     // Whether local `root` is an `inout` parameter, which a write always
     // replaces a held value through (`replace_drops`).
     fn body_inout_root(in self, in h: Header, root: u64) -> bool {
@@ -3417,11 +3576,20 @@ impl Gen {
         false
     }
 
-    fn body_free_replaced(inout self, in h: Header, root: u64, depth: u64, owned_ty: u32) -> bool {
+    fn body_free_replaced(
+        inout self,
+        in h: Header,
+        root: u64,
+        depth: u64,
+        owned_ty: u32,
+        known: bool
+    ) -> bool {
         if depth == 0 || !self.body_seq_type(owned_ty) {
             return false;
         }
-        if !self.body_inout_root(in h, root) {
+        // The `replace_drops` facts say the place holds a sequence to
+        // free whatever its root is; without them only an `inout` root does.
+        if !known && !self.body_inout_root(in h, root) {
             return false;
         }
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(owned_ty, 0));
@@ -3860,6 +4028,145 @@ impl Gen {
         false
     }
 
+    // Whether `receiver` is laid out as the atomic prelude's cell type: one
+    // field `cell` holding a `ChunkSeq`.
+    fn body_atomic_shape(inout self, receiver: u32) -> bool {
+        let mark = self.layouts.mark();
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            receiver
+        );
+        let cell_name = self.ctx.names.intern(in ATOMIC_CELL_FIELD.as_bytes());
+        let mut shaped = false;
+        if l != NONE32 {
+            let node = self.layouts.node(l);
+            if node.kind == L_PRODUCT && node.n == 1 {
+                let field = self.layouts.lfield(widen_u64(node.a));
+                let ft = default_type(inout self.ctx.types, field.ty);
+                shaped = field.name == cell_name && self.ctx.types.name(ft) == self.ctx.world.k.chunk_seq;
+            }
+        }
+        self.layouts.reset(mark);
+        shaped
+    }
+
+    // An `Atomic[T]` call (`Codegen::atomic_call`): the receiver and the
+    // value operands are read (`ops`); the order arguments are not. `code`
+    // is the operation. False for a cell the walk refuses (wide integers,
+    // floats) or a call shape the walk does not intercept.
+    fn body_atomic(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        code: u32,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let values: u64 = if code == ATOMIC_LOAD {
+            ATOMIC_LOAD_VALUES
+        } else if code == ATOMIC_CAS {
+            ATOMIC_CAS_VALUES
+        } else {
+            ATOMIC_VALUES
+        };
+        let orders: u64 = if code == ATOMIC_CAS { ATOMIC_CAS_ORDERS } else { ATOMIC_ORDERS };
+        let nargs = self.program.op(inc(i.a));
+        if nargs != add(add(ATOMIC_RECEIVER_ARGS, values), orders) {
+            return false;
+        }
+        let after = add(add(i.a, CALL_ARGS), wrapping_mul(nargs, CALL_ARG_WORDS));
+        let ntypes = self.program.op(after);
+        if self.program.op(add(inc(after), ntypes)) != 0 {
+            return false;
+        }
+        for m in 0..nargs {
+            let base = add(add(i.a, CALL_ARGS), wrapping_mul(m, CALL_ARG_WORDS));
+            if self.program.op(base) != PASS_IN || !self.body_operand(in h, inc(base), inout ops) {
+                return false;
+            }
+        }
+        let receiver = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
+        let rnode = self.ctx.types.node(receiver);
+        if rnode.kind != TyKind::Named || rnode.n != 1 {
+            return false;
+        }
+        // Only the prelude's `Atomic[T] { cell: ChunkSeq[T] }` is intercepted
+        // (`atomics::intercepted`): a program's own type of that name keeps
+        // its methods.
+        if !self.body_atomic_shape(receiver) {
+            return false;
+        }
+        let cell = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        let ik = self.kind_of(cell);
+        let is_bool = self.ctx.types.name(cell) == self.ops.bool_;
+        if kind_wide(ik) || (ik == 0 && !is_bool) {
+            return false;
+        }
+        extra.push(widen_u64(code));
+        extra.push(if is_bool { BOOL_BITS } else { kind_bits(ik) });
+        extra.push(if ik != 0 && !kind_unsigned(ik) { 1 } else { 0 });
+        // The receiver is read as `Codegen::expr` reads a struct: its words
+        // copied into fresh storage.
+        let receiver_size = self.body_product_size(receiver);
+        if receiver_size == 0 || receiver_size % WORD_BYTES != 0 {
+            return false;
+        }
+        extra.push(receiver_size);
+        if code == ATOMIC_CAS {
+            let d = default_type(inout self.ctx.types, i.ty);
+            let mark = self.layouts.mark();
+            let l = layout_of(
+                inout self.layouts,
+                inout self.ctx.types,
+                inout self.ctx.names,
+                in self.ctx.world,
+                d
+            );
+            if l == NONE32 || self.layouts.node(l).kind != L_ENUM {
+                self.layouts.reset(mark);
+                return false;
+            }
+            let ok_name = self.ctx.names.intern(in RESULT_OK.as_bytes());
+            let err_name = self.ctx.names.intern(in RESULT_ERR.as_bytes());
+            let ok = self.body_variant(l, ok_name);
+            let err = self.body_variant(l, err_name);
+            let node = self.layouts.node(l);
+            let size = widen_u64(node.size);
+            let mut payload = ATOMIC_DEFAULT_PAYLOAD;
+            if ok != NONE64 {
+                let v = self.layouts.lvariant(add(widen_u64(node.a), ok));
+                if v.fc != 0 {
+                    payload = wrapping_u64(widen_i64(self.layouts.lfield(widen_u64(v.fa)).offset));
+                }
+            }
+            self.layouts.reset(mark);
+            if ok == NONE64 || err == NONE64 || size == 0 {
+                return false;
+            }
+            extra.push(size);
+            extra.push(ok);
+            extra.push(err);
+            extra.push(payload);
+        } else {
+            for _ in 0..ATOMIC_NO_RESULT_WORDS {
+                extra.push(0);
+            }
+        }
+        for m in 0..add(ATOMIC_RECEIVER_ARGS, values) {
+            let vt = n32(u64_at(in h.vty, u64_at(in ops, m)));
+            let vd = default_type(inout self.ctx.types, vt);
+            let read = self.body_kind(vd);
+            if read == NONE64 {
+                return false;
+            }
+            extra.push(read);
+        }
+        true
+    }
+
     // One instruction's plan words, or false to leave the function to the
     // Rust walk. `planned` is the plan's record of it (NONE64: none).
     fn body_inst(
@@ -4232,7 +4539,10 @@ impl Gen {
                 // Rust `bind_ir` (#2830).
                 let lkind = self.program.op(add(inc(i.a), PAT_LIT_KIND_OFFSET));
                 let vlane = self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, 0))));
-                if lkind == Lit::String || vlane == 0 || vlane > LANE_I128 {
+                let scrutinee = n32(u64_at(in h.vty, u64_at(in ops, 0)));
+                let sty = default_type(inout self.ctx.types, scrutinee);
+                let text = lkind == Lit::String && vlane == LANE_PRODUCT && self.is_text(sty);
+                if !text && (lkind == Lit::String || vlane == 0 || vlane > LANE_I128) {
                     return false;
                 }
                 extra.push(NO_LOCAL);
@@ -4367,6 +4677,16 @@ impl Gen {
                 return false;
             }
             builtin_calls.push(call);
+        } else if i.op == Op::Call
+            && get(in self.tables.atomic_ops, n32(self.program.op(i.a))) != 0
+        {
+            kind = INST_ATOMIC;
+            let code = get(in self.tables.atomic_ops, n32(self.program.op(i.a)));
+            if !self.body_atomic(in h, i, code, inout ops, inout extra) {
+                return false;
+            }
+            // Emitted with no callee word, as a builtin is.
+            builtin_calls.push(call);
         } else if i.op == Op::Call && n32(self.program.op(i.a)) == self.ops.fail_raise {
             kind = INST_RAISE;
             if !self.body_raise_call(in h, i, call, inout builtin_calls, inout ops, inout extra) {
@@ -4445,16 +4765,18 @@ impl Gen {
                         // a scalar result).
                         let fails = kind == INST_FAIL_CALL;
                         let product = self.body_lane(i.ty) == LANE_PRODUCT;
-                        if kind == INST_WORDS_CALL {
-                            return false;
-                        }
+                        // A kept enum result (`scalar_call_words`) is no stored
+                        // aggregate: its size word is KEPT_RESULT, the words follow.
+                        let kept_call = kind == INST_WORDS_CALL;
 
                         kind = INST_INOUT_CALL;
                         if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
                             return false;
                         }
                         extra.push(
-                            if product {
+                            if kept_call {
+                                KEPT_RESULT
+                            } else if product {
                                 self.body_product_size(i.ty)
                             } else {
                                 0
@@ -4530,7 +4852,7 @@ impl Gen {
                     }
                     // The result's words (`Codegen::scalar_call_words`): each
                     // word value and the kind it is coerced to.
-                    if kind == INST_WORDS_CALL {
+                    if kind == INST_WORDS_CALL || (kind == INST_INOUT_CALL && kept != 0) {
                         extra.push(kept);
                         for k in 0..kept {
                             let word = self.body_word(in h, dest, k);
@@ -4549,7 +4871,11 @@ impl Gen {
         // A kept enum is only made by a call or an `Option` result of a
         // sequence operation (`body_option`) and returned: any other
         // instruction that names one is left to the walk.
-        if kept != 0 && kind != INST_WORDS_CALL && kind != INST_SEQ {
+        if kept != 0
+            && kind != INST_WORDS_CALL
+            && kind != INST_INOUT_CALL
+            && kind != INST_SEQ
+        {
             return false;
         }
         for k in 0..ops.len() {
@@ -4592,6 +4918,7 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_FAIL_CALL
+                && kind != INST_ATOMIC
                 && kind != INST_FOREIGN
                 && kind != INST_TABLE
                 && kind != INST_PAIR
@@ -4612,6 +4939,7 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
+                && kind != INST_ATOMIC
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
                 && kind != INST_WRITE_FIELD
@@ -4798,7 +5126,7 @@ impl Gen {
             && (slice || chunk)
             && self.ctx.names.spells(label, in SUB_SLICE_LABEL.as_bytes())
         {
-            if kept != 0 || self.body_foreign_call_lends(widen_u64(i.dest)) {
+            if kept != 0 {
                 return false;
             }
             extra.push(SEQ_SUB_SLICE);
@@ -5124,7 +5452,7 @@ impl Gen {
                 }
                 stride = self.body_product_size(elem);
                 kind = PUSH_KIND_PRODUCT;
-            } else if lane != LANE_I64 && lane != LANE_F64 {
+            } else if lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64 {
                 return false;
             }
             if stride == 0 {
@@ -5267,7 +5595,8 @@ impl Gen {
             return true;
         }
         if chunk && n == 3 && label == ops_s.seq_resize {
-            let (stride, lane) = self.body_elem(receiver);
+            let (word_stride, lane) = self.body_elem(receiver);
+            let mut stride = word_stride;
             let mut steps: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut l = self.body_receiver_local(in h, i);
             if l == NONE64 {
@@ -5275,11 +5604,28 @@ impl Gen {
                 // `self.flags.resize(..)`).
                 l = self.body_receiver_field(in h, i, inout steps);
             }
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            let mut flags: u64 = 0;
+            let mut ty: u64 = 0;
+            if stride == 0 {
+                // A struct or enum element with nothing to drop: the fill
+                // copies the value's words into each new element
+                // (`seq_elem_desc`'s aggregate form, expand_effect_aliases'
+                // `sizes.resize(..)`).
+                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                    return false;
+                }
+                stride = self.body_product_size(elem);
+                flags = ELEM_AGGREGATE;
+                ty = stride;
+            } else {
+                let (word_flags, word_ty) = self.body_elem_desc(elem, stride, lane);
+                flags = word_flags;
+                ty = word_ty;
+            }
             if stride == 0 || l == NONE64 {
                 return false;
             }
-            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-            let (flags, ty) = self.body_elem_desc(elem, stride, lane);
             extra.push(SEQ_RESIZE);
             extra.push(stride);
             extra.push(flags);
@@ -5389,9 +5735,25 @@ impl Gen {
         }
         let get = (slice && label == ops_s.seq_slice_get) || (chunk && label == ops_s.seq_get);
         if n == 2 && get {
-            let (stride, lane) = self.body_elem(receiver);
+            let (word_stride, word_lane) = self.body_elem(receiver);
+            // A `Box` element read for a vtable call's receiver (#3987):
+            // its block pointer, one word.
+            let boxed = word_stride == 0 && self.body_box_elem(receiver);
+            let mut stride = if boxed { STRIDE_WORD } else { word_stride };
+            let mut lane = if boxed { LANE_I64 } else { word_lane };
             if stride == 0 {
-                return false;
+                // A struct or enum element (an `Atomic[T]` cell, #5113): the
+                // walk's `seq_load_elem` copies it to fresh storage.
+                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                if self.body_lane(elem) != LANE_PRODUCT {
+                    return false;
+                }
+                let size = self.body_product_size(elem);
+                if size == 0 || size % WORD_BYTES != 0 {
+                    return false;
+                }
+                stride = size;
+                lane = LANE_PRODUCT;
             }
             extra.push(add(unchecked, if chunk { SEQ_CHUNK_GET } else { SEQ_GET }));
             extra.push(stride);
@@ -5739,12 +6101,21 @@ impl Gen {
         self.body_product_size(elem)
     }
 
+    // Whether the element type of sequence type `receiver` is a `Box`.
+    fn body_box_elem(inout self, receiver: u32) -> bool {
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        self.is_box(elem)
+    }
+
     fn body_elem(inout self, receiver: u32) -> (u64, u64) {
         let k = self.ctx.world.k;
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
         let lane = self.body_lane(elem);
         let en = self.ctx.types.node(elem);
-        if en.kind != TyKind::Named || en.n != 0 || (lane != LANE_I64 && lane != LANE_F64) {
+        if en.kind != TyKind::Named
+            || en.n != 0
+            || (lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64)
+        {
             return (0, 0);
         }
         let stride = if en.name == k.u8_ || en.name == k.bool_ {
@@ -5763,8 +6134,8 @@ impl Gen {
         {
             return (0, 0);
         }
-        // A four-byte float loads as a zero-extended word.
-        if lane == LANE_F64 && stride != STRIDE_WORD {
+        // An `f32` is the low half of its eight-byte element.
+        if (lane == LANE_F32 || lane == LANE_F64) && stride != STRIDE_WORD {
             return (0, 0);
         }
         (stride, lane)
@@ -5967,6 +6338,32 @@ impl Gen {
             // from memory, which the walk does.
             let returned = self.enums.returns(self.fi);
             let kept = self.body_words(in h, v);
+            if returned != 0 && kept == 0 && self.nested_depth == 0 {
+                // The value is in memory: `enum_words` reads its words by
+                // the result's shape (`exit_to`'s `INST_EXIT_MEMORY`).
+                let vt = n32(u64_at(in h.vty, v));
+                let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                // The `()` tail of an endless `loop` (no edge reaches the
+                // block) reads its words from the zero value, as the walk
+                // does there.
+                let vd = default_type(inout self.ctx.types, vt);
+                let vnode = self.ctx.types.node(vd);
+                let dead_unit = vnode.kind == TyKind::Tuple
+                    && vnode.n == 0
+                    && !self.body_block_reached(f, bi);
+                if self.body_default(vt, h.result) != 0
+                    || (self.body_lane(vt) != LANE_PRODUCT && !dead_unit)
+                    || !self.body_enum_shape(h.result, inout offsets)
+                    || inc(offsets.len()) != returned
+                {
+                    return false;
+                }
+                o.push(TERM_RETURN_MEMORY);
+                o.push(v);
+                o.push(returned);
+                o.extend(in offsets.as_slice());
+                return true;
+            }
             if returned != 0 || kept != 0 {
                 if kept != returned {
                     return false;
@@ -6075,6 +6472,8 @@ impl Gen {
             if vlane == 0 {
                 return false;
             }
+            let vdefault = default_type(inout self.ctx.types, vty);
+            let vtext = self.is_text(vdefault);
             let narms = self.program.op(inc(ta));
             let mut arms_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut p = add(ta, 2);
@@ -6128,6 +6527,12 @@ impl Gen {
                     } else if lkind == Lit::Float && vlane == LANE_F64 {
                         akind = MATCH_F64;
                         payload = lo;
+                    } else if lkind == Lit::String
+                        && vlane == LANE_PRODUCT
+                        && vtext
+                        && self.body_words(in h, v) == 0
+                    {
+                        akind = MATCH_STR;
                     } else {
                         return false;
                     }
@@ -6143,6 +6548,14 @@ impl Gen {
                         arms_words.push(hi);
                     }
                     arms_words.push(target);
+                    if akind == MATCH_STR {
+                        // The literal's count and words, without `SEQ_LITERAL`'s form.
+                        let mut lit: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                        self.body_literal(SEQ_LITERAL, n32(lo), inout lit);
+                        for k in 1..lit.len() {
+                            arms_words.push(u64_at(in lit, k));
+                        }
+                    }
                     continue;
                 } else {
                     return false;
@@ -6203,10 +6616,16 @@ impl Gen {
                 && !self.body_static_string_local(f, name)
             {
                 // A `String` the body owns is a drop slot of its own
-                // (`fip::seq_drop_plan`'s `SeqDrop::Str`), which stays with
-                // the walk. One moved out (returned, passed by value) is
-                // no slot: the plan refuses a string read by `sink`.
-                return false;
+                // (`fip::seq_drop_plan`'s `SeqDrop::Str`): its header's
+                // storage, freed as a one-string struct slot is. One moved
+                // out (returned, passed by value) is no slot: the plan
+                // refuses a string read by `sink`. A `sink` parameter stays
+                // with the walk.
+                if self.body_is_param(in h, name) {
+                    return self.drop_refused(DROP_STRING);
+                }
+                slots.push(name);
+                continue;
             }
             let mut param = false;
             for j in 0..h.params.len() {
@@ -6230,7 +6649,7 @@ impl Gen {
                     let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
                     let mut size: u64 = 0;
                     if !self.body_fields_tree(t, inout tree, inout size) {
-                        return self.drop_refused(DROP_OWNED_AGGREGATE);
+                        return self.drop_refused(DROP_OWNED_PARAM);
                     }
                     slots.push(name);
                     continue;
@@ -6245,7 +6664,7 @@ impl Gen {
                     let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
                     let mut size: u64 = 0;
                     if !self.body_fields_tree(t, inout tree, inout size) {
-                        return self.drop_refused(DROP_OWNED_AGGREGATE);
+                        return self.drop_refused(DROP_OWNED_LOCAL);
                     }
                     slots.push(name);
                 }
@@ -6307,24 +6726,30 @@ impl Gen {
                         // write does as a binding does); an owning field
                         // stays with the walk.
                         let place = n32(self.program.op(i.a));
-                        let mut plain = false;
                         if !self.body_has_dot(place) {
-                            plain = n32(self.program.op(inc(i.a))) == self.ops.assign;
+                            if n32(self.program.op(inc(i.a))) != self.ops.assign {
+                                return self.drop_refused(DROP_WRITE_COMPOUND);
+                            }
                         } else {
                             let written = self.body_value(
                                 in h,
                                 self.program.op(add(i.a, WRITE_VALUE))
                             );
-                            if written != NONE64 {
-                                let written_ty = default_type(
-                                    inout self.ctx.types,
-                                    n32(u64_at(in h.vty, written))
-                                );
-                                plain = !type_needs_drop(inout self.ctx, written_ty);
+                            if written == NONE64 {
+                                return self.drop_refused(DROP_WRITE_UNRESOLVED);
                             }
-                        }
-                        if !plain {
-                            return self.drop_refused(DROP_WRITE);
+                            let written_ty = default_type(
+                                inout self.ctx.types,
+                                n32(u64_at(in h.vty, written))
+                            );
+                            // The write arm frees what an owning field holds
+                            // where `replace_drops` says so; without those
+                            // facts it stays with the walk.
+                            if type_needs_drop(inout self.ctx, written_ty)
+                                && !self.enums.has_temporaries()
+                            {
+                                return self.drop_refused(DROP_WRITE_OWNING);
+                            }
                         }
                     }
                     // A struct slot's fields are read in place, one that
@@ -6993,6 +7418,9 @@ impl Gen {
     // `lane`: its flags (signedness and integer bits, or an `f64`) and
     // `ty_code` of its scalar.
     fn body_elem_desc(in self, elem: u32, stride: u64, lane: u64) -> (u64, u64) {
+        if lane == LANE_F32 {
+            return (ELEM_F32, TY_CODE_F32);
+        }
         if lane == LANE_F64 {
             return (ELEM_F64, TY_CODE_F64);
         }
@@ -7607,38 +8035,68 @@ impl Gen {
         for k in 0..l.order.len() {
             let bi = u64_at(in l.order, k);
             let row = self.program.block(add(f.b0, bi));
+            let count_at = block_words.len();
             block_words.push(add(row.ic, self.body_temps_in(bi, NONE64)));
+            let mut replayed: u64 = 0;
             for ii in 0..row.ic {
                 let x = add(row.i0, ii);
-                let off = wrapping_sub(x, first);
-                let rec = at(in record, off);
-                let planned = if rec == 0 {
-                    NONE64
-                } else {
-                    wrapping_sub(rec, 1)
-                };
-                let call = at(in slots.calls, off);
-                self.handle_row = at(in slots.rows, off);
-                self.handle_base = at(in slots.bases, off);
-                let inst = self.program.inst(x);
-                if !self.body_inst(
-                    in h,
-                    f.name,
-                    inst,
-                    planned,
-                    call,
-                    inout builtin_calls,
-                    inout block_words
-                ) {
-                    if self.why == WHY_NONE {
-                        let detail = if inst.op == Op::Seq {
-                            self.body_seq_why(in h, inst)
-                        } else {
-                            widen_u64(inst.op)
-                        };
-                        self.why = why_of(WHY_INST_ARM, detail);
-                    }
+                // A vtable call on a sequence element reads the element
+                // again where it is called (`element_view_arg`).
+                let replay = self.body_receiver_replay(f, x);
+                if replay.len() == 1 {
+                    self.why = why_of(WHY_INST_ARM, widen_u64(Op::Call));
                     return false;
+                }
+                let mut call_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                if !self.body_emit(
+                    in h,
+                    f,
+                    in slots,
+                    in record,
+                    first,
+                    x,
+                    inout builtin_calls,
+                    inout call_words
+                ) {
+                    return false;
+                }
+                if replay.len() != 0 {
+                    // The walk reads the call's operands before the arm
+                    // builds anything, so the reads come first and the
+                    // call reads none of its own.
+                    let operands = at(in call_words, RECORD_OPERANDS);
+                    block_words.push(REFRESH_ONLY);
+                    block_words.push(0);
+                    block_words.push(0);
+                    block_words.push(NONE64);
+                    block_words.push(operands);
+                    for k in 0..operands {
+                        block_words.push(at(in call_words, add(RECORD_OPERANDS_AT, k)));
+                    }
+                    replayed = inc(replayed);
+                    set(inout call_words, 0, at(in call_words, 0) | NO_READ);
+                }
+                for r in 0..replay.len() {
+                    let record_at = block_words.len();
+                    if !self.body_emit(
+                        in h,
+                        f,
+                        in slots,
+                        in record,
+                        first,
+                        u64_at(in replay, r),
+                        inout builtin_calls,
+                        inout block_words
+                    ) {
+                        return false;
+                    }
+                    let word = at(in block_words, record_at);
+                    let marked = if r == 1 { word | NO_READ } else { word };
+                    set(inout block_words, record_at, marked | REPLAYED);
+                    replayed = inc(replayed);
+                }
+                for k in 0..call_words.len() {
+                    block_words.push(at(in call_words, k));
                 }
                 // The temporaries the walk drops after it.
                 for k in 0..self.temps.len() / TEMP_WORDS {
@@ -7652,12 +8110,148 @@ impl Gen {
                     }
                 }
             }
+            if replayed != 0 {
+                let counted = at(in block_words, count_at);
+                set(inout block_words, count_at, add(counted, replayed));
+            }
             if !self.body_terminator(in h, f, bi, inout block_words) {
                 self.why = why_of(WHY_TERMINATOR, widen_u64(row.term));
                 return false;
             }
         }
         true
+    }
+
+    // One instruction's plan words appended to `block_words` (`body_inst`
+    // with its plan record, call slot and handle row), or false with the
+    // reason set.
+    fn body_emit(
+        inout self,
+        in h: Header,
+        f: FnRow,
+        in slots: CallSlots,
+        in record: ChunkSeq[u64],
+        first: u64,
+        x: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout block_words: ChunkSeq[u64]
+    ) -> bool {
+        let off = wrapping_sub(x, first);
+        let rec = at(in record, off);
+        let planned = if rec == 0 {
+            NONE64
+        } else {
+            wrapping_sub(rec, 1)
+        };
+        let call = at(in slots.calls, off);
+        self.handle_row = at(in slots.rows, off);
+        self.handle_base = at(in slots.bases, off);
+        let inst = self.program.inst(x);
+        if !self.body_inst(in h, f.name, inst, planned, call, inout builtin_calls, inout block_words) {
+            if self.why == WHY_NONE {
+                let detail = if inst.op == Op::Seq {
+                    self.body_seq_why(in h, inst)
+                } else {
+                    widen_u64(inst.op)
+                };
+                self.why = why_of(WHY_INST_ARM, detail);
+            }
+            return false;
+        }
+        true
+    }
+
+    // The index in `f` of the instruction defining IR value `v`, or `NONE64`.
+    fn body_def_index(in self, f: FnRow, v: u64) -> u64 {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                if widen_u64(self.program.inst(x).dest) == v {
+                    return x;
+                }
+            }
+        }
+        NONE64
+    }
+
+    // How many instructions of `f` use IR value `v`.
+    fn body_use_count(in self, f: FnRow, v: u64) -> u64 {
+        let mut n: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.array_uses(add(row.i0, ii), v) {
+                    n = inc(n);
+                }
+            }
+        }
+        n
+    }
+
+    // The instructions to plan again before instruction `x`: for a vtable
+    // call whose `inout` receiver is `place[index]` read by a checked `Get`
+    // (no place of its own), the call lends the element in place, so the
+    // walk reads the place and the element again at the call
+    // (`element_view_arg`): the base's read, then the `Get`. Empty when
+    // `x` is no such call; one word (`NONE64`) when it is but its shape is
+    // not one the plan repeats.
+    fn body_receiver_replay(inout self, f: FnRow, x: u64) -> ChunkSeq[u64] {
+        let mut declined: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let call = self.program.inst(x);
+        if call.op != Op::Call
+            || !self.ctx.names.has_prefix(
+                n32(self.program.op(call.a)),
+                in VTABLE_STUB.as_bytes()
+            )
+        {
+            return declined;
+        }
+        let first = add(call.a, CALL_ARGS);
+        if self.program.op(first) != PASS_INOUT
+            || self.program.op(add(first, CALL_ARG_ROOT_OFFSET)) != 0
+        {
+            return declined;
+        }
+        let value = self.program.op(inc(first));
+        let get_x = self.body_def_index(f, value);
+        if get_x == NONE64 {
+            return declined;
+        }
+        let get = self.program.inst(get_x);
+        if get.op != Op::Seq {
+            return declined;
+        }
+        let row = self.program.pool_row(self.program.op(get.a));
+        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
+        let ops_s = self.ops;
+        let element = label == ops_s.seq_get
+            || label == ops_s.seq_slice_get
+            || label == ops_s.seq_hoisted_get;
+        if !element {
+            return declined;
+        }
+        declined.push(NONE64);
+        let base = add(get.a, CALL_ARGS);
+        if label != ops_s.seq_get
+            || self.program.op(inc(get.a)) != 2
+            || self.program.op(add(base, CALL_ARG_ROOT_OFFSET)) == 0
+            || self.body_use_count(f, value) != 1
+        {
+            return declined;
+        }
+        let base_value = self.program.op(inc(base));
+        let read_x = self.body_def_index(f, base_value);
+        if read_x == NONE64
+            || self.program.inst(read_x).op != Op::Read
+            || self.body_use_count(f, base_value) != 1
+        {
+            return declined;
+        }
+        let mut replay: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        replay.push(read_x);
+        replay.push(get_x);
+        replay
     }
 
     // The body plan of function `fi`, whose instruction plan records start
@@ -7753,7 +8347,14 @@ impl Gen {
                 0
             };
             let drop = self.body_drop_bit(name);
-            if drop != 0 && !seq && !self.body_string_type(t) {
+            if drop != 0 && self.body_string_type(t) {
+                // A string drop slot: storage for its 24-byte header and a
+                // drop tree of the one string (`NODE_STR`).
+                graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT);
+                graph_words.push(STRING_HEADER_BYTES);
+                graph_words.push(STRING_SLOT_TREE_WORDS);
+                graph_words.push(NODE_STR);
+            } else if drop != 0 && !seq {
                 // A struct drop slot (#2909): its storage's size and its
                 // drop tree.
                 let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -7764,12 +8365,14 @@ impl Gen {
                 if self.body_is_param(in h, name) {
                     size = OWNED_SLOT_SIZE;
                 }
-                graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT);
+                graph_words.push(
+                    self.body_kind(t) | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT)
+                );
                 graph_words.push(size);
                 graph_words.push(tree.len());
                 graph_words.extend(in tree.as_slice());
             } else {
-                graph_words.push(self.body_kind(t) | home | drop);
+                graph_words.push(self.body_kind(t) | home | drop | (name << LOCAL_NAME_SHIFT));
             }
             // A split local's words (`split_declare`), each a variable of
             // its lane.

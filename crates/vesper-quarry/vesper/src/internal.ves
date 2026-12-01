@@ -20,14 +20,17 @@ fn set_u8(inout b: Slice[u8], idx: u64, v: u64) {
 }
 
 fn rd16(in b: Slice[u8], off: u64) -> u64 {
-    get_u8(in b, off) | (get_u8(in b, wrapping_add(off, 1)) << 8)
+    match b.try_read_u16_le(off) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
 }
 
 fn rd32(in b: Slice[u8], off: u64) -> u64 {
-    get_u8(in b, off)
-        | (get_u8(in b, wrapping_add(off, 1)) << 8)
-        | (get_u8(in b, wrapping_add(off, 2)) << 16)
-        | (get_u8(in b, wrapping_add(off, 3)) << 24)
+    match b.try_read_u32_le(off) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
 }
 
 fn rd64(in b: Slice[u8], off: u64) -> u64 {
@@ -38,20 +41,15 @@ fn rd64(in b: Slice[u8], off: u64) -> u64 {
 }
 
 fn wr16(inout b: Slice[u8], off: u64, v: u64) {
-    set_u8(inout b, off, v & 255);
-    set_u8(inout b, wrapping_add(off, 1), (v >> 8) & 255);
+    let _ = b.try_write_u16_le(off, wrapping_u16(v));
 }
 
 fn wr32(inout b: Slice[u8], off: u64, v: u64) {
-    set_u8(inout b, off, v & 255);
-    set_u8(inout b, wrapping_add(off, 1), (v >> 8) & 255);
-    set_u8(inout b, wrapping_add(off, 2), (v >> 16) & 255);
-    set_u8(inout b, wrapping_add(off, 3), (v >> 24) & 255);
+    let _ = b.try_write_u32_le(off, wrapping_u32(v));
 }
 
 fn wr64(inout b: Slice[u8], off: u64, v: u64) {
-    wr32(inout b, off, v & 4294967295);
-    wr32(inout b, wrapping_add(off, 4), (v >> 32) & 4294967295);
+    let _ = b.try_write_u64_le(off, v);
 }
 
 fn key_le(a_r: u64, a_t: u64, b_r: u64, b_t: u64) -> bool {
@@ -86,38 +84,15 @@ fn all_zero(in b: Slice[u8], start: u64, end: u64) -> bool {
 }
 
 fn zero_range(inout b: Slice[u8], start: u64, end: u64) {
-    let mut i: u64 = start;
-    loop {
-        if i >= end {
-            break;
-        }
-        set_u8(inout b, i, 0);
-        i = wrapping_add(i, 1);
-    }
+    let _ = b.try_fill(start, end, 0);
 }
 
 fn move_right(inout b: Slice[u8], src_start: u64, src_end: u64, dst_start: u64) {
-    let len = wrapping_sub(src_end, src_start);
-    let mut i: u64 = len;
-    loop {
-        if i == 0 {
-            break;
-        }
-        i = wrapping_sub(i, 1);
-        set_u8(inout b, wrapping_add(dst_start, i), get_u8(in b, wrapping_add(src_start, i)));
-    }
+    let _ = b.try_copy_within(src_start, src_end, dst_start);
 }
 
 fn move_left(inout b: Slice[u8], src_start: u64, src_end: u64, dst_start: u64) {
-    let len = wrapping_sub(src_end, src_start);
-    let mut i: u64 = 0;
-    loop {
-        if i >= len {
-            break;
-        }
-        set_u8(inout b, wrapping_add(dst_start, i), get_u8(in b, wrapping_add(src_start, i)));
-        i = wrapping_add(i, 1);
-    }
+    let _ = b.try_copy_within(src_start, src_end, dst_start);
 }
 
 pub fn route(in b: Slice[u8], rowid: u64, inv_ts: u64) -> u64 {
@@ -222,4 +197,61 @@ pub fn check(in b: Slice[u8]) -> u64 {
         return 4;
     }
     0
+}
+
+const HDR_PAGE_ID: u64 = 8;
+const HDR_COUNT: u64 = 20;
+const HDR_KIND: u64 = 24;
+const HDR_LEVEL: u64 = 25;
+const KIND_INTERNAL: u64 = 18;
+const CHILD_BYTES: u64 = 4;
+const KEY_BYTES: u64 = 16;
+const KEY_INV_TS_OFF: u64 = 8;
+
+fn g64(in s: Slice[u64], idx: u64) -> u64 {
+    match s.try_get(idx) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+const KEY_WORDS: u64 = 2;
+
+pub fn build(inout b: Slice[u8], id: u64, lvl: u64, in children: Slice[u64], in keys: Slice[u64]) {
+    zero_range(inout b, 0, PAGE_SIZE);
+    wr64(inout b, HDR_PAGE_ID, id);
+    set_u8(inout b, HDR_KIND, KIND_INTERNAL);
+    set_u8(inout b, HDR_LEVEL, lvl);
+    let nc = children.len();
+    let mut i: u64 = 0;
+    let mut coff = CHILD_OFF;
+    loop {
+        if i >= nc {
+            break;
+        }
+        wr32(inout b, coff, g64(in children, i));
+        coff = wrapping_add(coff, CHILD_BYTES);
+        i = wrapping_add(i, 1);
+    }
+    let nk = keys.len() >> 1;
+    let mut j: u64 = 0;
+    let mut kb: u64 = 0;
+    let mut koff = KEY_OFF;
+    loop {
+        if j >= nk {
+            break;
+        }
+        wr64(inout b, koff, g64(in keys, kb));
+        wr64(inout b, wrapping_add(koff, KEY_INV_TS_OFF), g64(in keys, wrapping_add(kb, 1)));
+        kb = wrapping_add(kb, KEY_WORDS);
+        koff = wrapping_add(koff, KEY_BYTES);
+        j = wrapping_add(j, 1);
+    }
+    wr16(inout b, HDR_COUNT, nk);
+}
+
+pub fn set_key(inout b: Slice[u8], i: u64, rowid: u64, inv_ts: u64) {
+    let off = wrapping_add(KEY_OFF, wrapping_mul(i, KEY_BYTES));
+    wr64(inout b, off, rowid);
+    wr64(inout b, wrapping_add(off, KEY_INV_TS_OFF), inv_ts);
 }

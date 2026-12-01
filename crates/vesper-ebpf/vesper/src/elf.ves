@@ -253,3 +253,501 @@ pub fn maps_btf(in maps: Slice[u64], in names: Slice[u8]) -> ChunkSeq[u8] {
     }
     finish(in b)
 }
+
+const ERR_OK: u64 = 0;
+const ERR_BAD_HEADER: u64 = 1;
+const ERR_TRUNCATED: u64 = 2;
+const ERR_SECTION_RANGE: u64 = 3;
+const ERR_UNSUPPORTED_KIND: u64 = 4;
+const ERR_TYPE_ID: u64 = 5;
+const ERR_NOT_VAR: u64 = 6;
+const ERR_NOT_STRUCT: u64 = 7;
+const ERR_NOT_UINT: u64 = 8;
+const ERR_UNSUPPORTED_MEMBER: u64 = 9;
+const ERR_NO_TYPE: u64 = 10;
+const ERR_NAME: u64 = 11;
+
+const BTF_KIND_MASK: u64 = 31;
+const BTF_TYPE_HDR_BYTES: u64 = 12;
+const BTF_WORD_BYTES: u64 = 4;
+const BTF_ARR_WORDS: u64 = 3;
+const BTF_MEM_WORDS: u64 = 3;
+const BTF_TABLE_STRIDE: u64 = 6;
+const TBL_KIND: u64 = 0;
+const TBL_NAME: u64 = 1;
+const TBL_SOT: u64 = 2;
+const TBL_VLEN: u64 = 3;
+const TBL_EXTRA_OFF: u64 = 4;
+const TBL_EXTRA_LEN: u64 = 5;
+
+const PARSE_MAP_WORDS: u64 = 8;
+const BTF_OFF_HDR_LEN: u64 = 4;
+const BTF_OFF_TYPE_OFF: u64 = 8;
+const BTF_OFF_TYPE_LEN: u64 = 12;
+const BTF_OFF_STR_OFF: u64 = 16;
+const BTF_OFF_STR_LEN: u64 = 20;
+const BTF_SHIFT_8: u64 = 8;
+const BTF_SHIFT_16: u64 = 16;
+
+fn rd32(in b: Slice[u8], at: u64) -> u64 {
+    widen_u64(byte_of(in b, at))
+        | (widen_u64(byte_of(in b, wrapping_add(at, 1))) << BTF_SHIFT_8)
+        | (widen_u64(byte_of(in b, wrapping_add(at, 2))) << BTF_SHIFT_16)
+        | (widen_u64(byte_of(in b, wrapping_add(at, 3))) << BTF_KIND_SHIFT)
+}
+
+fn cstr_end(in b: Slice[u8], start: u64, strs_end: u64) -> u64 {
+    let mut i = start;
+    loop {
+        if i >= strs_end {
+            return wrapping_add(strs_end, 1);
+        }
+        if byte_of(in b, i) == 0 {
+            return i;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn utf8_ok(in b: Slice[u8], start: u64, end: u64) -> bool {
+    let mut i = start;
+    loop {
+        if i >= end {
+            return true;
+        }
+        let x = widen_u64(byte_of(in b, i));
+        if x < 128 {
+            i = wrapping_add(i, 1);
+        } else if x < 194 {
+            return false;
+        } else if x < 224 {
+            if wrapping_add(i, 2) > end {
+                return false;
+            }
+            let c1 = widen_u64(byte_of(in b, wrapping_add(i, 1)));
+            if c1 < 128 || c1 > 191 {
+                return false;
+            }
+            i = wrapping_add(i, 2);
+        } else if x < 240 {
+            if wrapping_add(i, 3) > end {
+                return false;
+            }
+            let lo = if x == 224 { 160 } else { 128 };
+            let hi = if x == 237 { 159 } else { 191 };
+            let c1 = widen_u64(byte_of(in b, wrapping_add(i, 1)));
+            let c2 = widen_u64(byte_of(in b, wrapping_add(i, 2)));
+            if c1 < lo || c1 > hi || c2 < 128 || c2 > 191 {
+                return false;
+            }
+            i = wrapping_add(i, 3);
+        } else if x < 245 {
+            if wrapping_add(i, 4) > end {
+                return false;
+            }
+            let lo = if x == 240 { 144 } else { 128 };
+            let hi = if x == 244 { 143 } else { 191 };
+            let c1 = widen_u64(byte_of(in b, wrapping_add(i, 1)));
+            let c2 = widen_u64(byte_of(in b, wrapping_add(i, 2)));
+            let c3 = widen_u64(byte_of(in b, wrapping_add(i, 3)));
+            if c1 < lo || c1 > hi || c2 < 128 || c2 > 191 || c3 < 128 || c3 > 191 {
+                return false;
+            }
+            i = wrapping_add(i, 4);
+        } else {
+            return false;
+        }
+    }
+}
+
+fn slice_eq_str(in b: Slice[u8], start: u64, end: u64, in s: Str) -> bool {
+    let target = bytes_of(s);
+    let len = wrapping_sub(end, start);
+    if len != target.len() {
+        return false;
+    }
+    let target_slice = target.as_slice();
+    let mut i: u64 = 0;
+    loop {
+        if i >= len {
+            return true;
+        }
+        if byte_of(in b, wrapping_add(start, i)) != byte_of(in target_slice, i) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+const BTF_DOT_MAPS_LEN: u64 = 5;
+const BTF_TYPE_LEN: u64 = 4;
+const BTF_TYPE_LE32: u64 = 0x65707974;
+const BTF_KEY_SIZE_LEN: u64 = 8;
+const BTF_KEY_SIZE_LE64: u64 = 0x657a69735f79656b;
+const BTF_MAP_FLAGS_LEN: u64 = 9;
+const BTF_VALUE_SIZE_LEN: u64 = 10;
+const BTF_MAX_ENTRIES_LEN: u64 = 11;
+
+fn eq_cstr_4(in b: Slice[u8], at: u64, want_le32: u64) -> bool {
+    rd32(in b, at) == want_le32
+}
+
+pub fn parse_maps_btf(in btf: Slice[u8], inout out_maps: ChunkSeq[u64]) -> u64 {
+    let total = btf.len();
+    if total < BTF_HEADER_LEN
+        || byte_of(in btf, 0) != BTF_MAGIC_LO
+        || byte_of(in btf, 1) != BTF_MAGIC_HI
+    {
+        return ERR_BAD_HEADER;
+    }
+    let hdr_len = rd32(in btf, BTF_OFF_HDR_LEN);
+    let type_off = rd32(in btf, BTF_OFF_TYPE_OFF);
+    let type_len = rd32(in btf, BTF_OFF_TYPE_LEN);
+    let str_off = rd32(in btf, BTF_OFF_STR_OFF);
+    let str_len = rd32(in btf, BTF_OFF_STR_LEN);
+    let types_start = wrapping_add(hdr_len, type_off);
+    let types_end = wrapping_add(types_start, type_len);
+    let strs_start = wrapping_add(hdr_len, str_off);
+    let strs_end = wrapping_add(strs_start, str_len);
+    if types_end > total || strs_end > total {
+        return ERR_SECTION_RANGE;
+    }
+    let est_types = wrapping_add(type_len / BTF_TYPE_HDR_BYTES, 1);
+    let mut table: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_mul(
+        est_types,
+        BTF_TABLE_STRIDE
+    ));
+    let mut zi: u64 = 0;
+    loop {
+        if zi >= BTF_TABLE_STRIDE {
+            break;
+        }
+        table.push(0);
+        zi = wrapping_add(zi, 1);
+    }
+    let mut at = types_start;
+    loop {
+        if at >= types_end {
+            break;
+        }
+        if wrapping_add(at, BTF_TYPE_HDR_BYTES) > types_end {
+            return ERR_TRUNCATED;
+        }
+        let n = rd32(in btf, at);
+        let info = rd32(in btf, wrapping_add(at, BTF_OFF_HDR_LEN));
+        let sot = rd32(in btf, wrapping_add(at, BTF_OFF_TYPE_OFF));
+        at = wrapping_add(at, BTF_TYPE_HDR_BYTES);
+        let kind = (info >> BTF_KIND_SHIFT) & BTF_KIND_MASK;
+        let vlen = info & BTF_VLEN_MASK;
+        let words = if kind == KIND_INT || kind == KIND_VAR {
+            1
+        } else if kind == KIND_PTR {
+            0
+        } else if kind == KIND_ARRAY {
+            BTF_ARR_WORDS
+        } else if kind == KIND_STRUCT || kind == KIND_DATASEC {
+            wrapping_mul(BTF_MEM_WORDS, vlen)
+        } else {
+            return ERR_UNSUPPORTED_KIND;
+        };
+        let extra_bytes = wrapping_mul(words, BTF_WORD_BYTES);
+        if wrapping_add(at, extra_bytes) > types_end {
+            return ERR_TRUNCATED;
+        }
+        let e_off = at;
+        at = wrapping_add(at, extra_bytes);
+        table.push(kind);
+        table.push(n);
+        table.push(sot);
+        table.push(vlen);
+        table.push(e_off);
+        table.push(words);
+    }
+    let t_slice = table.as_slice();
+    let ntypes = t_slice.len() / BTF_TABLE_STRIDE;
+    let mut ti: u64 = 0;
+    loop {
+        if ti >= ntypes {
+            break;
+        }
+        let tb = wrapping_mul(ti, BTF_TABLE_STRIDE);
+        if word_at(in t_slice, wrapping_add(tb, TBL_KIND)) == KIND_DATASEC {
+            let ds_ns = wrapping_add(strs_start, word_at(in t_slice, wrapping_add(tb, TBL_NAME)));
+            if ds_ns >= strs_end {
+                return ERR_NAME;
+            }
+            let ds_ne = cstr_end(in btf, ds_ns, strs_end);
+            if ds_ne > strs_end || !utf8_ok(in btf, ds_ns, ds_ne) {
+                return ERR_NAME;
+            }
+            if slice_eq_str(in btf, ds_ns, ds_ne, ".maps") {
+                let ds_eoff = word_at(in t_slice, wrapping_add(tb, TBL_EXTRA_OFF));
+                let ds_elen = word_at(in t_slice, wrapping_add(tb, TBL_EXTRA_LEN));
+                let mut vi: u64 = 0;
+                loop {
+                    if wrapping_add(vi, BTF_MEM_WORDS) > ds_elen {
+                        break;
+                    }
+                    let var_at = wrapping_add(ds_eoff, wrapping_mul(vi, BTF_WORD_BYTES));
+                    let var_id = rd32(in btf, var_at);
+                    let off = rd32(in btf, wrapping_add(var_at, BTF_WORD_BYTES));
+                    if var_id >= ntypes {
+                        return ERR_TYPE_ID;
+                    }
+                    let vb = wrapping_mul(var_id, BTF_TABLE_STRIDE);
+                    if word_at(in t_slice, wrapping_add(vb, TBL_KIND)) != KIND_VAR {
+                        return ERR_NOT_VAR;
+                    }
+                    let st_id = word_at(in t_slice, wrapping_add(vb, TBL_SOT));
+                    if st_id >= ntypes {
+                        return ERR_TYPE_ID;
+                    }
+                    let sb = wrapping_mul(st_id, BTF_TABLE_STRIDE);
+                    if word_at(in t_slice, wrapping_add(sb, TBL_KIND)) != KIND_STRUCT {
+                        return ERR_NOT_STRUCT;
+                    }
+                    let vns = wrapping_add(
+                        strs_start,
+                        word_at(in t_slice, wrapping_add(vb, TBL_NAME))
+                    );
+                    if vns >= strs_end {
+                        return ERR_NAME;
+                    }
+                    let vne = cstr_end(in btf, vns, strs_end);
+                    if vne > strs_end || !utf8_ok(in btf, vns, vne) {
+                        return ERR_NAME;
+                    }
+                    let st_vlen = word_at(in t_slice, wrapping_add(sb, TBL_VLEN));
+                    let st_eoff = word_at(in t_slice, wrapping_add(sb, TBL_EXTRA_OFF));
+                    let st_elen = word_at(in t_slice, wrapping_add(sb, TBL_EXTRA_LEN));
+                    let mut has_type = false;
+                    let mut ktype: u64 = 0;
+                    let mut key_size: u64 = 0;
+                    let mut val_size: u64 = 0;
+                    let mut max_entries: u64 = 0;
+                    let mut flags: u64 = 0;
+                    let mut mi: u64 = 0;
+                    loop {
+                        if mi >= st_vlen
+                            || wrapping_add(wrapping_mul(mi, BTF_MEM_WORDS), BTF_MEM_WORDS)
+                                > st_elen
+                        {
+                            break;
+                        }
+                        let mbase = wrapping_add(
+                            st_eoff,
+                            wrapping_mul(wrapping_mul(mi, BTF_MEM_WORDS), BTF_WORD_BYTES)
+                        );
+                        let m_name_off = rd32(in btf, mbase);
+                        let m_type_id = rd32(in btf, wrapping_add(mbase, BTF_WORD_BYTES));
+                        if m_type_id >= ntypes {
+                            return ERR_TYPE_ID;
+                        }
+                        let pb = wrapping_mul(m_type_id, BTF_TABLE_STRIDE);
+                        if word_at(in t_slice, wrapping_add(pb, TBL_KIND)) != KIND_PTR {
+                            return ERR_NOT_UINT;
+                        }
+                        let arr_id = word_at(in t_slice, wrapping_add(pb, TBL_SOT));
+                        if arr_id >= ntypes {
+                            return ERR_TYPE_ID;
+                        }
+                        let ab = wrapping_mul(arr_id, BTF_TABLE_STRIDE);
+                        if word_at(in t_slice, wrapping_add(ab, TBL_KIND)) != KIND_ARRAY {
+                            return ERR_NOT_UINT;
+                        }
+                        let arr_eoff = word_at(in t_slice, wrapping_add(ab, TBL_EXTRA_OFF));
+                        let val = rd32(
+                            in btf,
+                            wrapping_add(arr_eoff, wrapping_mul(2, BTF_WORD_BYTES))
+                        );
+                        let mns = wrapping_add(strs_start, m_name_off);
+                        if mns >= strs_end {
+                            return ERR_NAME;
+                        }
+                        let mne = cstr_end(in btf, mns, strs_end);
+                        if mne > strs_end || !utf8_ok(in btf, mns, mne) {
+                            return ERR_NAME;
+                        }
+                        let mlen = wrapping_sub(mne, mns);
+                        if mlen == BTF_TYPE_LEN && eq_cstr_4(in btf, mns, BTF_TYPE_LE32) {
+                            ktype = val;
+                            has_type = true;
+                        } else if mlen == BTF_KEY_SIZE_LEN
+                            && slice_eq_str(in btf, mns, mne, "key_size")
+                        {
+                            key_size = val;
+                        } else if mlen == BTF_VALUE_SIZE_LEN
+                            && slice_eq_str(in btf, mns, mne, "value_size")
+                        {
+                            val_size = val;
+                        } else if mlen == BTF_MAX_ENTRIES_LEN
+                            && slice_eq_str(in btf, mns, mne, "max_entries")
+                        {
+                            max_entries = val;
+                        } else if mlen == BTF_MAP_FLAGS_LEN
+                            && slice_eq_str(in btf, mns, mne, "map_flags")
+                        {
+                            flags = val;
+                        } else {
+                            return ERR_UNSUPPORTED_MEMBER;
+                        }
+                        mi = wrapping_add(mi, 1);
+                    }
+                    if !has_type {
+                        return ERR_NO_TYPE;
+                    }
+                    out_maps.push(off);
+                    out_maps.push(vns);
+                    out_maps.push(wrapping_sub(vne, vns));
+                    out_maps.push(ktype);
+                    out_maps.push(key_size);
+                    out_maps.push(val_size);
+                    out_maps.push(max_entries);
+                    out_maps.push(flags);
+                    vi = wrapping_add(vi, BTF_MEM_WORDS);
+                }
+            }
+        }
+        ti = wrapping_add(ti, 1);
+    }
+    ERR_OK
+}
+
+const ASCII_SLASH: u8 = 47;
+const ASCII_P: u8 = 112;
+const SEC_XDP: u64 = 0;
+const SEC_SCHED_CLS: u64 = 1;
+const SEC_TRACEPOINT: u64 = 2;
+const SEC_KPROBE: u64 = 3;
+const SEC_NONE: u64 = 255;
+const SEC_SCAN_LIMIT: u64 = 11;
+const SEC_LEN_2: u64 = 2;
+const SEC_LEN_3: u64 = 3;
+const SEC_LEN_6: u64 = 6;
+const SEC_LEN_10: u64 = 10;
+const SEC_TC_LE16: u64 = 25460;
+const SEC_TP_LE16: u64 = 28788;
+const SEC_XD_LE16: u64 = 25720;
+const SEC_KPRO_LE32: u64 = 1869770859;
+const SEC_BE_LE16: u64 = 25954;
+const SEC_CLASSIFI_LE64: u64 = 7594873766184840291;
+const SEC_ER_LE16: u64 = 29285;
+const SEC_TRACEPOI_LE64: u64 = 7597414677158654580;
+const SEC_NT_LE16: u64 = 29806;
+
+fn rd16_le(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u16_le(off) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn rd64_le(in b: Slice[u8], off: u64) -> u64 {
+    match b.try_read_u64_le(off) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn parse_section(in name: Slice[u8], inout r#out: Slice[u64]) -> u64 {
+    let n = name.len();
+    let scan_end = if n < SEC_SCAN_LIMIT {
+        n
+    } else {
+        SEC_SCAN_LIMIT
+    };
+    let mut slash = n;
+    let mut i: u64 = 0;
+    loop {
+        if i >= scan_end {
+            break;
+        }
+        if byte_of(in name, i) == ASCII_SLASH {
+            slash = i;
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if slash > SEC_LEN_10 {
+        return 0;
+    }
+    let attach_start = if slash < n { wrapping_add(slash, 1) } else { n };
+    let t = if slash == SEC_LEN_2 {
+        let w = rd16_le(in name, 0);
+        if w == SEC_TC_LE16 {
+            SEC_SCHED_CLS
+        } else if w == SEC_TP_LE16 {
+            SEC_TRACEPOINT
+        } else {
+            SEC_NONE
+        }
+    } else if slash == SEC_LEN_3 {
+        if attach_start < n {
+            return 0;
+        }
+        if rd16_le(in name, 0) == SEC_XD_LE16 && byte_of(in name, 2) == ASCII_P {
+            SEC_XDP
+        } else {
+            SEC_NONE
+        }
+    } else if slash == SEC_LEN_6 {
+        if rd32(in name, 0) == SEC_KPRO_LE32 && rd16_le(in name, 4) == SEC_BE_LE16 {
+            SEC_KPROBE
+        } else {
+            SEC_NONE
+        }
+    } else if slash == SEC_LEN_10 {
+        let w0 = rd64_le(in name, 0);
+        let w1 = rd16_le(in name, 8);
+        if w0 == SEC_CLASSIFI_LE64 && w1 == SEC_ER_LE16 {
+            SEC_SCHED_CLS
+        } else if w0 == SEC_TRACEPOI_LE64 && w1 == SEC_NT_LE16 {
+            SEC_TRACEPOINT
+        } else {
+            SEC_NONE
+        }
+    } else {
+        SEC_NONE
+    };
+    if t == SEC_NONE {
+        return 0;
+    }
+    let _ = r#out.try_set(0, t);
+    let _ = r#out.try_set(1, attach_start);
+    1
+}
+
+pub fn program_section(prog_type: u64, in attach: Slice[u8]) -> ChunkSeq[u8] {
+    let prefix = if prog_type == SEC_XDP {
+        "xdp"
+    } else if prog_type == SEC_SCHED_CLS {
+        "classifier"
+    } else if prog_type == SEC_TRACEPOINT {
+        "tracepoint"
+    } else {
+        "kprobe"
+    };
+    let n = attach.len();
+    let plen = prefix.as_bytes().len();
+    let cap = if n == 0 {
+        plen
+    } else {
+        wrapping_add(wrapping_add(plen, 1), n)
+    };
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](cap);
+    r#out.extend(in prefix.as_bytes());
+    if n > 0 {
+        r#out.push(ASCII_SLASH);
+        r#out.extend(in attach);
+    }
+    r#out
+}
+
+pub fn needs_ext(
+    kfuncs_len: u64,
+    core_relos_len: u64,
+    lines_len: u64,
+    subprog_count: u64,
+) -> bool {
+    kfuncs_len > 0 || core_relos_len > 0 || lines_len > 0 || subprog_count > 1
+}

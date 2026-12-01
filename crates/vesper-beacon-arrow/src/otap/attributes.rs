@@ -29,10 +29,13 @@ pub const FINGERPRINT_BYTES: usize = 8;
 pub const FINGERPRINT_KEY_BYTES: usize = 32;
 /// Lowercase hex digits a fingerprint byte is written as.
 const HEX_DIGITS_PER_BYTE: usize = 2;
-/// Bits of one hex digit.
-const NIBBLE_BITS: u32 = 4;
-/// Mask of a byte's low hex digit.
-const LOW_NIBBLE: u8 = 0x0f;
+const ATTR_KEY_OK: u64 = 0;
+const ATTR_KEY_EMPTY: u64 = 1;
+const ATTR_KEY_TOO_LONG: u64 = 2;
+const ATTR_KEY_RESERVED: u64 = 3;
+const SHAPE_OK: u64 = 0;
+const SHAPE_TOO_DEEP: u64 = 1;
+const SHAPE_TOO_MANY: u64 = 2;
 /// Keys starting with this prefix are reserved for Beacon's own attributes.
 pub const RESERVED_KEY_PREFIX: &str = "vesper.";
 pub const MAX_KEY_BYTES: usize = 128;
@@ -141,11 +144,11 @@ impl AttributeValue {
     ) -> Result<Self, AttributeError> {
         let entries: Vec<_> = entries.into_iter().collect();
         for (i, (key, _)) in entries.iter().enumerate() {
-            if key.is_empty() {
-                return Err(AttributeError::EmptyKey);
-            }
-            if key.len() > MAX_KEY_BYTES {
-                return Err(AttributeError::KeyTooLong);
+            match crate::binding::otap_attr_key_check(key.as_bytes(), MAX_KEY_BYTES as u64) {
+                ATTR_KEY_OK | ATTR_KEY_RESERVED => {}
+                ATTR_KEY_EMPTY => return Err(AttributeError::EmptyKey),
+                ATTR_KEY_TOO_LONG => return Err(AttributeError::KeyTooLong),
+                _ => unreachable!("unexpected key check code"),
             }
             if entries[..i].iter().any(|(k, _)| k == key) {
                 return Err(AttributeError::DuplicateKey);
@@ -172,13 +175,17 @@ impl AttributeValue {
         }
     }
     fn check_shape(&self) -> Result<(), AttributeError> {
-        if self.depth() > MAX_VALUE_DEPTH {
-            return Err(AttributeError::TooDeep);
+        match crate::binding::otap_attr_shape_check(
+            self.depth() as u64,
+            self.nodes() as u64,
+            MAX_VALUE_DEPTH as u64,
+            MAX_VALUE_NODES as u64,
+        ) {
+            SHAPE_OK => Ok(()),
+            SHAPE_TOO_DEEP => Err(AttributeError::TooDeep),
+            SHAPE_TOO_MANY => Err(AttributeError::TooManyValues),
+            _ => unreachable!("unexpected shape check code"),
         }
-        if self.nodes() > MAX_VALUE_NODES {
-            return Err(AttributeError::TooManyValues);
-        }
-        Ok(())
     }
     /// The exported string, if this value is exported as an OTLP string.
     pub fn export_str(&self) -> Option<String> {
@@ -186,19 +193,13 @@ impl AttributeValue {
             Self::Static(s) => Some((*s).to_owned()),
             Self::Redacted => Some(REDACTED_MARKER.to_owned()),
             Self::Fingerprint(bytes) => {
-                let mut out = String::with_capacity(
-                    FINGERPRINT_PREFIX.len()
-                        + HEX_DIGITS_PER_BYTE * FINGERPRINT_BYTES
-                        + FINGERPRINT_SUFFIX.len_utf8(),
-                );
-                out.push_str(FINGERPRINT_PREFIX);
-                for b in bytes {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    out.push(HEX[usize::from(b >> NIBBLE_BITS)] as char);
-                    out.push(HEX[usize::from(b & LOW_NIBBLE)] as char);
-                }
-                out.push(FINGERPRINT_SUFFIX);
-                Some(out)
+                let len = FINGERPRINT_PREFIX.len()
+                    + HEX_DIGITS_PER_BYTE * FINGERPRINT_BYTES
+                    + FINGERPRINT_SUFFIX.len_utf8();
+                let mut out = vec![0u8; len];
+                let written = crate::binding::otap_attr_fingerprint_str(bytes, &mut out);
+                debug_assert_eq!(written as usize, len);
+                Some(String::from_utf8(out).expect("ASCII hex fingerprint"))
             }
             Self::Bool(_)
             | Self::Int(_)
@@ -244,14 +245,12 @@ impl SpanAttributes {
         self.entries.iter().map(|(k, v)| (*k, v.clone()))
     }
     fn check(&self, key: &'static str) -> Result<(), AttributeError> {
-        if key.is_empty() {
-            return Err(AttributeError::EmptyKey);
-        }
-        if key.len() > MAX_KEY_BYTES {
-            return Err(AttributeError::KeyTooLong);
-        }
-        if key.starts_with(RESERVED_KEY_PREFIX) {
-            return Err(AttributeError::ReservedKey);
+        match crate::binding::otap_attr_key_check(key.as_bytes(), MAX_KEY_BYTES as u64) {
+            ATTR_KEY_OK => {}
+            ATTR_KEY_EMPTY => return Err(AttributeError::EmptyKey),
+            ATTR_KEY_TOO_LONG => return Err(AttributeError::KeyTooLong),
+            ATTR_KEY_RESERVED => return Err(AttributeError::ReservedKey),
+            _ => unreachable!("unexpected key check code"),
         }
         if self.entries.iter().any(|(k, _)| *k == key) {
             return Err(AttributeError::DuplicateKey);

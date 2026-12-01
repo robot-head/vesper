@@ -230,14 +230,19 @@ impl DspGraph {
     }
 
     fn index(&self, s: Signal) -> Result<usize, Error> {
-        if s.owner != self.owner || s.index as usize >= self.nodes.len() {
+        if !crate::binding::fusion_check_handle(
+            s.owner,
+            self.owner,
+            u64::from(s.index),
+            self.nodes.len() as u64,
+        ) {
             return Err(Error::InvalidNode);
         }
         Ok(s.index as usize)
     }
 
     fn push(&mut self, op: Op) -> Result<Signal, Error> {
-        if self.nodes.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(self.nodes.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph nodes"));
         }
         self.nodes.push(op);
@@ -248,7 +253,7 @@ impl DspGraph {
     }
 
     fn param<T>(list: &mut Vec<T>, v: T) -> Result<usize, Error> {
-        if list.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(list.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph parameters"));
         }
         list.push(v);
@@ -303,19 +308,21 @@ impl DspGraph {
     }
 
     fn reachable(&self, root: usize) -> Vec<bool> {
-        let mut seen = vec![false; self.nodes.len()];
-        let mut stack = vec![root];
-        while let Some(i) = stack.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            match self.nodes[i] {
-                Op::Source(_) => {}
-                Op::Gain(_, s) | Op::Pan(_, s) | Op::Biquad(_, s) => stack.push(s),
-                Op::Mix(a, b) => stack.extend([a, b]),
-            }
+        let n = self.nodes.len();
+        let mut c0 = Vec::with_capacity(n);
+        let mut c1 = Vec::with_capacity(n);
+        for op in &self.nodes {
+            let (a, b) = match *op {
+                Op::Source(_) => (u64::MAX, u64::MAX),
+                Op::Gain(_, s) | Op::Pan(_, s) | Op::Biquad(_, s) => (s as u64, u64::MAX),
+                Op::Mix(a, b) => (a as u64, b as u64),
+            };
+            c0.push(a);
+            c1.push(b);
         }
-        seen
+        let mut seen = vec![0u8; n];
+        crate::binding::fusion_reachable(&c0, &c1, root as u64, &mut seen);
+        seen.into_iter().map(|b| b != 0).collect()
     }
 
     fn bindings(&self, root: usize) -> String {
@@ -343,15 +350,17 @@ impl DspGraph {
         let r = self.index(root)?;
         let bindings = self.bindings(r);
         let fusion = engine::fuse(RULES, rule_set()?, &bindings, &format!("s{r}"))?;
-        let live = self.reachable(r);
+        let live: Vec<u8> = self.reachable(r).into_iter().map(u8::from).collect();
+        let is_source: Vec<u8> = self
+            .nodes
+            .iter()
+            .map(|n| u8::from(matches!(n, Op::Source(_))))
+            .collect();
         let fused = FusedDsp {
             params: self.params.clone(),
             unfused_cost: fusion.before.cost,
-            unfused_passes: live
-                .iter()
-                .zip(&self.nodes)
-                .filter(|(l, n)| **l && !matches!(n, Op::Source(_)))
-                .count(),
+            unfused_passes: crate::binding::fusion_count_live_non_inputs(&live, &is_source)
+                as usize,
             term: fusion.term,
             source: fusion.source,
             witness: fusion.witness,
@@ -533,14 +542,16 @@ impl FusedDsp {
     /// Fusion statistics.
     pub fn report(&self) -> Result<Report, Error> {
         let plan = self.plan()?;
+        let live = vec![1u8; plan.len()];
+        let is_source: Vec<u8> = plan
+            .values()
+            .map(|p| u8::from(matches!(p, Pass::Source(_))))
+            .collect();
         Ok(Report {
             cost_before: self.unfused_cost,
             cost_after: self.term.cost,
             passes_before: self.unfused_passes,
-            passes_after: plan
-                .values()
-                .filter(|p| !matches!(p, Pass::Source(_)))
-                .count(),
+            passes_after: crate::binding::fusion_count_live_non_inputs(&live, &is_source) as usize,
         })
     }
 

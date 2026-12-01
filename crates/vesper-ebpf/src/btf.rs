@@ -826,6 +826,24 @@ impl FuncInfo {
     pub const REC_SIZE: u32 = 8;
 
     pub fn bytes(infos: &[FuncInfo]) -> Vec<u8> {
+        #[cfg(vesper_port)]
+        {
+            let mut words = Vec::with_capacity(infos.len() * 2);
+            for f in infos {
+                words.push(u64::from(f.insn_off));
+                words.push(u64::from(f.type_id));
+            }
+            crate::port_binding::btf_func_info_bytes(&words)
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::bytes_reference(infos)
+        }
+    }
+
+    /// Rust reference `FuncInfo` encoder, kept for differential tests and
+    /// `#[cfg(not(vesper_port))]` builds.
+    pub fn bytes_reference(infos: &[FuncInfo]) -> Vec<u8> {
         let mut out = Vec::with_capacity(infos.len() * Self::REC_SIZE as usize);
         for f in infos {
             out.extend_from_slice(&f.insn_off.to_le_bytes());
@@ -838,6 +856,21 @@ impl FuncInfo {
 /// Entry slots of every subprogram: 0, the targets of BPF-to-BPF calls and
 /// of `BPF_PSEUDO_FUNC` loads, sorted.
 pub fn subprog_starts(prog: &crate::Program) -> Vec<usize> {
+    #[cfg(vesper_port)]
+    {
+        crate::port::ffi::btf_subprog_starts(&prog.insns)
+            .into_iter()
+            .map(|x| x as usize)
+            .collect()
+    }
+    #[cfg(not(vesper_port))]
+    {
+        subprog_starts_reference(prog)
+    }
+}
+
+#[doc(hidden)]
+pub fn subprog_starts_reference(prog: &crate::Program) -> Vec<usize> {
     use crate::insn::{CALL, LD_IMM64, pseudo};
     let mut starts = vec![0usize];
     let n = prog.insns.len() as i64;
@@ -856,7 +889,22 @@ pub fn subprog_starts(prog: &crate::Program) -> Vec<usize> {
     starts
 }
 
-fn c_identifier(s: &str) -> String {
+/// Sanitize `s` into a valid C identifier for BTF `FUNC` names.
+pub fn c_identifier(s: &str) -> String {
+    #[cfg(vesper_port)]
+    {
+        let bytes = crate::port_binding::btf_c_identifier(s.as_bytes());
+        String::from_utf8(bytes).expect("c_identifier produces ASCII bytes")
+    }
+    #[cfg(not(vesper_port))]
+    {
+        c_identifier_reference(s)
+    }
+}
+
+/// Rust reference `c_identifier`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn c_identifier_reference(s: &str) -> String {
     let mut out: String = s
         .chars()
         .map(|c| {

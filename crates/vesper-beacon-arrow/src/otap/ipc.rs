@@ -49,8 +49,6 @@ const MESSAGE_PREFIX_BYTES: usize = CONTINUATION.len() + size_of::<u32>();
 pub(crate) const IPC_ALIGNMENT: usize = 8;
 /// Little-endian `i64` uncompressed length in front of each compressed buffer.
 const COMPRESSED_LENGTH_PREFIX_BYTES: usize = size_of::<i64>();
-/// Length prefix value marking a buffer stored without compression.
-const UNCOMPRESSED_BUFFER: i64 = -1;
 /// Element width of a buffer that has none: a validity bitmap, a boolean
 /// values bitmap or raw bytes.
 const NO_WIDTH: u64 = 0;
@@ -64,7 +62,21 @@ const TEMPORAL_WIDTH: u64 = size_of::<i64>() as u64;
 const MAX_FIXED_SIZE_BINARY_WIDTH: i32 = 64;
 /// Child values a nested node may hold per batch row.
 const MAX_VALUES_PER_ROW: u64 = 1024;
-/// Bits of a validity bitmap byte, and of an integer type's byte.
+const IPC_PREFIX_OK: u64 = 0;
+const IPC_PREFIX_TRUNCATED: u64 = 1;
+const IPC_PREFIX_EOS: u64 = 2;
+const BUF_OK: u64 = 0;
+const BUF_OUT_OF_BOUNDS: u64 = 1;
+const BUF_MISALIGNED: u64 = 2;
+const NODE_OK: u64 = 0;
+const NODE_INVALID: u64 = 1;
+const NODE_ROW_LIMIT: u64 = 2;
+const NODE_SHORT_BITMAP: u64 = 3;
+const COMP_OK: u64 = 0;
+const COMP_NO_PREFIX: u64 = 1;
+const COMP_NEG_LEN: u64 = 2;
+const COMP_TOO_LARGE: u64 = 3;
+/// Bits of an integer type's byte.
 const BITS_PER_BYTE: u64 = u8::BITS as u64;
 
 /// For each field node in record-batch (pre-)order, the element width of
@@ -250,43 +262,44 @@ fn check_batch(
         return Err(bad("node or buffer count does not match the schema"));
     }
     let mut first_buffer = 0;
+    let max_values = (max_rows as u64).saturating_mul(MAX_VALUES_PER_ROW);
     for (node, owned) in nodes.iter().zip(&shape.0) {
-        if node.length() < 0 || node.null_count() < 0 || node.null_count() > node.length() {
-            return Err(bad("invalid field node"));
-        }
-        if node.length() as u64 > (max_rows as u64).saturating_mul(MAX_VALUES_PER_ROW) {
-            return Err(DecodeError::RowLimit);
-        }
-        // Arrow builds the null bitmap before validating; a short bitmap
-        // would panic there.
-        if node.null_count() > 0 {
-            let bitmap = buffers.get(first_buffer);
-            let needed = (node.length() as u64).div_ceil(BITS_PER_BYTE);
-            if (bitmap.length() as u64) < needed {
-                return Err(bad("validity bitmap shorter than the node"));
-            }
+        let bitmap_len = buffers.get(first_buffer).length();
+        let has_neg =
+            node.length() < 0 || node.null_count() < 0 || (node.null_count() > 0 && bitmap_len < 0);
+        match crate::binding::otap_ipc_check_field_node(
+            node.length() as u64,
+            node.null_count() as u64,
+            max_values,
+            bitmap_len as u64,
+            has_neg,
+        ) {
+            NODE_OK => {}
+            NODE_INVALID => return Err(bad("invalid field node")),
+            NODE_ROW_LIMIT => return Err(DecodeError::RowLimit),
+            NODE_SHORT_BITMAP => return Err(bad("validity bitmap shorter than the node")),
+            _ => unreachable!("unexpected field node code"),
         }
         for (i, width) in owned.iter().enumerate() {
             let length = buffers.get(first_buffer + i).length();
-            if *width > 1 && length >= 0 && !(length as u64).is_multiple_of(*width) {
+            if length >= 0
+                && crate::binding::otap_ipc_check_buffer_width(length as u64, *width) != BUF_OK
+            {
                 return Err(bad("buffer length is not a multiple of its element width"));
             }
         }
         first_buffer += owned.len();
     }
     for buffer in buffers {
-        let end = u64::try_from(buffer.offset())
-            .ok()
-            .zip(u64::try_from(buffer.length()).ok())
-            .and_then(|(o, l)| o.checked_add(l))
-            .ok_or(bad("invalid buffer descriptor"))?;
-        if end > body_len as u64 {
-            return Err(bad("buffer outside the message body"));
-        }
-        // The IPC format pads buffers to 8 bytes; arrow-data panics on
-        // misaligned offsets buffers instead of returning an error.
-        if buffer.offset() % IPC_ALIGNMENT as i64 != 0 {
-            return Err(bad("misaligned buffer"));
+        let offset =
+            u64::try_from(buffer.offset()).map_err(|_| bad("invalid buffer descriptor"))?;
+        let length =
+            u64::try_from(buffer.length()).map_err(|_| bad("invalid buffer descriptor"))?;
+        match crate::binding::otap_ipc_check_buffer_desc(offset, length, body_len as u64) {
+            BUF_OK => {}
+            BUF_OUT_OF_BOUNDS => return Err(bad("buffer outside the message body")),
+            BUF_MISALIGNED => return Err(bad("misaligned buffer")),
+            _ => unreachable!("unexpected buffer check code"),
         }
     }
     Ok(())
@@ -324,20 +337,26 @@ fn decompress_body(
         let raw = &body[start..end];
         let offset = out.len();
         if !raw.is_empty() {
-            if raw.len() < COMPRESSED_LENGTH_PREFIX_BYTES {
-                return Err(bad("compressed buffer without a length prefix"));
+            let mut budget_u64 = *budget as u64;
+            let mut decoded_len_u64 = 0u64;
+            let mut is_uncompressed = false;
+            match crate::binding::otap_ipc_compressed_buf_len(
+                raw,
+                &mut budget_u64,
+                &mut decoded_len_u64,
+                &mut is_uncompressed,
+            ) {
+                COMP_OK => {}
+                COMP_NO_PREFIX => return Err(bad("compressed buffer without a length prefix")),
+                COMP_NEG_LEN => return Err(bad("negative uncompressed length")),
+                COMP_TOO_LARGE => return Err(DecodeError::DecompressedTooLarge),
+                _ => unreachable!("unexpected compressed buf len code"),
             }
-            let (prefix, data) = raw.split_at(COMPRESSED_LENGTH_PREFIX_BYTES);
-            let declared = i64::from_le_bytes(prefix.try_into().expect("8 bytes"));
-            let decoded_len = if declared == UNCOMPRESSED_BUFFER {
-                data.len()
-            } else {
-                usize::try_from(declared).map_err(|_| bad("negative uncompressed length"))?
-            };
-            *budget = budget
-                .checked_sub(decoded_len)
-                .ok_or(DecodeError::DecompressedTooLarge)?;
-            if declared == UNCOMPRESSED_BUFFER {
+            *budget = budget_u64 as usize;
+            let decoded_len =
+                usize::try_from(decoded_len_u64).map_err(|_| DecodeError::DecompressedTooLarge)?;
+            let data = &raw[COMPRESSED_LENGTH_PREFIX_BYTES..];
+            if is_uncompressed {
                 out.extend_from_slice(data);
             } else {
                 let decoded = zstd::bulk::decompress(data, decoded_len)
@@ -439,21 +458,15 @@ impl IpcReader {
         let mut batches = Vec::new();
         let mut budget = max_decompressed;
         while !bytes.is_empty() {
-            if bytes.len() < MESSAGE_PREFIX_BYTES || bytes[..CONTINUATION.len()] != CONTINUATION {
-                return Err(DecodeError::TruncatedMessage);
+            let mut len_u64 = 0u64;
+            match crate::binding::otap_ipc_message_prefix(bytes, &mut len_u64) {
+                IPC_PREFIX_OK => {}
+                IPC_PREFIX_TRUNCATED => return Err(DecodeError::TruncatedMessage),
+                IPC_PREFIX_EOS => return Err(bad("end-of-stream marker inside a payload")),
+                _ => unreachable!("unexpected ipc prefix code"),
             }
-            let len = u32::from_le_bytes(
-                bytes[CONTINUATION.len()..MESSAGE_PREFIX_BYTES]
-                    .try_into()
-                    .expect("4 bytes"),
-            ) as usize;
-            if len == 0 {
-                return Err(bad("end-of-stream marker inside a payload"));
-            }
+            let len = len_u64 as usize;
             let rest = &bytes[MESSAGE_PREFIX_BYTES..];
-            if rest.len() < len {
-                return Err(DecodeError::TruncatedMessage);
-            }
             let message =
                 root_as_message(&rest[..len]).map_err(|_| bad("invalid message flatbuffer"))?;
             let body_len =

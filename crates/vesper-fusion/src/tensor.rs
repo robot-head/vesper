@@ -275,14 +275,19 @@ impl TensorGraph {
     }
 
     fn node(&self, t: Tensor) -> Result<&NodeInfo, Error> {
-        if t.owner != self.owner {
+        if !crate::binding::fusion_check_handle(
+            t.owner,
+            self.owner,
+            u64::from(t.index),
+            self.nodes.len() as u64,
+        ) {
             return Err(Error::InvalidNode);
         }
-        self.nodes.get(t.index as usize).ok_or(Error::InvalidNode)
+        Ok(&self.nodes[t.index as usize])
     }
 
     fn push(&mut self, op: Op, dtype: DType, len: usize) -> Result<Tensor, Error> {
-        if self.nodes.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(self.nodes.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph nodes"));
         }
         self.nodes.push(NodeInfo { op, dtype, len });
@@ -293,7 +298,7 @@ impl TensorGraph {
     }
 
     fn param(&mut self, s: Scalar) -> Result<usize, Error> {
-        if self.decls.params.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(self.decls.params.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph parameters"));
         }
         self.decls.params.push(s);
@@ -303,7 +308,7 @@ impl TensorGraph {
     /// Declares a named input vector.
     pub fn input(&mut self, name: &str, dtype: DType, len: usize) -> Result<Tensor, Error> {
         valid_name(name)?;
-        if len == 0 || len > MAX_ELEMENTS {
+        if !crate::binding::fusion_valid_dim(len as u64, MAX_ELEMENTS as u64) {
             return Err(Error::Limit("vector length"));
         }
         if self.decls.inputs.contains_key(name) {
@@ -321,16 +326,29 @@ impl TensorGraph {
         cols: usize,
         format: WeightFormat,
     ) -> Result<MatrixRef, Error> {
+        const MATRIX_OK: u64 = 0;
+        const MATRIX_LIMIT: u64 = 1;
+        const MATRIX_QUANT_SHAPE: u64 = 2;
         valid_name(name)?;
-        if rows == 0 || cols == 0 || rows.checked_mul(cols).is_none_or(|n| n > MAX_ELEMENTS) {
-            return Err(Error::Limit("matrix size"));
+        match crate::binding::fusion_valid_matrix_dims(
+            rows as u64,
+            cols as u64,
+            MAX_ELEMENTS as u64,
+            vesper_tensor::quant::BLOCK as u64,
+            format != WeightFormat::F32,
+        ) {
+            MATRIX_OK => {}
+            MATRIX_LIMIT => return Err(Error::Limit("matrix size")),
+            MATRIX_QUANT_SHAPE => {
+                return Err(Error::Shape(
+                    "quantized matrix needs whole 32-element row blocks",
+                ));
+            }
+            _ => unreachable!("unexpected matrix dim code"),
         }
-        if format != WeightFormat::F32 && !cols.is_multiple_of(vesper_tensor::quant::BLOCK) {
-            return Err(Error::Shape(
-                "quantized matrix needs whole 32-element row blocks",
-            ));
-        }
-        if self.decls.matrices.contains_key(name) || self.matrices.len() >= MAX_NODES {
+        if self.decls.matrices.contains_key(name)
+            || !crate::binding::fusion_has_capacity(self.matrices.len() as u64, MAX_NODES as u64)
+        {
             return Err(Error::InvalidName(name.to_owned()));
         }
         let decl = MatrixDecl {
@@ -349,14 +367,15 @@ impl TensorGraph {
 
     /// `out[r] = sum_c W[r, c] * x[c]` (FP32 activations).
     pub fn matvec(&mut self, m: MatrixRef, x: Tensor) -> Result<Tensor, Error> {
-        if m.owner != self.owner {
+        if !crate::binding::fusion_check_handle(
+            m.owner,
+            self.owner,
+            u64::from(m.index),
+            self.matrices.len() as u64,
+        ) {
             return Err(Error::InvalidNode);
         }
-        let decl = self
-            .matrices
-            .get(m.index as usize)
-            .ok_or(Error::InvalidNode)?
-            .clone();
+        let decl = self.matrices[m.index as usize].clone();
         let xi = self.node(x)?;
         if xi.dtype != DType::F32 {
             return Err(Error::Unsupported("matvec over i32 activations"));
@@ -377,7 +396,7 @@ impl TensorGraph {
         if xi.dtype != DType::F32 || wi.dtype != DType::F32 {
             return Err(Error::Unsupported("rms_norm over i32"));
         }
-        if xi.len != wi.len {
+        if crate::binding::fusion_check_binary_shape(0, xi.len as u64, 0, wi.len as u64) != 0 {
             return Err(Error::Shape("rms_norm weight length"));
         }
         if !(epsilon.is_finite() && epsilon > 0.0) {
@@ -392,12 +411,21 @@ impl TensorGraph {
     }
 
     fn binary(&mut self, a: Tensor, b: Tensor, mul: bool) -> Result<Tensor, Error> {
+        const SHAPE_OK: u64 = 0;
+        const SHAPE_DTYPE_MISMATCH: u64 = 1;
+        const SHAPE_LEN_MISMATCH: u64 = 2;
         let (ai, bi) = (self.node(a)?.clone(), self.node(b)?.clone());
-        if ai.dtype != bi.dtype {
-            return Err(Error::Shape("elementwise operand types"));
-        }
-        if ai.len != bi.len {
-            return Err(Error::Shape("elementwise operand lengths"));
+        let dtype_code = |d: DType| u64::from(d == DType::I32);
+        match crate::binding::fusion_check_binary_shape(
+            dtype_code(ai.dtype),
+            ai.len as u64,
+            dtype_code(bi.dtype),
+            bi.len as u64,
+        ) {
+            SHAPE_OK => {}
+            SHAPE_DTYPE_MISMATCH => return Err(Error::Shape("elementwise operand types")),
+            SHAPE_LEN_MISMATCH => return Err(Error::Shape("elementwise operand lengths")),
+            _ => unreachable!("unexpected binary shape code"),
         }
         let (a, b) = (a.index as usize, b.index as usize);
         self.push(
@@ -443,7 +471,10 @@ impl TensorGraph {
     /// Elementwise activation.
     pub fn activation(&mut self, act: Activation, x: Tensor) -> Result<Tensor, Error> {
         let xi = self.node(x)?.clone();
-        if act == Activation::Silu && xi.dtype == DType::I32 {
+        if !crate::binding::fusion_check_activation(
+            act == Activation::Silu,
+            u64::from(xi.dtype == DType::I32),
+        ) {
             return Err(Error::Unsupported("silu over i32"));
         }
         self.push(Op::Act(act, x.index as usize), xi.dtype, xi.len)
@@ -456,19 +487,21 @@ impl TensorGraph {
     }
 
     fn reachable(&self, root: usize) -> Vec<bool> {
-        let mut seen = vec![false; self.nodes.len()];
-        let mut stack = vec![root];
-        while let Some(i) = stack.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            match self.nodes[i].op {
-                Op::Input(_) => {}
-                Op::MatVec(_, x) | Op::Act(_, x) | Op::Scale(_, x) => stack.push(x),
-                Op::Add(a, b) | Op::Mul(a, b) | Op::RmsNorm(a, b, _) => stack.extend([a, b]),
-            }
+        let n = self.nodes.len();
+        let mut c0 = Vec::with_capacity(n);
+        let mut c1 = Vec::with_capacity(n);
+        for node in &self.nodes {
+            let (a, b) = match node.op {
+                Op::Input(_) => (u64::MAX, u64::MAX),
+                Op::MatVec(_, x) | Op::Act(_, x) | Op::Scale(_, x) => (x as u64, u64::MAX),
+                Op::Add(a, b) | Op::Mul(a, b) | Op::RmsNorm(a, b, _) => (a as u64, b as u64),
+            };
+            c0.push(a);
+            c1.push(b);
         }
-        seen
+        let mut seen = vec![0u8; n];
+        crate::binding::fusion_reachable(&c0, &c1, root as u64, &mut seen);
+        seen.into_iter().map(|b| b != 0).collect()
     }
 
     fn bindings(&self, root: usize) -> String {
@@ -506,13 +539,17 @@ impl TensorGraph {
     /// non-input node writes one intermediate vector.
     pub fn kernels(&self, root: Tensor) -> Result<usize, Error> {
         self.node(root)?;
-        let live = self.reachable(root.index as usize);
-        Ok(self
+        let live: Vec<u8> = self
+            .reachable(root.index as usize)
+            .into_iter()
+            .map(u8::from)
+            .collect();
+        let is_input: Vec<u8> = self
             .nodes
             .iter()
-            .zip(&live)
-            .filter(|(n, live)| **live && !matches!(n.op, Op::Input(_)))
-            .count())
+            .map(|n| u8::from(matches!(n.op, Op::Input(_))))
+            .collect();
+        Ok(crate::binding::fusion_count_live_non_inputs(&live, &is_input) as usize)
     }
 
     /// Saturates the graph rooted at `root` with [`RULES`] and extracts the

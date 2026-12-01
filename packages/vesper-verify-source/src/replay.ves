@@ -1,6 +1,7 @@
 // Replay concrete Boolean inputs through the actual Place IR control flow.
 // Only a completed return violating the original source truth table is evidence.
-use @vesper/place-ir::{Program, Term};
+use @vesper/place-ir::{Program, Op, Tag, Term};
+use @vesper/run-input::{DEFAULT_REPLAY_FUEL, boolean_replay_input, run_boolean};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/check-data::names::Names;
 use @vesper/coma::cfg::{
@@ -15,6 +16,7 @@ use @vesper/front::util::shl;
 
 const PREDECESSOR_COUNT: u64 = 1;
 const MAX_SHRINK_RUNS: u64 = 32;
+const MAX_TIMED_INPUT_BYTES: u64 = 131072;
 pub copy struct Witness {
     pub arity: u64,
     pub bits: u64,
@@ -63,13 +65,46 @@ fn evaluate(in formula: Formula) -> Option[ChunkSeq[u64]] {
     }
     Option::Some(values)
 }
+
+fn has_local_call(in program: Program, function: u64) -> bool {
+    let f = program.function(function);
+    for i in 0..f.bc {
+        let block = program.block(wrapping_add(f.b0, i));
+        for j in 0..block.ic {
+            let inst = program.inst(wrapping_add(block.i0, j));
+            if inst.op == Op::Call && program.tag(inst.a) == Tag::Name {
+                let callee = program.op(inst.a);
+                for k in 0..program.fn_count() {
+                    if widen_u64(program.function(k).name) == callee {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn returned(arity: u64, bits: u64, result: bool, block: u64) -> Witness {
+    Witness {
+        arity: arity,
+        bits: bits,
+        result: result,
+        return_block: block,
+        alternative_allowed: false,
+        name_start: 0,
+        name_end: 0
+    }
+}
+
 fn execute(
     in program: Program,
     function: u64,
     in graph: Graph,
     in names: Names,
     in roots: ChunkSeq[u64],
-    in tape: ChunkSeq[u64]
+    in tape: ChunkSeq[u64],
+    in runtime: ChunkSeq[u8]
 ) -> Option[Witness] {
     if roots.len() != tape.len() {
         return Option::None;
@@ -81,6 +116,14 @@ fn execute(
             return Option::None;
         }
         bits = bits | shl(v, wrapping_u32(i));
+    }
+    if runtime.len() != 0 {
+        if let Option::Some((value, block)) = run_boolean(
+            in runtime.as_slice(),
+            in tape.as_slice()
+        ) {
+            return Option::Some(returned(roots.len(), bits, value, block));
+        }
     }
     let mut constants = formula_new();
     constants.tags.push(ATOM);
@@ -148,15 +191,7 @@ fn execute(
                 Option::None => return Option::None
             };
             if bk.term == Term::Return {
-                return Option::Some(Witness {
-                    arity: roots.len(),
-                    bits: bits,
-                    result: value,
-                    return_block: block_id,
-                    alternative_allowed: false,
-                    name_start: 0,
-                    name_end: 0
-                });
+                return Option::Some(returned(roots.len(), bits, value, block_id));
             }
             if bk.term != Term::Branch {
                 return Option::None;
@@ -175,6 +210,116 @@ fn violates(w: Witness, pre: u64, post: u64) -> bool {
     };
     bit(pre, w.bits) && !bit(post, row)
 }
+
+pub struct ReplayPlan {
+    runtime: ChunkSeq[u8],
+    arity: u64,
+    pre: u64,
+    post: u64,
+    name_start: u64,
+    name_end: u64,
+    row: u64,
+    remaining: u64
+}
+
+pub struct DeferredReplay {
+    pub enabled: bool,
+    pub plan: Option[ReplayPlan]
+}
+
+pub fn deferred(enabled: bool) -> DeferredReplay {
+    DeferredReplay { enabled: enabled, plan: Option::None }
+}
+
+fn replay_target(in lowered: L, in name: Str) -> Option[u64] {
+    let n = lowered.program.fn_count();
+    let mut function = n;
+    for i in 0..n {
+        if lowered.ctx.names.spells(lowered.program.function(i).name, in name.as_bytes()) {
+            if function != n {
+                return Option::None;
+            }
+            function = i;
+        }
+    }
+    if function == n {
+        Option::None
+    } else {
+        Option::Some(function)
+    }
+}
+
+pub fn prepare(
+    in lowered: L,
+    in name: Str,
+    name_start: u64,
+    arity: u64,
+    pre: u64,
+    post: u64,
+    budget: u64
+) -> Option[ReplayPlan] {
+    if arity > MAX_BOOLEAN_PARAMETERS || budget == 0 {
+        return Option::None;
+    }
+    let f = lowered.program.function(replay_target(in lowered, in name)?);
+    if lowered.program.op(f.ha) != arity {
+        return Option::None;
+    }
+    let runtime = boolean_replay_input(
+        in lowered.ctx,
+        in lowered.program,
+        f.name,
+        DEFAULT_REPLAY_FUEL
+    )?;
+    if runtime.len() > MAX_TIMED_INPUT_BYTES {
+        return Option::None;
+    }
+    Option::Some(ReplayPlan {
+        runtime: runtime,
+        arity: arity,
+        pre: pre,
+        post: post,
+        name_start: name_start,
+        name_end: wrapping_add(name_start, name.len()),
+        row: 0,
+        remaining: budget
+    })
+}
+
+pub fn has_replay_work(in plan: ReplayPlan) -> bool {
+    plan.remaining != 0 && plan.row < shl(1, wrapping_u32(plan.arity))
+}
+
+// Ascending rows give a deterministic minimal argument tuple. A row is
+// admitted only if its symbolic precondition holds and some return can fail.
+// Execute at most one admitted row before yielding to the deadline owner.
+pub fn advance_replay(inout plan: ReplayPlan) -> Option[Witness] {
+    let rows = shl(1, wrapping_u32(plan.arity));
+    while has_replay_work(in plan) {
+        let row = plan.row;
+        plan.row = wrapping_add(row, 1);
+        if !bit(plan.pre, row) || (bit(plan.post, row) && bit(plan.post, wrapping_add(rows, row))) {
+            continue;
+        }
+        plan.remaining = wrapping_sub(plan.remaining, 1);
+        let mut tape = ChunkSeq::new[u64]();
+        for i in 0..plan.arity {
+            tape.push(if bit(row, i) { 1 } else { 0 });
+        }
+        let (value, block) = run_boolean(in plan.runtime.as_slice(), in tape.as_slice())?;
+        let mut w = returned(plan.arity, row, value, block);
+        if !violates(w, plan.pre, plan.post) {
+            return Option::None;
+        }
+        w.name_start = plan.name_start;
+        w.name_end = plan.name_end;
+        let alternative = if value { row } else { wrapping_add(rows, row) };
+        w.alternative_allowed = bit(plan.post, alternative);
+        return Option::Some(w);
+    }
+    Option::None
+}
+
 pub fn find(
     in lowered: L,
     in name: Str,
@@ -186,16 +331,7 @@ pub fn find(
     if arity > MAX_BOOLEAN_PARAMETERS || budget == 0 {
         return Option::None;
     }
-    let p = lowered.program.fn_count();
-    let mut function = p;
-    for i in 0..p {
-        if lowered.ctx.names.spells(lowered.program.function(i).name, in name.as_bytes()) {
-            if function != p {
-                return Option::None;
-            }
-            function = i;
-        }
-    }
+    let function = replay_target(in lowered, in name)?;
     let graph = match analyse(in lowered.program, function) {
         Option::Some(v) => v,
         Option::None => return Option::None
@@ -204,6 +340,19 @@ pub fn find(
     if lowered.program.op(f.ha) != arity {
         return Option::None;
     }
+    let runtime = if has_local_call(in lowered.program, function) {
+        match boolean_replay_input(
+            in lowered.ctx,
+            in lowered.program,
+            f.name,
+            DEFAULT_REPLAY_FUEL
+        ) {
+            Option::Some(input) => input,
+            Option::None => ChunkSeq::new[u8](),
+        }
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let mut roots = ChunkSeq::new[u64]();
     for i in 0..arity {
         roots.push(
@@ -233,7 +382,8 @@ pub fn find(
             in graph,
             in lowered.ctx.names,
             in roots,
-            in tape
+            in tape,
+            in runtime
         ) {
             Option::Some(w) => if violates(w, pre, post) {
                 let remaining = wrapping_sub(budget, runs);
@@ -252,7 +402,8 @@ pub fn find(
                         in graph,
                         in lowered.ctx.names,
                         in roots,
-                        in candidate
+                        in candidate,
+                        in runtime
                     );
                     let outcome = match result {
                         Option::Some(v) => if violates(v, pre, post) {
