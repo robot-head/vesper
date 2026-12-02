@@ -2214,6 +2214,479 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_specializes_owned_loops_with_explicit_pact_evidence() {
+    const TRAIT: &str = "trait Pull { fn next(inout self) -> Option[u64]; }\n";
+    const DRIVER: &str = r#"
+fn total[S: mod affine + Pull](sink source: S) -> u64 {
+    let mut total: u64 = 0;
+    for item in source { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    const CURSOR: &str = r#"
+affine struct Cursor { pending: Option[u64] }
+impl Cursor { fn next(inout self) -> Option[u64] { Option::None } }
+"#;
+    const MODELS: &str = r#"
+impl Pull for Cursor {
+    fn next(inout self) -> Option[u64] { replace(inout self.pending, sink Option::None) }
+}
+model Twice: Pull for Cursor {
+    fn next(inout self) -> Option[u64] {
+        match replace(inout self.pending, sink Option::None) {
+            Option::Some(item) => Option::Some(wrapping_mul(item, 2)),
+            Option::None => Option::None,
+        }
+    }
+}
+pub fn main() -> u64 {
+    let left = total[Cursor](sink Cursor { pending: Option::Some(20) });
+    let right = with model Twice { total[Cursor](sink Cursor { pending: Option::Some(11) }) };
+    wrapping_add(left, right)
+}
+"#;
+    const SEQUENCE_EVIDENCE: &str = r#"
+impl Pull for ChunkSeq[u64] {
+    fn next(inout self) -> Option[u64] {
+        if self.len() == 0 { Option::None } else { self.clear(); Option::Some(42) }
+    }
+}
+"#;
+    const SEQUENCE_CALL: &str = r#"
+pub fn main() -> u64 {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    total[ChunkSeq[u64]](sink words)
+}
+"#;
+    const CONVERSION: &str = r#"
+affine struct Input { item: u64 }
+affine struct Cursor { item: u64 }
+trait Open { fn into_stream(sink self) -> Cursor eff [Emit[u64]]; }
+trait Pull { fn next(inout self) -> Option[u64] eff [Emit[u64]]; }
+impl Open for Input {
+    fn into_stream(sink self) -> Cursor eff [Emit[u64]] {
+        Emit::emit(4);
+        Cursor { item: self.item }
+    }
+}
+impl Pull for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        Emit::emit(self.item);
+        Option::Some(self.item)
+    }
+}
+fn drive[S: mod affine + Open](sink source: S) -> () eff [Emit[u64]] {
+    for _ in source { break; }
+}
+pub fn main() -> u64 {
+    handle Emit[u64] state total = 0u64 in {
+        drive[Input](sink Input { item: 2 })
+    } with {
+        return (_, total) => total,
+        emit(item, total, resume) => resume((), wrapping_add(wrapping_mul(total, 10), item)),
+    }
+}
+"#;
+    with_large_stack(|| {
+        let models = format!("{TRAIT}{CURSOR}{DRIVER}{MODELS}");
+        let sequence = format!("{TRAIT}{SEQUENCE_EVIDENCE}{DRIVER}{SEQUENCE_CALL}");
+        for (stem, source) in [
+            ("generator-pact-bound-models", models.as_str()),
+            ("generator-pact-bound-sequence", sequence.as_str()),
+            ("generator-pact-bound-conversion", CONVERSION),
+        ] {
+            let component = build_std(stem, &[], source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("run the bound's selected cursor"),
+                PROBE_OK
+            );
+        }
+        for (stem, source, diagnostic) in [
+            (
+                "generator-pact-bound-sequence-missing",
+                format!("{TRAIT}{DRIVER}{SEQUENCE_CALL}"),
+                "E0200",
+            ),
+            (
+                "generator-pact-bound-mode",
+                models.replace("S: mod affine + Pull", "S: mod copy + Pull"),
+                "E0200",
+            ),
+            (
+                "generator-pact-bound-reuse",
+                models.replace("    total\n}", "    for _ in source {}\n    total\n}"),
+                "E0303",
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject an unsatisfied owned-loop Pact contract");
+            assert!(error.contains(diagnostic), "{error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_specializes_owned_loops_with_exact_stream_arguments() {
+    const DRIVER: &str = r#"
+fn total[S: mod affine + Stream[u64]](sink source: S) -> u64 {
+    let mut total: u64 = 0;
+    for item in source { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    const STANDARD: &str = r#"
+use @vesper-std/stream::{Stream, Once, RepeatN, once, repeat_n};
+pub fn main() -> u64 {
+    let left = total[Once[u64]](sink once[u64](20));
+    let right = total[RepeatN[u64]](sink repeat_n[u64](11, 2));
+    wrapping_add(left, right)
+}
+"#;
+    const CURSOR: &str = r#"
+affine struct Cursor { pending: Option[u64] }
+impl Cursor { fn next(inout self) -> Option[u64] { Option::None } }
+"#;
+    const I64_STREAM: &str =
+        "impl Stream[i64] for Cursor { fn next(inout self) -> Option[i64] { Option::None } }\n";
+    const U64_STREAM: &str = r#"
+impl Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] { replace(inout self.pending, sink Option::None) }
+}
+"#;
+    const CALL: &str = r#"
+pub fn main() -> u64 { total[Cursor](sink Cursor { pending: Option::Some(42) }) }
+"#;
+    const WRONG_EFFECT: &str = r#"
+affine struct Cursor { value: u64 }
+impl Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        Emit::emit(self.value);
+        Option::Some(self.value)
+    }
+}
+fn drive[S: mod affine + Stream[u64]](sink source: S) -> () eff [Emit[u64]] {
+    for _ in source { break; }
+}
+pub fn main() -> u64 {
+    handle Emit[u64] state sum = 0u64 in { drive[Cursor](sink Cursor { value: 42 }) } with {
+        return (_, sum) => sum,
+        emit(item, sum, resume) => resume((), wrapping_add(sum, item)),
+    }
+}
+"#;
+    with_large_stack(|| {
+        let standard = format!("{STANDARD}{DRIVER}");
+        let competing = format!("{CURSOR}{I64_STREAM}{U64_STREAM}{DRIVER}{CALL}");
+        for (stem, libs, source) in [
+            (
+                "generator-parameterized-bound-standard",
+                &["stream"][..],
+                standard.as_str(),
+            ),
+            (
+                "generator-parameterized-bound-competing",
+                &[][..],
+                competing.as_str(),
+            ),
+        ] {
+            let component = build_std(stem, libs, source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("poll the Stream[u64] bound"),
+                PROBE_OK
+            );
+        }
+        let wrong_argument = format!("{CURSOR}{I64_STREAM}{DRIVER}{CALL}");
+        let wrong_result = wrong_argument.replace("impl Stream[i64]", "impl Stream[u64]");
+        for (stem, source) in [
+            (
+                "generator-parameterized-bound-wrong-argument",
+                wrong_argument.as_str(),
+            ),
+            (
+                "generator-parameterized-bound-wrong-result",
+                wrong_result.as_str(),
+            ),
+            ("generator-parameterized-bound-wrong-effect", WRONG_EFFECT),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), source)
+                .expect_err("reject a mismatch with Stream[u64]");
+            assert!(error.contains("E0200"), "{error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_specializes_owned_loops_with_symbolic_stream_arguments() {
+    const FORWARDED: &str = r#"
+use @vesper-std/stream::{Stream, Once, once};
+
+fn take_first[T: mod affine, S: mod affine + Stream[T]](sink source: S) -> Option[T] {
+    for item in source { return Option::Some(item); }
+    Option::None
+}
+
+fn forward[T: mod affine, S: mod affine + Stream[T]](sink source: S) -> Option[T] {
+    take_first[T, S](sink source)
+}
+
+pub fn main() -> u64 { forward[u64, Once[u64]](sink once[u64](42)).unwrap_or(0) }
+"#;
+    const CONVERSION: &str = r#"
+affine struct Input { value: u64 }
+affine struct Cursor { pending: Option[u64] }
+
+impl IntoStream[u64, Cursor] for Input {
+    fn into_stream(sink self) -> Cursor { Cursor { pending: Option::Some(self.value) } }
+}
+impl Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] { replace(inout self.pending, sink Option::None) }
+}
+
+fn first[T: mod affine, C: mod affine + Stream[T], S: mod affine + IntoStream[T, C]](
+    sink source: S
+) -> Option[T] {
+    for item in source { return Option::Some(item); }
+    Option::None
+}
+
+pub fn main() -> u64 { first[u64, Cursor, Input](sink Input { value: 42 }).unwrap_or(0) }
+"#;
+    const WRONG_MODE: &str = r#"
+affine struct Packet {}
+affine struct Cursor {}
+
+impl Stream[Packet] for Cursor {
+    fn next(inout self) -> Option[Packet] { Option::None }
+}
+
+fn drive[T: mod copy, S: mod affine + Stream[T]](sink source: S) -> u64 {
+    for _ in source {}
+    42
+}
+
+pub fn main() -> u64 { drive[Packet, Cursor](sink Cursor {}) }
+"#;
+    with_large_stack(|| {
+        for (stem, libs, source) in [
+            (
+                "generator-symbolic-bound-forwarded",
+                &["stream"][..],
+                FORWARDED,
+            ),
+            ("generator-symbolic-bound-conversion", &[][..], CONVERSION),
+        ] {
+            let component = build_std(stem, libs, source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("use the specialized stream evidence"),
+                PROBE_OK
+            );
+        }
+        let wrong_item = FORWARDED.replace(
+            "forward[u64, Once[u64]](sink once[u64]",
+            "forward[u64, Once[i64]](sink once[i64]",
+        );
+        let linear_item = WRONG_MODE
+            .replace("T: mod copy", "T: mod linear")
+            .replace("affine struct Packet", "linear struct Packet");
+        for (stem, libs, source) in [
+            (
+                "generator-symbolic-bound-wrong-item",
+                &["stream"][..],
+                wrong_item.as_str(),
+            ),
+            ("generator-symbolic-bound-wrong-mode", &[][..], WRONG_MODE),
+            (
+                "generator-symbolic-bound-linear-item",
+                &[][..],
+                linear_item.as_str(),
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, libs, &[]), source)
+                .expect_err("reject an invalid Stream[T] specialization");
+            assert!(error.contains("E0200"), "{error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_specializes_owned_adapters_with_recursive_pact_evidence() {
+    const TAKE: &str = r#"
+use @vesper-std/stream::{Stream, Take, RepeatN, repeat_n, take};
+fn sum[S: mod affine + Stream[u64]](sink source: S) -> u64 {
+    let mut total: u64 = 0;
+    for value in source { total = wrapping_add(total, value); }
+    total
+}
+pub fn main() -> u64 {
+    let direct = take[u64, RepeatN[u64]](sink repeat_n[u64](10, 4), 2);
+    let mut total: u64 = 0;
+    for item in direct { total = wrapping_add(total, item); }
+    let through_bound = take[u64, RepeatN[u64]](sink repeat_n[u64](11, 4), 2);
+    wrapping_add(total, sum[Take[u64, RepeatN[u64]]](sink through_bound))
+}
+"#;
+    const CHUNKS: &str = r#"
+use @vesper-std/stream::{RepeatN, Take, chunks, repeat_n, take};
+pub fn main() -> u64 {
+    let inner = take[u64, RepeatN[u64]](sink repeat_n[u64](14, 4), 3);
+    let source = chunks[u64, Take[u64, RepeatN[u64]]](sink inner, 2);
+    let mut total: u64 = 0;
+    for batch in source {
+        for value in batch { total = wrapping_add(total, value); }
+    }
+    total
+}
+"#;
+    const ADAPTER: &str = r#"
+affine struct Adapter[S: mod affine] { source: S }
+affine struct Cursor {}
+impl [S: mod affine + Stream[u64]] Stream[u64] for Adapter[S] {
+    fn next(inout self) -> Option[u64] {
+        match self.source.next() {
+            Option::Some(_) => Option::Some(42),
+            Option::None => Option::None,
+        }
+    }
+}
+"#;
+    const WRONG_ITEM: &str = r#"
+impl Cursor { fn next(inout self) -> Option[u64] { Option::None } }
+impl Stream[i64] for Cursor { fn next(inout self) -> Option[i64] { Option::None } }
+pub fn main() -> u64 {
+    let source: Adapter[Adapter[Cursor]] = Adapter { source: Adapter { source: Cursor {} } };
+    for item in source { return item; }
+    0
+}
+"#;
+    const WRONG_EFFECT: &str = r#"
+impl Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        Emit::emit(42);
+        Option::None
+    }
+}
+pub fn main() -> u64 {
+    handle Emit[u64] state sum = 0u64 in {
+        let source: Adapter[Adapter[Cursor]] = Adapter { source: Adapter { source: Cursor {} } };
+        for _ in source { break; }
+    } with {
+        return (_, sum) => sum,
+        emit(item, sum, resume) => resume((), wrapping_add(sum, item)),
+    }
+}
+"#;
+    const RECURSIVE: &str = r#"
+use @vesper-std/stream::{Take, RepeatN, repeat_n, take};
+pub fn main() -> u64 {
+    let inner = take[u64, RepeatN[u64]](sink repeat_n[u64](21, 4), 3);
+    let outer = take[u64, Take[u64, RepeatN[u64]]](sink inner, 2);
+    let mut total: u64 = 0;
+    for value in outer { total = wrapping_add(total, value); }
+    total
+}
+"#;
+    const SCOPED_MODEL: &str = r#"
+affine struct Adapter[S: mod affine] { source: S }
+affine struct Cursor { pending: Option[u64] }
+
+fn poll[S: mod affine + Stream[u64]](inout source: S) -> Option[u64] { source.next() }
+
+impl Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] { replace(inout self.pending, sink Option::None) }
+}
+model Twice: Stream[u64] for Cursor {
+    fn next(inout self) -> Option[u64] {
+        match replace(inout self.pending, sink Option::None) {
+            Option::Some(value) => Option::Some(wrapping_mul(value, 2)),
+            Option::None => Option::None,
+        }
+    }
+}
+impl [S: mod affine + Stream[u64]] Stream[u64] for Adapter[S] {
+    fn next(inout self) -> Option[u64] { poll[S](inout self.source) }
+}
+
+fn nested(value: u64) -> Adapter[Adapter[Cursor]] {
+    Adapter { source: Adapter { source: Cursor { pending: Option::Some(value) } } }
+}
+fn sum[S: mod affine + Stream[u64]](sink source: S) -> u64 {
+    let mut total: u64 = 0;
+    for item in source { total = wrapping_add(total, item); }
+    total
+}
+fn forward[S: mod affine + Stream[u64]](sink source: S) -> u64 { sum[S](sink source) }
+pub fn main() -> u64 {
+    let ordinary = nested(6);
+    let doubled = nested(10);
+    let through_bound = nested(8);
+    let mut total: u64 = 0;
+    for item in ordinary { total = wrapping_add(total, item); }
+    with model Twice {
+        for item in doubled { total = wrapping_add(total, item); }
+        total = wrapping_add(total, forward[Adapter[Adapter[Cursor]]](sink through_bound));
+    }
+    total
+}
+"#;
+    const CYCLE: &str = r#"
+affine struct Cursor {}
+impl [S: mod affine + Stream[u64]] Stream[u64] for S {
+    fn next(inout self) -> Option[u64] { Option::None }
+}
+pub fn main() -> u64 {
+    let source = Cursor {};
+    for _ in source { break; }
+    42
+}
+"#;
+    const EXCESSIVE_ADAPTER_DEPTH: usize = 65;
+    const DEPTH_SETUP: &str = r#"
+impl Stream[u64] for Cursor { fn next(inout self) -> Option[u64] { Option::None } }
+fn wrap[S: mod affine](sink source: S) -> Adapter[S] { Adapter { source: source } }
+pub fn main() -> u64 {
+    let layer0 = Cursor {};
+"#;
+    with_large_stack(|| {
+        for (stem, libs, source) in [
+            ("generator-pact-bounded-take", &["stream"][..], TAKE),
+            ("generator-pact-nested-chunks", &["stream"][..], CHUNKS),
+            ("generator-pact-nested-take", &["stream"][..], RECURSIVE),
+            ("generator-pact-nested-model", &[][..], SCOPED_MODEL),
+        ] {
+            let component = build_std(stem, libs, source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("drive the adapter's verified Pact"),
+                PROBE_OK
+            );
+        }
+        let layers: String = (0..EXCESSIVE_ADAPTER_DEPTH)
+            .map(|i| format!("    let layer{} = wrap(sink layer{i});\n", i + 1))
+            .collect();
+        let deep = format!(
+            "{ADAPTER}{DEPTH_SETUP}{layers}    for item in layer{EXCESSIVE_ADAPTER_DEPTH} \
+             {{ return item; }}\n    42\n}}"
+        );
+        for (stem, source) in [
+            (
+                "generator-pact-adapter-wrong-item",
+                format!("{ADAPTER}{WRONG_ITEM}"),
+            ),
+            (
+                "generator-pact-adapter-wrong-effect",
+                format!("{ADAPTER}{WRONG_EFFECT}"),
+            ),
+            ("generator-pact-adapter-cyclic-bound", CYCLE.to_owned()),
+            ("generator-pact-adapter-depth", deep),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &source)
+                .expect_err("reject unsatisfied adapter Pact evidence");
+            assert!(error.contains("E0200"), "{error}");
+        }
+    });
+}
+
+#[test]
 fn stage2_consumes_linear_streams_only_on_exhaustion() {
     const CURSOR: &str = "linear gen fn item(value: u64) -> u64 { yield value; }\n";
     const EXHAUSTED: &str = r#"

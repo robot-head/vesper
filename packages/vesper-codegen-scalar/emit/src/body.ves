@@ -38,6 +38,10 @@
 // each instruction and each terminator, not just the operands.
 
 use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
+use @vesper/codegen-seq::{
+    RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_LAST_MEMORY, SEQ_TRUNCATE_DROP,
+    SHAPE_TEXT
+};
 use @vesper/cranelift::{
     Block, FuncId, Ty, Value, Var, append_block_param, call_args, call_result, cc_eq, cc_ne,
     cc_sge, cc_sgt,
@@ -78,7 +82,9 @@ use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if, seq_set_word,
     zero
 };
-use @vesper/codegen-seq-emit::drops::{emit_drop_elements_tree_words, emit_drop_tree_words};
+use @vesper/codegen-seq-emit::drops::{
+    emit_drop_elements_tree_words, emit_drop_tree_words, skip_drop_tree_words
+};
 use super::wide::{
     emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded,
     emit_wide_unary, integer_range_cast, wide_shift_by
@@ -276,7 +282,6 @@ const SHAPE_F32: u64 = 2;
 const SHAPE_F64: u64 = 3;
 const SHAPE_PRODUCT: u64 = 4;
 const SHAPE_ENUM: u64 = 5;
-const SHAPE_TEXT: u64 = 6;
 // An element write that only stores (@vesper/codegen-scalar's `AW_STORE`);
 // a compound one names `CK_ADD`, `CK_SUB` or `CK_MUL`.
 const AW_STORE: u64 = 0;
@@ -422,9 +427,8 @@ const SEQ_CLEAR: u64 = 48;
 // `ChunkSeq::truncate` of elements with nothing to drop: the length
 // lowered to the shorter of itself and the operand (`seq_set_len_if`).
 const SEQ_TRUNCATE: u64 = 60;
-// Clear and truncate with a length-prefixed element drop descriptor.
-const SEQ_CLEAR_DROP: u64 = 86;
-const SEQ_TRUNCATE_DROP: u64 = 87;
+// Older qualification builders wrote the descriptor length ahead of its stride.
+const SEQ_TRUNCATE_DROP_LENGTH: u64 = 87;
 // `fill(v)` of a slice or sequence of plain elements (#3407): each element
 // stored with `seq_fill_elems`.
 const SEQ_FILL: u64 = 62;
@@ -3814,8 +3818,10 @@ impl Body {
         if form == SEQ_CLEAR || form == SEQ_CLEAR_DROP {
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let len = self.seq_word(inout b, x, HEADER_LEN);
-            if form == SEQ_CLEAR_DROP {
-                self.seq_drop_range(inout b, inout m, inout w, x, zero, len);
+            if form == SEQ_CLEAR_DROP
+                && !self.seq_drop_range(inout b, inout m, inout w, x, zero, len)
+            {
+                return Value { id: invalid() };
             }
             let some = ins_icmp_imm(inout b, cc_ne(), len, 0);
             seq_set_len_if(inout b, x, some, zero);
@@ -3919,13 +3925,15 @@ impl Body {
             let p = self.seq_elem_addr(inout b, handle, start, zero, STRIDE_BYTE);
             return sum_be16(inout b, in m, zero, p, len, self.optimize);
         }
-        if form == SEQ_TRUNCATE || form == SEQ_TRUNCATE_DROP {
+        if form == SEQ_TRUNCATE || form == SEQ_TRUNCATE_DROP || form == SEQ_TRUNCATE_DROP_LENGTH {
             let len = self.seq_word(inout b, x, HEADER_LEN);
             let shorter = ins_icmp(inout b, cc_ult(), y, len);
             let next = ins_select(inout b, shorter, y, len);
             let removed = ins_isub(inout b, len, next);
-            if form == SEQ_TRUNCATE_DROP {
-                self.seq_drop_range(inout b, inout m, inout w, x, next, removed);
+            if form != SEQ_TRUNCATE
+                && !self.seq_drop_range(inout b, inout m, inout w, x, next, removed)
+            {
+                return Value { id: invalid() };
             }
             seq_set_len_if(inout b, x, shorter, next);
             return ins_iconst(inout b, ty_i64(), 0);
@@ -3967,6 +3975,7 @@ impl Body {
             return self.seq_find(inout b, inout m, inout w, in ops, x, y, z, dest);
         }
         if form == SEQ_LAST
+            || form == SEQ_CHUNK_LAST
             || form == SEQ_POP
             || form == SEQ_TRY_GET_WORDS
             || form == SEQ_CHUNK_TRY_GET_WORDS
@@ -4083,18 +4092,26 @@ impl Body {
             self.fused.push(widen_u64(addr_var.id));
             return ins_iconst(inout b, ty_i64(), 0);
         }
-        if form == SEQ_TRY_GET || form == SEQ_CHUNK_TRY_GET {
+        if form == SEQ_TRY_GET || form == SEQ_CHUNK_TRY_GET || form == SEQ_LAST_MEMORY {
             // `seq_op`'s `try_get` (#2654): its view, the bound check,
             // then `seq_option` around `seq_elem_addr` and
             // `seq_load_elem`.
+            let last = form == SEQ_LAST_MEMORY;
+            let chunk = if last {
+                w.next() != 0
+            } else {
+                form == SEQ_CHUNK_TRY_GET
+            };
             let stride = w.next();
             let lane = w.next();
-            let (handle, start, len) = if form == SEQ_TRY_GET {
-                self.seq_view(inout b, x)
-            } else {
+            let (handle, start, len) = if chunk {
                 self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
             };
-            let valid = if hoisted {
+            let valid = if last {
+                ins_icmp_imm(inout b, cc_ne(), len, 0)
+            } else if hoisted {
                 ins_iconst(inout b, ty_i8(), 1)
             } else {
                 ins_icmp(inout b, cc_ult(), y, len)
@@ -4103,7 +4120,12 @@ impl Body {
             if is_invalid(o.r#out) {
                 return o.r#out;
             }
-            let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
+            let index = if last {
+                ins_iadd_imm(inout b, len, -1)
+            } else {
+                y
+            };
+            let addr = self.seq_elem_addr(inout b, handle, start, index, stride);
             let value = if lane == LANE_PRODUCT {
                 // `seq_elem_for_store`: the element's address on the
                 // optimize path, else a copy (`seq_load_elem`).
@@ -5202,18 +5224,23 @@ impl Body {
         handle: Value,
         from: Value,
         count: Value
-    ) eff [Ffi[Cranelift]] {
-        let length = w.next();
-        let end = wrapping_add(w.at, length);
-        if module_kind(in m) != module_freestanding() {
+    ) -> bool eff [Ffi[Cranelift]] {
+        // The element descriptor starts with a nonzero needs-drop flag.
+        // Older plans stored its positive length in this word.
+        if w.next() == 0 {
+            return false;
+        }
+        let stride = w.next();
+        let hash = w.next();
+        let aggregate = w.next() != 0;
+        let ty = w.next();
+        let mut pos = w.at;
+        if module_kind(in m) == module_freestanding() {
+            skip_drop_tree_words(in w.args.as_slice(), inout pos);
+        } else {
             self.ensure_runtime(inout b, inout m);
-            let stride = w.next();
-            let hash = w.next();
-            let aggregate = w.next() != 0;
-            let ty = w.next();
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let data = self.seq_elem_addr(inout b, handle, zero, from, stride);
-            let mut pos = w.at;
             emit_drop_elements_tree_words(
                 in w.args.as_slice(),
                 inout pos,
@@ -5227,7 +5254,8 @@ impl Body {
                 ty
             );
         }
-        w.at = end;
+        w.at = pos;
+        true
     }
 
     // `seq_view` of a sequence: its handle, a zero start and its length.
@@ -5303,12 +5331,13 @@ impl Body {
         // zero start is made in the `Some` block.
         let (handle, start, len) = if form == SEQ_POP {
             (x, x, self.seq_word(inout b, x, HEADER_LEN))
-        } else if form == SEQ_CHUNK_TRY_GET_WORDS {
+        } else if form == SEQ_CHUNK_TRY_GET_WORDS || form == SEQ_CHUNK_LAST {
             self.chunk_view(inout b, x)
         } else {
             self.seq_view(inout b, x)
         };
-        let present = if form == SEQ_LAST || form == SEQ_POP {
+        let from_end = form == SEQ_LAST || form == SEQ_CHUNK_LAST || form == SEQ_POP;
+        let present = if from_end {
             ins_icmp_imm(inout b, cc_ne(), len, 0)
         } else if hoisted {
             ins_iconst(inout b, ty_i8(), 1)
@@ -5329,7 +5358,7 @@ impl Body {
         none_args.push(zero.id);
         ins_jump(inout b, done, in none_args.as_slice());
         switch_to_block(inout b, some);
-        let at = if form == SEQ_LAST || form == SEQ_POP {
+        let at = if from_end {
             ins_iadd_imm(inout b, len, -1)
         } else {
             y
@@ -5559,11 +5588,9 @@ impl Body {
             } else {
                 let element = load_elem(inout b, addr, stride, lane);
                 let narrow = stride != STRIDE_WORD;
-                if narrow {
-                    def_var(inout b, var_at(in self.locals, local), element);
-                } else {
-                    self.def_local(inout b, local, element);
-                }
+                // bind_alias assigns the new binding and installs its
+                // element address. It never stores into the former home.
+                def_var(inout b, var_at(in self.locals, local), element);
                 let pointer_ty = value_type(inout b, addr);
                 let address = declare_var(inout b, pointer_ty);
                 def_var(inout b, address, addr);
@@ -8657,15 +8684,19 @@ fn emit_body_words_why_divs(
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
     // its words. Without them, or in a freestanding image, the walk frees.
-    if (runtime & RUNTIME_FREES) != 0 && module_kind(in m) != module_jit() {
-        if module_kind(in m) == module_freestanding() {
-            why = DECLINE_FREES_FREESTANDING;
-            return DECLINED;
-        }
-        if nruntime == 0 && !has_runtime(inout m) {
-            why = DECLINE_FREES_NO_RUNTIME;
-            return DECLINED;
-        }
+    let freestanding = module_kind(in m) == module_freestanding();
+    if (runtime & RUNTIME_FREES) != 0 && freestanding {
+        why = DECLINE_FREES_FREESTANDING;
+        return DECLINED;
+    }
+    if (runtime & (RUNTIME_FREES | RUNTIME_DROP_RANGE)) != 0
+        && !jit
+        && !freestanding
+        && nruntime == 0
+        && !has_runtime(inout m)
+    {
+        why = DECLINE_FREES_NO_RUNTIME;
+        return DECLINED;
     }
     s.runtime = runtime_words;
     // The graph's blocks: the entry is the current block.
@@ -8936,10 +8967,6 @@ fn emit_equal(
         let n = w.next();
         return emit_equal_fields(inout b, inout w, n, a, bv);
     }
-    if shape == SHAPE_TEXT {
-        let order = emit_str_order(inout b, a, bv);
-        return ins_icmp_imm(inout b, cc_eq(), order, 0);
-    }
     if shape == SHAPE_ENUM {
         let nv = w.next();
         if nv == 0 {
@@ -8979,7 +9006,10 @@ fn emit_equal(
         switch_to_block(inout b, done);
         return joined;
     }
-    if shape == SHAPE_F32 || shape == SHAPE_F64 {
+    if shape == SHAPE_TEXT {
+        let order = emit_str_order(inout b, a, bv);
+        ins_icmp_imm(inout b, cc_eq(), order, 0)
+    } else if shape == SHAPE_F32 || shape == SHAPE_F64 {
         ins_fcmp(inout b, FloatCc::Eq, a, bv)
     } else {
         ins_icmp(inout b, cc_eq(), a, bv)
