@@ -4559,9 +4559,12 @@ impl<M: Module> Codegen<'_, '_, M> {
         let shape = aggregates::enum_shape(self.world, &result_type);
         // A struct result the callee returns in registers (#2893): the
         // caller stores the words to storage that needs no zeroing, as
-        // `call_function_into` does for `result_words`.
+        // `call_function_into` does for `result_words`. A small enum whose shape
+        // words are not the ABI's is stored the same way.
         let buffer_result = !fails
-            && shape.is_none()
+            && shape.as_ref().is_none_or(|shape| {
+                self.abi.of(&key).result_words != Some(shape.words.len() as u32)
+            })
             && self.abi.of(&key).result_words.is_some()
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate());
