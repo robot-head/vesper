@@ -7,12 +7,15 @@ Pass --corpus-only to reproduce the current corpus. The v1 baseline is archived.
 """
 
 load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./compiler-corpus-witness.axl", "COMPILER_INPUT", "parser_witness", "witness_reproduced")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 load("./lib/strict-json.axl", "decode_object")
 
 _STAGE2 = "//:stage2_compiler"
 _PACKAGE = "packages/vesper-verify-inventory"
+_V2 = "docs/maintenance/native-verifier-corpus-v2.json"
+_COUNTEREXAMPLES = _PACKAGE + "/counterexamples/"
 _SCANNED = "scanned"
 _SCAN_FAILURES = ["read-failed", "lex-failed"]
 _SCAN_TIMEOUT_SECONDS = 120
@@ -24,6 +27,7 @@ _MARKER = "// @verify "
 _COLLECTIONS = "packages/vesper-std/collections/src/"
 _SORT = "packages/vesper-std/sort/src/"
 _COMPILER = "packages/vesper-compiler/src/"
+_VERIFIED_SINCE_V2 = [(_COMPILER + "cursor.ves", "lex_step")]
 _FILL_CONTRACT = "ensures result.len() == n\nensures forall(|i: Int| #[trigger(result[i])] (0 <= i && i < result.len()) ==> result[i] == v)"
 
 # Versioned sampling frame. The last field records the expected obligation,
@@ -82,14 +86,36 @@ def _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan):
             fail("Written clauses differ from the corpus expectation for " + name)
     return dict(path = path, function = name, start = start, end = end, expected = expected, clauses = clauses), body
 
-def _corpus(ctx, root, work, wasmtime, artifact, scans):
+def _package_witnesses(ctx, root, work, wasmtime, run):
+    evidence = {}
+    cases = [
+        ("flat-table", _COLLECTIONS + "flat_table.ves", "insert", "insert_witness"),
+        ("flat-table", _COLLECTIONS + "flat_table.ves", "remove", "remove_witness"),
+        ("ordering", _COLLECTIONS + "btree_edit.ves", "insert", "btree_insert_witness"),
+        ("ordering", _SORT + "unstable.ves", "sort", "sort_witness"),
+        ("ordering", _SORT + "stable.ves", "stable_sort", "stable_sort_witness"),
+    ]
+    for fixture, path, name, entry in cases:
+        package = _COUNTEREXAMPLES + fixture
+        artifact = work + "/" + fixture + "-" + entry + ".wasm"
+        check(ctx, ctx.std.env.current_exe(), run + [package, artifact, entry], root)
+        if witness_reproduced(ctx, root, work, wasmtime, artifact, entry):
+            evidence[(path, name)] = dict(package = package, entry = entry)
+    return evidence
+
+def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
     members = []
     blobs = {}
+    prior = decode_object(ctx.std.fs.read_to_string(root + "/" + _V2))
+    expectations = {(m["path"], m["function"]): [c["text"] for c in m["clauses"]] for m in prior["members"]}
     for area, path, name, expected in _MEMBERS:
         scan = scans["compiler" if path.startswith(_COMPILER) else "stdlib"]
         if any([s["path"] == path for s in scan["scan_failures"]]):
             fail("Corpus source scan failed for " + path)
         row, body = _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan)
+        key = (path, name)
+        if [c["text"] for c in row["clauses"]] != expectations[key]:
+            fail("Source clauses differ from the v2 obligation for " + name)
         if path not in blobs:
             blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
         row["area"] = area
@@ -97,9 +123,16 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans):
             offsets = [row["start"], body, row["end"]]
             for clause in row["clauses"]:
                 offsets.extend([clause["start"], clause["end"]])
+            context = [_COMPILER + "lexer.ves", COMPILER_INPUT] if key == (_COMPILER + "cursor.ves", "lex_step") else []
+            if context:
+                row["context"] = context
+                for dependency in context:
+                    if dependency not in blobs:
+                        blobs[dependency] = capture(ctx, "git", ["hash-object", "--", dependency], root).strip()
+            proof_args = [str(i) for i in offsets] + (["--context"] + context if context else [])
             result = bounded_run(
                 ctx, root, work, wasmtime,
-                ["run", "--allow-precompiled", "--dir", root + "::.", artifact, "--proof", path] + [str(i) for i in offsets],
+                ["run", "--allow-precompiled", "--dir", root + "::.", artifact, "--proof", path] + proof_args,
                 timeout = _SCAN_TIMEOUT_SECONDS, stdout_limit = _SCAN_STDERR_LIMIT,
                 stderr_limit = _SCAN_STDERR_LIMIT, label = name,
             )
@@ -107,13 +140,19 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans):
                 fail("Source proof pipeline failed for %s (%s): %s" % (name, path, utf8(result.stderr)))
             row["outcome"] = decode_object(utf8(result.stdout))
             outcome = row["outcome"]["proof"]
-            if outcome != "verified" and (expected.startswith(("requires ", "ensures ")) or outcome not in ["invalid", "unknown"]):
+            if key in evidence:
+                if outcome == "verified":
+                    fail("Checker accepted a contract with a reproduced counterexample: " + name)
+                row["counterexample"] = evidence[key]
+            allowed = ["invalid", "unknown", "refuted"] if key in evidence else ["invalid", "unknown"]
+            proof_required = expected.startswith(("requires ", "ensures ")) or key in _VERIFIED_SINCE_V2
+            if outcome != "verified" and (proof_required or outcome not in allowed):
                 fail("Unexpected proof outcome for %s in %s: %s" % (name, path, outcome))
         else:
             row["outcome"] = {"proof": "missing-contract"}
         members.append(row)
     return {
-        "schema": "vesper.native-project-corpus/2",
+        "schema": "vesper.native-project-corpus/3",
         "scope": "Selected production functions. ChunkSeq is represented by its graph construction helpers.",
         "span_units": "Zero-based UTF-8 byte offsets, end exclusive, relative to the named Git blob.",
         "summary": {
@@ -122,6 +161,8 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans):
             "missing_contract": len([m for m in members if m["outcome"]["proof"] == "missing-contract"]),
             "invalid": len([m for m in members if m["outcome"]["proof"] == "invalid"]),
             "unknown": len([m for m in members if m["outcome"]["proof"] == "unknown"]),
+            "refuted": len([m for m in members if m["outcome"]["proof"] == "refuted"]),
+            "reproduced_counterexamples": len(evidence),
         },
         "source_blobs": blobs,
         "members": members,
@@ -184,13 +225,17 @@ def _scan(ctx: TaskContext) -> int:
         run.append("--precompiled")
     check(ctx, aspect, run + [compiler, _PACKAGE, artifact], root)
     report = {
-        "schema": "vesper.native-verification-inventory/2",
+        "schema": "vesper.native-verification-inventory/3",
         "stdlib": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-std"),
         "compiler": _inventory(ctx, root, work, wasmtime, artifact, "packages/vesper-compiler"),
     }
     compiled = work + "/inventory.cwasm"
     check(ctx, wasmtime, ["compile", artifact, "-o", compiled], root)
-    corpus = _corpus(ctx, root, work, wasmtime, compiled, report)
+    evidence = _package_witnesses(ctx, root, work, wasmtime, run + [compiler])
+    parser = parser_witness(ctx, root, compiler, wasmtime, work)
+    if parser:
+        evidence[(_COMPILER + "parse_driver.ves", "parse_build")] = parser
+    corpus = _corpus(ctx, root, work, wasmtime, compiled, report, evidence)
     report["corpus"] = corpus
     ctx.std.io.stdout.write(json.encode(corpus if corpus_only else report) + "\n")
     if require_complete and corpus["summary"]["verified"] != len(corpus["members"]):
