@@ -37,6 +37,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("owned_sequence_field", true),
     ("sink_string", true),
     ("unit", false),
+    ("unit_patterns", true),
     ("unreached", true),
     ("entry_inline", true),
     ("entry_table", true),
