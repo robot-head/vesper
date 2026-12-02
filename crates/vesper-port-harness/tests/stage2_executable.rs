@@ -28,6 +28,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("truncate_owned", true),
     ("branch", true),
     ("structs", true),
+    ("aggregate_text", true),
     ("unit", false),
     ("unreached", true),
     ("handlers", true),
