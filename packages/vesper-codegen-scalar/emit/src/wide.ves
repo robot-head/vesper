@@ -121,6 +121,25 @@ fn wide_product(inout b: Builder, lhs: Value, rhs: Value) -> (Value, Value) eff 
     (ins_iconcat(inout b, low, high), overflow)
 }
 
+fn wide_signed_product(
+    inout b: Builder,
+    lhs: Value,
+    rhs: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let left_negative = wide_negative(inout b, lhs);
+    let right_negative = wide_negative(inout b, rhs);
+    let left = wide_magnitude(inout b, lhs, left_negative);
+    let right = wide_magnitude(inout b, rhs, right_negative);
+    let (magnitude, unsigned_overflow) = wide_product(inout b, left, right);
+    let limit = wide_const(inout b, 0, SIGNED_MIN_HIGH);
+    let negative = ins_bxor(inout b, left_negative, right_negative);
+    let above = ins_icmp(inout b, cc_ugt(), magnitude, limit);
+    let reaches = ins_icmp(inout b, cc_uge(), magnitude, limit);
+    let outside = ins_select(inout b, negative, above, reaches);
+    let overflow = ins_bor(inout b, unsigned_overflow, outside);
+    (wide_magnitude(inout b, magnitude, negative), overflow)
+}
+
 // The overflow flag of a planned wide arithmetic operation. The checked
 // product is also the value of the expression.
 pub fn wide_checked_test(
@@ -139,18 +158,8 @@ pub fn wide_checked_test(
         return ins_band(inout b, is_min, is_minus_one);
     }
     if op == CK_MUL {
-        let left_negative = wide_negative(inout b, lhs);
-        let right_negative = wide_negative(inout b, rhs);
-        let left = wide_magnitude(inout b, lhs, left_negative);
-        let right = wide_magnitude(inout b, rhs, right_negative);
-        let (magnitude, unsigned_overflow) = wide_product(inout b, left, right);
-        let limit = wide_const(inout b, 0, SIGNED_MIN_HIGH);
-        let negative = ins_bxor(inout b, left_negative, right_negative);
-        let above = ins_icmp(inout b, cc_ugt(), magnitude, limit);
-        let reaches = ins_icmp(inout b, cc_uge(), magnitude, limit);
-        let outside = ins_select(inout b, negative, above, reaches);
-        let overflow = ins_bor(inout b, unsigned_overflow, outside);
-        product = wide_magnitude(inout b, magnitude, negative);
+        let (value, overflow) = wide_signed_product(inout b, lhs, rhs);
+        product = value;
         return overflow;
     }
     if kind == KIND_WIDE_U128 {
@@ -188,19 +197,13 @@ fn saturating_wide(
             let max = wide_const(inout b, ALL_WORD_BITS, ALL_WORD_BITS);
             return wide_select(inout b, overflow, max, product);
         }
-        let lhs_negative = wide_negative(inout b, lhs);
-        let rhs_negative = wide_negative(inout b, rhs);
-        let left = wide_magnitude(inout b, lhs, lhs_negative);
-        let right = wide_magnitude(inout b, rhs, rhs_negative);
-        let (magnitude, overflow) = wide_product(inout b, left, right);
-        let negative = ins_bxor(inout b, lhs_negative, rhs_negative);
+        let (product, overflow) = wide_signed_product(inout b, lhs, rhs);
+        let sign = ins_bxor(inout b, lhs, rhs);
+        let negative = wide_negative(inout b, sign);
         let min = wide_const(inout b, 0, SIGNED_MIN_HIGH);
         let max = wide_const(inout b, ALL_WORD_BITS, SIGNED_MAX_HIGH);
         let limit = wide_select(inout b, negative, min, max);
-        let outside = ins_icmp(inout b, cc_ugt(), magnitude, limit);
-        let clamp = ins_bor(inout b, overflow, outside);
-        let product = wide_magnitude(inout b, magnitude, negative);
-        return wide_select(inout b, clamp, limit, product);
+        return wide_select(inout b, overflow, limit, product);
     }
     let add = op == WBIN_SAT_ADD;
     let result = if add {
