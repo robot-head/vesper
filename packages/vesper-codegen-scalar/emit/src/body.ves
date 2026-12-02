@@ -501,6 +501,8 @@ const HANDLER_BASE: u64 = 4294967296;
 // optimize path keeps in a register; a function's local a handler names,
 // which keeps its slot on the optimize path too.
 const KIND_MASK: u64 = 65535;
+// The upper word of a handler capture gives its aggregate copy size.
+const CAPTURE_SIZE_SHIFT: u64 = 32;
 const NESTED_REGISTER: u64 = 65536;
 const HANDLER_HOME: u64 = 131072;
 // A sequence drop slot (`fip::seq_drop_plan`, #2653): freed when it is
@@ -1564,10 +1566,10 @@ pub struct Body {
     // graph restores when it is done.
     cur_loc: u64,
     // `Codegen::vars` while a handler's graphs are emitted: each local
-    // variable's slot (its variable, kind, address and whether it is a
-    // register local), and the names in scope with their slots.
+    // variable's slot (its variable, capture copy size, address and whether
+    // it is a register local), and the names in scope with their slots.
     svar: ChunkSeq[u32],
-    skind: ChunkSeq[u64],
+    scapture_size: ChunkSeq[u64],
     saddr: ChunkSeq[u32],
     sreg: ChunkSeq[u64],
     snames: ChunkSeq[u64],
@@ -7446,10 +7448,10 @@ impl Body {
     }
 
     // A new local slot (#2657).
-    fn new_slot(inout self, var: u32, kind: u64, address: u32, register: bool) -> u64 {
+    fn new_slot(inout self, var: u32, capture_size: u64, address: u32, register: bool) -> u64 {
         let slot = self.svar.len();
         self.svar.push(var);
-        self.skind.push(kind);
+        self.scapture_size.push(capture_size);
         self.saddr.push(address);
         self.sreg.push(if register { 1 } else { 0 });
         slot
@@ -7483,11 +7485,12 @@ impl Body {
         ins_load(inout b, ty, PLAIN, pointer, 0)
     }
 
-    // `copy_bindings`: each slot's value in a fresh variable, a new slot
-    // under the same name, in order. The new scope is those names only.
+    // `copy_bindings`: each slot's value in a fresh variable, with fresh
+    // storage for an aggregate. The new scope is those names only.
     fn copy_bindings(
         inout self,
         inout b: Builder,
+        in m: Module,
         in names: ChunkSeq[u64],
         in slots: ChunkSeq[u64],
         inout out_names: ChunkSeq[u64],
@@ -7495,12 +7498,20 @@ impl Body {
     ) eff [Ffi[Cranelift]] {
         for k in 0..names.len() {
             let slot = at64(in slots, k);
-            let v = self.use_slot(inout b, slot);
+            let src = self.use_slot(inout b, slot);
+            let size = at64(in self.scapture_size, slot);
+            let v = if size == 0 {
+                src
+            } else {
+                let ptr = alloc(inout b, in m, wrapping_u32(size));
+                copy_bytes(inout b, src, ptr, wrapping_u32(size));
+                ptr
+            };
             let ty = value_type(inout b, v);
             let var = declare_var(inout b, ty);
             def_var(inout b, var, v);
             out_names.push(at64(in names, k));
-            out_slots.push(self.new_slot(var.id, at64(in self.skind, slot), invalid(), false));
+            out_slots.push(self.new_slot(var.id, size, invalid(), false));
         }
     }
 
@@ -7640,7 +7651,7 @@ impl Body {
             if slot == NONE64 {
                 let var = zeroed(inout b, lane);
                 let register = self.optimize && (kind_word & NESTED_REGISTER) != 0;
-                slot = self.new_slot(var, kind_word & KIND_MASK, invalid(), register);
+                slot = self.new_slot(var, 0, invalid(), register);
                 self.snames.push(name);
                 self.sslots.push(slot);
             }
@@ -7715,14 +7726,7 @@ impl Body {
             let address = at32(in self.addresses, local);
             let register = self.optimize && address == invalid();
             names.push(name);
-            slots.push(
-                self.new_slot(
-                    at32(in self.locals, local),
-                    at64(in self.kinds, local),
-                    address,
-                    register
-                )
-            );
+            slots.push(self.new_slot(at32(in self.locals, local), 0, address, register));
         }
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
@@ -7732,11 +7736,12 @@ impl Body {
         let mut cap_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for k in 0..nc {
             let name = w.next();
-            let ck = w.next();
+            let capture = w.next();
             let slot = self.lookup(name);
             if slot == NONE64 {
                 return bad;
             }
+            let set = self.scapture_size.try_set(slot, capture >> CAPTURE_SIZE_SHIFT);
             cap_names.push(name);
             cap_slots.push(slot);
         }
@@ -7744,6 +7749,7 @@ impl Body {
         let mut captured_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         self.copy_bindings(
             inout b,
+            in m,
             in cap_names,
             in cap_slots,
             inout captured_names,
@@ -7783,6 +7789,7 @@ impl Body {
         let mut ret_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         self.copy_bindings(
             inout b,
+            in m,
             in captured_names,
             in captured_slots,
             inout ret_names,
@@ -7838,7 +7845,7 @@ impl Body {
         }
         let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        self.copy_bindings(inout b, in cap_names, in cap_slots, inout names, inout slots);
+        self.copy_bindings(inout b, in m, in cap_names, in cap_slots, inout names, inout slots);
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
         self.bind_name(inout b, at64(in self.herr, depth), error);
@@ -8573,7 +8580,7 @@ fn emit_body_words_why_divs(
         join: invalid(),
         cur_loc: NO_LOCATION,
         svar: ChunkSeq::new[u32](),
-        skind: ChunkSeq::new[u64](),
+        scapture_size: ChunkSeq::new[u64](),
         saddr: ChunkSeq::new[u32](),
         sreg: ChunkSeq::new[u64](),
         snames: ChunkSeq::new[u64](),
