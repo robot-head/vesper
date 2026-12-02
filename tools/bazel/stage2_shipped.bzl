@@ -13,11 +13,10 @@ does, with no Rust compiler in the loop:
 3. The host links the object and the plan's inputs with MSVC on Windows
    or the C compiler driver on Unix.
 
-The action fails with the exe builder's own reason while it declines the
-program (the front-end trap #2931, native-lib refusals counted by
-MAX_CLI_REFUSED in crates/vesper-port-harness/tests/stage2_executable.rs,
-`.vsys` operations), so the target is the E5 meter: it builds the day the
-exe builder links @vesper/cli. Nothing builds it by default (`manual`).
+This manual target succeeds only after the native linker produces the CLI.
+The action reports the failed phase or the emitter's first refusal and total
+count. The integration test's MAX_CLI_REFUSED allowance applies only to
+that test.
 """
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
