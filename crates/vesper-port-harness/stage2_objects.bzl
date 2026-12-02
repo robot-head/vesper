@@ -26,6 +26,7 @@ STAGE2_OBJECTS = [
     "fmt",
     "fnptrs",
     "grammar",
+    "h3",
     "hybrid_backend_checks",
     "hybrid_codegen",
     "hybrid_check_dyn",
@@ -56,4 +57,5 @@ STAGE2_OBJECTS = [
     "warp",
     "wheel",
     "target",
+    "serde",
 ]
