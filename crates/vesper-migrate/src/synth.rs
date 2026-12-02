@@ -682,7 +682,12 @@ fn pointee_matches(
 /// against the migration.
 pub fn sys_spec(m: &Migration, options: &SysSpecOptions) -> Result<SysSpec, MigrateError> {
     let fail = |msg: String| MigrateError::new(ErrorKind::Synthesis, None, msg);
-    if !m.functions.iter().any(|f| f.sys.is_ok()) {
+    let any_c_abi = m.functions.iter().any(|f| f.sys.is_ok());
+    #[cfg(feature = "vesper-port")]
+    let has_c_abi = crate::binding::migrate_synth_sys_spec_check(0, any_c_abi, false);
+    #[cfg(not(feature = "vesper-port"))]
+    let has_c_abi = any_c_abi;
+    if !has_c_abi {
         return Err(fail(
             "no function has a C-ABI signature, and a .vsys library must declare at least one"
                 .into(),
@@ -1057,9 +1062,14 @@ pub fn sys_spec(m: &Migration, options: &SysSpecOptions) -> Result<SysSpec, Migr
                 .iter()
                 .zip(&sig.params)
                 .all(|(p, (n, s))| {
-                    p.name() == n
-                        && match (p.ty(), s) {
-                            (ParameterType::Value(a), SysParam::Value(b)) => value_matches(b, a),
+                    if p.name() != n {
+                        return false;
+                    }
+                    let (parsed_kind, sig_kind, value_eq, access_eq, nullable_eq, pointee_eq) =
+                        match (p.ty(), s) {
+                            (ParameterType::Value(a), SysParam::Value(b)) => {
+                                (0u8, 0u8, value_matches(b, a), false, false, false)
+                            }
                             (
                                 ParameterType::Slice {
                                     element,
@@ -1069,9 +1079,14 @@ pub fn sys_spec(m: &Migration, options: &SysSpecOptions) -> Result<SysSpec, Migr
                                 SysParam::Slice { .. } | SysParam::ElementSlice { .. },
                             ) => {
                                 let (e, a, z) = s.slice_parts().expect("slice");
-                                access == &a
-                                    && *nullable == z
-                                    && pointee_matches(element, &e, &decls)
+                                (
+                                    1u8,
+                                    1u8,
+                                    false,
+                                    access == &a,
+                                    *nullable == z,
+                                    pointee_matches(element, &e, &decls),
+                                )
                             }
                             (
                                 ParameterType::Pointer {
@@ -1084,13 +1099,44 @@ pub fn sys_spec(m: &Migration, options: &SysSpecOptions) -> Result<SysSpec, Migr
                                     access: a,
                                     nullable: z,
                                 },
-                            ) => {
-                                access == a && nullable == z && pointee_matches(pointee, e, &decls)
+                            ) => (
+                                2u8,
+                                2u8,
+                                false,
+                                access == a,
+                                nullable == z,
+                                pointee_matches(pointee, e, &decls),
+                            ),
+                            _ => (3u8, 4u8, false, false, false, false),
+                        };
+                    #[cfg(feature = "vesper-port")]
+                    {
+                        crate::binding::migrate_synth_roundtrip_param_match(
+                            parsed_kind,
+                            sig_kind,
+                            value_eq,
+                            access_eq,
+                            nullable_eq,
+                            pointee_eq,
+                        )
+                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    {
+                        parsed_kind == sig_kind
+                            && match parsed_kind {
+                                0 => value_eq,
+                                1 | 2 => access_eq && nullable_eq && pointee_eq,
+                                _ => false,
                             }
-                            _ => false,
-                        }
+                    }
                 });
-        if !same_params || !value_matches(&sig.result, parsed.result()) {
+        let result_matches = value_matches(&sig.result, parsed.result());
+        #[cfg(feature = "vesper-port")]
+        let roundtrip_ok =
+            crate::binding::migrate_synth_sys_spec_check(1, same_params, result_matches);
+        #[cfg(not(feature = "vesper-port"))]
+        let roundtrip_ok = same_params && result_matches;
+        if !roundtrip_ok {
             return Err(fail(format!("function `{}` changed in round-trip", f.name)));
         }
     }

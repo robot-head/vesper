@@ -31,7 +31,9 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, InstRow, Program, read_program_sized};
 use self::blocks::{block_layout};
-use @vesper/codegen-aggregates::{EnumWords, enum_words_none, read_env, scalar_enum_words};
+use @vesper/codegen-aggregates::{
+    EnumWords, enum_words_none, env_view_spans, read_env, scalar_enum_words
+};
 use @vesper/codegen-aggregates::homes::{
     FIELD_HOME_WORDS, PLACE_HOME_WORDS, SPLIT_LEAF_WORDS, SPLIT_LOCAL_WORDS, split_plan_words
 };
@@ -88,6 +90,43 @@ const KIND_I64: u32 = 9;
 const KIND_I128: u32 = 11;
 const KIND_U128: u32 = 12;
 const KIND_COUNT: u32 = 12;
+
+// The `Atomic[T]` operations (`atomics::OPS`), numbered as the `numeric`
+// hook's `ATOMIC_*` requests are (@vesper/codegen-numeric's `atomic_ops`).
+pub const ATOMIC_LOAD: u32 = 1;
+pub const ATOMIC_STORE: u32 = 2;
+pub const ATOMIC_SWAP: u32 = 3;
+pub const ATOMIC_ADD: u32 = 4;
+pub const ATOMIC_SUB: u32 = 5;
+pub const ATOMIC_AND: u32 = 6;
+pub const ATOMIC_OR: u32 = 7;
+pub const ATOMIC_XOR: u32 = 8;
+pub const ATOMIC_CAS: u32 = 9;
+// The prefix of every atomic method's callee name.
+const ATOMIC_PREFIX: Str = "Atomic::";
+
+// The method name of atomic operation `code` (`atomics::OPS`).
+fn atomic_method_name(code: u32) -> Str {
+    if code == ATOMIC_LOAD {
+        "load"
+    } else if code == ATOMIC_STORE {
+        "store"
+    } else if code == ATOMIC_SWAP {
+        "swap"
+    } else if code == ATOMIC_ADD {
+        "fetch_add"
+    } else if code == ATOMIC_SUB {
+        "fetch_sub"
+    } else if code == ATOMIC_AND {
+        "fetch_and"
+    } else if code == ATOMIC_OR {
+        "fetch_or"
+    } else if code == ATOMIC_XOR {
+        "fetch_xor"
+    } else {
+        "compare_exchange"
+    }
+}
 
 // Lanes.
 const LANE_I64: u8 = 0;
@@ -308,6 +347,8 @@ struct Tables {
     bit_intrinsics: ChunkSeq[u32],
     // symbol -> 1 rotate_left, 2 rotate_right
     rotations: ChunkSeq[u32],
+    // symbol of `Atomic::<op>` -> ATOMIC_* operation code (atomics::OPS)
+    atomic_ops: ChunkSeq[u32],
 }
 
 copy struct Ops {
@@ -535,6 +576,20 @@ fn ops_new(inout names: Names, inout tables: Tables) -> Ops {
     tables.float_ops = float_ops;
     tables.bit_intrinsics = bit_intrinsics;
     tables.rotations = rotations;
+    let mut atomic_ops: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut code: u32 = ATOMIC_LOAD;
+    loop {
+        if code > ATOMIC_CAS {
+            break;
+        }
+        let mut spelled: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout spelled, in ATOMIC_PREFIX);
+        put(inout spelled, in atomic_method_name(code));
+        let method = names.intern(in spelled.as_slice());
+        set_by_symbol(inout atomic_ops, method, code);
+        code = wrapping_add(code, 1);
+    }
+    tables.atomic_ops = atomic_ops;
     Ops {
         tilde: intern(inout names, in "~"),
         bang: intern(inout names, in "!"),
@@ -679,12 +734,19 @@ pub struct Gen {
     // The temporaries it drops, as (block, instruction, value index)
     // (`body_temporaries`).
     temps: ChunkSeq[u64],
+    // How many sequence nodes the drop tree being built nests (`body_seq_node`).
+    drop_depth: u64,
     // Why `body` gave the function it last planned no plan
     // (refusals.ves `WHY_*`, `WHY_NONE` when it has one).
     why: u64,
     // The fused `try_get` reads of the function `body` plans
     // (`body_fused_reads`), `FUSED_WORDS` words each.
     fused: ChunkSeq[u64],
+    // The element views' spans, `(start, end)` pairs (empty without the
+    // facts): a fused `try_get` at one binds the element in place.
+    view_spans: ChunkSeq[u64],
+    // The locals a view bind named so far in the function `body` plans.
+    view_locals: ChunkSeq[u64],
     // Each function's records in `plan`: plan[plan_from[fi]..plan_to[fi]].
     plan_from: ChunkSeq[u64],
     plan_to: ChunkSeq[u64],
@@ -1665,9 +1727,11 @@ fn read_gen_with_homes(
     let mut splits: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut split_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut view_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if has_facts {
         let mut again = Reader { pos: facts_at };
         let mut env = read_env(inout again, in bytes, inout ctx.names, program.fn_count());
+        view_spans = env_view_spans(in env);
         let (split_words, result_homes) = split_plan_words(
             inout env,
             inout ctx,
@@ -1685,7 +1749,8 @@ fn read_gen_with_homes(
         float_flags: ChunkSeq::new[u32](),
         float_ops: ChunkSeq::new[u32](),
         bit_intrinsics: ChunkSeq::new[u32](),
-        rotations: ChunkSeq::new[u32]()
+        rotations: ChunkSeq::new[u32](),
+        atomic_ops: ChunkSeq::new[u32]()
     };
     let ops = ops_new(inout ctx.names, inout tables);
     (
@@ -1710,8 +1775,11 @@ fn read_gen_with_homes(
             wide_divisions: 0,
             drops: ChunkSeq::new[u64](),
             temps: ChunkSeq::new[u64](),
+            drop_depth: 0,
             why: WHY_NONE,
             fused: ChunkSeq::new[u64](),
+            view_spans: view_spans,
+            view_locals: ChunkSeq::new[u64](),
             plan_from: ChunkSeq::new[u64](),
             plan_to: ChunkSeq::new[u64](),
             splits: splits,

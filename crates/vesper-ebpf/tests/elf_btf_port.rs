@@ -542,3 +542,909 @@ fn elf_parse_section_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+#[test]
+fn elf_program_section_and_needs_ext_match_rust() {
+    use vesper_ebpf::elf::{
+        needs_ext, needs_ext_reference, program_section, program_section_reference,
+    };
+    use vesper_ebpf::insn::RawInsn;
+    use vesper_ebpf::program::{KfuncRef, LineInfo, Program, ProgramType};
+
+    for pt in ProgramType::ALL {
+        for attach in ["", "do_unlinkat", "syscalls/sys_enter_openat"] {
+            let mut prog = Program {
+                name: "test".into(),
+                prog_type: pt,
+                insns: vec![RawInsn::new(0x95, 0, 0, 0, 0)],
+                maps: vec![],
+                map_relocs: vec![],
+                functions: vec![],
+                kfuncs: vec![],
+                core_relos: vec![],
+                lines: vec![],
+                license: "GPL".into(),
+                attach: attach.into(),
+            };
+            assert_eq!(
+                program_section(&prog),
+                program_section_reference(&prog),
+                "pt={pt:?} attach={attach:?}"
+            );
+            assert_eq!(needs_ext(&prog), needs_ext_reference(&prog));
+
+            prog.kfuncs.push(KfuncRef {
+                slot: 0,
+                name: "bpf_rcu_read_lock".into(),
+            });
+            assert_eq!(needs_ext(&prog), needs_ext_reference(&prog));
+            prog.kfuncs.clear();
+
+            prog.lines.push(LineInfo {
+                slot: 0,
+                file: "a.c".into(),
+                line: 1,
+                col: 1,
+                text: String::new(),
+            });
+            assert_eq!(needs_ext(&prog), needs_ext_reference(&prog));
+        }
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn elf_section_meta_abba() {
+    use vesper_ebpf::elf::{
+        needs_ext, needs_ext_reference, program_section, program_section_reference,
+    };
+    use vesper_ebpf::insn::RawInsn;
+    use vesper_ebpf::program::{Program, ProgramType};
+
+    const ITERS: usize = 1000;
+    const EPOCHS: usize = 15;
+    let prog = Program {
+        name: "test".into(),
+        prog_type: ProgramType::Tracepoint,
+        insns: vec![RawInsn::new(0x95, 0, 0, 0, 0)],
+        maps: vec![],
+        map_relocs: vec![],
+        functions: vec![],
+        kfuncs: vec![],
+        core_relos: vec![],
+        lines: vec![],
+        license: "GPL".into(),
+        attach: "syscalls/sys_enter_openat".into(),
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(program_section(std::hint::black_box(&prog)));
+        std::hint::black_box(needs_ext(std::hint::black_box(&prog)));
+    };
+    let rust = || {
+        std::hint::black_box(program_section_reference(std::hint::black_box(&prog)));
+        std::hint::black_box(needs_ext_reference(std::hint::black_box(&prog)));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "elf::section_meta port/rust median {:.2}x [{:.2}, {:.2}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn btf_finish_matches_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    let build = || {
+        let mut b = BtfBuilder::new();
+        let i = b.int("int", 4, true);
+        let p = b.ptr(i);
+        let proto = b.func_proto(i, &[("x", p)]);
+        let _ = b.func("f", proto, 1);
+        b
+    };
+    assert_eq!(build().finish(), build().finish_reference());
+    assert_eq!(
+        BtfBuilder::new().finish(),
+        BtfBuilder::new().finish_reference()
+    );
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_finish_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        let i = b.int("int", 4, true);
+        let _ = b.ptr(i);
+        std::hint::black_box(b.finish());
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        let i = b.int("int", 4, true);
+        let _ = b.ptr(i);
+        std::hint::black_box(b.finish_reference());
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::finish port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn btf_header_matches_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for (i, (kind, vlen, kflag, st)) in [
+        (1u32, 0u32, false, 4u32),
+        (4, 3, true, 24),
+        (13, 2, false, 1),
+        (15, 5, false, 64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            a.header(i as u32 * 4, kind, vlen, kflag, st),
+            b.header_reference(i as u32 * 4, kind, vlen, kflag, st)
+        );
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_header_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.header(4, 4, 2, true, 16));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.header_reference(4, 4, 2, true, 16));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::header port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn elf_map_fields_matches_reference() {
+    use vesper_ebpf::elf::{map_fields, map_fields_reference};
+    use vesper_ebpf::program::{MapDef, MapKind};
+    for kind in [MapKind::Hash, MapKind::Array, MapKind::RingBuf] {
+        for flags in [0u32, 1, 0x10] {
+            let m = MapDef {
+                name: "m".into(),
+                kind,
+                key_size: 4,
+                value_size: 8,
+                max_entries: 1024,
+                flags,
+            };
+            assert_eq!(map_fields(&m), map_fields_reference(&m));
+        }
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn elf_map_fields_abba() {
+    use vesper_ebpf::elf::{map_fields, map_fields_reference};
+    use vesper_ebpf::program::{MapDef, MapKind};
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let m = MapDef {
+        name: "m".into(),
+        kind: MapKind::Hash,
+        key_size: 4,
+        value_size: 8,
+        max_entries: 1024,
+        flags: 1,
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(map_fields(std::hint::black_box(&m)));
+    };
+    let rust = || {
+        std::hint::black_box(map_fields_reference(std::hint::black_box(&m)));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "elf::map_fields port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn helpers_name_matches_reference() {
+    use vesper_ebpf::helpers::{SUPPORTED, name, name_reference};
+    for &(id, _) in SUPPORTED {
+        assert_eq!(name(id), name_reference(id), "id={id}");
+    }
+    for id in [-1, 0, 4, 6, 9, 45, 99, 180, 182, 999] {
+        assert_eq!(name(id), name_reference(id), "id={id}");
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn helpers_name_abba() {
+    use vesper_ebpf::helpers::{LOOP, name, name_reference};
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(name(std::hint::black_box(LOOP)));
+    };
+    let rust = || {
+        std::hint::black_box(name_reference(std::hint::black_box(LOOP)));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "helpers::name port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn elf_section_name_matches_reference() {
+    use vesper_ebpf::elf::{section_name, section_name_reference};
+    use vesper_ebpf::program::ProgramType;
+    for t in [
+        ProgramType::Xdp,
+        ProgramType::SchedCls,
+        ProgramType::Tracepoint,
+        ProgramType::Kprobe,
+    ] {
+        assert_eq!(section_name(t), section_name_reference(t));
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn elf_section_name_abba() {
+    use vesper_ebpf::elf::{section_name, section_name_reference};
+    use vesper_ebpf::program::ProgramType;
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(section_name(std::hint::black_box(ProgramType::Tracepoint)));
+    };
+    let rust = || {
+        std::hint::black_box(section_name_reference(std::hint::black_box(
+            ProgramType::Tracepoint,
+        )));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "elf::section_name port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn btf_enumeration_matches_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    type EnumCase<'a> = (&'a str, u32, &'a [(&'a str, i64)]);
+    let cases: &[EnumCase<'_>] = &[
+        ("empty", 4, &[]),
+        (
+            "unsigned32",
+            4,
+            &[("A", 0), ("B", 1), ("MAX", u32::MAX as i64)],
+        ),
+        (
+            "signed32",
+            4,
+            &[("NEG", -1), ("MIN", i32::MIN as i64), ("POS", 42)],
+        ),
+        (
+            "wide_pos",
+            8,
+            &[
+                ("ZERO", 0),
+                ("BIG", (u32::MAX as i64) + 1),
+                ("MAX", i64::MAX),
+            ],
+        ),
+        (
+            "wide_neg",
+            8,
+            &[
+                ("SMALL", (i32::MIN as i64) - 1),
+                ("MIN", i64::MIN),
+                ("ONE", 1),
+            ],
+        ),
+    ];
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for &(name, size, vals) in cases {
+        assert_eq!(
+            a.enumeration(name, size, vals),
+            b.enumeration_reference(name, size, vals)
+        );
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_enumeration_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let vals: &[(&str, i64)] = &[
+        ("A", -10),
+        ("B", 0),
+        ("C", 42),
+        ("D", (u32::MAX as i64) + 1),
+        ("E", i64::MIN),
+    ];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.enumeration("test_enum", 8, vals));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.enumeration_reference("test_enum", 8, vals));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::enumeration port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn btf_aggregate_matches_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    type StructCase<'a> = (&'a str, bool, u32, &'a [(&'a str, u32, u32)]);
+    type BitsCase<'a> = (&'a str, bool, u32, &'a [(&'a str, u32, u32, u32)]);
+    let struct_cases: &[StructCase<'_>] = &[
+        ("empty_s", false, 0, &[]),
+        ("s1", false, 16, &[("a", 1, 0), ("b", 2, 64)]),
+        ("u1", true, 8, &[("x", 1, 0), ("y", 3, 0)]),
+    ];
+    let bits_cases: &[BitsCase<'_>] = &[
+        ("empty_b", false, 0, &[]),
+        (
+            "sb",
+            false,
+            8,
+            &[("f0", 1, 0, 3), ("f1", 1, 3, 5), ("plain", 2, 32, 0)],
+        ),
+        ("ub", true, 4, &[("lo", 1, 0, 4), ("hi", 1, 4, 4)]),
+    ];
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for &(name, is_union, size, members) in struct_cases {
+        assert_eq!(
+            a.structure(name, is_union, size, members),
+            b.structure_reference(name, is_union, size, members)
+        );
+    }
+    for &(name, is_union, size, members) in bits_cases {
+        assert_eq!(
+            a.aggregate_bits(name, is_union, size, members),
+            b.aggregate_bits_reference(name, is_union, size, members)
+        );
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_aggregate_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let members: &[(&str, u32, u32, u32)] = &[
+        ("a", 1, 0, 3),
+        ("b", 1, 3, 5),
+        ("c", 2, 32, 0),
+        ("d", 3, 64, 16),
+    ];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.aggregate_bits("test_agg", false, 16, members));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.aggregate_bits_reference("test_agg", false, 16, members));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::aggregate_bits port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn btf_proto_and_datasec_match_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    type ProtoCase<'a> = (u32, &'a [(&'a str, u32)]);
+    type DatasecCase<'a> = (&'a str, u32, &'a [(u32, u32, u32)]);
+    let proto_cases: &[ProtoCase<'_>] = &[
+        (0, &[]),
+        (1, &[("ctx", 2)]),
+        (3, &[("", 1), ("len", 4), ("flags", 5)]),
+    ];
+    let datasec_cases: &[DatasecCase<'_>] = &[
+        (".bss", 0, &[]),
+        (".data", 16, &[(10, 0, 8), (11, 8, 8)]),
+        ("license", 4, &[(12, 0, 4)]),
+    ];
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for &(ret, params) in proto_cases {
+        assert_eq!(
+            a.func_proto(ret, params),
+            b.func_proto_reference(ret, params)
+        );
+    }
+    for &(name, size, vars) in datasec_cases {
+        assert_eq!(
+            a.datasec(name, size, vars),
+            b.datasec_reference(name, size, vars)
+        );
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_proto_and_datasec_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let params: &[(&str, u32)] = &[("ctx", 1), ("len", 2), ("flags", 3)];
+    let vars: &[(u32, u32, u32)] = &[(10, 0, 8), (11, 8, 8), (12, 16, 4)];
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.func_proto(1, params));
+        std::hint::black_box(b.datasec(".data", 20, vars));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        std::hint::black_box(b.func_proto_reference(1, params));
+        std::hint::black_box(b.datasec_reference(".data", 20, vars));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::func_proto+datasec port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn btf_int_array_var_match_reference() {
+    use vesper_ebpf::btf::BtfBuilder;
+    let mut a = BtfBuilder::new();
+    let mut b = BtfBuilder::new();
+    for &(name, size, signed) in &[("u32", 4, false), ("i64", 8, true), ("u8", 1, false)] {
+        assert_eq!(
+            a.int(name, size, signed),
+            b.int_reference(name, size, signed)
+        );
+    }
+    for &(elem, index, len) in &[(1, 1, 0), (2, 1, 16), (3, 1, 1024)] {
+        assert_eq!(
+            a.array(elem, index, len),
+            b.array_reference(elem, index, len)
+        );
+    }
+    for &(name, ty, linkage) in &[("g_a", 1, 0), ("g_b", 2, 1), ("g_c", 4, 2)] {
+        assert_eq!(a.var(name, ty, linkage), b.var_reference(name, ty, linkage));
+    }
+    assert_eq!(a.finish(), b.finish());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn btf_int_array_var_abba() {
+    use vesper_ebpf::btf::BtfBuilder;
+    const ITERS: usize = 2000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let mut b = BtfBuilder::new();
+        let u = b.int("u32", 4, false);
+        let arr = b.array(u, u, 16);
+        std::hint::black_box(b.var("g", arr, 1));
+    };
+    let rust = || {
+        let mut b = BtfBuilder::new();
+        let u = b.int_reference("u32", 4, false);
+        let arr = b.array_reference(u, u, 16);
+        std::hint::black_box(b.var_reference("g", arr, 1));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "btf::int+array+var port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn core_access_string_matches_reference() {
+    use vesper_ebpf::core::{CoreKind, CoreSpec, LocalType};
+    let root = LocalType::int("u32", 4, false);
+    for path in [
+        &[][..],
+        &["a"],
+        &["a", "b", "c"],
+        &["a", "b", "c", "d", "e"],
+    ] {
+        let mut s = root.clone();
+        for &name in path.iter().rev() {
+            s = LocalType::structure("S", 32, vec![(name, s, 0)]);
+        }
+        let spec = if path.is_empty() {
+            CoreSpec::of_type(CoreKind::TypeExists, s).unwrap()
+        } else {
+            CoreSpec::field(CoreKind::FieldByteOffset, s, path).unwrap()
+        };
+        assert_eq!(spec.access_string(), spec.access_string_reference());
+    }
+    let members: Vec<(&str, LocalType, u32)> = [
+        "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, n)| (n, root.clone(), i as u32 * 32))
+    .collect();
+    let big = LocalType::structure("Big", 512, members);
+    let spec = CoreSpec::field(CoreKind::FieldByteOffset, big, &["f12"]).unwrap();
+    assert_eq!(spec.access_string(), "0:12");
+    assert_eq!(spec.access_string(), spec.access_string_reference());
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_access_string_abba() {
+    use vesper_ebpf::core::{CoreKind, CoreSpec, LocalType};
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let t0 = LocalType::int("u32", 4, false);
+    let t1 = LocalType::structure("A", 8, vec![("x", t0.clone(), 0), ("y", t0, 32)]);
+    let t2 = LocalType::structure("B", 16, vec![("a", t1.clone(), 0), ("b", t1, 64)]);
+    let spec = CoreSpec::field(CoreKind::FieldByteOffset, t2, &["b", "y"]).unwrap();
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(std::hint::black_box(&spec).access_string());
+    };
+    let rust = || {
+        std::hint::black_box(std::hint::black_box(&spec).access_string_reference());
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::access_string port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn core_kind_flags_matches_reference() {
+    use vesper_ebpf::core::CoreKind;
+    for code in 0..=12u32 {
+        let kind = CoreKind::from_code(code).unwrap();
+        assert_eq!(kind.kind_flags(), kind.kind_flags_reference());
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_kind_flags_abba() {
+    use vesper_ebpf::core::CoreKind;
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(std::hint::black_box(CoreKind::TypeIdTarget).kind_flags());
+    };
+    let rust = || {
+        std::hint::black_box(std::hint::black_box(CoreKind::TypeIdTarget).kind_flags_reference());
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::kind_flags port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn core_local_type_size_matches_reference() {
+    use vesper_ebpf::core::LocalType;
+    let u32_t = LocalType::int("u32", 4, false);
+    let ptr_t = LocalType::Ptr(Box::new(LocalType::Void));
+    let arr1 = LocalType::Array {
+        elem: Box::new(u32_t.clone()),
+        len: 16,
+    };
+    let arr2 = LocalType::Array {
+        elem: Box::new(arr1.clone()),
+        len: 4,
+    };
+    let s_t = LocalType::structure("S", 24, vec![]);
+    let e_t = LocalType::enumeration("E", 8, &[("A", 1)]);
+    for ty in [&LocalType::Void, &u32_t, &ptr_t, &arr1, &arr2, &s_t, &e_t] {
+        assert_eq!(ty.size(), ty.size_reference());
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_local_type_size_abba() {
+    use vesper_ebpf::core::LocalType;
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let ty = LocalType::Array {
+        elem: Box::new(LocalType::Array {
+            elem: Box::new(LocalType::int("u32", 4, false)),
+            len: 16,
+        }),
+        len: 4,
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        std::hint::black_box(std::hint::black_box(&ty).size());
+    };
+    let rust = || {
+        std::hint::black_box(std::hint::black_box(&ty).size_reference());
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::local_type_size port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}
+
+#[test]
+fn core_enumval_and_array_index_match_reference() {
+    use vesper_ebpf::core::{CoreKind, CoreSpec, LocalType, parse_array_index_reference};
+    for code in 0..=12u32 {
+        let kind = CoreKind::from_code(code).unwrap();
+        assert_eq!(kind.kind_flags(), kind.kind_flags_reference());
+    }
+    let arr = LocalType::Array {
+        elem: Box::new(LocalType::int("u32", 4, false)),
+        len: 10,
+    };
+    for s in ["0", "9", "+3", "10", "", "+", "-1", "abc", "4294967296"] {
+        let port_res = CoreSpec::field(CoreKind::FieldByteOffset, arr.clone(), &[s])
+            .map(|spec| spec.access[1]);
+        let ref_res = parse_array_index_reference(s, 10);
+        assert_eq!(port_res.is_ok(), ref_res.is_ok());
+        if let (Ok(a), Ok(b)) = (port_res, ref_res) {
+            assert_eq!(a, b);
+        }
+    }
+}
+
+#[test]
+#[ignore = "ABBA benchmark"]
+fn core_parse_array_index_abba() {
+    use vesper_ebpf::core::{CoreKind, CoreSpec, LocalType, parse_array_index_reference};
+    const ITERS: usize = 5000;
+    const EPOCHS: usize = 15;
+    let arr = LocalType::Array {
+        elem: Box::new(LocalType::int("u32", 4, false)),
+        len: 1000,
+    };
+    let time = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        for _ in 0..ITERS {
+            f();
+        }
+        t.elapsed().as_secs_f64()
+    };
+    let port = || {
+        let _ = std::hint::black_box(CoreSpec::field(
+            CoreKind::FieldByteOffset,
+            arr.clone(),
+            &["123"],
+        ));
+    };
+    let rust = || {
+        let _ = std::hint::black_box(parse_array_index_reference("123", 1000));
+    };
+    let mut ratios = Vec::new();
+    for _ in 0..EPOCHS {
+        let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+        ratios.push((a1 + a2) / (b1 + b2));
+    }
+    ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "core::parse_array_index port/rust median {:.3}x [{:.3}, {:.3}]",
+        ratios[EPOCHS / 2],
+        ratios[0],
+        ratios[EPOCHS - 1]
+    );
+}

@@ -55,6 +55,26 @@ impl std::error::Error for ElfError {}
 
 /// Section name for a program type (libbpf `SEC()` convention).
 pub fn section_name(t: ProgramType) -> &'static str {
+    #[cfg(vesper_port)]
+    {
+        const SECTION_NAMES: [&str; 4] = ["xdp", "classifier", "tracepoint", "kprobe"];
+        let tag = match t {
+            ProgramType::Xdp => SEC_XDP,
+            ProgramType::SchedCls => SEC_SCHED_CLS,
+            ProgramType::Tracepoint => SEC_TRACEPOINT,
+            ProgramType::Kprobe => SEC_KPROBE,
+        };
+        let idx = crate::port_binding::elf_section_name_index(tag) as usize;
+        SECTION_NAMES[idx]
+    }
+    #[cfg(not(vesper_port))]
+    {
+        section_name_reference(t)
+    }
+}
+
+#[doc(hidden)]
+pub fn section_name_reference(t: ProgramType) -> &'static str {
     match t {
         ProgramType::Xdp => "xdp",
         ProgramType::SchedCls => "classifier",
@@ -67,6 +87,26 @@ pub fn section_name(t: ProgramType) -> &'static str {
 /// attach target when there is one (`kprobe/do_unlinkat`,
 /// `tracepoint/syscalls/sys_enter_openat`).
 pub fn program_section(prog: &Program) -> String {
+    #[cfg(vesper_port)]
+    {
+        let code = match prog.prog_type {
+            ProgramType::Xdp => SEC_XDP,
+            ProgramType::SchedCls => SEC_SCHED_CLS,
+            ProgramType::Tracepoint => SEC_TRACEPOINT,
+            ProgramType::Kprobe => SEC_KPROBE,
+        };
+        let bytes = crate::port_binding::elf_program_section(code, prog.attach.as_bytes());
+        String::from_utf8(bytes).expect("program_section produces valid UTF-8")
+    }
+    #[cfg(not(vesper_port))]
+    {
+        program_section_reference(prog)
+    }
+}
+
+/// Rust reference `program_section`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn program_section_reference(prog: &Program) -> String {
     if prog.attach.is_empty() {
         section_name(prog.prog_type).to_owned()
     } else {
@@ -144,7 +184,52 @@ const BTF_INT_SIGNED: u32 = 1;
 const VAR_GLOBAL_ALLOCATED: u32 = 1;
 
 /// Fields of one BTF-defined map, in emission order.
-fn map_fields(m: &MapDef) -> Vec<(&'static str, u32)> {
+#[doc(hidden)]
+pub fn map_fields(m: &MapDef) -> Vec<(&'static str, u32)> {
+    #[cfg(vesper_port)]
+    {
+        const MAX_MAP_FIELDS: usize = 5;
+        const FIELD_PAIR_STRIDE: usize = 2;
+        const FIELD_TYPE: u64 = 0;
+        const FIELD_KEY_SIZE: u64 = 1;
+        const FIELD_VALUE_SIZE: u64 = 2;
+        const FIELD_MAX_ENTRIES: u64 = 3;
+        const FIELD_MAP_FLAGS: u64 = 4;
+        let mut buf = [0u64; MAX_MAP_FIELDS * FIELD_PAIR_STRIDE];
+        let n = crate::port_binding::elf_map_fields(
+            u64::from(m.kind.kernel_type()),
+            m.kind == MapKind::RingBuf,
+            u64::from(m.key_size),
+            u64::from(m.value_size),
+            u64::from(m.max_entries),
+            u64::from(m.flags),
+            &mut buf,
+        ) as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = i * FIELD_PAIR_STRIDE;
+            let name = match buf[base] {
+                FIELD_TYPE => "type",
+                FIELD_KEY_SIZE => "key_size",
+                FIELD_VALUE_SIZE => "value_size",
+                FIELD_MAX_ENTRIES => "max_entries",
+                FIELD_MAP_FLAGS => "map_flags",
+                _ => unreachable!("unknown map field tag"),
+            };
+            out.push((name, buf[base + 1] as u32));
+        }
+        out
+    }
+    #[cfg(not(vesper_port))]
+    {
+        map_fields_reference(m)
+    }
+}
+
+/// Rust reference `map_fields`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+#[doc(hidden)]
+pub fn map_fields_reference(m: &MapDef) -> Vec<(&'static str, u32)> {
     let mut f = vec![("type", m.kind.kernel_type())];
     if m.kind != MapKind::RingBuf {
         f.push(("key_size", m.key_size));
@@ -506,7 +591,26 @@ pub fn parse_maps_btf_reference(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfErr
 
 /// Whether the object needs function BTF and `.BTF.ext`: subprograms,
 /// kfunc calls, CO-RE relocations or line info.
-fn needs_ext(prog: &Program) -> bool {
+pub fn needs_ext(prog: &Program) -> bool {
+    #[cfg(vesper_port)]
+    {
+        let subprog_count = crate::btf::subprog_starts(prog).len() as u64;
+        crate::port_binding::elf_needs_ext(
+            prog.kfuncs.len() as u64,
+            prog.core_relos.len() as u64,
+            prog.lines.len() as u64,
+            subprog_count,
+        )
+    }
+    #[cfg(not(vesper_port))]
+    {
+        needs_ext_reference(prog)
+    }
+}
+
+/// Rust reference `needs_ext`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn needs_ext_reference(prog: &Program) -> bool {
     !prog.kfuncs.is_empty()
         || !prog.core_relos.is_empty()
         || !prog.lines.is_empty()

@@ -45,6 +45,7 @@ const INT_BYTE_MASK: u32 = 0xff;
 const MAX_PREALLOC: usize = 4096;
 /// How many typedefs and modifiers [`Btf::skip_mods`] follows, and how
 /// deep [`Btf::size_of`] nests through arrays.
+#[cfg(any(test, not(vesper_port)))]
 const MAX_RESOLVE_DEPTH: u32 = 64;
 /// Size of a pointer on the BPF target.
 pub(crate) const PTR_SIZE: u32 = 8;
@@ -478,7 +479,19 @@ impl Btf {
     }
 
     /// Follow typedefs and cv/type-tag modifiers.
-    pub fn skip_mods(&self, mut id: u32) -> u32 {
+    pub fn skip_mods(&self, id: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            crate::port_binding::btf_skip_mods(&self.table, &self.index, u64::from(id)) as u32
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.skip_mods_reference(id)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn skip_mods_reference(&self, mut id: u32) -> u32 {
         for _ in 0..MAX_RESOLVE_DEPTH {
             match self.types.get(id as usize) {
                 Some(
@@ -497,14 +510,29 @@ impl Btf {
     /// Byte size of a type, following modifiers (`None` for void,
     /// functions, forward declarations and cycles).
     pub fn size_of(&self, id: u32) -> Option<u64> {
+        #[cfg(vesper_port)]
+        {
+            let mut sz = 0u64;
+            crate::port_binding::btf_size_of(&self.table, &self.index, u64::from(id), &mut sz)
+                .then_some(sz)
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.size_of_reference(id)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn size_of_reference(&self, id: u32) -> Option<u64> {
         self.size_of_depth(id, 0)
     }
 
+    #[cfg(any(test, not(vesper_port)))]
     fn size_of_depth(&self, id: u32, depth: u32) -> Option<u64> {
         if depth > MAX_RESOLVE_DEPTH {
             return None;
         }
-        match self.types.get(self.skip_mods(id) as usize)? {
+        match self.types.get(self.skip_mods_reference(id) as usize)? {
             BtfType::Int { size, .. }
             | BtfType::Struct { size, .. }
             | BtfType::Enum { size, .. }
@@ -584,6 +612,37 @@ impl BtfBuilder {
         kflag: bool,
         size_or_type: u32,
     ) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            const TYPE_HEADER_BYTES: usize = 12;
+            let mut hdr = [0u8; TYPE_HEADER_BYTES];
+            crate::port_binding::btf_type_header(
+                u64::from(name),
+                u64::from(kind),
+                u64::from(vlen),
+                kflag,
+                u64::from(size_or_type),
+                &mut hdr,
+            );
+            self.types.extend_from_slice(&hdr);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.header_reference(name, kind, vlen, kflag, size_or_type)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn header_reference(
+        &mut self,
+        name: u32,
+        kind: u32,
+        vlen: u32,
+        kflag: bool,
+        size_or_type: u32,
+    ) -> u32 {
         self.word(name);
         self.word(
             (kind << INFO_KIND_SHIFT)
@@ -596,6 +655,22 @@ impl BtfBuilder {
     }
 
     pub fn int(&mut self, name: &str, size: u32, signed: bool) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_int(n, u64::from(size), signed);
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.int_reference(name, size, signed)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn int_reference(&mut self, name: &str, size: u32, signed: bool) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_INT, 0, false, size);
         self.word((if signed { INT_SIGNED } else { 0 } << INT_ENCODING_SHIFT) | (size * u8::BITS));
@@ -603,10 +678,44 @@ impl BtfBuilder {
     }
 
     pub fn ptr(&mut self, to: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let encoded = crate::port_binding::btf_encode_ptr(u64::from(to));
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.ptr_reference(to)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn ptr_reference(&mut self, to: u32) -> u32 {
         self.header(0, KIND_PTR, 0, false, to)
     }
 
     pub fn array(&mut self, elem: u32, index: u32, len: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let encoded = crate::port_binding::btf_encode_array(
+                u64::from(elem),
+                u64::from(index),
+                u64::from(len),
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.array_reference(elem, index, len)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn array_reference(&mut self, elem: u32, index: u32, len: u32) -> u32 {
         let t = self.header(0, KIND_ARRAY, 0, false, 0);
         self.word(elem);
         self.word(index);
@@ -616,6 +725,40 @@ impl BtfBuilder {
 
     /// `members`: (name, type, bit offset).
     pub fn structure(
+        &mut self,
+        name: &str,
+        union: bool,
+        size: u32,
+        members: &[(&str, u32, u32)],
+    ) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = members.iter().map(|m| u64::from(self.str(m.0))).collect();
+            let types: Vec<u64> = members.iter().map(|m| u64::from(m.1)).collect();
+            let offsets: Vec<u64> = members.iter().map(|m| u64::from(m.2)).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_aggregate(
+                n,
+                union,
+                false,
+                u64::from(size),
+                &names,
+                &types,
+                &offsets,
+                &[],
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.structure_reference(name, union, size, members)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn structure_reference(
         &mut self,
         name: &str,
         union: bool,
@@ -653,6 +796,41 @@ impl BtfBuilder {
         size: u32,
         members: &[(&str, u32, u32, u32)],
     ) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = members.iter().map(|m| u64::from(self.str(m.0))).collect();
+            let types: Vec<u64> = members.iter().map(|m| u64::from(m.1)).collect();
+            let offsets: Vec<u64> = members.iter().map(|m| u64::from(m.2)).collect();
+            let bitfields: Vec<u64> = members.iter().map(|m| u64::from(m.3)).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_aggregate(
+                n,
+                union,
+                true,
+                u64::from(size),
+                &names,
+                &types,
+                &offsets,
+                &bitfields,
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.aggregate_bits_reference(name, union, size, members)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn aggregate_bits_reference(
+        &mut self,
+        name: &str,
+        union: bool,
+        size: u32,
+        members: &[(&str, u32, u32, u32)],
+    ) -> u32 {
         let names: Vec<u32> = members.iter().map(|m| self.str(m.0)).collect();
         let n = self.str(name);
         let kind = if union { KIND_UNION } else { KIND_STRUCT };
@@ -666,6 +844,24 @@ impl BtfBuilder {
     }
 
     pub fn enumeration(&mut self, name: &str, size: u32, values: &[(&str, i64)]) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = values.iter().map(|v| u64::from(self.str(v.0))).collect();
+            let vals: Vec<u64> = values.iter().map(|v| v.1 as u64).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_enum(n, u64::from(size), &names, &vals);
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.enumeration_reference(name, size, values)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn enumeration_reference(&mut self, name: &str, size: u32, values: &[(&str, i64)]) -> u32 {
         let signed = values.iter().any(|v| v.1 < 0);
         let names: Vec<u32> = values.iter().map(|v| self.str(v.0)).collect();
         let n = self.str(name);
@@ -691,6 +887,24 @@ impl BtfBuilder {
     }
 
     pub fn func_proto(&mut self, ret: u32, params: &[(&str, u32)]) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let names: Vec<u64> = params.iter().map(|p| u64::from(self.str(p.0))).collect();
+            let types: Vec<u64> = params.iter().map(|p| u64::from(p.1)).collect();
+            let encoded =
+                crate::port_binding::btf_encode_func_proto(u64::from(ret), &names, &types);
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.func_proto_reference(ret, params)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn func_proto_reference(&mut self, ret: u32, params: &[(&str, u32)]) -> u32 {
         let names: Vec<u32> = params.iter().map(|p| self.str(p.0)).collect();
         let t = self.header(0, KIND_FUNC_PROTO, params.len() as u32, false, ret);
         for (p, nm) in params.iter().zip(names) {
@@ -701,11 +915,44 @@ impl BtfBuilder {
     }
 
     pub fn func(&mut self, name: &str, proto: u32, linkage: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let n = u64::from(self.str(name));
+            let encoded =
+                crate::port_binding::btf_encode_func(n, u64::from(proto), u64::from(linkage));
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.func_reference(name, proto, linkage)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn func_reference(&mut self, name: &str, proto: u32, linkage: u32) -> u32 {
         let n = self.str(name);
         self.header(n, KIND_FUNC, linkage, false, proto)
     }
 
     pub fn var(&mut self, name: &str, ty: u32, linkage: u32) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_var(n, u64::from(ty), u64::from(linkage));
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.var_reference(name, ty, linkage)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn var_reference(&mut self, name: &str, ty: u32, linkage: u32) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_VAR, 0, false, ty);
         self.word(linkage);
@@ -714,6 +961,31 @@ impl BtfBuilder {
 
     /// `vars`: (var type id, offset, size).
     pub fn datasec(&mut self, name: &str, size: u32, vars: &[(u32, u32, u32)]) -> u32 {
+        #[cfg(vesper_port)]
+        {
+            let var_ids: Vec<u64> = vars.iter().map(|v| u64::from(v.0)).collect();
+            let offsets: Vec<u64> = vars.iter().map(|v| u64::from(v.1)).collect();
+            let sizes: Vec<u64> = vars.iter().map(|v| u64::from(v.2)).collect();
+            let n = u64::from(self.str(name));
+            let encoded = crate::port_binding::btf_encode_datasec(
+                n,
+                u64::from(size),
+                &var_ids,
+                &offsets,
+                &sizes,
+            );
+            self.types.extend_from_slice(&encoded);
+            self.count += 1;
+            self.count
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.datasec_reference(name, size, vars)
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn datasec_reference(&mut self, name: &str, size: u32, vars: &[(u32, u32, u32)]) -> u32 {
         let n = self.str(name);
         let t = self.header(n, KIND_DATASEC, vars.len() as u32, false, size);
         for v in vars {
@@ -725,6 +997,29 @@ impl BtfBuilder {
     }
 
     pub fn finish(self) -> Vec<u8> {
+        #[cfg(vesper_port)]
+        {
+            let mut out =
+                Vec::with_capacity(BTF_HDR_LEN as usize + self.types.len() + self.strings.len());
+            let mut hdr = [0u8; BTF_HDR_LEN as usize];
+            crate::port_binding::btf_encode_header(
+                self.types.len() as u64,
+                self.strings.len() as u64,
+                &mut hdr,
+            );
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&self.types);
+            out.extend_from_slice(&self.strings);
+            out
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.finish_reference()
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn finish_reference(self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&BTF_MAGIC.to_le_bytes());
         out.push(BTF_VERSION);
@@ -968,4 +1263,134 @@ pub fn program_btf(prog: &crate::Program) -> (Vec<u8>, Vec<FuncInfo>) {
     let mut b = BtfBuilder::new();
     let infos = add_func_types(&mut b, prog);
     (b.finish(), infos)
+}
+
+#[cfg(test)]
+mod ptr_func_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_ptr_and_func_match_reference() {
+        let mut b1 = BtfBuilder::new();
+        let mut b2 = BtfBuilder::new();
+        let int1 = b1.int("int", 4, true);
+        let int2 = b2.int("int", 4, true);
+        let p1 = b1.ptr(int1);
+        let p2 = b2.ptr_reference(int2);
+        assert_eq!(p1, p2);
+        let fp1 = b1.func_proto(int1, &[("ctx", p1)]);
+        let fp2 = b2.func_proto(int2, &[("ctx", p2)]);
+        let f1 = b1.func("xdp_prog", fp1, FUNC_GLOBAL);
+        let f2 = b2.func_reference("xdp_prog", fp2, FUNC_GLOBAL);
+        assert_eq!(f1, f2);
+        assert_eq!(b1.finish(), b2.finish());
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_ptr_and_func() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 11;
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let mut b = BtfBuilder::new();
+            let p = b.ptr(0);
+            let _ = std::hint::black_box(b.func("xdp_prog", p, FUNC_GLOBAL));
+        };
+        let rust = || {
+            let mut b = BtfBuilder::new();
+            let p = b.ptr_reference(0);
+            let _ = std::hint::black_box(b.func_reference("xdp_prog", p, FUNC_GLOBAL));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btf::ptr+func port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(test)]
+mod skip_mods_size_of_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_skip_mods_and_size_of_match_reference() {
+        let mut b = BtfBuilder::new();
+        let i32_id = b.int("i32", 4, true);
+        let ptr_id = b.ptr(i32_id);
+        let arr_id = b.array(i32_id, i32_id, 10);
+        let st_id = b.structure("S", false, 16, &[("a", i32_id, 0)]);
+        let en_id = b.enumeration("E", 4, &[("A", 1)]);
+        let fp_id = b.func_proto(i32_id, &[("x", i32_id)]);
+        let fn_id = b.func("f", fp_id, FUNC_GLOBAL);
+        let btf = Btf::parse(&b.finish()).unwrap();
+        for id in [
+            VOID_TYPE, i32_id, ptr_id, arr_id, st_id, en_id, fp_id, fn_id, 999,
+        ] {
+            assert_eq!(btf.skip_mods(id), btf.skip_mods_reference(id), "id={id}");
+            assert_eq!(btf.size_of(id), btf.size_of_reference(id), "id={id}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_skip_mods_and_size_of() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let mut b = BtfBuilder::new();
+        let i32_id = b.int("i32", 4, true);
+        let ptr_id = b.ptr(i32_id);
+        let arr_id = b.array(i32_id, i32_id, 10);
+        let st_id = b.structure("S", false, 16, &[("a", i32_id, 0)]);
+        let btf = Btf::parse(&b.finish()).unwrap();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let _ = std::hint::black_box(btf.skip_mods(arr_id));
+            let _ = std::hint::black_box(btf.size_of(arr_id));
+            let _ = std::hint::black_box(btf.size_of(ptr_id));
+            let _ = std::hint::black_box(btf.size_of(st_id));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(btf.skip_mods_reference(arr_id));
+            let _ = std::hint::black_box(btf.size_of_reference(arr_id));
+            let _ = std::hint::black_box(btf.size_of_reference(ptr_id));
+            let _ = std::hint::black_box(btf.size_of_reference(st_id));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "btf::skip_mods+size_of port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
 }

@@ -194,7 +194,16 @@ impl<I, O> ShadowReport<I, O> {
     pub const LIMITATION: &'static str =
         "finite differential testing over generated inputs is not an equivalence proof";
     pub fn agreed(&self) -> bool {
-        self.divergence.is_none() && self.isolation_failure.is_none()
+        let has_divergence = self.divergence.is_some();
+        let has_isolation_failure = self.isolation_failure.is_some();
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_shadow_report_agreed(has_divergence, has_isolation_failure)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            !has_divergence && !has_isolation_failure
+        }
     }
 }
 
@@ -303,28 +312,38 @@ pub fn run<I: Clone, O: PartialEq>(
 }
 
 fn unavailable_text(u: &Unavailable) -> &'static str {
-    match u.reason {
-        UnavailableReason::UnsupportedTarget => {
+    let reason_kind = match u.reason {
+        UnavailableReason::UnsupportedTarget => 0u8,
+        UnavailableReason::CpuLacksFeature => 1,
+        UnavailableReason::KernelLacksSupport => 2,
+        UnavailableReason::KeysExhausted => 3,
+        UnavailableReason::Os(_) => 4,
+    };
+    #[cfg(feature = "vesper-port")]
+    let id = crate::binding::migrate_shadow_unavailable_reason_id(reason_kind);
+    #[cfg(not(feature = "vesper-port"))]
+    let id = reason_kind;
+    match id {
+        0 => {
             "hardware isolation needs Linux x86_64 (PKU) or Linux AArch64 (POE); legacy code ran in-process"
         }
-        UnavailableReason::CpuLacksFeature => {
-            "this CPU lacks PKU/POE; legacy code ran in-process without isolation"
-        }
-        UnavailableReason::KernelLacksSupport => {
+        1 => "this CPU lacks PKU/POE; legacy code ran in-process without isolation",
+        2 => {
             "the kernel does not enable protection keys; legacy code ran in-process without isolation"
         }
-        UnavailableReason::KeysExhausted => {
-            "no free protection key; legacy code ran in-process without isolation"
-        }
-        UnavailableReason::Os(_) => {
+        3 => "no free protection key; legacy code ran in-process without isolation",
+        _ => {
             "protection keys failed with an OS error; legacy code ran in-process without isolation"
         }
     }
 }
 
 // Child-to-parent progress messages: value * 4 + tag.
+#[cfg(not(feature = "vesper-port"))]
 const START: u64 = 0;
+#[cfg(not(feature = "vesper-port"))]
 const DIVERGED: u64 = 1;
+#[cfg(not(feature = "vesper-port"))]
 const DONE: u64 = 2;
 
 /// [`run`], with every legacy call executed under `domain` with its regions
@@ -368,14 +387,23 @@ pub fn run_isolated<I: Clone, O: PartialEq>(
                 Some(b) => b.clone(),
                 None => generate(&mut rng),
             };
+            #[cfg(feature = "vesper-port")]
+            tx.send(crate::binding::migrate_shadow_encode_progress(case, 0));
+            #[cfg(not(feature = "vesper-port"))]
             tx.send(case * 4 + START);
             let l = domain.with_revoked(Revoke::Write, || observe(&mut legacy, &input));
             let r = observe(&mut replacement, &input);
             if l != r {
+                #[cfg(feature = "vesper-port")]
+                tx.send(crate::binding::migrate_shadow_encode_progress(case, 1));
+                #[cfg(not(feature = "vesper-port"))]
                 tx.send(case * 4 + DIVERGED);
                 return;
             }
         }
+        #[cfg(feature = "vesper-port")]
+        tx.send(crate::binding::migrate_shadow_encode_progress(total, 2));
+        #[cfg(not(feature = "vesper-port"))]
         tx.send(total * 4 + DONE);
     });
     let contained = match contained {
@@ -415,6 +443,48 @@ pub fn run_isolated<I: Clone, O: PartialEq>(
         isolation_failure: None,
     };
     let last = contained.messages.last().copied();
+    #[cfg(feature = "vesper-port")]
+    {
+        let mut out_vals = [0u64; 2];
+        let kind = crate::binding::migrate_shadow_decode_isolated_outcome(
+            last.is_some(),
+            last.unwrap_or(0),
+            matches!(&contained.exit, ChildExit::Returned),
+            &mut out_vals,
+        );
+        report.cases_run = out_vals[0];
+        match kind {
+            0 => {}
+            1 => {
+                let k = out_vals[1];
+                let input = input_at(k);
+                let l = observe(&mut legacy, &input);
+                let r = observe(&mut replacement, &input);
+                report.divergence = Some(Divergence {
+                    case: k,
+                    input,
+                    legacy: l,
+                    replacement: r,
+                });
+            }
+            2 => {
+                report.isolation_failure = Some(IsolationFailure {
+                    case: None,
+                    input: None,
+                    exit: contained.exit.clone(),
+                });
+            }
+            _ => {
+                let k = out_vals[1];
+                report.isolation_failure = Some(IsolationFailure {
+                    case: Some(k),
+                    input: Some(input_at(k)),
+                    exit: contained.exit.clone(),
+                });
+            }
+        }
+    }
+    #[cfg(not(feature = "vesper-port"))]
     match (last.map(|m| (m / 4, m % 4)), &contained.exit) {
         (Some((n, DONE)), ChildExit::Returned) => report.cases_run = n,
         (Some((k, DIVERGED)), ChildExit::Returned) => {
@@ -449,6 +519,9 @@ pub fn run_isolated<I: Clone, O: PartialEq>(
 /// Crucible.
 pub fn shrink_bytes(input: &[u8], mut diverges: impl FnMut(&[u8]) -> bool) -> Vec<u8> {
     let mut best = input.to_vec();
+    #[cfg(feature = "vesper-port")]
+    let mut chunk = crate::binding::migrate_shadow_shrink_init_chunk(best.len() as u64) as usize;
+    #[cfg(not(feature = "vesper-port"))]
     let mut chunk = best.len().div_ceil(2).max(1);
     while chunk > 0 && !best.is_empty() {
         let mut i = 0;
@@ -461,11 +534,22 @@ pub fn shrink_bytes(input: &[u8], mut diverges: impl FnMut(&[u8]) -> bool) -> Ve
                 i += 1;
             }
         }
-        chunk /= 2;
+        #[cfg(feature = "vesper-port")]
+        {
+            chunk = crate::binding::migrate_shadow_shrink_halve_chunk(chunk as u64) as usize;
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            chunk /= 2;
+        }
     }
     for i in 0..best.len() {
         let (mut lo, mut hi) = (0u8, best[i]);
         while lo < hi {
+            #[cfg(feature = "vesper-port")]
+            let mid =
+                crate::binding::migrate_shadow_shrink_byte_mid(u64::from(lo), u64::from(hi)) as u8;
+            #[cfg(not(feature = "vesper-port"))]
             let mid = lo + (hi - lo) / 2;
             let mut c = best.clone();
             c[i] = mid;

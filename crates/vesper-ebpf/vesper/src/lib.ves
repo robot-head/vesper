@@ -12,29 +12,45 @@
 //
 // Every export is named `<module>_<rust fn>`.
 use self::insn::{
-    AluOp, DecodeError, Encoded, Endian, Insn, JmpOp, RawInsn, decode, decode_all, encode,
-    slots_from_bytes, slots_to_bytes
+    AluOp, AtomicOp, DecodeError, Encoded, Endian, Insn, JmpOp, RawInsn, Size, atomic_fetches,
+    decode, decode_all, encode, insn_slots as insn_slots_impl, jmp_negate, jmp_swap, raw_class,
+    raw_from_bytes, raw_to_bytes, reg_is_valid, size_bytes, size_from_bytes, slots_from_bytes,
+    slots_to_bytes
 };
 use self::scalar::{
-    Scalar, Tnum, refine_jmp, scalar_add, scalar_alu, scalar_and, scalar_arsh, scalar_contains,
-    scalar_hull, scalar_includes, scalar_lsh, scalar_meet, scalar_mul, scalar_normalize, scalar_or,
-    scalar_rsh, scalar_sext, scalar_srange, scalar_sub, scalar_truncate, scalar_unknown_bits,
-    scalar_urange, scalar_xor, scalar_zext32, sext_imm, tnum_add, tnum_and, tnum_arsh,
-    tnum_contains, tnum_includes, tnum_intersect, tnum_lsh, tnum_or, tnum_range, tnum_rsh, tnum_sub,
-    tnum_truncate, tnum_xor
+    Scalar, Tnum, refine_jmp, scalar_add, scalar_alu, scalar_and, scalar_arsh, scalar_as_const,
+    scalar_contains, scalar_hull, scalar_includes, scalar_konst, scalar_lsh, scalar_meet,
+    scalar_mul, scalar_normalize, scalar_or, scalar_rsh, scalar_sext, scalar_srange, scalar_sub,
+    scalar_truncate, scalar_unknown_bits, scalar_urange, scalar_xor, scalar_zext32, sext_imm,
+    tnum_add, tnum_and, tnum_arsh, tnum_contains, tnum_includes, tnum_intersect, tnum_is_const,
+    tnum_lsh, tnum_or, tnum_range, tnum_rsh, tnum_sub, tnum_truncate, tnum_umax, tnum_umin, tnum_xor
 };
 use self::common::{sext_const};
 use self::concrete::{alu_concrete, cmp_concrete, endian};
-use self::helpers::{allowed, gpl_compatible};
+use self::helpers::{allowed, gpl_compatible, name_index};
 use self::program::{
     MapKind, ProgramType, map_from_kernel_type, map_is_array, map_kernel_type, map_validate,
     prog_from_kernel_type, prog_has_packet, prog_is_tracing, prog_kernel_type
 };
-use self::btf::{c_identifier, func_info_bytes, parse_btf, subprog_starts};
-use self::elf::{maps_btf, parse_maps_btf, parse_section};
+use self::btf::{
+    c_identifier, encode_aggregate, encode_array, encode_datasec, encode_enum, encode_func_proto,
+    encode_func, encode_header, encode_int, encode_ptr, encode_var, func_info_bytes, parse_btf,
+    subprog_starts, type_header
+};
+use self::elf::{
+    map_fields, maps_btf, needs_ext, parse_maps_btf, parse_section, program_section,
+    section_name_index
+};
 use self::btf_ext::{build_ext, local_type_words, maps_from_btf, parse_ext};
-use self::interp::{Mach, clone_mach, map_has, map_key_spans, map_value, new_env, run_program};
-use self::core::{combine, filter_candidates, local_value, patch_insn, target_value, values_over};
+use self::interp::{
+    Mach, clone_mach, map_has, map_key_spans, map_value, new_env, ringbuf_next_record,
+    ringbuf_reader_check, run_program
+};
+use self::core::{
+    access_string, combine, essential_name_len, field_value_word, filter_candidates,
+    kind_compatible_tags, kind_flags, local_type_size, local_value, names_match_slices,
+    parse_array_index, patch_insn, size_of, skip_mods, target_value, values_over
+};
 use self::callgraph::{check_stack};
 use self::verifier::{new_pools, Outcome, Pools, verify_program};
 use self::mitigator::{Decision, reference_decision};
@@ -68,6 +84,46 @@ pub fn insn_slots_to_bytes(in slots: Slice[RawInsn]) -> ChunkSeq[u8] {
 
 pub fn insn_slots_from_bytes(in bytes: Slice[u8]) -> ChunkSeq[RawInsn] eff [Fail[DecodeError]] {
     slots_from_bytes(in bytes)
+}
+
+pub fn insn_raw_to_bytes(r: RawInsn, inout b: Slice[u8]) {
+    raw_to_bytes(r, inout b)
+}
+
+pub fn insn_raw_from_bytes(in b: Slice[u8]) -> RawInsn {
+    raw_from_bytes(in b)
+}
+
+pub fn insn_raw_class(r: RawInsn) -> u8 {
+    raw_class(r)
+}
+
+pub fn insn_jmp_negate(op: JmpOp) -> JmpOp {
+    jmp_negate(op)
+}
+
+pub fn insn_jmp_swap(op: JmpOp) -> JmpOp {
+    jmp_swap(op)
+}
+
+pub fn insn_size_bytes(s: Size) -> u32 {
+    size_bytes(s)
+}
+
+pub fn insn_size_from_bytes(n: u32) -> Option[Size] {
+    size_from_bytes(n)
+}
+
+pub fn insn_atomic_fetches(op: AtomicOp) -> bool {
+    atomic_fetches(op)
+}
+
+pub fn insn_reg_is_valid(n: u8) -> bool {
+    reg_is_valid(n)
+}
+
+pub fn insn_slots(i: Insn) -> usize {
+    insn_slots_impl(i)
 }
 
 // scalar.rs: Tnum
@@ -106,6 +162,26 @@ pub fn tnum_xor_of(a: Tnum, b: Tnum) -> Tnum {
 
 pub fn tnum_lsh_of(a: Tnum, s: u32) -> Tnum {
     tnum_lsh(a, s)
+}
+
+pub fn tnum_is_const_of(t: Tnum) -> bool {
+    tnum_is_const(t)
+}
+
+pub fn tnum_umin_of(t: Tnum) -> u64 {
+    tnum_umin(t)
+}
+
+pub fn tnum_umax_of(t: Tnum) -> u64 {
+    tnum_umax(t)
+}
+
+pub fn scalar_konst_of(v: u64) -> Scalar {
+    scalar_konst(v)
+}
+
+pub fn scalar_as_const_of(s: Scalar) -> Option[u64] {
+    scalar_as_const(s)
 }
 
 pub fn tnum_rsh_of(a: Tnum, s: u32) -> Tnum {
@@ -254,6 +330,10 @@ pub fn helpers_gpl_compatible(in license: Str) -> bool {
     gpl_compatible(in license)
 }
 
+pub fn helpers_name_index(id: i32) -> u64 {
+    name_index(id)
+}
+
 // program.rs
 
 pub fn program_map_kernel_type(k: MapKind) -> u32 {
@@ -382,6 +462,16 @@ pub fn btf_parse(
     parse_btf(in btf, split, base_types, in base_strings)
 }
 
+pub fn btf_skip_mods(in tab: Slice[u64], in idx: Slice[u64], id: u64) -> u64 {
+    skip_mods(in tab, in idx, id)
+}
+
+pub fn btf_size_of(in tab: Slice[u64], in idx: Slice[u64], id: u64, inout out_size: u64) -> bool {
+    let (ok, sz) = size_of(in tab, in idx, id, 0);
+    out_size = sz;
+    ok
+}
+
 // core.rs
 
 pub fn core_local_value(
@@ -474,6 +564,29 @@ pub fn core_patch(
     patch_insn(present, code, imm, off, has_next, next_imm, expected, value)
 }
 
+pub fn core_essential_name_len(in n: Slice[u8]) -> u64 {
+    essential_name_len(in n)
+}
+
+pub fn core_names_match(in local: Slice[u8], in target: Slice[u8]) -> bool {
+    names_match_slices(in local, in target)
+}
+
+pub fn core_kind_compatible(local_tag: u64, local_union: bool, target_kind: u64) -> bool {
+    kind_compatible_tags(local_tag, local_union, target_kind)
+}
+
+pub fn core_field_value(
+    kind: u64,
+    bits: u64,
+    width: u64,
+    size: u64,
+    signed: bool,
+    inout dst: Slice[u64]
+) -> u64 {
+    field_value_word(kind, bits, width, size, signed, inout dst)
+}
+
 // btf_ext.rs
 
 pub fn btf_ext_parse(
@@ -518,6 +631,19 @@ pub fn interp_map_value(in m: Mach, map: u64, in key: Slice[u8]) -> ChunkSeq[u8]
 
 pub fn interp_map_key_spans(in m: Mach, map: u64) -> ChunkSeq[u64] {
     map_key_spans(in m, map)
+}
+
+pub fn interp_ringbuf_reader_check(data_len: u64, consumer: u64, producer: u64) -> u64 {
+    ringbuf_reader_check(data_len, consumer, producer)
+}
+
+pub fn interp_ringbuf_next_record(
+    in data: Slice[u8],
+    inout consumer: u64,
+    producer: u64,
+    inout status: u64
+) -> ChunkSeq[u8] {
+    ringbuf_next_record(in data, inout consumer, producer, inout status)
 }
 
 pub fn interp_run(
@@ -568,6 +694,35 @@ pub fn elf_parse_section(in name: Slice[u8], inout r#out: Slice[u64]) -> u64 {
     parse_section(in name, inout r#out)
 }
 
+pub fn elf_program_section(prog_type: u64, in attach: Slice[u8]) -> ChunkSeq[u8] {
+    program_section(prog_type, in attach)
+}
+
+pub fn elf_needs_ext(
+    kfuncs_len: u64,
+    core_relos_len: u64,
+    lines_len: u64,
+    subprog_count: u64,
+) -> bool {
+    needs_ext(kfuncs_len, core_relos_len, lines_len, subprog_count)
+}
+
+pub fn elf_map_fields(
+    kind_type: u64,
+    is_ringbuf: bool,
+    key_size: u64,
+    value_size: u64,
+    max_entries: u64,
+    flags: u64,
+    inout dst: Slice[u64],
+) -> u64 {
+    map_fields(kind_type, is_ringbuf, key_size, value_size, max_entries, flags, inout dst)
+}
+
+pub fn elf_section_name_index(prog_type: u64) -> u64 {
+    section_name_index(prog_type)
+}
+
 pub fn btf_subprog_starts(in slots: Slice[RawInsn]) -> ChunkSeq[u64] {
     subprog_starts(in slots)
 }
@@ -580,6 +735,81 @@ pub fn btf_func_info_bytes(in words: Slice[u64]) -> ChunkSeq[u8] {
     func_info_bytes(in words)
 }
 
+pub fn btf_encode_header(type_len: u64, str_len: u64, inout dst: Slice[u8]) {
+    encode_header(type_len, str_len, inout dst)
+}
+
+pub fn btf_type_header(
+    name: u64,
+    kind: u64,
+    vlen: u64,
+    kflag: bool,
+    size_or_type: u64,
+    inout dst: Slice[u8],
+) {
+    type_header(name, kind, vlen, kflag, size_or_type, inout dst)
+}
+
+pub fn btf_encode_enum(
+    name: u64,
+    size: u64,
+    in names: Slice[u64],
+    in vals: Slice[u64],
+) -> ChunkSeq[u8] {
+    encode_enum(name, size, in names, in vals)
+}
+
+pub fn btf_encode_aggregate(
+    name: u64,
+    is_union: bool,
+    kflag: bool,
+    size: u64,
+    in names: Slice[u64],
+    in types: Slice[u64],
+    in offsets: Slice[u64],
+    in bitfields: Slice[u64],
+) -> ChunkSeq[u8] {
+    encode_aggregate(name, is_union, kflag, size, in names, in types, in offsets, in bitfields)
+}
+
+pub fn btf_encode_func_proto(
+    ret: u64,
+    in names: Slice[u64],
+    in types: Slice[u64],
+) -> ChunkSeq[u8] {
+    encode_func_proto(ret, in names, in types)
+}
+
+pub fn btf_encode_datasec(
+    name: u64,
+    size: u64,
+    in var_ids: Slice[u64],
+    in offsets: Slice[u64],
+    in sizes: Slice[u64],
+) -> ChunkSeq[u8] {
+    encode_datasec(name, size, in var_ids, in offsets, in sizes)
+}
+
+pub fn btf_encode_int(name: u64, size: u64, signed: bool) -> ChunkSeq[u8] {
+    encode_int(name, size, signed)
+}
+
+pub fn btf_encode_array(elem: u64, index: u64, len: u64) -> ChunkSeq[u8] {
+    encode_array(elem, index, len)
+}
+
+pub fn btf_encode_var(name: u64, ty: u64, linkage: u64) -> ChunkSeq[u8] {
+    encode_var(name, ty, linkage)
+}
+
+pub fn btf_encode_ptr(to: u64) -> ChunkSeq[u8] {
+    encode_ptr(to)
+}
+
+pub fn btf_encode_func(name: u64, proto: u64, linkage: u64) -> ChunkSeq[u8] {
+    encode_func(name, proto, linkage)
+}
+
 pub fn btf_ext_build_ext(
     sec: u64,
     in fi: Slice[u64],
@@ -587,4 +817,20 @@ pub fn btf_ext_build_ext(
     in core: Slice[u64],
 ) -> ChunkSeq[u8] {
     build_ext(sec, in fi, in lines, in core)
+}
+
+pub fn core_access_string(in access: Slice[u64]) -> ChunkSeq[u8] {
+    access_string(in access)
+}
+
+pub fn core_kind_flags(code: u64) -> u64 {
+    kind_flags(code)
+}
+
+pub fn core_local_type_size(base_tag: u64, base_size: u64, in array_lens: Slice[u64]) -> u64 {
+    local_type_size(base_tag, base_size, in array_lens)
+}
+
+pub fn core_parse_array_index(in s: Slice[u8], len: u64) -> u64 {
+    parse_array_index(in s, len)
 }

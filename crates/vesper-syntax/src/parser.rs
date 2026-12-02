@@ -27,6 +27,7 @@ pub const BLOCK: SyntaxKind = SyntaxKind(205);
 pub const ERROR_NODE: SyntaxKind = SyntaxKind(206);
 pub const INCOMPLETE: SyntaxKind = SyntaxKind(207);
 mod effect_aliases;
+mod generators;
 mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
@@ -58,6 +59,8 @@ pub const SUGAR_PAT: SyntaxKind = SyntaxKind(218);
 /// script loader derives and checks the entry before executable parsing.
 pub const SCRIPT_CLI_ATTRIBUTE: SyntaxKind = SyntaxKind(227);
 pub const SCRIPT_CLI_RANGE: SyntaxKind = SyntaxKind(228);
+/// Contextual `gen`, `yield` or `from` in a parsed generator form.
+pub const GENERATOR_KEYWORD: SyntaxKind = SyntaxKind(229);
 pub const SCRIPT_CLI_NAME: &str = "cli";
 pub const SCRIPT_CLI_ANNOTATION: &str = "@cli";
 pub const SCRIPT_CLI_RANGE_WORD: &str = "is";
@@ -545,6 +548,7 @@ fn parse_module_profile(
         Vec::new()
     };
     let defer_constants = matches!(syntax, SyntaxMode::Package | SyntaxMode::ExpandedPackage);
+    let capture_types = !surface && generators::has_inline_generators(source, &tokens);
     let mut p = Parser {
         surface,
         defer_constants,
@@ -559,6 +563,7 @@ fn parse_module_profile(
         no_struct: false,
         row_names: Default::default(),
         bound_values: item_names.into(),
+        capture_types,
         model_uses: vec![],
         trait_bounds: vec![],
         uses: vec![],
@@ -568,6 +573,9 @@ fn parse_module_profile(
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
+        function_results: Default::default(),
+        generator_suspensions: None,
+        generator_nodes: 0,
         new_constants: vec![],
         pending_bounds: vec![],
         limits,
@@ -724,6 +732,7 @@ struct Parser<'a> {
     no_struct: bool,
     row_names: std::collections::BTreeSet<String>,
     bound_values: scope::ScopedNames,
+    capture_types: bool,
     model_uses: Vec<ModelUse>,
     trait_bounds: Vec<TraitBoundSyntax>,
     /// Item-level `use` imports (resolved by the package loader).
@@ -737,6 +746,10 @@ struct Parser<'a> {
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
+    function_results: std::collections::BTreeMap<String, Type>,
+    /// The number of suspensions in the current generator, if any.
+    generator_suspensions: Option<usize>,
+    generator_nodes: usize,
     new_constants: Vec<(String, bool)>,
     /// Trait bounds read by the latest `generics` call (`[T: Trait]`).
     pending_bounds: Vec<TraitBoundSyntax>,
@@ -1416,6 +1429,25 @@ impl<'a> Parser<'a> {
         let first = items.len();
         self.builder.start_node(ITEM);
         if let Some(item) = self.item() {
+            match &item {
+                Item::Function(function) if function.generics.is_empty() => {
+                    self.function_results
+                        .insert(function.name.clone(), function.result.clone());
+                }
+                Item::Impl {
+                    ty,
+                    generics,
+                    methods,
+                } if generics.is_empty() => {
+                    for method in methods.iter().filter(|method| method.generics.is_empty()) {
+                        self.function_results.insert(
+                            format!("{}::{}", ty.name(), method.name),
+                            method.result.clone(),
+                        );
+                    }
+                }
+                _ => {}
+            }
             items.push(item);
         }
         items.append(&mut self.extra_items);
@@ -1473,12 +1505,22 @@ impl<'a> Parser<'a> {
         }
         let (item, public) = self.declaration()?;
         if public {
-            for item in std::iter::once(&item).chain(&self.extra_items) {
+            for (index, item) in std::iter::once(&item).chain(&self.extra_items).enumerate() {
                 match item {
-                    Item::Adt(a) => self.public_items.push(a.name.clone()),
-                    Item::Function(f) => self.public_items.push(f.name.clone()),
+                    Item::Adt(a) if !generators::is_generated_adt(a) => {
+                        self.public_items.push(a.name.clone());
+                    }
+                    Item::Function(f)
+                        if index == 0 || !f.name.starts_with(generators::INLINE_PREFIX) =>
+                    {
+                        self.public_items.push(f.name.clone());
+                    }
                     Item::Effect(e) => self.public_items.push(e.name.clone()),
-                    Item::Impl { .. } | Item::Trait(_) | Item::Conformance(_) => {}
+                    Item::Function(_)
+                    | Item::Adt(_)
+                    | Item::Impl { .. }
+                    | Item::Trait(_)
+                    | Item::Conformance(_) => {}
                 }
             }
         }
@@ -1547,6 +1589,7 @@ impl<'a> Parser<'a> {
             if !public
                 && self.at_word(0, "pub")
                 && (self.at_word(1, "trait")
+                    || self.at_generator_item(1)
                     || (self.at_word(1, "const") && self.nth(2) == K::Upper)
                     || (self.at_word(1, "type") && self.nth(2) == K::Upper)
                     || self.at_word(1, "model")
@@ -1624,6 +1667,12 @@ impl<'a> Parser<'a> {
         }
         if self.at_word(0, "model") {
             return Some((Item::Conformance(self.model_decl(start, public)), public));
+        }
+        if self.at_generator_item(0) {
+            return Some((
+                Item::Function(Box::new(self.generator_function(start, None))),
+                public,
+            ));
         }
         let tile_width = if self.at_word(0, "tiled") && self.nth(1) == K::LParen {
             self.bump_token();
@@ -1848,8 +1897,16 @@ impl<'a> Parser<'a> {
                 self.expect(K::LBrace);
                 let mut methods = vec![];
                 let mark = self.trait_bounds.len();
-                while self.at_method() {
-                    methods.push(self.method());
+                while self.at_method() || self.at_inherent_generator() {
+                    methods.push(if self.at_inherent_generator() {
+                        let start = self.start();
+                        if self.at_word(0, "pub") {
+                            self.bump_token();
+                        }
+                        self.generator_function(start, Some((&ty, &generics)))
+                    } else {
+                        self.method()
+                    });
                 }
                 self.expect(K::RBrace);
                 // Method bounds are owned by `Type::method`; the impl's own
@@ -1878,6 +1935,13 @@ impl<'a> Parser<'a> {
         .map(|item| (item, public))
     }
     fn function_header(&mut self) -> crate::macro_source::FunctionHeader {
+        self.function_header_with_default(Type::unit())
+    }
+
+    fn function_header_with_default(
+        &mut self,
+        default_result: Type,
+    ) -> crate::macro_source::FunctionHeader {
         let start = self.start();
         self.expect(K::Fn);
         let name_span = self.span();
@@ -1891,13 +1955,12 @@ impl<'a> Parser<'a> {
             .extend(generics.iter().filter(|g| g.row).map(|g| g.name.clone()));
         self.expect(K::LParen);
         let params = self.params(K::RParen);
-        self.bound_values
-            .extend(params.iter().map(|p| p.name.clone()));
+        self.bind_generator_parameters(&params);
         self.expect(K::RParen);
         let result = if self.eat(K::Arrow) {
             self.ty()
         } else {
-            Type::unit()
+            default_result
         };
         let effects = self.effects();
         if self.at_word(0, "where") {
@@ -3040,7 +3103,7 @@ impl<'a> Parser<'a> {
                 if missing_semi {
                     self.recover_statement();
                 }
-                pattern_bindings(&pat, &mut self.bound_values);
+                self.bind_generator_local(&pat, &ty, &value, mutable);
                 let (pat, ty, value) = if let Some(failure) = failure {
                     self.let_else(pat, ty, value, failure, let_keyword, else_keyword)
                 } else {
@@ -3223,7 +3286,12 @@ impl<'a> Parser<'a> {
     fn expr_inner(&mut self) -> Expr {
         self.builder.start_node(EXPR);
         let e = match self.kind() {
-            K::Handle if self.handle_starts() => self.handle(),
+            K::Handle if self.handle_starts() => {
+                let outer = self.generator_suspensions.take();
+                let body = self.handle();
+                self.generator_suspensions = outer;
+                body
+            }
             K::With if self.scoped_model_starts() => self.scoped_model(),
             K::Lower
                 if self.at_word(0, "region")
@@ -3241,6 +3309,7 @@ impl<'a> Parser<'a> {
                 self.jump_expr(false)
             }
             K::Lower if self.at_continue() => self.continue_expr(),
+            K::Lower if self.at_yield() => self.yield_expr(),
             K::Return => self.jump_expr(true),
             K::Pipe | K::Or => self.closure(),
             _ if self.surface && self.at_sugar_phrase() => self.sugar_phrase(SUGAR_EXPR),
@@ -3356,6 +3425,11 @@ impl<'a> Parser<'a> {
         self.bump_token();
         let pat = self.pattern();
         self.expect(K::In);
+        if self.at(K::Inout) {
+            let mode = self.span();
+            self.bump_token();
+            return self.for_stream_inout(start, pat, mode);
+        }
         let old = self.no_struct;
         self.no_struct = true;
         let first = self.binary(3);
@@ -3389,6 +3463,64 @@ impl<'a> Parser<'a> {
             span: start..self.end(),
         }
     }
+
+    /// Lower a borrowed stream loop to an ordinary loop and a match on the
+    /// result of `(inout place).next()`. The match must cover every payload.
+    fn for_stream_inout(&mut self, start: usize, pat: Pattern, mode: Span) -> Expr {
+        const NEXT_METHOD: &str = "next";
+
+        let old = std::mem::replace(&mut self.no_struct, true);
+        let place = self.postfix(false);
+        self.no_struct = old;
+        let mut root = &place;
+        while let ExprKind::Field(base, _) = &root.kind {
+            root = base;
+        }
+        if !matches!(root.kind, ExprKind::Name(_)) {
+            self.diagnostic(Diagnostic::new(
+                "E0002",
+                "expected a name or field path after 'for … in inout'",
+                place.span.clone(),
+            ));
+        }
+
+        let body = *self.condition_block(Some(&pat), vec![]);
+        let span = start..body.span.end;
+        let at = mode.start..mode.start;
+        let (some, none) = option_pattern_pair(pat, &at);
+        let receiver_span = mode.start..place.span.end;
+        let receiver = self.record_expr(Expr {
+            kind: ExprKind::Unary(Pass::Inout.receiver_marker().into(), Box::new(place)),
+            span: receiver_span.clone(),
+        });
+        let callee = self.record_expr(Expr {
+            kind: ExprKind::Field(Box::new(receiver), NEXT_METHOD.into()),
+            span: receiver_span.end..receiver_span.end,
+        });
+        let next = self.record_expr(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(callee),
+                types: vec![],
+                args: vec![],
+            },
+            span: receiver_span.clone(),
+        });
+        let exhausted = Expr {
+            kind: ExprKind::Break(None),
+            span: at,
+        };
+        let dispatch = self.record_expr(Expr {
+            kind: ExprKind::Match {
+                value: Box::new(next),
+                arms: vec![(some, body), (none, exhausted)],
+            },
+            span: receiver_span.start..span.end,
+        });
+        Expr {
+            kind: ExprKind::Loop(Box::new(dispatch)),
+            span,
+        }
+    }
     /// `return value?` or `break value?` (manuscript `ReturnExpr`, `BreakExpr`).
     fn jump_expr(&mut self, ret: bool) -> Expr {
         let start = self.start();
@@ -3400,6 +3532,18 @@ impl<'a> Parser<'a> {
             None
         } else {
             Some(Box::new(self.expr()))
+        };
+        let value = if ret && self.generator_suspensions.is_some() {
+            if let Some(value) = value {
+                self.diagnostic(Diagnostic::new(
+                    "E0220",
+                    "a generator can only return without a value. Use `yield` to produce an item.",
+                    value.span,
+                ));
+            }
+            Some(Box::new(generators::none(start..start)))
+        } else {
+            value
         };
         Expr {
             kind: if ret {
@@ -3629,9 +3773,10 @@ impl<'a> Parser<'a> {
             self.effects()
         };
         let outer_values = self.bound_values.mark();
-        self.bound_values
-            .extend(params.iter().map(|p| p.name.clone()));
+        self.bind_generator_parameters(&params);
+        let outer_generator = self.generator_suspensions.take();
         let body = Box::new(self.expr());
+        self.generator_suspensions = outer_generator;
         self.bound_values.restore(outer_values);
         Expr {
             kind: ExprKind::Closure {
@@ -4331,6 +4476,9 @@ impl<'a> Parser<'a> {
     }
     fn primary_inner(&mut self) -> Expr {
         let start = self.start();
+        if self.at_generator_expression() {
+            return self.inline_generator();
+        }
         let conversion = character_kind(self.kind())
             .or_else(|| {
                 if self.at(K::SuffixedInt) {
@@ -4832,6 +4980,18 @@ impl<'a> Parser<'a> {
 }
 
 fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
+    option_pattern_pair(
+        Pattern {
+            kind: PatternKind::Bind(bind.into()),
+            span: placeholder.clone(),
+            integer_kind: None,
+            float_kind: None,
+        },
+        placeholder,
+    )
+}
+
+fn option_pattern_pair(payload: Pattern, placeholder: &Span) -> (Pattern, Pattern) {
     let pattern = |kind| Pattern {
         kind,
         span: placeholder.clone(),
@@ -4840,7 +5000,7 @@ fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
     };
     let some = pattern(PatternKind::Constructor {
         name: "Option::Some".into(),
-        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.into())))],
+        fields: vec![("0".into(), payload)],
         named: false,
     });
     let none = pattern(PatternKind::Constructor {

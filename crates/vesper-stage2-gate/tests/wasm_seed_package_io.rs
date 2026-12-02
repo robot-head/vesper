@@ -1230,6 +1230,487 @@ fn boxes_and_recursive_enums_run_like_the_evaluator() {
     });
 }
 
+#[test]
+fn stage2_resumes_straight_line_generator_and_fuses_after_exhaustion() {
+    const SOURCE: &str = r#"
+pub gen fn items(value: u64) -> u64 {
+    let mut value: u64 = value;
+    yield value;
+    value = wrapping_add(value, 2);
+    let value: i64 = wrapping_sub(wrapping_i64(value), 11);
+    yield wrapping_u64(value);
+    yield wrapping_u64(value);
+}
+
+gen fn bonus[T: mod copy](sink value: T, sink another: T) {
+    let mut current: T = value;
+    yield current;
+    current = another;
+    yield current;
+}
+
+copy struct Point { x: u64, y: u64 }
+
+gen fn coordinates(sink point: Point) {
+    let mut current: Point = point;
+    yield current;
+    current.x = current.y;
+    yield current;
+}
+
+pub fn main() -> u64 {
+    let mut cursor = items(19);
+    let mut total: u64 = 0;
+    for item in inout cursor {
+        total = wrapping_add(total, item);
+    }
+    let mut extra = bonus(2u64, 1u64);
+    for item in inout extra {
+        total = wrapping_add(total, item);
+    }
+    let mut flags = bonus(true, false);
+    match Stream::next(inout flags) {
+        Option::Some(true) => (),
+        _ => return 0,
+    };
+    let mut positions = coordinates(sink Point { x: 20, y: 22 });
+    let mut coordinate_sum: u64 = 0;
+    for point in inout positions {
+        coordinate_sum = wrapping_add(coordinate_sum, point.x);
+    }
+    if coordinate_sum != total { return 0; }
+    match cursor.next() {
+        Option::None => total,
+        Option::Some(_) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-resumption", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 generator"),
+            PROBE_OK
+        );
+        let linear = "linear struct Ticket { value: u64 }
+            gen fn items[T: mod copy](sink value: T) -> T { yield value; }
+            pub fn main() -> u64 {
+                let mut cursor = items(sink Ticket { value: 42 });
+                match cursor.next() {
+                    Option::Some(ticket) => { let Ticket { value } = ticket; value },
+                    Option::None => 0,
+                }
+            }";
+        let stem = "generator-copy-bound";
+        let error = build(stem, &manifest(stem, &[], &[]), linear)
+            .expect_err("reject a linear item type in a copy-bounded generator");
+        assert!(error.contains("E0200"), "{error}");
+
+        let view = "copy struct View { text: Str }
+            gen fn items(sink view: View) -> u64 { yield view.text.len(); }
+            pub fn main() -> u64 { 0 }";
+        let stem = "generator-copy-record-with-view";
+        let error = build(stem, &manifest(stem, &[], &[]), view)
+            .expect_err("reject generator records that contain second-class views");
+        assert!(
+            error.contains("requires supported affine suspension points"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn stage2_generators_hold_owned_sequences_in_their_frames() {
+    const SOURCE: &str = r#"
+gen fn words(sink wire: ChunkSeq[u64]) -> u64 {
+    let mut index: u64 = 0;
+    while index < wire.len() {
+        let word: u64 = match wire.try_get(index) {
+            Option::Some(found) => found,
+            Option::None => 0,
+        };
+        yield word;
+        index = wrapping_add(index, 1);
+    }
+}
+
+gen fn pair(sink wire: ChunkSeq[u64]) -> u64 {
+    let first: u64 = match wire.try_get(0) {
+        Option::Some(found) => found,
+        Option::None => 0,
+    };
+    yield first;
+    let second: u64 = match wire.try_get(1) {
+        Option::Some(found) => found,
+        Option::None => 0,
+    };
+    yield second;
+}
+
+fn sum_words(sink wire: ChunkSeq[u64]) -> u64 {
+    let mut total: u64 = 0;
+    for word in wire {
+        total = wrapping_add(total, word);
+    }
+    total
+}
+
+// The last segment may consume the captured sequence: nothing resumes after it.
+gen fn then_total(sink wire: ChunkSeq[u64]) -> u64 {
+    yield wire.len();
+    let total: u64 = sum_words(sink wire);
+    yield total;
+}
+
+gen fn lengths(count: u64) -> u64 {
+    let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut index: u64 = 0;
+    while index < count {
+        seen.push(wrapping_mul(index, 3));
+        yield seen.len();
+        index = wrapping_add(index, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut wire = ChunkSeq::new[u64]();
+    wire.push(20);
+    wire.push(22);
+    wire.push(100);
+    let mut total: u64 = 0;
+    let mut cursor = words(sink wire);
+    for word in inout cursor {
+        total = wrapping_add(total, word);
+    }
+    if total != 142 { return 0; }
+    let mut two = ChunkSeq::new[u64]();
+    two.push(5);
+    two.push(7);
+    let mut both = pair(sink two);
+    let mut pair_total: u64 = 0;
+    for word in inout both {
+        pair_total = wrapping_add(pair_total, word);
+    }
+    if pair_total != 12 { return 0; }
+    let mut tail = ChunkSeq::new[u64]();
+    tail.push(30);
+    tail.push(12);
+    let mut consumed = then_total(sink tail);
+    let mut consumed_total: u64 = 0;
+    for value in inout consumed {
+        consumed_total = wrapping_add(consumed_total, value);
+    }
+    if consumed_total != 44 { return 0; }
+    let mut counted: u64 = 0;
+    let mut sizes = lengths(4);
+    for size in inout sizes {
+        counted = wrapping_add(counted, size);
+    }
+    if counted != 10 { return 0; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-owned-sequences", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 generator"),
+            PROBE_OK
+        );
+        let borrowed = "gen fn words(in wire: ChunkSeq[u64]) -> u64 { yield wire.len(); }
+            pub fn main() -> u64 { 0 }";
+        let stem = "generator-borrowed-sequence";
+        let error = build(stem, &manifest(stem, &[], &[]), borrowed)
+            .expect_err("reject a borrowed sequence capture");
+        assert!(
+            error.contains("requires supported affine suspension points"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn stage2_resumes_generators_inside_branches_and_loops() {
+    const SOURCE: &str = r#"
+gen fn items(start: u64) {
+    let mut count: u64 = 0;
+    let mut total: u64 = start;
+    while count < 6 {
+        count = wrapping_add(count, 1);
+        if count == 2 { continue; }
+        if count == 5 { break; }
+        match count {
+            3 => {
+                let total: u64 = {
+                    total = wrapping_add(total, 2);
+                    7
+                };
+                if count == 3 { yield total; }
+            },
+            1 | 4 => { yield count; },
+            _ => { yield 100; },
+        }
+    }
+    yield total;
+    return;
+}
+
+gen fn early_exit(stop: bool) -> u64 {
+    if stop { return; }
+    yield 100;
+}
+
+pub fn main() -> u64 {
+    let mut cursor = items(28);
+    let mut total: u64 = 0;
+    for item in inout cursor { total = wrapping_add(total, item); }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    for item in early_exit(true) { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("structured-generator-resumption", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the structured Stage 2 generator"),
+            PROBE_OK
+        );
+        let unsupported = "fn use_unit(value: ()) -> () { value }
+            gen fn nested() -> u64 { use_unit(yield 1); }
+            pub fn main() -> u64 { 0 }";
+        let stem = "unplanned-generator-suspension";
+        let error = build(stem, &manifest(stem, &[], &[]), unsupported)
+            .expect_err("reject unplanned suspension inside a call argument");
+        assert!(
+            error.contains("requires supported affine suspension points"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn stage2_resumes_independent_inline_generators() {
+    const SOURCE: &str = r#"
+fn gen() -> u64 { 3 }
+
+pub fn main() -> u64 {
+    let mut total = gen();
+    let mut cursor = affine gen -> u64 {
+        let mut count: u64 = 19;
+        while count < 21 {
+            yield count;
+            count = wrapping_add(count, 1);
+        }
+    };
+    for item in inout cursor { total = wrapping_add(total, item); }
+    let mut flags = gen { yield true; yield false; };
+    if let Option::Some(true) = flags.next() {} else { return 0; }
+    if let Option::Some(false) = flags.next() {} else { return 0; }
+    if let Option::Some(_) = flags.next() { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    for item in gen -> u64 { yield 0; } { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("inline-generators", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 inline generators"),
+            PROBE_OK
+        );
+
+        let unsupported = [
+            (
+                "inline-generator-capture",
+                "pub fn main(value: u64) -> u64 {
+                    let _cursor = gen -> u64 { yield value; };
+                    0
+                }",
+            ),
+            (
+                "inline-generator-generic-scope",
+                "fn items[T: mod copy]() {
+                    let _cursor = gen -> T {};
+                }
+                pub fn main() -> u64 { 0 }",
+            ),
+        ];
+        for (stem, source) in unsupported {
+            let error = build(stem, &manifest(stem, &[], &[]), source)
+                .expect_err("reject inline generators that depend on enclosing scopes");
+            assert!(
+                error.contains("standalone inline generators require an independent body"),
+                "{error}"
+            );
+        }
+    });
+}
+
+#[test]
+fn stage2_drives_owned_streams_with_inherent_next() {
+    const SOURCE: &str = r#"
+gen fn items[T: mod copy](sink first: T, sink sentinel: T) -> T {
+    yield first;
+    yield first;
+    yield sentinel;
+}
+
+copy struct Cursor { current: u64 }
+impl Cursor {
+    fn next(inout self) -> Option[u64] {
+        if self.current == 0 {
+            Option::None
+        } else {
+            let item = self.current;
+            self.current = 0;
+            Option::Some(item)
+        }
+    }
+}
+
+copy struct Pack { value: u64 }
+impl Pack {
+    fn into_stream(sink self) -> Cursor { Cursor { current: self.value } }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items(19u64, 50u64) {
+        if item == 50 { break; }
+        total = wrapping_add(total, item);
+        continue;
+    }
+    let source = Cursor { current: 1 };
+    for item in source { total = wrapping_add(total, item); }
+    let pack = Pack { value: 2 };
+    for item in pack { total = wrapping_add(total, item); }
+    wrapping_add(total, source.current)
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("owned-stream-loop", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 owned streams"),
+            PROBE_OK
+        );
+        let refutable = "gen fn items() -> u64 { yield 1; }
+            pub fn main() -> u64 { for 0 in items() {} 0 }";
+        let stem = "refutable-stream-binding";
+        let error = build(stem, &manifest(stem, &[], &[]), refutable)
+            .expect_err("reject a refutable stream binding");
+        assert!(error.contains("E0210"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_derives_canonical_generator_stream_conformances() {
+    const SOURCE: &str = r#"
+gen fn pure() -> u64 { yield 10; yield 12; }
+gen fn fallible() -> Result[u64, u64] { yield Result::Ok(5); yield Result::Err(7); }
+gen fn push_pull() -> u64 eff [Emit[u64]] { Emit::emit(5); yield 3; }
+
+fn pull() -> u64 {
+    let mut cursor = pure();
+    let first = match Stream::next(inout cursor) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    let second = match EffStream::next(inout cursor) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    };
+    wrapping_add(first, second)
+}
+
+fn try_pull() -> u64 {
+    let mut cursor = fallible();
+    let first = match TryStream::try_next(inout cursor) {
+        Result::Ok(Option::Some(value)) => value,
+        _ => 0,
+    };
+    let second = match TryStream::try_next(inout cursor) {
+        Result::Err(error) => error,
+        _ => 0,
+    };
+    match TryStream::try_next(inout cursor) {
+        Result::Ok(Option::None) => wrapping_add(first, second),
+        _ => 0,
+    }
+}
+
+fn effectful_pull() -> u64 {
+    let mut cursor = push_pull();
+    handle Emit[u64] state total = 0u64 in {
+        match EffStream::next(inout cursor) {
+            Option::Some(value) => value,
+            Option::None => 0,
+        }
+    } with {
+        return (value, total) => wrapping_add(value, total),
+        emit(item, total, resume) => resume((), wrapping_add(total, item)),
+    }
+}
+
+pub fn main() -> u64 {
+    wrapping_add(pull(), wrapping_add(try_pull(), effectful_pull()))
+}
+"#;
+    const SHADOWED: &str = r#"
+trait Stream[T] { fn read(in self) -> T; }
+
+gen fn items() -> u64 { yield 42; }
+
+pub fn main() -> u64 {
+    let mut cursor = items();
+    match EffStream::next(inout cursor) {
+        Option::Some(value) => value,
+        Option::None => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        for (stem, source) in [
+            ("generator-stream-conformances", SOURCE),
+            ("generator-shadowed-stream", SHADOWED),
+        ] {
+            let component = build_std(stem, &[], source);
+            assert_eq!(
+                run(&component, &Ctx::default()).expect("run the generator conformances"),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+    });
+}
+
+#[test]
+fn stage2_handles_implicit_emit_with_state_and_captures() {
+    const SOURCE: &str = r#"
+fn send(first: u64) -> () eff [Emit[u64]] {
+    Emit::emit(sink first);
+    Emit::emit(12);
+}
+
+pub fn main() -> u64 {
+    let first: u64 = 10;
+    let increment: u64 = 2;
+    let final_adjustment: u64 = 8;
+    handle Emit[u64] state total = 8u64 in {
+        send(first);
+    } with {
+        return (_, total) => wrapping_add(total, final_adjustment),
+        emit(item, total, resume) => resume((), wrapping_add(total, wrapping_add(item, increment))),
+    }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("stateful-emit", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the Stage 2 Emit handler"),
+            PROBE_OK
+        );
+    });
+}
+
 /// The driver of `front_end_parses_under_wasmtime_and_vwasm`: for `BASE/in<i>.ves`,
 /// i = 0, 1, ... until one is missing, writes `@vesper/front`'s parse tables
 /// as little-endian words to `BASE/out<i>.bin`, and returns the file count.

@@ -771,6 +771,18 @@ pub fn tuf_sha256_hex(in data: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     r#out
 }
 
+const HEX_PAIR_STRIDE: u64 = 2;
+
+pub fn tuf_hex_digest(in bytes: Slice[u8], inout dst: Slice[u8]) {
+    let n = bytes.len();
+    for i in 0..n {
+        let b = slice_u8(in bytes, i);
+        let at = wrapping_mul(i, HEX_PAIR_STRIDE);
+        let _ = dst.try_set(at, hex_nibble(b >> HEX_SHIFT));
+        let _ = dst.try_set(wrapping_add(at, 1), hex_nibble(b & HEX_NIBBLE_MASK));
+    }
+}
+
 fn bytes_eq_at(in a: ChunkSeq[u8], a_off: u64, in b: ChunkSeq[u8], b_off: u64, len: u64) -> bool {
     let mut i: u64 = 0;
     loop {
@@ -4237,4 +4249,118 @@ pub fn tuf_check_targets_expiry(in nodes: Slice[u64], max_depth: u64, max_roles:
         i = wrapping_add(i, 1);
     }
     EXPIRY_OK
+}
+
+fn slice_u8(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn slices_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    for i in 0..n {
+        if slice_u8(in a, i) != slice_u8(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn slice_matches_at(in haystack: Slice[u8], at: u64, in needle: Slice[u8]) -> bool {
+    let n = needle.len();
+    for j in 0..n {
+        if slice_u8(in haystack, wrapping_add(at, j)) != slice_u8(in needle, j) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn tuf_normalize_expires(
+    in payload: Slice[u8],
+    in raw: Slice[u8],
+    in normalized: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+) -> bool {
+    if slices_equal(in raw, in normalized) {
+        return false;
+    }
+    let prefix = "\"expires\":\"".as_bytes();
+    let plen = prefix.len();
+    let rlen = raw.len();
+    let needle_len = wrapping_add(wrapping_add(plen, rlen), 1);
+    let total = payload.len();
+    if total < needle_len {
+        return false;
+    }
+    let limit = wrapping_sub(total, needle_len);
+    for i in 0..=limit {
+        if slice_matches_at(in payload, i, in prefix)
+            && slice_matches_at(in payload, wrapping_add(i, plen), in raw)
+            && slice_u8(in payload, wrapping_add(i, wrapping_add(plen, rlen))) == BYTE_QUOTE
+        {
+            r#out.extend(in payload[0..i]);
+            r#out.extend(in prefix);
+            r#out.extend(in normalized);
+            r#out.push(BYTE_QUOTE);
+            r#out.extend(in payload[wrapping_add(i, needle_len)..total]);
+            return true;
+        }
+    }
+    false
+}
+
+const EXP_MILLI: u64 = 1000000;
+const EXP_MICRO: u64 = 1000;
+const EXP_MILLI_DIGITS: u64 = 3;
+const EXP_MICRO_DIGITS: u64 = 6;
+const EXP_NANO_DIGITS: u64 = 9;
+
+pub fn tuf_expires_precision(nanos_abs: u64) -> u64 {
+    if nanos_abs == 0 {
+        0
+    } else if nanos_abs % EXP_MILLI == 0 {
+        EXP_MILLI_DIGITS
+    } else if nanos_abs % EXP_MICRO == 0 {
+        EXP_MICRO_DIGITS
+    } else {
+        EXP_NANO_DIGITS
+    }
+}
+
+const ROOT_CHAIN_OK: u64 = 0;
+const ROOT_CHAIN_INVALID: u64 = 1;
+const ROOT_CHAIN_LIMIT: u64 = 2;
+
+pub fn tuf_check_root_chain_bounds(
+    roots_len: u64,
+    max_root_updates: u64,
+    head_matches_bootstrap: bool,
+    in tail_lens: Slice[u64],
+    max_metadata_file_bytes: u64,
+) -> u64 {
+    if roots_len == 0 || roots_len > max_root_updates || !head_matches_bootstrap {
+        return ROOT_CHAIN_INVALID;
+    }
+    let n = tail_lens.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let len = match tail_lens.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if len > max_metadata_file_bytes {
+            return ROOT_CHAIN_LIMIT;
+        }
+        i = wrapping_add(i, 1);
+    }
+    ROOT_CHAIN_OK
 }

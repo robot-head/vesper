@@ -529,3 +529,141 @@ pub fn scan_store_log_frames(
 ) -> u64 {
     scan_frames_with_limit(in file, 0, gen, base, MAX_LOG_PAYLOAD, in table, inout r#out)
 }
+
+const RESERVE_OK: u64 = 0;
+const RESERVE_OVERFLOW: u64 = 1;
+const RESERVE_LOG_FULL: u64 = 2;
+
+pub fn check_reserve(used: u64, reserved: u64, need: u64, reserve: u64, max_bytes: u64) -> u64 {
+    let s1 = wrapping_add(used, reserved);
+    if s1 < used {
+        return RESERVE_OVERFLOW;
+    }
+    let s2 = wrapping_add(s1, need);
+    if s2 < s1 {
+        return RESERVE_OVERFLOW;
+    }
+    let total = wrapping_add(s2, reserve);
+    if total < s2 {
+        return RESERVE_OVERFLOW;
+    }
+    if total > max_bytes {
+        return RESERVE_LOG_FULL;
+    }
+    RESERVE_OK
+}
+
+const APPEND_OK: u64 = 0;
+const APPEND_LIMIT: u64 = 1;
+const APPEND_LOG_FULL: u64 = 2;
+const APPEND_OVERFLOW: u64 = 3;
+
+pub fn check_append_group(
+    in payload_lens: Slice[u64],
+    region_used: u64,
+    region_bytes: u64,
+    next_lsn: u64
+) -> u64 {
+    let n = payload_lens.len();
+    let mut bytes: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let plen = match payload_lens.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0
+        };
+        if plen > MAX_LOG_PAYLOAD {
+            return APPEND_LIMIT;
+        }
+        let frame_bytes = wrapping_add(FRAME_HEADER, plen);
+        let next_bytes = wrapping_add(bytes, frame_bytes);
+        if next_bytes < bytes {
+            return APPEND_OVERFLOW;
+        }
+        bytes = next_bytes;
+        i = wrapping_add(i, 1);
+    }
+    let total_used = wrapping_add(region_used, bytes);
+    if total_used < region_used || total_used > region_bytes {
+        return APPEND_LOG_FULL;
+    }
+    let last_lsn = wrapping_add(next_lsn, n);
+    if last_lsn < next_lsn {
+        return APPEND_OVERFLOW;
+    }
+    APPEND_OK
+}
+
+pub fn prepare_append(
+    seq: u64,
+    next_lsn: u64,
+    in payload: Slice[u8],
+    in table: Slice[u32],
+    inout hdr: Slice[u8]
+) -> u64 {
+    if payload.len() > MAX_PAYLOAD {
+        return APPEND_LIMIT;
+    }
+    let next = wrapping_add(next_lsn, 1);
+    if next < next_lsn {
+        return APPEND_OVERFLOW;
+    }
+    frame_header(seq, next_lsn, in payload, in table, inout hdr);
+    APPEND_OK
+}
+
+const LOG_HEADER_BYTES_U64: u64 = 128;
+const LOG_HDR_SLOT_LEN_U64: u64 = 64;
+const LOG_HDR_SLOTS_U64: u64 = 2;
+
+pub fn sl_region_offset(region: u64, region_bytes: u64) -> u64 {
+    wrapping_add(LOG_HEADER_BYTES_U64, wrapping_mul(region, region_bytes))
+}
+
+pub fn sl_header_slot_offset(hseq: u64) -> u64 {
+    wrapping_mul(hseq % LOG_HDR_SLOTS_U64, LOG_HDR_SLOT_LEN_U64)
+}
+
+const WAL_HEADER_BYTES_U64: u64 = 64;
+
+pub fn wal_used(end_offset: u64, buf_len: u64) -> u64 {
+    wrapping_add(wrapping_sub(end_offset, WAL_HEADER_BYTES_U64), buf_len)
+}
+
+pub fn wal_release(reserved: u64, bytes: u64) -> u64 {
+    if reserved >= bytes {
+        wrapping_sub(reserved, bytes)
+    } else {
+        0
+    }
+}
+
+pub fn wal_resume_next_lsn(base_lsn: u64, record_count: u64) -> u64 {
+    wrapping_add(base_lsn, record_count)
+}
+
+pub fn sl_region_used(cur_end: u64, buf_len: u64) -> u64 {
+    wrapping_add(cur_end, buf_len)
+}
+
+const WAL_TAG_PAGE_IMAGE_U64: u64 = 1;
+const WAL_TAG_INSERT_U64: u64 = 2;
+const WAL_TAG_COMPENSATION_U64: u64 = 4;
+const WAL_TAG_END_U64: u64 = 6;
+const SL_TAG_PAGE_IMAGE_U64: u64 = 1;
+const SL_TAG_PAGE_DIFF_U64: u64 = 2;
+
+pub fn wal_record_has_txn(tag: u64) -> bool {
+    tag >= WAL_TAG_INSERT_U64 && tag <= WAL_TAG_END_U64
+}
+
+pub fn wal_record_has_page(tag: u64) -> bool {
+    tag >= WAL_TAG_PAGE_IMAGE_U64 && tag <= WAL_TAG_COMPENSATION_U64
+}
+
+pub fn sl_record_has_page(tag: u64) -> bool {
+    tag == SL_TAG_PAGE_IMAGE_U64 || tag == SL_TAG_PAGE_DIFF_U64
+}
