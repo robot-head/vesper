@@ -51,6 +51,7 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[
     ("vsys_argc", true),
     ("vsys_blake3", true),
     ("vsys_wide_result", true),
+    ("vsys_cstr_list", true),
 ];
 /// The target both compilers build for (an explicit triple with no extra
 /// CPU features, so objects do not depend on the machine).

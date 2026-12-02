@@ -70,7 +70,7 @@ use @vesper/cranelift::{
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
-use @vesper/ffi-emit::{foreign_cwstr_copy};
+use @vesper/ffi-emit::{foreign_cstr_list, foreign_cwstr_copy};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
@@ -874,6 +874,7 @@ const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
 // kind.
 const FOREIGN_SOURCE_SPLIT: u64 = 12;
 const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
+const FOREIGN_PARAM_CSTR_LIST: u64 = 7;
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
 const FOREIGN_REFUSAL: u64 = 1;
@@ -2453,6 +2454,7 @@ impl Body {
         let mut pointer = Value { id: invalid() };
         // Each C string argument's `malloc` copy and first NUL offset.
         let mut buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut list_buffers: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut nuls: ChunkSeq[u32] = ChunkSeq::new[u32]();
         // Each scalar lent through a pointer: its local, its address and
         // its C scratch word (`copies` and `restores`).
@@ -2622,13 +2624,16 @@ impl Body {
             };
             let form = w.next();
             let scalar = w.next();
-            if form == FOREIGN_PARAM_SLICE || form == FOREIGN_PARAM_CSTR {
+            if form == FOREIGN_PARAM_SLICE
+                || form == FOREIGN_PARAM_CSTR
+                || form == FOREIGN_PARAM_CSTR_LIST
+            {
                 // `(data + start * stride, len)`, a zeroed word's address
                 // when the sequence has no data.
-                let stride = if form == FOREIGN_PARAM_CSTR {
-                    1
-                } else {
+                let stride = if form == FOREIGN_PARAM_SLICE {
                     scalar
+                } else {
+                    1
                 };
                 let handle = ins_load(inout b, ty_i64(), PLAIN, value, VIEW_HANDLE);
                 let start = ins_load(inout b, ty_i64(), PLAIN, value, VIEW_START);
@@ -2644,6 +2649,12 @@ impl Body {
                     self.cstr(inout b, inout m, view, len, inout buffers, inout nuls);
                     sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                     args.push(at32(in buffers, wrapping_sub(buffers.len(), 1)));
+                } else if form == FOREIGN_PARAM_CSTR_LIST {
+                    let (buffer, array) = foreign_cstr_list(inout b, inout m, view, len);
+                    list_buffers.push(buffer.id);
+                    list_buffers.push(array.id);
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                    args.push(array.id);
                 } else {
                     sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                     sig_param_ext(inout m, sig, ty_i64(), ext_none());
@@ -2860,7 +2871,8 @@ impl Body {
             seal_block(inout b, join);
             value = slot;
         }
-        // Each C string's copy is freed after the call (`foreign_libc`).
+        // Free individual string copies before list data and arrays, as in foreign_perform.
+        buffers.extend(in list_buffers.as_slice());
         for j in 0..buffers.len() {
             let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
             let mut one: ChunkSeq[u32] = ChunkSeq::new[u32]();

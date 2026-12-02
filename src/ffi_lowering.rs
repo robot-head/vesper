@@ -2007,13 +2007,14 @@ pub mod plan_probe {
     /// symbol only with the runtime's word signature (an indirect one's first parameter is the pointer's handle),
     /// its parameters are scalars, `bool`s, handles, slices, C strings
     /// (a call taking one is refused, `Err`, when a string holds a NUL
-    /// byte) or pointers to structs already in their C layout
+    /// byte), packed lists of C strings, or pointers to structs already in their C layout
     /// (`identical_struct`, lent in place) or to scalars (lent
     /// through a word of scratch, [`BODY_PARAM_SCALAR_POINTER`]) and its result is `Unit`, a scalar or a nullable handle (an
     /// `Option` of its struct). Its words are the parameter count, then two
     /// words per parameter, its form ([`BODY_PARAM_SCALAR`],
     /// [`BODY_PARAM_BOOL`], [`BODY_PARAM_HANDLE`], [`BODY_PARAM_SLICE`],
-    /// [`BODY_PARAM_CSTR`] or [`BODY_PARAM_POINTER`]) and its word
+    /// [`BODY_PARAM_CSTR`], [`BODY_PARAM_CSTR_LIST`], [`BODY_PARAM_POINTER`]
+    /// or [`BODY_PARAM_SCALAR_POINTER`]) and its word
     /// (`bits | signed << 8` for a scalar, the element's bytes for a
     /// slice, the struct's bytes for a pointer, 0 for the others), then
     /// the result's two: [`BODY_RESULT_UNIT`] and 0,
@@ -2056,6 +2057,7 @@ pub mod plan_probe {
                     words.extend([BODY_PARAM_SLICE, element.size() as u64])
                 }
                 ParameterType::CStr => words.extend([BODY_PARAM_CSTR, 0]),
+                ParameterType::CStrList => words.extend([BODY_PARAM_CSTR_LIST, 0]),
                 // A struct already in its C layout is lent in place.
                 ParameterType::Pointer {
                     pointee: sys::Pointee::Struct(w),
@@ -2161,6 +2163,7 @@ pub mod plan_probe {
                 BODY_PARAM_SLICE => key.extend([SIGNATURE_WORD, SIGNATURE_WORD]),
                 BODY_PARAM_HANDLE
                 | BODY_PARAM_CSTR
+                | BODY_PARAM_CSTR_LIST
                 | BODY_PARAM_POINTER
                 | BODY_PARAM_SCALAR_POINTER => key.push(SIGNATURE_WORD),
                 _ => return None,
@@ -2188,6 +2191,7 @@ pub mod plan_probe {
     /// A scalar lent through a pointer (`foreign_pointee`): a word of
     /// scratch holding the place's value, copied back after the call.
     pub const BODY_PARAM_SCALAR_POINTER: u64 = 6;
+    pub const BODY_PARAM_CSTR_LIST: u64 = 7;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;

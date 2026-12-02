@@ -4469,6 +4469,25 @@ fn stage2_shipping_fixture_bodies_match_rust() {
 }
 
 #[test]
+fn c_string_list_body_matches_rust() {
+    big_stack(|| {
+        let fixture = check_harness::repo()
+            .join("crates/vesper-port-harness/tests/stage2_executable/vsys_cstr_list");
+        let vsys = std::fs::read_to_string(fixture.join("lists.vsys")).unwrap();
+        let source = std::fs::read_to_string(fixture.join("src/main.ves")).unwrap();
+        EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+        let (diff, _) = foreign_bodies(&vsys, &source, "C string lists");
+        let names = EMITTED_NAMES.with(|names| names.take());
+        assert_eq!(
+            names.iter().filter(|name| *name == "main").count(),
+            diff.worlds,
+            "emitted {names:?}"
+        );
+        assert!(diff.is_clean(), "{}", diff.summary());
+    });
+}
+
+#[test]
 fn vesper_bodies_with_foreign_calls_match() {
     big_stack(|| {
         let (total, emitted) = foreign_bodies(FFI_VSYS, FFI_SOURCE, "ffi");
