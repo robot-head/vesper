@@ -146,9 +146,7 @@ fn plan_of(world: &vesper::check::World, program: &Program, optimize: bool) -> P
         // the compile installed.
         let foreign_target = body_target();
         input.extend(foreign_facts::facts(world, program, foreign_target));
-        if optimize {
-            input.extend(aggregate_facts::facts(world, program));
-        }
+        input.extend(aggregate_facts::body_facts(world, program, optimize));
         let names: Vec<&String> = program.functions.keys().collect();
         let words = vesper().plan.words(&input);
         let mut rest = &words[..];
@@ -4453,10 +4451,6 @@ fn stage2_shipping_fixture_bodies_match_rust() {
                 let diff = compare(fixture, &checked.world, "main", hooks(), optimize, false);
                 let names = EMITTED_NAMES.with(|names| names.take());
                 for function in functions {
-                    // The unoptimized nested-handle body still uses the Rust fallback.
-                    if fixture == "nested_sequence_handles" && !optimize {
-                        continue;
-                    }
                     assert!(
                         names.iter().any(|name| name == function),
                         "{function} declined with optimize={optimize}; emitted {names:?}"
