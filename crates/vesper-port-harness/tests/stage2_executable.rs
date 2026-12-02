@@ -26,6 +26,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("fib", true),
     ("float_remainders", true),
     ("wide_rotations", true),
+    ("checked_wide", true),
     ("truncate_owned", true),
     ("float_views", true),
     ("wide_seq", true),
