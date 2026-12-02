@@ -3,7 +3,8 @@
 // on differences, so any model can be translated to put this variable at zero.
 use self::scalar_view::{ScalarDomain, domain, bounds, take_view};
 use self::boolean_contract::{
-    Parser, Report, signature, unlocated, advance, kind, spells, take, take_word, token_spells
+    Parser, Report, signature, unlocated, advance, kind, spells, take, take_word, token_spells,
+    EXISTENTIAL
 };
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/front::util::{w32};
@@ -18,8 +19,9 @@ use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_INPUT_LIMBS};
 use @vesper/sundance::difference::{Edge, copy_edge};
 use @vesper/sundance::product_difference::{Product, Status, intern};
 use self::sequence_reads::{
-    Endpoint, observe, at_most, less, element_bounds, decide, prove_mixed_reads
+    Endpoint, observe, at_most, less, element_bounds, decide, prove_mixed_reads, pointwise_indices
 };
+use self::pointwise_sequence::{PointwiseLaw, checked_instance};
 use self::linear_integer::{Row, Constraint, Conjunction, copy_row, copy_conjunction, contradiction};
 use self::word_option::{OPTION, SOME, NONE};
 use @vesper-std/verify::{
@@ -1131,6 +1133,74 @@ fn difference_obligation_with_receipts(
     obligation(in p, in products, inout required, in edge, budget)
 }
 
+fn pointwise_obligation(
+    in p: Parser,
+    law: PointwiseLaw,
+    in products: ChunkSeq[Product],
+    inout required: ChunkSeq[Edge],
+    in edge: Edge,
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    if compare(in edge.bound, in zero()) >= 0 {
+        if let Option::Some(indices) = pointwise_indices(
+            in p.observed_reads,
+            p.integer_origin,
+            edge.lhs,
+            edge.rhs,
+            law.left,
+            law.right
+        ) {
+            let zero_index = Endpoint { column: p.integer_origin, offset: zero() };
+            let left_len = Endpoint { column: law.left, offset: zero() };
+            let right_len = Endpoint { column: law.right, offset: zero() };
+            let lower = at_most(in zero_index, in indices.left);
+            let left = less(in indices.left, in left_len);
+            let right = less(in indices.left, in right_len);
+            let forward = at_most(in indices.left, in indices.right);
+            let reverse = at_most(in indices.right, in indices.left);
+            let identical = indices.left.column == indices.right.column
+                && compare(in indices.left.offset, in indices.right.offset) == 0;
+            let same_index = identical
+                || (obligation(in p, in products, inout required, in forward, budget) == VERIFIED
+                    && obligation(in p, in products, inout required, in reverse, budget)
+                        == VERIFIED);
+            if same_index
+                && obligation(in p, in products, inout required, in lower, budget) == VERIFIED
+                && obligation(in p, in products, inout required, in left, budget) == VERIFIED
+                && obligation(in p, in products, inout required, in right, budget) == VERIFIED
+                && checked_instance(budget)
+            {
+                return VERIFIED;
+            }
+        }
+    }
+    let status = difference_obligation_with_receipts(
+        in p,
+        in products,
+        inout required,
+        in edge,
+        in vc,
+        budget,
+        inout receipts
+    );
+    if status != REFUTED {
+        return status;
+    }
+    // Constant-zero sequences satisfy the universal assumption for every
+    // length. A counterexample in that family is therefore genuine.
+    let count = required.len();
+    for i in 0..p.observed_reads.len() {
+        let col = wrapping_add(wrapping_add(p.integer_origin, 1), i);
+        required.push(Edge { lhs: col, rhs: p.integer_origin, bound: zero() });
+        required.push(Edge { lhs: p.integer_origin, rhs: col, bound: zero() });
+    }
+    let witness = obligation(in p, in products, inout required, in edge, budget);
+    required.truncate(count);
+    if witness == REFUTED { REFUTED } else { UNKNOWN }
+}
+
 fn scoped_assertions(
     inout p: Parser,
     in src: Slice[u8],
@@ -1661,6 +1731,8 @@ fn check_body(
     let mut conditions = ChunkSeq::new[Edge]();
     let mut linear_conditions = ChunkSeq::new[Row]();
     let mut linear_active = false;
+    let mut pointwise: Option[PointwiseLaw] = Option::None;
+    let mut premise_reads = false;
     let mut decreases = Measure {
         present: false,
         term: Endpoint { column: p.integer_origin, offset: zero() },
@@ -1683,16 +1755,38 @@ fn check_body(
             }
             break;
         }
+        if !post && take_word(inout p, in src, in self::integer_binders::UNIVERSAL) {
+            if pointwise != Option::None {
+                return (name, invalid);
+            }
+            pointwise = self::pointwise_sequence::parse(inout p, in src);
+            if pointwise == Option::None {
+                return (name, invalid);
+            }
+            continue;
+        }
         let mut edges = ChunkSeq::new[Edge]();
         let mut rows = ChunkSeq::new[Row]();
         let condition_start = conditions.len();
         let linear_condition_start = linear_conditions.len();
-        let quantified = post && take_word(inout p, in src, in self::integer_binders::UNIVERSAL);
+        let universal = post && take_word(inout p, in src, in self::integer_binders::UNIVERSAL);
+        let existential = post && !universal && take_word(inout p, in src, in EXISTENTIAL);
+        let quantified = universal || existential;
         if quantified {
             if p.integer_option_count != 0 || !self::integer_binders::bind(inout p, in src) {
                 return (name, invalid);
             }
-            if take(inout p, k_l_paren()) {
+            if existential {
+                if p.params.len() != wrapping_add(base, 1) {
+                    return (name, invalid);
+                }
+                for sequence in p.sequence_params {
+                    if sequence {
+                        return (name, invalid);
+                    }
+                }
+            }
+            if universal && take(inout p, k_l_paren()) {
                 loop {
                     let mut defined = ChunkSeq::new[Edge]();
                     if !comparison_rows(
@@ -1722,6 +1816,7 @@ fn check_body(
                 advance(inout p);
             }
         }
+        let product_start = products.len();
         loop {
             let mut guards = ChunkSeq::new[Edge]();
             if starts_extensional(in p) {
@@ -1822,10 +1917,9 @@ fn check_body(
                 break;
             }
         }
-        linear_active = linear_active
-            || linear_required.len() != 0
-            || rows.len() != 0
-            || linear_conditions.len() != 0;
+        if !post && p.observed_reads.len() != 0 {
+            premise_reads = true;
+        }
         if post {
             if quantified {
                 if !take(inout p, k_r_paren()) {
@@ -1835,6 +1929,28 @@ fn check_body(
                 p.sequence_params.truncate(base);
                 p.word_elements.truncate(base);
                 p.integer_domains.truncate(base);
+            }
+            if existential {
+                if rows.len() != 0 || products.len() != product_start {
+                    return (name, invalid);
+                }
+                let used = wrapping_add(
+                    wrapping_add(required.len(), linear_required.len()),
+                    goals.len()
+                );
+                if used >= MAX_CONSTRAINTS {
+                    return (name, Report { status: UNKNOWN, start: start, end: p.last_end });
+                }
+                edges = match self::integer_binders::project_exists(
+                    in edges,
+                    base,
+                    p.integer_origin,
+                    wrapping_sub(MAX_CONSTRAINTS, used)
+                ) {
+                    Option::Some(v) => v,
+                    Option::None =>
+                        return (name, Report { status: UNKNOWN, start: start, end: p.last_end }),
+                };
             }
             let condition_end = conditions.len();
             let linear_condition_end = linear_conditions.len();
@@ -1862,6 +1978,10 @@ fn check_body(
                 });
             }
         }
+        linear_active = linear_active
+            || linear_required.len() != 0
+            || rows.len() != 0
+            || linear_conditions.len() != 0;
     }
     if linear_active {
         // Integer assignments to abstract products or sequence observations
@@ -1876,6 +1996,15 @@ fn check_body(
         }
     }
     if !take(inout p, k_l_brace()) {
+        return (name, invalid);
+    }
+    if pointwise != Option::None
+        && (premise_reads
+            || decreases.present
+            || p.integer_option_count != 0
+            || products.len() != 0
+            || kind(in p) != k_r_brace())
+    {
         return (name, invalid);
     }
     let mut scoped = 0u64;
@@ -1978,15 +2107,29 @@ fn check_body(
         }
         let status = match g.claim {
             Constraint::IntegerDifference(edge) => if linear_required.len() == 0 {
-                difference_obligation_with_receipts(
-                    in p,
-                    in products,
-                    inout required,
-                    in edge,
-                    in src[g.start..g.end],
-                    budget,
-                    inout receipts
-                )
+                match pointwise {
+                    Option::Some(law) =>
+                        pointwise_obligation(
+                            in p,
+                            law,
+                            in products,
+                            inout required,
+                            in edge,
+                            in src[g.start..g.end],
+                            budget,
+                            inout receipts
+                        ),
+                    Option::None =>
+                        difference_obligation_with_receipts(
+                            in p,
+                            in products,
+                            inout required,
+                            in edge,
+                            in src[g.start..g.end],
+                            budget,
+                            inout receipts
+                        ),
+                }
             } else {
                 let claim = Option::Some(Constraint::IntegerDifference(copy_edge(in edge)));
                 contradiction(

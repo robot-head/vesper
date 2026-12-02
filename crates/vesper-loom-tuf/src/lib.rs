@@ -593,25 +593,13 @@ pub fn canonical_json(document: &[u8]) -> Result<Vec<u8>, CanonicalJsonError> {
 /// its signatures: the fewest of 0, 3, 6 or 9 fractional digits that keep the
 /// value, always `Z`.
 fn expires_text(ts: jiff::Timestamp) -> String {
-    const MILLI: i32 = 1_000_000;
-    const MICRO: i32 = 1_000;
-    const MILLI_DIGITS: usize = 3;
-    const MICRO_DIGITS: usize = 6;
-    const NANO_DIGITS: usize = 9;
-    let nanos = ts.subsec_nanosecond();
-    let precision = if nanos == 0 {
-        0
-    } else if nanos % MILLI == 0 {
-        MILLI_DIGITS
-    } else if nanos % MICRO == 0 {
-        MICRO_DIGITS
-    } else {
-        NANO_DIGITS
-    };
+    let precision =
+        binding::tuf_expires_precision(u64::from(ts.subsec_nanosecond().unsigned_abs())) as usize;
     format!("{ts:.precision$}")
 }
 
 /// The canonical-JSON text of the `expires` field with `value`.
+#[cfg(test)]
 fn expires_field(value: &str) -> String {
     format!("\"expires\":\"{value}\"")
 }
@@ -622,17 +610,12 @@ fn expires_field(value: &str) -> String {
 /// signature fail to verify, never verify.
 fn normalize_expires(payload: Vec<u8>, raw: &str, ts: jiff::Timestamp) -> Vec<u8> {
     let normalized = expires_text(ts);
-    if normalized == raw {
-        return payload;
+    let mut out = Vec::new();
+    if binding::tuf_normalize_expires(&payload, raw.as_bytes(), normalized.as_bytes(), &mut out) {
+        out
+    } else {
+        payload
     }
-    let field = expires_field(raw).into_bytes();
-    let Some(at) = payload.windows(field.len()).position(|w| w == field) else {
-        return payload;
-    };
-    let mut out = payload[..at].to_vec();
-    out.extend_from_slice(expires_field(&normalized).as_bytes());
-    out.extend_from_slice(&payload[at + field.len()..]);
-    out
 }
 
 /// A decoded `keys` entry of root or delegation metadata.
@@ -2057,7 +2040,10 @@ impl MetadataLengthCheck<'_> {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    const HEX_PAIR_STRIDE: usize = 2;
+    let mut out = vec![0u8; bytes.len() * HEX_PAIR_STRIDE];
+    binding::tuf_hex_digest(bytes, &mut out);
+    String::from_utf8(out).unwrap_or_default()
 }
 fn validate_checkpoint(
     old: &Checkpoint,
@@ -2090,15 +2076,26 @@ fn validate_root_chain(
     bootstrap: &[u8],
     limits: &Limits,
 ) -> Result<(), TufError> {
-    if roots.is_empty() || roots.len() > limits.root_updates || roots[0] != bootstrap {
-        return fail("invalid checkpoint root chain");
+    const ROOT_CHAIN_OK: u64 = 0;
+    const ROOT_CHAIN_INVALID: u64 = 1;
+    let head_matches = roots
+        .first()
+        .is_some_and(|head| head.as_slice() == bootstrap);
+    let tail_lens: Vec<u64> = roots.iter().skip(1).map(|r| r.len() as u64).collect();
+    match binding::tuf_check_root_chain_bounds(
+        roots.len() as u64,
+        limits.root_updates as u64,
+        head_matches,
+        &tail_lens,
+        limits.metadata_file_bytes,
+    ) {
+        ROOT_CHAIN_OK => {}
+        ROOT_CHAIN_INVALID => return fail("invalid checkpoint root chain"),
+        _ => return fail("checkpoint root exceeds limit"),
     }
     bound_json_bytes(bootstrap, limits, "invalid root JSON")?;
     let mut old = verify_trusted_root(bootstrap)?;
     for bytes in &roots[1..] {
-        if bytes.len() as u64 > limits.metadata_file_bytes {
-            return fail("checkpoint root exceeds limit");
-        }
         bound_json_bytes(bytes, limits, "invalid root JSON")?;
         old = verify_root_update(&old, bytes)?;
     }
@@ -2632,6 +2629,312 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "tuf::check_targets_expiry port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn normalize_expires_reference(payload: Vec<u8>, raw: &str, ts: jiff::Timestamp) -> Vec<u8> {
+        let normalized = expires_text(ts);
+        if normalized == raw {
+            return payload;
+        }
+        let field = expires_field(raw).into_bytes();
+        let Some(at) = payload.windows(field.len()).position(|w| w == field) else {
+            return payload;
+        };
+        let mut out = payload[..at].to_vec();
+        out.extend_from_slice(expires_field(&normalized).as_bytes());
+        out.extend_from_slice(&payload[at + field.len()..]);
+        out
+    }
+
+    #[test]
+    fn vesper_normalize_expires_matches_reference() {
+        let ts: jiff::Timestamp = "2030-01-02T03:04:05.123000000Z".parse().unwrap();
+        let cases = [
+            (
+                br#"{"_type":"root","expires":"2030-01-02T03:04:05.123000Z","version":1}"#.to_vec(),
+                "2030-01-02T03:04:05.123000Z",
+            ),
+            (
+                br#"{"_type":"root","expires":"2030-01-02T03:04:05.123Z","version":1}"#.to_vec(),
+                "2030-01-02T03:04:05.123Z",
+            ),
+            (
+                br#"{"_type":"root","version":1}"#.to_vec(),
+                "2030-01-02T03:04:05.123000Z",
+            ),
+            (b"".to_vec(), "2030-01-02T03:04:05.123000Z"),
+        ];
+        for (payload, raw) in cases {
+            assert_eq!(
+                normalize_expires(payload.clone(), raw, ts),
+                normalize_expires_reference(payload, raw, ts),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_normalize_expires() {
+        const ITERS: usize = 2000;
+        const EPOCHS: usize = 15;
+        let ts: jiff::Timestamp = "2030-01-02T03:04:05.123000000Z".parse().unwrap();
+        let raw = "2030-01-02T03:04:05.123000Z";
+        let payload =
+            br#"{"_type":"root","expires":"2030-01-02T03:04:05.123000Z","version":1}"#.to_vec();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(normalize_expires(
+                std::hint::black_box(payload.clone()),
+                raw,
+                ts,
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(normalize_expires_reference(
+                std::hint::black_box(payload.clone()),
+                raw,
+                ts,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::normalize_expires port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn hex_digest_reference(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn vesper_hex_digest_matches_reference() {
+        let cases: [&[u8]; 4] = [
+            b"",
+            b"\x00",
+            b"\x01\x09\x0a\x0f\x10\x9f\xa0\xff",
+            &[0x5a; 32],
+        ];
+        for bytes in cases {
+            assert_eq!(hex_digest(bytes), hex_digest_reference(bytes));
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_hex_digest() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let bytes = [0xab_u8; 32];
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(hex_digest(std::hint::black_box(&bytes)));
+        };
+        let rust = || {
+            std::hint::black_box(hex_digest_reference(std::hint::black_box(&bytes)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::hex_digest port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn expires_text_reference(ts: jiff::Timestamp) -> String {
+        const MILLI: i32 = 1_000_000;
+        const MICRO: i32 = 1_000;
+        const MILLI_DIGITS: usize = 3;
+        const MICRO_DIGITS: usize = 6;
+        const NANO_DIGITS: usize = 9;
+        let nanos = ts.subsec_nanosecond();
+        let precision = if nanos == 0 {
+            0
+        } else if nanos % MILLI == 0 {
+            MILLI_DIGITS
+        } else if nanos % MICRO == 0 {
+            MICRO_DIGITS
+        } else {
+            NANO_DIGITS
+        };
+        format!("{ts:.precision$}")
+    }
+
+    #[test]
+    fn vesper_expires_text_matches_reference() {
+        for s in [
+            "2030-01-02T03:04:05Z",
+            "2030-01-02T03:04:05.123Z",
+            "2030-01-02T03:04:05.123456Z",
+            "2030-01-02T03:04:05.123456789Z",
+            "1969-12-31T23:59:59.500Z",
+        ] {
+            let ts: jiff::Timestamp = s.parse().unwrap();
+            assert_eq!(expires_text(ts), expires_text_reference(ts), "ts={s}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_expires_text() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let ts: jiff::Timestamp = "2030-01-02T03:04:05.123456Z".parse().unwrap();
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(expires_text(std::hint::black_box(ts)));
+        };
+        let rust = || {
+            std::hint::black_box(expires_text_reference(std::hint::black_box(ts)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::expires_text port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn check_root_chain_bounds_reference(
+        roots: &[Vec<u8>],
+        bootstrap: &[u8],
+        limits: &Limits,
+    ) -> Result<(), TufError> {
+        if roots.is_empty() || roots.len() > limits.root_updates || roots[0] != bootstrap {
+            return fail("invalid checkpoint root chain");
+        }
+        for bytes in &roots[1..] {
+            if bytes.len() as u64 > limits.metadata_file_bytes {
+                return fail("checkpoint root exceeds limit");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vesper_root_chain_bounds_matches_reference() {
+        let limits = Limits {
+            root_updates: 3,
+            metadata_file_bytes: 16,
+            ..Limits::default()
+        };
+        let boot = b"boot";
+        let cases: &[Vec<Vec<u8>>] = &[
+            vec![],
+            vec![b"other".to_vec()],
+            vec![boot.to_vec()],
+            vec![boot.to_vec(), b"ok1".to_vec(), b"ok2".to_vec()],
+            vec![boot.to_vec(), b"1".to_vec(), b"2".to_vec(), b"3".to_vec()],
+            vec![boot.to_vec(), vec![b'x'; 17]],
+        ];
+        for roots in cases {
+            let tail_lens: Vec<u64> = roots.iter().skip(1).map(|r| r.len() as u64).collect();
+            let head_matches = roots.first().is_some_and(|h| h.as_slice() == boot);
+            let got: Result<(), &str> = match binding::tuf_check_root_chain_bounds(
+                roots.len() as u64,
+                limits.root_updates as u64,
+                head_matches,
+                &tail_lens,
+                limits.metadata_file_bytes,
+            ) {
+                0 => Ok(()),
+                1 => Err("invalid checkpoint root chain"),
+                _ => Err("checkpoint root exceeds limit"),
+            };
+            let want = check_root_chain_bounds_reference(roots, boot, &limits).map_err(|e| {
+                if e.0.contains("exceeds") {
+                    "checkpoint root exceeds limit"
+                } else {
+                    "invalid checkpoint root chain"
+                }
+            });
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_root_chain_bounds() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let limits = Limits::default();
+        let boot = b"boot";
+        let roots = vec![boot.to_vec(), b"r2".to_vec(), b"r3".to_vec()];
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            let tail_lens: Vec<u64> = roots.iter().skip(1).map(|r| r.len() as u64).collect();
+            let head_matches = roots.first().is_some_and(|h| h.as_slice() == boot);
+            let _ = std::hint::black_box(binding::tuf_check_root_chain_bounds(
+                roots.len() as u64,
+                limits.root_updates as u64,
+                head_matches,
+                &tail_lens,
+                limits.metadata_file_bytes,
+            ));
+        };
+        let rust = || {
+            let _ = std::hint::black_box(check_root_chain_bounds_reference(
+                std::hint::black_box(&roots),
+                boot,
+                &limits,
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "tuf::root_chain_bounds port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

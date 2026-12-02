@@ -1,6 +1,8 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 mod bindings;
 use self::bindings::Bindings;
+pub use crate::ast::free_names;
+pub(crate) use crate::ast::pattern_names;
 use crate::ast::*;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -35,6 +37,7 @@ mod array_rules;
 mod call_facts;
 #[path = "loops/for_sequences.rs"]
 mod for_sequences;
+mod generators;
 #[path = "check/handler_groups.rs"]
 mod handler_groups;
 #[path = "check/layered.rs"]
@@ -301,6 +304,7 @@ impl World {
                 f.result = crate::regions::normalize(&f.result, &labels);
             }
         }
+        generators::remove_undrainable_methods(&mut w);
         handler_groups::expand(&mut w, &mut errors);
         (w, errors)
     }
@@ -1001,7 +1005,7 @@ pub(crate) fn check_core(
 /// One round of [`check_core_with_ir`]: the result, or the module a
 /// desugaring rewrote it into, to check next.
 enum Round {
-    Done((Checked, SourceTable<String>)),
+    Done(Box<(Checked, SourceTable<String>)>),
     Again(Module),
 }
 
@@ -1011,15 +1015,31 @@ enum Round {
 pub(crate) fn check_core_with_ir(
     module: &Module,
     traits: Option<&dyn TraitCalls>,
-    mut retained: Option<&mut Option<crate::ir::Program>>,
+    retained: Option<&mut Option<crate::ir::Program>>,
 ) -> (Checked, SourceTable<String>) {
-    let mut round = check_core_round(module, traits, retained.as_deref_mut());
+    check_core_after_desugaring(std::borrow::Cow::Borrowed(module), traits, retained).0
+}
+
+/// Keep the desugared module for Pact so call evidence created by a rewrite
+/// can be applied to the corresponding generated expressions.
+pub(crate) fn check_core_for_pact(
+    module: Module,
+    traits: &dyn TraitCalls,
+) -> (Checked, SourceTable<String>, Module) {
+    let ((checked, resolved), lowered) =
+        check_core_after_desugaring(std::borrow::Cow::Owned(module), Some(traits), None);
+    (checked, resolved, lowered.into_owned())
+}
+
+fn check_core_after_desugaring<'a>(
+    mut module: std::borrow::Cow<'a, Module>,
+    traits: Option<&dyn TraitCalls>,
+    mut retained: Option<&mut Option<crate::ir::Program>>,
+) -> ((Checked, SourceTable<String>), std::borrow::Cow<'a, Module>) {
     loop {
-        match round {
-            Round::Done(result) => return result,
-            Round::Again(next) => {
-                round = check_core_round(&next, traits, retained.as_deref_mut());
-            }
+        match check_core_round(&module, traits, retained.as_deref_mut()) {
+            Round::Done(result) => return (*result, module),
+            Round::Again(next) => module = std::borrow::Cow::Owned(next),
         }
     }
 }
@@ -1162,11 +1182,10 @@ fn check_core_round(
         .iter()
         .any(|d| matches!(d.code.as_str(), "E0143" | "E0144"))
     {
-        return Round::Done((finish_check(world, diagnostics), resolved));
+        return Round::Done(Box::new((finish_check(world, diagnostics), resolved)));
     }
     if !for_plans.is_empty() {
-        // Check the index loops `for` over a sequence means instead
-        // (`for_sequences`).
+        // Check the lowered loops over sequences and streams (`for_sequences`).
         let after = world
             .functions
             .values()
@@ -1266,7 +1285,7 @@ fn check_core_round(
             }
         }
     }
-    Round::Done((finish_check(world, diagnostics), resolved))
+    Round::Done(Box::new((finish_check(world, diagnostics), resolved)))
 }
 
 fn finish_check(world: World, mut diagnostics: Vec<Diagnostic>) -> Checked {
@@ -1505,6 +1524,8 @@ impl Checker<'_> {
                 .collect();
             let mut names = BTreeSet::new();
             for v in &a.variants {
+                let affine_generator = a.mode == Mode::Affine
+                    && v.fields.iter().any(|f| f.name == GENERATOR_STATE_FIELD);
                 if !names.insert(v.name.clone()) {
                     self.error("E0100", "duplicate variant", a.span.clone());
                 }
@@ -1514,6 +1535,13 @@ impl Checker<'_> {
                         self.error("E0100", "duplicate field", a.span.clone());
                     }
                     self.valid_type(&f.ty, &a.generics, a.span.clone());
+                    if affine_generator && self.mode(&f.ty) == Mode::Linear {
+                        self.error(
+                            "E0321",
+                            "an affine generator cannot suspend with a linear obligation",
+                            a.span.clone(),
+                        );
+                    }
                     if let Some(modality) = f.modality
                         && self.mode(&f.ty) > modality
                     {
@@ -1757,6 +1785,14 @@ impl Checker<'_> {
         self.loans.clear();
         self.reserved_loans.clear();
         self.valid_type(&f.result, &f.generics, f.span.clone());
+        let captures = f
+            .body
+            .as_ref()
+            .filter(|body| {
+                matches!(&body.kind, ExprKind::Struct { fields, .. }
+                if fields.iter().any(|(name, _)| name == GENERATOR_STATE_FIELD))
+            })
+            .map(free_names);
         let mut env = Env::default();
         for p in &f.params {
             if p.ty == Type::Infer {
@@ -1767,6 +1803,18 @@ impl Checker<'_> {
                 );
             }
             self.valid_type(&p.ty, &f.generics, p.span.clone());
+            if p.pass == Pass::In
+                && captures
+                    .as_ref()
+                    .is_some_and(|names| names.contains(&p.name))
+                && self.mode(&p.ty) != Mode::Copy
+            {
+                self.error(
+                    "E0320",
+                    "a generator cannot capture a shared borrow of a non-copy parameter",
+                    p.span.clone(),
+                );
+            }
             for path in &p.projections {
                 if self.world.field(&p.ty, path).is_none() {
                     self.error(
@@ -2843,7 +2891,9 @@ impl Checker<'_> {
                 self.element_view = view.as_ref().map(|(pass, _)| *pass);
                 let t = self.expr(value, env, usage);
                 self.element_view = None;
-                self.coverage(&rows, &t, e.span.clone());
+                if !generators::is_idle_assertion(self.world, &self.current, arms, &t) {
+                    self.coverage(&rows, &t, e.span.clone());
+                }
                 let borrow_base = self.match_borrows.len();
                 match view {
                     // An element view (§13) borrows its sequence for the
@@ -3400,6 +3450,24 @@ impl Checker<'_> {
                 return t;
             }
             if let Some(f) = self.world.functions.get(name) {
+                if name.starts_with(crate::dyn_trait::VTABLE_STUB)
+                    && let Some(receiver) = args.first()
+                {
+                    // Elaboration rewrites the virtual method into a direct
+                    // stub call. Its result still uses the box's trait args.
+                    let receiver = self.receiver_type(&receiver.expr, env);
+                    let mut stub = f.clone();
+                    let trait_args =
+                        crate::pact_frontend::specialize_boxed_stub(&mut stub, &receiver);
+                    let key = (span.start, span.end);
+                    let result = self.apply(&stub, types, args, None, env, span, expected);
+                    if !trait_args.is_empty() {
+                        let mut call_args = self.calls.get(&key).cloned().unwrap_or_default();
+                        call_args.extend(trait_args);
+                        self.calls.insert(key, call_args);
+                    }
+                    return result;
+                }
                 return self.apply(f, types, args, None, env, span, expected);
             }
             // Bitwise intrinsics behind the built-in secret operations
@@ -6265,159 +6333,6 @@ fn infer(expected: &Type, actual: &Type, generics: &[Generic], vars: &mut BTreeM
     }
 }
 
-pub fn free_names(e: &Expr) -> BTreeSet<String> {
-    fn pat(p: &Pattern, out: &mut BTreeSet<String>) {
-        match &p.kind {
-            PatternKind::Bind(n) => {
-                out.insert(n.clone());
-            }
-            PatternKind::Tuple(ps) => {
-                for p in ps {
-                    pat(p, out)
-                }
-            }
-            PatternKind::Constructor { fields, .. } => {
-                for (_, p) in fields {
-                    pat(p, out)
-                }
-            }
-            _ => {}
-        }
-    }
-    fn walk(e: &Expr, out: &mut BTreeSet<String>) {
-        match &e.kind {
-            ExprKind::Name(n) => {
-                out.insert(n.clone());
-            }
-            ExprKind::Tuple(es) => {
-                for e in es {
-                    walk(e, out)
-                }
-            }
-            ExprKind::Struct { fields, .. } => {
-                for (_, e) in fields {
-                    walk(e, out)
-                }
-            }
-            ExprKind::Block { statements, tail } => {
-                let mut local = BTreeSet::new();
-                for s in statements {
-                    match s {
-                        Statement::Let { pat: p, value, .. } => {
-                            let mut used = BTreeSet::new();
-                            walk(value, &mut used);
-                            out.extend(used.difference(&local).cloned());
-                            pat(p, &mut local)
-                        }
-                        Statement::Expr(e) => {
-                            let mut used = BTreeSet::new();
-                            walk(e, &mut used);
-                            out.extend(used.difference(&local).cloned());
-                        }
-                    }
-                }
-                if let Some(e) = tail {
-                    let mut used = BTreeSet::new();
-                    walk(e, &mut used);
-                    out.extend(used.difference(&local).cloned());
-                }
-            }
-            ExprKind::Call { callee, args, .. } => {
-                walk(callee, out);
-                for a in args {
-                    walk(&a.expr, out)
-                }
-            }
-            ExprKind::Field(e, _) | ExprKind::Try(e) | ExprKind::Unary(_, e) => walk(e, out),
-            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {
-                walk(a, out);
-                walk(b, out)
-            }
-            ExprKind::If {
-                condition,
-                then,
-                otherwise,
-            } => {
-                walk(condition, out);
-                walk(then, out);
-                if let Some(e) = otherwise {
-                    walk(e, out)
-                }
-            }
-            ExprKind::Match { value, arms } => {
-                walk(value, out);
-                for (p, e) in arms {
-                    let mut used = BTreeSet::new();
-                    walk(e, &mut used);
-                    let mut bound = BTreeSet::new();
-                    pat(p, &mut bound);
-                    out.extend(used.difference(&bound).cloned());
-                }
-            }
-            ExprKind::Closure { params, body, .. } => {
-                let mut used = BTreeSet::new();
-                walk(body, &mut used);
-                for p in params {
-                    used.remove(&p.name);
-                }
-                out.extend(used);
-            }
-            ExprKind::Handle {
-                state,
-                body,
-                ret,
-                ops,
-                ..
-            } => {
-                if let Some((_, s)) = state {
-                    walk(s, out);
-                }
-                walk(body, out);
-                for c in std::iter::once(ret.as_ref()).chain(ops) {
-                    let mut used = BTreeSet::new();
-                    walk(&c.body, &mut used);
-                    let mut bound = BTreeSet::new();
-                    for p in &c.pats {
-                        pat(p, &mut bound);
-                    }
-                    out.extend(used.difference(&bound).cloned());
-                }
-            }
-            ExprKind::For { pat: p, iter, body } => {
-                walk(iter, out);
-                let mut used = BTreeSet::new();
-                walk(body, &mut used);
-                let mut bound = BTreeSet::new();
-                pat(p, &mut bound);
-                out.extend(used.difference(&bound).cloned());
-            }
-            k @ (ExprKind::Loop(_)
-            | ExprKind::Range { .. }
-            | ExprKind::Break(_)
-            | ExprKind::Continue
-            | ExprKind::Return(_)) => {
-                for c in k.control_children().into_iter().flatten() {
-                    walk(c, out)
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = BTreeSet::new();
-    walk(e, &mut out);
-    out
-}
-
-pub(crate) fn pattern_names(p: &Pattern) -> BTreeSet<String> {
-    match &p.kind {
-        PatternKind::Bind(n) => BTreeSet::from([n.clone()]),
-        PatternKind::Tuple(ps) => ps.iter().flat_map(pattern_names).collect(),
-        PatternKind::Constructor { fields, .. } => {
-            fields.iter().flat_map(|(_, p)| pattern_names(p)).collect()
-        }
-        _ => BTreeSet::new(),
-    }
-}
 // Constructor-specialization coverage matrix, including nested enum payloads.
 fn is_uninhabited(world: &World, ty: &Type, seen: &mut BTreeSet<String>) -> bool {
     match ty {

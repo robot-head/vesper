@@ -55,6 +55,26 @@ impl std::error::Error for ElfError {}
 
 /// Section name for a program type (libbpf `SEC()` convention).
 pub fn section_name(t: ProgramType) -> &'static str {
+    #[cfg(vesper_port)]
+    {
+        const SECTION_NAMES: [&str; 4] = ["xdp", "classifier", "tracepoint", "kprobe"];
+        let tag = match t {
+            ProgramType::Xdp => SEC_XDP,
+            ProgramType::SchedCls => SEC_SCHED_CLS,
+            ProgramType::Tracepoint => SEC_TRACEPOINT,
+            ProgramType::Kprobe => SEC_KPROBE,
+        };
+        let idx = crate::port_binding::elf_section_name_index(tag) as usize;
+        SECTION_NAMES[idx]
+    }
+    #[cfg(not(vesper_port))]
+    {
+        section_name_reference(t)
+    }
+}
+
+#[doc(hidden)]
+pub fn section_name_reference(t: ProgramType) -> &'static str {
     match t {
         ProgramType::Xdp => "xdp",
         ProgramType::SchedCls => "classifier",
@@ -164,7 +184,52 @@ const BTF_INT_SIGNED: u32 = 1;
 const VAR_GLOBAL_ALLOCATED: u32 = 1;
 
 /// Fields of one BTF-defined map, in emission order.
-fn map_fields(m: &MapDef) -> Vec<(&'static str, u32)> {
+#[doc(hidden)]
+pub fn map_fields(m: &MapDef) -> Vec<(&'static str, u32)> {
+    #[cfg(vesper_port)]
+    {
+        const MAX_MAP_FIELDS: usize = 5;
+        const FIELD_PAIR_STRIDE: usize = 2;
+        const FIELD_TYPE: u64 = 0;
+        const FIELD_KEY_SIZE: u64 = 1;
+        const FIELD_VALUE_SIZE: u64 = 2;
+        const FIELD_MAX_ENTRIES: u64 = 3;
+        const FIELD_MAP_FLAGS: u64 = 4;
+        let mut buf = [0u64; MAX_MAP_FIELDS * FIELD_PAIR_STRIDE];
+        let n = crate::port_binding::elf_map_fields(
+            u64::from(m.kind.kernel_type()),
+            m.kind == MapKind::RingBuf,
+            u64::from(m.key_size),
+            u64::from(m.value_size),
+            u64::from(m.max_entries),
+            u64::from(m.flags),
+            &mut buf,
+        ) as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = i * FIELD_PAIR_STRIDE;
+            let name = match buf[base] {
+                FIELD_TYPE => "type",
+                FIELD_KEY_SIZE => "key_size",
+                FIELD_VALUE_SIZE => "value_size",
+                FIELD_MAX_ENTRIES => "max_entries",
+                FIELD_MAP_FLAGS => "map_flags",
+                _ => unreachable!("unknown map field tag"),
+            };
+            out.push((name, buf[base + 1] as u32));
+        }
+        out
+    }
+    #[cfg(not(vesper_port))]
+    {
+        map_fields_reference(m)
+    }
+}
+
+/// Rust reference `map_fields`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+#[doc(hidden)]
+pub fn map_fields_reference(m: &MapDef) -> Vec<(&'static str, u32)> {
     let mut f = vec![("type", m.kind.kernel_type())];
     if m.kind != MapKind::RingBuf {
         f.push(("key_size", m.key_size));

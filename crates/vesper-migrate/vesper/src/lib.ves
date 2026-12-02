@@ -3622,3 +3622,883 @@ pub fn migrate_rust_mod_action(
     }
     5
 }
+
+// Rust local path type resolution:
+// 0: external unsupported, 1: refused, 2: alias, 3: generic struct/enum,
+// 4: RTy::Named, 5: unknown local type
+pub fn migrate_rust_local_path_action(
+    is_local_path: bool,
+    is_refused: bool,
+    is_alias: bool,
+    is_known_item: bool,
+    has_args: bool,
+) -> u8 {
+    if !is_local_path {
+        return 0;
+    }
+    if is_refused {
+        return 1;
+    }
+    if is_alias {
+        return 2;
+    }
+    if is_known_item {
+        return if has_args { 3 } else { 4 };
+    }
+    5
+}
+
+// Round-trip parameter matching for synthesized `.vsys` verification:
+// kind: 0=Value, 1=Slice, 2=Pointer
+pub fn migrate_synth_roundtrip_param_match(
+    parsed_kind: u8,
+    sig_kind: u8,
+    value_eq: bool,
+    access_eq: bool,
+    nullable_eq: bool,
+    pointee_eq: bool,
+) -> bool {
+    if parsed_kind != sig_kind {
+        return false;
+    }
+    if parsed_kind == 0 {
+        return value_eq;
+    }
+    if parsed_kind == 1 || parsed_kind == 2 {
+        return access_eq && nullable_eq && pointee_eq;
+    }
+    false
+}
+
+// Rust function return-type gate:
+// 0: OK, 1: RawPointerWithoutAnnotation, 2: ReturnedBorrow
+pub fn migrate_rust_return_check(is_raw_ptr: bool, contains_borrow: bool) -> u8 {
+    if is_raw_ptr {
+        return 1;
+    }
+    if contains_borrow {
+        return 2;
+    }
+    0
+}
+
+// C struct/union kind classification:
+// 0: struct definition, 1: union definition (count + refuse),
+// 2: union forward ref (refuse), 3: struct forward ref
+pub fn migrate_c_struct_kind_action(is_union: bool, has_decls: bool) -> u8 {
+    if is_union {
+        return if has_decls { 1 } else { 2 };
+    }
+    if has_decls {
+        return 0;
+    }
+    3
+}
+
+// Rust path generic-arity, borrow-arg, and Self gate:
+// 0: OK, 1: BorrowingType (holds a borrow), 2: UnsupportedType (generic scalar),
+// 3: UnsupportedType (Self outside impl), 4: fallthrough to local/external path
+pub fn migrate_rust_path_arity_check(
+    path_tag: u8,
+    arg_count: u64,
+    args_contain_borrow: bool,
+    has_self_ty: bool,
+) -> u8 {
+    if args_contain_borrow {
+        return 1;
+    }
+    if path_tag >= 1 && path_tag <= 9 && arg_count != 0 {
+        return 2;
+    }
+    if path_tag == 15 && arg_count != 0 {
+        return 4;
+    }
+    if path_tag == 16 && arg_count != 1 {
+        return 4;
+    }
+    if path_tag == 17 && arg_count != 2 {
+        return 4;
+    }
+    if path_tag == 18 && !has_self_ty {
+        return 3;
+    }
+    0
+}
+
+// Rust struct field refusal check:
+// 0: OK, 1: rty error, 2: BorrowingType (stores reference or raw pointer)
+pub fn migrate_rust_struct_field_check(rty_ok: bool, contains_borrow: bool) -> u8 {
+    if !rty_ok {
+        return 1;
+    }
+    if contains_borrow {
+        return 2;
+    }
+    0
+}
+
+// Rust generic argument classification:
+// arg_kind: 0=Type, 1=Lifetime, 2=other
+// Returns: 0=OK (Type), 1=BorrowingType (Lifetime), 2=Generic (other)
+pub fn migrate_rust_generic_arg_kind(arg_kind: u8) -> u8 {
+    if arg_kind == 0 {
+        return 0;
+    }
+    if arg_kind == 1 {
+        return 1;
+    }
+    2
+}
+
+// Parse a Rust array length base-10 integer literal into out[0].
+// Returns true on success, false if not a valid u64 integer literal.
+pub fn migrate_rust_parse_array_len(
+    is_lit_int: bool,
+    in digits: Slice[u8],
+    inout out_val: Slice[u64],
+) -> bool {
+    if !is_lit_int || digits.len() == 0 || out_val.len() == 0 {
+        return false;
+    }
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    let max_div_10: u64 = 1844674407370955161;
+    let max_u64: u64 = wrapping_sub(0, 1);
+    while i < digits.len() {
+        let b = match digits.try_get(i) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        if b < 48 || b > 57 {
+            return false;
+        }
+        let d = wrapping_sub(widen_u64(b), 48);
+        if acc > max_div_10 {
+            return false;
+        }
+        let mul = wrapping_mul(acc, 10);
+        if mul > wrapping_sub(max_u64, d) {
+            return false;
+        }
+        acc = wrapping_add(mul, d);
+        i = wrapping_add(i, 1);
+    }
+    let _ = out_val.try_set(0, acc);
+    true
+}
+
+// C function attribute `nonnull` state transition:
+// current_kind: 0=None, 1=All, 2=Indices
+// Returns: 0=set All, 1=keep All, 2=parse Indices
+pub fn migrate_c_nonnull_attr_step(current_kind: u8, empty_args: bool) -> u8 {
+    if empty_args {
+        return 0;
+    }
+    if current_kind == 1 {
+        return 1;
+    }
+    2
+}
+
+// C integer constant suffix & base validation:
+// base_kind: 0=Decimal, 1=Octal, 2=Hexadecimal, 3=Binary
+// Returns 0 if suffix invalid, else radix (10, 8, 16, 2)
+pub fn migrate_c_eval_int_radix(
+    is_unsigned: bool,
+    size_is_int: bool,
+    is_imaginary: bool,
+    base_kind: u8,
+) -> u8 {
+    if is_unsigned || !size_is_int || is_imaginary {
+        return 0;
+    }
+    if base_kind == 0 {
+        return 10;
+    }
+    if base_kind == 1 {
+        return 8;
+    }
+    if base_kind == 2 {
+        return 16;
+    }
+    if base_kind == 3 {
+        return 2;
+    }
+    0
+}
+
+// C constant identifier i32-range check (val is two's-complement i64):
+pub fn migrate_c_eval_ident_in_i32(found: bool, fits_i64: bool, val: u64) -> bool {
+    if !found || !fits_i64 {
+        return false;
+    }
+    wrapping_add(val, 2147483648) <= 4294967295
+}
+
+// C function parameter `(void)` and array-decay classification:
+// 0: normal parameter, 1: `(void)` empty list (break), 2: array decays to pointer
+pub fn migrate_c_param_action(
+    param_count: u64,
+    has_name: bool,
+    is_void: bool,
+    is_array: bool,
+) -> u8 {
+    if param_count == 1 && !has_name && is_void {
+        return 1;
+    }
+    if is_array {
+        return 2;
+    }
+    0
+}
+
+// Whether an anonymous struct/enum typedef should inherit the typedef's name:
+pub fn migrate_c_typedef_hint_ok(
+    is_typedef: bool,
+    decl_count: u64,
+    first_derived_empty: bool,
+    first_is_ident: bool,
+) -> bool {
+    is_typedef && decl_count == 1 && first_derived_empty && first_is_ident
+}
+
+// Apply declaration-specifier `_Nonnull`/`_Nullable` onto a pointer typedef:
+// 0=Unspecified, 1=Nonnull, 2=Nullable
+pub fn migrate_c_apply_spec_null(is_ptr: bool, spec_null: u8, ptr_null: u8) -> u8 {
+    if is_ptr && spec_null != 0 {
+        return spec_null;
+    }
+    ptr_null
+}
+
+// Rust annotated raw pointer pointee classification:
+// 0: Scalar, 1: Struct, 2: OpaquePointer (unsupported pointee)
+pub fn migrate_rust_raw_pointee_kind(is_scalar: bool, is_known_struct: bool) -> u8 {
+    if is_scalar {
+        return 0;
+    }
+    if is_known_struct {
+        return 1;
+    }
+    2
+}
+
+// C struct field declarator & bitfield check:
+// 0: normal field, 1: anonymous member (skip), 2: bit-field refusal
+pub fn migrate_c_struct_field_check(has_declarator: bool, has_bit_width: bool) -> u8 {
+    if !has_declarator {
+        return 1;
+    }
+    if has_bit_width {
+        return 2;
+    }
+    0
+}
+
+// `.vsys` synthesis validation checks:
+// kind 0: at least one C-ABI function exists (flag_a = any_c_abi)
+// kind 1: round-trip function signature matches (flag_a = same_params, flag_b = result_matches)
+pub fn migrate_synth_sys_spec_check(kind: u8, flag_a: bool, flag_b: bool) -> bool {
+    if kind == 0 {
+        return flag_a;
+    }
+    if kind == 1 {
+        return flag_a && flag_b;
+    }
+    false
+}
+
+// Rust `.vsys` value classification:
+// ty_kind: 0=Unit, 1=Scalar, 2=Bool, 3=Prim, 4=Named, 5=other
+// enum_carrier_state: 0=None, 1=Some(Ok), 2=Some(Err)
+// returns: 0=Unit, 1=Scalar, 2=Bool, 3=Prim err, 4=Enum, 5=Enum err, 6=Aggregate err, 7=NotCAbi err
+pub fn migrate_rust_sys_value_action(ty_kind: u8, enum_carrier_state: u8) -> u8 {
+    if ty_kind <= 3 {
+        return ty_kind;
+    }
+    if ty_kind == 4 {
+        if enum_carrier_state == 1 {
+            return 4;
+        }
+        if enum_carrier_state == 2 {
+            return 5;
+        }
+        return 6;
+    }
+    7
+}
+
+// Rust refused item kind classification:
+// 0: "enum", 1: "struct", 2: "type"
+pub fn migrate_rust_refused_item_kind(is_enum: bool, is_struct: bool) -> u8 {
+    if is_enum {
+        return 0;
+    }
+    if is_struct {
+        return 1;
+    }
+    2
+}
+
+// Rust inherent impl target check: true if there are public methods and target is a known struct or enum.
+pub fn migrate_rust_impl_target_ok(has_methods: bool, is_struct: bool, is_enum: bool) -> bool {
+    has_methods && (is_struct || is_enum)
+}
+
+// Rust `RTy` predicate checks:
+// ty_kind: 0=Ref|Raw, 1=Slice|Array, 2=Std|Tuple, 3=Scalar|Bool|Unit|Prim, 4=other(Named|Str)
+pub fn migrate_rust_rty_contains_borrow(ty_kind: u8, child_has_borrow: bool) -> bool {
+    if ty_kind == 0 {
+        return true;
+    }
+    if ty_kind == 1 || ty_kind == 2 {
+        return child_has_borrow;
+    }
+    false
+}
+
+pub fn migrate_rust_rty_is_copy_value(ty_kind: u8) -> bool {
+    ty_kind == 3
+}
+
+// Canonical SysParam slice variant: true for non-null scalar slice (`SysParam::Slice`).
+pub fn migrate_sys_param_use_scalar_slice(is_scalar: bool, nullable: bool) -> bool {
+    is_scalar && !nullable
+}
+
+// Differential shadow report agreement check: true when neither divergence nor isolation failure occurred.
+pub fn migrate_shadow_report_agreed(has_divergence: bool, has_isolation_failure: bool) -> bool {
+    !has_divergence && !has_isolation_failure
+}
+
+// C enum carrier refusal reason:
+// 0: UnsupportedType (bad enumerator expression), 1: ImplementationDefinedCarrier
+pub fn migrate_c_enum_carrier_reason(has_bad_enumerator: bool) -> u8 {
+    if has_bad_enumerator {
+        return 0;
+    }
+    1
+}
+
+// C constant-expression unary operator classification:
+// 1: Minus, 2: Plus, 0: unsupported
+pub fn migrate_c_eval_unary_op(is_minus: bool, is_plus: bool) -> u8 {
+    if is_minus {
+        return 1;
+    }
+    if is_plus {
+        return 2;
+    }
+    0
+}
+
+// Rust enum variant discriminant action:
+// 0: implicit next, 1: explicit parsed value, 2: invalid non-integer discriminant
+pub fn migrate_rust_enum_discr_action(has_explicit: bool, parsed_ok: bool) -> u8 {
+    if !has_explicit {
+        return 0;
+    }
+    if parsed_ok {
+        return 1;
+    }
+    2
+}
+
+// Vesper parameter mode keyword classification:
+// mode: 0=Value, 1=In, 2=Inout, 3=Sink -> keyword id (0=None, 1="in", 2="inout", 3="sink")
+pub fn migrate_mode_keyword_id(mode: u8) -> u8 {
+    if mode >= 1 && mode <= 3 {
+        return mode;
+    }
+    0
+}
+
+// SysParam slice_parts classification:
+// param_kind: 0=Value, 1=Slice, 2=Pointer, 3=ElementSlice -> 0=not slice, 1=Slice, 2=ElementSlice
+pub fn migrate_sys_param_slice_kind(param_kind: u8) -> u8 {
+    if param_kind == 1 {
+        return 1;
+    }
+    if param_kind == 3 {
+        return 2;
+    }
+    0
+}
+
+// Rust `.vsys` signature assembly check: true when no sys error occurred and result lifted cleanly.
+pub fn migrate_rust_sys_result_ok(has_err: bool, has_result: bool) -> bool {
+    !has_err && has_result
+}
+
+// Rust conditional attribute identifier check: true for `cfg` or `cfg_attr`.
+pub fn migrate_rust_is_cfg_attr(in ident: Slice[u8]) -> bool {
+    let n = ident.len();
+    slice_eq_str(in ident, 0, n, in "cfg") || slice_eq_str(in ident, 0, n, in "cfg_attr")
+}
+
+// Rust `#[no_mangle]` / `#[unsafe(no_mangle)]` attribute check.
+pub fn migrate_rust_is_no_mangle_attr(
+    in path_ident: Slice[u8],
+    in inner_tokens: Slice[u8],
+    has_inner_list: bool,
+) -> bool {
+    let pn = path_ident.len();
+    if slice_eq_str(in path_ident, 0, pn, in "no_mangle") {
+        return true;
+    }
+    if slice_eq_str(in path_ident, 0, pn, in "unsafe") && has_inner_list {
+        let tn = inner_tokens.len();
+        return slice_eq_str(in inner_tokens, 0, tn, in "no_mangle");
+    }
+    false
+}
+
+// Rust copy-enum check: true when type is a named enum with a valid unsigned carrier.
+pub fn migrate_rust_is_copy_enum(is_named: bool, has_ok_carrier: bool) -> bool {
+    is_named && has_ok_carrier
+}
+
+// Rust raw-pointer annotation target check: true when parameter name matches and is a raw pointer.
+pub fn migrate_rust_note_targets_raw_ptr(name_matches: bool, is_raw_ptr: bool) -> bool {
+    name_matches && is_raw_ptr
+}
+
+// Clamp 0-based or 1-based line numbers to >= 1 for diagnostics.
+pub fn migrate_clamp_line_1based(line: u64) -> u64 {
+    if line == 0 {
+        return 1;
+    }
+    line
+}
+
+// Rust parameter naming check: true when non-receiver parameter should use the safe-renamed identifier.
+pub fn migrate_rust_param_use_safe_name(is_receiver: bool) -> bool {
+    !is_receiver
+}
+
+// Saturating u64 addition for crate byte budget accumulation.
+pub fn migrate_saturating_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = wrapping_sub(0, 1);
+    if a > wrapping_sub(max_u64, b) {
+        return max_u64;
+    }
+    wrapping_add(a, b)
+}
+
+// C external declaration routing:
+// 0: skip (StaticAssert), 1: Declaration, 2: FunctionDefinition
+pub fn migrate_c_ext_decl_kind(is_decl: bool, is_fn_def: bool) -> u8 {
+    if is_decl {
+        return 1;
+    }
+    if is_fn_def {
+        return 2;
+    }
+    0
+}
+
+// C declaration specifier routing:
+// 1: StorageClass, 2: TypeSpecifier, 3: Const TypeQualifier, 0: other
+pub fn migrate_c_decl_spec_kind(is_storage: bool, is_type_spec: bool, is_const_qual: bool) -> u8 {
+    if is_storage {
+        return 1;
+    }
+    if is_type_spec {
+        return 2;
+    }
+    if is_const_qual {
+        return 3;
+    }
+    0
+}
+
+// C struct-field specifier/qualifier routing:
+// 1: TypeSpecifier, 2: Const TypeQualifier, 0: other
+pub fn migrate_c_spec_qual_kind(is_type_spec: bool, is_const_qual: bool) -> u8 {
+    if is_type_spec {
+        return 1;
+    }
+    if is_const_qual {
+        return 2;
+    }
+    0
+}
+
+// C function-parameter specifier routing:
+// qual_kind: 0=other, 1=Const, 2=Nonnull, 3=Nullable
+// returns: 1=TypeSpecifier, 2=Const, 3=Nonnull, 4=Nullable, 0=other
+pub fn migrate_c_param_spec_kind(is_type_spec: bool, qual_kind: u8) -> u8 {
+    if is_type_spec {
+        return 1;
+    }
+    if qual_kind == 1 {
+        return 2;
+    }
+    if qual_kind == 2 {
+        return 3;
+    }
+    if qual_kind == 3 {
+        return 4;
+    }
+    0
+}
+
+// Struct wire-layout assembly check: true when no layout refusal occurred.
+pub fn migrate_wire_layout_ok(has_err: bool) -> bool {
+    !has_err
+}
+
+// C `nonnull(...)` attribute argument check: true when evaluated to a 1-based parameter index (>= 1).
+pub fn migrate_c_nonnull_arg_valid(eval_ok: bool, val: i64) -> bool {
+    eval_ok && val >= 1
+}
+
+// C struct/enum tag name source selection:
+// 0: explicit tag, 1: typedef name hint, 2: synthesize anonymous name
+pub fn migrate_c_tag_name_source(has_tag: bool, has_hint: bool) -> u8 {
+    if has_tag {
+        return 0;
+    }
+    if has_hint {
+        return 1;
+    }
+    2
+}
+
+// C enum body presence check: true when the enum specifier declares enumerators.
+pub fn migrate_c_enum_has_body(enumerator_count: u64) -> bool {
+    enumerator_count > 0
+}
+
+// C array declarator size classification:
+// size_variant: 0=Unknown, 1=Expression, 2=VariableUnknown
+// returns array_size_kind: 0=Unknown, 1=constant, 2=non-constant expr, 3=VariableUnknown
+pub fn migrate_c_array_size_kind(size_variant: u8, eval_ok: bool) -> u8 {
+    if size_variant == 0 {
+        return 0;
+    }
+    if size_variant == 1 {
+        if eval_ok {
+            return 1;
+        }
+        return 2;
+    }
+    3
+}
+
+// C declarator kind classification:
+// 0: Identifier, 1: Abstract, 2: parenthesized Declarator
+pub fn migrate_c_declarator_kind(is_ident: bool, is_abstract: bool) -> u8 {
+    if is_ident {
+        return 0;
+    }
+    if is_abstract {
+        return 1;
+    }
+    2
+}
+
+// C derived declarator part classification:
+// 0: Pointer, 1: Array, 2: Function|KRFunction|Block
+pub fn migrate_c_derived_decl_kind(is_ptr: bool, is_array: bool) -> u8 {
+    if is_ptr {
+        return 0;
+    }
+    if is_array {
+        return 1;
+    }
+    2
+}
+
+// C enum enumerator value action:
+// 0: implicit next, 1: explicit evaluated value, 2: invalid constant expression
+pub fn migrate_c_enum_discr_action(has_expr: bool, eval_ok: bool) -> u8 {
+    if !has_expr {
+        return 0;
+    }
+    if eval_ok {
+        return 1;
+    }
+    2
+}
+
+// Next implicit C enumerator value (`v + 1`, saturating at `i64::MAX`).
+pub fn migrate_c_enum_next_value(v: i64) -> i64 {
+    let max_i64: i64 = 9223372036854775807;
+    if v == max_i64 {
+        return v;
+    }
+    wrapping_add(v, 1)
+}
+
+// Next implicit Rust enumerator value (`v + 1`, saturating at `i64::MAX`).
+pub fn migrate_rust_enum_next_value(v: i64) -> i64 {
+    let max_i64: i64 = 9223372036854775807;
+    if v == max_i64 {
+        return v;
+    }
+    wrapping_add(v, 1)
+}
+
+// Borrow mode / access id from mutability: 1 = in, 2 = inout.
+pub fn migrate_borrow_mode_id(is_mutable: bool) -> u8 {
+    if is_mutable {
+        return 2;
+    }
+    1
+}
+
+// C typedef lookup source:
+// 0: builtin, 1: declared typedef, 2: unknown typedef
+pub fn migrate_c_typedef_source(is_builtin: bool, is_typedef: bool) -> u8 {
+    if is_builtin {
+        return 0;
+    }
+    if is_typedef {
+        return 1;
+    }
+    2
+}
+
+// True when any pointer qualifier tag is `const` (tag == 1).
+pub fn migrate_c_has_const_qual(in tags: Slice[u8]) -> bool {
+    let n = tags.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let t = match tags.try_get(i) {
+            Some(v) => v,
+            None => break
+        };
+        if t == 1 {
+            return true;
+        }
+        i = wrapping_add(i, 1);
+    }
+    false
+}
+
+// True when a Rust `extern` ABI is C (`extern` or `extern "C"`).
+pub fn migrate_rust_is_c_abi(has_abi: bool, has_name: bool, in name: Slice[u8]) -> bool {
+    if !has_abi {
+        return false;
+    }
+    if !has_name {
+        return true;
+    }
+    if name.len() != 1 {
+        return false;
+    }
+    match name.try_get(0) {
+        Some(b) => b == 67,
+        None => false
+    }
+}
+
+// True when a lifetime is `'static` or in the function's bounded lifetimes set.
+pub fn migrate_rust_lifetime_may_retain(in name: Slice[u8], in_bounded: bool) -> bool {
+    if in_bounded {
+        return true;
+    }
+    if name.len() != 6 {
+        return false;
+    }
+    let b0 = match name.try_get(0) {
+        Some(v) => v,
+        None => return false
+    };
+    let b1 = match name.try_get(1) {
+        Some(v) => v,
+        None => return false
+    };
+    let b2 = match name.try_get(2) {
+        Some(v) => v,
+        None => return false
+    };
+    let b3 = match name.try_get(3) {
+        Some(v) => v,
+        None => return false
+    };
+    let b4 = match name.try_get(4) {
+        Some(v) => v,
+        None => return false
+    };
+    let b5 = match name.try_get(5) {
+        Some(v) => v,
+        None => return false
+    };
+    b0 == 115 && b1 == 116 && b2 == 97 && b3 == 116 && b4 == 105 && b5 == 99
+}
+
+// True when a Rust path has a single segment or begins with `crate`, `self`, or `super`.
+pub fn migrate_rust_is_local_path(seg_count: u64, in first_seg: Slice[u8]) -> bool {
+    if seg_count == 1 {
+        return true;
+    }
+    let n = first_seg.len();
+    if n == 4 {
+        let b0 = match first_seg.try_get(0) {
+            Some(v) => v,
+            None => return false
+        };
+        let b1 = match first_seg.try_get(1) {
+            Some(v) => v,
+            None => return false
+        };
+        let b2 = match first_seg.try_get(2) {
+            Some(v) => v,
+            None => return false
+        };
+        let b3 = match first_seg.try_get(3) {
+            Some(v) => v,
+            None => return false
+        };
+        return b0 == 115 && b1 == 101 && b2 == 108 && b3 == 102;
+    }
+    if n == 5 {
+        let b0 = match first_seg.try_get(0) {
+            Some(v) => v,
+            None => return false
+        };
+        let b1 = match first_seg.try_get(1) {
+            Some(v) => v,
+            None => return false
+        };
+        let b2 = match first_seg.try_get(2) {
+            Some(v) => v,
+            None => return false
+        };
+        let b3 = match first_seg.try_get(3) {
+            Some(v) => v,
+            None => return false
+        };
+        let b4 = match first_seg.try_get(4) {
+            Some(v) => v,
+            None => return false
+        };
+        let is_crate = b0 == 99 && b1 == 114 && b2 == 97 && b3 == 116 && b4 == 101;
+        let is_super = b0 == 115 && b1 == 117 && b2 == 112 && b3 == 101 && b4 == 114;
+        return is_crate || is_super;
+    }
+    false
+}
+
+// Decode the last child-to-parent progress message (`value * 4 + tag`) and exit status.
+// out_vals[0] = cases_run, out_vals[1] = case (for Diverged or Started-case IsolationFailure).
+// Returns: 0 = Done, 1 = Diverged, 2 = IsolationFailure(None), 3 = IsolationFailure(Some).
+pub fn migrate_shadow_decode_isolated_outcome(
+    has_last: bool,
+    last_msg: u64,
+    exit_returned: bool,
+    inout out_vals: Slice[u64],
+) -> u8 {
+    if !has_last {
+        let _ = out_vals.try_set(0, 0);
+        let _ = out_vals.try_set(1, 0);
+        return 2;
+    }
+    let val = last_msg >> 2;
+    let tag = last_msg & 3;
+    if exit_returned && tag == 2 {
+        let _ = out_vals.try_set(0, val);
+        let _ = out_vals.try_set(1, 0);
+        return 0;
+    }
+    if exit_returned && tag == 1 {
+        let _ = out_vals.try_set(0, wrapping_add(val, 1));
+        let _ = out_vals.try_set(1, val);
+        return 1;
+    }
+    if tag == 0 {
+        let _ = out_vals.try_set(0, wrapping_add(val, 1));
+        let _ = out_vals.try_set(1, val);
+        return 3;
+    }
+    let _ = out_vals.try_set(0, 0);
+    let _ = out_vals.try_set(1, 0);
+    2
+}
+
+// Encode a child-to-parent progress message (`(val << 2) | (tag & 3)`).
+pub fn migrate_shadow_encode_progress(val: u64, tag: u8) -> u64 {
+    let t: u64 = if tag == 1 {
+        1
+    } else if tag == 2 {
+        2
+    } else {
+        0
+    };
+    (val << 2) | t
+}
+
+// Initial chunk size for `shrink_bytes`: `max(1, ceil(len / 2))`.
+pub fn migrate_shadow_shrink_init_chunk(len: u64) -> u64 {
+    let half = wrapping_add(len >> 1, len & 1);
+    if half < 1 {
+        return 1;
+    }
+    half
+}
+
+// Halve chunk size for `shrink_bytes`: `chunk / 2`.
+pub fn migrate_shadow_shrink_halve_chunk(chunk: u64) -> u64 {
+    chunk >> 1
+}
+
+// Binary search midpoint for byte shrinking: `lo + (hi - lo) / 2`.
+pub fn migrate_shadow_shrink_byte_mid(lo: u64, hi: u64) -> u64 {
+    wrapping_add(lo, wrapping_sub(hi, lo) >> 1)
+}
+
+// Adjust a 1-based `lang-c` parse error line past the 1-line built-in prelude.
+pub fn migrate_c_adjust_prelude_line(raw_line: u64) -> u64 {
+    if raw_line <= 2 {
+        return 1;
+    }
+    wrapping_sub(raw_line, 1)
+}
+
+// Shadow isolation unavailable reason id:
+// 0: UnsupportedTarget, 1: CpuLacksFeature, 2: KernelLacksSupport, 3: KeysExhausted, 4: Os
+pub fn migrate_shadow_unavailable_reason_id(reason_kind: u8) -> u8 {
+    if reason_kind < 4 {
+        return reason_kind;
+    }
+    4
+}
+
+// Pointer nullability classification id: 0 = nullable (`Option`), 1 = non-null.
+pub fn migrate_ptr_null_note_id(nonnull: bool) -> u8 {
+    if nonnull {
+        return 1;
+    }
+    0
+}
+
+// Advance parameter index in C `lift_function`: +2 when a pointer+len slice was consumed, else +1.
+pub fn migrate_c_lift_param_step(i: u64, is_slice: bool) -> u64 {
+    if is_slice {
+        return wrapping_add(i, 2);
+    }
+    wrapping_add(i, 1)
+}
+
+// Increment `count[0]` by 1 (saturating at `u64::MAX`) and return `next > limit`.
+pub fn migrate_bump_exceeds_budget(inout count: Slice[u64], limit: u64) -> bool {
+    let cur = match count.try_get(0) {
+        Some(v) => v,
+        None => return true
+    };
+    let max_u64: u64 = 18446744073709551615;
+    let next = if cur == max_u64 {
+        cur
+    } else {
+        wrapping_add(cur, 1)
+    };
+    let _ = count.try_set(0, next);
+    next > limit
+}

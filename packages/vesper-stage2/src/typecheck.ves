@@ -8,7 +8,7 @@ use self::ast_lower::{
     I128_SIGN_WORD, HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
 };
 use self::region_flow::{builtin_region};
-use self::guards::{guarded_arms_cover};
+use self::guards::{guarded_arms_cover, stream_pattern_irrefutable};
 use self::region_signatures::{
     RegionFault, RegionProblem, has_region, resolve_region_aliases, write_region_fault
 };
@@ -45,7 +45,9 @@ use @vesper/place-ir-lower::ast::{
     X_FIELD, call_arg_is_receiver, call_arg_mode_explicit, call_arg_projection_range,
     handler_parameters, handler_return_input
 };
-use @vesper/place-ir-lower::ops::{resolve_seq_call, resolve_tiled, seq_element_pass};
+use @vesper/place-ir-lower::ops::{
+    generator_copy_arguments, owned_stream, resolve_seq_call, resolve_tiled, seq_element_pass
+};
 use self::box_types::{
     check_box_call, exact_nullary_argument, record_box_coercion, refine_nullary_arguments
 };
@@ -4049,25 +4051,32 @@ pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         Option::Some(v) => v,
         Option::None => return tc.unit_ty,
     };
-    if e.kind != X_CALL || a.projs.len() == 0 {
+    if e.kind != X_CALL {
         return check_expr_value(inout tc, in a, eid, e, expected);
     }
     let mut projected: u64 = 0;
-    for ai in 0..e.n {
-        if call_arg_projection_range(call_arg_mode(in a, e, ai)).is_some() {
-            projected = wrapping_add(projected, 1);
+    if a.projs.len() != 0 {
+        for ai in 0..e.n {
+            if call_arg_projection_range(call_arg_mode(in a, e, ai)).is_some() {
+                projected = wrapping_add(projected, 1);
+            }
         }
     }
-    if projected == 0 {
-        return check_expr_value(inout tc, in a, eid, e, expected);
+    let ty = if projected == 0 {
+        check_expr_value(inout tc, in a, eid, e, expected)
+    } else {
+        let saved = tc.projected_args_remaining;
+        tc.projected_args_remaining = projected;
+        let ty = check_expr_value(inout tc, in a, eid, e, expected);
+        if tc.projected_args_remaining != 0 && tc.passing_mode_fault.is_none() {
+            tc.passing_mode_fault = Option::Some((e, PassingFault::UnresolvedProjection));
+        }
+        tc.projected_args_remaining = saved;
+        ty
+    };
+    if !generator_copy_arguments(inout tc.types, in tc.names, in tc.world, ty) {
+        note_callable_fault(inout tc, e);
     }
-    let saved = tc.projected_args_remaining;
-    tc.projected_args_remaining = projected;
-    let ty = check_expr_value(inout tc, in a, eid, e, expected);
-    if tc.projected_args_remaining != 0 && tc.passing_mode_fault.is_none() {
-        tc.passing_mode_fault = Option::Some((e, PassingFault::UnresolvedProjection));
-    }
-    tc.projected_args_remaining = saved;
     ty
 }
 
@@ -4746,7 +4755,30 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         } else if (tc.types.kind(it) == TyKind::Tuple && tc.types.arity(it) > 0) || sequence {
             default_type(inout tc.types, tc.types.arg(it, 0))
         } else {
-            it
+            match owned_stream(in a, in tc.names, inout tc.types, in tc.world, a.ex(e.b), it) {
+                Option::Some(stream) => {
+                    check_value_place(inout tc, in a, e.b, it, true);
+                    if tc.range_fault.is_none()
+                        && !stream_pattern_irrefutable(
+                            in a,
+                            e.a,
+                            inout tc.names,
+                            inout tc.types,
+                            in tc.world,
+                            stream.item
+                        )
+                    {
+                        let pat = a.pt(e.a);
+                        tc.range_fault = Option::Some(RangeFault {
+                            refutable_binding: true,
+                            start: pat.s0,
+                            end: pat.s1
+                        });
+                    }
+                    stream.item
+                },
+                Option::None => it,
+            }
         };
         push_scope(inout tc);
         bind_irrefutable_pat(inout tc, in a, e.a, elem);

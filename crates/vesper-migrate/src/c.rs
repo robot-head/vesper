@@ -152,26 +152,55 @@ fn function_attributes<'a>(
             };
             match attr_tag {
                 1 => {
-                    if a.arguments.is_empty() {
-                        nonnull = NonnullAttr::All;
-                        continue;
-                    }
-                    let mut set = match std::mem::replace(&mut nonnull, NonnullAttr::None) {
-                        NonnullAttr::Indices(set) => set,
-                        NonnullAttr::All => {
-                            nonnull = NonnullAttr::All;
-                            continue;
-                        }
-                        NonnullAttr::None => BTreeSet::new(),
+                    let current_kind = match &nonnull {
+                        NonnullAttr::None => 0u8,
+                        NonnullAttr::All => 1,
+                        NonnullAttr::Indices(_) => 2,
                     };
-                    for arg in &a.arguments {
-                        let i = eval(&arg.node, consts)
-                            .and_then(|v| usize::try_from(v).ok())
-                            .filter(|v| *v >= 1)
-                            .ok_or("`nonnull` arguments must be 1-based parameter indices")?;
-                        set.insert(i);
+                    #[cfg(feature = "vesper-port")]
+                    let step = crate::binding::migrate_c_nonnull_attr_step(
+                        current_kind,
+                        a.arguments.is_empty(),
+                    );
+                    #[cfg(not(feature = "vesper-port"))]
+                    let step = if a.arguments.is_empty() {
+                        0u8
+                    } else if current_kind == 1 {
+                        1
+                    } else {
+                        2
+                    };
+                    match step {
+                        0 => {
+                            nonnull = NonnullAttr::All;
+                        }
+                        1 => {}
+                        _ => {
+                            let mut set = match std::mem::replace(&mut nonnull, NonnullAttr::None) {
+                                NonnullAttr::Indices(set) => set,
+                                _ => BTreeSet::new(),
+                            };
+                            for arg in &a.arguments {
+                                let evaluated =
+                                    eval(&arg.node, consts).and_then(|v| i64::try_from(v).ok());
+                                let eval_ok = evaluated.is_some();
+                                let val = evaluated.unwrap_or(0);
+                                #[cfg(feature = "vesper-port")]
+                                let valid =
+                                    crate::binding::migrate_c_nonnull_arg_valid(eval_ok, val);
+                                #[cfg(not(feature = "vesper-port"))]
+                                let valid = eval_ok && val >= 1;
+                                if !valid {
+                                    return Err(
+                                        "`nonnull` arguments must be 1-based parameter indices"
+                                            .to_owned(),
+                                    );
+                                }
+                                set.insert(val as usize);
+                            }
+                            nonnull = NonnullAttr::Indices(set);
+                        }
                     }
-                    nonnull = NonnullAttr::Indices(set);
                 }
                 2 => returns_nonnull = true,
                 _ => {}
@@ -558,8 +587,19 @@ struct Ctx {
 
 impl Ctx {
     fn count_item(&mut self) -> Result<(), MigrateError> {
-        self.items += 1;
-        if crate::exceeds_budget(self.items as u64, self.limits.items as u64) {
+        #[cfg(feature = "vesper-port")]
+        let exceeded = {
+            let mut c = [self.items as u64];
+            let res = crate::binding::migrate_bump_exceeds_budget(&mut c, self.limits.items as u64);
+            self.items = c[0] as usize;
+            res
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let exceeded = {
+            self.items += 1;
+            crate::exceeds_budget(self.items as u64, self.limits.items as u64)
+        };
+        if exceeded {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -735,28 +775,71 @@ fn eval(e: &Expression, consts: &BTreeMap<String, i128>) -> Option<i128> {
     match e {
         Expression::Constant(c) => match &c.node {
             Constant::Integer(i) => {
-                if i.suffix.unsigned || i.suffix.size != IntegerSize::Int || i.suffix.imaginary {
+                let base_kind = match i.base {
+                    IntegerBase::Decimal => 0u8,
+                    IntegerBase::Octal => 1,
+                    IntegerBase::Hexadecimal => 2,
+                    IntegerBase::Binary => 3,
+                };
+                #[cfg(feature = "vesper-port")]
+                let radix = crate::binding::migrate_c_eval_int_radix(
+                    i.suffix.unsigned,
+                    i.suffix.size == IntegerSize::Int,
+                    i.suffix.imaginary,
+                    base_kind,
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let radix =
+                    if i.suffix.unsigned || i.suffix.size != IntegerSize::Int || i.suffix.imaginary
+                    {
+                        0u8
+                    } else {
+                        match base_kind {
+                            0 => 10,
+                            1 => 8,
+                            2 => 16,
+                            _ => 2,
+                        }
+                    };
+                if radix == 0 {
                     return None;
                 }
-                let radix = match i.base {
-                    IntegerBase::Decimal => 10,
-                    IntegerBase::Octal => 8,
-                    IntegerBase::Hexadecimal => 16,
-                    IntegerBase::Binary => 2,
-                };
                 eval_int_literal(radix, &i.number)
             }
             _ => None,
         },
-        Expression::Identifier(id) => consts
-            .get(&id.node.name)
-            .copied()
-            .filter(|v| (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(v)),
+        Expression::Identifier(id) => {
+            let val = consts.get(&id.node.name).copied();
+            #[cfg(feature = "vesper-port")]
+            let in_range = {
+                let (found, fits_i64, bits) = match val.and_then(|v| i64::try_from(v).ok()) {
+                    Some(n) => (true, true, n as u64),
+                    None => (val.is_some(), false, 0u64),
+                };
+                crate::binding::migrate_c_eval_ident_in_i32(found, fits_i64, bits)
+            };
+            #[cfg(not(feature = "vesper-port"))]
+            let in_range =
+                val.is_some_and(|v| (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&v));
+            val.filter(|_| in_range)
+        }
         Expression::UnaryOperator(u) => {
             let v = eval(&u.node.operand.node, consts)?;
-            match u.node.operator.node {
-                UnaryOperator::Minus => eval_unary(true, v),
-                UnaryOperator::Plus => eval_unary(false, v),
+            let is_minus = matches!(u.node.operator.node, UnaryOperator::Minus);
+            let is_plus = matches!(u.node.operator.node, UnaryOperator::Plus);
+            #[cfg(feature = "vesper-port")]
+            let op_kind = crate::binding::migrate_c_eval_unary_op(is_minus, is_plus);
+            #[cfg(not(feature = "vesper-port"))]
+            let op_kind = if is_minus {
+                1u8
+            } else if is_plus {
+                2
+            } else {
+                0
+            };
+            match op_kind {
+                1 => eval_unary(true, v),
+                2 => eval_unary(false, v),
                 _ => None,
             }
         }
@@ -841,15 +924,28 @@ impl Ctx {
                     unreachable!("class 4 requires TypedefName");
                 };
                 let n = &id.node.name;
-                if let Some(t) = builtin(n) {
-                    t
-                } else if let Some(t) = self.typedefs.get(n) {
-                    t.clone()
+                let builtin_ty = builtin(n);
+                let typedef_ty = self.typedefs.get(n);
+                #[cfg(feature = "vesper-port")]
+                let src = crate::binding::migrate_c_typedef_source(
+                    builtin_ty.is_some(),
+                    typedef_ty.is_some(),
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let src = if builtin_ty.is_some() {
+                    0u8
+                } else if typedef_ty.is_some() {
+                    1
                 } else {
-                    CType::Refused(
+                    2
+                };
+                match src {
+                    0 => builtin_ty.expect("src 0 requires builtin"),
+                    1 => typedef_ty.expect("src 1 requires typedef").clone(),
+                    _ => CType::Refused(
                         RefusalReason::UnsupportedType,
                         format!("unknown typedef `{n}`"),
-                    )
+                    ),
                 }
             }
             5 => {
@@ -863,14 +959,31 @@ impl Ctx {
                     unreachable!("class 6 requires Enum");
                 };
                 let tag = et.node.identifier.as_ref().map(|i| i.node.name.clone());
-                let name = match tag.or_else(|| name_hint.map(str::to_owned)) {
-                    Some(n) => n,
-                    None => {
+                #[cfg(feature = "vesper-port")]
+                let name_src =
+                    crate::binding::migrate_c_tag_name_source(tag.is_some(), name_hint.is_some());
+                #[cfg(not(feature = "vesper-port"))]
+                let name_src = if tag.is_some() {
+                    0u8
+                } else if name_hint.is_some() {
+                    1
+                } else {
+                    2
+                };
+                let name = match name_src {
+                    0 => tag.expect("src 0 requires tag"),
+                    1 => name_hint.expect("src 1 requires name_hint").to_owned(),
+                    _ => {
                         self.anonymous += 1;
                         format!("anon_enum_{}", self.anonymous)
                     }
                 };
-                if !et.node.enumerators.is_empty() {
+                #[cfg(feature = "vesper-port")]
+                let has_body =
+                    crate::binding::migrate_c_enum_has_body(et.node.enumerators.len() as u64);
+                #[cfg(not(feature = "vesper-port"))]
+                let has_body = !et.node.enumerators.is_empty();
+                if has_body {
                     self.define_enum(&name, &et.node)?;
                 }
                 CType::Enum(name)
@@ -901,18 +1014,33 @@ impl Ctx {
         let mut variants = vec![];
         let mut bad = None;
         for e in &et.enumerators {
-            let v = match &e.node.expression {
-                Some(x) => match eval(&x.node, &self.constants) {
-                    Some(v) => v,
-                    None => {
-                        bad = Some(format!(
-                            "enumerator `{}` is not an integer constant expression in the supported subset",
-                            e.node.identifier.node.name
-                        ));
-                        break;
-                    }
-                },
-                None => next,
+            let has_expr = e.node.expression.is_some();
+            let evaluated = e
+                .node
+                .expression
+                .as_ref()
+                .and_then(|x| eval(&x.node, &self.constants));
+            #[cfg(feature = "vesper-port")]
+            let discr_action =
+                crate::binding::migrate_c_enum_discr_action(has_expr, evaluated.is_some());
+            #[cfg(not(feature = "vesper-port"))]
+            let discr_action = if !has_expr {
+                0u8
+            } else if evaluated.is_some() {
+                1
+            } else {
+                2
+            };
+            let v = match discr_action {
+                0 => next,
+                1 => evaluated.expect("action 1 requires evaluated expression"),
+                _ => {
+                    bad = Some(format!(
+                        "enumerator `{}` is not an integer constant expression in the supported subset",
+                        e.node.identifier.node.name
+                    ));
+                    break;
+                }
             };
             let ident = e.node.identifier.node.name.clone();
             if self.constants.insert(ident.clone(), v).is_some() {
@@ -923,16 +1051,31 @@ impl Ctx {
                 ));
             }
             variants.push((ident, v));
-            next = v.checked_add(1).unwrap_or(v);
+            #[cfg(feature = "vesper-port")]
+            {
+                next = i64::try_from(v)
+                    .map(|x| i128::from(crate::binding::migrate_c_enum_next_value(x)))
+                    .unwrap_or_else(|_| v.checked_add(1).unwrap_or(v));
+            }
+            #[cfg(not(feature = "vesper-port"))]
+            {
+                next = v.checked_add(1).unwrap_or(v);
+            }
         }
         let item = format!("enum {name}");
-        let carrier = Err(match bad {
-            Some(d) => Refusal::new(item, RefusalReason::UnsupportedType, d),
-            None => Refusal::new(
+        #[cfg(feature = "vesper-port")]
+        let reason_code = crate::binding::migrate_c_enum_carrier_reason(bad.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let reason_code = if bad.is_some() { 0u8 } else { 1u8 };
+        let carrier = Err(if reason_code == 0 {
+            let d = bad.unwrap_or_default();
+            Refusal::new(item, RefusalReason::UnsupportedType, d)
+        } else {
+            Refusal::new(
                 item,
                 RefusalReason::ImplementationDefinedCarrier,
                 "a C enum's ABI carrier is implementation-defined; pass it through a fixed-width typedef",
-            ),
+            )
         });
         self.enums.push(LiftedEnum {
             name: name.to_owned(),
@@ -948,29 +1091,61 @@ impl Ctx {
         name_hint: Option<&str>,
     ) -> Result<CType, MigrateError> {
         let tag = st.identifier.as_ref().map(|i| i.node.name.clone());
-        let name = match tag.clone().or_else(|| name_hint.map(str::to_owned)) {
-            Some(n) => n,
-            None => {
+        #[cfg(feature = "vesper-port")]
+        let name_src =
+            crate::binding::migrate_c_tag_name_source(tag.is_some(), name_hint.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let name_src = if tag.is_some() {
+            0u8
+        } else if name_hint.is_some() {
+            1
+        } else {
+            2
+        };
+        let name = match name_src {
+            0 => tag.clone().expect("src 0 requires tag"),
+            1 => name_hint.expect("src 1 requires name_hint").to_owned(),
+            _ => {
                 self.anonymous += 1;
                 format!("anon_struct_{}", self.anonymous)
             }
         };
-        if st.kind.node == StructKind::Union {
-            if st.declarations.is_some() {
+        let is_union = st.kind.node == StructKind::Union;
+        let has_decls = st.declarations.is_some();
+        #[cfg(feature = "vesper-port")]
+        let action = crate::binding::migrate_c_struct_kind_action(is_union, has_decls);
+        #[cfg(not(feature = "vesper-port"))]
+        let action = if is_union {
+            if has_decls { 1u8 } else { 2u8 }
+        } else if has_decls {
+            0u8
+        } else {
+            3u8
+        };
+        match action {
+            1 => {
                 self.count_item()?;
                 self.refusals.push(Refusal::new(
                     format!("union {name}"),
                     RefusalReason::Union,
                     "unions overlay fields and have no FieldTree or wire layout",
                 ));
+                return Ok(CType::Refused(
+                    RefusalReason::Union,
+                    format!("union `{name}`"),
+                ));
             }
-            return Ok(CType::Refused(
-                RefusalReason::Union,
-                format!("union `{name}`"),
-            ));
+            2 => {
+                return Ok(CType::Refused(
+                    RefusalReason::Union,
+                    format!("union `{name}`"),
+                ));
+            }
+            3 => return Ok(CType::Struct(name)),
+            _ => {}
         }
         let Some(decls) = &st.declarations else {
-            return Ok(CType::Struct(name));
+            unreachable!("action 0 requires declarations");
         };
         self.count_item()?;
         if !self.struct_names.insert(name.clone()) {
@@ -991,25 +1166,54 @@ impl Ctx {
             let mut is_const = false;
             let mut specs = vec![];
             for s in &f.node.specifiers {
-                match &s.node {
-                    SpecifierQualifier::TypeSpecifier(t) => specs.push(&t.node),
-                    SpecifierQualifier::TypeQualifier(q) => {
-                        is_const |= q.node == TypeQualifier::Const
-                    }
-                    SpecifierQualifier::Extension(_) => {}
+                let is_type_spec = matches!(&s.node, SpecifierQualifier::TypeSpecifier(_));
+                let is_const_qual = matches!(
+                    &s.node,
+                    SpecifierQualifier::TypeQualifier(q) if q.node == TypeQualifier::Const
+                );
+                #[cfg(feature = "vesper-port")]
+                let sq_kind = crate::binding::migrate_c_spec_qual_kind(is_type_spec, is_const_qual);
+                #[cfg(not(feature = "vesper-port"))]
+                let sq_kind = if is_type_spec {
+                    1u8
+                } else if is_const_qual {
+                    2
+                } else {
+                    0
+                };
+                match (sq_kind, &s.node) {
+                    (1, SpecifierQualifier::TypeSpecifier(t)) => specs.push(&t.node),
+                    (2, _) => is_const = true,
+                    _ => {}
                 }
             }
             let (base, base_const) = self.base_type(specs, is_const, None)?;
             for sd in &f.node.declarators {
-                let Some(decl) = &sd.node.declarator else {
+                #[cfg(feature = "vesper-port")]
+                let field_status = crate::binding::migrate_c_struct_field_check(
+                    sd.node.declarator.is_some(),
+                    sd.node.bit_width.is_some(),
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let field_status = if sd.node.declarator.is_none() {
+                    1u8
+                } else if sd.node.bit_width.is_some() {
+                    2
+                } else {
+                    0
+                };
+                if field_status == 1 {
                     refusal.get_or_insert_with(|| {
                         Refusal::new(&item, RefusalReason::UnsupportedType, "anonymous member")
                     });
                     continue;
+                }
+                let Some(decl) = &sd.node.declarator else {
+                    unreachable!("status != 1 requires declarator");
                 };
                 let (fname, ty) = self.declarator(&decl.node, base.clone(), base_const);
                 let fname = fname.unwrap_or_default();
-                if sd.node.bit_width.is_some() {
+                if field_status == 2 {
                     refusal.get_or_insert_with(|| {
                         Refusal::new(
                             &item,
@@ -1032,9 +1236,14 @@ impl Ctx {
                 });
             }
         }
-        let wire = match refusal {
-            Some(r) => Err(r),
-            None => Ok(Declaration::new(name.clone(), wire_fields)),
+        #[cfg(feature = "vesper-port")]
+        let wire_ok = crate::binding::migrate_wire_layout_ok(refusal.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let wire_ok = refusal.is_none();
+        let wire = if wire_ok {
+            Ok(Declaration::new(name.clone(), wire_fields))
+        } else {
+            Err(refusal.expect("wire_ok == false requires refusal"))
         };
         self.structs.push(LiftedStruct {
             name: name.clone(),
@@ -1051,10 +1260,22 @@ impl Ctx {
         base: CType,
         base_const: bool,
     ) -> (Option<String>, CType) {
-        let name = match &d.kind.node {
-            DeclaratorKind::Identifier(i) => Some(i.node.name.clone()),
-            DeclaratorKind::Abstract => None,
-            DeclaratorKind::Declarator(inner) => {
+        let is_ident = matches!(&d.kind.node, DeclaratorKind::Identifier(_));
+        let is_abstract = matches!(&d.kind.node, DeclaratorKind::Abstract);
+        #[cfg(feature = "vesper-port")]
+        let decl_kind = crate::binding::migrate_c_declarator_kind(is_ident, is_abstract);
+        #[cfg(not(feature = "vesper-port"))]
+        let decl_kind = if is_ident {
+            0u8
+        } else if is_abstract {
+            1
+        } else {
+            2
+        };
+        let name = match (decl_kind, &d.kind.node) {
+            (0, DeclaratorKind::Identifier(i)) => Some(i.node.name.clone()),
+            (1, _) => None,
+            (_, DeclaratorKind::Declarator(inner)) => {
                 let is_fn = d
                     .derived
                     .iter()
@@ -1080,31 +1301,73 @@ impl Ctx {
                 };
                 return (n, CType::Refused(why.0, why.1.into()));
             }
+            _ => unreachable!("decl_kind matches DeclaratorKind"),
         };
         let mut ty = base;
         let mut cur_const = base_const;
         for part in &d.derived {
-            ty = match &part.node {
-                DerivedDeclarator::Pointer(quals) => {
+            let is_ptr = matches!(&part.node, DerivedDeclarator::Pointer(_));
+            let is_array = matches!(&part.node, DerivedDeclarator::Array(_));
+            #[cfg(feature = "vesper-port")]
+            let derived_kind = crate::binding::migrate_c_derived_decl_kind(is_ptr, is_array);
+            #[cfg(not(feature = "vesper-port"))]
+            let derived_kind = if is_ptr {
+                0u8
+            } else if is_array {
+                1
+            } else {
+                2
+            };
+            ty = match (derived_kind, &part.node) {
+                (0, DerivedDeclarator::Pointer(quals)) => {
                     let t = CType::Pointer {
                         pointee: Box::new(ty),
                         pointee_const: cur_const,
                         nullability: nullability(quals),
                     };
-                    cur_const = quals.iter().any(|q| matches!(&q.node, PointerQualifier::TypeQualifier(t) if t.node == TypeQualifier::Const));
+                    #[cfg(feature = "vesper-port")]
+                    {
+                        let tags: Vec<u8> = quals
+                            .iter()
+                            .map(|q| {
+                                if matches!(&q.node, PointerQualifier::TypeQualifier(t) if t.node == TypeQualifier::Const) {
+                                    1u8
+                                } else {
+                                    0u8
+                                }
+                            })
+                            .collect();
+                        cur_const = crate::binding::migrate_c_has_const_qual(&tags);
+                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    {
+                        cur_const = quals.iter().any(|q| matches!(&q.node, PointerQualifier::TypeQualifier(t) if t.node == TypeQualifier::Const));
+                    }
                     t
                 }
-                DerivedDeclarator::Array(a) => {
-                    let (array_size_kind, len) = match &a.node.size {
+                (1, DerivedDeclarator::Array(a)) => {
+                    let (size_variant, len) = match &a.node.size {
                         ArraySize::Unknown => (0u8, None),
-                        ArraySize::VariableExpression(e) | ArraySize::StaticExpression(e) => {
-                            match eval(&e.node, &self.constants).and_then(|v| u64::try_from(v).ok())
-                            {
-                                Some(n) => (1u8, Some(n)),
-                                None => (2u8, None),
+                        ArraySize::VariableExpression(e) | ArraySize::StaticExpression(e) => (
+                            1u8,
+                            eval(&e.node, &self.constants).and_then(|v| u64::try_from(v).ok()),
+                        ),
+                        ArraySize::VariableUnknown => (2u8, None),
+                    };
+                    #[cfg(feature = "vesper-port")]
+                    let array_size_kind =
+                        crate::binding::migrate_c_array_size_kind(size_variant, len.is_some());
+                    #[cfg(not(feature = "vesper-port"))]
+                    let array_size_kind = match size_variant {
+                        0 => 0u8,
+                        1 => {
+                            if len.is_some() {
+                                1
+                            } else {
+                                2
                             }
                         }
-                        ArraySize::VariableUnknown => (3u8, None),
+                        _ => 3,
                     };
                     let elem_is_array = matches!(ty, CType::Array { .. });
                     #[cfg(feature = "vesper-port")]
@@ -1160,9 +1423,9 @@ impl Ctx {
                         elem_const: cur_const,
                     }
                 }
-                DerivedDeclarator::Function(_)
-                | DerivedDeclarator::KRFunction(_)
-                | DerivedDeclarator::Block(_) => {
+                (2, DerivedDeclarator::Function(_))
+                | (2, DerivedDeclarator::KRFunction(_))
+                | (2, DerivedDeclarator::Block(_)) => {
                     #[cfg(feature = "vesper-port")]
                     let status = crate::binding::migrate_c_declarator_check(2, false, 0, false);
                     #[cfg(not(feature = "vesper-port"))]
@@ -1178,6 +1441,7 @@ impl Ctx {
                     }
                     unreachable!();
                 }
+                _ => unreachable!("derived_kind matches DerivedDeclarator"),
             };
         }
         (name, ty)
@@ -1653,32 +1917,42 @@ fn lift_function(
                     };
                     let nonnull = nonnull[i];
                     let shared = *pointee_const;
-                    let null_note = if nonnull {
+                    let borrow_mode = crate::binding::migrate_borrow_mode_id(!shared);
+                    let null_id = crate::binding::migrate_ptr_null_note_id(nonnull);
+                    let null_note = if null_id == 1 {
                         "non-null as the header declares (`nonnull`/`_Nonnull`)"
                     } else {
                         "nullable (`Option`) because the header does not declare it `nonnull`"
                     };
                     if class == 0 {
-                        let access = if shared { Access::In } else { Access::Inout };
+                        let access = if borrow_mode == 1 {
+                            Access::In
+                        } else {
+                            Access::Inout
+                        };
                         let len_name = &params[i + 1].0;
                         assumptions.push(format!(
                             "`{pname}` + `{len_name}` lifted to a nocapture {} slice of `{}`, {null_note}; a C header cannot show that the callee does not retain the pointer",
-                            if shared { "shared" } else { "unique" },
+                            if borrow_mode == 1 { "shared" } else { "unique" },
                             element.name()
                         ));
                         let slice_ty = format!("CSlice[{}]", element.name());
                         lifted.push(LiftedParam {
                             name: pname.clone(),
-                            mode: if shared { Mode::In } else { Mode::Inout },
+                            mode: if borrow_mode == 1 {
+                                Mode::In
+                            } else {
+                                Mode::Inout
+                            },
                             footprint: None,
-                            ty: if nonnull {
+                            ty: if null_id == 1 {
                                 slice_ty
                             } else {
                                 format!("Option[{slice_ty}]")
                             },
                         });
-                        sys.push((pname, SysParam::slice(element, access, !nonnull)));
-                        i += 2;
+                        sys.push((pname, SysParam::slice(element, access, null_id == 0)));
+                        i = crate::binding::migrate_c_lift_param_step(i as u64, true) as usize;
                         continue;
                     }
                     if class == 4 {
@@ -1697,7 +1971,7 @@ fn lift_function(
                             ),
                         ));
                     }
-                    let access = if shared {
+                    let access = if borrow_mode == 1 {
                         PointerAccess::In
                     } else {
                         PointerAccess::Inout
@@ -1709,9 +1983,13 @@ fn lift_function(
                     ));
                     lifted.push(LiftedParam {
                         name: pname.clone(),
-                        mode: if shared { Mode::In } else { Mode::Inout },
+                        mode: if borrow_mode == 1 {
+                            Mode::In
+                        } else {
+                            Mode::Inout
+                        },
                         footprint: None,
-                        ty: if nonnull {
+                        ty: if null_id == 1 {
                             element.name().to_owned()
                         } else {
                             format!("Option[{}]", element.name())
@@ -1722,7 +2000,7 @@ fn lift_function(
                         SysParam::Pointer {
                             pointee: element,
                             access,
-                            nullable: !nonnull,
+                            nullable: null_id == 0,
                         },
                     ));
                 }
@@ -1895,7 +2173,14 @@ fn lift_function(
             }
             CType::Refused(r, d) => return Err(refuse(*r, format!("parameter `{pname}`: {d}"))),
         }
-        i += 1;
+        #[cfg(feature = "vesper-port")]
+        {
+            i = crate::binding::migrate_c_lift_param_step(i as u64, false) as usize;
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            i += 1;
+        }
     }
     if let Some(why) = crate::synth::aliasing_pair(&sys) {
         return Err(refuse(RefusalReason::AliasingPointers, why));
@@ -1953,9 +2238,13 @@ pub fn analyze_header(
     let parsed = parse_preprocessed(&config, full).map_err(|e| {
         let mut expected: Vec<&str> = e.expected.iter().copied().collect();
         expected.sort_unstable();
+        #[cfg(feature = "vesper-port")]
+        let err_line = crate::binding::migrate_c_adjust_prelude_line(e.line as u64) as usize;
+        #[cfg(not(feature = "vesper-port"))]
+        let err_line = e.line.saturating_sub(1).max(1);
         MigrateError::new(
             ErrorKind::Syntax,
-            Some(e.line.saturating_sub(1).max(1)),
+            Some(err_line),
             format!(
                 "C syntax error at column {}; expected one of {}",
                 e.column,
@@ -1978,11 +2267,23 @@ pub fn analyze_header(
     };
     let mut fn_names = BTreeSet::new();
     for ext in parsed.unit.0.iter().skip(PRELUDE.len()) {
+        let is_decl = matches!(&ext.node, ExternalDeclaration::Declaration(_));
+        let is_fn_def = matches!(&ext.node, ExternalDeclaration::FunctionDefinition(_));
+        #[cfg(feature = "vesper-port")]
+        let ext_kind = crate::binding::migrate_c_ext_decl_kind(is_decl, is_fn_def);
+        #[cfg(not(feature = "vesper-port"))]
+        let ext_kind = if is_decl {
+            1u8
+        } else if is_fn_def {
+            2
+        } else {
+            0
+        };
         let (specifiers, declarators): (
             &[lang_c::span::Node<DeclarationSpecifier>],
             Vec<&Declarator>,
-        ) = match &ext.node {
-            ExternalDeclaration::Declaration(d) => (
+        ) = match (ext_kind, &ext.node) {
+            (1, ExternalDeclaration::Declaration(d)) => (
                 &d.node.specifiers,
                 d.node
                     .declarators
@@ -1990,34 +2291,61 @@ pub fn analyze_header(
                     .map(|i| &i.node.declarator.node)
                     .collect(),
             ),
-            ExternalDeclaration::FunctionDefinition(f) => {
+            (2, ExternalDeclaration::FunctionDefinition(f)) => {
                 (&f.node.specifiers, vec![&f.node.declarator.node])
             }
-            ExternalDeclaration::StaticAssert(_) => continue,
+            _ => continue,
         };
         let mut storage = None;
         let mut is_const = false;
         let mut types = vec![];
         for s in specifiers {
-            match &s.node {
-                DeclarationSpecifier::StorageClass(c) => storage = Some(c.node.clone()),
-                DeclarationSpecifier::TypeSpecifier(t) => types.push(&t.node),
-                DeclarationSpecifier::TypeQualifier(q) => {
-                    is_const |= q.node == TypeQualifier::Const
-                }
+            let is_storage = matches!(&s.node, DeclarationSpecifier::StorageClass(_));
+            let is_type_spec = matches!(&s.node, DeclarationSpecifier::TypeSpecifier(_));
+            let is_const_qual = matches!(
+                &s.node,
+                DeclarationSpecifier::TypeQualifier(q) if q.node == TypeQualifier::Const
+            );
+            #[cfg(feature = "vesper-port")]
+            let spec_kind =
+                crate::binding::migrate_c_decl_spec_kind(is_storage, is_type_spec, is_const_qual);
+            #[cfg(not(feature = "vesper-port"))]
+            let spec_kind = if is_storage {
+                1u8
+            } else if is_type_spec {
+                2
+            } else if is_const_qual {
+                3
+            } else {
+                0
+            };
+            match (spec_kind, &s.node) {
+                (1, DeclarationSpecifier::StorageClass(c)) => storage = Some(c.node.clone()),
+                (2, DeclarationSpecifier::TypeSpecifier(t)) => types.push(&t.node),
+                (3, _) => is_const = true,
                 _ => {}
             }
         }
         // An anonymous struct/enum in a typedef takes the typedef's name.
-        let hint = match (&storage, declarators.as_slice()) {
-            (Some(StorageClassSpecifier::Typedef), [d]) if d.derived.is_empty() => {
-                match &d.kind.node {
-                    DeclaratorKind::Identifier(i) => Some(i.node.name.clone()),
-                    _ => None,
-                }
-            }
+        let is_typedef_storage = storage == Some(StorageClassSpecifier::Typedef);
+        let first_derived_empty = declarators.first().is_some_and(|d| d.derived.is_empty());
+        let first_ident = declarators.first().and_then(|d| match &d.kind.node {
+            DeclaratorKind::Identifier(i) => Some(i.node.name.clone()),
             _ => None,
-        };
+        });
+        #[cfg(feature = "vesper-port")]
+        let use_hint = crate::binding::migrate_c_typedef_hint_ok(
+            is_typedef_storage,
+            declarators.len() as u64,
+            first_derived_empty,
+            first_ident.is_some(),
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let use_hint = is_typedef_storage
+            && declarators.len() == 1
+            && first_derived_empty
+            && first_ident.is_some();
+        let hint = if use_hint { first_ident } else { None };
         let (base, base_const) = ctx.base_type(types, is_const, hint.as_deref())?;
         for d in declarators {
             let is_kr_fn = matches!(
@@ -2172,37 +2500,95 @@ pub fn analyze_header(
                 // a declaration specifier and applies to the typedef's pointer.
                 let mut spec_null = Nullability::Unspecified;
                 for s in &p.node.specifiers {
-                    match &s.node {
-                        DeclarationSpecifier::TypeSpecifier(t) => pt.push(&t.node),
+                    let is_type_spec = matches!(&s.node, DeclarationSpecifier::TypeSpecifier(_));
+                    let qual_kind = match &s.node {
                         DeclarationSpecifier::TypeQualifier(q) => match q.node {
-                            TypeQualifier::Const => pc = true,
-                            TypeQualifier::Nonnull => spec_null = Nullability::Nonnull,
-                            TypeQualifier::Nullable => spec_null = Nullability::Nullable,
-                            _ => {}
+                            TypeQualifier::Const => 1u8,
+                            TypeQualifier::Nonnull => 2,
+                            TypeQualifier::Nullable => 3,
+                            _ => 0,
                         },
+                        _ => 0,
+                    };
+                    #[cfg(feature = "vesper-port")]
+                    let ps_kind =
+                        crate::binding::migrate_c_param_spec_kind(is_type_spec, qual_kind);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let ps_kind = if is_type_spec {
+                        1u8
+                    } else if qual_kind == 1 {
+                        2
+                    } else if qual_kind == 2 {
+                        3
+                    } else if qual_kind == 3 {
+                        4
+                    } else {
+                        0
+                    };
+                    match (ps_kind, &s.node) {
+                        (1, DeclarationSpecifier::TypeSpecifier(t)) => pt.push(&t.node),
+                        (2, _) => pc = true,
+                        (3, _) => spec_null = Nullability::Nonnull,
+                        (4, _) => spec_null = Nullability::Nullable,
                         _ => {}
                     }
                 }
                 let (mut pbase, pconst) = ctx.base_type(pt, pc, None)?;
-                if let CType::Pointer { nullability, .. } = &mut pbase
-                    && spec_null != Nullability::Unspecified
-                {
-                    *nullability = spec_null;
+                if let CType::Pointer { nullability, .. } = &mut pbase {
+                    let spec_tag = match spec_null {
+                        Nullability::Unspecified => 0u8,
+                        Nullability::Nonnull => 1,
+                        Nullability::Nullable => 2,
+                    };
+                    let ptr_tag = match *nullability {
+                        Nullability::Unspecified => 0u8,
+                        Nullability::Nonnull => 1,
+                        Nullability::Nullable => 2,
+                    };
+                    #[cfg(feature = "vesper-port")]
+                    let next_tag =
+                        crate::binding::migrate_c_apply_spec_null(true, spec_tag, ptr_tag);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let next_tag = if spec_tag != 0 { spec_tag } else { ptr_tag };
+                    *nullability = match next_tag {
+                        1 => Nullability::Nonnull,
+                        2 => Nullability::Nullable,
+                        _ => Nullability::Unspecified,
+                    };
                 }
                 let (pname, mut pty) = match &p.node.declarator {
                     Some(decl) => ctx.declarator(&decl.node, pbase, pconst),
                     None => (None, pbase),
                 };
-                if fd.node.parameters.len() == 1 && pname.is_none() && pty == CType::Void {
+                let is_void = pty == CType::Void;
+                let is_array_ty = matches!(pty, CType::Array { .. });
+                #[cfg(feature = "vesper-port")]
+                let param_action = crate::binding::migrate_c_param_action(
+                    fd.node.parameters.len() as u64,
+                    pname.is_some(),
+                    is_void,
+                    is_array_ty,
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let param_action = if fd.node.parameters.len() == 1 && pname.is_none() && is_void {
+                    1u8
+                } else if is_array_ty {
+                    2
+                } else {
+                    0
+                };
+                if param_action == 1 {
                     break;
                 }
                 // Array parameters decay to pointers.
-                let mut is_array = false;
-                if let CType::Array {
-                    elem, elem_const, ..
-                } = pty
-                {
-                    is_array = true;
+                let is_array = param_action == 2;
+                if is_array {
+                    let CType::Array {
+                        elem, elem_const, ..
+                    } = pty
+                    else {
+                        unreachable!("action 2 requires CType::Array");
+                    };
                     pty = CType::Pointer {
                         pointee: elem,
                         pointee_const: elem_const,

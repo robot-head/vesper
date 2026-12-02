@@ -60,8 +60,9 @@ fn ten_million_iterations_in_constant_stack() {
 #[test]
 fn nested_loops_break_values_and_early_returns() {
     // triangle 55, break values 63 + 63, early returns 21 + 1020, closure
-    // 8, unit returns 99 + 7, inclusive range 6; 1342 % 256 = 62.
-    assert_eq!(differential(&fixture("control.ves")), "62");
+    // 8, unit returns 99 + 7, and inclusive range 6. The nested return adds
+    // 10 and updates z from 7 to 10, so 1355 % 256 = 75.
+    assert_eq!(differential(&fixture("control.ves")), "75");
 }
 
 #[test]
@@ -88,6 +89,173 @@ fn for_over_ranges() {
         }",
     );
     assert_eq!(out, "(45, 3, 0, 10)");
+}
+
+#[test]
+fn for_inout_stream_preserves_the_tail_after_break() {
+    let out = differential(
+        "struct Counter { current: i64 }
+         impl Counter {
+             fn next(inout self) -> Option[(i64, i64)] {
+                 if self.current == 4 { return Option::None; }
+                 let item = self.current;
+                 self.current = wrapping_add(item, 1);
+                 Option::Some((item, item))
+             }
+         }
+         struct Holder { counter: Counter }
+         fn main() -> (i64, i64) {
+             let mut holder = Holder { counter: Counter { current: 1 } };
+             let mut first = 0;
+             for (a, b) in inout holder.counter {
+                 if a == 1 { continue; }
+                 first = wrapping_add(a, b);
+                 break;
+             }
+             let mut tail = 0;
+             for (a, _) in inout holder.counter { tail = wrapping_add(tail, a); }
+             (first, tail)
+         }",
+    );
+    assert_eq!(out, "(4, 3)");
+}
+
+#[test]
+fn stream_prelude_shares_linear_state_across_emissions() {
+    let out = differential(
+        "linear struct Ticket { value: u64 }
+         fn produce(sink ticket: Ticket) -> u64 eff [Emit[u64]] {
+             Emit::emit(40);
+             let Ticket { value } = ticket;
+             Emit::emit(value);
+             value
+         }
+         fn main() -> u64 {
+             handle Emit[u64] state sum = 0 in { produce(Ticket { value: 2 }) } with {
+                 return (_, sum) => sum,
+                 emit(item, sum, resume) => resume((), wrapping_add(sum, item)),
+             }
+         }",
+    );
+    assert_eq!(out, "42");
+}
+
+#[test]
+fn unrelated_source_and_local_effects_keep_their_own_names() {
+    let checked = world("fn text_len() -> u64 { \"Emit and Stream\".len() }");
+    assert!(!checked.world.effects.contains_key("Emit"));
+    assert!(checked.world.elaboration.traits.is_empty());
+    let checked = world("effect Emit {} fn use_local() eff [Emit] {}");
+    assert!(!checked.world.effects["Emit"].linear);
+}
+
+#[test]
+fn owned_stream_loops_step_once_per_iteration() {
+    let out = differential(
+        "affine struct Counter { current: i64 }
+         impl Stream[i64] for Counter {
+             fn next(inout self) -> Option[i64] {
+                 if self.current == 4 { return Option::None; }
+                 let item = self.current;
+                 self.current = wrapping_add(item, 1);
+                 Option::Some(item)
+             }
+         }
+         affine struct Source { first: i64 }
+         impl IntoStream[i64, Counter] for Source {
+             fn into_stream(sink self) -> Counter {
+                 let Source { first } = self;
+                 Counter { current: first }
+             }
+         }
+         fn source(inout calls: i64) -> Source {
+             calls = wrapping_add(calls, 1);
+             Source { first: 1 }
+         }
+         fn main() -> (i64, i64, i64) {
+             let mut calls = 0;
+             let mut sum = 0;
+             for n in source(inout calls) {
+                 if n == 2 { continue; }
+                 sum = wrapping_add(sum, n);
+             }
+             let counter = Counter { current: 2 };
+             let mut first = 0;
+             for n in counter {
+                 first = n;
+                 break;
+             }
+             (calls, sum, first)
+         }",
+    );
+    assert_eq!(out, "(1, 4, 2)");
+}
+
+#[test]
+fn owned_stream_loop_respects_lexical_models() {
+    let out = differential(
+        "affine struct Source { ready: bool }
+         trait Stream[T] { fn next(inout self) -> Option[T]; }
+         impl Stream[i64] for Source {
+             fn next(inout self) -> Option[i64] { Option::None }
+         }
+         model Once: Stream[i64] for Source {
+             fn next(inout self) -> Option[i64] {
+                 if !self.ready { return Option::None; }
+                 self.ready = false;
+                 Option::Some(42)
+             }
+         }
+         fn main() -> i64 {
+             let mut sum = 0;
+             use model Once;
+             let source = Source { ready: true };
+             for n in source { sum = wrapping_add(sum, n); }
+             sum
+         }",
+    );
+    assert_eq!(out, "42");
+}
+
+#[test]
+fn owned_boxed_stream_preserves_its_item_type() {
+    let out = differential(
+        "affine struct Source { ready: bool }
+         trait Stream[T] { fn next(inout self) -> Option[T]; }
+         impl Stream[i64] for Source {
+             fn next(inout self) -> Option[i64] {
+                 if !self.ready { return Option::None; }
+                 self.ready = false;
+                 Option::Some(42)
+             }
+         }
+         fn main() -> i64 {
+             let source: Box[dyn Stream[i64]] = Box::new(Source { ready: true });
+             let mut total = 0;
+             for item in source { total = wrapping_add(total, item); }
+             total
+         }",
+    );
+    assert_eq!(out, "42");
+}
+
+#[test]
+fn owned_linear_stream_requires_an_exhaustion_witness() {
+    let input = parser::parse(
+        "linear struct Counter {}
+         impl Counter { fn next(inout self) -> Option[i64] { Option::None } }
+         fn drive(sink source: Counter) { for _ in source {} }",
+    );
+    assert!(input.diagnostics.is_empty(), "{:?}", input.diagnostics);
+    let checked = check::check(&input.module);
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E0302" && d.message.contains("exhaustion witness")),
+        "{:?}",
+        checked.diagnostics
+    );
 }
 
 #[test]
@@ -160,22 +328,13 @@ fn rejected_programs() {
 }
 
 #[test]
-fn backends_without_loops_refuse_them() {
+fn backends_respect_loop_and_early_exit_support() {
     let c = world(&fixture("count.ves"));
-    let lean = vesper::lean::extract(&c.world).unwrap_err();
-    assert_eq!(lean, vesper::loops::LEAN_REFUSAL);
-    let wasm = vesper::wasm_backend::compile(&c.world, "main", &Default::default()).unwrap_err();
-    assert!(
-        matches!(
-            &wasm,
-            vesper::wasm_backend::WasmError::Unsupported {
-                construct: vesper::wasm_backend::Unsupported::Operation,
-                detail,
-                ..
-            } if detail == vesper::loops::WASM_REFUSAL
-        ),
-        "{wasm:?}"
-    );
+    vesper::lean::extract(&c.world).expect("extract the pure loop CFG");
+    let early_return = world("fn main() -> u64 { if true { return 42; } 0 }");
+    vesper::lean::extract(&early_return.world).expect("extract a pure early return");
+    vesper::wasm_backend::compile(&c.world, "main", &Default::default())
+        .expect("compile the pure loop CFG to Wasm");
     let verified = vesper::verified_codegen::compile(
         &c.world,
         "main",
