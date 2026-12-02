@@ -39,6 +39,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("unit", false),
     ("unreached", true),
     ("entry_inline", true),
+    ("entry_table", true),
     ("constructor_join", true),
     ("handlers", true),
     ("handler_owned_parameter", true),
