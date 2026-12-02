@@ -25,6 +25,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("main_module", true),
     ("fib", true),
     ("float_remainders", true),
+    ("truncate_owned", true),
     ("branch", true),
     ("structs", true),
     ("unit", false),

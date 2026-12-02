@@ -356,6 +356,9 @@ const CLEAR_LABEL: Str = "Clear";
 // `ChunkSeq::truncate` of elements with nothing to drop: the length
 // lowered to the shorter of itself and the operand.
 const SEQ_TRUNCATE: u64 = 60;
+// Clear and truncate with a length-prefixed element drop descriptor.
+const SEQ_CLEAR_DROP: u64 = 86;
+const SEQ_TRUNCATE_DROP: u64 = 87;
 const TRUNCATE_LABEL: Str = "Truncate";
 // `truncate`'s operands: the receiver and the new length.
 const TRUNCATE_OPERANDS: u64 = 2;
@@ -5758,38 +5761,39 @@ impl Gen {
             }
             return true;
         }
-        if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
-            let (stride, _) = self.body_elem(receiver);
-            if stride == 0 {
-                // A struct or enum element with nothing to drop: the
-                // walk's `seq_drop_range` emits nothing (serde's
-                // `doc.tokens.clear()`), or a 128-bit integer
-                // (optimize's `bound.consts.clear()`).
-                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-                let lane = self.body_lane(elem);
-                if (lane != LANE_PRODUCT && lane != LANE_I128)
-                    || type_needs_drop(inout self.ctx, elem)
-                {
-                    return false;
-                }
-            }
-            extra.push(SEQ_CLEAR);
-            return true;
-        }
-        if chunk
+        let clear = chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes());
+        let truncate = chunk
             && n == TRUNCATE_OPERANDS
-            && self.ctx.names.spells(label, in TRUNCATE_LABEL.as_bytes())
-        {
+            && self.ctx.names.spells(label, in TRUNCATE_LABEL.as_bytes());
+        if clear || truncate {
+            let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+            if contains_box(inout self.ctx, elem) {
+                return false;
+            }
+            if type_needs_drop(inout self.ctx, elem) {
+                let mut tree = ChunkSeq::new[u64]();
+                if !self.body_seq_elements(receiver, elem, true, inout tree) {
+                    return false;
+                }
+                extra.push(
+                    if clear {
+                        SEQ_CLEAR_DROP
+                    } else {
+                        SEQ_TRUNCATE_DROP
+                    }
+                );
+                extra.push(tree.len());
+                extra.extend(in tree.as_slice());
+                return true;
+            }
             let (stride, _) = self.body_elem(receiver);
             if stride == 0 {
-                // A struct or enum element with nothing to drop, as
-                // `clear`'s.
-                let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                let lane = self.body_lane(elem);
+                if lane != LANE_PRODUCT && !(clear && lane == LANE_I128) {
                     return false;
                 }
             }
-            extra.push(SEQ_TRUNCATE);
+            extra.push(if clear { SEQ_CLEAR } else { SEQ_TRUNCATE });
             return true;
         }
 
