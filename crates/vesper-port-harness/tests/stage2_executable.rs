@@ -24,6 +24,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("hello", true),
     ("main_module", true),
     ("fib", true),
+    ("float_remainders", true),
     ("branch", true),
     ("structs", true),
     ("unit", false),
@@ -249,10 +250,6 @@ fn stage2_executables_match_rust() {
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 /// @vesper/exe-builder's `OBJECT_FAILED`: native-lib refused definitions.
 const OBJECT_FAILED: u64 = 2;
-/// @vesper/exe-builder's `OBJECT_FOREIGN`: the program performs `.vsys`
-/// operations, whose host library and package objects the exe builder
-/// does not link yet (#2918).
-const OBJECT_FOREIGN: u64 = 6;
 /// The progress meter while the body hook still refuses some of the
 /// Rust-free `vesper`'s definitions: at most this many may be refused.
 /// Lower it as the native walk lanes land; once it reaches 0 the
@@ -265,14 +262,30 @@ const NOT_YET: &str = "not yet in the Rust-free vesper";
 /// A compiler command the Rust-free `vesper` does not run yet (`fmt`,
 /// `graph`, `ebpf` and the tool hand-off run in Vesper since #2906).
 const NOT_YET_COMMAND: &str = "jit";
-/// What wasmtime says when the builder traps (#2931).
-const WASM_TRAP: &str = "wasm trap";
 
 /// The refused count of native-lib's executable error (its last line,
 /// `<refused> of <count> definitions refused`).
 fn refused_count(error: &str) -> Option<usize> {
-    let last = error.trim_end().lines().last()?;
-    last.split_once(" of ")?.0.parse().ok()
+    let summary = error
+        .trim_end()
+        .lines()
+        .last()?
+        .strip_suffix(" definitions refused")?;
+    let (refused, total) = summary.split_once(" of ")?;
+    let refused = refused.parse::<usize>().ok()?;
+    let total = total.parse::<usize>().ok()?;
+    (refused > 0 && refused <= total).then_some(refused)
+}
+
+#[test]
+fn object_refusal_requires_a_valid_definition_count() {
+    assert_eq!(
+        refused_count("body missing\n3 of 16 definitions refused\n"),
+        Some(3)
+    );
+    assert_eq!(refused_count("0 of 16 definitions refused"), None);
+    assert_eq!(refused_count("17 of 16 definitions refused"), None);
+    assert_eq!(refused_count("3 of the inputs were missing"), None);
 }
 
 #[test]
@@ -309,31 +322,12 @@ fn stage2_builds_the_rust_free_vesper() {
         target: TRIPLE,
         object: &object,
         scratch: &scratch.join("scratch"),
-    });
-    // Since `build` (#2918) the Rust-free vesper carries the compiler, and
-    // the exe builder's front end traps on a compiler-sized program before
-    // it writes a status (#2931). Until that front end fits, the trap is
-    // the meter's state; any other failure to run the builder fails here.
-    let built = match built {
-        Ok(built) => built,
-        Err(e) if e.contains(WASM_TRAP) => {
-            eprintln!("the Rust-free vesper: the exe builder's front end traps (#2931)");
-            return;
-        }
-        Err(e) => panic!("{e}"),
-    };
+    })
+    .unwrap_or_else(|e| panic!("the Rust-free vesper build failed: {e}"));
     if built.object != 0 {
-        // The Rust-free vesper reads and writes files through @vesper-std/fs's
-        // `.vsys` operations, which the exe builder declines until it links
-        // their host library (#2918): until then that decline is the meter's
-        // state, past the front end's trap.
-        if built.object == OBJECT_FOREIGN {
-            eprintln!("the Rust-free vesper: .vsys operations not linked yet (#2918)");
-            return;
-        }
         assert_eq!(
             built.object, OBJECT_FAILED,
-            "the Rust-free vesper did not reach native-lib: {}",
+            "the Rust-free vesper object was declined: {}",
             built.error
         );
         let refused = refused_count(&built.error)
