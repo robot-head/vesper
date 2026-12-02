@@ -5104,8 +5104,35 @@ fn banks(n: u64) -> u64 {
     let f = fabric(n);
     wrapping_add(f.files.len(), f.names.len())
 }
+struct Step {
+    statements: ChunkSeq[u32],
+    action: u64,
+}
+struct Flow {
+    steps: ChunkSeq[Step],
+}
+fn close(inout flow: Flow, pc: u64, action: u64) {
+    if let Option::Some(step) = flow.steps.try_get_mut(pc) {
+        step.action = action;
+    }
+}
+fn flow_new(n: u64) -> Flow {
+    if n > 1000 {
+        return flow_new(wrapping_sub(n, 1000));
+    }
+    let mut flow = Flow { steps: ChunkSeq::new[Step]() };
+    for i in 0..n {
+        flow.steps.push(Step { statements: ChunkSeq::new[u32](), action: i });
+    }
+    flow
+}
+fn closed(n: u64) -> u64 {
+    let mut flow = flow_new(n);
+    close(inout flow, 1, 7);
+    flow.steps.len()
+}
 fn main() -> i64 {
-    wrapping_i64(nested(3) ^ temp_names(2) ^ banks(2))
+    wrapping_i64(nested(3) ^ temp_names(2) ^ banks(2) ^ closed(3))
 }
 ";
 
