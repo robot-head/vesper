@@ -78,7 +78,7 @@ use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if, seq_set_word,
     zero
 };
-use @vesper/codegen-seq-emit::drops::{emit_drop_tree_words};
+use @vesper/codegen-seq-emit::drops::{emit_drop_elements_tree_words, emit_drop_tree_words};
 use super::wide::{
     emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded,
     emit_wide_unary, integer_range_cast, wide_shift_by
@@ -421,6 +421,9 @@ const SEQ_CLEAR: u64 = 48;
 // `ChunkSeq::truncate` of elements with nothing to drop: the length
 // lowered to the shorter of itself and the operand (`seq_set_len_if`).
 const SEQ_TRUNCATE: u64 = 60;
+// Clear and truncate with a length-prefixed element drop descriptor.
+const SEQ_CLEAR_DROP: u64 = 86;
+const SEQ_TRUNCATE_DROP: u64 = 87;
 // `fill(v)` of a slice or sequence of plain elements (#3407): each element
 // stored with `seq_fill_elems`.
 const SEQ_FILL: u64 = 62;
@@ -3807,9 +3810,12 @@ impl Body {
         if form == SEQ_WIDE_WRITE {
             return self.seq_wide_write(inout b, inout m, inout w, x, y, z, hoisted);
         }
-        if form == SEQ_CLEAR {
+        if form == SEQ_CLEAR || form == SEQ_CLEAR_DROP {
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let len = self.seq_word(inout b, x, HEADER_LEN);
+            if form == SEQ_CLEAR_DROP {
+                self.seq_drop_range(inout b, inout m, inout w, x, zero, len);
+            }
             let some = ins_icmp_imm(inout b, cc_ne(), len, 0);
             seq_set_len_if(inout b, x, some, zero);
             return zero;
@@ -3912,11 +3918,14 @@ impl Body {
             let p = self.seq_elem_addr(inout b, handle, start, zero, STRIDE_BYTE);
             return sum_be16(inout b, in m, zero, p, len, self.optimize);
         }
-        if form == SEQ_TRUNCATE {
+        if form == SEQ_TRUNCATE || form == SEQ_TRUNCATE_DROP {
             let len = self.seq_word(inout b, x, HEADER_LEN);
             let shorter = ins_icmp(inout b, cc_ult(), y, len);
             let next = ins_select(inout b, shorter, y, len);
-            let _removed = ins_isub(inout b, len, next);
+            let removed = ins_isub(inout b, len, next);
+            if form == SEQ_TRUNCATE_DROP {
+                self.seq_drop_range(inout b, inout m, inout w, x, next, removed);
+            }
             seq_set_len_if(inout b, x, shorter, next);
             return ins_iconst(inout b, ty_i64(), 0);
         }
@@ -5180,6 +5189,43 @@ impl Body {
         }
         ins_store(inout b, PLAIN, read, field, 0);
         let z = ins_iconst(inout b, ty_i64(), 0);
+    }
+
+    // Free the removed values with the same per-element helper as a sequence drop.
+    fn seq_drop_range(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        handle: Value,
+        from: Value,
+        count: Value
+    ) eff [Ffi[Cranelift]] {
+        let length = w.next();
+        let end = wrapping_add(w.at, length);
+        if module_kind(in m) != module_freestanding() {
+            self.ensure_runtime(inout b, inout m);
+            let stride = w.next();
+            let hash = w.next();
+            let aggregate = w.next() != 0;
+            let ty = w.next();
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let data = self.seq_elem_addr(inout b, handle, zero, from, stride);
+            let mut pos = w.at;
+            emit_drop_elements_tree_words(
+                in w.args.as_slice(),
+                inout pos,
+                inout b,
+                inout m,
+                data,
+                count,
+                wrapping_i64(stride),
+                hash,
+                aggregate,
+                ty
+            );
+        }
+        w.at = end;
     }
 
     // `seq_view` of a sequence: its handle, a zero start and its length.
