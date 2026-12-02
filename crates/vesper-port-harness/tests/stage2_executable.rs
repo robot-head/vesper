@@ -439,8 +439,8 @@ fn stage2_builds_the_rust_free_vesper() {
         }
         assert_eq!(
             built.object, OBJECT_FAILED,
-            "the Rust-free vesper did not reach native-lib: {}",
-            built.error
+            "the Rust-free vesper build returned object status {}\n{}",
+            built.object, built.error
         );
         let refused = refused_count(&built.error)
             .unwrap_or_else(|| panic!("no refused count in: {}", built.error));
