@@ -4983,13 +4983,8 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         Ok(handled)
     }
-    /// Whether the walk lowers graph `body`'s sequence and string
-    /// operations with no drops, element view matches or hoisted header
-    /// reads (#2653): true for a graph with none. A `try_get` fused with
-    /// its `match` is planned by the body hook; where the world has element
-    /// views, only on the optimize path, whose facts name the views' spans
-    /// (the hook binds an eight-byte integer view in place and declines any
-    /// other).
+    /// Whether the body hook can account for this graph's sequence drops, slots
+    /// and entry views. Both variants of its plan carry checked element-view spans.
     fn seq_body_plain(&self, body: &crate::ir::FunctionIr) -> bool {
         use crate::ir::Op;
         let has_seq = body
@@ -5019,10 +5014,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             && (!self.replace_drops_plain(graph)
                 || !self.seq_temporaries_plain(graph)
                 || !crate::fip::fail_exit_drops(self.world, graph).is_empty());
-        !drops
-            && self.seq_slots_plain(graph)
-            && (self.operands_only || !self.fused_element_view(graph))
-            && self.entry_views(body).is_some()
+        !drops && self.seq_slots_plain(graph) && self.entry_views(body).is_some()
     }
     /// Whether every write of graph `f` that frees what it replaces
     /// (`fip::replace_drops`) assigns a field, which the body hook frees
@@ -5037,22 +5029,6 @@ impl<M: Module> Codegen<'_, '_, M> {
                     Some(crate::ir::Op::Write { place, .. }) if place.contains('.')
                 )
             })
-    }
-    /// Whether graph `f` fuses a `try_get` that is an element view (§13),
-    /// whose bind names the element in place and stays with the walk. A
-    /// fused read that is no view lowers the same planned or not.
-    fn fused_element_view(&self, f: &crate::ir::FunctionIr) -> bool {
-        if self.world.element_views.is_empty() {
-            return false;
-        }
-        let fused = seq_native::fused_reads(f);
-        f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
-            fused.contains_key(&i.dest)
-                && self
-                    .world
-                    .element_views
-                    .contains_key(&(i.span.start, i.span.end))
-        })
     }
     /// Whether the body hook drops the temporaries of graph `f`
     /// (`fip::temporary_drops`, #2653): on the optimize path, whose plan
