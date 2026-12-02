@@ -15,7 +15,10 @@ use @vesper/check-data::types::{Types, substitute, TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, Variant, World, constructor};
 use @vesper/place-ir::{InstRow, Program};
-use self::arithmetic::{int_kind, overflow_check};
+use self::arithmetic::{
+    int_kind, integer_widens_to, narrow_machine_integer, overflow_check, overflow_guard,
+    saturating_machine_integer, total_machine_integer
+};
 use self::build::{
     B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, FAIL_CLASS, K_PARTIAL, OP_ADD, OP_BOOL_AND,
     OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB,
@@ -23,12 +26,13 @@ use self::build::{
     T_ASCRIBE, T_BOOL, T_DO, T_FUN, T_IF, T_MATCH, T_NAT, T_PRODUCT, T_PROJECT, T_REF, T_STRING,
     T_TUPLE, T_UNARY, T_UPDATE, U_BOOL_NOT, U_NEG, put_decimal
 };
-use self::ty::{emit_ty, spells, ty_check};
+use self::ty::{emit_ty, primitive, spells, ty_check};
 use self::fn_input::{Fns, Sig, SigParam};
 use self::cfg::{
     ARG_WORDS, Fun, NONE32, NONE64, arg_at, arm_bindings, block_has, block_params, fun, liveness,
-    checked_binary_overflow, checked_zero_divisor, generator_failure, is_fail_raise, is_replace,
-    pattern_end, reachable_blocks, set_next, takes
+    checked_arithmetic_overflow, checked_narrowing, checked_zero_divisor, generator_failure,
+    conversion_opcode, is_fail_raise, is_replace, machine_integer, pattern_end, reachable_blocks,
+    set_next, takes
 };
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
@@ -40,6 +44,15 @@ const FAILURE_BINDERS: u64 = 4;
 // A named monad argument and a positional state callback.
 const FAILURE_BLOCK_ARGS: u64 = 2;
 const SYNC_AND_CALL_STATEMENTS: u64 = 2;
+const WIDEN_PREFIX: Str = "widen_";
+const WRAPPING_PREFIX: Str = "wrapping_";
+const SATURATING_PREFIX: Str = "saturating$";
+
+copy enum CastMode {
+    Checked,
+    OfInt,
+    Saturating,
+}
 
 // What the emitter reads besides the builder and the type table.
 pub struct X {
@@ -1211,7 +1224,7 @@ fn float_intrinsic(in builder: B, name: u32) -> bool {
         || spells(in builder, name, in "min")
         || spells(in builder, name, in "max")
         || spells(in builder, name, in "fma")
-        || float_kind_after(in builder, name, in "widen_")
+        || float_kind_after(in builder, name, in WIDEN_PREFIX)
         || float_kind_after(in builder, name, in "nearest_")
         || integer_kind_after(in builder, name, in "saturating_")
         || float_kind_after(in builder, name, in "to_bits_")
@@ -1240,16 +1253,26 @@ fn raise(inout builder: B, in env: X, in emitter: S, inst: InstRow) {
     value(inout builder, env.program.op(inc(arg_at(inc(inst.a), 0))));
 }
 
-fn binary_overflow_guard(inout builder: B, in types: Types, in program: Program, inst: InstRow) {
+fn arithmetic_overflow_guard(
+    inout builder: B,
+    in types: Types,
+    in program: Program,
+    inst: InstRow
+) {
     let op = n32(program.op(inst.a));
     let kind = int_kind(in builder, in types, inst.ty);
     let scratch = builder.at();
     value(inout builder, program.op(inc(inst.a)));
     let left = builder.since(scratch);
-    let right_at = builder.at();
-    value(inout builder, program.op(add(inst.a, 2)));
-    let right = builder.since(right_at);
-    match overflow_check(inout builder, op, kind, left, right) {
+    let neg = inst.op == Op::Unary;
+    let right = if neg {
+        left
+    } else {
+        let right_at = builder.at();
+        value(inout builder, program.op(add(inst.a, 2)));
+        builder.since(right_at)
+    };
+    match overflow_check(inout builder, op, neg, kind, left, right) {
         Option::Some(check) => {
             // Keep only the finished statement in the block's word stream.
             let statement = builder.cut(check.a);
@@ -1261,6 +1284,96 @@ fn binary_overflow_guard(inout builder: B, in types: Types, in program: Program,
             builder.fail(in "missing Lean range check for generator arithmetic");
         },
     }
+}
+
+fn total_integer_conversion(
+    in builder: B,
+    in types: Types,
+    in env: X,
+    in func: Fun,
+    inst: InstRow
+) -> Option[CastMode] {
+    if inst.op != Op::Unary
+        || inst.fallible != 0
+        || !machine_integer(in types, in env.world, inst.ty)
+    {
+        return Option::None;
+    }
+    let source = func.value_ty(env.program.op(inc(inst.a)));
+    if !machine_integer(in types, in env.world, source) {
+        return Option::None;
+    }
+    let operation = n32(env.program.op(inst.a));
+    let target_name = types.node(inst.ty).name;
+    if conversion_opcode(in builder.names, operation, target_name, in SATURATING_PREFIX) {
+        return Option::Some(CastMode::Saturating);
+    }
+    if conversion_opcode(in builder.names, operation, target_name, in WRAPPING_PREFIX)
+        || (conversion_opcode(in builder.names, operation, target_name, in WIDEN_PREFIX)
+            && integer_widens_to(
+                int_kind(in builder, in types, source),
+                int_kind(in builder, in types, inst.ty)
+            ))
+    {
+        return Option::Some(CastMode::OfInt);
+    }
+    Option::None
+}
+
+fn integer_conversion_instruction(
+    inout builder: B,
+    in types: Types,
+    in env: X,
+    in func: Fun,
+    inst: InstRow,
+    mode: CastMode
+) {
+    let operand_id = env.program.op(inc(inst.a));
+    let source = int_kind(in builder, in types, func.value_ty(operand_id));
+    let target = int_kind(in builder, in types, inst.ty);
+    let lean_type = primitive(in builder, types.node(inst.ty).name);
+    let scratch = builder.at();
+    value(inout builder, operand_id);
+    let operand = builder.since(scratch);
+    let (guard, converted) = match mode {
+        CastMode::Checked => {
+            let (fits, converted) = narrow_machine_integer(
+                inout builder,
+                source,
+                target,
+                in lean_type,
+                operand
+            );
+            let guard = overflow_guard(inout builder, fits);
+            (Option::Some(guard), converted)
+        },
+        CastMode::OfInt => {
+            let converted = total_machine_integer(inout builder, source, in lean_type, operand);
+            (Option::None, converted)
+        },
+        CastMode::Saturating => {
+            let converted = saturating_machine_integer(
+                inout builder,
+                source,
+                target,
+                in lean_type,
+                operand
+            );
+            (Option::None, converted)
+        },
+    };
+
+    let start = builder.at();
+    match guard {
+        Option::Some(check) => builder.put(check),
+        Option::None => {},
+    }
+    let_dest(inout builder, in types, in env, inst);
+    builder.put(converted);
+    let_dest_end(inout builder, in types, in env, inst);
+    let statements = builder.cut(start);
+    builder.words.truncate(scratch);
+    builder.paste(in statements);
 }
 
 // Statements of instruction `inst`; returns how many.
@@ -1420,6 +1533,40 @@ fn instruction(
         let_dest_end(inout builder, in types, in env, inst);
         return 1;
     }
+    if checked_narrowing(
+        in env.program,
+        in builder.names,
+        in types,
+        in env.world,
+        in emitter.func,
+        inst,
+        emitter.failure
+    ) {
+        sync_frame(inout builder, in emitter);
+        integer_conversion_instruction(
+            inout builder,
+            in types,
+            in env,
+            in emitter.func,
+            inst,
+            CastMode::Checked
+        );
+        return inc(SYNC_AND_CALL_STATEMENTS);
+    }
+    match total_integer_conversion(in builder, in types, in env, in emitter.func, inst) {
+        Option::Some(mode) => {
+            integer_conversion_instruction(
+                inout builder,
+                in types,
+                in env,
+                in emitter.func,
+                inst,
+                mode
+            );
+            return 1;
+        },
+        Option::None => {},
+    }
     let divisor = checked_zero_divisor(
         in env.program,
         in builder.names,
@@ -1428,7 +1575,7 @@ fn instruction(
         inst,
         emitter.failure
     );
-    let overflow = checked_binary_overflow(
+    let overflow = checked_arithmetic_overflow(
         in env.program,
         in builder.names,
         in types,
@@ -1444,7 +1591,7 @@ fn instruction(
         value(inout builder, divisor);
         builder.zero_divisor_end();
     } else if overflow {
-        binary_overflow_guard(inout builder, in types, in env.program, inst);
+        arithmetic_overflow_guard(inout builder, in types, in env.program, inst);
     }
     let_dest(inout builder, in types, in env, inst);
     if op == Op::Const {
