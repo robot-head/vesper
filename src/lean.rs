@@ -22,7 +22,8 @@ mod seq_lean;
 /// Generated fuel binder of total companions; `$` keeps it out of source names.
 const FUEL: &str = "$fuel";
 /// The keep-writes capability of a function that may abort across `inout`.
-const SYNC: &str = "$sync";
+pub(crate) const SYNC: &str = "$sync";
+pub(crate) const FAIL_EFFECT: &str = "Fail";
 fn fuel_name(function: &str) -> Result<Name, String> {
     source_name(&format!("{function}$fuel"))
 }
@@ -193,7 +194,7 @@ fn fail_action(value: Term) -> Term {
         vec![DS::Bind {
             pattern: LP::Bind(impossible.clone()),
             action: app(
-                effect_operation("Fail", "raise").expect("fixed effect"),
+                effect_operation(FAIL_EFFECT, "raise").expect("fixed effect"),
                 [value],
             ),
         }],
@@ -201,6 +202,27 @@ fn fail_action(value: Term) -> Term {
             value: Box::new(reference(&impossible)),
         },
     )
+}
+pub(crate) fn try_action(operand: Term) -> Term {
+    Term::Match {
+        scrutinee: Box::new(operand),
+        arms: vec![
+            MatchArm {
+                pattern: ctor_pattern(
+                    fixed_name(&["Except", "ok"]).rooted(),
+                    vec![LP::Bind(fixed("$value"))],
+                ),
+                body: pure(named("$value")),
+            },
+            MatchArm {
+                pattern: ctor_pattern(
+                    fixed_name(&["Except", "error"]).rooted(),
+                    vec![LP::Bind(fixed("$error"))],
+                ),
+                body: fail_action(named("$error")),
+            },
+        ],
+    }
 }
 fn overflow_action() -> Term {
     fail_action(Term::Ref(fixed_name(&["ArithOverflow", "mk"])))
@@ -1695,6 +1717,7 @@ struct Layer {
     base: Term,
     child: Term,
     effect: Effect,
+    dictionary: Ident,
     frame: Vec<usize>,
     frame_ty: Term,
     ops: BTreeMap<String, OpInfo>,
@@ -3245,26 +3268,7 @@ impl Generator<'_> {
                 let value = self.expr(v, out)?;
                 self.sync_abort(out)?;
                 let t = self.temp();
-                let action = Term::Match {
-                    scrutinee: Box::new(value),
-                    arms: vec![
-                        MatchArm {
-                            pattern: ctor_pattern(
-                                fixed_name(&["Except", "ok"]).rooted(),
-                                vec![LP::Bind(fixed("$value"))],
-                            ),
-                            body: pure(named("$value")),
-                        },
-                        MatchArm {
-                            pattern: ctor_pattern(
-                                fixed_name(&["Except", "error"]).rooted(),
-                                vec![LP::Bind(fixed("$error"))],
-                            ),
-                            body: fail_action(named("$error")),
-                        },
-                    ],
-                };
-                bind_local(out, t.clone(), action, None);
+                bind_local(out, t.clone(), try_action(value), None);
                 reference(&t)
             }
             ExprKind::Index(..) if let Some(term) = self.seq_expr(e, out) => term?,
@@ -3653,18 +3657,56 @@ impl Generator<'_> {
             .functions
             .get(n)
             .ok_or_else(|| format!("unknown Lean callee {n}"))?;
+        let solved = self.world.calls.get(&(e.span.start, e.span.end)).cloned();
         let mut evidence_args = vec![];
         for (index, req) in function_requirements(f).iter().enumerate() {
-            if let Some(label) = &req.label
-                && let Some(cap) = self.caps.get(label)
+            let evidence = if let Some(label) = &req.label {
+                self.caps
+                    .get(label)
+                    .map(|cap| self.evidence(cap))
+                    .transpose()?
+            } else if req.name == FAIL_EFFECT
+                && crate::lean_ir::is_generator_next(self.world, n, &f.params)
             {
+                let args = req
+                    .args
+                    .iter()
+                    .map(|ty| {
+                        solved
+                            .as_ref()
+                            .map_or_else(|| ty.clone(), |solved| substitute(ty, solved))
+                    })
+                    .collect::<Vec<_>>();
+                // Pass the lexical dictionary explicitly. Lean's local
+                // instance inference can reuse evidence from a preceding
+                // handler with the same CPS type.
+                self.layers
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, layer)| {
+                        layer.effect.label.is_none()
+                            && layer.effect.name == req.name
+                            && layer.effect.args == args
+                    })
+                    .map(|(layer_index, layer)| {
+                        self.evidence(&CapBinding {
+                            effect: layer.effect.clone(),
+                            term: reference(&layer.dictionary),
+                            depth: layer_index + 1,
+                        })
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            if let Some(value) = evidence {
                 evidence_args.push(Argument::Named {
                     name: ident(&format!("$cap{index}"))?,
-                    value: self.evidence(cap)?,
+                    value,
                 });
             }
         }
-        let solved = self.world.calls.get(&(e.span.start, e.span.end)).cloned();
         let mut arguments = f
             .generics
             .iter()
@@ -4512,6 +4554,7 @@ impl Generator<'_> {
             base: parent,
             child: child.clone(),
             effect: effect.clone(),
+            dictionary: dictionary.clone(),
             frame: frame_ids.clone(),
             frame_ty,
             ops: infos,
