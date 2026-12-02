@@ -425,6 +425,8 @@ const SWAP_LABEL: Str = "Swap";
 const SWAP_OPERANDS: u64 = 2;
 const SWAP_LOCAL: u64 = 0;
 const SWAP_FIELD: u64 = 1;
+// A narrow element view's local: the form's tag, the local, its stride.
+const SWAP_VIEW: u64 = 2;
 // `extend_ascii_lowercase` of a `ChunkSeq[u8]` (#4621): the form, the
 // receiver's local, whether the source is a `ChunkSeq`, then the receiver
 // field's offsets (as `SEQ_EXTEND`'s).
@@ -4581,7 +4583,10 @@ impl Gen {
                     // An eight-byte integer element named in place
                     // (`bind_alias`): any other view stays with the walk.
                     // (A `None` arm binds nothing.)
-                    if stride != STRIDE_WORD
+                    if (stride != STRIDE_WORD
+                        && stride != STRIDE_BYTE
+                        && stride != STRIDE_HALF
+                        && stride != STRIDE_QUARTER)
                         || u64_at(in self.fused, add(fused, FUSED_LANE)) != LANE_I64
                     {
                         return false;
@@ -4590,8 +4595,15 @@ impl Gen {
                     if k == NONE64 || self.split_of(k) != NONE64 {
                         return false;
                     }
+                    // A narrow view lent to a call is lent as scratch and
+                    // written back (`element_writebacks`), which a plan
+                    // does not carry.
+                    if stride != STRIDE_WORD && self.body_view_lent(bound) {
+                        return false;
+                    }
                     kind = INST_BIND_VIEW;
                     self.view_locals.push(k);
+                    self.view_locals.push(stride);
                     extra.push(k);
                 } else if bound == NONE64 {
                     extra.push(NO_LOCAL);
@@ -5672,12 +5684,19 @@ impl Gen {
                 return false;
             }
             let l = self.body_local(in h, wrapping_sub(root, 1));
-            if l == NONE64 || !self.body_is_view_local(l) {
+            let stride = self.body_view_stride(l);
+            if l == NONE64 || stride == 0 {
                 return false;
             }
             extra.push(SEQ_REPLACE);
-            extra.push(SWAP_LOCAL);
-            extra.push(l);
+            if stride == STRIDE_WORD {
+                extra.push(SWAP_LOCAL);
+                extra.push(l);
+            } else {
+                extra.push(SWAP_VIEW);
+                extra.push(l);
+                extra.push(stride);
+            }
             return true;
         }
         if chunk && n == 1 && self.ctx.names.spells(label, in CLEAR_LABEL.as_bytes()) {
@@ -8178,13 +8197,43 @@ impl Gen {
     }
 
     // Whether local `l` was named by a view bind of this function.
-    fn body_is_view_local(in self, l: u64) -> bool {
-        for k in 0..self.view_locals.len() {
-            if u64_at(in self.view_locals, k) == l {
-                return true;
+    // Whether a call of this function takes local `name` (the index its
+    // `Bind` names) as an argument.
+    fn body_view_lent(in self, name: u64) -> bool {
+        let f = self.program.function(self.fi);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = self.program.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                let inst = self.program.inst(ii);
+                if inst.op != Op::Call {
+                    continue;
+                }
+                let nargs = self.program.op(inc(inst.a));
+                for k in 0..nargs {
+                    let at = add(add(inst.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                    let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+                    if root != 0 && wrapping_sub(root, 1) == name {
+                        return true;
+                    }
+                }
             }
         }
         false
+    }
+
+    // Its element's stride, or 0 when it is none.
+    fn body_view_stride(in self, l: u64) -> u64 {
+        let mut k: u64 = 0;
+        loop {
+            if add(k, 1) >= self.view_locals.len() {
+                break;
+            }
+            if u64_at(in self.view_locals, k) == l {
+                return u64_at(in self.view_locals, inc(k));
+            }
+            k = add(k, 2);
+        }
+        0
     }
 
     // Whether value index `v`'s fused read is hoisted (`FUSED_ALWAYS`).
