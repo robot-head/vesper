@@ -5131,8 +5131,16 @@ fn closed(n: u64) -> u64 {
     close(inout flow, 1, 7);
     flow.steps.len()
 }
+struct Tree {
+    children: ChunkSeq[Tree],
+    tag: u64,
+}
+fn leaf(n: u64) -> u64 {
+    let t = Tree { children: ChunkSeq::new[Tree](), tag: n };
+    t.tag
+}
 fn main() -> i64 {
-    wrapping_i64(nested(3) ^ temp_names(2) ^ banks(2) ^ closed(3))
+    wrapping_i64(nested(3) ^ temp_names(2) ^ banks(2) ^ closed(3) ^ leaf(5))
 }
 ";
 

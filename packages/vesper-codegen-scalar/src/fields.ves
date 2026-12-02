@@ -25,6 +25,9 @@ const ELEMENT_IS_AGGREGATE: u64 = 1;
 const NO_SCALAR_TYPE: u64 = 0;
 // No type or layout (`layout_of` of a type it cannot lay out).
 const NONE32: u32 = 4294967295;
+// How deep a drop tree nests sequences before the plan gives up (a type
+// that owns itself through a sequence has no finite tree).
+const MAX_DROP_TREE_DEPTH: u64 = 8;
 // A sequence element that is itself a sequence is its eight-byte handle.
 const SEQ_HANDLE_STRIDE: u64 = 8;
 // The words of a product node with no fields: its tag and count.
@@ -146,17 +149,29 @@ impl Gen {
         self.body_seq_node(seq, inout r#out)
     }
 
-    // `encode_drop_tree_world` of a sequence type whose elements need a
-    // drop: `[NODE_SEQ, 1, stride, hash, aggregate, scalar type, element
-    // tree]`. The element tree is a string, a sequence of the same kind, or a
-    // struct or enum that owns something (`body_drop_tree`). False for an
-    // element that holds a box (`elem_needs_drop` frees it, though
-    // `type_needs_drop` does not name it) or has no stride.
+    // `encode_drop_tree_world` of a sequence type: `[NODE_SEQ, elements need
+    // a drop, stride, hash, aggregate, scalar type]`, then the element tree
+    // when they do. The element tree is a string, a sequence, or a struct or
+    // enum that owns something (`body_drop_tree`). False for an element that
+    // holds a box (`elem_needs_drop` frees it, though `type_needs_drop` does
+    // not name it), one with no stride, or a type that owns itself through
+    // sequences deeper than `MAX_DROP_TREE_DEPTH` (the walk keeps those).
     fn body_seq_node(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
+        if self.drop_depth >= MAX_DROP_TREE_DEPTH {
+            return false;
+        }
+        self.drop_depth = add(self.drop_depth, 1);
+        let ok = self.body_seq_node_at(seq, inout r#out);
+        self.drop_depth = wrapping_sub(self.drop_depth, 1);
+        ok
+    }
+
+    fn body_seq_node_at(inout self, seq: u32, inout r#out: ChunkSeq[u64]) -> bool {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(seq, 0));
         if contains_box(inout self.ctx, elem) {
             return false;
         }
+        let needs = type_needs_drop(inout self.ctx, elem);
         let mark = self.layouts.mark();
         let el = layout_of(
             inout self.layouts,
@@ -187,12 +202,12 @@ impl Gen {
             return false;
         }
         r#out.push(NODE_SEQ);
-        r#out.push(ELEMENTS_NEED_DROP);
+        r#out.push(if needs { ELEMENTS_NEED_DROP } else { 0 });
         r#out.push(stride);
         r#out.push(self.body_display_hash(elem));
         r#out.push(if aggregate { ELEMENT_IS_AGGREGATE } else { 0 });
         r#out.push(scalar_ty);
-        self.body_drop_tree(elem, inout r#out)
+        !needs || self.body_drop_tree(elem, inout r#out)
     }
 
     // `encode_drop_tree_world` of a value of type `t` that owns something:
