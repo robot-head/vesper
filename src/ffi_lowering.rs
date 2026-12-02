@@ -2183,9 +2183,10 @@ pub mod plan_probe {
         match rest {
             [BODY_RESULT_UNIT, ..] => {}
             [BODY_RESULT_SCALAR, word, ..] => key.push(carrier(*word)),
-            [BODY_RESULT_OPTION_HANDLE | BODY_RESULT_CWSTR | BODY_RESULT_CSTR, ..] => {
-                key.push(SIGNATURE_WORD)
-            }
+            [
+                BODY_RESULT_OPTION_HANDLE | BODY_RESULT_CWSTR | BODY_RESULT_CSTR,
+                ..,
+            ] => key.push(SIGNATURE_WORD),
             _ => return None,
         }
         Some(key)
