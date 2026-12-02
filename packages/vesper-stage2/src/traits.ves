@@ -34,11 +34,12 @@ use @vesper/ast::{
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{
     TyKind, Types, Vars, fits_type_budget, MAX_MONO_DEPTH, MAX_MONO_INSTANCES, MAX_MONO_TYPE_SIZE,
-    substitute, vars_new
+    bind_type_parameters, substitute, vars_new
 };
 use @vesper/check-data::util::{copy_seq, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR};
+use @vesper/place-ir-lower::ops::{stream_receiver_vars};
 use @vesper/wasm-backend::ir::{Pair};
 
 const NONE32: u32 = 4294967295;
@@ -158,6 +159,17 @@ pub fn is_stub(in tr: TraitInfo, sym: u32) -> bool {
     u32_at(in tr.is_stub, w(sym)) != 0
 }
 
+pub fn has_pact_bounds(in tr: TraitInfo, function: u32) -> bool {
+    for i in 0..tr.bounds.len() {
+        if let Option::Some(bound) = tr.bounds.try_get(i) {
+            if bound.owner == function {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn mark_for_instantiation(inout tr: TraitInfo, sym: u32) {
     set_by_symbol(inout tr.specialized, sym, 1);
 }
@@ -247,58 +259,6 @@ pub fn bound_stub(in tr: TraitInfo, owner: u32, param: u32, method: u32) -> u32 
     NONE32
 }
 
-// Whether `ty` is an instance of `pat`, whose names `gens` are variables;
-// binds them in `vars`.
-pub fn ty_bind(
-    inout types: Types,
-    pat: u32,
-    ty: u32,
-    in gens: ChunkSeq[u32],
-    g0: u64,
-    gn: u64,
-    inout vars: Vars
-) -> bool {
-    let pk = types.kind(pat);
-    if pk == TyKind::Named && types.arity(pat) == 0 {
-        let pn = types.name(pat);
-        for i in 0..gn {
-            match gens.try_get(wrapping_add(g0, i)) {
-                Option::Some(g) => {
-                    if g == pn {
-                        let had = vars.get(pn);
-                        if had != NONE32 {
-                            return had == ty;
-                        }
-                        vars.set(pn, ty);
-                        return true;
-                    }
-                },
-                Option::None => {},
-            }
-        }
-    }
-    if pat == ty {
-        return true;
-    }
-    if pk != types.kind(ty) || types.arity(pat) != types.arity(ty) {
-        return false;
-    }
-    if pk == TyKind::Named && types.name(pat) != types.name(ty) {
-        return false;
-    }
-    if pk != TyKind::Named && pk != TyKind::Tuple {
-        return false;
-    }
-    for i in 0..types.arity(pat) {
-        let pa = types.arg(pat, i);
-        let ta = types.arg(ty, i);
-        if !ty_bind(inout types, pa, ta, in gens, g0, gn, inout vars) {
-            return false;
-        }
-    }
-    true
-}
-
 // The generated function of conformance `ci` for `method`, or NONE32.
 pub fn conf_fn(in tr: TraitInfo, ci: u64, method: u32) -> u32 {
     let c = conf_at(in tr, ci);
@@ -332,7 +292,7 @@ fn conf_covers(
         return c.self_ty == recv;
     }
     let mut vars = vars_new();
-    ty_bind(inout types, c.self_ty, recv, in tr.conf_gens, w(c.g0), w(c.gn), inout vars)
+    bind_type_parameters(in types, c.self_ty, recv, in tr.conf_gens, w(c.g0), w(c.gn), inout vars)
 }
 
 // The conformance whose generated function implements `method` for
@@ -682,12 +642,19 @@ pub fn stub_name(inout names: Names, trait_name: u32, method: u32) -> u32 {
 // ---------------------------------------------------------------------------
 // What the first check records
 
+pub enum TraitCallSite: _ {
+    Explicit = 0,
+    StreamConvert = 1,
+    StreamNext = 2,
+}
+
 // A trait call at `s0..s1` in function `caller`: resolved to `target` (a
 // generated function, or the stub of a bound when `stub`) for receiver
 // type `recv`.
 pub copy struct TraitCall {
     s0: u64,
     s1: u64,
+    site: u8,
     caller: u32,
     target: u32,
     recv: u32,
@@ -745,6 +712,7 @@ impl TraitCalls {
                     self.calls.push(TraitCall {
                         s0: call.s0,
                         s1: call.s1,
+                        site: TraitCallSite::Explicit,
                         caller: caller,
                         target: target,
                         recv: conf.self_ty,
@@ -876,6 +844,7 @@ pub copy struct Rename {
     ctx: u32,
     s0: u64,
     s1: u64,
+    site: u8,
     target: u32,
     pass0: u8,
     inst: bool,
@@ -997,6 +966,7 @@ fn copy_renames(in seq: ChunkSeq[Rename]) -> ChunkSeq[Rename] {
                     ctx: v.ctx,
                     s0: v.s0,
                     s1: v.s1,
+                    site: v.site,
                     target: v.target,
                     pass0: v.pass0,
                     inst: v.inst
@@ -1129,18 +1099,25 @@ pub fn inst_vars(in plan: MonoPlan, ctx: u32) -> Vars {
     vars
 }
 
-fn rename_lt(in a: Rename, ctx: u32, s0: u64, s1: u64) -> bool {
+fn rename_lt(in a: Rename, ctx: u32, s0: u64, s1: u64, site: u8) -> bool {
     if a.ctx != ctx {
         return a.ctx < ctx;
     }
     if a.s0 != s0 {
         return a.s0 < s0;
     }
-    a.s1 < s1
+    if a.s1 != s1 {
+        return a.s1 < s1;
+    }
+    a.site < site
 }
 
 // The rename of the call at original span `s0..s1` in instance `ctx`.
 pub fn find_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64) -> Option[Rename] {
+    find_site_rename(in plan, ctx, s0, s1, TraitCallSite::Explicit)
+}
+
+pub fn find_site_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64, site: u8) -> Option[Rename] {
     let mut lo: u64 = 0;
     let mut hi = plan.renames.len();
     loop {
@@ -1152,7 +1129,7 @@ pub fn find_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64) -> Option[Rena
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
-        if rename_lt(in r, ctx, s0, s1) {
+        if rename_lt(in r, ctx, s0, s1, site) {
             lo = wrapping_add(mid, 1);
         } else {
             hi = mid;
@@ -1160,7 +1137,7 @@ pub fn find_rename(in plan: MonoPlan, ctx: u32, s0: u64, s1: u64) -> Option[Rena
     }
     match plan.renames.try_get(lo) {
         Option::Some(r) => {
-            if r.ctx == ctx && r.s0 == s0 && r.s1 == s1 {
+            if r.ctx == ctx && r.s0 == s0 && r.s1 == s1 && r.site == site {
                 Option::Some(r)
             } else {
                 Option::None
@@ -1190,7 +1167,7 @@ fn first_pass(in a: IrAst, sym: u32) -> u8 {
 }
 
 // Whether `ty` mentions one of the generic parameters of `f`.
-fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> bool {
+pub fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> bool {
     let k = types.kind(ty);
     if k == TyKind::Named && types.arity(ty) == 0 {
         let nm = types.name(ty);
@@ -1253,10 +1230,19 @@ struct Planner {
     co_next: ChunkSeq[u32],
 }
 
-fn push_rename(inout p: Planner, ctx: u32, s0: u64, s1: u64, target: u32, pass0: u8, inst: bool) {
+fn push_rename(
+    inout p: Planner,
+    ctx: u32,
+    s0: u64,
+    s1: u64,
+    site: u8,
+    target: u32,
+    pass0: u8,
+    inst: bool
+) {
     p.plan
         .renames
-        .push(Rename { ctx: ctx, s0: s0, s1: s1, target: target, pass0: pass0, inst: inst });
+        .push(Rename { ctx: ctx, s0: s0, s1: s1, site, target: target, pass0: pass0, inst: inst });
 }
 
 // `Mono::instance`: the instance of `origin` at `vars` (in the order of
@@ -1459,6 +1445,58 @@ fn callee_evidence(
     r#out
 }
 
+fn visit_stream_pact(
+    inout p: Planner,
+    in a: IrAst,
+    in tr: TraitInfo,
+    inout names: Names,
+    inout types: Types,
+    ctx: u32,
+    caller: FnR,
+    call: TraitCall,
+    in caller_vars: Vars
+) {
+    let method = match fn_of(in a, call.target) {
+        Option::Some(method) => method,
+        Option::None => return,
+    };
+    let mut target = call.target;
+    let specialize = method.generic_count != 0;
+    if specialize {
+        // The first check admits receiver-inferred generic stream calls
+        // that have mode bounds only. The loop stores the concrete function.
+        let receiver = substitute(inout types, call.recv, in caller_vars);
+        if mentions_generic(in a, in types, in caller, receiver) || has_pact_bounds(in tr, target) {
+            return;
+        }
+        let bound = match stream_receiver_vars(in a, in types, method, receiver) {
+            Option::Some(bound) => bound,
+            Option::None => return,
+        };
+        let evidence = ChunkSeq::new[u64]();
+        target = instance(
+            inout p,
+            in a,
+            in tr,
+            inout names,
+            in types,
+            target,
+            in bound,
+            in evidence
+        );
+    }
+    push_rename(
+        inout p,
+        ctx,
+        call.s0,
+        call.s1,
+        call.site,
+        target,
+        first_pass(in a, call.target),
+        specialize
+    );
+}
+
 // Visits the calls of function `fsym` in instance context `ctx` under
 // `vars`.
 fn visit(
@@ -1490,7 +1528,7 @@ fn visit(
         if c.boxed {
             let stub = vtable_stub_name(inout names, c.trait_name, c.method);
             mark_boxed(inout p.plan, c.trait_name);
-            push_rename(inout p, ctx, c.s0, c.s1, stub, first_pass(in a, c.target), false);
+            push_rename(inout p, ctx, c.s0, c.s1, c.site, stub, first_pass(in a, c.target), false);
         } else if c.stub {
             let recv = substitute(inout types, c.recv, in vars);
             if mentions_generic(in a, in types, in f, recv) {
@@ -1504,8 +1542,8 @@ fn visit(
             let cr = conf_at(in tr, conf);
             if cr.gn > 0 && needs_instance(in tr, target) {
                 let mut hv = vars_new();
-                let _ok = ty_bind(
-                    inout types,
+                let _ok = bind_type_parameters(
+                    in types,
                     cr.self_ty,
                     recv,
                     in tr.conf_gens,
@@ -1524,12 +1562,32 @@ fn visit(
                     in hv,
                     in evs
                 );
-                push_rename(inout p, ctx, c.s0, c.s1, name, first_pass(in a, target), true);
+                push_rename(inout p, ctx, c.s0, c.s1, c.site, name, first_pass(in a, target), true);
             } else {
-                push_rename(inout p, ctx, c.s0, c.s1, target, first_pass(in a, target), false);
+                push_rename(
+                    inout p,
+                    ctx,
+                    c.s0,
+                    c.s1,
+                    c.site,
+                    target,
+                    first_pass(in a, target),
+                    false
+                );
             }
+        } else if c.site != TraitCallSite::Explicit {
+            visit_stream_pact(inout p, in a, in tr, inout names, inout types, ctx, f, c, in vars);
         } else if !needs_instance(in tr, c.target) {
-            push_rename(inout p, ctx, c.s0, c.s1, c.target, first_pass(in a, c.target), false);
+            push_rename(
+                inout p,
+                ctx,
+                c.s0,
+                c.s1,
+                c.site,
+                c.target,
+                first_pass(in a, c.target),
+                false
+            );
         }
     }
     let mut gcur = u32_at(in p.gc_head, w(fsym));
@@ -1573,7 +1631,16 @@ fn visit(
         }
         let evs = callee_evidence(in p, in tr, inout types, ctx, g.callee, in args, g.s0);
         let name = instance(inout p, in a, in tr, inout names, in types, g.callee, in args, in evs);
-        push_rename(inout p, ctx, g.s0, g.s1, name, first_pass(in a, g.callee), true);
+        push_rename(
+            inout p,
+            ctx,
+            g.s0,
+            g.s1,
+            TraitCallSite::Explicit,
+            name,
+            first_pass(in a, g.callee),
+            true
+        );
     }
     let mut next_coercion = u32_at(in p.co_head, w(fsym));
     loop {
@@ -1637,8 +1704,8 @@ fn dyn_vtable(
         let cr = conf_at(in tr, conf);
         let target = if cr.gn > 0 && needs_instance(in tr, generated) {
             let mut hv = vars_new();
-            let _ok = ty_bind(
-                inout types,
+            let _ok = bind_type_parameters(
+                in types,
                 cr.self_ty,
                 ty,
                 in tr.conf_gens,
@@ -1693,7 +1760,7 @@ fn sort_renames(inout rs: ChunkSeq[Rename]) {
                 Option::Some(v) => v,
                 Option::None => break,
             };
-            if !rename_lt(in x, y.ctx, y.s0, y.s1) {
+            if !rename_lt(in x, y.ctx, y.s0, y.s1, y.site) {
                 break;
             }
             let _ = rs.try_set(j, y);

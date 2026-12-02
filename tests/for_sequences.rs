@@ -103,6 +103,109 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_resumes_strict_integer_operands_in_evaluation_order() {
+    let source = r#"
+gen fn items() -> u64 {
+    let mut state: u64 = 6;
+    let sum: u64 = { yield 2; state } +% { state = 9; yield 3; state };
+    yield sum;
+    yield state *% { state = 1; yield 4; 2u64 };
+    if 1 < { yield 0; state } { yield 100; }
+    if { yield 0; state } > 1 { yield 100; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(
+        differential("generator_strict_integer_operands", source),
+        42
+    );
+}
+
+#[test]
+fn generator_integer_operator_failure_follows_operand_suspensions() {
+    let source = r#"
+gen fn quotient(divisor: u64) -> u64 eff [Fail[RuntimeError]] {
+    yield { yield 17; 84u64 } / { yield 25; divisor };
+    yield 100;
+}
+fn main() -> u64 {
+    let mut source = quotient(0);
+    let mut sum: u64 = 0;
+    let failed = handle Fail[RuntimeError] in {
+        for item in inout source { sum = wrapping_add(sum, item); }
+        false
+    } with { return value => value, raise(error, _) => true, };
+    let fused = handle Fail[RuntimeError] in {
+        match source.next() { Option::None => true, _ => false, }
+    } with { return value => value, raise(error, _) => false, };
+    if failed && fused { sum } else { 0 }
+}
+"#;
+    assert_eq!(
+        differential("generator_integer_operator_failure", source),
+        42
+    );
+}
+
+#[test]
+fn generator_integer_operands_keep_their_declared_types() {
+    let checked = checked(
+        r#"
+gen fn items(left: u32, right: u64) -> u64 {
+    yield { yield 0; left } +% { yield 0; right };
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0200"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn generator_resumes_float_operands_at_their_declared_widths() {
+    let source = r#"
+gen fn items() -> u64 {
+    let mut state: f32 = 16777216.0f32;
+    let rounded = { yield 2; state } + { state = 3.0f32; yield 3; 1.0f32 };
+    let equal = { yield 5; rounded } == 16777216.0f32;
+    if equal { yield 7; }
+    let doubled: f32 = 2.0 * { yield 0; state };
+    if doubled == 6.0f32 { yield 9; }
+    let quotient = { yield 4; 20.0f64 } / { yield 1; 0.0f64 };
+    if quotient == (1.0f64 / 0.0f64) { yield 11; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_float_operands", source), 42);
+}
+
+#[test]
+fn generator_float_operands_reject_mixed_widths() {
+    let checked = checked(
+        r#"
+gen fn items(left: f32, right: f64) -> u64 {
+    let _mixed: f32 = { yield 0; left } + { yield 0; right };
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0200"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
 fn generator_saves_evaluated_tuple_and_sink_operands_once() {
     let source = r#"
 fn sum(sink left: u64, sink right: u64) -> u64 {
@@ -110,7 +213,7 @@ fn sum(sink left: u64, sink right: u64) -> u64 {
 }
 gen fn items() -> u64 {
     let mut value: u64 = 3;
-    let pair: (u64, u64) = (value, { value = 9; yield value; value });
+    let pair: (u64, u64) = (widen_u64(value), { value = 9; yield value; value });
     let (left, right) = pair;
     yield sum(sink left, sink { yield 2; right });
     yield sum(sink value, sink { value = 8; yield value; 2u64 });
@@ -147,6 +250,78 @@ fn main() -> u64 {
         differential("generator_range_and_delegate_sources", source),
         42
     );
+}
+
+#[test]
+fn generator_resumes_while_initializing_an_owned_stream_loop() {
+    let source = r#"
+gen fn child(value: u64) -> u64 { yield value; yield 12; }
+copy struct Cursor { value: u64 }
+impl Cursor {
+    fn next(inout self) -> Option[u64] {
+        let value = self.value;
+        self.value = 0;
+        if value == 0 { Option::None } else { Option::Some(value) }
+    }
+}
+copy struct Source { value: u64 }
+impl Source {
+    fn into_stream(sink self) -> Cursor { Cursor { value: self.value } }
+}
+fn one(value: u64) -> Source { Source { value } }
+gen fn parent() -> u64 {
+    let mut initializations: u64 = 0;
+    for item in {
+        yield 2;
+        initializations = wrapping_add(initializations, 1);
+        yield 3;
+        child(19)
+    } {
+        if !{ yield 0; initializations == 1 } { yield 100; }
+        yield item;
+    }
+    for item in { yield 1; one(5) } { yield item; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in parent() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_owned_stream_source", source), 42);
+}
+
+#[test]
+fn generator_applies_try_after_its_operand_resumes() {
+    let source = r#"
+fn item(ok: bool) -> Result[u64, RuntimeError] {
+    if ok { Result::Ok(22) } else { Result::Err(RuntimeError::DivisionByZero) }
+}
+gen fn items(ok: bool) eff [Fail[RuntimeError]] {
+    let value: u64 = ({ yield 20; item(ok) })?;
+    yield value;
+}
+fn main() -> u64 {
+    let mut good = items(true);
+    let sum = handle Fail[RuntimeError] in {
+        let mut sum: u64 = 0;
+        for value in inout good { sum = wrapping_add(sum, value); }
+        sum
+    } with { return x => x, raise(e, k) => 0, };
+    let mut bad = items(false);
+    let first = handle Fail[RuntimeError] in { bad.next() }
+        with { return x => x, raise(e, k) => Option::None, };
+    let failed = handle Fail[RuntimeError] in { bad.next(); false }
+        with { return x => x, raise(e, k) => true, };
+    let fused = handle Fail[RuntimeError] in { bad.next() }
+        with { return x => x, raise(e, k) => Option::Some(0), };
+    match (first, failed, fused) {
+        (Option::Some(20), true, Option::None) => sum,
+        _ => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_try_operand", source), 42);
 }
 
 #[test]
@@ -236,6 +411,38 @@ fn main() -> u64 {
 }
 "#;
     assert_eq!(differential("generator_stream_traits", source), 42);
+}
+
+#[test]
+fn generator_pacts_resolve_float_and_narrow_integer_items() {
+    let source = r#"
+gen fn floats(start: f32) -> f32 {
+    yield start;
+    yield start * 2.0f32;
+}
+gen fn narrow(start: i32) -> i32 {
+    yield start;
+    yield wrapping_add(start, 1);
+}
+fn main() -> u64 {
+    let mut floats = floats(1.25f32);
+    let mut narrow = narrow(-21i32);
+    let a = Stream::next(inout floats);
+    let b = EffStream::next(inout floats);
+    let c = Stream::next(inout narrow);
+    let d = EffStream::next(inout narrow);
+    let float_end = Stream::next(inout floats);
+    let narrow_end = Stream::next(inout narrow);
+    match (a, b, c, d, float_end, narrow_end) {
+        (Option::Some(a), Option::Some(b), Option::Some(c), Option::Some(d),
+            Option::None, Option::None) => {
+            if a == 1.25f32 && b == 2.5f32 && c == -21i32 && d == -20i32 { 42 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_numeric_item_pacts", source), 42);
 }
 
 #[test]
@@ -400,14 +607,14 @@ fn values(inout calls: u64) -> ChunkSeq[u64] {
     let mut items = ChunkSeq::new[u64]();
     items.push(100);
     items.push(19);
-    items.push(23);
+    items.push(22);
     items.push(0);
     items.push(100);
     items
 }
 gen fn items() {
     let mut calls: u64 = 0;
-    for value in values(inout calls) {
+    for value in { yield 1; values(inout calls) } {
         if value == 0 { break; }
         if value == 100 { continue; }
         yield value;
@@ -420,13 +627,74 @@ fn main() -> u64 {
     let b = cursor.next();
     let c = cursor.next();
     let d = cursor.next();
-    match (a, b, c, d) {
-        (Option::Some(a), Option::Some(b), Option::None, Option::None) => wrapping_add(a, b),
+    let e = cursor.next();
+    match (a, b, c, d, e) {
+        (Option::Some(a), Option::Some(b), Option::Some(c), Option::None, Option::None) =>
+            wrapping_add(a, wrapping_add(b, c)),
         _ => 0,
     }
 }
 "#;
     assert_eq!(differential("generator_owned_sequence", source), 42);
+}
+
+#[test]
+fn generator_resumes_over_fresh_fixed_arrays() {
+    let source = r#"
+fn pairs(inout calls: u64) -> [(u64, u64); 3] {
+    calls = wrapping_add(calls, 1);
+    [(0, 99), (10, 12), (11, 8)]
+}
+gen fn items() -> u64 {
+    let mut calls: u64 = 0;
+    for (left, right) in { yield 1; pairs(inout calls) } {
+        if left == 0 { continue; }
+        yield wrapping_add(left, right);
+    }
+    for value in [2u64, 100u64] {
+        if value == 2 { break; }
+        yield value;
+    }
+    if calls != 1 { yield 100; }
+}
+fn main() -> u64 {
+    let mut cursor = items();
+    let first = cursor.next();
+    let second = cursor.next();
+    let third = cursor.next();
+    let fourth = cursor.next();
+    let fifth = cursor.next();
+    match (first, second, third, fourth, fifth) {
+        (Some(a), Some(b), Some(c), None, None) => wrapping_add(a, wrapping_add(b, c)),
+        _ => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_fixed_arrays", source), 42);
+}
+
+#[test]
+fn generator_resumes_over_named_immutable_arrays() {
+    let source = r#"
+gen fn items(values: [u64; 4]) -> u64 {
+    for value in values {
+        if value == 0 { continue; }
+        yield value;
+        if value == 20 { break; }
+    }
+    let pairs: [(u64, u64); 2] = [(1, 4), (5, 6)];
+    for (left, right) in pairs { yield wrapping_add(left, right); }
+    yield values[0];
+}
+fn main() -> u64 {
+    let mut cursor = items([3, 0, 20, 100]);
+    let mut sum: u64 = 0;
+    for item in inout cursor { sum = wrapping_add(sum, item); }
+    for _ in inout cursor { return 0; }
+    sum
+}
+"#;
+    assert_eq!(differential("generator_named_arrays", source), 42);
 }
 
 #[test]
@@ -449,6 +717,39 @@ gen fn items() -> u64 {
         "{:#?}",
         checked.diagnostics
     );
+}
+
+#[test]
+fn generator_suspends_in_sources_of_ordinary_loop_bodies() {
+    let source = r#"
+gen fn child() -> u64 { yield 11; yield 100; }
+fn sequence() -> ChunkSeq[u64] {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(12);
+    items.push(13);
+    items
+}
+gen fn parent() -> u64 {
+    let mut total: u64 = 0;
+    for item in { yield 2; child() } {
+        total = wrapping_add(total, item);
+        break;
+    }
+    for item in { yield 4; sequence() } {
+        total = wrapping_add(total, item);
+    }
+    yield total;
+}
+fn main() -> u64 {
+    let mut cursor = parent();
+    let first = cursor.next().unwrap_or(100);
+    let second = cursor.next().unwrap_or(100);
+    let third = cursor.next().unwrap_or(100);
+    let fused = cursor.next().unwrap_or(0);
+    wrapping_add(first, wrapping_add(second, wrapping_add(third, fused)))
+}
+"#;
+    assert_eq!(differential("generator_ordinary_loop_body", source), 42);
 }
 
 #[test]

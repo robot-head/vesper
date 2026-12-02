@@ -8,7 +8,7 @@
 // with effectful arrows (which need the `Id` monad in `ty`). The
 // differential compares the other functions.
 
-use @vesper/check-data::types::{Types, Vars, substitute, vars_new, TyKind, TyPass};
+use @vesper/check-data::types::{FAIL_NAME, Types, Vars, substitute, vars_new, TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, World, set_by_symbol};
 use self::ast::{
@@ -22,29 +22,30 @@ use self::ast::{
 };
 use self::build::{
     B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_DEF, K_PARTIAL, OP_ADD, OP_BOOL_AND, OP_BOOL_EQ,
-    OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, OP_AND,
-    P_BOOL, P_INT, P_RECORD, P_STRING, T, T_BOOL, T_REF, T_STRING, U_BOOL_NOT, U_NEG
+    OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, P_BOOL,
+    P_INT, P_RECORD, P_STRING, RUNTIME_ERROR_TYPE, SYNC, T, T_BOOL, T_REF, T_STRING, U_BOOL_NOT,
+    U_NEG
 };
 use self::tm::{
     arrow, arrows, let_instance, match_stmt2, app, app1, app2, app3, app_args, arm, ascribe,
-    assign as push_assign, bind_local, bind_pattern_stmt, binary, eliminate, empty, explicit,
-    anonymous, binder_sym, expr_stmt, extend, field as record_field, gapp1, gapp2, gapp3, get,
-    global, global2, if_stmt, infer, ite, lambda, let_local, let_pattern, lref, match_term, named,
-    named_arg, named_arg_sym, nat, nat_u64, p_ctor, p_tuple, p_wild, p_bind, p_nat, pos, product,
-    project, project_fixed, pure, pair_get, record, rooted2, sequence, sref, tuple, tuple_get,
-    unary, unit, update
+    assign as push_assign, bind_local, bind_pattern_stmt, binary, empty, explicit, anonymous,
+    binder_sym, expr_stmt, extend, field as record_field, gapp1, gapp2, gapp3, get, global, global2,
+    if_stmt, infer, ite, lambda, let_local, let_pattern, lref, match_term, named, named_arg,
+    named_arg_sym, nat_u64, p_ctor, p_tuple, p_wild, p_bind, p_nat, pos, product, project,
+    project_fixed, pure, pair_get, record, rooted2, sequence, sref, tuple, tuple_get, unary, unit,
+    update
 };
 use self::ty::{E_NONE, emit_ty, emit_ty_m, report, spells, ty_check, ty_error, ty_error_m};
-use self::cfg::{effectful_arrow};
+use self::cfg::{effectful_arrow, is_generator_next};
+use self::arithmetic::{
+    decide, in_range, int_kind, kind_signed, negative, op_is, overflow_action, overflow_check
+};
 use self::fn_input::{Fns, Sig};
 use self::emit::{
     LOOP_REFUSAL, X, adt_of, f32_bits, lookup_constructor, parse_index, put_u128, variant_of
 };
 
 const NONE64: u64 = 18446744073709551615;
-
-// Integer kinds: bits, plus 256 when signed; 0 is no kind.
-const SIGNED: u64 = 256;
 
 const INOUT_SLICE: Str = "Lean extraction does not model inout Slice arguments: they write through to their sequence";
 
@@ -99,6 +100,7 @@ pub copy struct Layer {
     base: T,
     child: T,
     inst: Inst,
+    dictionary: T,
     fa: u64,
     fz: u64,
     frame_ty: T,
@@ -400,6 +402,7 @@ impl G {
                     base: no_t(),
                     child: no_t(),
                     inst: no_inst(),
+                    dictionary: no_t(),
                     fa: 0,
                     fz: 0,
                     frame_ty: no_t(),
@@ -681,8 +684,6 @@ fn var(inout builder: B, in gen: G, name: u32) -> T {
 
 // ----- handler layers ------------------------------------------------------------
 
-const SYNC: Str = "$sync";
-
 // `lift_action(action, depth)`: lifts through every layer from `depth` on.
 fn lift_action(inout builder: B, in gen: G, action: T, depth: u64) -> T {
     let mut lifted = action;
@@ -938,55 +939,6 @@ fn never(in builder: B, in types: Types, ty: u32) -> bool {
     is_named(in builder, in types, ty, in "Never")
 }
 
-// `IntegerKind::from_type`.
-fn int_kind(in builder: B, in types: Types, ty: u32) -> u64 {
-    if ty == NONE32 {
-        return 0;
-    }
-    let node = types.node(ty);
-    if node.kind == TyKind::Lit {
-        if node.mode == 0 && wrapping_u64(node.lit) > 9223372036854775807 {
-            return 64;
-        }
-        return add(64, SIGNED);
-    }
-    if node.kind != TyKind::Named {
-        return 0;
-    }
-    let name = node.name;
-    if spells(in builder, name, in "u8") {
-        8
-    } else if spells(in builder, name, in "u16") {
-        16
-    } else if spells(in builder, name, in "u32") {
-        32
-    } else if spells(in builder, name, in "u64") || spells(in builder, name, in "usize") {
-        64
-    } else if spells(in builder, name, in "u128") {
-        128
-    } else if spells(in builder, name, in "i8") {
-        add(8, SIGNED)
-    } else if spells(in builder, name, in "i16") {
-        add(16, SIGNED)
-    } else if spells(in builder, name, in "i32") {
-        add(32, SIGNED)
-    } else if spells(in builder, name, in "i64") || spells(in builder, name, in "isize") {
-        add(64, SIGNED)
-    } else if spells(in builder, name, in "i128") {
-        add(128, SIGNED)
-    } else {
-        0
-    }
-}
-
-fn kind_bits(kind: u64) -> u64 {
-    kind & 255
-}
-
-fn kind_signed(kind: u64) -> bool {
-    (kind & SIGNED) != 0
-}
-
 // `ty(t)?` (`ty_monad_with_fip` over the ambient monad): checks, then
 // writes.
 fn ty(inout builder: B, in types: Types, in ctx: Y, inout gen: G, ty: u32) -> T {
@@ -1098,176 +1050,23 @@ fn box_inner(in builder: B, in types: Types, in ctx: Y, ty: u32) -> u32 {
 
 // `fail_action(value)`.
 fn fail_action(inout builder: B, value: T) -> T {
-    let impossible = builder.intern(in "$impossible");
     let mark = builder.at();
-    builder.w(1);
-    builder.w(0);
-    builder.w(2);
-    builder.text(in "Effect_Fail");
-    builder.text(in "raise");
-    let op = builder.since(mark);
-    let raise = app1(inout builder, op, value);
-    let mut stmts = empty();
-    let pattern = p_bind(inout builder, impossible);
-    bind_pattern_stmt(inout builder, inout stmts, pattern, raise);
-    let impossible_ref = lref(inout builder, impossible);
-    let absurd = eliminate(inout builder, impossible_ref);
-    sequence(inout builder, in stmts, absurd)
+    builder.fail_action_prefix();
+    builder.put(value);
+    builder.fail_action_end();
+    builder.since(mark)
 }
 
 // A fixed unrooted two-component reference.
 fn ref2(inout builder: B, in first: Str, in second: Str) -> T {
     let mark = builder.at();
-    builder.w(1);
-    builder.w(0);
-    builder.w(2);
-    builder.text(in first);
-    builder.text(in second);
+    builder.named2(in first, in second);
     builder.since(mark)
 }
 
 fn runtime_failure(inout builder: B, in variant: Str) -> T {
-    let error_ref = ref2(inout builder, in "RuntimeError", in variant);
+    let error_ref = ref2(inout builder, in RUNTIME_ERROR_TYPE, in variant);
     fail_action(inout builder, error_ref)
-}
-
-fn overflow_action(inout builder: B) -> T {
-    let error_ref = ref2(inout builder, in "ArithOverflow", in "mk");
-    fail_action(inout builder, error_ref)
-}
-
-fn decide(inout builder: B, prop: T) -> T {
-    gapp1(inout builder, in "Decidable", in "decide", prop)
-}
-
-fn nat_text(inout builder: B, in digits: Str) -> T {
-    nat(inout builder, in digits)
-}
-
-fn negative(inout builder: B, in digits: Str) -> T {
-    let magnitude = nat_text(inout builder, in digits);
-    unary(inout builder, U_NEG, magnitude)
-}
-
-fn max_text(kind: u64) -> Str {
-    let bits = kind_bits(kind);
-    if kind_signed(kind) {
-        if bits == 8 {
-            "127"
-        } else if bits == 16 {
-            "32767"
-        } else if bits == 32 {
-            "2147483647"
-        } else if bits == 64 {
-            "9223372036854775807"
-        } else {
-            "170141183460469231731687303715884105727"
-        }
-    } else if bits == 8 {
-        "255"
-    } else if bits == 16 {
-        "65535"
-    } else if bits == 32 {
-        "4294967295"
-    } else if bits == 64 {
-        "18446744073709551615"
-    } else {
-        "170141183460469231731687303715884105727"
-    }
-}
-
-fn min_text(kind: u64) -> Str {
-    let bits = kind_bits(kind);
-    if bits == 8 {
-        "128"
-    } else if bits == 16 {
-        "32768"
-    } else if bits == 32 {
-        "2147483648"
-    } else if bits == 64 {
-        "9223372036854775808"
-    } else {
-        "170141183460469231731687303715884105728"
-    }
-}
-
-fn op_is(in builder: B, op: u32, in text: Str) -> bool {
-    spells(in builder, op, in text)
-}
-
-// `in_range(op, kind, a, x)`; `ok` is false for None.
-fn in_range(inout builder: B, op: u32, neg: bool, kind: u64, a: T, x: T, inout ok: bool) -> T {
-    ok = true;
-    if !kind_signed(kind) {
-        if !neg && (op_is(in builder, op, in "+") || op_is(in builder, op, in "*")) {
-            let a_nat = project_fixed(inout builder, a, in "toNat");
-            let x_nat = project_fixed(inout builder, x, in "toNat");
-            let nat_result = binary(
-                inout builder,
-                if op_is(in builder, op, in "+") {
-                    OP_ADD
-                } else {
-                    OP_MUL
-                },
-                a_nat,
-                x_nat
-            );
-            let max_value = nat_text(inout builder, in max_text(kind));
-            let fits = binary(inout builder, OP_LE, nat_result, max_value);
-            return decide(inout builder, fits);
-        }
-        if !neg && op_is(in builder, op, in "-") {
-            let fits = binary(inout builder, OP_LE, x, a);
-            return decide(inout builder, fits);
-        }
-        if neg {
-            let zero = nat_u64(inout builder, 0);
-            return binary(inout builder, OP_BOOL_EQ, a, zero);
-        }
-        ok = false;
-        return a;
-    }
-    if !neg
-        && (op_is(in builder, op, in "+")
-            || op_is(in builder, op, in "-")
-            || op_is(in builder, op, in "*"))
-    {
-        let min = negative(inout builder, in min_text(kind));
-        let a_int = project_fixed(inout builder, a, in "toInt");
-        let x_int = project_fixed(inout builder, x, in "toInt");
-        let code = if op_is(in builder, op, in "+") {
-            OP_ADD
-        } else if op_is(in builder, op, in "-") {
-            OP_SUB
-        } else {
-            OP_MUL
-        };
-        let exact = binary(inout builder, code, a_int, x_int);
-        if kind_bits(kind) == 64 {
-            let check_sym = builder.intern(in "inI64");
-            let check_fn = sref(inout builder, check_sym);
-            return app1(inout builder, check_fn, exact);
-        }
-        let lo = binary(inout builder, OP_LE, min, exact);
-        let max_value = nat_text(inout builder, in max_text(kind));
-        let hi = binary(inout builder, OP_LE, exact, max_value);
-        let both = binary(inout builder, OP_AND, lo, hi);
-        return decide(inout builder, both);
-    }
-    if !neg && op_is(in builder, op, in "/") {
-        let min = negative(inout builder, in min_text(kind));
-        let one = negative(inout builder, in "1");
-        let a_is_min = binary(inout builder, OP_BOOL_EQ, a, min);
-        let x_is_minus_one = binary(inout builder, OP_BOOL_EQ, x, one);
-        let both = binary(inout builder, OP_BOOL_AND, a_is_min, x_is_minus_one);
-        return unary(inout builder, U_BOOL_NOT, both);
-    }
-    if neg {
-        let min = negative(inout builder, in min_text(kind));
-        return binary(inout builder, OP_BOOL_NE, a, min);
-    }
-    ok = false;
-    a
 }
 
 // `arith_term(op, kind, a, x)`.
@@ -2063,26 +1862,16 @@ fn failure_checks(
     if (op_is(in builder, op, in "/") || op_is(in builder, op, in "%"))
         && partial(in ctx, expr_id)
     {
-        let zero = nat_u64(inout builder, 0);
-        let cond = binary(inout builder, OP_BOOL_EQ, right, zero);
-        let failure = runtime_failure(inout builder, in "DivisionByZero");
-        let mut yes = empty();
-        let stmt = expr_stmt(inout builder, failure);
-        yes.push(stmt);
-        let check = if_stmt(inout builder, cond, in yes);
-        r#out.push(check);
+        let mark = builder.at();
+        builder.zero_divisor_prefix();
+        builder.put(right);
+        builder.zero_divisor_end();
+        r#out.push(builder.since(mark));
     }
     if overflow(in ctx, expr_id) && kind != 0 {
-        let mut ok = false;
-        let fits = in_range(inout builder, op, false, kind, left, right, inout ok);
-        if ok {
-            let cond = unary(inout builder, U_BOOL_NOT, fits);
-            let failure = overflow_action(inout builder);
-            let mut yes = empty();
-            let stmt = expr_stmt(inout builder, failure);
-            yes.push(stmt);
-            let check = if_stmt(inout builder, cond, in yes);
-            r#out.push(check);
+        match overflow_check(inout builder, op, kind, left, right) {
+            Option::Some(check) => r#out.push(check),
+            Option::None => {},
         }
     }
 }
@@ -2252,28 +2041,11 @@ fn expr_inner(
         );
         sync_abort(inout builder, in gen, inout r#out);
         let tmp = temp(inout builder, inout gen);
-        let value_sym = builder.intern(in "$value");
-        let error_sym = builder.intern(in "$error");
-        let mut arms = empty();
-        let ok_name = rooted2(inout builder, in "Except", in "ok");
-        let mut ok_pats = empty();
-        let value_bind = p_bind(inout builder, value_sym);
-        ok_pats.push(value_bind);
-        let ok_pat = p_ctor(inout builder, ok_name, in ok_pats);
-        let value_ref = named(inout builder, in "$value");
-        let ok_body = pure(inout builder, value_ref);
-        let ok_arm = arm(inout builder, ok_pat, ok_body);
-        arms.push(ok_arm);
-        let error_name = rooted2(inout builder, in "Except", in "error");
-        let mut error_pats = empty();
-        let error_bind = p_bind(inout builder, error_sym);
-        error_pats.push(error_bind);
-        let error_pat = p_ctor(inout builder, error_name, in error_pats);
-        let error_ref = named(inout builder, in "$error");
-        let error_body = fail_action(inout builder, error_ref);
-        let error_arm = arm(inout builder, error_pat, error_body);
-        arms.push(error_arm);
-        let action = match_term(inout builder, value, in arms);
+        let mark = builder.at();
+        builder.try_prefix();
+        builder.put(value);
+        builder.try_arms();
+        let action = builder.since(mark);
         let none = unit(inout builder);
         bind_local(inout builder, inout r#out, tmp, action, false, none);
         return lref(inout builder, tmp);
@@ -3512,24 +3284,57 @@ fn call(
     }
     let sig = ctx.env.fns.sig(w(ctx.env.fns.find(callee_name)));
     let func_index = ctx.ast.fn_index(callee_name);
-    // the capabilities of the callee's labeled requirements
+    let call_index = ctx.env.fns.call(ctx.ast.start(expr_id), ctx.ast.end(expr_id));
+    let mut vars = vars_new();
+    if call_index != NONE32 {
+        let call_row = ctx.env.fns.call_at(w(call_index));
+        for i in 0..call_row.n {
+            match ctx.env.fns.vars.try_get(add(call_row.a, i)) {
+                Option::Some(bound_var) => vars.set(bound_var.name, bound_var.ty),
+                Option::None => {},
+            }
+        }
+    }
+    // Labeled requirements and lexical Fail evidence for generator polls.
     let mut evidence_args = empty();
     if func_index != NONE {
         let reqs = requirements(in types, in ctx, func_index);
         for index in 0..reqs.len() {
             let req = types.effect_at(u64_at(in reqs, index));
-            if req.label != 0 {
-                let cap = gen.cap(wrapping_sub(req.label, 1));
-                if !cap.removed {
-                    let cap_sym = builder.numbered(in "$cap", index);
-                    let cap_evidence = evidence(inout builder, in gen, cap);
-                    let cap_arg = named_arg_sym(inout builder, cap_sym, cap_evidence);
-                    evidence_args.push(cap_arg);
+            let cap = if req.label != 0 {
+                gen.cap(wrapping_sub(req.label, 1))
+            } else if req.n == 1
+                && spells(in builder, req.name, in FAIL_NAME)
+                && sig.param_count == 1
+                && gen.layers.len() != 0
+            {
+                let receiver = ctx.env.fns.param(sig, 0);
+                let owner = types.node(receiver.ty);
+                if widen_u64(receiver.pass) == TyPass::Inout
+                    && owner.kind == TyKind::Named
+                    && is_generator_next(
+                        in builder.names,
+                        in ctx.env.world,
+                        owner.name,
+                        callee_name
+                    )
+                {
+                    let error = substitute(inout types, u32_at(in types.items, w(req.a)), in vars);
+                    generator_failure_cap(in gen, req.name, error)
+                } else {
+                    no_cap()
                 }
+            } else {
+                no_cap()
+            };
+            if !cap.removed {
+                let cap_sym = builder.numbered(in "$cap", index);
+                let cap_evidence = evidence(inout builder, in gen, cap);
+                let cap_arg = named_arg_sym(inout builder, cap_sym, cap_evidence);
+                evidence_args.push(cap_arg);
             }
         }
     }
-    let call_index = ctx.env.fns.call(ctx.ast.start(expr_id), ctx.ast.end(expr_id));
     let mut arguments = empty();
     for i in 0..sig.gn {
         let generic = ctx.env.fns.generic(sig, i);
@@ -3561,16 +3366,6 @@ fn call(
                 proj_count: param.proj_count,
                 arg: args.try_get(i).unwrap_or(0)
             });
-        }
-    }
-    let mut vars = vars_new();
-    if call_index != NONE32 {
-        let call_row = ctx.env.fns.call_at(w(call_index));
-        for i in 0..call_row.n {
-            match ctx.env.fns.vars.try_get(add(call_row.a, i)) {
-                Option::Some(bound_var) => vars.set(bound_var.name, bound_var.ty),
-                Option::None => {},
-            }
         }
     }
     if func_index != NONE && takes_sync(in types, in ctx, func_index) {
@@ -3681,6 +3476,31 @@ fn last_layer(in gen: G, sym: u32, by_key: bool) -> u64 {
         if (by_key && layer.inst.key == sym) || (!by_key && layer.inst.name == sym) {
             return i;
         }
+    }
+}
+
+fn generator_failure_cap(in gen: G, fail: u32, error: u32) -> Cap {
+    let mut depth = gen.layers.len();
+    loop {
+        if depth == 0 {
+            return no_cap();
+        }
+        let layer = gen.layer(wrapping_sub(depth, 1));
+        let instance = layer.inst;
+        if instance.name == fail
+            && instance.label == NONE32
+            && instance.arg_count == 1
+            && u32_at(in gen.inst_args, instance.arg_start) == error
+        {
+            return Cap {
+                key: fail,
+                removed: false,
+                inst: instance,
+                term: layer.dictionary,
+                depth: depth
+            };
+        }
+        depth = wrapping_sub(depth, 1);
     }
 }
 
@@ -5470,6 +5290,7 @@ fn handler(
         base: parent,
         child: child,
         inst: inst,
+        dictionary: dict_ref,
         fa: frame_start,
         fz: frame.len(),
         frame_ty: frame_ty,

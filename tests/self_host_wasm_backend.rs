@@ -13,7 +13,9 @@ use check_harness::*;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use vesper::check::World;
-use vesper::wasm_backend::{self, EffectLowering, WasmError, WasmOptions};
+use vesper::ir::{Op, Program};
+use vesper::seq::SeqOp;
+use vesper::wasm_backend::{self, EffectLowering, WasmArtifact, WasmError, WasmOptions};
 use wasm_words::*;
 
 /// One program the backend is asked to compile.
@@ -152,6 +154,47 @@ fn operation_refusal(e: &WasmError) -> bool {
             ..
         } if detail == "byte string literal"
     )
+}
+
+/// The newly shared sequence operations use the same buffer layout, but
+/// the Rust emitter checks capacity before narrowing and emits its own
+/// growth helper. Compare execution for those modules callable by this
+/// harness. The rest of the corpus retains byte comparison.
+fn sequence_runtime_case(a: &WasmArtifact, program: &Program) -> bool {
+    a.params.is_empty()
+        && a.imports.is_empty()
+        && !a.stack_switching
+        && program.functions.values().any(|function| {
+            function.blocks.iter().any(|block| {
+                block.instructions.iter().any(|inst| {
+                    matches!(
+                        inst.op,
+                        Op::Seq {
+                            op: SeqOp::New
+                                | SeqOp::WithCapacity
+                                | SeqOp::Len
+                                | SeqOp::Push
+                                | SeqOp::Reserve
+                                | SeqOp::TryGet,
+                            ..
+                        }
+                    )
+                })
+            })
+        })
+}
+
+fn compare_sequence_runs(
+    world: &World,
+    rust: &WasmArtifact,
+    component: &[u8],
+) -> Result<(), String> {
+    let ours = run_main(component, false);
+    let theirs = run_main(&rust.component, false);
+    if ours == theirs && (ours.starts_with('[') || (ours == "trap" && evaluate(world) == "trap")) {
+        return Ok(());
+    }
+    Err(format!("sequence execution: port {ours}, Rust {theirs}"))
 }
 
 /// `main` on the evaluator: its value's display, or "trap".
@@ -358,6 +401,8 @@ pub struct Tally {
     pub not_ported: usize,
     pub not_encodable: usize,
     pub ran: usize,
+    /// Shared sequence support with independent emitters, compared at runtime.
+    pub sequence_runs: usize,
     /// Programs with an operation Rust refuses (loops, sequences, strings,
     /// integer conversions): the port compiles them
     /// (`loops`, and `loops_ran` of them ran like the evaluator) or refuses
@@ -420,7 +465,18 @@ pub fn differential_run(step: usize, execute: bool) -> Tally {
                 ) => {
                     let lowered = handler_lowerings(&c.world, handlers);
                     let has_region = handlers.iter().any(|h| h.effect == "Region");
-                    if has_region && (a.functions != *functions || &a.core != core) {
+                    if &a.core != core && execute && sequence_runtime_case(a, &program) {
+                        if &a.wit != wit || a.handlers != lowered {
+                            t.diffs
+                                .push(format!("{tag}: sequence WIT or handlers differ"));
+                        } else {
+                            let component = wrap(core.clone(), wit, o.world);
+                            match compare_sequence_runs(&c.world, a, &component) {
+                                Ok(()) => t.sequence_runs += 1,
+                                Err(error) => t.diffs.push(format!("{tag}: {error}")),
+                            }
+                        }
+                    } else if has_region && (a.functions != *functions || &a.core != core) {
                         if &a.wit != wit {
                             t.diffs
                                 .push(format!("{tag}: WIT differs\n{}\n---\n{wit}", a.wit));
@@ -514,13 +570,14 @@ fn port_matches_rust() {
     let t = differential_run(step(), true);
     eprintln!(
         "compared {} identical {} errors agree {} not ported {} not encodable {} ran {}; \
-         Rust-refused operations {} (ran {}, refused later {})",
+         sequence runtime comparisons {}; Rust-refused operations {} (ran {}, refused later {})",
         t.compared,
         t.identical,
         t.errors_agree,
         t.not_ported,
         t.not_encodable,
         t.ran,
+        t.sequence_runs,
         t.loops,
         t.loops_ran,
         t.loops_refused
@@ -818,9 +875,9 @@ fn timing() {
     abba("wasm backend", &mut rust, &mut port);
 }
 
-/// The hybrid `wasm` hook's answer (`compile_with`, as crates/vesper-hybrid
-/// installs it) is Rust's whole artifact, field for field, wherever it
-/// answers; it declines exactly the errors and the constructs not ported.
+/// The hybrid `wasm` hook compares against Rust's artifact, with execution
+/// checks for independently emitted region and sequence modules. It
+/// declines errors and constructs it has yet to port.
 #[test]
 fn hook_artifact_matches_rust() {
     let f = package().entry("wasm_backend_compile", true);
@@ -846,6 +903,15 @@ fn hook_artifact_matches_rust() {
                                 c.name
                             );
                         }
+                    } else if a.core != b.core
+                        && backend_program(&c.world, o)
+                            .is_some_and(|program| sequence_runtime_case(a, &program))
+                    {
+                        assert_eq!(a.wit, b.wit, "{}", c.name);
+                        assert_eq!(a.handlers, b.handlers, "{}", c.name);
+                        assert_eq!(a.imports, b.imports, "{}", c.name);
+                        compare_sequence_runs(&c.world, a, &b.component)
+                            .unwrap_or_else(|error| panic!("{}: {error}", c.name));
                     } else {
                         assert_eq!(format!("{a:?}"), format!("{b:?}"), "{}", c.name);
                     }
@@ -1128,7 +1194,7 @@ fn port_runs_like_evaluator(sources: &[&str]) {
 
 #[test]
 fn generators_resume_over_owned_sequences_like_the_evaluator() {
-    port_runs_like_evaluator(&[r#"
+    let source = r#"
 fn values() -> ChunkSeq[u64] {
     let mut seq = ChunkSeq::new[u64]();
     seq.push(20);
@@ -1143,7 +1209,201 @@ fn main() -> u64 {
     for value in items() { total = wrapping_add(total, value); }
     total
 }
-"#]);
+"#;
+    port_runs_like_evaluator(&[source]);
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let expected = evaluate(&checked.world);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        assert!(
+            same_run(&run_main(&rust.component, false), &expected),
+            "Rust Wasm differs from evaluator {expected}"
+        );
+    }
+}
+
+#[test]
+fn generator_conversion_paths_run_in_both_backends() {
+    let source = r#"
+gen fn items(start: i64, base: u32) -> u64 {
+    let first: u64 = widen_u64(base);
+    let second: u64 = wrapping_u64(start);
+    let pair: (u64, u64) = (first, { yield 5; second });
+    let (first, second) = pair;
+    for value in 254u8..=255u8 {
+        if value == 254 { continue; }
+        yield widen_u64(value);
+        yield wrapping_add(first, widen_u64(wrapping_u8(second)));
+    }
+    match { yield 3; 0u64 } {
+        0 => { yield 2; }
+        _ => { yield 100; }
+    }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items(-1, 17) { total = wrapping_add(total, value); }
+    total
+}
+"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let expected = evaluate(&checked.world);
+    assert_eq!(expected, "537");
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper Wasm");
+        let rust_result = run_main(&rust.component, rust.stack_switching);
+        let vesper_result = run_main(&vesper.component, vesper.stack_switching);
+        assert!(
+            same_run(&rust_result, &expected),
+            "Rust Wasm: {rust_result}"
+        );
+        assert_eq!(vesper_result, rust_result, "{options:?}");
+    }
+}
+
+#[test]
+fn generator_checked_narrowing_fuses_on_overflow() {
+    let source = r#"
+gen fn items(small: i64, signed: i64, unsigned: u64) -> u64 eff [Fail[ArithOverflow]] {
+    yield 20;
+    yield widen_u64(narrow_u8(small));
+    yield narrow_u64(signed);
+    yield wrapping_u64(narrow_i64(unsigned));
+    yield 1;
+}
+fn drive(small: i64, signed: i64, unsigned: u64) -> u64 {
+    let mut cursor = items(small, signed, unsigned);
+    let mut total: u64 = 0;
+    let failure = handle Fail[ArithOverflow] in {
+        for value in inout cursor {
+            total = wrapping_add(total, value);
+        }
+        0u64
+    } with { return value => value, raise(_, _) => 1000, };
+    let exhausted = handle Fail[ArithOverflow] in {
+        cursor.next().is_none()
+    } with { return value => value, raise(_, _) => false, };
+    if exhausted { wrapping_add(total, failure) } else { 0 }
+}
+fn main() -> bool {
+    drive(255, 0, 4) == 280
+        && drive(-1, 0, 0) == 1020
+        && drive(256, 0, 0) == 1020
+        && drive(20, -1, 0) == 1040
+        && drive(20, 1, 18446744073709551615) == 1041
+}
+"#;
+    assert_generator_backend_parity(source, "true");
+}
+
+#[test]
+fn generator_preserves_narrow_integers_across_yields() {
+    let source = r#"
+gen fn steps(start: i32) -> i32 eff [Fail[ArithOverflow]] {
+    let mut current: i32 = start;
+    yield current;
+    current = wrapping_add(current, 1);
+    yield current;
+    yield current + 1;
+}
+fn collect_steps(start: i32) -> (i64, bool) {
+    let mut cursor = steps(start);
+    let mut value: i64 = 0;
+    let failed = handle Fail[ArithOverflow] in {
+        for item in inout cursor { value = wrapping_add(value, widen_i64(item)); }
+        false
+    } with { return value => value, raise(_, _) => true, };
+    let fused = handle Fail[ArithOverflow] in {
+        cursor.next().is_none()
+    } with { return value => value, raise(_, _) => false, };
+    (value, failed && fused)
+}
+gen fn widths(small: i8, medium: i16, word: u16) -> i64 {
+    let signed8: i8 = wrapping_mul(small, 4);
+    let signed16: i16 = wrapping_add(medium, 1);
+    let unsigned16: u16 = wrapping_add(word, 1);
+    yield widen_i64(signed8);
+    yield widen_i64(signed16 >>% 17);
+    yield widen_i64(~unsigned16);
+    yield widen_i64(~signed8);
+    yield widen_i64(wrapping_i16(65535u32));
+}
+fn main() -> bool {
+    let mut total: i64 = 0;
+    for item in widths(32, 32767, 65535) { total = wrapping_add(total, item); }
+    collect_steps(-15) == (-42, false)
+        && collect_steps(2147483646) == (4294967293, true)
+        && collect_steps(2147483647) == (-2147483648, false)
+        && total == 49149
+}
+"#;
+    assert_generator_backend_parity(source, "true");
+}
+
+fn assert_generator_backend_parity(source: &str, expected: &str) {
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert_eq!(evaluate(&checked.world), expected);
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper Wasm");
+        assert!(
+            rust.core == vesper.core,
+            "core module differs for {options:?}"
+        );
+        let rust_result = run_main(&rust.component, rust.stack_switching);
+        let vesper_result = run_main(&vesper.component, vesper.stack_switching);
+        assert!(same_run(&rust_result, expected), "Rust Wasm: {rust_result}");
+        assert_eq!(vesper_result, rust_result, "{options:?}");
+    }
+}
+
+#[test]
+fn oversized_sequence_capacity_traps_in_both_backends() {
+    let port = package().entry("wasm_backend_compile", true);
+    for source in [
+        "fn main() -> u64 {
+            let cap: u64 = 18446744073709551615;
+            let values = ChunkSeq::with_capacity[u64](cap);
+            values.len()
+        }",
+        "fn main() -> u64 {
+            let amount: u64 = 18446744073709551615;
+            let mut values = ChunkSeq::new[u64]();
+            values.push(42);
+            values.reserve(amount);
+            values.len()
+        }",
+    ] {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        for options in configs() {
+            let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+            let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+                .expect("Vesper Wasm");
+            assert_eq!(run_main(&rust.component, false), "trap", "Rust: {source}");
+            assert_eq!(
+                run_main(&vesper.component, false),
+                "trap",
+                "Vesper: {source}"
+            );
+        }
+    }
 }
 
 #[test]

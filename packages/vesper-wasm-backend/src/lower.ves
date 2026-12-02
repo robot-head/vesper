@@ -34,6 +34,7 @@ use self::plan::{
     contains32, instance_key, instance_name, prefixed_key, tvars_new
 };
 use self::tables::{alloc_code, stage2_heap_mark, stage2_heap_reset};
+use self::seq_runtime::{check_sequence_capacity};
 
 const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
@@ -2904,6 +2905,16 @@ impl L {
                 self.cur_fn.code.get(operand);
                 self.cur_fn.code.op(OP_I64_EQZ);
                 self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+            } else if self.is_op(op_sym, "~") && is_int(scalar) {
+                self.cur_fn.code.get(operand);
+                self.cur_fn.code.u64_const(
+                    if ik_signed(scalar) {
+                        NONE64
+                    } else {
+                        ik_mask(scalar)
+                    }
+                );
+                self.cur_fn.code.op(OP_I64_XOR);
             } else if self.is_op(op_sym, "-") && scalar == SC_F64 {
                 self.cur_fn.code.get(operand);
                 self.cur_fn.code.op(OP_F64_REINTERPRET_I64);
@@ -3255,7 +3266,7 @@ impl L {
 
     // `widen_k(x)`, `narrow_k(x)` (checked: `ArithOverflow` past `k`) and
     // `wrapping_k(x)` between the lowered integer kinds (#1506): push the
-    // result, or false for another operator. Rust lowers none of them.
+    // result, or false for another operator.
     fn conversion(
         inout self,
         op_name: u32,
@@ -3295,33 +3306,8 @@ impl L {
         if !is_int(to) {
             return false;
         }
-        if kind == CONVERSION_NARROW && from != to {
-            if ik_unsigned(to) {
-                self.cur_fn.code.get(operand);
-                self.cur_fn.code.u64_const(ik_mask(to));
-                self.cur_fn.code.op(OP_I64_GT_U);
-                if ik_signed(from) && to == SC_U64 {
-                    self.cur_fn.code.op(OP_DROP);
-                    self.cur_fn.code.get(operand);
-                    self.cur_fn.code.i64_const(0);
-                    self.cur_fn.code.op(OP_I64_LT_S);
-                }
-            } else if ik_signed(from) {
-                self.cur_fn.code.get(operand);
-                self.cur_fn.code.i64_const(ik_min(to));
-                self.cur_fn.code.op(OP_I64_LT_S);
-                self.cur_fn.code.get(operand);
-                self.cur_fn.code.i64_const(ik_max(to));
-                self.cur_fn.code.op(OP_I64_GT_S);
-                self.cur_fn.code.op(OP_I32_OR);
-            } else {
-                self.cur_fn.code.get(operand);
-                self.cur_fn.code.u64_const(wrapping_u64(ik_max(to)));
-                self.cur_fn.code.op(OP_I64_GT_U);
-            }
-            self.cur_fn.code.open(OP_IF);
-            self.raise_overflow();
-            self.cur_fn.code.op(OP_END);
+        if kind == CONVERSION_NARROW {
+            self.narrow_integer_conversion(operand, from, to);
         }
         self.cur_fn.code.get(operand);
         if kind == CONVERSION_WRAP && (to == SC_U8 || to == SC_U16 || to == SC_U32) {
@@ -3335,6 +3321,49 @@ impl L {
             self.cur_fn.code.op(OP_I64_SHR_S);
         }
         true
+    }
+
+    fn narrow_integer_conversion(inout self, operand: u32, from: u8, to: u8) eff [Fail[WErr]] {
+        let source_bits = ik_bits(from);
+        let target_bits = ik_bits(to);
+        let source_signed = ik_signed(from);
+        let target_signed = ik_signed(to);
+        let check_upper = source_bits > target_bits
+            || (source_bits == target_bits && !source_signed && target_signed);
+        // For a bounded unsigned target, a negative word also exceeds the
+        // upper bound when interpreted as unsigned.
+        let check_lower = source_signed
+            && ((target_signed && source_bits > target_bits) || (!target_signed && !check_upper));
+        if check_lower {
+            self.cur_fn.code.get(operand);
+            self.cur_fn.code.i64_const(if target_signed { ik_min(to) } else { 0 });
+            self.cur_fn.code.op(OP_I64_LT_S);
+        }
+        if check_upper {
+            self.cur_fn.code.get(operand);
+            self.cur_fn.code.u64_const(
+                if target_signed {
+                    wrapping_u64(ik_max(to))
+                } else {
+                    ik_mask(to)
+                }
+            );
+            self.cur_fn.code.op(
+                if source_signed && target_signed {
+                    OP_I64_GT_S
+                } else {
+                    OP_I64_GT_U
+                }
+            );
+        }
+        if check_lower && check_upper {
+            self.cur_fn.code.op(OP_I32_OR);
+        }
+        if check_lower || check_upper {
+            self.cur_fn.code.open(OP_IF);
+            self.raise_overflow();
+            self.cur_fn.code.op(OP_END);
+        }
     }
 
     // An `Atomic[T]` operation (src/atomics.rs): the prelude bodies only
@@ -5225,7 +5254,8 @@ impl L {
     // `ChunkSeq` moves), so writes happen in place; a buffer that grows
     // moves unless it ends at the heap's top (`$seq_reserve`), and a new
     // address is written back to the receiver's place.
-    // Rust (src/wasm_backend) lowers no `Op::Seq`.
+    // The Rust backend also lowers the owned copy-element operations used
+    // by generators. Both emitters use this buffer layout.
 
     fn seq_code(in self, pool: u64) -> u8 {
         let label = self.ctx.ir.program.pool_row(pool).label;
@@ -5738,7 +5768,9 @@ impl L {
             let cap = if seq_op == SQ_NEW {
                 self.const_local(0)
             } else {
-                self.seq_val(args_at, 0)
+                let capacity = self.seq_val(args_at, 0);
+                check_sequence_capacity(inout self.cur_fn.code, capacity, stride);
+                capacity
             };
             let dest = self.dest(dest_val);
             self.cur_fn.code.get(cap);
@@ -5897,6 +5929,7 @@ impl L {
             self.unit_into(dest_val);
         } else if seq_op == SQ_RESERVE || seq_op == SQ_STR_RESERVE {
             let amount = self.seq_val(args_at, 1);
+            check_sequence_capacity(inout self.cur_fn.code, amount, stride);
             let need = self.add_locals(n, amount);
             let grown = self.room(args_at, recv, need, stride);
             self.unit_into(dest_val);
