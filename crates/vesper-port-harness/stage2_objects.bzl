@@ -46,6 +46,7 @@ STAGE2_OBJECTS = [
     "kinetic",
     "kit",
     "loom_audit",
+    "loom_calculus",
     "lean_syntax",
     "lint",
     "loom_solver",
