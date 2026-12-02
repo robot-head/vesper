@@ -1346,6 +1346,21 @@ gen fn pair(sink wire: ChunkSeq[u64]) -> u64 {
     yield second;
 }
 
+fn sum_words(sink wire: ChunkSeq[u64]) -> u64 {
+    let mut total: u64 = 0;
+    for word in wire {
+        total = wrapping_add(total, word);
+    }
+    total
+}
+
+// The last segment may consume the captured sequence: nothing resumes after it.
+gen fn then_total(sink wire: ChunkSeq[u64]) -> u64 {
+    yield wire.len();
+    let total: u64 = sum_words(sink wire);
+    yield total;
+}
+
 gen fn lengths(count: u64) -> u64 {
     let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut index: u64 = 0;
@@ -1376,6 +1391,15 @@ pub fn main() -> u64 {
         pair_total = wrapping_add(pair_total, word);
     }
     if pair_total != 12 { return 0; }
+    let mut tail = ChunkSeq::new[u64]();
+    tail.push(30);
+    tail.push(12);
+    let mut consumed = then_total(sink tail);
+    let mut consumed_total: u64 = 0;
+    for value in inout consumed {
+        consumed_total = wrapping_add(consumed_total, value);
+    }
+    if consumed_total != 44 { return 0; }
     let mut counted: u64 = 0;
     let mut sizes = lengths(4);
     for size in inout sizes {
