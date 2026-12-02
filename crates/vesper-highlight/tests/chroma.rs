@@ -19,7 +19,7 @@ fn append(inout broker.{index, metrics}: Broker, in config: Config, sink batch: 
         Err(e) => { tx.abort(); Fail::raise(e) }
     }
 }
-/* block /* nested */ comment */ @proof fn f() -> mod linear Unit { "str\"ing" }
+/* block /* nested */ comment */ @proof fn f[T: mod linear]() -> Str { "str\"ing" }
 "#;
 
 fn text<'a>(src: &'a str, s: &HighlightSpan) -> &'a str {
@@ -696,6 +696,21 @@ fn tier0_latency_on_a_200_line_file_is_measured() {
 
 /// Contextual and escaped names are highlighted as identifiers.
 #[test]
+fn generator_control_words_are_contextual() {
+    let src =
+        "fn gen() {} fn yield() {}\n gen fn values() -> i64 { yield 1; yield from inout source; }";
+    for mode in [highlight_tier0_tokens, highlight_tier0] {
+        let spans = mode(src).unwrap();
+        assert_eq!(class_of(src, &spans, "gen", 0), C::FunctionIdent);
+        assert_eq!(class_of(src, &spans, "gen", 1), C::KeywordControl);
+        assert_eq!(class_of(src, &spans, "yield", 0), C::FunctionIdent);
+        assert_eq!(class_of(src, &spans, "yield", 1), C::KeywordControl);
+        assert_eq!(class_of(src, &spans, "yield", 2), C::KeywordControl);
+        assert_eq!(class_of(src, &spans, "from", 0), C::KeywordControl);
+    }
+}
+
+#[test]
 fn contextual_keywords_used_as_names_are_identifiers() {
     let src = "effect E { fn e() -> u64; }
 fn effect() -> u64 { 1 }
@@ -719,4 +734,19 @@ fn f(sink x: S, inout y: T) -> u64 { handle E in { g(sink x, inout y) } with { r
     assert_eq!(c("inout", 0), C::PassModeInOut);
     assert_eq!(c("sink", 1), C::PassModeSink);
     assert_eq!(c("inout", 1), C::PassModeInOut);
+}
+
+#[test]
+fn highlights_mod_according_to_its_context() {
+    let src = "fn mod[T: mod copy, U: Ord + mod affine](mod: T) -> T { mod }";
+    for spans in [
+        highlight_tier0(src).unwrap(),
+        highlight_tier0_tokens(src).unwrap(),
+    ] {
+        assert_eq!(class_of(src, &spans, "mod", 0), C::FunctionIdent);
+        assert_eq!(class_of(src, &spans, "mod", 1), C::ModalSpecifier);
+        assert_eq!(class_of(src, &spans, "mod", 2), C::ModalSpecifier);
+        assert_ne!(class_of(src, &spans, "mod", 3), C::ModalSpecifier);
+        assert_ne!(class_of(src, &spans, "mod", 4), C::ModalSpecifier);
+    }
 }

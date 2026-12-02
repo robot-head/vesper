@@ -55,6 +55,26 @@ impl std::error::Error for ElfError {}
 
 /// Section name for a program type (libbpf `SEC()` convention).
 pub fn section_name(t: ProgramType) -> &'static str {
+    #[cfg(vesper_port)]
+    {
+        const SECTION_NAMES: [&str; 4] = ["xdp", "classifier", "tracepoint", "kprobe"];
+        let tag = match t {
+            ProgramType::Xdp => SEC_XDP,
+            ProgramType::SchedCls => SEC_SCHED_CLS,
+            ProgramType::Tracepoint => SEC_TRACEPOINT,
+            ProgramType::Kprobe => SEC_KPROBE,
+        };
+        let idx = crate::port_binding::elf_section_name_index(tag) as usize;
+        SECTION_NAMES[idx]
+    }
+    #[cfg(not(vesper_port))]
+    {
+        section_name_reference(t)
+    }
+}
+
+#[doc(hidden)]
+pub fn section_name_reference(t: ProgramType) -> &'static str {
     match t {
         ProgramType::Xdp => "xdp",
         ProgramType::SchedCls => "classifier",
@@ -67,6 +87,26 @@ pub fn section_name(t: ProgramType) -> &'static str {
 /// attach target when there is one (`kprobe/do_unlinkat`,
 /// `tracepoint/syscalls/sys_enter_openat`).
 pub fn program_section(prog: &Program) -> String {
+    #[cfg(vesper_port)]
+    {
+        let code = match prog.prog_type {
+            ProgramType::Xdp => SEC_XDP,
+            ProgramType::SchedCls => SEC_SCHED_CLS,
+            ProgramType::Tracepoint => SEC_TRACEPOINT,
+            ProgramType::Kprobe => SEC_KPROBE,
+        };
+        let bytes = crate::port_binding::elf_program_section(code, prog.attach.as_bytes());
+        String::from_utf8(bytes).expect("program_section produces valid UTF-8")
+    }
+    #[cfg(not(vesper_port))]
+    {
+        program_section_reference(prog)
+    }
+}
+
+/// Rust reference `program_section`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn program_section_reference(prog: &Program) -> String {
     if prog.attach.is_empty() {
         section_name(prog.prog_type).to_owned()
     } else {
@@ -74,9 +114,46 @@ pub fn program_section(prog: &Program) -> String {
     }
 }
 
+#[cfg(vesper_port)]
+const SEC_XDP: u64 = 0;
+#[cfg(vesper_port)]
+const SEC_SCHED_CLS: u64 = 1;
+#[cfg(vesper_port)]
+const SEC_TRACEPOINT: u64 = 2;
+#[cfg(vesper_port)]
+const SEC_KPROBE: u64 = 3;
+#[cfg(vesper_port)]
+const SEC_META_WORDS: usize = 2;
+
 /// Program type and attach target of a program section name (libbpf
 /// names, including the `classifier` and `tp` aliases).
 pub fn parse_section(name: &str) -> Option<(ProgramType, String)> {
+    #[cfg(vesper_port)]
+    {
+        let mut meta = [0u64; SEC_META_WORDS];
+        if crate::port_binding::elf_parse_section(name.as_bytes(), &mut meta) == 0 {
+            return None;
+        }
+        let t = match meta[0] {
+            SEC_XDP => ProgramType::Xdp,
+            SEC_SCHED_CLS => ProgramType::SchedCls,
+            SEC_TRACEPOINT => ProgramType::Tracepoint,
+            SEC_KPROBE => ProgramType::Kprobe,
+            _ => return None,
+        };
+        let attach_start = meta[1] as usize;
+        let attach = name.get(attach_start..).unwrap_or("").to_owned();
+        Some((t, attach))
+    }
+    #[cfg(not(vesper_port))]
+    {
+        parse_section_reference(name)
+    }
+}
+
+/// Rust reference `parse_section`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn parse_section_reference(name: &str) -> Option<(ProgramType, String)> {
     let (head, attach) = match name.split_once('/') {
         Some((h, a)) => (h, a.to_owned()),
         None => (name, String::new()),
@@ -107,7 +184,52 @@ const BTF_INT_SIGNED: u32 = 1;
 const VAR_GLOBAL_ALLOCATED: u32 = 1;
 
 /// Fields of one BTF-defined map, in emission order.
-fn map_fields(m: &MapDef) -> Vec<(&'static str, u32)> {
+#[doc(hidden)]
+pub fn map_fields(m: &MapDef) -> Vec<(&'static str, u32)> {
+    #[cfg(vesper_port)]
+    {
+        const MAX_MAP_FIELDS: usize = 5;
+        const FIELD_PAIR_STRIDE: usize = 2;
+        const FIELD_TYPE: u64 = 0;
+        const FIELD_KEY_SIZE: u64 = 1;
+        const FIELD_VALUE_SIZE: u64 = 2;
+        const FIELD_MAX_ENTRIES: u64 = 3;
+        const FIELD_MAP_FLAGS: u64 = 4;
+        let mut buf = [0u64; MAX_MAP_FIELDS * FIELD_PAIR_STRIDE];
+        let n = crate::port_binding::elf_map_fields(
+            u64::from(m.kind.kernel_type()),
+            m.kind == MapKind::RingBuf,
+            u64::from(m.key_size),
+            u64::from(m.value_size),
+            u64::from(m.max_entries),
+            u64::from(m.flags),
+            &mut buf,
+        ) as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let base = i * FIELD_PAIR_STRIDE;
+            let name = match buf[base] {
+                FIELD_TYPE => "type",
+                FIELD_KEY_SIZE => "key_size",
+                FIELD_VALUE_SIZE => "value_size",
+                FIELD_MAX_ENTRIES => "max_entries",
+                FIELD_MAP_FLAGS => "map_flags",
+                _ => unreachable!("unknown map field tag"),
+            };
+            out.push((name, buf[base + 1] as u32));
+        }
+        out
+    }
+    #[cfg(not(vesper_port))]
+    {
+        map_fields_reference(m)
+    }
+}
+
+/// Rust reference `map_fields`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+#[doc(hidden)]
+pub fn map_fields_reference(m: &MapDef) -> Vec<(&'static str, u32)> {
     let mut f = vec![("type", m.kind.kernel_type())];
     if m.kind != MapKind::RingBuf {
         f.push(("key_size", m.key_size));
@@ -183,12 +305,17 @@ impl BtfBuilder {
 #[cfg(vesper_port)]
 const MAP_WORDS: usize = 8;
 
-/// Minimal `.BTF` for the program's `.maps` section: the Rust writer, still
-/// the default. The Vesper writer is [`maps_btf_vesper`]; it flips here at 0
-/// differences and an ABBA 95% upper bound of at most 1.50x (measured 1.45x
-/// median, 0.96 to 1.72 range).
+/// Minimal `.BTF` for the program's `.maps` section: backed by
+/// [`maps_btf_vesper`] (`vesper/src/elf.ves`) when `vesper_port` is active.
 pub fn maps_btf(maps: &[MapDef]) -> (Vec<u8>, Vec<u64>, u64) {
-    maps_btf_reference(maps)
+    #[cfg(vesper_port)]
+    {
+        maps_btf_vesper(maps)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        maps_btf_reference(maps)
+    }
 }
 
 /// The Vesper `.maps` BTF writer (`vesper/src/elf.ves`), for the
@@ -276,8 +403,65 @@ pub fn maps_btf_reference(maps: &[MapDef]) -> (Vec<u8>, Vec<u64>, u64) {
 }
 
 /// Parse the `.maps` definitions back out of a `.BTF` blob. Returns
-/// `(name, offset in .maps, def)` per map variable.
+/// `(offset in .maps, def)` per map variable.
 pub fn parse_maps_btf(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfError> {
+    #[cfg(vesper_port)]
+    {
+        parse_maps_btf_vesper(btf)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        parse_maps_btf_reference(btf)
+    }
+}
+
+#[cfg(vesper_port)]
+#[doc(hidden)]
+pub fn parse_maps_btf_vesper(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfError> {
+    const PARSE_MAP_WORDS: usize = 8;
+    let bad = |m: &str| ElfError::Malformed(format!("BTF: {m}"));
+    let mut words = Vec::new();
+    let status = crate::port::ffi::elf_parse_maps_btf(btf, &mut words);
+    if status != 0 {
+        let msg = match status {
+            1 => "bad header",
+            2 => "truncated",
+            3 => "section out of range",
+            4 => "unsupported kind",
+            5 => "type id out of range",
+            6 => "datasec entry is not a VAR",
+            7 => "map variable is not a struct",
+            8 | 9 => "map member is not __uint()",
+            10 => "map without type",
+            11 => "invalid name",
+            _ => "malformed BTF",
+        };
+        return Err(bad(msg));
+    }
+    let mut out = Vec::with_capacity(words.len() / PARSE_MAP_WORDS);
+    for chunk in words.as_chunks::<PARSE_MAP_WORDS>().0 {
+        let off = chunk[0];
+        let name_start = chunk[1] as usize;
+        let name_len = chunk[2] as usize;
+        let name = std::str::from_utf8(&btf[name_start..name_start + name_len])
+            .map_err(|_| bad("non-UTF-8 name"))?;
+        let kind = MapKind::from_kernel_type(chunk[3] as u32)
+            .ok_or_else(|| bad(&format!("unsupported map type {}", chunk[3])))?;
+        let mut def = MapDef::new(
+            name,
+            kind,
+            chunk[4] as u32,
+            chunk[5] as u32,
+            chunk[6] as u32,
+        );
+        def.flags = chunk[7] as u32;
+        out.push((off, def));
+    }
+    Ok(out)
+}
+
+#[doc(hidden)]
+pub fn parse_maps_btf_reference(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfError> {
     let bad = |m: &str| ElfError::Malformed(format!("BTF: {m}"));
     let rd = |b: &[u8], at: usize| -> Result<u32, ElfError> {
         b.get(at..at + 4)
@@ -407,7 +591,26 @@ pub fn parse_maps_btf(btf: &[u8]) -> Result<Vec<(u64, MapDef)>, ElfError> {
 
 /// Whether the object needs function BTF and `.BTF.ext`: subprograms,
 /// kfunc calls, CO-RE relocations or line info.
-fn needs_ext(prog: &Program) -> bool {
+pub fn needs_ext(prog: &Program) -> bool {
+    #[cfg(vesper_port)]
+    {
+        let subprog_count = crate::btf::subprog_starts(prog).len() as u64;
+        crate::port_binding::elf_needs_ext(
+            prog.kfuncs.len() as u64,
+            prog.core_relos.len() as u64,
+            prog.lines.len() as u64,
+            subprog_count,
+        )
+    }
+    #[cfg(not(vesper_port))]
+    {
+        needs_ext_reference(prog)
+    }
+}
+
+/// Rust reference `needs_ext`, kept for differential tests and
+/// `#[cfg(not(vesper_port))]` builds.
+pub fn needs_ext_reference(prog: &Program) -> bool {
     !prog.kfuncs.is_empty()
         || !prog.core_relos.is_empty()
         || !prog.lines.is_empty()

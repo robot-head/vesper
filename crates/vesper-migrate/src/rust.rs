@@ -52,6 +52,7 @@ use crate::{
     SysPointee, SysSignature, SysValue, lift::LegacyRustParamSummary,
 };
 
+#[cfg(not(feature = "vesper-port"))]
 const INTERIOR: &[&str] = &[
     "Cell",
     "RefCell",
@@ -169,19 +170,41 @@ impl RTy {
             ),
         }
     }
-    fn contains_borrow(&self) -> bool {
+    fn rty_kind(&self) -> u8 {
         match self {
-            Self::Ref { .. } | Self::Raw { .. } => true,
+            Self::Ref { .. } | Self::Raw { .. } => 0,
+            Self::Slice(_) | Self::Array(_, _) => 1,
+            Self::Std(_, _) | Self::Tuple(_) => 2,
+            Self::Scalar(_) | Self::Bool | Self::Unit | Self::Prim(..) => 3,
+            Self::Named(_) | Self::Str => 4,
+        }
+    }
+    fn contains_borrow(&self) -> bool {
+        let kind = self.rty_kind();
+        let child_has_borrow = match self {
             Self::Slice(e) | Self::Array(e, _) => e.contains_borrow(),
             Self::Std(_, a) | Self::Tuple(a) => a.iter().any(Self::contains_borrow),
             _ => false,
+        };
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_rty_contains_borrow(kind, child_has_borrow)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            kind == 0 || ((kind == 1 || kind == 2) && child_has_borrow)
         }
     }
     fn is_copy_value(&self) -> bool {
-        matches!(
-            self,
-            Self::Scalar(_) | Self::Bool | Self::Unit | Self::Prim(..)
-        )
+        let kind = self.rty_kind();
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_rty_is_copy_value(kind)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            kind == 3
+        }
     }
 }
 
@@ -197,16 +220,20 @@ struct Crate {
 }
 
 fn file_error(path: &Path, e: syn::Error) -> MigrateError {
-    let line = e.span().start().line;
+    let raw_line = e.span().start().line as u64;
+    #[cfg(feature = "vesper-port")]
+    let line = crate::binding::migrate_clamp_line_1based(raw_line) as usize;
+    #[cfg(not(feature = "vesper-port"))]
+    let line = (raw_line as usize).max(1);
     MigrateError::new(
         ErrorKind::Syntax,
-        Some(line.max(1)),
+        Some(line),
         format!("{}: {e}", path.display()),
     )
 }
 
 fn parse_file(path: &Path, source: &str, limits: Limits) -> Result<syn::File, MigrateError> {
-    if source.len() > limits.source_bytes {
+    if crate::exceeds_budget(source.len() as u64, limits.source_bytes as u64) {
         return Err(MigrateError::new(
             ErrorKind::Limit,
             None,
@@ -229,9 +256,20 @@ fn has_attr(attrs: &[Attribute], name: &str) -> bool {
 /// front end does not evaluate, so they are refused rather than treated as
 /// unconditional exports.
 fn conditional(attrs: &[Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+    attrs.iter().any(|a| {
+        let Some(ident) = a.path().get_ident() else {
+            return false;
+        };
+        let s = ident.to_string();
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_is_cfg_attr(s.as_bytes())
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            s == "cfg" || s == "cfg_attr"
+        }
+    })
 }
 
 fn cfg_refusal(item: String) -> Refusal {
@@ -262,11 +300,29 @@ fn item_attrs(item: &Item) -> Option<(&[Attribute], String)> {
 
 fn no_mangle(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
-        a.path().is_ident("no_mangle")
-            || (a.path().is_ident("unsafe")
-                && a.meta
-                    .require_list()
-                    .is_ok_and(|l| l.tokens.to_string().trim() == "no_mangle"))
+        let Some(ident) = a.path().get_ident() else {
+            return false;
+        };
+        let path_s = ident.to_string();
+        let inner = a
+            .meta
+            .require_list()
+            .ok()
+            .map(|l| l.tokens.to_string().trim().to_owned());
+        let has_inner = inner.is_some();
+        let inner_s = inner.as_deref().unwrap_or("");
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_is_no_mangle_attr(
+                path_s.as_bytes(),
+                inner_s.as_bytes(),
+                has_inner,
+            )
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            path_s == "no_mangle" || (path_s == "unsafe" && has_inner && inner_s == "no_mangle")
+        }
     })
 }
 
@@ -335,8 +391,19 @@ fn load_dir(dir: &Path, limits: Limits) -> Result<Crate, MigrateError> {
         "crate".into(),
     )];
     while let Some((file, child_dir, _)) = queue.pop() {
-        files += 1;
-        if files > limits.files {
+        #[cfg(feature = "vesper-port")]
+        let files_exceeded = {
+            let mut c = [files as u64];
+            let res = crate::binding::migrate_bump_exceeds_budget(&mut c, limits.files as u64);
+            files = c[0] as usize;
+            res
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let files_exceeded = {
+            files += 1;
+            crate::exceeds_budget(files as u64, limits.files as u64)
+        };
+        if files_exceeded {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -344,7 +411,7 @@ fn load_dir(dir: &Path, limits: Limits) -> Result<Crate, MigrateError> {
             ));
         }
         let meta = fs::metadata(&file).map_err(|e| io(&file, e))?;
-        if meta.len() > limits.source_bytes as u64 {
+        if crate::exceeds_budget(meta.len(), limits.source_bytes as u64) {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -352,8 +419,16 @@ fn load_dir(dir: &Path, limits: Limits) -> Result<Crate, MigrateError> {
             ));
         }
         let source = fs::read_to_string(&file).map_err(|e| io(&file, e))?;
-        total = total.saturating_add(source.len());
-        if total > limits.total_bytes {
+        #[cfg(feature = "vesper-port")]
+        {
+            total = crate::binding::migrate_saturating_add_u64(total as u64, source.len() as u64)
+                as usize;
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            total = total.saturating_add(source.len());
+        }
+        if crate::exceeds_budget(total as u64, limits.total_bytes as u64) {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -390,48 +465,87 @@ fn collect_items(
     notes: &mut Vec<Refusal>,
 ) -> Result<(), MigrateError> {
     for item in items {
-        match item {
+        let (is_pub_mod, has_path, is_cond, has_inline, flat_path, mod_name) = match &item {
             Item::Mod(m) if is_pub(&m.vis) => {
                 let name = m.ident.to_string();
-                if has_attr(&m.attrs, "path") {
-                    notes.push(Refusal::new(
-                        format!("mod {name}"),
-                        RefusalReason::UnsupportedItem,
-                        "`#[path]` modules are not followed",
-                    ));
-                    continue;
-                }
-                if conditional(&m.attrs) {
-                    notes.push(cfg_refusal(format!("mod {name}")));
-                    continue;
-                }
-                match m.content {
-                    Some((_, inner)) => {
-                        let mut sub = vec![];
-                        collect_items(
-                            inner,
-                            &child_dir.join(&name),
-                            &mut sub,
-                            queue,
-                            modules,
-                            resolve,
-                            notes,
-                        )?;
-                        modules.push(ModuleItems { items: sub });
-                    }
-                    None => {
-                        let flat = child_dir.join(format!("{name}.rs"));
-                        let nested = child_dir.join(&name).join("mod.rs");
-                        let file = if !resolve || flat.is_file() {
-                            flat
-                        } else {
-                            nested
-                        };
-                        queue.push((file, child_dir.join(&name), name));
-                    }
-                }
+                let flat = child_dir.join(format!("{name}.rs"));
+                (
+                    true,
+                    has_attr(&m.attrs, "path"),
+                    conditional(&m.attrs),
+                    m.content.is_some(),
+                    Some(flat),
+                    name,
+                )
             }
-            other => out.push(other),
+            _ => (false, false, false, false, None, String::new()),
+        };
+        let flat_is_file = flat_path.as_ref().is_some_and(|f| f.is_file());
+        #[cfg(feature = "vesper-port")]
+        let mod_action = crate::binding::migrate_rust_mod_action(
+            is_pub_mod,
+            has_path,
+            is_cond,
+            has_inline,
+            resolve,
+            flat_is_file,
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let mod_action = if !is_pub_mod {
+            0u8
+        } else if has_path {
+            1
+        } else if is_cond {
+            2
+        } else if has_inline {
+            3
+        } else if !resolve || flat_is_file {
+            4
+        } else {
+            5
+        };
+        match mod_action {
+            1 => {
+                notes.push(Refusal::new(
+                    format!("mod {mod_name}"),
+                    RefusalReason::UnsupportedItem,
+                    "`#[path]` modules are not followed",
+                ));
+            }
+            2 => {
+                notes.push(cfg_refusal(format!("mod {mod_name}")));
+            }
+            3 => {
+                let Item::Mod(m) = item else {
+                    unreachable!();
+                };
+                let Some((_, inner)) = m.content else {
+                    unreachable!();
+                };
+                let mut sub = vec![];
+                collect_items(
+                    inner,
+                    &child_dir.join(&mod_name),
+                    &mut sub,
+                    queue,
+                    modules,
+                    resolve,
+                    notes,
+                )?;
+                modules.push(ModuleItems { items: sub });
+            }
+            4 => {
+                queue.push((
+                    flat_path.expect("action 4 has flat path"),
+                    child_dir.join(&mod_name),
+                    mod_name,
+                ));
+            }
+            5 => {
+                let nested = child_dir.join(&mod_name).join("mod.rs");
+                queue.push((nested, child_dir.join(&mod_name), mod_name));
+            }
+            _ => out.push(item),
         }
     }
     Ok(())
@@ -542,41 +656,125 @@ impl Analyzer {
         bounded: &BTreeSet<String>,
         depth: usize,
     ) -> bool {
-        if depth > 32 {
-            // `rty` independently refuses excessive alias depth.
-            return true;
-        }
-        match ty {
-            Type::Paren(p) => self.reference_may_be_retained(&p.elem, bounded, depth + 1),
-            Type::Group(g) => self.reference_may_be_retained(&g.elem, bounded, depth + 1),
-            Type::Reference(r) => r
-                .lifetime
-                .as_ref()
-                .is_some_and(|l| l.ident == "static" || bounded.contains(&l.ident.to_string())),
+        let (ty_kind, elem, lt_static_or_bounded, is_local_path, alias) = match ty {
+            Type::Paren(p) => (1u8, Some(&*p.elem), false, false, None),
+            Type::Group(g) => (1u8, Some(&*g.elem), false, false, None),
+            Type::Reference(r) => (
+                2u8,
+                None,
+                r.lifetime.as_ref().is_some_and(|l| {
+                    let lname = l.ident.to_string();
+                    let in_bounded = bounded.contains(&lname);
+                    #[cfg(feature = "vesper-port")]
+                    {
+                        crate::binding::migrate_rust_lifetime_may_retain(
+                            lname.as_bytes(),
+                            in_bounded,
+                        )
+                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    {
+                        lname == "static" || in_bounded
+                    }
+                }),
+                false,
+                None,
+            ),
             Type::Path(p) if p.qself.is_none() => {
+                #[cfg(feature = "vesper-port")]
+                let local = {
+                    let first = p
+                        .path
+                        .segments
+                        .first()
+                        .map(|s| s.ident.to_string())
+                        .unwrap_or_default();
+                    crate::binding::migrate_rust_is_local_path(
+                        p.path.segments.len() as u64,
+                        first.as_bytes(),
+                    )
+                };
+                #[cfg(not(feature = "vesper-port"))]
                 let local = p.path.segments.len() == 1
                     || p.path.segments.first().is_some_and(|s| {
                         s.ident == "crate" || s.ident == "self" || s.ident == "super"
                     });
-                local
-                    && p.path.segments.last().is_some_and(|segment| {
-                        self.aliases
-                            .get(&segment.ident.to_string())
-                            .is_some_and(|alias| {
-                                self.reference_may_be_retained(alias, bounded, depth + 1)
-                            })
-                    })
+                let found = p
+                    .path
+                    .segments
+                    .last()
+                    .and_then(|segment| self.aliases.get(&segment.ident.to_string()));
+                (3u8, None, false, local, found)
+            }
+            _ => (0u8, None, false, false, None),
+        };
+        #[cfg(feature = "vesper-port")]
+        let step = crate::binding::migrate_rust_ref_retention_step(
+            depth,
+            ty_kind,
+            lt_static_or_bounded,
+            is_local_path,
+            alias.is_some(),
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let step = if depth > 32 {
+            1u8
+        } else {
+            match ty_kind {
+                1 => 2,
+                2 => u8::from(lt_static_or_bounded),
+                3 if is_local_path && alias.is_some() => 3,
+                _ => 0,
+            }
+        };
+        match step {
+            1 => true,
+            2 => self.reference_may_be_retained(elem.expect("step 2 has elem"), bounded, depth + 1),
+            3 => {
+                self.reference_may_be_retained(alias.expect("step 3 has alias"), bounded, depth + 1)
             }
             _ => false,
         }
     }
 
     fn rty(&self, ty: &Type, self_ty: Option<&str>, depth: usize) -> Result<RTy, Why> {
-        if depth > 32 {
-            return Err((
-                RefusalReason::UnsupportedType,
-                "type nesting too deep".into(),
-            ));
+        let type_kind = match ty {
+            Type::ImplTrait(_) | Type::TraitObject(_) => 1u8,
+            Type::BareFn(_) => 2u8,
+            _ => 0u8,
+        };
+        #[cfg(feature = "vesper-port")]
+        let gate = crate::binding::migrate_rust_rty_gate(depth, type_kind);
+        #[cfg(not(feature = "vesper-port"))]
+        let gate = if depth > 32 {
+            1u8
+        } else if type_kind == 1 {
+            2u8
+        } else if type_kind == 2 {
+            3u8
+        } else {
+            0u8
+        };
+        match gate {
+            1 => {
+                return Err((
+                    RefusalReason::UnsupportedType,
+                    "type nesting too deep".into(),
+                ));
+            }
+            2 => {
+                return Err((
+                    RefusalReason::Generic,
+                    "`impl Trait`/`dyn Trait` has no concrete layout".into(),
+                ));
+            }
+            3 => {
+                return Err((
+                    RefusalReason::FunctionPointer,
+                    "function pointers are unsupported".into(),
+                ));
+            }
+            _ => {}
         }
         Ok(match ty {
             Type::Paren(p) => self.rty(&p.elem, self_ty, depth + 1)?,
@@ -589,22 +787,44 @@ impl Analyzer {
                     .collect::<Result<_, _>>()?,
             ),
             Type::Reference(r) => {
-                if let Some(lt) = &r.lifetime
-                    && lt.ident != "static"
-                    && mentions_lifetime(&r.elem, &lt.ident.to_string())
-                {
-                    {
-                        return Err((
-                            RefusalReason::SelfReferentialLifetime,
-                            format!(
-                                "`&'{}` borrows a referent that is itself parameterized by `'{}`",
-                                lt.ident, lt.ident
-                            ),
-                        ));
-                    }
+                #[cfg(feature = "vesper-port")]
+                let non_static_lt = r.lifetime.as_ref().filter(|lt| {
+                    let lname = lt.ident.to_string();
+                    !crate::binding::migrate_rust_lifetime_may_retain(lname.as_bytes(), false)
+                });
+                #[cfg(not(feature = "vesper-port"))]
+                let non_static_lt = r.lifetime.as_ref().filter(|lt| lt.ident != "static");
+                let elem_mentions = non_static_lt
+                    .is_some_and(|lt| mentions_lifetime(&r.elem, &lt.ident.to_string()));
+                #[cfg(feature = "vesper-port")]
+                let pre_status = crate::binding::migrate_rust_ref_check(
+                    non_static_lt.is_some(),
+                    elem_mentions,
+                    false,
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let pre_status = if non_static_lt.is_some() && elem_mentions {
+                    1u8
+                } else {
+                    0
+                };
+                if pre_status == 1 {
+                    let lt = non_static_lt.expect("status 1 requires non_static_lt");
+                    return Err((
+                        RefusalReason::SelfReferentialLifetime,
+                        format!(
+                            "`&'{}` borrows a referent that is itself parameterized by `'{}`",
+                            lt.ident, lt.ident
+                        ),
+                    ));
                 }
                 let inner = self.rty(&r.elem, self_ty, depth + 1)?;
-                if inner.contains_borrow() {
+                #[cfg(feature = "vesper-port")]
+                let post_status =
+                    crate::binding::migrate_rust_ref_check(false, false, inner.contains_borrow());
+                #[cfg(not(feature = "vesper-port"))]
+                let post_status = if inner.contains_borrow() { 2u8 } else { 0 };
+                if post_status == 2 {
                     return Err((
                         RefusalReason::BorrowingType,
                         "a borrow of a borrow cannot be made lifetime-free".into(),
@@ -621,30 +841,36 @@ impl Analyzer {
             },
             Type::Slice(s) => RTy::Slice(Box::new(self.rty(&s.elem, self_ty, depth + 1)?)),
             Type::Array(a) => {
+                #[cfg(feature = "vesper-port")]
+                let len = {
+                    let (is_lit_int, digits) = match &a.len {
+                        Expr::Lit(l) => match &l.lit {
+                            syn::Lit::Int(i) => (true, i.base10_digits()),
+                            _ => (false, ""),
+                        },
+                        _ => (false, ""),
+                    };
+                    let mut out = [0u64; 1];
+                    crate::binding::migrate_rust_parse_array_len(
+                        is_lit_int,
+                        digits.as_bytes(),
+                        &mut out,
+                    )
+                    .then_some(out[0])
+                };
+                #[cfg(not(feature = "vesper-port"))]
                 let len = match &a.len {
                     Expr::Lit(l) => match &l.lit {
                         syn::Lit::Int(i) => i.base10_parse::<u64>().ok(),
                         _ => None,
                     },
                     _ => None,
-                }
-                .ok_or((
+                };
+                let len = len.ok_or((
                     RefusalReason::UnsupportedType,
                     "array length is not an integer literal".into(),
                 ))?;
                 RTy::Array(Box::new(self.rty(&a.elem, self_ty, depth + 1)?), len)
-            }
-            Type::ImplTrait(_) | Type::TraitObject(_) => {
-                return Err((
-                    RefusalReason::Generic,
-                    "`impl Trait`/`dyn Trait` has no concrete layout".into(),
-                ));
-            }
-            Type::BareFn(_) => {
-                return Err((
-                    RefusalReason::FunctionPointer,
-                    "function pointers are unsupported".into(),
-                ));
             }
             Type::Path(p) if p.qself.is_none() => {
                 let seg = p
@@ -656,11 +882,22 @@ impl Analyzer {
                 let mut args = vec![];
                 if let PathArguments::AngleBracketed(a) = &seg.arguments {
                     for g in &a.args {
-                        match g {
-                            GenericArgument::Type(t) => {
-                                args.push(self.rty(t, self_ty, depth + 1)?)
-                            }
-                            GenericArgument::Lifetime(_) => {
+                        let (arg_kind, ty_arg) = match g {
+                            GenericArgument::Type(t) => (0u8, Some(t)),
+                            GenericArgument::Lifetime(_) => (1u8, None),
+                            _ => (2u8, None),
+                        };
+                        #[cfg(feature = "vesper-port")]
+                        let arg_status = crate::binding::migrate_rust_generic_arg_kind(arg_kind);
+                        #[cfg(not(feature = "vesper-port"))]
+                        let arg_status = arg_kind;
+                        match arg_status {
+                            0 => args.push(self.rty(
+                                ty_arg.expect("status 0 requires GenericArgument::Type"),
+                                self_ty,
+                                depth + 1,
+                            )?),
+                            1 => {
                                 return Err((
                                     RefusalReason::BorrowingType,
                                     format!("`{name}` carries a lifetime, so it stores borrows"),
@@ -675,95 +912,191 @@ impl Analyzer {
                         }
                     }
                 } else if !matches!(seg.arguments, PathArguments::None) {
-                    return Err((
-                        RefusalReason::FunctionPointer,
-                        format!("`{name}(..)` closure trait types are unsupported"),
-                    ));
+                    #[cfg(feature = "vesper-port")]
+                    let arg_gate = crate::binding::migrate_rust_rty_gate(depth, 3);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let arg_gate = 4u8;
+                    if arg_gate == 4 {
+                        return Err((
+                            RefusalReason::FunctionPointer,
+                            format!("`{name}(..)` closure trait types are unsupported"),
+                        ));
+                    }
                 }
-                if args.iter().any(RTy::contains_borrow) {
-                    return Err((
-                        RefusalReason::BorrowingType,
-                        format!("`{name}` holds a borrow"),
-                    ));
-                }
-                if INTERIOR.contains(&name.as_str()) || name.starts_with("Atomic") {
-                    return Err((
-                        RefusalReason::InteriorMutability,
-                        format!("`{name}` permits mutation through a shared reference"),
-                    ));
-                }
-                let scalar = |s| {
-                    if args.is_empty() {
-                        Ok(RTy::Scalar(s))
+                #[cfg(feature = "vesper-port")]
+                let path_tag = crate::binding::migrate_rust_path_type_tag(name.as_bytes());
+                #[cfg(not(feature = "vesper-port"))]
+                let path_tag = {
+                    if INTERIOR.contains(&name.as_str()) || name.starts_with("Atomic") {
+                        0u8
                     } else {
-                        Err((RefusalReason::UnsupportedType, "generic scalar".to_string()))
+                        match name.as_str() {
+                            "u8" => 1,
+                            "i8" => 2,
+                            "u16" => 3,
+                            "i16" => 4,
+                            "u32" => 5,
+                            "i32" => 6,
+                            "u64" => 7,
+                            "i64" => 8,
+                            "usize" => 9,
+                            "bool" => 10,
+                            "str" => 11,
+                            "isize" => 12,
+                            "u128" | "i128" | "char" => 13,
+                            "f32" | "f64" => 14,
+                            "String" => 15,
+                            "Vec" | "Option" | "Box" => 16,
+                            "Result" => 17,
+                            "Self" => 18,
+                            _ => 19,
+                        }
                     }
                 };
-                match name.as_str() {
-                    "u8" => scalar(Scalar::U8)?,
-                    "i8" => scalar(Scalar::I8)?,
-                    "u16" => scalar(Scalar::U16)?,
-                    "i16" => scalar(Scalar::I16)?,
-                    "u32" => scalar(Scalar::U32)?,
-                    "i32" => scalar(Scalar::I32)?,
-                    "u64" => scalar(Scalar::U64)?,
-                    "i64" => scalar(Scalar::I64)?,
-                    "usize" => scalar(Scalar::Usize)?,
-                    "bool" => RTy::Bool,
-                    "str" => RTy::Str,
-                    "isize" => RTy::Prim("isize".into(), RefusalReason::PlatformDependentWidth),
-                    "u128" | "i128" | "char" => {
-                        RTy::Prim(name.clone(), RefusalReason::UnsupportedType)
+                let args_contain_borrow = args.iter().any(RTy::contains_borrow);
+                #[cfg(feature = "vesper-port")]
+                let arity_status = crate::binding::migrate_rust_path_arity_check(
+                    path_tag,
+                    args.len() as u64,
+                    args_contain_borrow,
+                    self_ty.is_some(),
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let arity_status = if args_contain_borrow {
+                    1u8
+                } else if (1..=9).contains(&path_tag) && !args.is_empty() {
+                    2
+                } else if (path_tag == 15 && !args.is_empty())
+                    || (path_tag == 16 && args.len() != 1)
+                    || (path_tag == 17 && args.len() != 2)
+                {
+                    4
+                } else if path_tag == 18 && self_ty.is_none() {
+                    3
+                } else {
+                    0
+                };
+                match arity_status {
+                    1 => {
+                        return Err((
+                            RefusalReason::BorrowingType,
+                            format!("`{name}` holds a borrow"),
+                        ));
                     }
-                    "f32" | "f64" => RTy::Prim(name.clone(), RefusalReason::Floating),
-                    "String" if args.is_empty() => RTy::Std("String".into(), vec![]),
-                    "Vec" | "Option" | "Box" if args.len() == 1 => RTy::Std(name.clone(), args),
-                    "Result" if args.len() == 2 => RTy::Std(name.clone(), args),
-                    "Self" => match self_ty {
-                        Some(s) => RTy::Named(s.to_owned()),
-                        None => {
-                            return Err((
-                                RefusalReason::UnsupportedType,
-                                "`Self` outside an impl".into(),
-                            ));
-                        }
-                    },
-                    _ if p.path.segments.len() == 1
-                        || p.path.segments.first().is_some_and(|s| {
-                            s.ident == "crate" || s.ident == "self" || s.ident == "super"
-                        }) =>
-                    {
-                        if let Some((r, d)) = self.refused.get(&name) {
-                            return Err((*r, format!("uses `{name}`, which was refused: {d}")));
-                        }
-                        if let Some(t) = self.aliases.get(&name) {
-                            return self.rty(&t.clone(), self_ty, depth + 1);
-                        }
-                        if self.structs.contains_key(&name) || self.enums.contains_key(&name) {
-                            if !args.is_empty() {
+                    2 => {
+                        return Err((RefusalReason::UnsupportedType, "generic scalar".to_string()));
+                    }
+                    3 => {
+                        return Err((
+                            RefusalReason::UnsupportedType,
+                            "`Self` outside an impl".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+                let effective_tag = if arity_status == 4 { 19 } else { path_tag };
+                match effective_tag {
+                    0 => {
+                        return Err((
+                            RefusalReason::InteriorMutability,
+                            format!("`{name}` permits mutation through a shared reference"),
+                        ));
+                    }
+                    1 => RTy::Scalar(Scalar::U8),
+                    2 => RTy::Scalar(Scalar::I8),
+                    3 => RTy::Scalar(Scalar::U16),
+                    4 => RTy::Scalar(Scalar::I16),
+                    5 => RTy::Scalar(Scalar::U32),
+                    6 => RTy::Scalar(Scalar::I32),
+                    7 => RTy::Scalar(Scalar::U64),
+                    8 => RTy::Scalar(Scalar::I64),
+                    9 => RTy::Scalar(Scalar::Usize),
+                    10 => RTy::Bool,
+                    11 => RTy::Str,
+                    12 => RTy::Prim("isize".into(), RefusalReason::PlatformDependentWidth),
+                    13 => RTy::Prim(name.clone(), RefusalReason::UnsupportedType),
+                    14 => RTy::Prim(name.clone(), RefusalReason::Floating),
+                    15 => RTy::Std("String".into(), vec![]),
+                    16 | 17 => RTy::Std(name.clone(), args),
+                    18 => RTy::Named(self_ty.expect("arity_status checked self_ty").to_owned()),
+                    _ => {
+                        #[cfg(feature = "vesper-port")]
+                        let is_local_path = {
+                            let first = p
+                                .path
+                                .segments
+                                .first()
+                                .map(|s| s.ident.to_string())
+                                .unwrap_or_default();
+                            crate::binding::migrate_rust_is_local_path(
+                                p.path.segments.len() as u64,
+                                first.as_bytes(),
+                            )
+                        };
+                        #[cfg(not(feature = "vesper-port"))]
+                        let is_local_path = p.path.segments.len() == 1
+                            || p.path.segments.first().is_some_and(|s| {
+                                s.ident == "crate" || s.ident == "self" || s.ident == "super"
+                            });
+                        let is_refused = self.refused.contains_key(&name);
+                        let is_alias = self.aliases.contains_key(&name);
+                        let is_known_item =
+                            self.structs.contains_key(&name) || self.enums.contains_key(&name);
+                        let has_args = !args.is_empty();
+                        #[cfg(feature = "vesper-port")]
+                        let path_action = crate::binding::migrate_rust_local_path_action(
+                            is_local_path,
+                            is_refused,
+                            is_alias,
+                            is_known_item,
+                            has_args,
+                        );
+                        #[cfg(not(feature = "vesper-port"))]
+                        let path_action = if !is_local_path {
+                            0u8
+                        } else if is_refused {
+                            1
+                        } else if is_alias {
+                            2
+                        } else if is_known_item {
+                            if has_args { 3 } else { 4 }
+                        } else {
+                            5
+                        };
+                        match path_action {
+                            0 => {
+                                return Err((
+                                    RefusalReason::UnsupportedType,
+                                    format!(
+                                        "unsupported external type `{}`",
+                                        quote::ToTokens::to_token_stream(&p.path)
+                                    ),
+                                ));
+                            }
+                            1 => {
+                                let (r, d) = &self.refused[&name];
+                                return Err((*r, format!("uses `{name}`, which was refused: {d}")));
+                            }
+                            2 => {
+                                let t = self.aliases[&name].clone();
+                                return self.rty(&t, self_ty, depth + 1);
+                            }
+                            3 => {
                                 return Err((
                                     RefusalReason::Generic,
                                     format!("generic use of `{name}`"),
                                 ));
                             }
-                            RTy::Named(name)
-                        } else {
-                            return Err((
-                                RefusalReason::UnsupportedType,
-                                format!(
-                                    "unknown type `{name}` (not a public crate item or supported std type)"
-                                ),
-                            ));
+                            4 => RTy::Named(name),
+                            _ => {
+                                return Err((
+                                    RefusalReason::UnsupportedType,
+                                    format!(
+                                        "unknown type `{name}` (not a public crate item or supported std type)"
+                                    ),
+                                ));
+                            }
                         }
-                    }
-                    _ => {
-                        return Err((
-                            RefusalReason::UnsupportedType,
-                            format!(
-                                "unsupported external type `{}`",
-                                quote::ToTokens::to_token_stream(&p.path)
-                            ),
-                        ));
                     }
                 }
             }
@@ -854,59 +1187,89 @@ fn compound(op: &BinOp) -> bool {
 
 impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_expr(&mut self, e: &'ast Expr) {
-        match e {
-            Expr::Assign(a) => {
-                if let Some(p) = field_path(&a.left, self.name) {
-                    self.writes.insert(p);
-                    self.visit_place_indices(&a.left);
-                    self.visit_expr(&a.right);
-                    return;
+        let (expr_kind, place_expr, right_expr, args, is_compound_binop, is_ref_mut) = match e {
+            Expr::Assign(a) => (1u8, Some(&*a.left), Some(&*a.right), None, false, false),
+            Expr::Binary(b) => (
+                2u8,
+                Some(&*b.left),
+                Some(&*b.right),
+                None,
+                compound(&b.op),
+                false,
+            ),
+            Expr::Reference(r) => (
+                3u8,
+                Some(&*r.expr),
+                None,
+                None,
+                false,
+                r.mutability.is_some(),
+            ),
+            Expr::MethodCall(m) => (4u8, Some(&*m.receiver), None, Some(&m.args), false, false),
+            Expr::Field(_) => (5u8, Some(e), None, None, false, false),
+            Expr::Path(_) if is_name(e, self.name) => (6u8, None, None, None, false, false),
+            _ => (0u8, None, None, None, false, false),
+        };
+        #[cfg(feature = "vesper-port")]
+        let action = crate::binding::migrate_rust_scan_action(
+            expr_kind,
+            is_compound_binop,
+            is_ref_mut,
+            self.unique,
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let action = match expr_kind {
+            1 => 2u8,
+            2 => {
+                if is_compound_binop {
+                    2u8
+                } else {
+                    0u8
                 }
             }
-            Expr::Binary(b) if compound(&b.op) => {
-                if let Some(p) = field_path(&b.left, self.name) {
-                    self.writes.insert(p);
-                    self.visit_place_indices(&b.left);
-                    self.visit_expr(&b.right);
-                    return;
+            3 => {
+                if is_ref_mut {
+                    2u8
+                } else {
+                    1u8
                 }
             }
-            Expr::Reference(r) => {
-                if let Some(p) = field_path(&r.expr, self.name) {
-                    if r.mutability.is_some() {
-                        self.writes.insert(p);
-                    } else {
-                        self.reads.insert(p);
-                    }
-                    self.visit_place_indices(&r.expr);
-                    return;
+            4 => {
+                if self.unique {
+                    2u8
+                } else {
+                    1u8
                 }
             }
-            Expr::MethodCall(m) => {
-                if let Some(p) = field_path(&m.receiver, self.name) {
-                    // Auto-ref may take `&mut` of the field.
-                    if self.unique {
-                        self.writes.insert(p);
-                    } else {
-                        self.reads.insert(p);
-                    }
-                    self.visit_place_indices(&m.receiver);
-                    for a in &m.args {
-                        self.visit_expr(a);
-                    }
-                    return;
-                }
-            }
-            Expr::Field(_) => {
-                if let Some(p) = field_path(e, self.name) {
-                    self.reads.insert(p);
-                    self.visit_place_indices(e);
-                    return;
-                }
-            }
-            Expr::Path(_) if is_name(e, self.name) => {
+            5 => 1u8,
+            6 => 3u8,
+            _ => 0u8,
+        };
+        match action {
+            3 => {
                 self.whole = true;
                 return;
+            }
+            1 | 2 => {
+                if let Some(target) = place_expr
+                    && let Some(p) = field_path(target, self.name)
+                {
+                    if action == 2 {
+                        self.writes.insert(p);
+                    } else {
+                        self.reads.insert(p);
+                    }
+                    self.visit_place_indices(target);
+                    if let Some(rhs) = right_expr {
+                        self.visit_expr(rhs);
+                    }
+                    if let Some(method_args) = args {
+                        for a in method_args {
+                            self.visit_expr(a);
+                        }
+                    }
+                    return;
+                }
             }
             _ => {}
         }
@@ -1088,35 +1451,62 @@ impl Analyzer {
     ) -> Result<LiftedFunction, Refusal> {
         let item = format!("fn {display}");
         let refuse = |(r, d): Why| Refusal::new(&item, r, d);
-        if sig.asyncness.is_some() {
-            return Err(refuse((
-                RefusalReason::UnsupportedItem,
-                "async functions return opaque futures".into(),
-            )));
-        }
-        if sig.variadic.is_some() {
-            return Err(refuse((
-                RefusalReason::Variadic,
-                "variadic function".into(),
-            )));
-        }
-        if sig
+        #[cfg(feature = "vesper-port")]
+        let sig_status = crate::binding::migrate_rust_fn_sig_check(
+            sig.asyncness.is_some(),
+            sig.variadic.is_some(),
+            sig.generics
+                .params
+                .iter()
+                .any(|g| !matches!(g, syn::GenericParam::Lifetime(_))),
+            sig.generics.where_clause.is_some(),
+            sig.inputs.len() as u64,
+            limits.parameters as u64,
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let sig_status = if sig.asyncness.is_some() {
+            1u8
+        } else if sig.variadic.is_some() {
+            2
+        } else if sig
             .generics
             .params
             .iter()
             .any(|g| !matches!(g, syn::GenericParam::Lifetime(_)))
             || sig.generics.where_clause.is_some()
         {
-            return Err(refuse((
-                RefusalReason::Generic,
-                "type and const generics are not lifted".into(),
-            )));
-        }
-        if sig.inputs.len() > limits.parameters {
-            return Err(refuse((
-                RefusalReason::UnsupportedItem,
-                "parameter budget exceeded".into(),
-            )));
+            3
+        } else if sig.inputs.len() > limits.parameters {
+            4
+        } else {
+            0
+        };
+        match sig_status {
+            0 => {}
+            1 => {
+                return Err(refuse((
+                    RefusalReason::UnsupportedItem,
+                    "async functions return opaque futures".into(),
+                )));
+            }
+            2 => {
+                return Err(refuse((
+                    RefusalReason::Variadic,
+                    "variadic function".into(),
+                )));
+            }
+            3 => {
+                return Err(refuse((
+                    RefusalReason::Generic,
+                    "type and const generics are not lifted".into(),
+                )));
+            }
+            _ => {
+                return Err(refuse((
+                    RefusalReason::UnsupportedItem,
+                    "parameter budget exceeded".into(),
+                )));
+            }
         }
         let bounded_lifetimes: BTreeSet<String> = sig
             .generics
@@ -1129,18 +1519,34 @@ impl Analyzer {
         for input in &sig.inputs {
             match input {
                 FnArg::Receiver(r) => {
-                    let Some(st) = self_ty else {
-                        return Err(refuse((
-                            RefusalReason::UnsupportedItem,
-                            "receiver outside impl".into(),
-                        )));
+                    #[cfg(feature = "vesper-port")]
+                    let recv_status = crate::binding::migrate_rust_receiver_check(
+                        self_ty.is_some(),
+                        r.colon_token.is_some(),
+                    );
+                    #[cfg(not(feature = "vesper-port"))]
+                    let recv_status = if self_ty.is_none() {
+                        1u8
+                    } else if r.colon_token.is_some() {
+                        2
+                    } else {
+                        0
                     };
-                    if r.colon_token.is_some() {
-                        return Err(refuse((
-                            RefusalReason::UnsupportedType,
-                            "typed `self` receivers are not lifted".into(),
-                        )));
-                    }
+                    let st = match recv_status {
+                        0 => self_ty.expect("status 0 has self_ty"),
+                        1 => {
+                            return Err(refuse((
+                                RefusalReason::UnsupportedItem,
+                                "receiver outside impl".into(),
+                            )));
+                        }
+                        _ => {
+                            return Err(refuse((
+                                RefusalReason::UnsupportedType,
+                                "typed `self` receivers are not lifted".into(),
+                            )));
+                        }
+                    };
                     let base = RTy::Named(st.to_owned());
                     let ty = match &r.reference {
                         Some(_) => RTy::Ref {
@@ -1154,7 +1560,19 @@ impl Analyzer {
                         .as_ref()
                         .and_then(|(_, l)| l.as_ref())
                         .is_some_and(|l| {
-                            l.ident == "static" || bounded_lifetimes.contains(&l.ident.to_string())
+                            let lname = l.ident.to_string();
+                            let in_bounded = bounded_lifetimes.contains(&lname);
+                            #[cfg(feature = "vesper-port")]
+                            {
+                                crate::binding::migrate_rust_lifetime_may_retain(
+                                    lname.as_bytes(),
+                                    in_bounded,
+                                )
+                            }
+                            #[cfg(not(feature = "vesper-port"))]
+                            {
+                                lname == "static" || in_bounded
+                            }
                         });
                     raw.push(RawParam {
                         name: "self".into(),
@@ -1164,18 +1582,41 @@ impl Analyzer {
                     });
                 }
                 FnArg::Typed(t) => {
-                    let Pat::Ident(pi) = &*t.pat else {
-                        return Err(refuse((
-                            RefusalReason::UnsupportedItem,
-                            "destructuring parameters are not lifted".into(),
-                        )));
+                    #[cfg(feature = "vesper-port")]
+                    let pat_status = match &*t.pat {
+                        Pat::Ident(pi) => crate::binding::migrate_rust_pat_check(
+                            true,
+                            pi.by_ref.is_some(),
+                            pi.subpat.is_some(),
+                        ),
+                        _ => crate::binding::migrate_rust_pat_check(false, false, false),
                     };
-                    if pi.by_ref.is_some() || pi.subpat.is_some() {
-                        return Err(refuse((
-                            RefusalReason::UnsupportedItem,
-                            "binding-mode parameters are not lifted".into(),
-                        )));
-                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    let pat_status = match &*t.pat {
+                        Pat::Ident(pi) if pi.by_ref.is_some() || pi.subpat.is_some() => 2u8,
+                        Pat::Ident(_) => 0,
+                        _ => 1,
+                    };
+                    let pi = match pat_status {
+                        0 => {
+                            let Pat::Ident(pi) = &*t.pat else {
+                                unreachable!("status 0 requires Pat::Ident");
+                            };
+                            pi
+                        }
+                        1 => {
+                            return Err(refuse((
+                                RefusalReason::UnsupportedItem,
+                                "destructuring parameters are not lifted".into(),
+                            )));
+                        }
+                        _ => {
+                            return Err(refuse((
+                                RefusalReason::UnsupportedItem,
+                                "binding-mode parameters are not lifted".into(),
+                            )));
+                        }
+                    };
                     let ty = self
                         .rty(&t.ty, self_ty, 0)
                         .map_err(|(r, d)| refuse((r, format!("parameter `{}`: {d}", pi.ident))))?;
@@ -1190,10 +1631,19 @@ impl Analyzer {
             }
         }
         for n in notes.keys() {
-            if !raw
-                .iter()
-                .any(|p| &p.name == n && matches!(p.ty, RTy::Raw { .. }))
-            {
+            let targets_raw = raw.iter().any(|p| {
+                let name_matches = &p.name == n;
+                let is_raw_ptr = matches!(p.ty, RTy::Raw { .. });
+                #[cfg(feature = "vesper-port")]
+                {
+                    crate::binding::migrate_rust_note_targets_raw_ptr(name_matches, is_raw_ptr)
+                }
+                #[cfg(not(feature = "vesper-port"))]
+                {
+                    name_matches && is_raw_ptr
+                }
+            });
+            if !targets_raw {
                 return Err(refuse((
                     RefusalReason::BadAnnotation,
                     format!("annotation names `{n}`, which is not a raw-pointer parameter"),
@@ -1206,17 +1656,33 @@ impl Analyzer {
                 .rty(t, self_ty, 0)
                 .map_err(|(r, d)| refuse((r, format!("return type: {d}"))))?,
         };
-        if matches!(result, RTy::Raw { .. }) {
-            return Err(refuse((
-                RefusalReason::RawPointerWithoutAnnotation,
-                "returns a raw pointer; ownership and lifetime of the pointee are unknown".into(),
-            )));
-        }
-        if result.contains_borrow() {
-            return Err(refuse((
-                RefusalReason::ReturnedBorrow,
-                "returns a borrow; Vesper signatures are lifetime-free".into(),
-            )));
+        let is_raw = matches!(result, RTy::Raw { .. });
+        let has_borrow = result.contains_borrow();
+        #[cfg(feature = "vesper-port")]
+        let ret_status = crate::binding::migrate_rust_return_check(is_raw, has_borrow);
+        #[cfg(not(feature = "vesper-port"))]
+        let ret_status = if is_raw {
+            1u8
+        } else if has_borrow {
+            2
+        } else {
+            0
+        };
+        match ret_status {
+            1 => {
+                return Err(refuse((
+                    RefusalReason::RawPointerWithoutAnnotation,
+                    "returns a raw pointer; ownership and lifetime of the pointee are unknown"
+                        .into(),
+                )));
+            }
+            2 => {
+                return Err(refuse((
+                    RefusalReason::ReturnedBorrow,
+                    "returns a borrow; Vesper signatures are lifetime-free".into(),
+                )));
+            }
+            _ => {}
         }
         let mut lifted = vec![];
         let mut sys_params = vec![];
@@ -1233,40 +1699,152 @@ impl Analyzer {
                 skip_len = None;
                 continue;
             }
-            let pname = if p.receiver {
-                p.name.clone()
-            } else {
+            #[cfg(feature = "vesper-port")]
+            let use_safe = crate::binding::migrate_rust_param_use_safe_name(p.receiver);
+            #[cfg(not(feature = "vesper-port"))]
+            let use_safe = !p.receiver;
+            let pname = if use_safe {
                 safe[index].clone()
+            } else {
+                p.name.clone()
             };
             match &p.ty {
                 RTy::Raw { mutable, inner } => {
-                    let Some(note) = notes.get(&p.name) else {
-                        return Err(refuse((
-                            RefusalReason::RawPointerWithoutAnnotation,
-                            format!(
-                                "parameter `{}` is a raw pointer; add `/// vesper-migrate: {} in|inout [len <param>]`",
-                                p.name, p.name
+                    #[cfg(feature = "vesper-port")]
+                    let note = {
+                        let note_opt = notes.get(&p.name);
+                        let (has_note, note_writes, has_len, next_ok) = match note_opt {
+                            Some(n) => (
+                                true,
+                                n.access.writes(),
+                                n.len.is_some(),
+                                n.len.as_ref().is_some_and(|len| {
+                                    raw.get(index + 1).is_some_and(|nxt| {
+                                        &nxt.name == len && nxt.ty == RTy::Scalar(Scalar::Usize)
+                                    })
+                                }),
                             ),
-                        )));
+                            None => (false, false, false, false),
+                        };
+                        let pointee_kind = match &**inner {
+                            RTy::Scalar(_) => 0u8,
+                            RTy::Named(n) if self.structs.contains_key(n) => 1,
+                            _ => 2,
+                        };
+                        match crate::binding::migrate_rust_classify_raw_ptr(
+                            has_note,
+                            note_writes,
+                            *mutable,
+                            pointee_kind,
+                            has_len,
+                            next_ok,
+                        ) {
+                            0 | 1 => note_opt.expect("class 0/1 has note"),
+                            2 => {
+                                return Err(refuse((
+                                    RefusalReason::RawPointerWithoutAnnotation,
+                                    format!(
+                                        "parameter `{}` is a raw pointer; add `/// vesper-migrate: {} in|inout [len <param>]`",
+                                        p.name, p.name
+                                    ),
+                                )));
+                            }
+                            3 => {
+                                let n = note_opt.expect("class 3 has note");
+                                return Err(refuse((
+                                    RefusalReason::BadAnnotation,
+                                    format!(
+                                        "`{}` is `*const` but annotated {}",
+                                        p.name,
+                                        n.access.keyword()
+                                    ),
+                                )));
+                            }
+                            4 => {
+                                return Err(refuse((
+                                    RefusalReason::OpaquePointer,
+                                    format!(
+                                        "annotated raw pointer `{}` must point to a fixed-width integer or a crate struct",
+                                        p.name
+                                    ),
+                                )));
+                            }
+                            _ => {
+                                let n = note_opt.expect("class 5 has note");
+                                let len = n.len.as_deref().unwrap_or("");
+                                return Err(refuse((
+                                    RefusalReason::BadAnnotation,
+                                    format!(
+                                        "`len {len}` must name the `usize` parameter that immediately follows `{}`",
+                                        p.name
+                                    ),
+                                )));
+                            }
+                        }
                     };
-                    if note.access.writes() && !mutable {
-                        return Err(refuse((
-                            RefusalReason::BadAnnotation,
-                            format!(
-                                "`{}` is `*const` but annotated {}",
-                                p.name,
-                                note.access.keyword()
-                            ),
-                        )));
-                    }
+                    #[cfg(not(feature = "vesper-port"))]
+                    let note = {
+                        let Some(note) = notes.get(&p.name) else {
+                            return Err(refuse((
+                                RefusalReason::RawPointerWithoutAnnotation,
+                                format!(
+                                    "parameter `{}` is a raw pointer; add `/// vesper-migrate: {} in|inout [len <param>]`",
+                                    p.name, p.name
+                                ),
+                            )));
+                        };
+                        if note.access.writes() && !mutable {
+                            return Err(refuse((
+                                RefusalReason::BadAnnotation,
+                                format!(
+                                    "`{}` is `*const` but annotated {}",
+                                    p.name,
+                                    note.access.keyword()
+                                ),
+                            )));
+                        }
+                        note
+                    };
+                    #[cfg(feature = "vesper-port")]
+                    let mode =
+                        if crate::binding::migrate_borrow_mode_id(note.access != PointerAccess::In)
+                            == 1
+                        {
+                            Mode::In
+                        } else {
+                            Mode::Inout
+                        };
+                    #[cfg(not(feature = "vesper-port"))]
                     let mode = if note.access == PointerAccess::In {
                         Mode::In
                     } else {
                         Mode::Inout
                     };
-                    let pointee = match &**inner {
-                        RTy::Scalar(e) => SysPointee::Scalar(*e),
-                        RTy::Named(n) if self.structs.contains_key(n) => {
+                    let is_scalar = matches!(&**inner, RTy::Scalar(_));
+                    let is_known_struct =
+                        matches!(&**inner, RTy::Named(n) if self.structs.contains_key(n));
+                    #[cfg(feature = "vesper-port")]
+                    let pointee_kind =
+                        crate::binding::migrate_rust_raw_pointee_kind(is_scalar, is_known_struct);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let pointee_kind = if is_scalar {
+                        0u8
+                    } else if is_known_struct {
+                        1
+                    } else {
+                        2
+                    };
+                    let pointee = match pointee_kind {
+                        0 => {
+                            let RTy::Scalar(e) = &**inner else {
+                                unreachable!("kind 0 requires RTy::Scalar");
+                            };
+                            SysPointee::Scalar(*e)
+                        }
+                        1 => {
+                            let RTy::Named(n) = &**inner else {
+                                unreachable!("kind 1 requires RTy::Named");
+                            };
                             SysPointee::Struct(n.clone())
                         }
                         _ => {
@@ -1281,17 +1859,20 @@ impl Analyzer {
                     };
                     match &note.len {
                         Some(len) => {
-                            let next = raw.get(index + 1);
-                            if !next.is_some_and(|n| {
-                                &n.name == len && n.ty == RTy::Scalar(Scalar::Usize)
-                            }) {
-                                return Err(refuse((
-                                    RefusalReason::BadAnnotation,
-                                    format!(
-                                        "`len {len}` must name the `usize` parameter that immediately follows `{}`",
-                                        p.name
-                                    ),
-                                )));
+                            #[cfg(not(feature = "vesper-port"))]
+                            {
+                                let next = raw.get(index + 1);
+                                if !next.is_some_and(|n| {
+                                    &n.name == len && n.ty == RTy::Scalar(Scalar::Usize)
+                                }) {
+                                    return Err(refuse((
+                                        RefusalReason::BadAnnotation,
+                                        format!(
+                                            "`len {len}` must name the `usize` parameter that immediately follows `{}`",
+                                            p.name
+                                        ),
+                                    )));
+                                }
                             }
                             skip_len = Some(len.clone());
                             assumptions.push(format!(
@@ -1303,15 +1884,22 @@ impl Analyzer {
                                 SysPointee::Scalar(e) => RTy::Scalar(*e),
                                 SysPointee::Struct(n) => RTy::Named(n.clone()),
                             };
-                            let param = SysParam::slice(
-                                pointee,
-                                if note.access == PointerAccess::In {
-                                    Access::In
-                                } else {
-                                    Access::Inout
-                                },
-                                note.nullable,
-                            );
+                            #[cfg(feature = "vesper-port")]
+                            let slice_access = if crate::binding::migrate_borrow_mode_id(
+                                note.access != PointerAccess::In,
+                            ) == 1
+                            {
+                                Access::In
+                            } else {
+                                Access::Inout
+                            };
+                            #[cfg(not(feature = "vesper-port"))]
+                            let slice_access = if note.access == PointerAccess::In {
+                                Access::In
+                            } else {
+                                Access::Inout
+                            };
+                            let param = SysParam::slice(pointee, slice_access, note.nullable);
                             raw_pointers.push((pname.clone(), param.clone()));
                             sys_params.push((pname.clone(), param));
                             lifted.push(LiftedParam {
@@ -1329,14 +1917,14 @@ impl Analyzer {
                             });
                         }
                         None => {
+                            #[cfg(feature = "vesper-port")]
+                            let null_id = crate::binding::migrate_ptr_null_note_id(!note.nullable);
+                            #[cfg(not(feature = "vesper-port"))]
+                            let null_id = if note.nullable { 0u8 } else { 1u8 };
                             assumptions.push(format!(
                                 "`{}` is a {} nocapture {} element (from annotation)",
                                 p.name,
-                                if note.nullable {
-                                    "nullable"
-                                } else {
-                                    "non-null"
-                                },
+                                if null_id == 0 { "nullable" } else { "non-null" },
                                 note.access.keyword()
                             ));
                             let param = SysParam::Pointer {
@@ -1363,6 +1951,10 @@ impl Analyzer {
                 RTy::Ref { mutable, inner } => {
                     let footprint_type =
                         matches!(&**inner, RTy::Named(n) if self.structs.contains_key(n));
+                    #[cfg(feature = "vesper-port")]
+                    let borrow_mode = crate::binding::migrate_borrow_mode_id(*mutable);
+                    #[cfg(not(feature = "vesper-port"))]
+                    let borrow_mode = if *mutable { 2u8 } else { 1u8 };
                     let lp = if footprint_type {
                         let mut scan = Scan {
                             name: &p.name,
@@ -1387,16 +1979,109 @@ impl Analyzer {
                     } else {
                         LiftedParam {
                             name: pname.clone(),
-                            mode: if *mutable { Mode::Inout } else { Mode::In },
+                            mode: if borrow_mode == 1 {
+                                Mode::In
+                            } else {
+                                Mode::Inout
+                            },
                             footprint: None,
                             ty: inner.vesper(),
                         }
                     };
-                    let access = if *mutable {
-                        PointerAccess::Inout
-                    } else {
+                    let access = if borrow_mode == 1 {
                         PointerAccess::In
+                    } else {
+                        PointerAccess::Inout
                     };
+                    #[cfg(feature = "vesper-port")]
+                    {
+                        let inner_kind = match &**inner {
+                            RTy::Scalar(_) => 0u8,
+                            RTy::Named(_) => 1,
+                            RTy::Slice(_) | RTy::Str => 2,
+                            _ => 3,
+                        };
+                        let is_known_struct =
+                            matches!(&**inner, RTy::Named(n) if self.structs.contains_key(n));
+                        match crate::binding::migrate_rust_classify_ref_param(
+                            p.static_ref,
+                            inner_kind,
+                            is_known_struct,
+                        ) {
+                            0 => sys_refuse(
+                                (
+                                    RefusalReason::PointerParameter,
+                                    format!(
+                                        "`{}`: a static or lifetime-bounded borrow may be kept by the callee, so it is not a `nocapture` pointer",
+                                        p.name
+                                    ),
+                                ),
+                                &mut sys_err,
+                            ),
+                            1 => {
+                                let RTy::Scalar(e) = &**inner else {
+                                    unreachable!("class 1 requires RTy::Scalar");
+                                };
+                                sys_params.push((
+                                    pname.clone(),
+                                    SysParam::Pointer {
+                                        pointee: SysPointee::Scalar(*e),
+                                        access,
+                                        nullable: false,
+                                    },
+                                ));
+                            }
+                            2 => {
+                                let RTy::Named(n) = &**inner else {
+                                    unreachable!("class 2 requires RTy::Named");
+                                };
+                                sys_params.push((
+                                    pname.clone(),
+                                    SysParam::Pointer {
+                                        pointee: SysPointee::Struct(n.clone()),
+                                        access,
+                                        nullable: false,
+                                    },
+                                ));
+                            }
+                            3 => {
+                                let RTy::Named(n) = &**inner else {
+                                    unreachable!("class 3 requires RTy::Named");
+                                };
+                                sys_refuse(
+                                    (
+                                        RefusalReason::PointerParameter,
+                                        format!(
+                                            "`{}`: borrowed `{n}` is not an integer or wire struct; point to its integer carrier",
+                                            p.name
+                                        ),
+                                    ),
+                                    &mut sys_err,
+                                );
+                            }
+                            4 => sys_refuse(
+                                (
+                                    RefusalReason::NotCAbi,
+                                    format!(
+                                        "`{}`: Rust slices are fat pointers, not C ABI values; use an annotated pointer and length",
+                                        p.name
+                                    ),
+                                ),
+                                &mut sys_err,
+                            ),
+                            _ => sys_refuse(
+                                (
+                                    RefusalReason::Aggregate,
+                                    format!(
+                                        "`{}`: borrowed aggregates are not modelled by .vsys",
+                                        p.name
+                                    ),
+                                ),
+                                &mut sys_err,
+                            ),
+                        }
+                    }
+                    #[cfg(not(feature = "vesper-port"))]
                     match &**inner {
                         _ if p.static_ref => sys_refuse(
                             (
@@ -1458,6 +2143,17 @@ impl Analyzer {
                     lifted.push(lp);
                 }
                 owned => {
+                    #[cfg(feature = "vesper-port")]
+                    let mode = if crate::binding::migrate_rust_owned_param_mode(
+                        owned.is_copy_value(),
+                        self.is_copy_enum(owned),
+                    ) == 0
+                    {
+                        Mode::Value
+                    } else {
+                        Mode::Sink
+                    };
+                    #[cfg(not(feature = "vesper-port"))]
                     let mode = if owned.is_copy_value() || self.is_copy_enum(owned) {
                         Mode::Value
                     } else {
@@ -1494,13 +2190,23 @@ impl Analyzer {
                 None
             }
         };
-        let sys = match (sys_err, sys_result) {
-            (None, Some(result)) => Ok(SysSignature {
+        #[cfg(feature = "vesper-port")]
+        let sys_ok =
+            crate::binding::migrate_rust_sys_result_ok(sys_err.is_some(), sys_result.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let sys_ok = sys_err.is_none() && sys_result.is_some();
+        let sys = if sys_ok {
+            let Some(result) = sys_result else {
+                unreachable!("sys_ok requires sys_result");
+            };
+            Ok(SysSignature {
                 params: sys_params,
                 result,
-            }),
-            (Some(r), _) => Err(r),
-            (None, None) => unreachable!("sys_result error is recorded in sys_err"),
+            })
+        } else if let Some(r) = sys_err {
+            Err(r)
+        } else {
+            unreachable!("sys_result error is recorded in sys_err")
         };
         Ok(LiftedFunction {
             name: display.to_owned(),
@@ -1512,26 +2218,133 @@ impl Analyzer {
     }
 
     fn is_copy_enum(&self, t: &RTy) -> bool {
-        matches!(t, RTy::Named(n) if self.enum_carriers.get(n).is_some_and(|c| c.is_ok()))
+        let (is_named, has_ok_carrier) = match t {
+            RTy::Named(n) => (true, self.enum_carriers.get(n).is_some_and(|c| c.is_ok())),
+            _ => (false, false),
+        };
+        #[cfg(feature = "vesper-port")]
+        {
+            crate::binding::migrate_rust_is_copy_enum(is_named, has_ok_carrier)
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            is_named && has_ok_carrier
+        }
     }
 
+    #[cfg(feature = "vesper-port")]
     fn sys_value(&self, t: &RTy) -> Result<SysValue, Why> {
-        Ok(match t {
-            RTy::Unit => SysValue::Unit,
-            RTy::Scalar(s) => SysValue::Scalar(*s),
-            RTy::Bool => SysValue::Bool,
-            RTy::Prim(p, r) => return Err((*r, format!("`{p}` has no .vsys carrier"))),
+        let (rty_kind, enum_state) = match t {
+            RTy::Unit => (0u8, 0u8),
+            RTy::Scalar(_) => (1, 0),
+            RTy::Bool => (2, 0),
+            RTy::Prim(_, _) => (3, 0),
             RTy::Named(n) => match self.enum_carriers.get(n) {
-                Some(Ok(_)) => SysValue::Enum(n.clone()),
-                Some(Err(r)) => return Err((r.reason, format!("enum `{n}`: {}", r.detail))),
-                None => {
+                Some(Ok(_)) => (4, 1),
+                Some(Err(_)) => (4, 2),
+                None => (4, 0),
+            },
+            _ => (5, 0),
+        };
+        Ok(
+            match crate::binding::migrate_rust_classify_sys_value(rty_kind, enum_state) {
+                0 => SysValue::Unit,
+                1 => {
+                    let RTy::Scalar(s) = t else {
+                        unreachable!("class 1 requires RTy::Scalar");
+                    };
+                    SysValue::Scalar(*s)
+                }
+                2 => SysValue::Bool,
+                3 => {
+                    let RTy::Prim(p, r) = t else {
+                        unreachable!("class 3 requires RTy::Prim");
+                    };
+                    return Err((*r, format!("`{p}` has no .vsys carrier")));
+                }
+                4 => {
+                    let RTy::Named(n) = t else {
+                        unreachable!("class 4 requires RTy::Named");
+                    };
+                    SysValue::Enum(n.clone())
+                }
+                5 => {
+                    let RTy::Named(n) = t else {
+                        unreachable!("class 5 requires RTy::Named");
+                    };
+                    let Some(Err(r)) = self.enum_carriers.get(n) else {
+                        unreachable!("class 5 requires Err enum carrier");
+                    };
+                    return Err((r.reason, format!("enum `{n}`: {}", r.detail)));
+                }
+                6 => {
+                    let RTy::Named(n) = t else {
+                        unreachable!("class 6 requires RTy::Named");
+                    };
                     return Err((
                         RefusalReason::Aggregate,
                         format!("struct `{n}` by value is not modelled by .vsys"),
                     ));
                 }
+                _ => {
+                    return Err((
+                        RefusalReason::NotCAbi,
+                        format!("`{}` is not a C ABI value", t.vesper()),
+                    ));
+                }
             },
-            _ => {
+        )
+    }
+
+    #[cfg(not(feature = "vesper-port"))]
+    fn sys_value(&self, t: &RTy) -> Result<SysValue, Why> {
+        let ty_kind = match t {
+            RTy::Unit => 0u8,
+            RTy::Scalar(_) => 1,
+            RTy::Bool => 2,
+            RTy::Prim(_, _) => 3,
+            RTy::Named(_) => 4,
+            _ => 5,
+        };
+        let enum_carrier_state = match t {
+            RTy::Named(n) => match self.enum_carriers.get(n) {
+                None => 0u8,
+                Some(Ok(_)) => 1,
+                Some(Err(_)) => 2,
+            },
+            _ => 0u8,
+        };
+        #[cfg(feature = "vesper-port")]
+        let action = crate::binding::migrate_rust_sys_value_action(ty_kind, enum_carrier_state);
+        #[cfg(not(feature = "vesper-port"))]
+        let action = match ty_kind {
+            0..=3 => ty_kind,
+            4 => match enum_carrier_state {
+                1 => 4,
+                2 => 5,
+                _ => 6,
+            },
+            _ => 7,
+        };
+        Ok(match (action, t) {
+            (0, _) => SysValue::Unit,
+            (1, RTy::Scalar(s)) => SysValue::Scalar(*s),
+            (2, _) => SysValue::Bool,
+            (3, RTy::Prim(p, r)) => return Err((*r, format!("`{p}` has no .vsys carrier"))),
+            (4, RTy::Named(n)) => SysValue::Enum(n.clone()),
+            (5, RTy::Named(n)) => {
+                let Some(Err(r)) = self.enum_carriers.get(n) else {
+                    unreachable!("enum_carrier_state == 2 implies Some(Err)")
+                };
+                return Err((r.reason, format!("enum `{n}`: {}", r.detail)));
+            }
+            (6, RTy::Named(n)) => {
+                return Err((
+                    RefusalReason::Aggregate,
+                    format!("struct `{n}` by value is not modelled by .vsys"),
+                ));
+            }
+            (_, t) => {
                 return Err((
                     RefusalReason::NotCAbi,
                     format!("`{}` is not a C ABI value", t.vesper()),
@@ -1574,46 +2387,95 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     };
     for m in &krate.modules {
         for item in &m.items {
-            count += 1;
-            if count > limits.items {
+            #[cfg(feature = "vesper-port")]
+            let items_exceeded = {
+                let mut c = [count as u64];
+                let res = crate::binding::migrate_bump_exceeds_budget(&mut c, limits.items as u64);
+                count = c[0] as usize;
+                res
+            };
+            #[cfg(not(feature = "vesper-port"))]
+            let items_exceeded = {
+                count += 1;
+                crate::exceeds_budget(count as u64, limits.items as u64)
+            };
+            if items_exceeded {
                 return Err(MigrateError::new(
                     ErrorKind::Limit,
                     None,
                     "item budget exceeded",
                 ));
             }
-            if let Some((attrs, label)) = item_attrs(item)
-                && conditional(attrs)
-            {
-                let public = match item {
-                    Item::Struct(x) => is_pub(&x.vis),
-                    Item::Enum(x) => is_pub(&x.vis),
-                    Item::Type(x) => is_pub(&x.vis),
-                    Item::Fn(x) => is_pub(&x.vis),
-                    Item::Trait(x) => is_pub(&x.vis),
-                    Item::Const(x) => is_pub(&x.vis),
-                    Item::Static(x) => is_pub(&x.vis),
-                    Item::Union(x) => is_pub(&x.vis),
-                    Item::Impl(_) => true,
-                    _ => false,
-                };
-                if public {
-                    refusals.push(cfg_refusal(label));
+            let (item_kind, is_public, is_inherent_impl) = match item {
+                Item::Struct(x) => (1u8, is_pub(&x.vis), false),
+                Item::Enum(x) => (2u8, is_pub(&x.vis), false),
+                Item::Type(x) => (3u8, is_pub(&x.vis), false),
+                Item::Fn(x) => (4u8, is_pub(&x.vis), false),
+                Item::Impl(x) => (5u8, true, x.trait_.is_none()),
+                Item::Trait(x) => (6u8, is_pub(&x.vis), false),
+                Item::Const(x) => (7u8, is_pub(&x.vis), false),
+                Item::Static(x) => (8u8, is_pub(&x.vis), false),
+                Item::Union(x) => (9u8, is_pub(&x.vis), false),
+                _ => (0u8, false, false),
+            };
+            let is_conditional = item_attrs(item).is_some_and(|(attrs, _)| conditional(attrs));
+            #[cfg(feature = "vesper-port")]
+            let action = crate::binding::migrate_rust_item_action(
+                item_kind,
+                is_public,
+                is_conditional,
+                is_inherent_impl,
+            );
+            #[cfg(not(feature = "vesper-port"))]
+            let action = if is_conditional {
+                if is_public && item_kind != 0 {
+                    1u8
+                } else {
+                    0u8
                 }
-                continue;
-            }
-            match item {
-                Item::Struct(s) if is_pub(&s.vis) => {
+            } else if item_kind == 5 {
+                if is_inherent_impl { 6u8 } else { 0u8 }
+            } else if !is_public {
+                0u8
+            } else {
+                match item_kind {
+                    1 => 2,
+                    2 => 3,
+                    3 => 4,
+                    4 => 5,
+                    6 => 7,
+                    7 => 8,
+                    8 => 9,
+                    9 => 10,
+                    _ => 0,
+                }
+            };
+            match action {
+                1 => {
+                    if let Some((_, label)) = item_attrs(item) {
+                        refusals.push(cfg_refusal(label));
+                    }
+                }
+                2 => {
+                    let Item::Struct(s) = item else {
+                        unreachable!();
+                    };
                     if a.structs.insert(s.ident.to_string(), s.clone()).is_some() {
                         return Err(dup(&s.ident.to_string()));
                     }
                 }
-                Item::Enum(e) if is_pub(&e.vis) => {
+                3 => {
+                    let Item::Enum(e) = item else {
+                        unreachable!();
+                    };
                     if a.enums.insert(e.ident.to_string(), e.clone()).is_some() {
                         return Err(dup(&e.ident.to_string()));
                     }
                 }
-                Item::Type(t) if is_pub(&t.vis) => {
+                4 => {
+                    let Item::Type(t) = item else {
+                        unreachable!();
+                    };
                     if a.aliases.contains_key(&t.ident.to_string()) {
                         // Aliases are resolved by name without module scope,
                         // so an alias defined twice is refused, never merged.
@@ -1632,28 +2494,58 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                     }
                     a.aliases.insert(t.ident.to_string(), (*t.ty).clone());
                 }
-                Item::Fn(f) if is_pub(&f.vis) => fns.push((f, None)),
-                Item::Impl(i) if i.trait_.is_none() => impls.push(i),
-                Item::Trait(t) if is_pub(&t.vis) => refusals.push(Refusal::new(
-                    format!("trait {}", t.ident),
-                    RefusalReason::UnsupportedItem,
-                    "traits are lifted by the Pact bridge, not by vesper migrate",
-                )),
-                Item::Const(c) if is_pub(&c.vis) => refusals.push(Refusal::new(
-                    format!("const {}", c.ident),
-                    RefusalReason::UnsupportedItem,
-                    "constants are not part of a migrated signature",
-                )),
-                Item::Static(s) if is_pub(&s.vis) => refusals.push(Refusal::new(
-                    format!("static {}", s.ident),
-                    RefusalReason::UnsupportedItem,
-                    "global state is not lifted",
-                )),
-                Item::Union(u) if is_pub(&u.vis) => refusals.push(Refusal::new(
-                    format!("union {}", u.ident),
-                    RefusalReason::Union,
-                    "unions have no FieldTree",
-                )),
+                5 => {
+                    let Item::Fn(f) = item else {
+                        unreachable!();
+                    };
+                    fns.push((f, None));
+                }
+                6 => {
+                    let Item::Impl(i) = item else {
+                        unreachable!();
+                    };
+                    impls.push(i);
+                }
+                7 => {
+                    let Item::Trait(t) = item else {
+                        unreachable!();
+                    };
+                    refusals.push(Refusal::new(
+                        format!("trait {}", t.ident),
+                        RefusalReason::UnsupportedItem,
+                        "traits are lifted by the Pact bridge, not by vesper migrate",
+                    ));
+                }
+                8 => {
+                    let Item::Const(c) = item else {
+                        unreachable!();
+                    };
+                    refusals.push(Refusal::new(
+                        format!("const {}", c.ident),
+                        RefusalReason::UnsupportedItem,
+                        "constants are not part of a migrated signature",
+                    ));
+                }
+                9 => {
+                    let Item::Static(s) = item else {
+                        unreachable!();
+                    };
+                    refusals.push(Refusal::new(
+                        format!("static {}", s.ident),
+                        RefusalReason::UnsupportedItem,
+                        "global state is not lifted",
+                    ));
+                }
+                10 => {
+                    let Item::Union(u) = item else {
+                        unreachable!();
+                    };
+                    refusals.push(Refusal::new(
+                        format!("union {}", u.ident),
+                        RefusalReason::Union,
+                        "unions have no FieldTree",
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1661,48 +2553,90 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     // Structural refusals of types, to a fixpoint (a struct containing a
     // refused type is refused).
     for (name, s) in &a.structs {
-        if s.generics.lifetimes().next().is_some() {
-            a.refused.insert(
-                name.clone(),
-                (
-                    RefusalReason::BorrowingType,
-                    "struct has lifetime parameters, so it stores borrows".into(),
-                ),
-            );
+        #[cfg(feature = "vesper-port")]
+        let status = crate::binding::migrate_rust_struct_shape_check(
+            s.generics.lifetimes().next().is_some(),
+            !s.generics.params.is_empty(),
+            matches!(s.fields, Fields::Unnamed(_)),
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let status = if s.generics.lifetimes().next().is_some() {
+            1u8
         } else if !s.generics.params.is_empty() {
-            a.refused.insert(
-                name.clone(),
-                (RefusalReason::Generic, "generic struct".into()),
-            );
+            2
         } else if matches!(s.fields, Fields::Unnamed(_)) {
-            a.refused.insert(
-                name.clone(),
-                (
-                    RefusalReason::UnsupportedItem,
-                    "tuple structs have no named FieldTree paths".into(),
-                ),
-            );
+            3
+        } else {
+            0
+        };
+        match status {
+            0 => {}
+            1 => {
+                a.refused.insert(
+                    name.clone(),
+                    (
+                        RefusalReason::BorrowingType,
+                        "struct has lifetime parameters, so it stores borrows".into(),
+                    ),
+                );
+            }
+            2 => {
+                a.refused.insert(
+                    name.clone(),
+                    (RefusalReason::Generic, "generic struct".into()),
+                );
+            }
+            _ => {
+                a.refused.insert(
+                    name.clone(),
+                    (
+                        RefusalReason::UnsupportedItem,
+                        "tuple structs have no named FieldTree paths".into(),
+                    ),
+                );
+            }
         }
     }
     for (name, e) in &a.enums {
-        if !e.generics.params.is_empty() {
-            a.refused.insert(
-                name.clone(),
-                (RefusalReason::Generic, "generic enum".into()),
-            );
+        #[cfg(feature = "vesper-port")]
+        let status = crate::binding::migrate_rust_enum_shape_check(
+            !e.generics.params.is_empty(),
+            e.variants.iter().any(|v| !matches!(v.fields, Fields::Unit)),
+            e.variants.is_empty(),
+        );
+        #[cfg(not(feature = "vesper-port"))]
+        let status = if !e.generics.params.is_empty() {
+            1u8
         } else if e.variants.iter().any(|v| !matches!(v.fields, Fields::Unit)) {
-            a.refused.insert(
-                name.clone(),
-                (
-                    RefusalReason::UnsupportedItem,
-                    "data-carrying enums are not lifted".into(),
-                ),
-            );
+            2
         } else if e.variants.is_empty() {
-            a.refused.insert(
-                name.clone(),
-                (RefusalReason::UnsupportedItem, "empty enum".into()),
-            );
+            3
+        } else {
+            0
+        };
+        match status {
+            0 => {}
+            1 => {
+                a.refused.insert(
+                    name.clone(),
+                    (RefusalReason::Generic, "generic enum".into()),
+                );
+            }
+            2 => {
+                a.refused.insert(
+                    name.clone(),
+                    (
+                        RefusalReason::UnsupportedItem,
+                        "data-carrying enums are not lifted".into(),
+                    ),
+                );
+            }
+            _ => {
+                a.refused.insert(
+                    name.clone(),
+                    (RefusalReason::UnsupportedItem, "empty enum".into()),
+                );
+            }
         }
     }
     loop {
@@ -1713,12 +2647,30 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
             }
             for f in s.fields.iter() {
                 let fname = f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
-                match a.rty(&f.ty, Some(name), 0) {
-                    Err((r, d)) => {
+                let rty_res = a.rty(&f.ty, Some(name), 0);
+                let contains_borrow = rty_res.as_ref().is_ok_and(RTy::contains_borrow);
+                #[cfg(feature = "vesper-port")]
+                let field_status = crate::binding::migrate_rust_struct_field_check(
+                    rty_res.is_ok(),
+                    contains_borrow,
+                );
+                #[cfg(not(feature = "vesper-port"))]
+                let field_status = if rty_res.is_err() {
+                    1u8
+                } else if contains_borrow {
+                    2
+                } else {
+                    0
+                };
+                match field_status {
+                    1 => {
+                        let Err((r, d)) = rty_res else {
+                            unreachable!("status 1 requires Err");
+                        };
                         newly.push((name.clone(), (r, format!("field `{fname}`: {d}"))));
                         break;
                     }
-                    Ok(ty) if ty.contains_borrow() => {
+                    2 => {
                         newly.push((
                             name.clone(),
                             (
@@ -1728,7 +2680,7 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                         ));
                         break;
                     }
-                    Ok(_) => {}
+                    _ => {}
                 }
             }
         }
@@ -1748,60 +2700,135 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
         let mut variants = vec![];
         let mut bad = None;
         for v in &e.variants {
-            let value = match &v.discriminant {
-                Some((_, x)) => match discriminant(x) {
-                    Some(d) => d,
-                    None => {
-                        bad = Some(format!(
-                            "discriminant of `{}` is not an integer literal",
-                            v.ident
-                        ));
-                        break;
-                    }
-                },
-                None => next,
+            let parsed = v.discriminant.as_ref().and_then(|(_, x)| discriminant(x));
+            let has_explicit = v.discriminant.is_some();
+            #[cfg(feature = "vesper-port")]
+            let discr_action =
+                crate::binding::migrate_rust_enum_discr_action(has_explicit, parsed.is_some());
+            #[cfg(not(feature = "vesper-port"))]
+            let discr_action = if !has_explicit {
+                0u8
+            } else if parsed.is_some() {
+                1
+            } else {
+                2
+            };
+            let value = match discr_action {
+                0 => next,
+                1 => parsed.expect("action 1 requires parsed discriminant"),
+                _ => {
+                    bad = Some(format!(
+                        "discriminant of `{}` is not an integer literal",
+                        v.ident
+                    ));
+                    break;
+                }
             };
             variants.push((v.ident.to_string(), value));
-            next = value.saturating_add(1);
+            #[cfg(feature = "vesper-port")]
+            {
+                next = i64::try_from(value)
+                    .map(|x| i128::from(crate::binding::migrate_rust_enum_next_value(x)))
+                    .unwrap_or_else(|_| value.saturating_add(1));
+            }
+            #[cfg(not(feature = "vesper-port"))]
+            {
+                next = value.saturating_add(1);
+            }
         }
         let reprs = repr(&e.attrs);
         let carrier = if let Some(d) = bad {
             Err(Refusal::new(&item, RefusalReason::UnsupportedType, d))
         } else {
-            let unsigned = reprs.iter().find_map(|r| match r.as_str() {
-                "u8" => Some(Scalar::U8),
-                "u16" => Some(Scalar::U16),
-                "u32" => Some(Scalar::U32),
-                "u64" => Some(Scalar::U64),
-                _ => None,
-            });
-            match unsigned {
-                Some(s) => {
-                    let max = if s.bits() == 64 {
-                        u64::MAX as i128
-                    } else {
-                        (1i128 << s.bits()) - 1
-                    };
-                    if variants.iter().all(|(_, v)| (0..=max).contains(v)) {
-                        Ok(s)
-                    } else {
-                        Err(Refusal::new(
-                            &item,
-                            RefusalReason::UnsupportedType,
-                            "discriminant outside the carrier range",
-                        ))
+            #[cfg(feature = "vesper-port")]
+            {
+                let mut buf = Vec::new();
+                let mut starts = Vec::with_capacity(reprs.len());
+                let mut lens = Vec::with_capacity(reprs.len());
+                for r in &reprs {
+                    starts.push(buf.len() as u64);
+                    lens.push(r.len() as u64);
+                    buf.extend_from_slice(r.as_bytes());
+                }
+                let mut discr_u64 = Vec::with_capacity(variants.len());
+                let mut discr_in_u64 = Vec::with_capacity(variants.len());
+                for (_, v) in &variants {
+                    match u64::try_from(*v) {
+                        Ok(u) => {
+                            discr_u64.push(u);
+                            discr_in_u64.push(1);
+                        }
+                        Err(_) => {
+                            discr_u64.push(0);
+                            discr_in_u64.push(0);
+                        }
                     }
                 }
-                None if reprs.iter().any(|r| r.starts_with('i')) => Err(Refusal::new(
-                    &item,
-                    RefusalReason::ImplementationDefinedCarrier,
-                    "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)",
-                )),
-                None => Err(Refusal::new(
-                    &item,
-                    RefusalReason::ImplementationDefinedCarrier,
-                    "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier",
-                )),
+                match crate::binding::migrate_rust_enum_carrier(
+                    &buf,
+                    &starts,
+                    &lens,
+                    &discr_u64,
+                    &discr_in_u64,
+                ) {
+                    1 => Ok(Scalar::U8),
+                    2 => Ok(Scalar::U16),
+                    3 => Ok(Scalar::U32),
+                    4 => Ok(Scalar::U64),
+                    5 => Err(Refusal::new(
+                        &item,
+                        RefusalReason::UnsupportedType,
+                        "discriminant outside the carrier range",
+                    )),
+                    6 => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)",
+                    )),
+                    _ => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier",
+                    )),
+                }
+            }
+            #[cfg(not(feature = "vesper-port"))]
+            {
+                let unsigned = reprs.iter().find_map(|r| match r.as_str() {
+                    "u8" => Some(Scalar::U8),
+                    "u16" => Some(Scalar::U16),
+                    "u32" => Some(Scalar::U32),
+                    "u64" => Some(Scalar::U64),
+                    _ => None,
+                });
+                match unsigned {
+                    Some(s) => {
+                        let max = if s.bits() == 64 {
+                            u64::MAX as i128
+                        } else {
+                            (1i128 << s.bits()) - 1
+                        };
+                        if variants.iter().all(|(_, v)| (0..=max).contains(v)) {
+                            Ok(s)
+                        } else {
+                            Err(Refusal::new(
+                                &item,
+                                RefusalReason::UnsupportedType,
+                                "discriminant outside the carrier range",
+                            ))
+                        }
+                    }
+                    None if reprs.iter().any(|r| r.starts_with('i')) => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)",
+                    )),
+                    None => Err(Refusal::new(
+                        &item,
+                        RefusalReason::ImplementationDefinedCarrier,
+                        "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier",
+                    )),
+                }
             }
         };
         a.enum_carriers.insert(name.clone(), carrier.clone());
@@ -1821,29 +2848,97 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
         let mut fields = vec![];
         let mut wire_fields = vec![];
         let reprs = repr(&s.attrs);
-        let mut wire_err: Option<Refusal> = if reprs.iter().all(|r| r == "C") && !reprs.is_empty() {
-            None
+        #[cfg(feature = "vesper-port")]
+        let repr_class = {
+            let mut buf = Vec::new();
+            let mut starts = Vec::with_capacity(reprs.len());
+            let mut lens = Vec::with_capacity(reprs.len());
+            for r in &reprs {
+                starts.push(buf.len() as u64);
+                lens.push(r.len() as u64);
+                buf.extend_from_slice(r.as_bytes());
+            }
+            crate::binding::migrate_rust_classify_repr(&buf, &starts, &lens)
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let repr_class = if reprs.iter().all(|r| r == "C") && !reprs.is_empty() {
+            0u8
         } else if reprs.iter().any(|r| r == "C") {
-            Some(Refusal::new(
+            1u8
+        } else {
+            2u8
+        };
+        let mut wire_err: Option<Refusal> = match repr_class {
+            0 => None,
+            1 => Some(Refusal::new(
                 &item,
                 RefusalReason::WireLayout,
                 format!(
                     "#[repr({})] modifiers change size or alignment, which the wire declaration does not model",
                     reprs.join(", ")
                 ),
-            ))
-        } else {
-            Some(Refusal::new(
+            )),
+            _ => Some(Refusal::new(
                 &item,
                 RefusalReason::WireLayout,
                 "no #[repr(C)]: Rust struct layout is unspecified",
-            ))
+            )),
         };
         for f in s.fields.iter() {
             let fname = f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
             let ty = a
                 .rty(&f.ty, Some(name), 0)
                 .expect("refused structs were filtered");
+            #[cfg(feature = "vesper-port")]
+            let wire = {
+                let (kind, is_byte_elem, has_len, len_fits_usize) = match &ty {
+                    RTy::Scalar(_) => (0u8, false, false, false),
+                    RTy::Bool => (1, false, false, false),
+                    RTy::Named(n) if a.structs.contains_key(n) => (2, false, false, false),
+                    RTy::Array(e, n) => (
+                        3,
+                        matches!(**e, RTy::Scalar(Scalar::U8 | Scalar::I8)),
+                        true,
+                        usize::try_from(*n).is_ok(),
+                    ),
+                    _ => (6, false, false, false),
+                };
+                match crate::binding::migrate_c_classify_wire_type(
+                    kind,
+                    is_byte_elem,
+                    has_len,
+                    len_fits_usize,
+                ) {
+                    0 => {
+                        let RTy::Scalar(sc) = &ty else {
+                            unreachable!("class 0 requires RTy::Scalar");
+                        };
+                        let bits = u16::from(sc.bits());
+                        Some(WireType::Integer(if sc.signed() {
+                            Integer::signed(bits, Endian::Native)
+                        } else {
+                            Integer::unsigned(bits, Endian::Native)
+                        }))
+                    }
+                    1 => Some(WireType::Bool),
+                    2 => {
+                        let RTy::Named(n) = &ty else {
+                            unreachable!("class 2 requires RTy::Named");
+                        };
+                        Some(WireType::Struct(n.clone()))
+                    }
+                    3 => {
+                        let RTy::Array(_, n) = &ty else {
+                            unreachable!("class 3 requires RTy::Array");
+                        };
+                        Some(WireType::ByteArray(
+                            usize::try_from(*n).expect("len_fits_usize checked"),
+                        ))
+                    }
+                    _ => None,
+                }
+            };
+            #[cfg(not(feature = "vesper-port"))]
             let wire = match &ty {
                 RTy::Scalar(sc) => {
                     let bits = u16::from(sc.bits());
@@ -1877,9 +2972,14 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                 ty: ty.vesper(),
             });
         }
-        let wire = match wire_err {
-            Some(r) => Err(r),
-            None => Ok(Declaration::new(name.clone(), wire_fields)),
+        #[cfg(feature = "vesper-port")]
+        let wire_ok = crate::binding::migrate_wire_layout_ok(wire_err.is_some());
+        #[cfg(not(feature = "vesper-port"))]
+        let wire_ok = wire_err.is_none();
+        let wire = if wire_ok {
+            Ok(Declaration::new(name.clone(), wire_fields))
+        } else {
+            Err(wire_err.expect("wire_ok == false requires wire_err"))
         };
         structs.push(LiftedStruct {
             name: name.clone(),
@@ -1889,12 +2989,22 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     }
     crate::synth::check_wire_layouts(&mut structs);
     for (name, (r, d)) in &a.refused {
-        let kind = if a.enums.contains_key(name) {
-            "enum"
-        } else if a.structs.contains_key(name) {
-            "struct"
+        let is_enum = a.enums.contains_key(name);
+        let is_struct = a.structs.contains_key(name);
+        #[cfg(feature = "vesper-port")]
+        let kind_id = crate::binding::migrate_rust_refused_item_kind(is_enum, is_struct);
+        #[cfg(not(feature = "vesper-port"))]
+        let kind_id = if is_enum {
+            0u8
+        } else if is_struct {
+            1
         } else {
-            "type"
+            2
+        };
+        let kind = match kind_id {
+            0 => "enum",
+            1 => "struct",
+            _ => "type",
         };
         refusals.push(Refusal::new(format!("{kind} {name}"), *r, d.clone()));
     }
@@ -1902,26 +3012,46 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
     let mut functions = vec![];
     let mut names = BTreeSet::new();
     for (f, _) in &fns {
+        #[cfg(feature = "vesper-port")]
+        let abi_c = {
+            let (has_abi, has_name, abi_name) = match &f.sig.abi {
+                Some(abi) => match &abi.name {
+                    Some(n) => (true, true, n.value()),
+                    None => (true, false, String::new()),
+                },
+                None => (false, false, String::new()),
+            };
+            crate::binding::migrate_rust_is_c_abi(has_abi, has_name, abi_name.as_bytes())
+        };
+        #[cfg(not(feature = "vesper-port"))]
         let abi_c = f
             .sig
             .abi
             .as_ref()
             .is_some_and(|abi| abi.name.as_ref().is_none_or(|n| n.value() == "C"));
         let name = f.sig.ident.to_string();
-        let c_abi = if !abi_c {
-            Err(Refusal::new(
+        #[cfg(feature = "vesper-port")]
+        let abi_status = crate::binding::migrate_rust_c_abi_check(abi_c, no_mangle(&f.attrs));
+        #[cfg(not(feature = "vesper-port"))]
+        let abi_status = if !abi_c {
+            1u8
+        } else if !no_mangle(&f.attrs) {
+            2
+        } else {
+            0
+        };
+        let c_abi = match abi_status {
+            0 => Ok(()),
+            1 => Err(Refusal::new(
                 format!("fn {name}: vsys"),
                 RefusalReason::NotCAbi,
                 "not `extern \"C\"`; a C-ABI shim is needed before a .vsys entry exists",
-            ))
-        } else if !no_mangle(&f.attrs) {
-            Err(Refusal::new(
+            )),
+            _ => Err(Refusal::new(
                 format!("fn {name}: vsys"),
                 RefusalReason::NotCAbi,
                 "missing #[no_mangle]; the symbol name is mangled",
-            ))
-        } else {
-            Ok(())
+            )),
         };
         if !names.insert(name.clone()) {
             return Err(dup(&name));
@@ -1947,32 +3077,58 @@ fn analyze(krate: Crate, limits: Limits) -> Result<Migration, MigrateError> {
                 _ => None,
             })
             .collect();
-        if methods.is_empty()
-            || !a.structs.contains_key(&ty_name) && !a.enums.contains_key(&ty_name)
-        {
+        let has_methods = !methods.is_empty();
+        let is_struct = a.structs.contains_key(&ty_name);
+        let is_enum = a.enums.contains_key(&ty_name);
+        #[cfg(feature = "vesper-port")]
+        let target_ok =
+            crate::binding::migrate_rust_impl_target_ok(has_methods, is_struct, is_enum);
+        #[cfg(not(feature = "vesper-port"))]
+        let target_ok = has_methods && (is_struct || is_enum);
+        if !target_ok {
             continue;
         }
         for m in methods {
             let display = format!("{ty_name}::{}", m.sig.ident);
-            if conditional(&m.attrs) {
-                refusals.push(cfg_refusal(format!("fn {display}")));
-                continue;
-            }
-            if let Some((r, d)) = a.refused.get(&ty_name) {
-                refusals.push(Refusal::new(
-                    format!("fn {display}"),
-                    *r,
-                    format!("receiver type `{ty_name}` was refused: {d}"),
-                ));
-                continue;
-            }
-            if !i.generics.params.is_empty() {
-                refusals.push(Refusal::new(
-                    format!("fn {display}"),
-                    RefusalReason::Generic,
-                    "generic impl block",
-                ));
-                continue;
+            #[cfg(feature = "vesper-port")]
+            let method_status = crate::binding::migrate_rust_impl_method_check(
+                conditional(&m.attrs),
+                a.refused.contains_key(&ty_name),
+                !i.generics.params.is_empty(),
+            );
+            #[cfg(not(feature = "vesper-port"))]
+            let method_status = if conditional(&m.attrs) {
+                1u8
+            } else if a.refused.contains_key(&ty_name) {
+                2
+            } else if !i.generics.params.is_empty() {
+                3
+            } else {
+                0
+            };
+            match method_status {
+                0 => {}
+                1 => {
+                    refusals.push(cfg_refusal(format!("fn {display}")));
+                    continue;
+                }
+                2 => {
+                    let (r, d) = &a.refused[&ty_name];
+                    refusals.push(Refusal::new(
+                        format!("fn {display}"),
+                        *r,
+                        format!("receiver type `{ty_name}` was refused: {d}"),
+                    ));
+                    continue;
+                }
+                _ => {
+                    refusals.push(Refusal::new(
+                        format!("fn {display}"),
+                        RefusalReason::Generic,
+                        "generic impl block",
+                    ));
+                    continue;
+                }
             }
             if !names.insert(display.clone()) {
                 return Err(dup(&display));

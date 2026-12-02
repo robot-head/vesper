@@ -60,3 +60,17 @@ pub(crate) mod uring;
 #[rustfmt::skip]
 #[path = "../port/kqueue_binding.rs"]
 pub(crate) mod kqueue;
+
+// The worker run queue's binding (`vesper/src/pool_deque.ves`), generated and
+// committed like the others.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/pool_deque_binding.rs"]
+pub(crate) mod pool_deque;
+
+// The IOCP policy's binding (`vesper/src/iocp_policy.ves`), generated and
+// committed like the others.
+#[allow(unsafe_code, missing_docs, dead_code, clippy::all)]
+#[rustfmt::skip]
+#[path = "../port/iocp_policy_binding.rs"]
+pub(crate) mod iocp_policy;

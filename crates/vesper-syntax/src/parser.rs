@@ -27,6 +27,7 @@ pub const BLOCK: SyntaxKind = SyntaxKind(205);
 pub const ERROR_NODE: SyntaxKind = SyntaxKind(206);
 pub const INCOMPLETE: SyntaxKind = SyntaxKind(207);
 mod effect_aliases;
+mod generators;
 mod macro_driver;
 mod surface_macro;
 pub use surface_macro::{SURFACE_MACRO_ARG, SURFACE_MACRO_CALL, SURFACE_MACRO_DECL};
@@ -58,6 +59,8 @@ pub const SUGAR_PAT: SyntaxKind = SyntaxKind(218);
 /// script loader derives and checks the entry before executable parsing.
 pub const SCRIPT_CLI_ATTRIBUTE: SyntaxKind = SyntaxKind(227);
 pub const SCRIPT_CLI_RANGE: SyntaxKind = SyntaxKind(228);
+/// Contextual `gen`, `yield` or `from` in a parsed generator form.
+pub const GENERATOR_KEYWORD: SyntaxKind = SyntaxKind(229);
 pub const SCRIPT_CLI_NAME: &str = "cli";
 pub const SCRIPT_CLI_ANNOTATION: &str = "@cli";
 pub const SCRIPT_CLI_RANGE_WORD: &str = "is";
@@ -208,8 +211,54 @@ struct TraceSite {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parse {
     pub module: Module,
+    pub constants: Vec<ConstantDecl>,
     pub green: GreenNode,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A source constant's name and visibility. The item index refers to its
+/// type and initializer in the current module's checked representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstantDecl {
+    pub name: String,
+    pub public: bool,
+    pub item: usize,
+}
+
+impl ConstantDecl {
+    pub fn adapter<'a>(&self, module: &'a Module) -> Option<&'a Function> {
+        let Item::Function(function) = module.items.get(self.item)? else {
+            return None;
+        };
+        Some(function)
+    }
+
+    /// Rebuild declaration metadata for the older parser wire format.
+    pub fn from_adapters(module: &Module) -> Vec<Self> {
+        let mut public_names = None;
+        module
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(item, node)| {
+                let Item::Function(function) = node else {
+                    return None;
+                };
+                let name = function.name.strip_prefix(CONST_PREFIX)?.to_owned();
+                let public = public_names.get_or_insert_with(|| {
+                    module
+                        .public_items
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                });
+                Some(Self {
+                    name,
+                    public: public.contains(&function.name),
+                    item,
+                })
+            })
+            .collect()
+    }
 }
 impl Parse {
     pub fn syntax(&self) -> SyntaxNode {
@@ -266,13 +315,15 @@ impl Default for ParseLimits {
 /// be negated.
 const WIDE_NEG_MIN: u128 = 1 << 127;
 
+/// Contextual prefix accepted before a legacy usage bound.
+pub const LEGACY_USAGE_MARKER: &str = "mod";
+
 /// The keywords that are never names (manuscript "Contextual names": "The
 /// other keywords cannot be names").
 fn reserved_kind(k: K) -> bool {
     matches!(
         k,
-        K::Mod
-            | K::In
+        K::In
             | K::Inout
             | K::Out
             | K::Sink
@@ -345,6 +396,15 @@ pub fn parse_for_compilation(source: &str, include_tests: bool) -> Parse {
     parse_module(source, include_tests, SyntaxMode::Compilation)
 }
 
+/// Parse a module for package resolution, which binds constant names in scope.
+pub fn parse_for_package(source: &str, include_tests: bool) -> Parse {
+    if !include_tests && let Some(table) = PARSE_TABLE.get() {
+        // The installed reader still supplies the legacy checked AST.
+        return (table.parse)(source);
+    }
+    parse_module(source, include_tests, SyntaxMode::Package)
+}
+
 /// Keep names and patterns for the package resolver to interpret using
 /// the definition scopes of expanded sugar.
 pub fn parse_expanded_package(source: &str, include_tests: bool) -> Parse {
@@ -366,6 +426,7 @@ fn parse_module(source: &str, include_tests: bool, syntax: SyntaxMode) -> Parse 
             builder.finish_node();
             Parse {
                 module: Module::default(),
+                constants: vec![],
                 green: builder.finish(),
                 diagnostics: vec![limit.diagnostic(retained)],
             }
@@ -475,6 +536,7 @@ fn parse_module_profile(
         builder.finish_node();
         return Ok(Parse {
             module: Module::default(),
+            constants: vec![],
             green: builder.finish(),
             diagnostics,
         });
@@ -485,9 +547,11 @@ fn parse_module_profile(
     } else {
         Vec::new()
     };
+    let defer_constants = matches!(syntax, SyntaxMode::Package | SyntaxMode::ExpandedPackage);
+    let capture_types = !surface && generators::has_inline_generators(source, &tokens);
     let mut p = Parser {
         surface,
-        defer_constants: syntax == SyntaxMode::ExpandedPackage,
+        defer_constants,
         template_scopes,
         group_ends,
         before_handler_in: false,
@@ -499,6 +563,7 @@ fn parse_module_profile(
         no_struct: false,
         row_names: Default::default(),
         bound_values: item_names.into(),
+        capture_types,
         model_uses: vec![],
         trait_bounds: vec![],
         uses: vec![],
@@ -508,6 +573,10 @@ fn parse_module_profile(
         effect_aliases: vec![],
         conditional_bindings: None,
         extra_items: vec![],
+        function_results: Default::default(),
+        generator_suspensions: None,
+        generator_nodes: 0,
+        new_constants: vec![],
         pending_bounds: vec![],
         limits,
         depth: 0,
@@ -523,6 +592,7 @@ fn parse_module_profile(
     };
     p.builder.start_node(MODULE);
     let mut module = Module::default();
+    let mut constants = vec![];
     while !p.at(K::Eof) {
         if include_tests && p.at_test_block() {
             p.builder.start_node(ITEM);
@@ -532,12 +602,12 @@ fn parse_module_profile(
                 if p.at_test_block() {
                     p.error("test blocks must be at module scope");
                 }
-                p.push_item(&mut module.items);
+                p.push_item(&mut module.items, &mut constants);
             }
             p.expect(K::RBrace);
             p.builder.finish_node();
         } else {
-            p.push_item(&mut module.items);
+            p.push_item(&mut module.items, &mut constants);
         }
     }
     p.trivia();
@@ -550,9 +620,10 @@ fn parse_module_profile(
     module.symbolic_array_lengths = p.symbolic_array_lengths;
     if p.halted {
         module = Module::default();
+        constants.clear();
     }
     if !surface {
-        if syntax != SyntaxMode::ExpandedPackage {
+        if !defer_constants {
             lower_const_uses(&mut module);
         }
         if !p.halted
@@ -581,6 +652,7 @@ fn parse_module_profile(
     }
     Ok(Parse {
         module,
+        constants,
         green,
         diagnostics: p.diagnostics,
     })
@@ -596,6 +668,7 @@ enum BracketType {
 enum SyntaxMode {
     Lossless,
     Compilation,
+    Package,
     ExpandedPackage,
 }
 
@@ -603,7 +676,10 @@ struct SyntaxBuilder(Option<GreenNodeBuilder<'static>>);
 
 impl SyntaxBuilder {
     fn new(mode: SyntaxMode) -> Self {
-        Self((mode != SyntaxMode::Compilation).then(GreenNodeBuilder::new))
+        Self(
+            matches!(mode, SyntaxMode::Lossless | SyntaxMode::ExpandedPackage)
+                .then(GreenNodeBuilder::new),
+        )
     }
 
     fn start_node(&mut self, kind: SyntaxKind) {
@@ -656,6 +732,7 @@ struct Parser<'a> {
     no_struct: bool,
     row_names: std::collections::BTreeSet<String>,
     bound_values: scope::ScopedNames,
+    capture_types: bool,
     model_uses: Vec<ModelUse>,
     trait_bounds: Vec<TraitBoundSyntax>,
     /// Item-level `use` imports (resolved by the package loader).
@@ -669,6 +746,11 @@ struct Parser<'a> {
     /// Further items of the latest declaration: the member constants of a
     /// value enum after its first (see [`Parser::value_enum`]).
     extra_items: Vec<Item>,
+    function_results: std::collections::BTreeMap<String, Type>,
+    /// The number of suspensions in the current generator, if any.
+    generator_suspensions: Option<usize>,
+    generator_nodes: usize,
+    new_constants: Vec<(String, bool)>,
     /// Trait bounds read by the latest `generics` call (`[T: Trait]`).
     pending_bounds: Vec<TraitBoundSyntax>,
     limits: ParseLimits,
@@ -1133,8 +1215,8 @@ impl<'a> Parser<'a> {
                                 owner: String::new(),
                             });
                         } else {
-                            if !self.at_mode(0) {
-                                self.expect(K::Mod);
+                            if self.at_word(0, LEGACY_USAGE_MARKER) {
+                                self.bump_token();
                             }
                             if saw_mode {
                                 self.error("duplicate modal bound");
@@ -1342,13 +1424,40 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn push_item(&mut self, items: &mut Vec<Item>) {
+    fn push_item(&mut self, items: &mut Vec<Item>, constants: &mut Vec<ConstantDecl>) {
         let before = self.pos;
+        let first = items.len();
         self.builder.start_node(ITEM);
         if let Some(item) = self.item() {
+            match &item {
+                Item::Function(function) if function.generics.is_empty() => {
+                    self.function_results
+                        .insert(function.name.clone(), function.result.clone());
+                }
+                Item::Impl {
+                    ty,
+                    generics,
+                    methods,
+                } if generics.is_empty() => {
+                    for method in methods.iter().filter(|method| method.generics.is_empty()) {
+                        self.function_results.insert(
+                            format!("{}::{}", ty.name(), method.name),
+                            method.result.clone(),
+                        );
+                    }
+                }
+                _ => {}
+            }
             items.push(item);
         }
         items.append(&mut self.extra_items);
+        constants.extend(self.new_constants.drain(..).enumerate().map(
+            |(offset, (name, public))| ConstantDecl {
+                name,
+                public,
+                item: first + offset,
+            },
+        ));
         self.builder.finish_node();
         if self.pos == before {
             self.error("expected a declaration");
@@ -1396,12 +1505,22 @@ impl<'a> Parser<'a> {
         }
         let (item, public) = self.declaration()?;
         if public {
-            for item in std::iter::once(&item).chain(&self.extra_items) {
+            for (index, item) in std::iter::once(&item).chain(&self.extra_items).enumerate() {
                 match item {
-                    Item::Adt(a) => self.public_items.push(a.name.clone()),
-                    Item::Function(f) => self.public_items.push(f.name.clone()),
+                    Item::Adt(a) if !generators::is_generated_adt(a) => {
+                        self.public_items.push(a.name.clone());
+                    }
+                    Item::Function(f)
+                        if index == 0 || !f.name.starts_with(generators::INLINE_PREFIX) =>
+                    {
+                        self.public_items.push(f.name.clone());
+                    }
                     Item::Effect(e) => self.public_items.push(e.name.clone()),
-                    Item::Impl { .. } | Item::Trait(_) | Item::Conformance(_) => {}
+                    Item::Function(_)
+                    | Item::Adt(_)
+                    | Item::Impl { .. }
+                    | Item::Trait(_)
+                    | Item::Conformance(_) => {}
                 }
             }
         }
@@ -1470,6 +1589,7 @@ impl<'a> Parser<'a> {
             if !public
                 && self.at_word(0, "pub")
                 && (self.at_word(1, "trait")
+                    || self.at_generator_item(1)
                     || (self.at_word(1, "const") && self.nth(2) == K::Upper)
                     || (self.at_word(1, "type") && self.nth(2) == K::Upper)
                     || self.at_word(1, "model")
@@ -1512,7 +1632,10 @@ impl<'a> Parser<'a> {
             self.error("@cli must precede a non-generic struct");
         }
         if self.at_word(0, "const") && self.nth(1) == K::Upper {
-            return Some((Item::Function(Box::new(self.const_item(start))), public));
+            return Some((
+                Item::Function(Box::new(self.const_item(start, public))),
+                public,
+            ));
         }
         if self.at_word(0, "type") {
             let alias = self.type_alias(start);
@@ -1544,6 +1667,12 @@ impl<'a> Parser<'a> {
         }
         if self.at_word(0, "model") {
             return Some((Item::Conformance(self.model_decl(start, public)), public));
+        }
+        if self.at_generator_item(0) {
+            return Some((
+                Item::Function(Box::new(self.generator_function(start, None))),
+                public,
+            ));
         }
         let tile_width = if self.at_word(0, "tiled") && self.nth(1) == K::LParen {
             self.bump_token();
@@ -1630,7 +1759,7 @@ impl<'a> Parser<'a> {
                     if bracket {
                         self.error("a value enum takes no type parameters");
                     }
-                    let mut members = self.value_enum(&name);
+                    let mut members = self.value_enum(&name, public);
                     if members.is_empty() {
                         return None;
                     }
@@ -1768,8 +1897,16 @@ impl<'a> Parser<'a> {
                 self.expect(K::LBrace);
                 let mut methods = vec![];
                 let mark = self.trait_bounds.len();
-                while self.at_method() {
-                    methods.push(self.method());
+                while self.at_method() || self.at_inherent_generator() {
+                    methods.push(if self.at_inherent_generator() {
+                        let start = self.start();
+                        if self.at_word(0, "pub") {
+                            self.bump_token();
+                        }
+                        self.generator_function(start, Some((&ty, &generics)))
+                    } else {
+                        self.method()
+                    });
                 }
                 self.expect(K::RBrace);
                 // Method bounds are owned by `Type::method`; the impl's own
@@ -1798,6 +1935,13 @@ impl<'a> Parser<'a> {
         .map(|item| (item, public))
     }
     fn function_header(&mut self) -> crate::macro_source::FunctionHeader {
+        self.function_header_with_default(Type::unit())
+    }
+
+    fn function_header_with_default(
+        &mut self,
+        default_result: Type,
+    ) -> crate::macro_source::FunctionHeader {
         let start = self.start();
         self.expect(K::Fn);
         let name_span = self.span();
@@ -1811,13 +1955,12 @@ impl<'a> Parser<'a> {
             .extend(generics.iter().filter(|g| g.row).map(|g| g.name.clone()));
         self.expect(K::LParen);
         let params = self.params(K::RParen);
-        self.bound_values
-            .extend(params.iter().map(|p| p.name.clone()));
+        self.bind_generator_parameters(&params);
         self.expect(K::RParen);
         let result = if self.eat(K::Arrow) {
             self.ty()
         } else {
-            Type::unit()
+            default_result
         };
         let effects = self.effects();
         if self.at_word(0, "where") {
@@ -1940,7 +2083,7 @@ impl<'a> Parser<'a> {
     /// [`CONST_PREFIX`]`Name::A` and read as `Name::A`. A member without a
     /// value is the previous member's plus one (the first is 0), folded to a
     /// literal when the previous value is one.
-    fn value_enum(&mut self, name: &str) -> Vec<Item> {
+    fn value_enum(&mut self, name: &str, public: bool) -> Vec<Item> {
         // `enum Name: _ { .. }`: untyped members, integer literals that
         // take their type from each use.
         let repr = if self.at_word(0, "_") {
@@ -2003,8 +2146,11 @@ impl<'a> Parser<'a> {
             }
             previous = Some((member.clone(), n));
             let span = start..self.end();
+            let source_name = format!("{name}::{member}");
+            let adapter_name = format!("{CONST_PREFIX}{source_name}");
+            self.new_constants.push((source_name, public));
             members.push(Item::Function(Box::new(Function {
-                name: format!("{CONST_PREFIX}{name}::{member}"),
+                name: adapter_name,
                 fip: false,
                 generics: vec![],
                 params: vec![],
@@ -2029,7 +2175,7 @@ impl<'a> Parser<'a> {
     /// `const NAME: T = expr;` (§2.2 `ConstDecl`): the parameterless
     /// function [`CONST_PREFIX`]`NAME`, whose every use the checker reads
     /// as a call (`vesper::arrays`).
-    fn const_item(&mut self, start: usize) -> Function {
+    fn const_item(&mut self, start: usize, public: bool) -> Function {
         self.bump_token();
         let name = self.upper();
         self.expect(K::Colon);
@@ -2038,8 +2184,10 @@ impl<'a> Parser<'a> {
         let value = self.expr();
         self.expect(K::Semi);
         let span = start..self.end();
+        let adapter_name = format!("{CONST_PREFIX}{name}");
+        self.new_constants.push((name, public));
         Function {
-            name: format!("{CONST_PREFIX}{name}"),
+            name: adapter_name,
             fip: false,
             generics: vec![],
             params: vec![],
@@ -2567,8 +2715,8 @@ impl<'a> Parser<'a> {
                 self.bump_token();
                 let name = self.upper();
                 let bound = if self.eat(K::Colon) {
-                    if !self.at_mode(0) {
-                        self.expect(K::Mod);
+                    if self.at_word(0, LEGACY_USAGE_MARKER) {
+                        self.bump_token();
                     }
                     self.mode().unwrap_or_else(|| {
                         self.error("expected modal bound");
@@ -2955,7 +3103,7 @@ impl<'a> Parser<'a> {
                 if missing_semi {
                     self.recover_statement();
                 }
-                pattern_bindings(&pat, &mut self.bound_values);
+                self.bind_generator_local(&pat, &ty, &value, mutable);
                 let (pat, ty, value) = if let Some(failure) = failure {
                     self.let_else(pat, ty, value, failure, let_keyword, else_keyword)
                 } else {
@@ -3138,7 +3286,12 @@ impl<'a> Parser<'a> {
     fn expr_inner(&mut self) -> Expr {
         self.builder.start_node(EXPR);
         let e = match self.kind() {
-            K::Handle if self.handle_starts() => self.handle(),
+            K::Handle if self.handle_starts() => {
+                let outer = self.generator_suspensions.take();
+                let body = self.handle();
+                self.generator_suspensions = outer;
+                body
+            }
             K::With if self.scoped_model_starts() => self.scoped_model(),
             K::Lower
                 if self.at_word(0, "region")
@@ -3156,6 +3309,7 @@ impl<'a> Parser<'a> {
                 self.jump_expr(false)
             }
             K::Lower if self.at_continue() => self.continue_expr(),
+            K::Lower if self.at_yield() => self.yield_expr(),
             K::Return => self.jump_expr(true),
             K::Pipe | K::Or => self.closure(),
             _ if self.surface && self.at_sugar_phrase() => self.sugar_phrase(SUGAR_EXPR),
@@ -3271,6 +3425,11 @@ impl<'a> Parser<'a> {
         self.bump_token();
         let pat = self.pattern();
         self.expect(K::In);
+        if self.at(K::Inout) {
+            let mode = self.span();
+            self.bump_token();
+            return self.for_stream_inout(start, pat, mode);
+        }
         let old = self.no_struct;
         self.no_struct = true;
         let first = self.binary(3);
@@ -3304,6 +3463,64 @@ impl<'a> Parser<'a> {
             span: start..self.end(),
         }
     }
+
+    /// Lower a borrowed stream loop to an ordinary loop and a match on the
+    /// result of `(inout place).next()`. The match must cover every payload.
+    fn for_stream_inout(&mut self, start: usize, pat: Pattern, mode: Span) -> Expr {
+        const NEXT_METHOD: &str = "next";
+
+        let old = std::mem::replace(&mut self.no_struct, true);
+        let place = self.postfix(false);
+        self.no_struct = old;
+        let mut root = &place;
+        while let ExprKind::Field(base, _) = &root.kind {
+            root = base;
+        }
+        if !matches!(root.kind, ExprKind::Name(_)) {
+            self.diagnostic(Diagnostic::new(
+                "E0002",
+                "expected a name or field path after 'for … in inout'",
+                place.span.clone(),
+            ));
+        }
+
+        let body = *self.condition_block(Some(&pat), vec![]);
+        let span = start..body.span.end;
+        let at = mode.start..mode.start;
+        let (some, none) = option_pattern_pair(pat, &at);
+        let receiver_span = mode.start..place.span.end;
+        let receiver = self.record_expr(Expr {
+            kind: ExprKind::Unary(Pass::Inout.receiver_marker().into(), Box::new(place)),
+            span: receiver_span.clone(),
+        });
+        let callee = self.record_expr(Expr {
+            kind: ExprKind::Field(Box::new(receiver), NEXT_METHOD.into()),
+            span: receiver_span.end..receiver_span.end,
+        });
+        let next = self.record_expr(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(callee),
+                types: vec![],
+                args: vec![],
+            },
+            span: receiver_span.clone(),
+        });
+        let exhausted = Expr {
+            kind: ExprKind::Break(None),
+            span: at,
+        };
+        let dispatch = self.record_expr(Expr {
+            kind: ExprKind::Match {
+                value: Box::new(next),
+                arms: vec![(some, body), (none, exhausted)],
+            },
+            span: receiver_span.start..span.end,
+        });
+        Expr {
+            kind: ExprKind::Loop(Box::new(dispatch)),
+            span,
+        }
+    }
     /// `return value?` or `break value?` (manuscript `ReturnExpr`, `BreakExpr`).
     fn jump_expr(&mut self, ret: bool) -> Expr {
         let start = self.start();
@@ -3315,6 +3532,18 @@ impl<'a> Parser<'a> {
             None
         } else {
             Some(Box::new(self.expr()))
+        };
+        let value = if ret && self.generator_suspensions.is_some() {
+            if let Some(value) = value {
+                self.diagnostic(Diagnostic::new(
+                    "E0220",
+                    "a generator can only return without a value. Use `yield` to produce an item.",
+                    value.span,
+                ));
+            }
+            Some(Box::new(generators::none(start..start)))
+        } else {
+            value
         };
         Expr {
             kind: if ret {
@@ -3544,9 +3773,10 @@ impl<'a> Parser<'a> {
             self.effects()
         };
         let outer_values = self.bound_values.mark();
-        self.bound_values
-            .extend(params.iter().map(|p| p.name.clone()));
+        self.bind_generator_parameters(&params);
+        let outer_generator = self.generator_suspensions.take();
         let body = Box::new(self.expr());
+        self.generator_suspensions = outer_generator;
         self.bound_values.restore(outer_values);
         Expr {
             kind: ExprKind::Closure {
@@ -4246,6 +4476,9 @@ impl<'a> Parser<'a> {
     }
     fn primary_inner(&mut self) -> Expr {
         let start = self.start();
+        if self.at_generator_expression() {
+            return self.inline_generator();
+        }
         let conversion = character_kind(self.kind())
             .or_else(|| {
                 if self.at(K::SuffixedInt) {
@@ -4747,6 +4980,18 @@ impl<'a> Parser<'a> {
 }
 
 fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
+    option_pattern_pair(
+        Pattern {
+            kind: PatternKind::Bind(bind.into()),
+            span: placeholder.clone(),
+            integer_kind: None,
+            float_kind: None,
+        },
+        placeholder,
+    )
+}
+
+fn option_pattern_pair(payload: Pattern, placeholder: &Span) -> (Pattern, Pattern) {
     let pattern = |kind| Pattern {
         kind,
         span: placeholder.clone(),
@@ -4755,7 +5000,7 @@ fn option_patterns(bind: &str, placeholder: &Span) -> (Pattern, Pattern) {
     };
     let some = pattern(PatternKind::Constructor {
         name: "Option::Some".into(),
-        fields: vec![("0".into(), pattern(PatternKind::Bind(bind.into())))],
+        fields: vec![("0".into(), payload)],
         named: false,
     });
     let none = pattern(PatternKind::Constructor {
@@ -5127,16 +5372,42 @@ fn fold_untyped_integer(e: &Expr, name_value: &impl Fn(&str, &Span) -> Option<u6
     }
 }
 
+#[derive(Clone)]
+struct TypedConstantLiteral {
+    literal: Literal,
+    integer_kind: Option<vesper_core::numeric::IntegerKind>,
+    untyped: bool,
+}
+
+impl TypedConstantLiteral {
+    fn new(literal: Literal, ty: &Type) -> Self {
+        Self {
+            literal,
+            integer_kind: vesper_core::numeric::IntegerKind::from_type(ty),
+            untyped: *ty == Type::Infer,
+        }
+    }
+}
+
+type ConstantLookup<'a> = dyn Fn(&str, &Span) -> Option<TypedConstantLiteral> + 'a;
+
 fn fold_typed_integer(
     expr: &Expr,
     kind: vesper_core::numeric::IntegerKind,
-    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<i128> {
     use vesper_core::numeric::{Conversion, conversion, is_shift, wrapping_shift};
 
-    let reference = |name: &str| match lookup(name, &expr.span)? {
-        Literal::Int(value) => kind.fits(value).then_some(value),
-        _ => None,
+    let reference = |name: &str| {
+        let entry = lookup(name, &expr.span)?;
+        match entry.literal {
+            Literal::Int(value)
+                if (entry.untyped || entry.integer_kind == Some(kind)) && kind.fits(value) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
     };
     let fold = |operand: &Expr| fold_typed_integer(operand, kind, lookup);
     match &expr.kind {
@@ -5193,26 +5464,19 @@ fn fold_typed_integer(
 
 // Shift counts receive no contextual kind from their left operand. Unsuffixed
 // literal counts use u32, while an arithmetic expression computes at its own
-// inferred width. Known references come from the enclosing constant's scope.
+// inferred width. References supply their declared kind.
 fn fold_integer_shift_amount(
     expr: &Expr,
     enclosing: vesper_core::numeric::IntegerKind,
-    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<i128> {
     use vesper_core::numeric::IntegerKind;
 
     if let Some(n) = plain_integer_literal(expr) {
         return IntegerKind::U32.fits(n).then_some(n);
     }
-    let kind = inferred_constant_integer_kind(expr, enclosing)?;
-    let reference = |name: &str, span: &Span| {
-        if kind == enclosing {
-            lookup(name, span)
-        } else {
-            None
-        }
-    };
-    fold_typed_integer(expr, kind, &reference)
+    let kind = inferred_constant_integer_kind(expr, enclosing, lookup)?;
+    fold_typed_integer(expr, kind, lookup)
 }
 
 fn plain_integer_literal(expr: &Expr) -> Option<i128> {
@@ -5228,17 +5492,34 @@ fn plain_integer_literal(expr: &Expr) -> Option<i128> {
 fn inferred_constant_integer_kind(
     expr: &Expr,
     enclosing: vesper_core::numeric::IntegerKind,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<vesper_core::numeric::IntegerKind> {
     use vesper_core::numeric::{Conversion, IntegerKind, conversion, is_shift, wrapping_shift};
 
     match &expr.kind {
         ExprKind::Literal(Literal::Int(n)) => Some(IntegerKind::default_for(*n)),
-        ExprKind::Name(_) | ExprKind::Call { .. } => Some(enclosing),
+        ExprKind::Name(name) => {
+            let entry = lookup(name, &expr.span)?;
+            entry.integer_kind.or(entry.untyped.then_some(enclosing))
+        }
+        ExprKind::Call {
+            callee,
+            types,
+            args,
+        } if types.is_empty()
+            && args.is_empty()
+            && callee.span.is_empty()
+            && let ExprKind::Name(name) = &callee.kind
+            && name.starts_with(CONST_PREFIX) =>
+        {
+            let entry = lookup(name, &expr.span)?;
+            entry.integer_kind.or(entry.untyped.then_some(enclosing))
+        }
         ExprKind::Block { statements, tail } if statements.is_empty() => {
-            inferred_constant_integer_kind(tail.as_deref()?, enclosing)
+            inferred_constant_integer_kind(tail.as_deref()?, enclosing, lookup)
         }
         ExprKind::Unary(op, operand) if matches!(op.as_str(), "-" | "~") => {
-            inferred_constant_integer_kind(operand, enclosing)
+            inferred_constant_integer_kind(operand, enclosing, lookup)
         }
         ExprKind::Unary(op, _) => match conversion(op)? {
             (Conversion::Widen, kind) => Some(kind),
@@ -5250,9 +5531,9 @@ fn inferred_constant_integer_kind(
                 && plain_integer_literal(left).is_some()
                 && plain_integer_literal(right).is_none()
             {
-                inferred_constant_integer_kind(right, enclosing)
+                inferred_constant_integer_kind(right, enclosing, lookup)
             } else {
-                inferred_constant_integer_kind(left, enclosing)
+                inferred_constant_integer_kind(left, enclosing, lookup)
             }
         }
         _ => None,
@@ -5292,14 +5573,14 @@ pub fn const_literal(f: &Function) -> Option<Literal> {
 fn const_literal_with(
     declared_type: &Type,
     body: &Expr,
-    lookup: &dyn Fn(&str, &Span) -> Option<Literal>,
+    lookup: &ConstantLookup<'_>,
 ) -> Option<Literal> {
     if let ExprKind::Block { statements, tail } = &body.kind {
         let tail = tail.as_deref()?;
         if statements.is_empty() {
             return const_literal_with(declared_type, tail, lookup);
         }
-        let mut bindings = std::collections::BTreeMap::<&str, Literal>::new();
+        let mut bindings = std::collections::BTreeMap::<&str, TypedConstantLiteral>::new();
         for statement in statements {
             let Statement::Let {
                 pat:
@@ -5322,7 +5603,7 @@ fn const_literal_with(
                 bindings.get(name).cloned().or_else(|| lookup(name, span))
             };
             let literal = const_literal_with(ty, value, &scoped)?;
-            bindings.insert(name.as_str(), literal);
+            bindings.insert(name.as_str(), TypedConstantLiteral::new(literal, ty));
         }
         let scoped =
             |name: &str, span: &Span| bindings.get(name).cloned().or_else(|| lookup(name, span));
@@ -5337,9 +5618,12 @@ fn const_literal_with(
         return Some(Literal::Int(n));
     }
     if *declared_type == Type::Infer {
-        let lookup_int = |name: &str, span: &Span| match lookup(name, span)? {
-            Literal::Int(n) => u64::try_from(n).ok(),
-            _ => None,
+        let lookup_int = |name: &str, span: &Span| {
+            let entry = lookup(name, span)?;
+            match entry.literal {
+                Literal::Int(n) if entry.untyped => u64::try_from(n).ok(),
+                _ => None,
+            }
         };
         return fold_untyped_integer(body, &lookup_int).map(|n| Literal::Int(i128::from(n)));
     }
@@ -5352,11 +5636,11 @@ fn const_literal_with(
     }
 }
 
-fn constant_boolean(expr: &Expr, lookup: &dyn Fn(&str, &Span) -> Option<Literal>) -> Option<bool> {
+fn constant_boolean(expr: &Expr, lookup: &ConstantLookup<'_>) -> Option<bool> {
     match &expr.kind {
         ExprKind::Literal(Literal::Bool(value)) => Some(*value),
-        ExprKind::Name(name) => match lookup(name, &expr.span) {
-            Some(Literal::Bool(value)) => Some(value),
+        ExprKind::Name(name) => match lookup(name, &expr.span)?.literal {
+            Literal::Bool(value) => Some(value),
             _ => None,
         },
         ExprKind::Call {
@@ -5368,8 +5652,8 @@ fn constant_boolean(expr: &Expr, lookup: &dyn Fn(&str, &Span) -> Option<Literal>
             && callee.span.is_empty()
             && let ExprKind::Name(name) = &callee.kind =>
         {
-            match lookup(name, &expr.span) {
-                Some(Literal::Bool(value)) => Some(value),
+            match lookup(name, &expr.span)?.literal {
+                Literal::Bool(value) => Some(value),
                 _ => None,
             }
         }

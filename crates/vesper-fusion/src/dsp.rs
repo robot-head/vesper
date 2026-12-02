@@ -19,7 +19,7 @@
 //! time-invariant section commutes with a gain only from a scaled state).
 use crate::engine::{self, Extracted, Node};
 use crate::witness::{RuleSet, Summary, Witness};
-use crate::{Error, MAX_ELEMENTS, MAX_NODES, next_owner, valid_name};
+use crate::{Error, MAX_ELEMENTS, MAX_NODES, NO_CHILD, UNIT_ROUNDOFF, next_owner, valid_name};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -67,6 +67,32 @@ pub const RULES: &str = r#"
 ; mix-sends: two gain sends of one source mix into one gain stage.
 (rewrite (Mix (Stereo a b s) (Stereo c d s)) (Stereo (GAdd a c) (GAdd b d) s))
 "#;
+
+/// Constructor names of [`RULES`], as extracted terms carry them.
+mod ctor {
+    pub(super) const SRC: &str = "Src";
+    pub(super) const GAIN: &str = "Gain";
+    pub(super) const PAN: &str = "Pan";
+    pub(super) const BIQUAD: &str = "Biquad";
+    pub(super) const MIX: &str = "Mix";
+    pub(super) const STEREO: &str = "Stereo";
+    pub(super) const CASCADE: &str = "Cascade";
+    pub(super) const GP: &str = "GP";
+    pub(super) const PAN_L: &str = "PanL";
+    pub(super) const PAN_R: &str = "PanR";
+    pub(super) const G_MUL: &str = "GMul";
+    pub(super) const G_ADD: &str = "GAdd";
+    pub(super) const COEF: &str = "Coef";
+    pub(super) const C_SCALE: &str = "CScale";
+    pub(super) const S_NIL: &str = "SNil";
+    pub(super) const S_CONS: &str = "SCons";
+}
+
+/// Prefix of the binding that names graph node `i` (`s{i}`).
+const NODE_PREFIX: &str = "s";
+
+/// Relative tolerance of [`filter_tolerance`].
+const FILTER_TOLERANCE: f32 = 1e-4;
 
 /// Names of the rewrites of [`RULES`], in order (each has a lemma in
 /// [`crate::RULE_LEMMAS`]).
@@ -230,14 +256,19 @@ impl DspGraph {
     }
 
     fn index(&self, s: Signal) -> Result<usize, Error> {
-        if s.owner != self.owner || s.index as usize >= self.nodes.len() {
+        if !crate::binding::fusion_check_handle(
+            s.owner,
+            self.owner,
+            u64::from(s.index),
+            self.nodes.len() as u64,
+        ) {
             return Err(Error::InvalidNode);
         }
         Ok(s.index as usize)
     }
 
     fn push(&mut self, op: Op) -> Result<Signal, Error> {
-        if self.nodes.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(self.nodes.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph nodes"));
         }
         self.nodes.push(op);
@@ -248,7 +279,7 @@ impl DspGraph {
     }
 
     fn param<T>(list: &mut Vec<T>, v: T) -> Result<usize, Error> {
-        if list.len() >= MAX_NODES {
+        if !crate::binding::fusion_has_capacity(list.len() as u64, MAX_NODES as u64) {
             return Err(Error::Limit("graph parameters"));
         }
         list.push(v);
@@ -303,19 +334,21 @@ impl DspGraph {
     }
 
     fn reachable(&self, root: usize) -> Vec<bool> {
-        let mut seen = vec![false; self.nodes.len()];
-        let mut stack = vec![root];
-        while let Some(i) = stack.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            match self.nodes[i] {
-                Op::Source(_) => {}
-                Op::Gain(_, s) | Op::Pan(_, s) | Op::Biquad(_, s) => stack.push(s),
-                Op::Mix(a, b) => stack.extend([a, b]),
-            }
+        let n = self.nodes.len();
+        let mut c0 = Vec::with_capacity(n);
+        let mut c1 = Vec::with_capacity(n);
+        for op in &self.nodes {
+            let (a, b) = match *op {
+                Op::Source(_) => (NO_CHILD, NO_CHILD),
+                Op::Gain(_, s) | Op::Pan(_, s) | Op::Biquad(_, s) => (s as u64, NO_CHILD),
+                Op::Mix(a, b) => (a as u64, b as u64),
+            };
+            c0.push(a);
+            c1.push(b);
         }
-        seen
+        let mut seen = vec![0u8; n];
+        crate::binding::fusion_reachable(&c0, &c1, root as u64, &mut seen);
+        seen.into_iter().map(|b| b != 0).collect()
     }
 
     fn bindings(&self, root: usize) -> String {
@@ -326,13 +359,13 @@ impl DspGraph {
                 continue;
             }
             let body = match n {
-                Op::Source(name) => format!("(Src \"{name}\")"),
-                Op::Gain(p, s) => format!("(Gain {p} s{s})"),
-                Op::Pan(p, s) => format!("(Pan {p} s{s})"),
-                Op::Biquad(p, s) => format!("(Biquad {p} s{s})"),
-                Op::Mix(a, b) => format!("(Mix s{a} s{b})"),
+                Op::Source(name) => format!("({} \"{name}\")", ctor::SRC),
+                Op::Gain(p, s) => format!("({} {p} {NODE_PREFIX}{s})", ctor::GAIN),
+                Op::Pan(p, s) => format!("({} {p} {NODE_PREFIX}{s})", ctor::PAN),
+                Op::Biquad(p, s) => format!("({} {p} {NODE_PREFIX}{s})", ctor::BIQUAD),
+                Op::Mix(a, b) => format!("({} {NODE_PREFIX}{a} {NODE_PREFIX}{b})", ctor::MIX),
             };
-            let _ = writeln!(out, "(let s{i} {body})");
+            let _ = writeln!(out, "(let {NODE_PREFIX}{i} {body})");
         }
         out
     }
@@ -342,16 +375,18 @@ impl DspGraph {
     pub fn fuse(&self, root: Signal) -> Result<FusedDsp, Error> {
         let r = self.index(root)?;
         let bindings = self.bindings(r);
-        let fusion = engine::fuse(RULES, rule_set()?, &bindings, &format!("s{r}"))?;
-        let live = self.reachable(r);
+        let fusion = engine::fuse(RULES, rule_set()?, &bindings, &format!("{NODE_PREFIX}{r}"))?;
+        let live: Vec<u8> = self.reachable(r).into_iter().map(u8::from).collect();
+        let is_source: Vec<u8> = self
+            .nodes
+            .iter()
+            .map(|n| u8::from(matches!(n, Op::Source(_))))
+            .collect();
         let fused = FusedDsp {
             params: self.params.clone(),
             unfused_cost: fusion.before.cost,
-            unfused_passes: live
-                .iter()
-                .zip(&self.nodes)
-                .filter(|(l, n)| **l && !matches!(n, Op::Source(_)))
-                .count(),
+            unfused_passes: crate::binding::fusion_count_live_non_inputs(&live, &is_source)
+                as usize,
             term: fusion.term,
             source: fusion.source,
             witness: fusion.witness,
@@ -533,14 +568,16 @@ impl FusedDsp {
     /// Fusion statistics.
     pub fn report(&self) -> Result<Report, Error> {
         let plan = self.plan()?;
+        let live = vec![u8::from(true); plan.len()];
+        let is_source: Vec<u8> = plan
+            .values()
+            .map(|p| u8::from(matches!(p, Pass::Source(_))))
+            .collect();
         Ok(Report {
             cost_before: self.unfused_cost,
             cost_after: self.term.cost,
             passes_before: self.unfused_passes,
-            passes_after: plan
-                .values()
-                .filter(|p| !matches!(p, Pass::Source(_)))
-                .count(),
+            passes_after: crate::binding::fusion_count_live_non_inputs(&live, &is_source) as usize,
         })
     }
 
@@ -556,10 +593,14 @@ impl FusedDsp {
         };
         let missing = || Error::Extraction(format!("unknown {head} parameter"));
         Ok(match head {
-            "GP" => vec![*self.params.gains.get(idx(kids[0])?).ok_or_else(missing)?],
-            "PanL" => vec![pan_gains(*self.params.pans.get(idx(kids[0])?).ok_or_else(missing)?).0],
-            "PanR" => vec![pan_gains(*self.params.pans.get(idx(kids[0])?).ok_or_else(missing)?).1],
-            "GMul" => {
+            ctor::GP => vec![*self.params.gains.get(idx(kids[0])?).ok_or_else(missing)?],
+            ctor::PAN_L => {
+                vec![pan_gains(*self.params.pans.get(idx(kids[0])?).ok_or_else(missing)?).0]
+            }
+            ctor::PAN_R => {
+                vec![pan_gains(*self.params.pans.get(idx(kids[0])?).ok_or_else(missing)?).1]
+            }
+            ctor::G_MUL => {
                 // `(GMul outer inner)`: the inner gain is applied first.
                 let (outer, inner) = (self.gain(kids[0])?, self.gain(kids[1])?);
                 match (outer.as_slice(), inner.as_slice()) {
@@ -567,7 +608,7 @@ impl FusedDsp {
                     _ => inner.into_iter().chain(outer).collect(),
                 }
             }
-            "GAdd" => match (
+            ctor::G_ADD => match (
                 self.gain(kids[0])?.as_slice(),
                 self.gain(kids[1])?.as_slice(),
             ) {
@@ -588,7 +629,7 @@ impl FusedDsp {
         let t = &self.term;
         let (head, kids) = t.app(c)?;
         match head {
-            "Coef" => {
+            ctor::COEF => {
                 let i = usize::try_from(t.int(kids[0])?)
                     .map_err(|_| Error::Extraction("negative section".into()))?;
                 let b = self
@@ -599,7 +640,7 @@ impl FusedDsp {
                     .ok_or_else(|| Error::Extraction("unknown section".into()))?;
                 Ok((b, Vec::new()))
             }
-            "CScale" => {
+            ctor::C_SCALE => {
                 let (b, mut pre) = self.coef(kids[1])?;
                 let g = self.gain(kids[0])?;
                 if let ([g], true) = (g.as_slice(), pre.is_empty()) {
@@ -625,8 +666,8 @@ impl FusedDsp {
         loop {
             let (head, kids) = self.term.app(q)?;
             match head {
-                "SNil" => return Ok((out, pre)),
-                "SCons" => {
+                ctor::S_NIL => return Ok((out, pre)),
+                ctor::S_CONS => {
                     let (b, p) = self.coef(kids[0])?;
                     out.push(b);
                     pre.extend(p);
@@ -652,13 +693,13 @@ impl FusedDsp {
             let pass = loop {
                 let (head, kids) = self.term.app(cur)?;
                 match head {
-                    "Src" => break Pass::Source(self.term.str(kids[0])?.to_owned()),
-                    "Mix" => break Pass::Mix(kids[0], kids[1]),
-                    "Stereo" => {
+                    ctor::SRC => break Pass::Source(self.term.str(kids[0])?.to_owned()),
+                    ctor::MIX => break Pass::Mix(kids[0], kids[1]),
+                    ctor::STEREO => {
                         stages.push(Stage::Gains(self.gain(kids[0])?, self.gain(kids[1])?));
                         cur = kids[2];
                     }
-                    "Cascade" => {
+                    ctor::CASCADE => {
                         // Stages are collected outermost first, so the
                         // unfolded gain (pushed after) runs before the cascade.
                         let (sections, pre) = self.sections(kids[0])?;
@@ -668,16 +709,16 @@ impl FusedDsp {
                         }
                         cur = kids[1];
                     }
-                    "Gain" | "Pan" | "Biquad" => {
+                    ctor::GAIN | ctor::PAN | ctor::BIQUAD => {
                         let p = usize::try_from(self.term.int(kids[0])?)
                             .map_err(|_| Error::Extraction("negative parameter".into()))?;
                         let missing = || Error::Extraction(format!("unknown {head} parameter"));
                         stages.push(match head {
-                            "Gain" => {
+                            ctor::GAIN => {
                                 let g = *self.params.gains.get(p).ok_or_else(missing)?;
                                 Stage::Gains(vec![g], vec![g])
                             }
-                            "Pan" => {
+                            ctor::PAN => {
                                 let (l, r) =
                                     pan_gains(*self.params.pans.get(p).ok_or_else(missing)?);
                                 Stage::Gains(vec![l], vec![r])
@@ -822,7 +863,7 @@ fn run_chain(input: &Stereo, stages: &[Stage]) -> Result<Stereo, Error> {
 /// `M` bounds the magnitudes of the partial products (`u = 2^-24`). The
 /// tests pass `M` as the sum of absolute contributions to the sample.
 pub fn gain_tolerance(k: usize, magnitude: f32) -> f32 {
-    2.0 * k as f32 * (f32::EPSILON / 2.0) * magnitude
+    2.0 * k as f32 * UNIT_ROUNDOFF * magnitude
 }
 
 /// Engineering tolerance for chains containing biquads whose gains were
@@ -832,5 +873,5 @@ pub fn gain_tolerance(k: usize, magnitude: f32) -> f32 {
 /// stated for stable sections with pole radius at most 0.99 and blocks of at
 /// most 4096 samples, the regime the tests exercise, not derived in general.
 pub fn filter_tolerance(peak: f32) -> f32 {
-    1e-4 * peak.max(1.0)
+    FILTER_TOLERANCE * peak.max(1.0)
 }

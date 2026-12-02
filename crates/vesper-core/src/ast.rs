@@ -758,7 +758,7 @@ impl Clause {
             value
         };
         Clause {
-            name: "return".into(),
+            name: RETURN_CLAUSE.into(),
             pats: vec![pat],
             body: Expr {
                 kind: ExprKind::Name(binder),
@@ -767,6 +767,8 @@ impl Clause {
         }
     }
 }
+/// Name of a handler's return clause.
+pub const RETURN_CLAUSE: &str = "return";
 /// Marks an inner handler head until operation clauses are assigned to it.
 pub const HANDLER_HEAD: &str = "$handler_head";
 /// Prefix of an operation name selected by a qualified clause.
@@ -783,6 +785,12 @@ pub const STRUCT_BASE: &str = "$struct_base";
 
 /// Mutable element loan used for the in-bounds branch of a checked write.
 pub const CHECKED_INDEX_MUT: &str = "$checked_index_mut";
+
+/// Private consuming method used when an owned linear generator is exhausted.
+pub const GENERATOR_EXHAUST_METHOD: &str = "$generator_exhaust";
+pub const GENERATOR_DRAIN_METHOD: &str = "drain";
+pub const GENERATOR_STATE_FIELD: &str = "$generator_state";
+pub const GENERATOR_STREAM_TRAIT_PREFIX: &str = "$generator_trait_";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ExprKind {
@@ -944,6 +952,157 @@ pub enum PatternKind {
         first: Box<Pattern>,
         last: Box<Pattern>,
     },
+}
+
+pub fn pattern_names(p: &Pattern) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    collect_pattern_names(p, &mut names);
+    names
+}
+
+fn collect_pattern_names(p: &Pattern, out: &mut BTreeSet<String>) {
+    match &p.kind {
+        PatternKind::Bind(n) => {
+            out.insert(n.clone());
+        }
+        PatternKind::Tuple(ps) => {
+            for p in ps {
+                collect_pattern_names(p, out);
+            }
+        }
+        PatternKind::Constructor { fields, .. } => {
+            for (_, p) in fields {
+                collect_pattern_names(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Values referenced by an expression and bound outside it.
+pub fn free_names(e: &Expr) -> BTreeSet<String> {
+    fn walk(e: &Expr, out: &mut BTreeSet<String>) {
+        match &e.kind {
+            ExprKind::Name(n) => {
+                out.insert(n.clone());
+            }
+            ExprKind::Tuple(es) => {
+                for e in es {
+                    walk(e, out)
+                }
+            }
+            ExprKind::Struct { fields, .. } => {
+                for (_, e) in fields {
+                    walk(e, out)
+                }
+            }
+            ExprKind::Block { statements, tail } => {
+                let mut local = BTreeSet::new();
+                for s in statements {
+                    match s {
+                        Statement::Let { pat: p, value, .. } => {
+                            let mut used = BTreeSet::new();
+                            walk(value, &mut used);
+                            out.extend(used.difference(&local).cloned());
+                            collect_pattern_names(p, &mut local);
+                        }
+                        Statement::Expr(e) => {
+                            let mut used = BTreeSet::new();
+                            walk(e, &mut used);
+                            out.extend(used.difference(&local).cloned());
+                        }
+                    }
+                }
+                if let Some(e) = tail {
+                    let mut used = BTreeSet::new();
+                    walk(e, &mut used);
+                    out.extend(used.difference(&local).cloned());
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
+                walk(callee, out);
+                for a in args {
+                    walk(&a.expr, out)
+                }
+            }
+            ExprKind::Field(e, _) | ExprKind::Try(e) | ExprKind::Unary(_, e) => walk(e, out),
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {
+                walk(a, out);
+                walk(b, out)
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                walk(condition, out);
+                walk(then, out);
+                if let Some(e) = otherwise {
+                    walk(e, out)
+                }
+            }
+            ExprKind::Match { value, arms } => {
+                walk(value, out);
+                for (p, e) in arms {
+                    let mut used = BTreeSet::new();
+                    walk(e, &mut used);
+                    let mut bound = BTreeSet::new();
+                    collect_pattern_names(p, &mut bound);
+                    out.extend(used.difference(&bound).cloned());
+                }
+            }
+            ExprKind::Closure { params, body, .. } => {
+                let mut used = BTreeSet::new();
+                walk(body, &mut used);
+                for p in params {
+                    used.remove(&p.name);
+                }
+                out.extend(used);
+            }
+            ExprKind::Handle {
+                state,
+                body,
+                ret,
+                ops,
+                ..
+            } => {
+                if let Some((_, s)) = state {
+                    walk(s, out);
+                }
+                walk(body, out);
+                for c in std::iter::once(ret.as_ref()).chain(ops) {
+                    let mut used = BTreeSet::new();
+                    walk(&c.body, &mut used);
+                    let mut bound = BTreeSet::new();
+                    for p in &c.pats {
+                        collect_pattern_names(p, &mut bound);
+                    }
+                    out.extend(used.difference(&bound).cloned());
+                }
+            }
+            ExprKind::For { pat: p, iter, body } => {
+                walk(iter, out);
+                let mut used = BTreeSet::new();
+                walk(body, &mut used);
+                let mut bound = BTreeSet::new();
+                collect_pattern_names(p, &mut bound);
+                out.extend(used.difference(&bound).cloned());
+            }
+            k @ (ExprKind::Loop(_)
+            | ExprKind::Range { .. }
+            | ExprKind::Break(_)
+            | ExprKind::Continue
+            | ExprKind::Return(_)) => {
+                for c in k.control_children().into_iter().flatten() {
+                    walk(c, out)
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(e, &mut out);
+    out
 }
 
 pub fn substitute(ty: &Type, vars: &std::collections::BTreeMap<String, Type>) -> Type {

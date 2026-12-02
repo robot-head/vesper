@@ -52,6 +52,79 @@ fn agrees(source: &str) {
 }
 
 #[test]
+fn generator_slots_and_resumption_state_survive_extraction() {
+    agrees(
+        r#"
+gen fn items(start: i64) -> i64 {
+    let mut value: i64 = start;
+    let delta: i64 = 2;
+    yield value;
+    value = wrapping_add(value, delta);
+    yield value;
+}
+fn main() -> i64 {
+    let mut source = items(20);
+    let first = (inout source).next();
+    let second = (inout source).next();
+    let done = (inout source).next();
+    let fused = (inout source).next();
+    match (first, second, done, fused) {
+        (Option::Some(a), Option::Some(b), Option::None, Option::None) => wrapping_add(a, b),
+        _ => -1,
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn cyclic_generator_dispatch_matches_lean_execution() {
+    agrees(
+        r#"
+gen fn items(start: i64) -> i64 {
+    let mut value: i64 = start;
+    while value < 26 {
+        if value == 24 { return; }
+        yield value;
+        value = wrapping_add(value, 2);
+    }
+    yield 100;
+}
+fn main() -> i64 {
+    let mut source = items(20);
+    let first = (inout source).next();
+    let second = (inout source).next();
+    let done = (inout source).next();
+    let fused = (inout source).next();
+    match (first, second, done, fused) {
+        (Option::Some(a), Option::Some(b), Option::None, Option::None) => wrapping_add(a, b),
+        _ => -1,
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn early_return_preserves_current_inout_state_in_lean() {
+    agrees(
+        r#"
+fn finish(inout state: i64, early: bool) -> i64 {
+    state = wrapping_add(state, 20);
+    if early { return 22; }
+    state = 100;
+    0
+}
+fn main() -> i64 {
+    let mut state: i64 = 0;
+    let result = finish(inout state, true);
+    wrapping_add(state, result)
+}
+"#,
+    );
+}
+
+#[test]
 fn signed_literal_patterns_and_generic_closure_capture_preserve_cfg_edges() {
     agrees(
         r#"

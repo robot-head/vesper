@@ -4,16 +4,20 @@
 use self::enc::{Code, code_new};
 use self::err::{
     WErr, E_MISSING_ENTRY, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_OPEN_ENTRY_ROW,
-    E_INVALID_HOST_CAPABILITY, E_UNHANDLED_ENTRY_EFFECT, E_FOREIGN_ENTRY_EFFECT, K_UNSUPPORTED,
-    U_EXPORT_TYPE, U_FIRST_CLASS_CONTINUATION, E_CONTINUATION_PROJECTION, E_CONTINUATION_ARGUMENT,
+    E_INVALID_HOST_CAPABILITY, E_UNHANDLED_ENTRY_EFFECT, E_FOREIGN_ENTRY_EFFECT, E_MAX_PAGES,
+    K_UNSUPPORTED, U_FIRST_CLASS_CONTINUATION, E_CONTINUATION_PROJECTION, E_CONTINUATION_ARGUMENT,
     E_CONTINUATION_CAPTURE, E_CONTINUATION_OPERAND, E_CONTINUATION_TERMINATOR, werr, werr_syms
 };
 use self::err::{
-    E_FLOAT32_EXPORT, E_NARROW_EXPORT_INTEGER, E_UNIT_EXPORT, E_NEVER_EXPORT, U_FLOAT32,
-    U_INTEGER_WIDTH
+    E_FLOAT32_EXPORT, E_LAYOUT_INTEGER_WIDTH, E_NARROW_EXPORT_INTEGER, U_FLOAT32, U_INTEGER_WIDTH
 };
 use self::err::{E_NO_LOWERED_BODY, E_UNRESOLVED_EXTERNAL_CALL, U_EXTERNAL_FUNCTION};
-use self::err::{E_REGION_BOX_SCALAR, U_GENERIC_OPERATION};
+use self::err::{
+    E_EQUALITY_GENERIC_OP, E_FUNCTION_VALUE_READ, E_GENERIC_EFFECT_PERFORM, E_INDEX_NON_TUPLE,
+    E_PRIMITIVE_GENERIC_OP, E_REGION_BOX_SCALAR, E_TRY_NON_RESULT, E_UNBOUND_EFFECT_LABEL,
+    E_UNKNOWN_IR_OPERATION, U_FUNCTION_VALUE, U_GENERIC_EFFECT_INSTANCE, U_GENERIC_OPERATION,
+    U_INDEX, U_LABELLED_EFFECT_ROW, U_OPERATION
+};
 use @vesper/check-data::util::{push_decimal, w};
 use @vesper/check-data::types::{display};
 use self::module::{Builder, builder_new};
@@ -33,6 +37,8 @@ const K_LIMIT: u8 = 2;
 // runs out): 192 MiB, raised from 128 MiB when Stage 2 itself outgrew it
 // (#1996).
 const DEFINE_PERM_BYTES: u64 = 201326592;
+// The most 64 KiB pages a 32-bit Wasm memory can have (4 GiB).
+const MAX_MEMORY_PAGES: u64 = 65536;
 // The most pages a wide (64-bit) heap may ask for: 16 GiB.
 const WIDE_MAX_PAGES: u64 = 262144;
 
@@ -104,7 +110,14 @@ fn compile_with_facts_core(
     inout refusal: ChunkSeq[u8]
 ) -> (ChunkSeq[u8], ChunkSeq[u8], u64, ChunkSeq[u64]) eff [Fail[WErr]] {
     if facts.max_pages == 0 || facts.max_pages > WIDE_MAX_PAGES {
-        Fail::raise(werr(K_LIMIT, 0, 1));
+        let limit_pages = if facts.max_pages == 0 {
+            MAX_MEMORY_PAGES
+        } else {
+            WIDE_MAX_PAGES
+        };
+        refusal.extend(in "wasm32-wasip2: limit: max_memory_pages must be in 1..=".as_bytes());
+        push_decimal(inout refusal, limit_pages);
+        Fail::raise(werr(K_LIMIT, 0, E_MAX_PAGES));
     }
     let max_pages = facts.max_pages;
     let max_instructions = facts.max_instructions;
@@ -125,60 +138,69 @@ fn compile_with_facts_core(
     let wit = exports(inout lowerer, inout refusal);
     lowerer.define_init();
     lowerer.find_heap_movers();
-    let mut reserve_limits = lowerer.pre_reserve_define_all();
-    let mut d_perm_buf = ChunkSeq::new[u8]();
-    d_perm_buf.reserve(DEFINE_PERM_BYTES);
-    let d_perm_end = stage2_heap_mark();
-    let mut d_perm = wrapping_sub(d_perm_end, DEFINE_PERM_BYTES);
-    let mut d_mark = d_perm_end;
-    for i in 0..lowerer.plan.insts.len() {
-        let n_mask = lowerer.ctx.names.mask_val();
-        let n_tmask = lowerer.ctx.types.t_mask();
-        let n_rmask = lowerer.ctx.types.r_mask();
-        let n_tnodes = lowerer.ctx.types.nodes.len();
-        let n_trows = lowerer.ctx.types.rows.len();
-        let n_teffs = lowerer.ctx.types.effs_len();
-        let n_eqp = lowerer.eq_pending.len();
-        let n_btypes = lowerer.builder.types.len();
-        let n_bvals = lowerer.builder.vals.len();
-        let n_bfuncs = lowerer.builder.funcs.len();
-        let inst = lowerer.plan.inst(i);
-        let body = lowerer.function(inst, inout refusal);
-        let func = lowerer.func_of(inst.key);
-        let heap_before_define = stage2_heap_swap(d_perm);
-        lowerer.builder.define(func, in body);
-        d_perm = stage2_heap_swap(heap_before_define);
-        if d_perm_end != 0 && d_perm >= d_perm_end {
-            Fail::raise(werr_syms(K_LIMIT, 0, 93, inst.key, 0));
+    if stage2_heap_mark() == 0 {
+        for i in 0..lowerer.plan.insts.len() {
+            let inst = lowerer.plan.inst(i);
+            let body = lowerer.function(inst, inout refusal);
+            let func = lowerer.func_of(inst.key);
+            lowerer.builder.define(func, in body);
         }
-        if lowerer.ctx.types.nodes.len() == n_tnodes
-            && lowerer.ctx.types.rows.len() == n_trows
-            && lowerer.ctx.types.effs_len() == n_teffs
-            && lowerer.can_rewind_define(
-                in reserve_limits,
-                n_mask,
-                n_tmask,
-                n_rmask,
-                n_eqp,
-                n_btypes,
-                n_bvals,
-                n_bfuncs
-            )
-        {
-            let mut old_lowerer = dummy_l(lowerer.ctx.known, lowerer.ctx.syms);
-            swap(inout lowerer, inout old_lowerer);
-            let (rebuilt, next_perm) = rebuild_l(sink old_lowerer, d_mark, d_perm);
-            let mut new_lowerer = rebuilt;
-            d_perm = next_perm;
-            swap(inout lowerer, inout new_lowerer);
-        } else {
-            let heap_before_reserve = stage2_heap_swap(d_perm);
-            reserve_limits = lowerer.pre_reserve_define_all();
-            d_perm = stage2_heap_swap(heap_before_reserve);
-            d_mark = stage2_heap_mark();
+    } else {
+        let mut reserve_limits = lowerer.pre_reserve_define_all();
+        let mut d_perm_buf = ChunkSeq::new[u8]();
+        d_perm_buf.reserve(DEFINE_PERM_BYTES);
+        let d_perm_end = stage2_heap_mark();
+        let mut d_perm = wrapping_sub(d_perm_end, DEFINE_PERM_BYTES);
+        let mut d_mark = d_perm_end;
+        for i in 0..lowerer.plan.insts.len() {
+            let n_mask = lowerer.ctx.names.mask_val();
+            let n_tmask = lowerer.ctx.types.t_mask();
+            let n_rmask = lowerer.ctx.types.r_mask();
+            let n_tnodes = lowerer.ctx.types.nodes.len();
+            let n_trows = lowerer.ctx.types.rows.len();
+            let n_teffs = lowerer.ctx.types.effs_len();
+            let n_eqp = lowerer.eq_pending.len();
+            let n_btypes = lowerer.builder.types.len();
+            let n_bvals = lowerer.builder.vals.len();
+            let n_bfuncs = lowerer.builder.funcs.len();
+            let inst = lowerer.plan.inst(i);
+            let body = lowerer.function(inst, inout refusal);
+            let func = lowerer.func_of(inst.key);
+            let heap_before_define = stage2_heap_swap(d_perm);
+            lowerer.builder.define(func, in body);
+            d_perm = stage2_heap_swap(heap_before_define);
+            if d_perm >= d_perm_end {
+                Fail::raise(werr_syms(K_LIMIT, 0, 93, inst.key, 0));
+            }
+            if lowerer.ctx.types.nodes.len() == n_tnodes
+                && lowerer.ctx.types.rows.len() == n_trows
+                && lowerer.ctx.types.effs_len() == n_teffs
+                && lowerer.can_rewind_define(
+                    in reserve_limits,
+                    n_mask,
+                    n_tmask,
+                    n_rmask,
+                    n_eqp,
+                    n_btypes,
+                    n_bvals,
+                    n_bfuncs
+                )
+            {
+                let mut old_lowerer = dummy_l(lowerer.ctx.known, lowerer.ctx.syms);
+                swap(inout lowerer, inout old_lowerer);
+                let (rebuilt, next_perm) = rebuild_l(sink old_lowerer, d_mark, d_perm);
+                let mut new_lowerer = rebuilt;
+                d_perm = next_perm;
+                swap(inout lowerer, inout new_lowerer);
+            } else {
+                let heap_before_reserve = stage2_heap_swap(d_perm);
+                reserve_limits = lowerer.pre_reserve_define_all();
+                d_perm = stage2_heap_swap(heap_before_reserve);
+                d_mark = stage2_heap_mark();
+            }
         }
+        let _ = stage2_heap_swap(d_mark);
     }
-    let _ = stage2_heap_swap(d_mark);
     lowerer.define_finish();
     let functions = lowerer.builder.function_count();
     let handlers = handler_report(in lowerer);
@@ -249,13 +271,10 @@ fn handler_report(in lowerer: L) -> ChunkSeq[u64] {
     r#out
 }
 
+const COMPILE_HEADER_WORDS: u64 = 2;
+
 fn push_all(inout r#out: ChunkSeq[u64], in words: ChunkSeq[u64]) {
-    for i in 0..words.len() {
-        match words.try_get(i) {
-            Option::Some(word_val) => r#out.push(word_val),
-            Option::None => {},
-        }
-    }
+    r#out.extend(in words.as_slice());
 }
 
 // The harness entry: `[0, function count, packed core, packed WIT,
@@ -270,24 +289,18 @@ pub fn wasm_backend_compile_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
     handle Fail[WErr] in {
         let mut refusal = ChunkSeq::new[u8]();
         let (core, wit, functions, handlers) = compile(in input, inout refusal);
-        let mut r#out = ChunkSeq::new[u64]();
+        let core_words = pack_text(in core);
+        let wit_words = pack_text(in wit);
+        let total = wrapping_add(
+            COMPILE_HEADER_WORDS,
+            wrapping_add(core_words.len(), wrapping_add(wit_words.len(), handlers.len()))
+        );
+        let mut r#out = ChunkSeq::with_capacity[u64](total);
         r#out.push(0);
         r#out.push(functions);
-        let core_words = pack_text(in core);
-        for i in 0..core_words.len() {
-            match core_words.try_get(i) {
-                Option::Some(word_val) => r#out.push(word_val),
-                Option::None => {},
-            }
-        }
-        let wit_words = pack_text(in wit);
-        for i in 0..wit_words.len() {
-            match wit_words.try_get(i) {
-                Option::Some(word_val) => r#out.push(word_val),
-                Option::None => {},
-            }
-        }
-        push_all(inout r#out, in handlers);
+        r#out.extend(in core_words.as_slice());
+        r#out.extend(in wit_words.as_slice());
+        r#out.extend(in handlers.as_slice());
         r#out
     } with {
         return value => value,
@@ -388,21 +401,49 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
     let mut text = ChunkSeq::new[u8]();
     if e.construct == U_FLOAT32 && e.site == E_FLOAT32_EXPORT {
         text.extend(in "wasm32-wasip2: unsupported Float32: float kind f32".as_bytes());
-    } else if e.construct == U_EXPORT_TYPE
-        && (e.site == E_UNIT_EXPORT || e.site == E_NEVER_EXPORT)
+    } else if e.construct == U_INTEGER_WIDTH
+        && (e.site == E_NARROW_EXPORT_INTEGER || e.site == E_LAYOUT_INTEGER_WIDTH)
     {
-        let name = if e.site == E_UNIT_EXPORT {
-            "Unit"
-        } else {
-            "Never"
-        };
-        text.extend(in "wasm32-wasip2: unsupported ExportType: ".as_bytes());
-        text.extend(in name.as_bytes());
-        text.extend(in " inside an exported aggregate".as_bytes());
-    } else if e.construct == U_INTEGER_WIDTH && e.site == E_NARROW_EXPORT_INTEGER {
         text.extend(in "wasm32-wasip2: unsupported IntegerWidth: integer kind ".as_bytes());
         let name = input_name(in input, e.detail_sym);
         text.extend(in name.as_slice());
+    } else if e.construct == U_OPERATION && e.site == E_UNKNOWN_IR_OPERATION {
+        let name = input_name(in input, e.fn_sym);
+        if name.len() == 0 {
+            return WasmModuleResult::WasmDeclined;
+        }
+        text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': IR operation unknown to the Wasm backend".as_bytes());
+    } else if e.construct == U_OPERATION && e.site == E_TRY_NON_RESULT {
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in input);
+        let mut name = ChunkSeq::new[u8]();
+        ctx.names.write(e.fn_sym, inout name);
+        if name.len() == 0 {
+            return WasmModuleResult::WasmDeclined;
+        }
+        text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': '?' on ".as_bytes());
+        display(in ctx.types, in ctx.names, e.detail_sym, inout text);
+    } else if e.construct == U_INDEX && e.site == E_INDEX_NON_TUPLE {
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in input);
+        let mut name = ChunkSeq::new[u8]();
+        ctx.names.write(e.fn_sym, inout name);
+        if name.len() == 0 {
+            return WasmModuleResult::WasmDeclined;
+        }
+        text.extend(in "wasm32-wasip2: unsupported Index in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': indexing ".as_bytes());
+        display(in ctx.types, in ctx.names, e.detail_sym, inout text);
+    } else if e.construct == U_GENERIC_OPERATION && e.site == E_EQUALITY_GENERIC_OP {
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in input);
+        text.extend(in "wasm32-wasip2: unsupported GenericOperation: equality on ".as_bytes());
+        display(in ctx.types, in ctx.names, e.detail_sym, inout text);
     } else if e.construct == U_EXTERNAL_FUNCTION && e.site == E_NO_LOWERED_BODY {
         text.extend(in "wasm32-wasip2: unsupported ExternalFunction in '".as_bytes());
         let name = input_name(in input, e.detail_sym);
@@ -421,11 +462,15 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         text.extend(in "': call to '".as_bytes());
         ctx.names.write(e.detail_sym, inout text);
         text.extend(in "'".as_bytes());
-    } else if e.construct == U_GENERIC_OPERATION && e.site == E_REGION_BOX_SCALAR {
+    } else if e.construct == U_GENERIC_OPERATION
+        && (e.site == E_REGION_BOX_SCALAR || e.site == E_PRIMITIVE_GENERIC_OP)
+    {
         let mut reader = Reader { pos: 0 };
         let ctx = read_ctx(inout reader, in input);
         let ty = e.detail_sym;
-        if !ctx.names.spells(ctx.types.name(ty), in "RegionBox".as_bytes()) {
+        if e.site == E_REGION_BOX_SCALAR
+            && !ctx.names.spells(ctx.types.name(ty), in "RegionBox".as_bytes())
+        {
             return WasmModuleResult::WasmDeclined;
         }
         // Rust can refuse an earlier loop or exit before reaching this
@@ -446,6 +491,45 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         text.extend(in name.as_slice());
         text.extend(in "': primitive operation on ".as_bytes());
         display(in ctx.types, in ctx.names, ty, inout text);
+    } else if e.construct == U_LABELLED_EFFECT_ROW && e.site == E_UNBOUND_EFFECT_LABEL {
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in input);
+        let mut name = ChunkSeq::new[u8]();
+        ctx.names.write(e.fn_sym, inout name);
+        if name.len() == 0 {
+            return WasmModuleResult::WasmDeclined;
+        }
+        text.extend(in "wasm32-wasip2: unsupported LabelledEffectRow in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': label '".as_bytes());
+        ctx.names.write(e.detail_sym, inout text);
+        text.extend(in "' is not bound by an enclosing handler of this function".as_bytes());
+    } else if e.construct == U_GENERIC_EFFECT_INSTANCE && e.site == E_GENERIC_EFFECT_PERFORM {
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in input);
+        let mut name = ChunkSeq::new[u8]();
+        ctx.names.write(e.fn_sym, inout name);
+        if name.len() == 0 {
+            return WasmModuleResult::WasmDeclined;
+        }
+        text.extend(in "wasm32-wasip2: unsupported GenericEffectInstance in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': ".as_bytes());
+        ctx.names.write(e.detail_sym, inout text);
+        text.extend(in " with generic arguments".as_bytes());
+    } else if e.construct == U_FUNCTION_VALUE && e.site == E_FUNCTION_VALUE_READ {
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in input);
+        let mut name = ChunkSeq::new[u8]();
+        ctx.names.write(e.fn_sym, inout name);
+        if name.len() == 0 {
+            return WasmModuleResult::WasmDeclined;
+        }
+        text.extend(in "wasm32-wasip2: unsupported FunctionValue in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': function '".as_bytes());
+        ctx.names.write(e.detail_sym, inout text);
+        text.extend(in "' used as a value".as_bytes());
     } else if e.construct == U_FIRST_CLASS_CONTINUATION
         && (e.site == E_CONTINUATION_PROJECTION
             || e.site == E_CONTINUATION_ARGUMENT
@@ -461,6 +545,20 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         return WasmModuleResult::WasmDeclined;
     }
     WasmModuleResult::WasmRefusal(text)
+}
+
+pub fn wasm_backend_refusal_text(in input: Str) -> ChunkSeq[u64] {
+    let mut core = ChunkSeq::new[u8]();
+    let mut wit = ChunkSeq::new[u8]();
+    let res = wasm_backend_module(in input.as_bytes(), inout core, inout wit);
+    let mut r#out = ChunkSeq::new[u8]();
+    match res {
+        WasmModuleResult::WasmRefusal(msg) => r#out = msg,
+        WasmModuleResult::WasmDeclined => r#out.extend(in "declined".as_bytes()),
+        WasmModuleResult::WasmModule => r#out.extend(in "ok".as_bytes()),
+        _ => r#out.extend(in "entry-error".as_bytes()),
+    }
+    pack_text(in r#out)
 }
 
 fn input_name(in input: Slice[u8], effect: u32) -> ChunkSeq[u8] {

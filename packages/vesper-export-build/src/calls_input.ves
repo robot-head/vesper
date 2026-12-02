@@ -23,7 +23,8 @@ use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_type
 use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
 use @vesper/stage2::{
-    Lowered, called_libraries, put_foreign_facts, put_handler_facts, stage2_lower_dir_with_discovery
+    Lowered, called_libraries, profile_heap, put_foreign_facts, put_handler_facts,
+    stage2_lower_dir_with_discovery
 };
 use @vesper/stage2::loader::{PackageGraph};
 use self::{foreign_inputs_with_discovery, link_plan_for};
@@ -107,7 +108,11 @@ pub struct CallsInput {
     declined: u8,
     // the front end's error, when `declined` is `CALLS_FRONT_END`
     err: ChunkSeq[u8],
-    bytes: ChunkSeq[u8],
+    // The wire's words: `head` (names, types, world, program) then `tail`
+    // (calls section and facts). Kept as words and written into the request
+    // by `put_calls_wire`, so no byte copy of the whole wire is made.
+    head: ChunkSeq[u64],
+    tail: ChunkSeq[u64],
     // whether a function's row names `DetFloat` (`needs_nan_canonicalization`:
     // the ISA then canonicalizes NaNs)
     det_float: bool,
@@ -320,7 +325,7 @@ pub fn stage2_calls_input_discovered(
     in wrappers: Slice[u8],
     sink discovery: Option[PackageGraph]
 ) -> CallsInput eff [Ffi[StdFs]] {
-    calls_input_of(in root_dir, in os, in roots, optimize, in wrappers, true, sink discovery)
+    calls_input_of(in root_dir, in os, in roots, optimize, in wrappers, true, false, sink discovery)
 }
 
 // The calls input of the package at `root_dir` for native target OS `os`
@@ -332,7 +337,8 @@ pub fn stage2_entry_calls_input(
     in root_dir: Slice[u8],
     in os: Slice[u8],
     in entry: Slice[u8],
-    optimize: bool
+    optimize: bool,
+    profile: bool
 ) -> CallsInput eff [Ffi[StdFs]] {
     calls_input_of(
         in root_dir,
@@ -341,6 +347,7 @@ pub fn stage2_entry_calls_input(
         optimize,
         in NO_WRAPPERS.as_bytes(),
         false,
+        profile,
         Option::None
     )
 }
@@ -352,10 +359,12 @@ fn calls_input_of(
     optimize: bool,
     in wrappers: Slice[u8],
     library: bool,
+    profile: bool,
     sink discovery: Option[PackageGraph]
 ) -> CallsInput eff [Ffi[StdFs]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut graph = discovery;
+    profile_heap(profile, in "discover_packages_and_foreign_inputs");
     let sources = match foreign_inputs_with_discovery(in root_dir, in os, inout graph) {
         Option::Some(s) => s,
         Option::None => {
@@ -363,7 +372,8 @@ fn calls_input_of(
             return CallsInput {
                 declined: CALLS_FRONT_END,
                 err: err,
-                bytes: ChunkSeq::new[u8](),
+                head: ChunkSeq::new[u64](),
+                tail: ChunkSeq::new[u64](),
                 det_float: false,
                 verified: false,
                 foreign: false,
@@ -379,6 +389,7 @@ fn calls_input_of(
         in wrappers,
         in graph,
         library && optimize,
+        profile,
         inout err
     ) {
         Option::Some(lw) => lw,
@@ -386,7 +397,8 @@ fn calls_input_of(
             return CallsInput {
                 declined: CALLS_FRONT_END,
                 err: err,
-                bytes: ChunkSeq::new[u8](),
+                head: ChunkSeq::new[u64](),
+                tail: ChunkSeq::new[u64](),
                 det_float: false,
                 verified: false,
                 foreign: false,
@@ -395,6 +407,7 @@ fn calls_input_of(
             };
         },
     };
+    profile_heap(profile, in "encode_calls_input");
     let mut input = calls_input_from_lowered(
         inout lw,
         in os,
@@ -403,6 +416,7 @@ fn calls_input_of(
         library,
         sink err
     );
+    profile_heap(profile, in "plan_link_inputs");
     // A program that calls foreign operations links its host libraries and
     // the objects of the packages that provide them.
     if input.libraries.len() != 0 {
@@ -436,6 +450,44 @@ pub fn stage2_library_calls_input_lowered(
     calls_input_from_lowered(inout program, in os, in roots, optimize, true, sink err)
 }
 
+// The wire's length in bytes.
+pub fn calls_wire_len(in c: CallsInput) -> u64 {
+    wrapping_mul(wrapping_add(c.head.len(), c.tail.len()), WORD_BYTES)
+}
+
+// The wire as a length-prefixed byte string appended to `q` (what
+// `put_bytes` writes for the wire's bytes): `q` is grown once and the words
+// are written in place.
+pub fn put_calls_wire(inout q: ChunkSeq[u8], in c: CallsInput) {
+    let total = calls_wire_len(in c);
+    let base = q.len();
+    q.resize(wrapping_add(wrapping_add(base, WORD_BYTES), total), 0);
+    let ok_len = q.try_write_u64_le(base, total);
+    let first = wrapping_add(base, WORD_BYTES);
+    for i in 0..c.head.len() {
+        let ok = q.try_write_u64_le(wrapping_add(first, wrapping_mul(i, WORD_BYTES)), u64_at(in c.head, i));
+    }
+    let second = wrapping_add(first, wrapping_mul(c.head.len(), WORD_BYTES));
+    for i in 0..c.tail.len() {
+        let ok = q.try_write_u64_le(wrapping_add(second, wrapping_mul(i, WORD_BYTES)), u64_at(in c.tail, i));
+    }
+}
+
+// The wire as its own byte string, for a caller that reads it back (the
+// calls-input test driver); the request path uses `put_calls_wire`.
+pub fn calls_wire_bytes(in c: CallsInput) -> ChunkSeq[u8] {
+    let mut wire: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    wire.resize(calls_wire_len(in c), 0);
+    for i in 0..c.head.len() {
+        let ok = wire.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_at(in c.head, i));
+    }
+    let skip = wrapping_mul(c.head.len(), WORD_BYTES);
+    for i in 0..c.tail.len() {
+        let ok = wire.try_write_u64_le(wrapping_add(skip, wrapping_mul(i, WORD_BYTES)), u64_at(in c.tail, i));
+    }
+    wire
+}
+
 fn calls_input_from_lowered(
     inout lw: Lowered,
     in os: Slice[u8],
@@ -461,7 +513,8 @@ fn calls_input_from_lowered(
         return CallsInput {
             declined: CALLS_NO_ROOT,
             err: err,
-            bytes: ChunkSeq::new[u8](),
+            head: ChunkSeq::new[u64](),
+            tail: ChunkSeq::new[u64](),
             det_float: false,
             verified: false,
             foreign: false,
@@ -491,11 +544,16 @@ fn calls_input_from_lowered(
     put_world(in lw.low.ctx.world, inout o);
     lw.low.ctx.world.source_bases = bases;
     put_program_section_by_name(in lw.low.program, in lw.low.ctx.names, inout o);
-    if !put_section(in lw, in effect_types, in root_syms, optimize, in views, library, inout o) {
+    // The calls section and the facts after it go to their own buffer: put
+    // after the rest in `o`, they made it double (a dead 256 MB copy and a
+    // 512 MB buffer for hybrid_driver), and the bytes are written from both.
+    let mut tail: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !put_section(in lw, in effect_types, in root_syms, optimize, in views, library, inout tail) {
         return CallsInput {
             declined: CALLS_FEATURES,
             err: err,
-            bytes: ChunkSeq::new[u8](),
+            head: ChunkSeq::new[u64](),
+            tail: ChunkSeq::new[u64](),
             det_float: false,
             verified: false,
             foreign: false,
@@ -505,18 +563,14 @@ fn calls_input_from_lowered(
     }
     // The foreign-call facts after the calls section, which
     // @vesper/native-lib hands its body plans (#2751).
-    put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout o);
+    put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout tail);
     // Then the handler facts, keyed by pool row (#2831).
-    put_handler_facts(in lw.low, inout o);
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    bytes.resize(wrapping_mul(o.len(), WORD_BYTES), 0);
-    for i in 0..o.len() {
-        let ok = bytes.try_write_u64_le(wrapping_mul(i, WORD_BYTES), u64_at(in o, i));
-    }
+    put_handler_facts(in lw.low, inout tail);
     CallsInput {
         declined: CALLS_OK,
         err: err,
-        bytes: bytes,
+        head: o,
+        tail: tail,
         det_float: det_float,
         verified: verified,
         foreign: foreign,

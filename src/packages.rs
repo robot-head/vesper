@@ -34,7 +34,7 @@ pub mod script;
 mod sugar;
 
 use crate::ast::*;
-use crate::parser::CONST_PREFIX;
+use crate::parser::{CONST_PREFIX, ConstantDecl};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -540,6 +540,7 @@ struct ModuleSource {
     path: Vec<String>,
     file: usize,
     parsed: Module,
+    constants: Vec<ConstantDecl>,
     disk_path: PathBuf,
     sugar: sugar::ModuleSugar,
 }
@@ -1315,11 +1316,12 @@ impl Loader<'_> {
                 let parsed = if self.defer_parse {
                     crate::parser::Parse {
                         module: Module::default(),
+                        constants: vec![],
                         green: crate::parser::parse("").green,
                         diagnostics: vec![],
                     }
                 } else {
-                    crate::parser::parse_for_compilation(&text, include_tests)
+                    crate::parser::parse_for_package(&text, include_tests)
                 };
                 (text, parsed)
             };
@@ -1344,6 +1346,7 @@ impl Loader<'_> {
                 path: segments,
                 file,
                 parsed: parsed.module,
+                constants: parsed.constants,
                 disk_path: path,
                 sugar,
             });
@@ -1732,10 +1735,8 @@ impl Loader<'_> {
         let mut untyped = BTreeSet::new();
         for (p, package) in packages.iter().enumerate() {
             for m in &package.modules {
-                for item in &m.parsed.items {
-                    if let Item::Function(f) = item
-                        && f.name.starts_with(CONST_PREFIX)
-                    {
+                for declaration in &m.constants {
+                    if let Some(f) = declaration.adapter(&m.parsed) {
                         let name = resolver.name_of(&(p, m.path.clone(), f.name.clone()));
                         if f.result == Type::Infer {
                             untyped.insert(name.clone());
@@ -2167,6 +2168,7 @@ struct BoundName<'a> {
 struct Resolver<'a> {
     packages: &'a [Package],
     root: usize,
+    streaming: Option<usize>,
     tables: BTreeMap<ModuleKey, Table>,
     /// `pub use` names of each module: local name -> the original item.
     reexported: BTreeMap<ModuleKey, BTreeMap<String, (ItemKey, Kind)>>,
@@ -2202,22 +2204,25 @@ impl<'a> Resolver<'a> {
                             )
                             .collect(),
                         constants: m
-                            .parsed
-                            .items
+                            .constants
                             .iter()
-                            .filter_map(|item| match item {
-                                Item::Function(f) => f
-                                    .name
-                                    .strip_prefix(CONST_PREFIX)
-                                    .map(|name| (name.to_owned(), f.name.clone())),
-                                _ => None,
+                            .filter_map(|declaration| {
+                                let f = declaration.adapter(&m.parsed)?;
+                                Some((declaration.name.clone(), f.name.clone()))
                             })
                             .collect(),
                         public: m
                             .parsed
                             .public_items
                             .iter()
+                            .filter(|name| !name.starts_with(CONST_PREFIX))
                             .cloned()
+                            .chain(
+                                m.constants
+                                    .iter()
+                                    .filter(|c| c.public)
+                                    .filter_map(|c| c.adapter(&m.parsed).map(|f| f.name.clone())),
+                            )
                             .chain(m.parsed.items.iter().filter_map(|item| match item {
                                 Item::Trait(t) if t.public => Some(t.name.clone()),
                                 Item::Conformance(Conformance {
@@ -2241,6 +2246,9 @@ impl<'a> Resolver<'a> {
         Resolver {
             packages,
             root,
+            streaming: packages
+                .iter()
+                .position(|p| p.name.as_str() == crate::stream_effects::PACKAGE),
             tables,
             reexported: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -2261,6 +2269,24 @@ impl<'a> Resolver<'a> {
             return item.clone();
         }
         mangled(self.packages[*pkg].name.as_str(), path, item)
+    }
+
+    /// A stream package already in the graph supplies the same declaration
+    /// for implicit references and explicit imports.
+    fn streaming_name(&self, name: &str, namespace: Kind) -> Option<String> {
+        let package = self.streaming?;
+        if !crate::stream_effects::is_name(name) {
+            return None;
+        }
+        let table = self.tables.get(&(package, vec![]))?;
+        let kind = *table.items.get(name)?;
+        let expected = if name == crate::stream_effects::EMIT {
+            Kind::Type
+        } else {
+            Kind::Trait
+        };
+        (kind == expected && kind.has(namespace) && table.public.contains(name))
+            .then(|| self.name_of(&(package, vec![], name.to_owned())))
     }
     /// Whether `key` names a type of one of its package's `.vsys`
     /// libraries rather than a source item: it keeps its global name.
@@ -2921,6 +2947,9 @@ impl Renamer<'_> {
             if let Some(target) = self.resolver.sugar_name(scope, n, ns) {
                 return Some(target);
             }
+            if let Some(target) = self.resolver.streaming_name(n, ns) {
+                return Some(target);
+            }
             if !n.starts_with(&self.sugar.fresh_prefix)
                 && (self.names.get(n).is_some_and(|name| name.kind.has(ns))
                     || self
@@ -2977,8 +3006,9 @@ impl Renamer<'_> {
                     "items of other modules need an import such as `use self::{n};` or a path such as `self::{n}`"
                 )),
             );
+            return None;
         }
-        None
+        self.resolver.streaming_name(n, ns)
     }
     /// A qualified path, resolved to its internal name (or reported).
     fn qualified(&mut self, n: &mut String, span: &Span) {
@@ -3315,7 +3345,11 @@ impl Renamer<'_> {
     /// Resolve a trait reference in the scope of the occurrence.
     fn trait_ref(&mut self, t: &mut TraitRef) {
         let span = t.span.clone();
-        if let Some(package) = &t.package {
+        if let Some(streaming_trait) = t.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX) {
+            if let Some(name) = self.resolver.streaming_name(streaming_trait, Kind::Trait) {
+                t.name = name;
+            }
+        } else if let Some(package) = &t.package {
             let mut path = format!("{package}::{}", t.name);
             if self.scoped_name(&mut path, &span, Kind::Trait) {
                 t.name = path;

@@ -111,3 +111,176 @@ pub fn fusion_source_term(in bindings: Str, in root: Str) -> ChunkSeq[u64] {
 pub fn fusion_check_witness(in words: Slice[u64]) -> ChunkSeq[u64] {
     witness_check(in words)
 }
+
+const MAX_NAME_BYTES: u64 = 128;
+const ASCII_ZERO: u8 = 0x30;
+const ASCII_NINE: u8 = 0x39;
+const ASCII_UPPER_A: u8 = 0x41;
+const ASCII_UPPER_Z: u8 = 0x5a;
+const ASCII_UNDERSCORE: u8 = 0x5f;
+const ASCII_LOWER_A: u8 = 0x61;
+const ASCII_LOWER_Z: u8 = 0x7a;
+
+fn is_name_byte(b: u8) -> bool {
+    (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z)
+        || (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z)
+        || (b >= ASCII_ZERO && b <= ASCII_NINE)
+        || b == ASCII_UNDERSCORE
+}
+
+// Validates that `name` is non-empty, at most 128 bytes, and `[A-Za-z0-9_]+`.
+pub fn fusion_valid_name(in name: Slice[u8]) -> bool {
+    let n: u64 = name.len();
+    if n == 0 || n > MAX_NAME_BYTES {
+        return false;
+    }
+    for i in 0..n {
+        let b: u8 = match name.try_get(i) {
+            Some(v) => v,
+            None => return false
+        };
+        if !is_name_byte(b) {
+            return false;
+        }
+    }
+    true
+}
+
+// Validates that a graph handle's owner matches and its index is in bounds.
+pub fn fusion_check_handle(owner: u64, expected_owner: u64, index: u64, len: u64) -> bool {
+    owner == expected_owner && index < len
+}
+
+// Checks whether a graph table has room for another entry.
+pub fn fusion_has_capacity(len: u64, max_len: u64) -> bool {
+    len < max_len
+}
+
+// Checks that a tensor dimension is positive and within `max_len`.
+pub fn fusion_valid_dim(len: u64, max_len: u64) -> bool {
+    len > 0 && len <= max_len
+}
+
+const MATRIX_OK: u64 = 0;
+const MATRIX_LIMIT: u64 = 1;
+const MATRIX_QUANT_SHAPE: u64 = 2;
+
+// Validates matrix `[rows, cols]` against `max_elements` (`<= 2^22`, so
+// `rows * cols` cannot overflow `u64` once each factor is `<= max_elements`)
+// and quantized `quant_block` (power-of-two) alignment.
+pub fn fusion_valid_matrix_dims(
+    rows: u64,
+    cols: u64,
+    max_elements: u64,
+    quant_block: u64,
+    is_quantized: bool
+) -> u64 {
+    if rows == 0 || cols == 0 || rows > max_elements || cols > max_elements {
+        return MATRIX_LIMIT;
+    }
+    if wrapping_mul(rows, cols) > max_elements {
+        return MATRIX_LIMIT;
+    }
+    if is_quantized && (cols & wrapping_sub(quant_block, 1)) != 0 {
+        return MATRIX_QUANT_SHAPE;
+    }
+    MATRIX_OK
+}
+
+const SHAPE_OK: u64 = 0;
+const SHAPE_DTYPE_MISMATCH: u64 = 1;
+const SHAPE_LEN_MISMATCH: u64 = 2;
+const DTYPE_I32: u64 = 1;
+
+// Validates that two tensor operands have matching element types and lengths.
+pub fn fusion_check_binary_shape(a_dtype: u64, a_len: u64, b_dtype: u64, b_len: u64) -> u64 {
+    if a_dtype != b_dtype {
+        return SHAPE_DTYPE_MISMATCH;
+    }
+    if a_len != b_len {
+        return SHAPE_LEN_MISMATCH;
+    }
+    SHAPE_OK
+}
+
+// Checks whether an activation is supported for `dtype` (`Silu` rejects `I32`).
+pub fn fusion_check_activation(is_silu: bool, dtype: u64) -> bool {
+    !(is_silu && dtype == DTYPE_I32)
+}
+
+const NO_CHILD: u64 = 18446744073709551615;
+const SEEN_TRUE: u8 = 1;
+
+// Marks all nodes reachable from `root` in `seen` (`1` = reachable) using
+// DFS over `(c0[i], c1[i])` child indices (`NO_CHILD` for absent child).
+pub fn fusion_reachable(
+    in c0: Slice[u64],
+    in c1: Slice[u64],
+    root: u64,
+    inout seen: Slice[u8]
+) -> u64 {
+    let n: u64 = seen.len();
+    if c0.len() < n || c1.len() < n || root >= n {
+        return 0;
+    }
+    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    stack.push(root);
+    let mut count: u64 = 0;
+    loop {
+        let i: u64 = match stack.pop() {
+            Some(v) => v,
+            None => break
+        };
+        if i >= n {
+            continue;
+        }
+        let already: u8 = match seen.try_get(i) {
+            Some(b) => b,
+            None => SEEN_TRUE
+        };
+        if already != 0 {
+            continue;
+        }
+        seen.try_fill(i, wrapping_add(i, 1), SEEN_TRUE);
+        count = wrapping_add(count, 1);
+        let left: u64 = match c0.try_get(i) {
+            Some(v) => v,
+            None => NO_CHILD
+        };
+        if left != NO_CHILD {
+            stack.push(left);
+        }
+        let right: u64 = match c1.try_get(i) {
+            Some(v) => v,
+            None => NO_CHILD
+        };
+        if right != NO_CHILD {
+            stack.push(right);
+        }
+    }
+    count
+}
+
+// Counts reachable non-input nodes (`is_input[i] == 0`) from `root` given
+// `seen` already marked by `fusion_reachable`.
+pub fn fusion_count_live_non_inputs(in seen: Slice[u8], in is_input: Slice[u8]) -> u64 {
+    let n: u64 = seen.len();
+    if is_input.len() < n {
+        return 0;
+    }
+    let mut count: u64 = 0;
+    for i in 0..n {
+        let live: u8 = match seen.try_get(i) {
+            Some(b) => b,
+            None => 0
+        };
+        let inp: u8 = match is_input.try_get(i) {
+            Some(b) => b,
+            None => 0
+        };
+        if live != 0 && inp == 0 {
+            count = wrapping_add(count, 1);
+        }
+    }
+    count
+}

@@ -6,8 +6,12 @@ use @vesper/front::lex::{token_sym, token_end, trivia_kind};
 use @vesper/check-data::names::Names;
 use @vesper/check-lower-input::lowered_with_region_accounting;
 use @vesper/place-ir::dump_program;
-use @vesper/coma::receipt_stream::{Receipts, bind_program, seeded_trial, resolve_word};
+use @vesper/coma::receipt_stream::{
+    Receipts, bind_program, seeded_trial, resolve_word, checkpoint, rewind
+};
+use self::place_word::SliceJoins;
 use self::replay::{Capture};
+use self::premise_core::{GuardSpan, Premises, premises, observed_trigger_growth};
 use self::word_replay::{WordWitness, MAX_REPLAY_INPUT_BITS};
 use @vesper/front::util::{w32, integer_suffix_start};
 use @vesper/front::kinds::{
@@ -22,7 +26,7 @@ use @vesper/sundance::word_proof::{
     satisfiable_seeded
 };
 use @vesper/sundance::cdcl::{SAT, UNSAT};
-use @vesper/coma::contract::{VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID};
+use @vesper/coma::contract::{VERIFIED, VACUOUS, REFUTED, UNKNOWN, INVALID, WEAK_INVARIANT};
 
 const BYTE_BITS: u64 = 8;
 const HALF_BITS: u64 = 16;
@@ -37,6 +41,8 @@ const SIGNED_MAGNITUDE: u64 = 9223372036854775808;
 const MAX_DEPTH: u64 = 32;
 pub const MAX_SOURCE_GATES: u64 = 32768;
 const MAX_WORD_INPUT_BITS: u64 = 256;
+// Induction introduces symbolic state beyond the function's actual inputs.
+const MAX_WORD_INDUCTION_INPUT_BITS: u64 = 512;
 const MAX_CLAUSES: u64 = 64;
 pub const WRAPPING_SHIFT_LEFT: Str = "<<%";
 pub const WRAPPING_SHIFT_RIGHT: Str = ">>%";
@@ -215,7 +221,7 @@ copy struct WordType {
 fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
     let missing = WordType { width: 0, signed: false };
     let mut colon = false;
-    let mut slice = false;
+    let mut sequence = false;
     let mut width: u64 = 0;
     let mut signed = false;
     let mut zero_arg_result = missing;
@@ -231,7 +237,7 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             };
         }
         // A logical view denotes an unbounded integer, even for a word receiver.
-        if k == k_dot() && !slice {
+        if k == k_dot() && !sequence {
             return missing;
         }
         if !trivia_kind(k) {
@@ -254,8 +260,10 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             }
             if colon {
                 let spelling = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
-                let next = if spelling.eq(in self::slice_word::SLICE.as_bytes()) {
-                    slice = true;
+                let next = if spelling.eq(in self::slice_word::SLICE.as_bytes())
+                    || spelling.eq(in self::slice_word::CHUNK_SEQ.as_bytes())
+                {
+                    sequence = true;
                     DOUBLE_BITS
                 } else {
                     word_width(in spelling)
@@ -340,10 +348,11 @@ fn expression(
             if p.sequence_params.try_get(index) == Option::Some(true) {
                 let pos = p.pos;
                 let end = p.last_end;
-                if !self::slice_word::length(inout p, in src) {
+                let chunk = self::boolean_contract::chunk_sequence(in p, index);
+                if !self::slice_word::length(inout p, in src, chunk) {
                     p.pos = pos;
                     p.last_end = end;
-                    if !w.allow_result || !self::slice_word::index_start(inout p, in src) {
+                    if chunk || !w.allow_result || !self::slice_word::index_start(inout p, in src) {
                         return Option::None;
                     }
                     let sub = match expression(
@@ -742,6 +751,49 @@ pub copy struct Goal {
     start: u64,
     end: u64
 }
+
+copy struct PostReplay {
+    token: u64,
+    prior_end: u64,
+    split_and: bool
+}
+
+// Lower the same conjunct with result fixed to the evaluator's answer. The
+// loop head and its abstract result cannot influence this check.
+fn observed_postcondition(
+    inout p: Parser,
+    in src: Slice[u8],
+    post: PostReplay,
+    end: u64,
+    witness: WordWitness
+) -> Option[bool] {
+    let bits = wrapping_mul(witness.arity, witness.width);
+    let mut graph = fresh_graph(witness.width, bits, false)?;
+    graph.allow_result = true;
+    for i in 0..witness.width {
+        let bit = wrapping_shr_u64(witness.result, wrapping_u32(i)) & 1;
+        graph.result_bits.push(
+            if bit == 0 {
+                graph.falsity
+            } else {
+                opposite(graph.falsity)
+            }
+        );
+    }
+    let saved_token = p.pos;
+    let saved_end = p.last_end;
+    p.pos = post.token;
+    p.last_end = post.prior_end;
+    let root = condition(inout p, in src, inout graph, LOGICAL_IMPLIES, 0, post.split_and);
+    let same_clause = p.last_end == end && graph.bounds.len() == 0;
+    p.pos = saved_token;
+    p.last_end = saved_end;
+    if !same_clause {
+        return Option::None;
+    }
+    self::word_replay::evaluate_predicate(witness, in graph.g, root?)
+}
+
 fn fresh_graph(width: u64, bits: u64, signed: bool) -> Option[WordGraph] {
     if bits > MAX_WORD_INPUT_BITS {
         return Option::None;
@@ -838,11 +890,22 @@ pub fn check(
     budget: u64,
     seed: u64
 ) -> (String, Report) {
+    let mut evidence = premises(false);
+    check_with_evidence(inout p, in src, width, budget, seed, inout evidence)
+}
+pub fn check_with_evidence(
+    inout p: Parser,
+    in src: Slice[u8],
+    width: u64,
+    budget: u64,
+    seed: u64,
+    inout evidence: Premises
+) -> (String, Report) {
     let mut unused = ChunkSeq::new[u8]();
     let declarations = ChunkSeq::new[u8]();
     let mut receipts = seeded_trial(seed);
     let mut capture = Capture::Disabled;
-    verify(
+    verify_with_evidence(
         inout p,
         in src,
         width,
@@ -851,7 +914,8 @@ pub fn check(
         in declarations.as_slice(),
         inout unused,
         inout receipts,
-        inout capture
+        inout capture,
+        inout evidence
     )
 }
 pub fn verify(
@@ -864,6 +928,106 @@ pub fn verify(
     inout erased: ChunkSeq[u8],
     inout receipts: Receipts,
     inout capture: Capture
+) -> (String, Report) {
+    let mut evidence = premises(false);
+    verify_with_evidence(
+        inout p,
+        in src,
+        width,
+        budget,
+        proof,
+        in declarations,
+        inout erased,
+        inout receipts,
+        inout capture,
+        inout evidence
+    )
+}
+
+copy struct SortedUse {
+    root: u64,
+    span: GuardSpan
+}
+
+pub fn verify_with_evidence(
+    inout p: Parser,
+    in src: Slice[u8],
+    width: u64,
+    budget: u64,
+    proof: bool,
+    in declarations: Slice[u8],
+    inout erased: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: Premises
+) -> (String, Report) {
+    let declaration_token = p.pos;
+    let declaration_end = p.last_end;
+    let declarations_seen = p.declared.len();
+    let cursor = checkpoint(in receipts);
+    let warnings = evidence.trigger_growth.len();
+    let mut slice_joins = SliceJoins::EnableSliceJoins;
+    let (name, report) = verify_with_joins(
+        inout p,
+        in src,
+        width,
+        budget,
+        proof,
+        in declarations,
+        inout erased,
+        inout receipts,
+        inout capture,
+        inout slice_joins,
+        inout evidence
+    );
+    if report.status != UNKNOWN || slice_joins != SliceJoins::UsedSliceJoin || budget == 0 {
+        return (name, report);
+    }
+    // Unfold once if the factored VC exhausts proof search. The second
+    // attempt checks separate VCs with the original per-query budget.
+    let end_token = p.pos;
+    let end_byte = p.last_end;
+    p.pos = declaration_token;
+    p.last_end = declaration_end;
+    p.declared.truncate(declarations_seen);
+    rewind(inout receipts, cursor);
+    evidence.trigger_growth.truncate(warnings);
+    slice_joins = SliceJoins::SeparateSlicePaths;
+    let (fallback_name, fallback) = verify_with_joins(
+        inout p,
+        in src,
+        width,
+        budget,
+        proof,
+        in declarations,
+        inout erased,
+        inout receipts,
+        inout capture,
+        inout slice_joins,
+        inout evidence
+    );
+    if fallback.status == INVALID {
+        p.pos = end_token;
+        p.last_end = end_byte;
+        receipts.complete = false;
+        evidence.trigger_growth.truncate(warnings);
+        return (name, report);
+    }
+    (fallback_name, fallback)
+}
+
+fn verify_with_joins(
+    inout p: Parser,
+    in src: Slice[u8],
+    width: u64,
+    budget: u64,
+    proof: bool,
+    in declarations: Slice[u8],
+    inout erased: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout slice_joins: SliceJoins,
+    inout evidence: Premises
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let seed = receipts.seed;
@@ -880,6 +1044,22 @@ pub fn verify(
         Option::None => return (String::new(), invalid),
     };
     let bits = wrapping_mul(width, p.params.len());
+    let mut slice_params: u64 = 0;
+    for i in 0..p.sequence_params.len() {
+        if p.sequence_params.try_get(i) == Option::Some(true) {
+            slice_params = slice_params | wrapping_shl_u64(1, wrapping_u32(i));
+        }
+    }
+    let replayable_slices = if slice_params != 0
+        && self::boolean_contract::spells(in p, in src, in EFFECT_ROW)
+    {
+        let open = following(in p.tokens, p.pos);
+        let first = following(in p.tokens, open);
+        p.tokens.kind.try_get(open) == Option::Some(k_l_bracket())
+            && p.tokens.kind.try_get(first) == Option::Some(k_r_bracket())
+    } else {
+        true
+    };
     if signed && p.option_result {
         return (name, invalid);
     }
@@ -898,6 +1078,7 @@ pub fn verify(
     let mut runtime_source = String::new();
     let mut runtime_body = 0u64;
     let mut original_runtime_body = 0u64;
+    let mut invariant_span: Option[(u64, u64)] = Option::None;
     if proof {
         outcomes.push(
             self::place_word::ReturnPath {
@@ -962,7 +1143,7 @@ pub fn verify(
         }
         let mut depth: u64 = 1;
         let mut mutable_bindings = ChunkSeq::new[u64]();
-        let mut spec = self::word_loop::absent();
+        let mut loops = ChunkSeq::new[self::word_loop::Spec]();
         let mut symbols = ChunkSeq::new[u32]();
         let mut ambiguous = false;
         while depth != 0 {
@@ -976,13 +1157,14 @@ pub fn verify(
                 depth = wrapping_sub(depth, 1);
             }
             if self::boolean_contract::spells(in p, in src, in self::word_loop::LOOP_WORD) {
-                if signed || mutable_bindings.len() == 0 || spec.invariants.len() != 0 {
+                if signed || mutable_bindings.len() == 0 {
                     return (name, invalid);
                 }
-                spec = match self::word_loop::parse(inout p, in src, in symbols, inout erased) {
+                let spec = match self::word_loop::parse(inout p, in src, in symbols, inout erased) {
                     Option::Some(v) => v,
                     Option::None => return (name, invalid),
                 };
+                loops.push(sink spec);
                 continue;
             }
             if kind(in p) == @vesper/front::kinds::k_let() {
@@ -999,7 +1181,7 @@ pub fn verify(
                             ambiguous = true;
                         }
                     }
-                    if spec.invariants.len() != 0 {
+                    if loops.len() != 0 || depth != 1 {
                         ambiguous = true;
                     }
                     symbols.push(symbol);
@@ -1010,12 +1192,22 @@ pub fn verify(
             advance(inout p);
         }
         let reads = self::word_memory::demand(in p, clauses_at, p.pos);
-        let has_loop = spec.invariants.len() != 0;
-        let head_bits = if has_loop {
-            wrapping_mul(width, symbols.len())
-        } else {
-            0
-        };
+        let has_loop = loops.len() != 0;
+        if loops.len() == 1 {
+            match loops.try_get(0) {
+                Option::Some(spec) => {
+                    if let Option::Some(first) = spec.invariants.try_get(0) {
+                        if let Option::Some(last) = spec.invariants
+                            .try_get(wrapping_sub(spec.invariants.len(), 1))
+                        {
+                            invariant_span = Option::Some((first.start, last.end));
+                        }
+                    }
+                },
+                Option::None => return (name, invalid),
+            }
+        }
+        let head_bits = wrapping_mul(wrapping_mul(width, symbols.len()), loops.len());
         w.bound_index = wrapping_add(bits, head_bits);
         let mut first_read = w.bound_index;
         for at in clauses_at..p.pos {
@@ -1030,7 +1222,7 @@ pub fn verify(
             }
         }
         if has_loop || reads != 0 {
-            if (has_loop && ambiguous) || w.bound_index > MAX_WORD_INPUT_BITS {
+            if (has_loop && ambiguous) || w.bound_index > MAX_WORD_INDUCTION_INPUT_BITS {
                 return (name, invalid);
             }
             let inputs = wrapping_add(first_read, wrapping_mul(width, reads));
@@ -1083,8 +1275,10 @@ pub fn verify(
             w.bound_index,
             inout w.memory,
             in p.sequence_params,
+            p.chunk_sequence_params,
+            inout slice_joins,
             sink mutable_bindings,
-            sink spec,
+            sink loops,
             inout goals
         ) {
             Option::Some(v) => v,
@@ -1100,11 +1294,15 @@ pub fn verify(
         ) {
             return (name, invalid);
         }
-        if capture == Capture::Requested
+        // An abstract loop head can add inputs for mutable scalar bindings.
+        // Replay has only slice lengths, with no observed elements or binders.
+        // Replay has no runtime representation for a borrowed ChunkSeq argument.
+        if (capture == Capture::Requested || has_loop)
             && !signed
+            && p.chunk_sequence_params == 0
             && !p.option_result
-            && !has_loop
-            && w.g.inputs == (if bits == 0 { 1 } else { bits })
+            && replayable_slices
+            && w.g.inputs == (if w.bound_index == 0 { 1 } else { w.bound_index })
             && bits <= MAX_REPLAY_INPUT_BITS
         {
             runtime_source = source;
@@ -1116,8 +1314,9 @@ pub fn verify(
     }
     let mut pre = opposite(falsity);
     let mut requirements = ChunkSeq::new[u64]();
-    let mut sorted_roots = ChunkSeq::new[u64]();
+    let mut sorted_roots = ChunkSeq::new[SortedUse]();
     let safety_count = goals.len();
+    let mut post_sites = ChunkSeq::new[PostReplay]();
     let mut count: u64 = 0;
     loop {
         let start = w32(in p.tokens.start, p.pos);
@@ -1138,8 +1337,13 @@ pub fn verify(
                     if post {
                         return (name, invalid);
                     }
+                    let law_start = w32(in p.tokens.start, p.pos);
                     match self::slice_word::ordered_receiver(inout p, in src, law) {
-                        Option::Some(root) => sorted_roots.push(root),
+                        Option::Some(root) =>
+                            sorted_roots.push(SortedUse {
+                                root: root,
+                                span: GuardSpan { start: law_start, end: p.last_end }
+                            }),
                         Option::None => return (name, invalid),
                     }
                     if take(inout p, k_and()) {
@@ -1183,6 +1387,8 @@ pub fn verify(
                         start: start,
                         end: p.last_end
                     });
+                    post_sites
+                        .push(PostReplay { token: begin, prior_end: end, split_and: split_and });
                 }
             } else {
                 let wire = match condition(
@@ -1267,16 +1473,22 @@ pub fn verify(
     // Every admissible length has a constant sorted slice, so read consistency
     // adds no restrictions on the scalar and length inputs in the requirements.
     let source_pre = pre;
-    for root in sorted_roots {
+    for law in sorted_roots {
+        let mut multiplicative = false;
         if !self::word_memory::sorted(
             inout w.memory,
             inout w.g,
-            root,
+            law.root,
             width,
             inout requirements,
-            MAX_SOURCE_GATES
+            MAX_SOURCE_GATES,
+            evidence.enabled,
+            inout multiplicative
         ) {
             return (name, unlocated(UNKNOWN));
+        }
+        if multiplicative {
+            observed_trigger_growth(inout evidence, law.span);
         }
     }
     if w.memory.consistent != opposite(falsity) {
@@ -1344,8 +1556,15 @@ pub fn verify(
                 Option::Some(v) => v,
                 Option::None => return (name, invalid),
             };
-            if resolve_word(in w.g, unrestricted, budget, inout receipts) == UNSAT {
+            let probe = checkpoint(in receipts);
+            let unrestricted_result = resolve_word(in w.g, unrestricted, budget, inout receipts);
+            if unrestricted_result == UNSAT {
                 continue;
+            }
+            if unrestricted_result == UNKNOWN {
+                // This probe can only discharge the goal early. Its
+                // exhausted search must not spoil a later exact receipt.
+                rewind(inout receipts, probe);
             }
         }
         let bad = match conjunction(inout w.g, pre, opposite(goal.wire)) {
@@ -1368,21 +1587,23 @@ pub fn verify(
         }
         let result = resolve_word(in w.g, bad, budget, inout receipts);
         if result != UNSAT {
-            if result == SAT
-                && (goal.division_fault || (i >= safety_count && i < post_end))
-                && runtime_source.len() != 0
-            {
+            let runtime_fault = goal.division_fault
+                && slice_params == 0
+                && capture == Capture::Requested;
+            let runtime_post = i >= safety_count && i < post_end;
+            if result == SAT && (runtime_fault || runtime_post) && runtime_source.len() != 0 {
                 let draft = WordWitness {
                     arity: p.params.len(),
                     width: width,
                     inputs: 0,
+                    slice_params: slice_params,
                     result: 0,
                     division_by_zero: false,
                     name_start: name_start,
                     name_end: wrapping_add(name_start, name.len())
                 };
-                let replay = if goal.division_fault {
-                    self::word_replay::confirm_division_fault(
+                if runtime_fault {
+                    let replay = self::word_replay::confirm_division_fault(
                         in runtime_source.as_str(),
                         in name.as_str(),
                         in w.g,
@@ -1392,21 +1613,42 @@ pub fn verify(
                         draft,
                         wrapping_add(runtime_body, wrapping_sub(goal.start, original_runtime_body)),
                         wrapping_add(runtime_body, wrapping_sub(goal.end, original_runtime_body))
-                    )
-                } else {
-                    self::word_replay::confirm(
+                    );
+                    if let Option::Some(witness) = replay {
+                        capture = Capture::RecordedWord(witness);
+                    }
+                } else if let Option::Some(post) = post_sites
+                    .try_get(wrapping_sub(i, safety_count))
+                {
+                    let observed = self::word_replay::observe_return(
                         in runtime_source.as_str(),
                         in name.as_str(),
                         in w.g,
                         bad,
-                        in outcomes,
                         budget,
                         seed,
                         draft
-                    )
-                };
-                if let Option::Some(witness) = replay {
-                    capture = Capture::RecordedWord(witness);
+                    );
+                    if let Option::Some(witness) = observed {
+                        let holds = observed_postcondition(
+                            inout p,
+                            in src,
+                            post,
+                            goal.end,
+                            witness
+                        );
+                        if holds == Option::Some(false) && capture == Capture::Requested {
+                            capture = Capture::RecordedWord(witness);
+                        }
+                        if holds == Option::Some(true) {
+                            if let Option::Some((start, end)) = invariant_span {
+                                return (
+                                    name,
+                                    Report { status: WEAK_INVARIANT, start: start, end: end }
+                                );
+                            }
+                        }
+                    }
                 }
             }
             return (
