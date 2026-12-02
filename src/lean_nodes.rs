@@ -299,6 +299,88 @@ fn decide(proposition: Term) -> Term {
     Term::app(global(&["Decidable", "decide"]), [proposition])
 }
 
+pub(crate) fn narrow_machine_integer(
+    source: IntegerKind,
+    target: IntegerKind,
+    operand: Term,
+) -> Result<(Term, Term), String> {
+    let exact = exact_machine_integer(source, operand);
+    let (minimum, maximum) = machine_integer_limits(target);
+    let fits = decide(Term::binary(
+        BinaryOp::And,
+        Term::binary(BinaryOp::Le, minimum, exact.clone()),
+        Term::binary(BinaryOp::Le, exact.clone(), maximum),
+    ));
+    let (constructor, input) = if target.signed() {
+        ("ofInt", exact)
+    } else {
+        ("ofNat", Term::app(global(&["Int", "toNat"]), [exact]))
+    };
+    Ok((
+        fits,
+        machine_integer_constructor(target, constructor, input)?,
+    ))
+}
+
+pub(crate) fn total_machine_integer(
+    source: IntegerKind,
+    target: IntegerKind,
+    operand: Term,
+) -> Result<Term, String> {
+    // Both native integer families reduce `ofInt` modulo their word width.
+    // A lossless widening never changes the mathematical value.
+    machine_integer_constructor(target, "ofInt", exact_machine_integer(source, operand))
+}
+
+pub(crate) fn saturating_machine_integer(
+    source: IntegerKind,
+    target: IntegerKind,
+    operand: Term,
+) -> Result<Term, String> {
+    let exact = exact_machine_integer(source, operand);
+    let (minimum, maximum) = machine_integer_limits(target);
+    let upper_bounded = Term::app(global(&["Min", "min"]), [exact, maximum]);
+    let bounded = Term::app(global(&["Max", "max"]), [minimum, upper_bounded]);
+    machine_integer_constructor(target, "ofInt", bounded)
+}
+
+fn machine_integer_limits(target: IntegerKind) -> (Term, Term) {
+    let minimum = if target.signed() {
+        negative(target.min().unsigned_abs())
+    } else {
+        nat(0)
+    };
+    (minimum, nat(target.max() as u128))
+}
+
+fn exact_machine_integer(source: IntegerKind, operand: Term) -> Term {
+    if source.signed() {
+        project(operand, "toInt")
+    } else {
+        Term::app(global(&["Int", "ofNat"]), [project(operand, "toNat")])
+    }
+}
+
+fn machine_integer_constructor(
+    target: IntegerKind,
+    constructor: &str,
+    input: Term,
+) -> Result<Term, String> {
+    let Term::Ref(namespace) = ty_with_fip(&target.ty(), false)? else {
+        return Err("Lean integer conversion needs a scalar type".into());
+    };
+    let constructor = Name::qualified(
+        namespace
+            .components()
+            .iter()
+            .cloned()
+            .chain([ident(constructor)?]),
+    )
+    .map_err(|error| error.to_string())?
+    .rooted();
+    Ok(Term::app(Term::Ref(constructor), [input]))
+}
+
 pub(crate) fn in_range(op: &str, kind: IntegerKind, a: Term, b: Term) -> Option<Term> {
     Some(if kind.unsigned() {
         match op {

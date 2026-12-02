@@ -12,16 +12,29 @@ The revised introduction identifies the audience, prerequisites, and reading pat
 
 ## Owner review requested for generators and streaming
 
-Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied streaming proposal. Owner review is requested for suspension ownership, linear exhaustion and unwind, and the assignment of `E0222` to out-of-context `yield`. The compiler uses `E0221` for type alias errors. [Issue #5189](https://github.com/robot-head/vesper/issues/5189)
+Submitted for owner review after `3b54b1e88`:
+
+- A generator can resume evaluation of a temporary `Copy` record before reading its field. Chained reads preserve the declared field types and evaluate the selected receiver once. The compiler checks each field recursively and rejects affine and linear temporaries on this path.
+- Stage 2 owned loops can compose nested `take` and `chunks` adapters. Polling uses the caller's selected implementation through each adapter. Resolution rejects cyclic evidence and incompatible item types or effects.
+- Wasm components can pass and return `f32` values in scalar, record and variant signatures. Tests exercise the canonical ABI when different variant arms share an argument slot.
+- Both Lean extractors clamp saturating integer casts to the target range. For the countdown generator, Lean proves the source model yields every integer from a nonnegative `i64` start down to one. For compiler-emitted IR, it checks the initial guard for every signed start, the final step from one, and the complete trace from three followed by any number of exhausted polls.
+
+Sections 2.2, 5.6, 7.3, 7.8, 8.6, 19.2, 21.2, and 39.1 incorporate the supplied streaming proposal. The approved changes cover suspension ownership, linear exhaustion and unwind, and the assignment of `E0222` to out-of-context `yield`. The compiler uses `E0221` for type alias errors. [Issue #5189](https://github.com/robot-head/vesper/issues/5189)
 
 The owner approved the updated implementation account on 1 December 2026.
 
-The following additional implementation results are submitted for owner review.
+On 2 December 2026 the owner approved the generator and streaming manuscript changes through commit `3b54b1e88`, including the implementation results below.
 
-- The Rust front end preserves evaluation order and operand widths for suspending `f32` and `f64` arithmetic and comparisons. A loop over an immutable fixed array can resume, destructure copy elements, and reuse the array after the loop. Evaluator and native tests cover both paths.
-- Standalone Stage 2 specializes static `IntoStream` and `Stream` methods when it can infer their type parameters from the receiver and satisfy their mode bounds. Examples include `once[u64]`, `repeat_n[u64]`, and user-defined conversions and cursors. The effect check uses the specialized method signature.
-- Wasm generator frames can hold `i8`, `i16`, `i32`, and `u16` values across a step. The Wasm component export restrictions still apply to public signatures.
-- Both Lean extractors model checked integer addition, subtraction, and multiplication in generator steps with a closed `Fail[ArithOverflow]` effect. The cyclic generator certificate also checks that each published resume label has a dispatch arm and that polling the fused frame takes a direct completion path. Its scope is the projected PlaceIR graph of the tested generator.
+- A generator can suspend while evaluating a read from a homogeneous fixed array of copy values. The base is evaluated before the index. A dynamic bounds failure occurs on the resumed poll and leaves the cursor exhausted.
+- Stage 2 owned loops can poll `Take` and `Chunks` when the adapter needs one additional pure stream conformance from its source. Tests cover `RepeatN` as the source and reject incompatible item types, extra effects, and recursively bounded adapters.
+- Wasm generator steps can keep `f32` values live across suspension. Backend comparisons exercise binary32 rounding, signed zero, remainder, and conversions.
+- Both Lean extractors model total widening and wrapping between one-word integers. For a cyclic counter, Lean also checks the sequence of yielded `i64` values and the saved mutable frame after any finite number of polls, including signed wraparound. The proof uses the scoped PlaceIR projection.
+
+- The Rust front end preserves evaluation order and operand widths for suspending `f32` and `f64` arithmetic and comparisons. Negation, complement, and postfix numeric conversions can resume after a yield. An overflowing checked cast or signed negation raises on the resumed poll and leaves the generator exhausted. An immutable fixed-array loop can resume, destructure copy elements, and reuse the array after the loop.
+- Standalone Stage 2 specializes static `IntoStream` and `Stream` methods from the receiver and checks their mode bounds. Owned loops in generic functions can use caller-selected evidence for `Stream[u64]` or forward a type parameter in `Stream[T]`. Tests cover `once[u64]`, `repeat_n[u64]`, scoped models, effectful conversion and polling, and rejection of a mismatched item type or effect.
+- Wasm generator frames and component signatures support `i8`, `i16`, `i32`, and `u16`. Component calls exercise signed lower bounds and the unsigned upper bound through scalar results, records, and distinct variant payloads.
+- Both Lean extractors model checked integer addition, subtraction, multiplication, signed negation, and narrowing between machine integers in generator steps with a closed `Fail[ArithOverflow]` effect. The narrowing check compares both target bounds before conversion. For one cyclic generator alternating two captured values, Lean proves that the projected PlaceIR and the source model agree on the yielded values and final resume state for any finite number of polls. Mutation tests distinguish an incorrect resume label from a swapped capture. The proof trusts the Rust projection of PlaceIR.
+- The `Chunks` adapter implements `Stream[ChunkSeq[T]]`. Generic consumers can collect full chunks and the final partial chunk. Pact assigns an owned sequence the join of affine mode and its element mode.
 
 Standalone Stage 2 lowers affine inline generators, including nested bodies, and snapshots typed copy captures by value. Mutable captures become private locals. A nested constructor forwards captures through enclosing inline generators, and inner declarations shadow enclosing bindings. Inherent generator methods support nongeneric copy receivers. Inferred and non-copy inline captures, generic enclosing scopes, and generic receivers still need lowering support. Captures from exclusive loans are rejected.
 
@@ -39,7 +52,7 @@ The Lean extractors preserve `inout` state on pure early return. Scoped extracti
 
 The stream package tests exercise sources, adapters, terminal folds, sinks, and push transducers. Standalone prelude tests exercise the generated `Stream`, `EffStream`, and `TryStream` conformances and call implicit `IntoStream` and `Sink` methods. Core comprehension tests cover `count` and `collect` over sequence and stream sources. Formatter and Chroma tests check contextual generator syntax. The TextMate grammar recognizes contextual generator headers, `yield` with an operand, and `yield from`. Bare `yield;` in TextMate remains open.
 
-Flux's ingestion tests cover bounded pull batches, a preserved source tail, producer and batch rejection before consolidation, successful push consolidation, and explicit frontier retirement. A native acceptance test feeds pull and push updates to the public Z-set equijoin and checks the joined row and its signed weight. Owner review is requested for the pull consumption and push resumption rules.
+Flux's ingestion tests cover bounded pull batches, a preserved source tail, producer and batch rejection before consolidation, successful push consolidation, and explicit frontier retirement. A native acceptance test feeds pull and push updates to the public Z-set equijoin and checks the joined row and its signed weight. The owner approved the pull consumption and push resumption rules.
 
 ## Corrected in the manuscript
 
