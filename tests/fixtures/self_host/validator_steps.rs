@@ -120,15 +120,23 @@ fn lookup_and_selection(program: &Program, summaries: &BTreeMap<&str, Vec<Trace>
     check_steps(
         &steps(program, summaries, "c_find"),
         &predicates,
-        &[],
+        &["c_name", "c_find"],
         |f| {
-            returns(if f[&eof] {
-                V::Int(-1)
-            } else if eligible(f) && f[&eq_name] {
+            if f[&eof] {
+                return returns(V::Int(-1));
+            }
+            let mut events = Vec::new();
+            if eligible(f) {
+                events.push(eq_name.clone());
+            }
+            let result = if eligible(f) && f[&eq_name] {
                 start.clone()
             } else {
-                call("c_find", [var("name"), query.clone(), end.clone()])
-            })
+                let next = call("c_find", [var("name"), query.clone(), end.clone()]);
+                events.push(next.clone());
+                next
+            };
+            Some(Step { result, events })
         },
     );
 

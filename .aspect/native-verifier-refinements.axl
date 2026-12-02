@@ -2,7 +2,7 @@
 
 load("./bounded-stdio.axl", "utf8")
 load("./lib/bazel_exec.axl", "VESPER", "executable")
-load("./lib/process.axl", "capture")
+load("./lib/process.axl", "capture", "check")
 
 _COLLECTIONS = "packages/vesper-std/collections/src/"
 _COMPILER = "packages/vesper-compiler/src/"
@@ -11,6 +11,19 @@ _FLAT = _COLLECTIONS + "flat_table.ves"
 _BTREE = _COLLECTIONS + "btree_edit.ves"
 _VERIFY_TIMEOUT_SECONDS = 180
 _AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_MODELS = ["lean/CompilerDeclarationTraversal.lean", "lean/SortRunComposition.lean"]
+_TYPED_CHECKS = [
+    ("self_host_check", [
+        "validator_trace::every_normal_checker_path_completes_the_validators_in_order",
+        "validator_trace::steps::declaration_steps_refine_the_traversal_model",
+        "validator_trace::token_origin::every_normal_lexer_return_starts_at_its_input_cursor",
+        "validator_trace::token_origin::lexer_origin_proof_rejects_changed_returns",
+    ], ["tests/fixtures/self_host/" + f + ".rs" for f in ["validator_trace", "validator_steps", "token_origin"]]),
+    ("std_sort", [
+        "stable_merge_refines_the_left_biased_merge_step",
+        "unstable_heap_and_pivot_helpers_preserve_permutations",
+    ], ["tests/fixtures/sort/merge_step.rs", "tests/fixtures/sort/swap_permutation.rs"]),
+]
 
 # Each group is a self-contained extraction unit. Keep dependency order
 # explicit, including the package constants and effects used by its functions.
@@ -34,6 +47,9 @@ _CASES = [
         (_COMPILER + "syntax_buffer.ves", "effect", ["SyntaxMemory"]),
         (_COMPILER + "syntax_buffer.ves", "fn", ["syntax_cell", "syntax_put"]),
         (_COMPILER + "syntax_tree.ves", "fn", ["syntax_open_node_cell", "syntax_token_base", "syntax_token_cells", "syntax_parent_field", "syntax_token_budget", "syntax_attach"]),
+    ]),
+    ("tests/fixtures/self_host/parser_recovery.lean", ["ParserAttachment.recovery_is_negative"], [
+        (_COMPILER + "driver.ves", "fn", ["result_code_scale", "encode"]),
     ]),
 ]
 
@@ -82,4 +98,24 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
             totality = result["totality"],
             omitted_executable_definitions = result["omitted_executable_definitions"],
         ))
-    return dict(schema = "vesper.native-project-refinements/1", span_units = "Zero-based UTF-8 byte offsets, end exclusive.", source_blobs = blobs, cases = cases)
+    for model in _MODELS:
+        check(ctx, lean, ["-DwarningAsError=true", model], root)
+        blobs[model] = capture(ctx, "git", ["hash-object", "--", model], root).strip()
+    typed_checks = []
+    for target, tests, fixtures in _TYPED_CHECKS:
+        argv = ["test", "--locked", "-p", "vesper", "--test", target, "--", "--exact", "--format", "pretty", "--color", "never"] + tests
+        lines = capture(ctx, "cargo", argv, root).splitlines()
+        for name in tests:
+            if "test " + name + " ... ok" not in lines:
+                fail("Test did not report success: " + name)
+        for path in fixtures + ["tests/" + target + ".rs"]:
+            blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+        typed_checks.append(dict(target = target, tests = tests, status = "passed"))
+    return dict(
+        schema = "vesper.native-project-refinements/1",
+        span_units = "Zero-based UTF-8 byte offsets, end exclusive.",
+        source_blobs = blobs,
+        cases = cases,
+        checked_lean_models = _MODELS,
+        typed_source_checks = typed_checks,
+    )
