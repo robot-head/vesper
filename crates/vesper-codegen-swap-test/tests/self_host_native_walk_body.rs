@@ -5131,6 +5131,16 @@ fn closed(n: u64) -> u64 {
     close(inout flow, 1, 7);
     flow.steps.len()
 }
+fn pop_bank(inout f: Fabric) -> Option[Bank] {
+    f.files.pop()
+}
+fn popped(n: u64) -> u64 {
+    let mut f = fabric(n);
+    match pop_bank(inout f) {
+        Option::Some(b) => b.base,
+        Option::None => 0,
+    }
+}
 struct Tree {
     children: ChunkSeq[Tree],
     tag: u64,
@@ -5140,7 +5150,7 @@ fn leaf(n: u64) -> u64 {
     t.tag
 }
 fn main() -> i64 {
-    wrapping_i64(nested(3) ^ temp_names(2) ^ banks(2) ^ closed(3) ^ leaf(5))
+    wrapping_i64(nested(3) ^ temp_names(2) ^ banks(2) ^ closed(3) ^ leaf(5) ^ popped(3))
 }
 ";
 
