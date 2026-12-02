@@ -29,6 +29,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("unit", false),
     ("unreached", true),
     ("handlers", true),
+    ("handler_owned_parameter", true),
 ];
 /// Fixtures with `.vsys` operations: the exe builder's link plan names the
 /// libraries and the package objects the executable links (#2918). `vesper
@@ -417,14 +418,12 @@ fn stage2_builds_the_rust_free_vesper() {
         object: &object,
         scratch: &scratch.join("scratch"),
     });
-    // Since `build` (#2918) the Rust-free vesper carries the compiler, and
-    // the exe builder's front end traps on a compiler-sized program before
-    // it writes a status (#2931). Until that front end fits, the trap is
-    // the meter's state; any other failure to run the builder fails here.
+    // This progress meter records Wasmtime traps. Keep the invocation and
+    // backtrace so a trap in a later object phase is visible (#2931).
     let built = match built {
         Ok(built) => built,
         Err(e) if e.contains(WASM_TRAP) => {
-            eprintln!("the Rust-free vesper: the exe builder's front end traps (#2931)");
+            eprintln!("the Rust-free vesper build trapped (#2931)\n{e}");
             return;
         }
         Err(e) => panic!("{e}"),
@@ -433,7 +432,7 @@ fn stage2_builds_the_rust_free_vesper() {
         // The Rust-free vesper reads and writes files through @vesper-std/fs's
         // `.vsys` operations, which the exe builder declines until it links
         // their host library (#2918): until then that decline is the meter's
-        // state, past the front end's trap.
+        // state.
         if built.object == OBJECT_FOREIGN {
             eprintln!("the Rust-free vesper: .vsys operations not linked yet (#2918)");
             return;
