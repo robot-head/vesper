@@ -1221,18 +1221,19 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
                 ..Default::default()
             })
         } else {
-            let result = module.define_function(id, ctx).and_then(|()| {
-                if collect_unwind {
-                    let name = module.declarations().get_function_decl(id).linkage_name(id);
-                    unwind = Some(windows_unwind::Unwound::from_context(
-                        id,
-                        name.into_owned(),
-                        ctx,
-                        module.isa(),
-                    )?);
+            let mut result = module.define_function(id, ctx);
+            if collect_unwind && result.is_ok() {
+                let name = module.declarations().get_function_decl(id).linkage_name(id);
+                match windows_unwind::Unwound::from_context(
+                    id,
+                    name.into_owned(),
+                    ctx,
+                    module.isa(),
+                ) {
+                    Ok(record) => unwind = Some(record),
+                    Err(error) => result = Err(error.into()),
                 }
-                Ok(())
-            });
+            }
             finished(module.isa(), ctx, result, readback, unwind.as_ref())
         };
         module.clear_context(ctx);
