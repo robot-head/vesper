@@ -3592,6 +3592,7 @@ impl Gen {
             add(STORE_AGGREGATE, size)
         } else {
             let field_kind = self.body_kind(field_ty);
+            // A wide field (`i128`) stores its two words as one plain store.
             if field_kind == NONE64 {
                 return false;
             }
@@ -3725,12 +3726,15 @@ impl Gen {
         if assign == ops_s.assign {
             // A local that is not a drop slot but owns memory frees what the
             // write replaces where `replace_drops` says so
-            // (`drop_replaced`), as `inout a = fresh` does for the borrowed
-            // sequence a caller handed in. This arm has no free for it: the
-            // object would leak the old handle and differ from the Rust
-            // compiler's, so the walk keeps the write.
+            // (`drop_replaced`). Only an `inout` sequence parameter has a
+            // free below (`free_old`); any other owning local (a box, a
+            // struct) would leak the old value and differ from the Rust
+            // compiler's object, so the walk keeps the write.
             let owned_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
-            if self.body_drop_bit(place) == 0
+            let freed_below = self.body_inout_root(in h, widen_u64(n32(place)))
+                && self.body_seq_type(owned_ty);
+            if !freed_below
+                && self.body_drop_bit(place) == 0
                 && type_needs_drop(inout self.ctx, owned_ty)
                 && self.enums.has_temporaries()
                 && self.body_replaced(i)
@@ -4613,7 +4617,19 @@ impl Gen {
                 {
                     return false;
                 }
-                if view && bound != NONE64 {
+                if view
+                    && bound != NONE64
+                    && u64_at(in self.fused, add(fused, FUSED_LANE)) == LANE_PRODUCT
+                {
+                    // A struct or tuple element named in place
+                    // (`bind_alias`): the local's home is the element itself.
+                    let k = self.body_local(in h, bound);
+                    if k == NONE64 || self.split_of(k) != NONE64 {
+                        return false;
+                    }
+                    kind = INST_BIND_VIEW;
+                    extra.push(k);
+                } else if view && bound != NONE64 {
                     // An eight-byte integer element named in place
                     // (`bind_alias`): any other view stays with the walk.
                     // (A `None` arm binds nothing.)
@@ -7133,15 +7149,23 @@ impl Gen {
                 return self.temp_refused(TEMP_AT_ENTRY);
             }
             if !self.body_seq_type(t) {
-                return self.temp_refused(TEMP_NOT_SEQ);
-            }
-            let seq = default_type(inout self.ctx.types, t);
-            if !self.body_register(self.ctx.types.arg(seq, 0)) {
-                // Elements that own memory are freed by the sequence's drop
-                // tree (`emit_drop_glue`); any other stays with the walk.
+                // A struct whose fields own memory is dropped through its
+                // fields' drop tree (`drop_in_place`), as a replaced field is
+                // (quarry's `Rel`).
                 let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                if !self.body_temp_tree(t, inout tree) {
-                    return self.temp_refused(TEMP_ELEMENTS);
+                if self.body_lane(t) != LANE_PRODUCT || !self.body_temp_tree(t, inout tree) {
+                    return self.temp_refused(TEMP_NOT_SEQ);
+                }
+            } else {
+                let seq = default_type(inout self.ctx.types, t);
+                if !self.body_register(self.ctx.types.arg(seq, 0)) {
+                    // Elements that own memory are freed by the sequence's
+                    // drop tree (`emit_drop_glue`); any other stays with the
+                    // walk.
+                    let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    if !self.body_temp_tree(t, inout tree) {
+                        return self.temp_refused(TEMP_ELEMENTS);
+                    }
                 }
             }
             let row = self.program.block(add(f.b0, bi));
@@ -7158,6 +7182,10 @@ impl Gen {
     // The drop tree of a temporary of sequence type `t` whose elements are
     // not registers: `body_seq_node` when they own memory, else none.
     fn body_temp_tree(inout self, t: u32, inout tree: ChunkSeq[u64]) -> bool {
+        if !self.body_seq_type(t) {
+            let mut size: u64 = 0;
+            return self.body_fields_tree(t, inout tree, inout size);
+        }
         let seq = default_type(inout self.ctx.types, t);
         let elem = self.ctx.types.arg(seq, 0);
         type_needs_drop(inout self.ctx, elem) && self.body_seq_node(seq, inout tree)
@@ -7499,6 +7527,9 @@ impl Gen {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
                 let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Call && self.foreign.copies_wide_result(n32(self.program.op(i.a))) {
+                    uses = uses | RUNTIME_GROWS;
+                }
                 if i.op == Op::Fip {
                     uses = uses | RUNTIME_BOX;
                 }
