@@ -4609,7 +4609,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 && !crate::seq::is_seq_type(&p.ty)
                 && !crate::seq::is_slice_type(&p.ty)
                 && !contains_function(self.world, &p.ty)
-                && !crate::strings::is_text(&p.ty)
+                && !crate::strings::is_str_type(&p.ty)
                 && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
         };
         if specialized_function(self.world, &f)
@@ -5130,9 +5130,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         let strings = f
             .locals
             .iter()
-            .filter(|(name, ty)| {
-                crate::strings::is_string_type(ty) && plan.contains_key(*name)
-            })
+            .filter(|(name, ty)| crate::strings::is_string_type(ty) && plan.contains_key(*name))
             .count();
         planned == seqs.len() + strings
             && seqs.iter().all(|(name, ty)| {
