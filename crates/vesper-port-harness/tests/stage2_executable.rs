@@ -29,6 +29,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("truncate_owned", true),
     ("float_views", true),
     ("wide_seq", true),
+    ("slice_iteration", true),
     ("branch", true),
     ("structs", true),
     ("aggregate_text", true),
