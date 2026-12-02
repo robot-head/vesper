@@ -89,6 +89,17 @@ impl SpanMap {
         }
     }
 
+    /// Moves the allocator past every span of `module`. The desugarings that
+    /// run between elaboration and instantiation (`for`, `?`, struct updates)
+    /// draw fresh spans from the same point the allocator started at, so
+    /// without this a clone's range overlaps theirs and the world's span-keyed
+    /// types answer for the wrong expression.
+    pub(super) fn advance_past(&self, module: &mut Module) {
+        let end = extent(module).end + 1;
+        let mut next = self.next.borrow_mut();
+        *next = (*next).max(end);
+    }
+
     /// Moves `x` into a fresh range; `base` is where its spans came from
     /// (`None`: builtin source).
     fn relocate_value<T: VisitSpans>(&self, mut out: T, builtin: bool) -> T {
@@ -295,9 +306,9 @@ fn closed(t: &Type) -> bool {
 /// Binds a vtable stub's trait parameters to the trait arguments of a
 /// boxed receiver `Box[dyn Trait[args]]` (§7.3): the stored vtable was made
 /// for those arguments, so a call through the box may not infer others.
-pub(crate) fn specialize_boxed_stub(f: &mut Function, receiver: &Type) {
+pub(crate) fn specialize_boxed_stub(f: &mut Function, receiver: &Type) -> BTreeMap<String, Type> {
     let Some(Type::Named(tr, args)) = crate::dyn_trait::boxed_trait(receiver) else {
-        return;
+        return BTreeMap::new();
     };
     if args.is_empty()
         || f.body.is_some()
@@ -307,7 +318,7 @@ pub(crate) fn specialize_boxed_stub(f: &mut Function, receiver: &Type) {
             .is_some_and(|m| !m.is_empty())
         || f.generics.first().is_none_or(|g| g.name != "$Self")
     {
-        return;
+        return BTreeMap::new();
     }
     let vars: BTreeMap<String, Type> = f.generics[1..]
         .iter()
@@ -315,6 +326,7 @@ pub(crate) fn specialize_boxed_stub(f: &mut Function, receiver: &Type) {
         .map(|(g, a)| (g.name.clone(), a.clone()))
         .collect();
     substitute_function(f, &vars);
+    vars
 }
 
 fn substitute_function(f: &mut Function, vars: &BTreeMap<String, Type>) {
@@ -825,6 +837,7 @@ impl Elaborator {
         mut module: Module,
         world: &World,
     ) -> Result<Module, Vec<Diagnostic>> {
+        self.spans.advance_past(&mut module);
         let funcs = collect_mono_funcs(&module);
         if self.fe.bounds.is_empty() && self.fe.type_bounds.is_empty() && self.dyn_boxed.is_empty()
         {

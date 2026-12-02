@@ -406,8 +406,23 @@ pub const EXE_OBJECT_TRAPPED: u64 = 4;
 /// The object reason of a phase that parked its result in a file beside
 /// the object (`OBJECT_PARKED` of @vesper/exe-builder).
 pub const EXE_OBJECT_PARKED: u64 = 7;
-
 const EXE_REQUEST_PHASE: &str = "request";
+const EXE_INLINE_PHASE: &str = "inline";
+const EXE_INLINE_APPLY_PHASE: &str = "inline-apply";
+const EXE_MAIN_PHASE: &str = "main";
+const EXE_OBJECT_PHASE: &str = "object";
+const EXE_GENERICS_PHASE: &str = "generics";
+const EXE_BATCHED_OBJECT_PHASE: &str = "object-batched";
+const EXE_BATCH_PROTOCOL: &str = "generic-batches-v1";
+const EXE_INLINE_SUFFIX: &str = ".inline";
+const EXE_WORDS_SUFFIX: &str = ".words";
+const EXE_FACTS_SUFFIX: &str = ".facts";
+const EXE_INSTANCE_CURSOR_SUFFIX: &str = ".instance-cursor";
+const EXE_INSTANCE_BATCH_SUFFIX: &str = ".instance-batch";
+const EXE_INSTANCES_SUFFIX: &str = ".instances";
+const INSTANCE_BATCH_HEADER_WORDS: usize = 5;
+const INSTANCE_BATCH_ROW_WORDS: u64 = 4;
+const INSTANCE_WORD_BYTES: usize = size_of::<u64>();
 
 /// The exe builder's phases after `request`, in order (#2931): each is one
 /// run of the builder that reads the files the phases before it parked
@@ -416,16 +431,71 @@ const EXE_REQUEST_PHASE: &str = "request";
 pub const EXE_PHASES: [&str; 8] = [
     "walk",
     "inline-input",
-    "inline",
-    "inline-apply",
+    EXE_INLINE_PHASE,
+    EXE_INLINE_APPLY_PHASE,
     "hoist",
     "facts",
-    "main",
-    "object",
+    EXE_MAIN_PHASE,
+    EXE_OBJECT_PHASE,
 ];
 
 /// The files the phases park beside the object (`<object><suffix>`).
-pub const EXE_PHASE_SUFFIXES: [&str; 5] = [".walk", ".inline", ".words", ".facts", ".main"];
+pub const EXE_PHASE_SUFFIXES: [&str; 8] = [
+    ".walk",
+    EXE_INLINE_SUFFIX,
+    EXE_WORDS_SUFFIX,
+    EXE_FACTS_SUFFIX,
+    ".main",
+    EXE_INSTANCE_CURSOR_SUFFIX,
+    EXE_INSTANCE_BATCH_SUFFIX,
+    EXE_INSTANCES_SUFFIX,
+];
+
+// Forward this explicitly because Wasmtime does not inherit host variables.
+const EXE_MEMORY_PROFILE: &str = "VESPER_STAGE2_MEMORY_PROFILE";
+const EXE_MEMORY_PROFILE_ON: &str = "1";
+// Match the shipping executable builder's 16 GiB memory64 ceiling.
+const EXE_MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn wait_for_profiled_exe(
+    mut child: std::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    const SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+    const REPORT_STEP_KIB: u64 = 128 * 1024;
+    let proc_status = format!("/proc/{}/status", child.id());
+    let elapsed = std::time::Instant::now();
+    let mut reported = 0;
+    loop {
+        if let Ok(status) = std::fs::read_to_string(&proc_status) {
+            let peak = status.lines().find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            });
+            if let Some(peak) = peak.filter(|peak| *peak >= reported + REPORT_STEP_KIB) {
+                eprintln!(
+                    "stage2 memory host_peak_rss_kib={peak} elapsed_ms={}",
+                    elapsed.elapsed().as_millis()
+                );
+                reported = peak;
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(SAMPLE_INTERVAL);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_for_profiled_exe(
+    mut child: std::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    child.wait()
+}
 
 /// One executable object the exe builder makes: `vesper build`'s object
 /// for the package's `main`, before the link.
@@ -522,44 +592,160 @@ pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
     if whole.object != EXE_OBJECT_TRAPPED {
         return Ok(whole);
     }
-    run_exe_phases(r.object, None, |phase| run_exe_builder(r, Some(phase)))
+    finish_exe_phases(r, whole)
 }
 
-/// Continue a parked request, or start with a request-only run for shipping.
-fn run_exe_phases(
-    object: &Path,
-    request: Option<&str>,
-    mut run: impl FnMut(&str) -> Result<ExeOutcome, String>,
-) -> Result<ExeOutcome, String> {
-    let result = (|| {
-        for phase in request.into_iter().chain(EXE_PHASES) {
-            let outcome = run(phase)?;
-            if outcome.object != EXE_OBJECT_PARKED {
-                return Ok(outcome);
-            }
-        }
-        Err(format!(
-            "{}: the last phase parked its result",
-            object.display()
-        ))
-    })();
+fn finish_exe_phases(r: &ExeRequest<'_>, outcome: ExeOutcome) -> Result<ExeOutcome, String> {
+    let result = run_exe_phases(r, outcome);
     for suffix in EXE_PHASE_SUFFIXES {
-        let mut parked = object.as_os_str().to_owned();
-        parked.push(suffix);
-        let _ = std::fs::remove_file(parked);
+        remove_exe_sidecar(r.object, suffix);
     }
     result
 }
 
+fn run_exe_phases(r: &ExeRequest<'_>, mut outcome: ExeOutcome) -> Result<ExeOutcome, String> {
+    let mut batches = false;
+    for phase in EXE_PHASES {
+        if phase == EXE_OBJECT_PHASE && batches {
+            outcome = run_exe_instance_batches(r)?;
+            break;
+        }
+        outcome = run_exe_builder(r, Some(phase))?;
+        if outcome.object != EXE_OBJECT_PARKED {
+            break;
+        }
+        // These inputs can be hundreds of MiB, and may live on tmpfs.
+        let consumed = match phase {
+            EXE_INLINE_PHASE => Some(EXE_INLINE_SUFFIX),
+            EXE_INLINE_APPLY_PHASE => Some(EXE_WORDS_SUFFIX),
+            EXE_MAIN_PHASE => Some(EXE_FACTS_SUFFIX),
+            _ => None,
+        };
+        if let Some(suffix) = consumed {
+            remove_exe_sidecar(r.object, suffix);
+        }
+        if phase == EXE_MAIN_PHASE {
+            batches = outcome.error.trim() == EXE_BATCH_PROTOCOL;
+        }
+    }
+    if outcome.object == EXE_OBJECT_PARKED {
+        return Err(format!(
+            "{}: the last phase parked its result",
+            r.object.display()
+        ));
+    }
+    Ok(outcome)
+}
+
+fn remove_exe_sidecar(object: &Path, suffix: &str) {
+    let _ = std::fs::remove_file(exe_sidecar(object, suffix));
+}
+
+fn exe_sidecar(object: &Path, suffix: &str) -> PathBuf {
+    let mut path = object.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+fn run_exe_instance_batches(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
+    use std::fs::{self, File};
+    use std::io::{self, Read, Write};
+
+    let cursor = exe_sidecar(r.object, EXE_INSTANCE_CURSOR_SUFFIX);
+    let batch = exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
+    let instances = exe_sidecar(r.object, EXE_INSTANCES_SUFFIX);
+    let package = materialize_exe_package(r)?;
+    let mut merged =
+        File::create(&instances).map_err(|e| format!("{}: {e}", instances.display()))?;
+    let mut first = 0_u64;
+    let mut expected_total = None;
+    loop {
+        fs::write(&cursor, first.to_le_bytes())
+            .map_err(|e| format!("{}: {e}", cursor.display()))?;
+        remove_exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
+        let outcome = run_exe_builder_for(r, Some(EXE_GENERICS_PHASE), &package)?;
+        if outcome.object != EXE_OBJECT_PARKED {
+            return Ok(outcome);
+        }
+        let invalid = || {
+            format!(
+                "{}: invalid generic specialization batch at {first}",
+                batch.display()
+            )
+        };
+        let mut source = File::open(&batch).map_err(|e| format!("{}: {e}", batch.display()))?;
+        let mut header = [0; INSTANCE_BATCH_HEADER_WORDS * INSTANCE_WORD_BYTES];
+        source
+            .read_exact(&mut header)
+            .map_err(|e| format!("{}: {e}", batch.display()))?;
+        let mut fields = [0; INSTANCE_BATCH_HEADER_WORDS];
+        for (field, word) in fields
+            .iter_mut()
+            .zip(header.as_chunks::<INSTANCE_WORD_BYTES>().0)
+        {
+            *field = u64::from_le_bytes(*word);
+        }
+        let [total, start, next, plan_words, view_words] = fields;
+        if start != first
+            || next < start
+            || next > total
+            || (next == start && next != total)
+            || expected_total.is_some_and(|expected| expected != total)
+        {
+            return Err(invalid());
+        }
+        let remaining = (next - start)
+            .checked_mul(INSTANCE_BATCH_ROW_WORDS)
+            .and_then(|words| words.checked_add(plan_words))
+            .and_then(|words| words.checked_add(view_words))
+            .and_then(|words| words.checked_mul(INSTANCE_WORD_BYTES as u64))
+            .ok_or_else(invalid)?;
+        let len = source
+            .metadata()
+            .map_err(|e| format!("{}: {e}", batch.display()))?
+            .len();
+        if len.checked_sub(header.len() as u64) != Some(remaining) {
+            return Err(invalid());
+        }
+        merged
+            .write_all(&header)
+            .map_err(|e| format!("{}: {e}", instances.display()))?;
+        let copied = io::copy(&mut source, &mut merged)
+            .map_err(|e| format!("{}: {e}", instances.display()))?;
+        if copied != remaining {
+            return Err(invalid());
+        }
+        if next == total {
+            drop(merged);
+            remove_exe_sidecar(r.object, EXE_INSTANCE_BATCH_SUFFIX);
+            return run_exe_builder_for(r, Some(EXE_BATCHED_OBJECT_PHASE), &package);
+        }
+        expected_total = Some(total);
+        first = next;
+    }
+}
+
 /// One run of the exe builder: the whole build, or one phase.
 fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome, String> {
+    let package = materialize_exe_package(r)?;
+    run_exe_builder_for(r, phase, &package)
+}
+
+fn materialize_exe_package(r: &ExeRequest<'_>) -> Result<PathBuf, String> {
     std::fs::create_dir_all(r.scratch).map_err(|e| format!("{}: {e}", r.scratch.display()))?;
     // Regular files only, as for the port builder.
     let copy = crate::copy_package(r.package, &r.scratch.join("input"))?;
-    let package = std::fs::canonicalize(&copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+    std::fs::canonicalize(&copy).map_err(|e| format!("{}: {e}", copy.display()))
+}
+
+fn run_exe_builder_for(
+    r: &ExeRequest<'_>,
+    phase: Option<&str>,
+    package: &Path,
+) -> Result<ExeOutcome, String> {
     let status = r.scratch.join("vesper_exe.status");
     let _ = std::fs::remove_file(&status);
-    if phase.is_none() || phase == Some(EXE_REQUEST_PHASE) {
+    if matches!(phase, None | Some(EXE_REQUEST_PHASE)) {
         // A plan from an earlier build of this object is not this one's.
         let mut stale = r.object.as_os_str().to_owned();
         stale.push(EXE_LINK_SUFFIX);
@@ -572,7 +758,7 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
         .into_iter()
         .map(absolute)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut dirs = crate::package_closure(&package)?;
+    let mut dirs = crate::package_closure(package)?;
     dirs.extend(
         outputs
             .iter()
@@ -581,19 +767,48 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
     let base = crate::common_ancestor(&dirs);
     let guest = |p: &Path| guest_path(&base, p);
     let mut command = Command::new(r.wasmtime);
+    let profile = std::env::var(EXE_MEMORY_PROFILE).as_deref() == Ok(EXE_MEMORY_PROFILE_ON);
+    command.arg("run");
+    if cfg!(target_pointer_width = "64") {
+        // Reserve address space, without committing RAM. Otherwise a growing
+        // heap can move and briefly make both mappings resident.
+        command
+            .arg("-O")
+            .arg(format!("memory-reservation={EXE_MEMORY_RESERVATION_BYTES}"));
+    }
+    if profile {
+        command
+            .arg("--env")
+            .arg(format!("{EXE_MEMORY_PROFILE}={EXE_MEMORY_PROFILE_ON}"));
+    }
     command
-        .arg("run")
         .arg("--dir")
         .arg(format!("{}::{GUEST_ROOT}", base.display()))
         .args(["--argv0", "exe-builder"])
         .arg(r.builder)
-        .arg(guest(&package)?)
+        .arg(guest(package)?)
         .arg(r.target);
     for out in &outputs {
         command.arg(guest(out)?);
     }
     command.args(phase);
-    let ran = crate::run(&mut command, r.wasmtime);
+    let ran = if profile {
+        // Stream guest checkpoints rather than collecting them until exit.
+        // The parent may be killed along with the guest by a memory guard.
+        eprintln!("stage2 memory run={}", phase.unwrap_or("whole"));
+        command
+            .spawn()
+            .and_then(wait_for_profiled_exe)
+            .map_err(|e| format!("{}: {e}", r.wasmtime.display()))
+            .and_then(|status| {
+                status
+                    .success()
+                    .then_some(())
+                    .ok_or_else(|| format!("{command:?} failed ({status})"))
+            })
+    } else {
+        crate::run(&mut command, r.wasmtime)
+    };
     let text = std::fs::read_to_string(&status);
     let mut outcome = match (ran, text) {
         (Ok(()), Ok(text)) => parse_exe_status(&text)
@@ -601,9 +816,15 @@ fn run_exe_builder(r: &ExeRequest<'_>, phase: Option<&str>) -> Result<ExeOutcome
         (Ok(()), Err(e)) => return Err(format!("{}: {e}", status.display())),
         // A run that trapped in native-lib (Stage 2's memory ran out)
         // leaves a status naming that.
-        (Err(e), Ok(text)) => parse_exe_status(&text)
-            .filter(|o| o.object == EXE_OBJECT_TRAPPED)
-            .ok_or(e)?,
+        (Err(e), Ok(text)) => {
+            let Some(mut trapped) =
+                parse_exe_status(&text).filter(|o| o.object == EXE_OBJECT_TRAPPED)
+            else {
+                return Err(e);
+            };
+            trapped.error = e;
+            trapped
+        }
         (Err(e), Err(_)) => return Err(e),
     };
     // The request run parks the link plan beside the object; a phase after
@@ -685,10 +906,10 @@ pub fn link_executable(
 }
 
 /// Builds `package` (a directory of regular files holding the declared
-/// package files and their dependencies) into the native executable `exe`.
-/// The compiler-sized package runs each guest phase in its own process,
-/// starting with `request`, then links with [`link_executable`].
-/// `Err` includes the first exe-builder decline or host failure.
+/// package files and their dependencies) into the native executable `exe`: the exe
+/// builder's object (phased, see [`build_executable`]), then
+/// [`link_executable`]. `Err` says why no executable was made, including the
+/// exe builder's decline (#2931 front-end trap, native-lib refusals, #2918).
 pub fn build_shipped(
     builder: &Path,
     wasmtime: &Path,
@@ -706,9 +927,15 @@ pub fn build_shipped(
         object: &object,
         scratch: &scratch.join("scratch"),
     };
-    let built = run_exe_phases(&object, Some(EXE_REQUEST_PHASE), |phase| {
-        run_exe_builder(&request, Some(phase))
-    })?;
+    // Resetting the guest heap does not return its committed pages to
+    // Wasmtime. Give the shipping front end and each native phase its own
+    // process so their resident memory never has to fit together.
+    let parked = run_exe_builder(&request, Some(EXE_REQUEST_PHASE))?;
+    let built = if parked.object == EXE_OBJECT_PARKED {
+        finish_exe_phases(&request, parked)?
+    } else {
+        parked
+    };
     if built.object != BUILT {
         return Err(format!(
             "the exe builder declined {} (object reason {}): {}",
@@ -723,67 +950,6 @@ pub fn build_shipped(
 #[cfg(test)]
 mod link_tests {
     use super::*;
-
-    #[test]
-    fn runs_the_request_only_for_an_explicit_phased_build() {
-        let dir = tempfile::tempdir().unwrap();
-        let object = dir.path().join("out.o");
-        let final_plan = vec![ExeLinkInput::Object(dir.path().join("foreign.o"))];
-        let object_phases = [
-            "walk",
-            "inline-input",
-            "inline",
-            "inline-apply",
-            "hoist",
-            "facts",
-            "main",
-            "object",
-        ];
-        for request in [Some(EXE_REQUEST_PHASE), None] {
-            let mut calls = Vec::new();
-            let outcome = run_exe_phases(&object, request, |phase| {
-                calls.push(phase.to_owned());
-                if phase == "object" {
-                    Ok(ExeOutcome {
-                        object: BUILT,
-                        error: String::new(),
-                        link: final_plan.clone(),
-                    })
-                } else {
-                    Ok(parse_exe_status("object 7\n").unwrap())
-                }
-            })
-            .unwrap();
-            assert_eq!(
-                calls,
-                request.into_iter().chain(object_phases).collect::<Vec<_>>()
-            );
-            assert_eq!(outcome.object, BUILT);
-            assert_eq!(outcome.link, final_plan);
-        }
-    }
-
-    #[test]
-    fn a_phased_decline_stops_the_build_and_removes_parked_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let object = dir.path().join("out.o");
-        let parked = dir.path().join("out.o.walk");
-        std::fs::write(&parked, []).unwrap();
-        let declined = parse_exe_status("object 6\nmissing foreign library").unwrap();
-        let mut calls = Vec::new();
-        let outcome = run_exe_phases(&object, Some(EXE_REQUEST_PHASE), |phase| {
-            calls.push(phase.to_owned());
-            if phase == EXE_REQUEST_PHASE {
-                Ok(parse_exe_status("object 7\n").unwrap())
-            } else {
-                Ok(declined.clone())
-            }
-        })
-        .unwrap();
-        assert_eq!(calls, [EXE_REQUEST_PHASE, "walk"]);
-        assert_eq!(outcome, declined);
-        assert!(!parked.exists());
-    }
 
     #[test]
     fn starting_a_request_discards_a_stale_link_plan() {

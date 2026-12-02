@@ -1,17 +1,17 @@
 // Translates `@vesper/ast::Ast` (from `@vesper/check-names-packages`) and
 // `CollectedProgram` into `@vesper/place-ir-lower::ast::Ast`.
 
-use @vesper/ast::lower::{HANDLER_EXPR_KIND};
+use @vesper/ast::lower::{HANDLER_EXPR_KIND, receiver_marker};
 use @vesper/ast::{
-    ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, Lit as SurfLit, ParamNode, PatNode,
-    StmtNode, expr_at, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING, LIT_WIDE_INT,
-    PAT_RANGE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
+    ArgNode, Ast as SurfAst, ClauseNode, EffectNode, ExprNode, FnNode, Lit as SurfLit, ParamNode,
+    PatNode, StmtNode, expr_at, list_at, list_len, none as ast_none, pat_at, LIT_BYTE_STRING,
+    LIT_WIDE_INT, PAT_RANGE, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH, EXPLICIT_PASS_BASE
 };
 use @vesper/check-data::names::{
     Names, CHECKED_INDEX, CHECKED_INDEX_MUT, HANDLER_HEAD, HANDLER_SELECTION, OR_PATTERN,
     PATTERN_REST, STRUCT_BASE
 };
-use @vesper/check-data::types::{EffNode, TyKind, TyMode, Types, Vars, substitute, vars_new};
+use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
     Bounds, Generic, SOURCE_OFFSET_BITS, Variant, World, bounds_new, constructor, set_by_symbol
@@ -23,6 +23,7 @@ use @vesper/place-ir-lower::ast::{
     Pm, Pt, MATCH_OR_LIMIT, MATCH_ROW_WORDS, call_arg_projected_word, hd_lit_tys, projected_path
 };
 use @vesper/place-ir-lower::lower::{wrapping_op};
+use @vesper/place-ir-lower::ops::{INTO_STREAM, STREAM_NEXT};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use self::collect::{
@@ -32,6 +33,7 @@ use self::float_math::{
     FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, UNARY_FLOAT_ARGUMENTS, math_arity, math_op
 };
 use self::rest_borrows::{borrowed_patterns};
+use self::memory_profile::{profile_heap, profile_heap_progress};
 use self::traits::{
     MonoPlan, ProjectionSite, Rename, TraitInfo, find_rename, inst_at, inst_vars,
     normalize_associated, projection_owner, split_last_colon, thunk_at
@@ -51,6 +53,7 @@ const REST_TYPE_DEPTH_LIMIT: u64 = 128;
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_TUPLE: u8 = 3;
+const SURFACE_UNARY: u8 = 10;
 
 pub fn contains_byte_strings(in ast: IrAst) -> bool {
     for i in 0..ast.exs.len() {
@@ -392,6 +395,32 @@ fn sym(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, sym_id: u32) -> u32 {
             translate_sym(in ast, sym_id, inout lc.names, inout cache, inout lc.tmp),
         Option::None => ast_none(),
     }
+}
+
+fn field_receiver(
+    inout lc: LowerCtx,
+    in ast: SurfAst,
+    mod_idx: u64,
+    field: ExprNode
+) -> (u32, u64) {
+    let receiver = expr_at(in ast, field.a);
+    if receiver.kind == SURFACE_UNARY {
+        let marker = sym(inout lc, in ast, mod_idx, receiver.a);
+        for pass in TyPass::In..=TyPass::Sink {
+            let written = EXPLICIT_PASS_BASE +% pass;
+            if lc.names.spells(marker, in receiver_marker(written).as_bytes()) {
+                return (receiver.b, widen_u64(written));
+            }
+        }
+    }
+    (
+        field.a,
+        if field.c == NONE32 {
+            0
+        } else {
+            widen_u64(field.c)
+        }
+    )
 }
 
 // Preserve range endpoints' explicit kinds before place IR emission.
@@ -1590,7 +1619,8 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         return idx;
     }
     if e.kind == 7 {
-        let base = lower_expr(inout lc, in ast, mod_idx, e.a);
+        let (place, pass) = field_receiver(inout lc, in ast, mod_idx, e);
+        let base = lower_expr(inout lc, in ast, mod_idx, place);
         let name = sym(inout lc, in ast, mod_idx, e.b);
         let fnm = if lc.names.spells(name, in CHECKED_INDEX.as_bytes()) {
             lc.names.intern(in "try_get".as_bytes())
@@ -1606,7 +1636,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             s1: s1,
             a: base,
             b: widen_u64(fnm),
-            c: if e.c == NONE32 { 0 } else { widen_u64(e.c) },
+            c: pass,
             n: 0,
             m: 0,
             x: 0
@@ -1649,7 +1679,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         lc.ir.exs.push(Ex { kind: X_TRY, s0: s0, s1: s1, a: inner, b: 0, c: 0, n: 0, m: 0, x: 0 });
         return idx;
     }
-    if e.kind == 10 {
+    if e.kind == SURFACE_UNARY {
         let op = sym(inout lc, in ast, mod_idx, e.a);
         let v = lower_expr(inout lc, in ast, mod_idx, e.b);
         let idx = lc.ir.exs.len();
@@ -2113,7 +2143,7 @@ fn last_colon_seg(inout names: Names, sym: u32) -> u32 {
 pub fn build_ir_ast(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule]
-) -> (IrAst, Names, Types, World) {
+) -> (IrAst, Names, Types, World) eff [Ffi[StdFs]] {
     build_ir_ast_for_entry(sink prog, in mods, in "")
 }
 
@@ -2121,11 +2151,12 @@ pub fn build_ir_ast_for_entry(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
     in entry_name: Str
-) -> (IrAst, Names, Types, World) {
+) -> (IrAst, Names, Types, World) eff [Ffi[StdFs]] {
     let (ir, names, types, world, _tr, _alias_error) = build_ir_ast_traits(
         sink prog,
         in mods,
-        in entry_name
+        in entry_name,
+        false
     );
     (ir, names, types, world)
 }
@@ -2181,12 +2212,15 @@ fn lower_argument_mode(inout lc: LowerCtx, in surf: SurfAst, mod_idx: u64, arg: 
     call_arg_projected_word(arg.pass, range)
 }
 
+const PROFILE_IR_FUNCTION_BATCH: u64 = 128;
+
 // `build_ir_ast_for_entry`, also returning the trait frontend's tables.
 pub fn build_ir_ast_traits(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
-    in entry_name: Str
-) -> (IrAst, Names, Types, World, TraitInfo, bool) {
+    in entry_name: Str,
+    profile: bool
+) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
     let CollectedProgram {
         names: prog_names,
         types: prog_types,
@@ -2252,6 +2286,28 @@ pub fn build_ir_ast_traits(
         inst_off: 0,
         plain_methods: plain
     };
+    let mut constant_names = ChunkSeq::new[u32]();
+    for i in 0..mods.len() {
+        match mods.try_get(i) {
+            Option::Some(module) => {
+                for j in 0..module.ast.constants.len() {
+                    let Option::Some(decl) = module.ast.constants.try_get(j) else {
+                        continue;
+                    };
+                    let Option::Some(adapter) = module
+                        .ast
+                        .fns
+                        .get(idx_from_raw[FnNode](decl.function)) else {
+                        continue;
+                    };
+                    let name = sym(inout lc, in module.ast, i, adapter.name);
+                    set_by_symbol(inout constant_names, name, 1);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    profile_heap(profile, in "lower_ir_effect_declarations");
     // Handler groups use the declared operation names while lowering bodies.
     for ei in 0..prog_eff_decls.len() {
         let ed = match prog_eff_decls.try_get(ei) {
@@ -2309,6 +2365,9 @@ pub fn build_ir_ast_traits(
     let mut ex_start = ChunkSeq::new[u64]();
     let mut ex_end = ChunkSeq::new[u64]();
     for fi in 0..prog_fns.len() {
+        if profile && fi % PROFILE_IR_FUNCTION_BATCH == 0 {
+            profile_heap_progress(in "lower_ir_function_bodies", fi);
+        }
         let f = match prog_fns.try_get(fi) {
             Option::Some(v) => v,
             Option::None => continue,
@@ -2408,6 +2467,7 @@ pub fn build_ir_ast_traits(
             key: f.name,
             name: f.name,
             has_body: has_b,
+            constant: u32_at(in constant_names, w(f.name)) != 0,
             body: body_id,
             param_start: pa,
             param_count: widen_u64(f.pn),
@@ -2423,6 +2483,7 @@ pub fn build_ir_ast_traits(
         });
         set_by_symbol(inout lc.ir.fn_by_key, f.name, n32(wrapping_add(fidx, 1)));
     }
+    profile_heap(profile, in "finish_ir_ast");
     if entry_name.len() > 0 {
         let entry_sym = lc.names.intern(in entry_name.as_bytes());
         let n_fns = lc.ir.fns.len();
@@ -2447,6 +2508,8 @@ pub fn build_ir_ast_traits(
                 }
             }
         }
+        let stream_next = lc.names.lookup(in STREAM_NEXT.as_bytes());
+        let into_stream = lc.names.lookup(in INTO_STREAM.as_bytes());
         let mut seen_sym = ChunkSeq::new[u32]();
         let mut reachable = ChunkSeq::new[u32]();
         for _i in 0..n_fns {
@@ -2518,6 +2581,13 @@ pub fn build_ir_ast_traits(
                     }
                 } else if ex.kind == X_FIELD {
                     seed_syms.push(n32(ex.b));
+                } else if ex.kind == X_FOR && lc.ir.ex(ex.b).kind != X_RANGE {
+                    if stream_next != NONE32 {
+                        seed_syms.push(stream_next);
+                    }
+                    if into_stream != NONE32 {
+                        seed_syms.push(into_stream);
+                    }
                 }
             }
         }

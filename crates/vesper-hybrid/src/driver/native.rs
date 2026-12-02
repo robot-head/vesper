@@ -68,17 +68,12 @@ impl Session {
                 // it holds (`run` in packages/vesper-driver-passes/src/lib.ves, #2024).
                 let world = &self.checked()?.world;
                 let entry = o.entry();
-                // The Vesper evaluator (#2053), unless it declines the program.
-                if let Some(answer) =
-                    crate::vesper_hybrid::driver_run(world, entry, o.fuel, o.optimize)
-                {
-                    println!("{}", answer?);
-                    return Ok(0);
-                }
-                let mut runtime = Runtime::new(world);
-                runtime.fuel = o.fuel;
-                runtime.optimize = o.optimize;
-                println!("{}", runtime.run(entry, vec![])?);
+                // The Vesper evaluator (#2053); the Rust `Runtime` fallback is
+                // gone (#4211).
+                println!(
+                    "{}",
+                    crate::vesper_hybrid::driver_run(world, entry, o.fuel, o.optimize)?
+                );
                 Ok(0)
             }
             Step::Jit => {
@@ -146,7 +141,17 @@ impl Session {
                 Ok(EMIT_IR_FALLBACK)
             }
             Step::EmitLean => {
-                self.text = lean::extract(&self.checked()?.world)?.into_bytes();
+                const EMIT_LEAN_LOWER_INPUT: u8 = 1;
+                const EMIT_LEAN_LOWER_RESULT: i64 = 1;
+                let checked = self.checked()?;
+                if arg.first().copied() == Some(EMIT_LEAN_LOWER_INPUT)
+                    && let Some(input) =
+                        crate::vesper_hybrid::driver_lean_lower_input(&checked.world)
+                {
+                    self.text = input;
+                    return Ok(EMIT_LEAN_LOWER_RESULT);
+                }
+                self.text = lean::extract(&checked.world)?.into_bytes();
                 Ok(0)
             }
             Step::EmitClif => self.native_request(arg, true),

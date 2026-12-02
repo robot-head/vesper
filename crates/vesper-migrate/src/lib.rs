@@ -220,11 +220,21 @@ pub enum Mode {
 
 impl Mode {
     pub fn keyword(self) -> Option<&'static str> {
-        match self {
-            Self::In => Some("in"),
-            Self::Inout => Some("inout"),
-            Self::Sink => Some("sink"),
-            Self::Value => None,
+        let mode = match self {
+            Self::Value => 0u8,
+            Self::In => 1,
+            Self::Inout => 2,
+            Self::Sink => 3,
+        };
+        #[cfg(feature = "vesper-port")]
+        let kw_id = crate::binding::migrate_mode_keyword_id(mode);
+        #[cfg(not(feature = "vesper-port"))]
+        let kw_id = mode;
+        match kw_id {
+            1 => Some("in"),
+            2 => Some("inout"),
+            3 => Some("sink"),
+            _ => None,
         }
     }
 }
@@ -285,26 +295,55 @@ pub enum SysParam {
 impl SysParam {
     /// Element, access and nullability of either slice form.
     pub fn slice_parts(&self) -> Option<(SysPointee, Access, bool)> {
-        match self {
-            Self::Slice { element, access } => Some((SysPointee::Scalar(*element), *access, false)),
-            Self::ElementSlice {
-                element,
-                access,
-                nullable,
-            } => Some((element.clone(), *access, *nullable)),
+        let param_kind = match self {
+            Self::Value(_) => 0u8,
+            Self::Slice { .. } => 1,
+            Self::Pointer { .. } => 2,
+            Self::ElementSlice { .. } => 3,
+        };
+        #[cfg(feature = "vesper-port")]
+        let slice_kind = crate::binding::migrate_sys_param_slice_kind(param_kind);
+        #[cfg(not(feature = "vesper-port"))]
+        let slice_kind = match param_kind {
+            1 => 1u8,
+            3 => 2,
+            _ => 0,
+        };
+        match (slice_kind, self) {
+            (1, Self::Slice { element, access }) => {
+                Some((SysPointee::Scalar(*element), *access, false))
+            }
+            (
+                2,
+                Self::ElementSlice {
+                    element,
+                    access,
+                    nullable,
+                },
+            ) => Some((element.clone(), *access, *nullable)),
             _ => None,
         }
     }
     /// A slice in the canonical variant: the non-null integer form stays
     /// [`SysParam::Slice`].
     pub fn slice(element: SysPointee, access: Access, nullable: bool) -> Self {
-        match (element, nullable) {
-            (SysPointee::Scalar(element), false) => Self::Slice { element, access },
-            (element, nullable) => Self::ElementSlice {
+        let is_scalar = matches!(element, SysPointee::Scalar(_));
+        #[cfg(feature = "vesper-port")]
+        let use_scalar_slice =
+            crate::binding::migrate_sys_param_use_scalar_slice(is_scalar, nullable);
+        #[cfg(not(feature = "vesper-port"))]
+        let use_scalar_slice = is_scalar && !nullable;
+        if use_scalar_slice {
+            let SysPointee::Scalar(element) = element else {
+                unreachable!("use_scalar_slice requires SysPointee::Scalar");
+            };
+            Self::Slice { element, access }
+        } else {
+            Self::ElementSlice {
                 element,
                 access,
                 nullable,
-            },
+            }
         }
     }
 }
@@ -408,6 +447,32 @@ impl Migration {
 
 /// Reject inputs nested deeper than `limit` before handing them to a
 /// recursive-descent parser, so hostile input cannot overflow the stack.
+#[cfg(feature = "vesper-port")]
+pub(crate) fn exceeds_budget(count: u64, limit: u64) -> bool {
+    crate::binding::migrate_exceeds_budget(count, limit)
+}
+
+#[cfg(not(feature = "vesper-port"))]
+pub(crate) fn exceeds_budget(count: u64, limit: u64) -> bool {
+    count > limit
+}
+
+#[cfg(feature = "vesper-port")]
+pub(crate) fn check_nesting(source: &str, limit: usize) -> Result<(), MigrateError> {
+    let packed = crate::binding::migrate_check_nesting(source.as_bytes(), limit as u64);
+    if packed == 0 {
+        Ok(())
+    } else {
+        let line = (packed & 0xFFFF_FFFF) as usize;
+        Err(MigrateError::new(
+            ErrorKind::Limit,
+            Some(line),
+            format!("nesting depth exceeds {limit}"),
+        ))
+    }
+}
+
+#[cfg(not(feature = "vesper-port"))]
 pub(crate) fn check_nesting(source: &str, limit: usize) -> Result<(), MigrateError> {
     let bytes = source.as_bytes();
     let mut depth = 0usize;

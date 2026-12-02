@@ -39,7 +39,8 @@
 
 use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
 use @vesper/cranelift::{
-    Block, FuncId, Ty, Value, Var, append_block_param, call_args, cc_eq, cc_ne, cc_sge, cc_sgt,
+    Block, FuncId, Ty, Value, Var, append_block_param, call_args, call_result, cc_eq, cc_ne,
+    cc_sge, cc_sgt,
     cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block, declare_var,
     def_var, import_function, ins_band, ins_band_imm, ins_binary, ins_bitcast, ins_bnot, ins_bor,
     ins_brif, ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz, ins_f32const,
@@ -63,20 +64,24 @@ use @vesper/cranelift::{
     linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
+use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
 use @vesper/codegen-seq-emit::bytes::{
     byte_scans_vectorized, compare_bytes, find_bytes, find_not_in_bytes, lowercase_copy,
-    seq_fill_elems, seq_move_overlapping
+    seq_fill_elems, seq_move_overlapping, sum_be16
 };
 use @vesper/codegen-seq-emit::common::{
     ElemDesc, NO_VALUE_WORD, alloc, copy_bytes, runtime_call, seq_move, seq_set_len_if, seq_set_word,
     zero
 };
 use @vesper/codegen-seq-emit::drops::{emit_drop_tree_words};
-use super::wide::{emit_wide_binary, emit_wide_surface, emit_wide_unary, integer_range_cast};
+use super::wide::{
+    emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded,
+    emit_wide_unary, integer_range_cast, wide_shift_by
+};
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
     kind_unsigned, narrow_type, operand, planned, temp
@@ -121,6 +126,11 @@ const SLOT_BY_VALUE: u64 = 1099511627776;
 const PREHEADER_VIEW: u64 = 4611686018427387904;
 // `codegen_swap::body::PREHEADER_SLICE` (1 << 61): that local is a slice.
 const PREHEADER_SLICE: u64 = 2305843009213693952;
+// With `PREHEADER_VIEW` (1 << 60): the row's low bits are the root's name
+// symbol, not its index; the plan's local of that name is the root
+// (`LOCAL_NAME_SHIFT`). Stage 2 names its roots, as its views are made of
+// the program's graph and the plan lists the rewritten one's locals.
+const PREHEADER_NAMED: u64 = 1152921504606846976;
 // The words of a `pre_views` row, in order: the local's index, whether it
 // is a slice, its preheader block, its read count, its field count, then
 // the reads and the fields' offsets.
@@ -200,6 +210,17 @@ const ARG_COPY: u64 = 3;
 const FAIL_CALL: u64 = 4294967296;
 // The planner's `NEVER_CALL`: a flag above an instruction's kind word.
 const NEVER_CALL: u64 = 1099511627776;
+// The planner's `NO_READ`: an instruction that reads no register. A sequence
+// read repeated at a vtable call takes its base from the repeated place read
+// and its index from the walk's temporary; the call's operands were read
+// before them.
+const NO_READ: u64 = 2199023255552;
+// The planner's `REFRESH_ONLY`: a record that reads its operands and does
+// nothing else (the walk's operand refresh ahead of a repeated read).
+const REFRESH_ONLY: u64 = 8796093022208;
+// The planner's `REPLAYED`: an instruction planned again at a vtable call
+// builds its value for the call only; its register keeps the first value.
+const REPLAYED: u64 = 4398046511104;
 const STATUS_CALL: u64 = 8589934592;
 // `codegen_swap::body::WORDS_CALL` (#2581): the callee returns its small
 // enum result as words in registers.
@@ -211,6 +232,7 @@ const INST_WORDS_CALL: u64 = 56;
 const INST_SEQ: u64 = 80;
 // An arm's `Bind` of a fused `try_get` (`seq_fused_bind`).
 const INST_BIND_FUSED: u64 = 81;
+const INST_BIND_VIEW: u64 = 137;
 // A constant table read and an array element (#2789, tables.ves): a table
 // every use only reads is its read-only data itself; a bounds check that
 // does not raise traps with `index_check`'s code.
@@ -259,6 +281,8 @@ const AW_STORE: u64 = 0;
 const TABLE_READ_ONLY: u64 = 1;
 const INDEX_RAISES: u64 = 1;
 const INDEX_UNCHECKED: u64 = 2;
+const INDEX_NARROW_TRAPS: u64 = 3;
+const INDEX_NARROW_RAISES: u64 = 4;
 const INDEX_TRAP: u32 = 2;
 const SEQ_WORD: u64 = 1;
 const SEQ_SAME: u64 = 2;
@@ -330,6 +354,9 @@ const SEQ_STR_SUB_STR: u64 = 65;
 const SEQ_SWAP: u64 = 66;
 const SWAP_OPERANDS: u64 = 2;
 const SWAP_LOCAL: u64 = 0;
+// A narrow element view's local (`SWAP_VIEW`): the local, then its stride.
+const SWAP_VIEW: u64 = 2;
+const NARROW_WORDS: u64 = 3;
 const NO_SWAP_LOCAL: u64 = 18446744073709551615;
 // `extend_ascii_lowercase` of a byte `ChunkSeq` (#4621).
 const SEQ_EXTEND_LOWER: u64 = 67;
@@ -338,6 +365,15 @@ const SEQ_POP_MEMORY: u64 = 68;
 
 // `String::clear`: the length word set to zero.
 const SEQ_STR_CLEAR: u64 = 69;
+// `replace` of a `ChunkSeq` place: the plan's place tag and local or root.
+const SEQ_REPLACE: u64 = 70;
+// `sum_be16` of a byte slice or sequence: the view's bytes summed as
+// big-endian 16-bit words (`sum_be16`).
+const SEQ_SUM_BE16: u64 = 71;
+// `fill(lo, hi, v)` of a slice or sequence of plain elements: `seq_fill_elems`
+// over `lo..hi`; the value is the fourth operand.
+const SEQ_FILL_RANGE: u64 = 72;
+const FILL_RANGE_VALUE: u64 = 3;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
 const SEQ_STR_PUSH_STR: u64 = 53;
 // A `String`'s `push_char` (#3407): `str_push_char`'s UTF-8 bytes appended,
@@ -437,6 +473,7 @@ const VIEW_BYTES: u32 = 24;
 const STRIDE_BYTE: u64 = 1;
 const STRIDE_HALF: u64 = 2;
 const STRIDE_QUARTER: u64 = 4;
+const STRIDE_WORD: u64 = 8;
 // A struct or tuple destructured (#2654): the pattern's nodes follow.
 const INST_BIND_FIELDS: u64 = 72;
 const CALLEE_ID_MASK: u64 = 4294967295;
@@ -470,6 +507,9 @@ const HANDLER_HOME: u64 = 131072;
 const DROP_SLOT: u64 = 262144;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 const FIELDS_SLOT: u64 = 524288;
+// Where a local's kind word carries its name's symbol
+// (`codegen_scalar::body::LOCAL_NAME_SHIFT`).
+const LOCAL_NAME_SHIFT: u64 = 32;
 // The storage size of an owned aggregate parameter's slot: none.
 const OWNED_SLOT_SIZE: u64 = 0;
 // A struct slot's words in `Body::field_slots`: the local, its storage's
@@ -479,6 +519,14 @@ const FIELD_SLOT_TREE: u64 = 2;
 const FIELD_SLOT_TREE_LEN: u64 = 3;
 const FIELD_SLOT_STORAGE: u64 = 4;
 const FIELD_SLOT_WORDS: u64 = 5;
+// A string drop slot's tree is the one `NODE_STR` word (the planner's
+// `STRING_SLOT_TREE_WORDS`); its storage is a 24-byte header, three words
+// zeroed as `DROP_SLOTS_STR` does.
+const NODE_STR: u64 = 2;
+// A sequence drop slot's tree starts with `NODE_SEQ`.
+const NODE_SEQ: u64 = 1;
+const STRING_SLOT_TREE_WORDS: u64 = 1;
+const STRING_HEADER_WORDS: u64 = 3;
 // A read of a drop slot moved out (`seq_drop_moved`).
 const INST_READ_MOVED: u64 = 82;
 const INST_DROP_TEMP: u64 = 83;
@@ -489,6 +537,10 @@ const SEQ_FREE: Str = "vesper_seq_free";
 const DISPATCH_TRAP: u32 = 4;
 // No slot.
 const NONE64: u64 = 18446744073709551615;
+
+// The size word of an `inout` call whose small enum result is kept in
+// registers (`scalar_call_words`): the planner's result words follow.
+const KEPT_RESULT: u64 = 18446744073709551614;
 const INST_ICONST: u64 = 16;
 const INST_F64CONST: u64 = 17;
 const INST_ISA_SUPPORTED: u64 = 18;
@@ -506,6 +558,20 @@ const INST_DYN_BOX_NEW: u64 = 134;
 // `INST_PROJECT` of a struct or enum field: its words copied into zeroed
 // storage.
 const INST_PROJECT_COPY: u64 = 135;
+// `Codegen::atomic_call` of an `Atomic[T]` operation: the operation, the
+// cell's bit width and signedness, a `compare_exchange`'s `Result` size,
+// tags and payload offset, then the read kinds of the receiver and values.
+const INST_ATOMIC: u64 = 136;
+// An atomic cell's element widths.
+const ATOMIC_BITS_8: u64 = 8;
+const ATOMIC_BITS_16: u64 = 16;
+const ATOMIC_BITS_32: u64 = 32;
+// The offset of the element in a cell's sequence header `{len, cap, data}`
+// and of the header in the receiver (`atomic_call`'s two loads).
+const ATOMIC_HEADER_DATA: i32 = 16;
+// A call's order arguments after its values, for each operation shape.
+const ATOMIC_ORDERS: u64 = 1;
+const ATOMIC_CAS_ORDERS: u64 = 2;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
 // `INST_WRITE_FIELD`'s `drop_old` word: free the field's old sequence handle.
@@ -639,6 +705,8 @@ const MATCH_FIELDS: u64 = 16;
 // with no test (`seq_fused_exhaustive`).
 const MATCH_FUSED: u64 = 6;
 const MATCH_JUMP: u64 = 7;
+// The planner's `MATCH_STR`: a text literal's words follow the target.
+const MATCH_STR: u64 = 8;
 const FUSED_SOME: u64 = 0;
 const FUSED_NONE: u64 = 1;
 
@@ -687,6 +755,11 @@ pub const WBIN_WRAP_SSHR: u64 = 26;
 pub const WBIN_SAT_ADD: u64 = 27;
 pub const WBIN_SAT_SUB: u64 = 28;
 pub const WBIN_SAT_MUL: u64 = 29;
+// A `<<` or `>>` of a wide integer by a literal amount below its width: the
+// amount follows the instruction (`Codegen::wide_shift_const`).
+pub const WBIN_SHL_BY: u64 = 30;
+pub const WBIN_USHR_BY: u64 = 31;
+pub const WBIN_SSHR_BY: u64 = 32;
 // The 32-bit digits of `wide_div_words` (`Codegen::wide_div_words`): a
 // digit's bits, its base and mask, and the 64-bit word's top bit index.
 pub const DIGIT_BITS: i64 = 32;
@@ -704,12 +777,19 @@ const FUSED_SPLIT_LOCAL: u64 = 18446744073709551614;
 const NO_CALLEE: u64 = 18446744073709551615;
 const TERM_RETURN: u64 = 0;
 const TERM_JUMP: u64 = 1;
+// A jump argument's words in `TERM_JUMP`: its value, its default lane, and the
+// product default's size.
+const JUMP_ARG_WORDS: u64 = 3;
 const TERM_BRANCH: u64 = 2;
 const TERM_MATCH: u64 = 3;
 const TERM_UNREACHABLE: u64 = 4;
 const TERM_RETURN_SRET: u64 = 32;
 // `return` of a small enum's words in registers (#2581).
 const TERM_RETURN_WORDS: u64 = 33;
+// The planner's `TERM_RETURN_MEMORY`.
+const TERM_RETURN_MEMORY: u64 = 34;
+// A `Never` returned from a struct result: zeroed storage, copied or read.
+const TERM_RETURN_NEVER: u64 = 35;
 // `codegen_swap::body::NO_VALUE`: no result pointer.
 const NO_VALUE: u64 = 18446744073709551615;
 // `codegen_swap::body::RESULT_WORDS_SHIFT` (#2581): a register result's
@@ -776,6 +856,9 @@ const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
 // An integer local lent `inout` through a C pointer (#2909): its address,
 // a word of scratch copied back after the call, the local restored.
 const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
+// A word field of a split local: its leaf's variable, coerced to the field's
+// kind.
+const FOREIGN_SOURCE_SPLIT: u64 = 12;
 const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
@@ -879,6 +962,11 @@ impl Words {
             Option::None => 0,
         }
     }
+}
+
+// `INST_WIDE_BINARY`'s `/` and `%`: they carry a divisor raise descriptor.
+fn wide_division(wb: u64) -> bool {
+    wb == WBIN_UDIV || wb == WBIN_SDIV || wb == WBIN_UREM || wb == WBIN_SREM
 }
 
 fn at32(in s: ChunkSeq[u32], i: u64) -> u32 {
@@ -994,6 +1082,19 @@ fn body_operand(
 ) -> Value eff [Ffi[Cranelift]] {
     let v = use_var(inout b, var);
     body_coerce(inout b, v, kind, optimize)
+}
+
+// The Cranelift type of an atomic cell `bits` wide.
+fn atomic_cell_ty(bits: u64) -> Ty {
+    if bits == ATOMIC_BITS_8 {
+        ty_i8()
+    } else if bits == ATOMIC_BITS_16 {
+        ty_i16()
+    } else if bits == ATOMIC_BITS_32 {
+        ty_i32()
+    } else {
+        ty_i64()
+    }
 }
 
 fn word_kind_bits(kind: u64) -> u64 {
@@ -1362,6 +1463,9 @@ pub struct Body {
     fn_addresses: ChunkSeq[u32],
     kinds: ChunkSeq[u64],
     addresses: ChunkSeq[u32],
+    // The narrow element views bound so far: `NARROW_WORDS` words each, the
+    // local, its address variable and the element's stride (`narrow_homes`).
+    narrow: ChunkSeq[u64],
     // value index -> its register variable, its block parameter (if
     // any), and the Cranelift value the walk last read it as
     registers: ChunkSeq[u32],
@@ -1406,6 +1510,10 @@ pub struct Body {
     // The struct drop slots (#2909): (local, size, tree start, tree
     // length, storage) each, the trees' words in `field_trees`.
     field_slots: ChunkSeq[u64],
+    // The argument temporaries a `REFRESH_ONLY` record made ahead of a
+    // repeated read, for the call that follows (its arguments after the
+    // receiver).
+    early_temps: ChunkSeq[u32],
     field_trees: ChunkSeq[u64],
     // The sequence runtime's argument words, empty when the request gave
     // none (`emit_body_words`).
@@ -1459,6 +1567,9 @@ pub struct Body {
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
     discard: u32,
+    // Emitted 128-bit divisions (`(lhs, rhs, signed, start_block, join)` each)
+    // for host-side `fuse_wide_divisions`.
+    wide_divs: ChunkSeq[u64],
 }
 
 impl Body {
@@ -1507,18 +1618,50 @@ impl Body {
         NO_LOCAL
     }
 
+    // Whether the struct slot at `at` is a sequence's: a tree headed by
+    // `NODE_SEQ`, over the handle itself with no storage of its own.
+    fn field_slot_is_seq(in self, at: u64) -> bool {
+        let start = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE));
+        at64(in self.field_trees, start) == NODE_SEQ
+    }
+
+    // Whether the struct slot at `at` is a string's: a tree of the one
+    // `NODE_STR` word.
+    fn field_slot_is_string(in self, at: u64) -> bool {
+        let start = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE));
+        at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE_LEN)) == STRING_SLOT_TREE_WORDS
+            && at64(in self.field_trees, start) == NODE_STR
+    }
+
     // `seq_drop_free` of sequence slot `local`: unless it is empty (0),
     // `emit_drop_glue` of its handle, which tests it again and calls
     // `vesper_seq_free`.
     fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) eff [Ffi[Cranelift]] {
         self.ensure_runtime(inout b, inout m);
-        let value = self.slot_value(inout b, local);
         let at = self.field_slot(local);
+        // A string slot frees its own storage and never reads the slot's
+        // variable: an unused `use_var` shifts value numbers.
+        let string_slot = at != NO_LOCAL && self.field_slot_is_string(at);
+        let mut value = if string_slot {
+            Value { id: 0 }
+        } else {
+            self.slot_value(inout b, local)
+        };
         if at != NO_LOCAL {
             // `DROP_FREE_GUARD` of a struct slot: its drop tree unless it
             // is empty (0).
             let start = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE));
             let len = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_TREE_LEN));
+            // A string slot frees its own storage, which is always there
+            // (`seq_drop_free`'s `SeqDrop::Str`).
+            if string_slot {
+                value = Value {
+                    id: wrapping_u32(at64(
+                        in self.field_slots,
+                        wrapping_add(at, FIELD_SLOT_STORAGE)
+                    ))
+                };
+            }
             let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
             let free = create_block(inout b);
             let done = create_block(inout b);
@@ -2142,6 +2285,15 @@ impl Body {
     }
 
     fn use_local(inout self, inout b: Builder, l: u64) -> Value eff [Ffi[Cranelift]] {
+        // A narrow element view reads its element at its width
+        // (`use_var` of a `narrow_homes` variable).
+        for k in 0..self.narrow.len() / NARROW_WORDS {
+            let at = wrapping_mul(k, NARROW_WORDS);
+            if at64(in self.narrow, at) == l {
+                let home = use_var(inout b, Var { id: wrapping_u32(at64(in self.narrow, wrapping_add(at, 1))) });
+                return load_elem(inout b, home, at64(in self.narrow, wrapping_add(at, 2)), LANE_I64);
+            }
+        }
         let raw = use_var(inout b, var_at(in self.locals, l));
         let address = at32(in self.addresses, l);
         if address == invalid() {
@@ -2372,6 +2524,11 @@ impl Body {
                     ins_store(inout b, PLAIN, word, copy, 0);
                     ins_load(inout b, ty_i64(), PLAIN, copy, 0)
                 }
+            } else if source == FOREIGN_SOURCE_SPLIT {
+                let leaf = self.leaf(w.next());
+                let read = w.next();
+                let raw = use_var(inout b, leaf);
+                body_coerce(inout b, raw, read, self.optimize)
             } else if source == FOREIGN_SOURCE_SCALAR_INOUT {
                 // `expr` of the local, then its address
                 // (`Codegen::address`: its own, or a scratch word holding
@@ -3298,9 +3455,15 @@ impl Body {
         stride: u64,
         mode: u64
     ) -> Value eff [Ffi[Cranelift]] {
+        let narrow = mode == INDEX_NARROW_TRAPS || mode == INDEX_NARROW_RAISES;
+        if narrow && !self.optimize {
+            // The unoptimized walk masks a narrow index, which `index_below`
+            // reads by its mask: not followed.
+            return Value { id: invalid() };
+        }
         if mode == INDEX_UNCHECKED {
             // No check: `index_below` reads the index as in bounds.
-        } else if mode == INDEX_RAISES {
+        } else if mode == INDEX_RAISES || mode == INDEX_NARROW_RAISES {
             let valid = ins_icmp_imm(inout b, cc_ult(), index, wrapping_i64(len));
             let raise = w.next();
             let size = w.next();
@@ -3330,6 +3493,16 @@ impl Body {
         inout m: Module,
         inout w: Words
     ) -> Value eff [Ffi[Cranelift]] {
+        let (ptr, _) = self.literal_len(inout b, inout m, inout w);
+        ptr
+    }
+
+    fn literal_len(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words
+    ) -> (Value, u64) eff [Ffi[Cranelift]] {
         let n = w.next();
         let len = ins_iconst(inout b, ty_i64(), wrapping_i64(n));
         let zero = ins_iconst(inout b, ty_i64(), 0);
@@ -3347,7 +3520,7 @@ impl Body {
             }
             let id = intern_readonly_data(inout m, in bytes.as_slice(), STRING_ALIGNMENT);
             if id.id == invalid() {
-                return Value { id: invalid() };
+                return (Value { id: invalid() }, 0);
             }
             let gv = import_data(inout b, in m, id);
             ins_symbol_value(inout b, module_pointer_type(in m), gv)
@@ -3367,7 +3540,7 @@ impl Body {
         ins_store(inout b, PLAIN, len, ptr, STR_LEN);
         ins_store(inout b, PLAIN, zero, ptr, STR_CAP);
         ins_store(inout b, PLAIN, data, ptr, STR_DATA);
-        ptr
+        (ptr, n)
     }
 
     // `Codegen::seq_op` of a string or slice operation (#2653) on
@@ -3446,6 +3619,9 @@ impl Body {
         }
         if form == SEQ_SWAP {
             return self.seq_swap(inout b, in m, inout w);
+        }
+        if form == SEQ_REPLACE {
+            return self.seq_replace(inout b, in m, inout w, y);
         }
         if form == SEQ_STR_SUB_STR {
             self.ensure_runtime(inout b, inout m);
@@ -3531,16 +3707,21 @@ impl Body {
         }
         if form == SEQ_AS_BYTES || form == SEQ_BYTE_LITERAL {
             // A byte literal uses a zero-capacity header over read-only
-            // data. Both forms return the view `{handle, 0, len}`.
-            let handle = if form == SEQ_BYTE_LITERAL {
-                self.literal(inout b, inout m, inout w)
+            // data. Both forms return the view `{handle, 0, len}`, with a
+            // byte literal keeping its known constant length (`byte_string_literal`).
+            let (handle, literal_n) = if form == SEQ_BYTE_LITERAL {
+                self.literal_len(inout b, inout m, inout w)
             } else {
-                x
+                (x, 0)
             };
             if is_invalid(handle) {
                 return handle;
             }
-            let len = ins_load(inout b, ty_i64(), PLAIN, handle, STR_LEN);
+            let len = if form == SEQ_BYTE_LITERAL {
+                ins_iconst(inout b, ty_i64(), wrapping_i64(literal_n))
+            } else {
+                ins_load(inout b, ty_i64(), PLAIN, handle, STR_LEN)
+            };
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let slot = create_stack_slot(inout b, VIEW_BYTES, SLOT_ALIGN_SHIFT);
             let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
@@ -3575,7 +3756,7 @@ impl Body {
             return self.seq_wide(inout b, inout m, inout w, x, y, dest, hoisted);
         }
         if form == SEQ_WIDE_WRITE {
-            return self.seq_wide_write(inout b, inout m, inout w, x, y, z);
+            return self.seq_wide_write(inout b, inout m, inout w, x, y, z, hoisted);
         }
         if form == SEQ_CLEAR {
             let zero = ins_iconst(inout b, ty_i64(), 0);
@@ -3611,6 +3792,76 @@ impl Body {
                 invariant
             );
             return ins_iconst(inout b, ty_i64(), 0);
+        }
+        if form == SEQ_FILL_RANGE {
+            let chunk = w.next() != 0;
+            let stride = w.next();
+            let flags = w.next();
+            let ty = w.next();
+            let total = w.next() != 0;
+            let (handle, start, len) = if chunk {
+                self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
+            };
+            let value = self.value(at64(in ops, FILL_RANGE_VALUE));
+            let desc = ElemDesc { flags: flags, size_or_ty: ty, stride: wrapping_i64(stride) };
+            let invariant = self.is_invariant(handle);
+            if total {
+                // `try_fill`: the stores behind `lo <= hi <= len`, the test
+                // as the result.
+                let ordered = ins_icmp(inout b, cc_ule(), y, z);
+                let inside = ins_icmp(inout b, cc_ule(), z, len);
+                let valid = ins_band(inout b, ordered, inside);
+                let yes = create_block(inout b);
+                let done = create_block(inout b);
+                ins_brif0(inout b, valid, yes, done);
+                switch_to_block(inout b, yes);
+                let from = ins_iadd(inout b, start, y);
+                let count = ins_isub(inout b, z, y);
+                seq_fill_elems(
+                    inout b,
+                    in m,
+                    handle,
+                    from,
+                    count,
+                    value,
+                    desc,
+                    self.optimize,
+                    NO_VALUE_WORD,
+                    invariant
+                );
+                let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                ins_jump(inout b, done, in none.as_slice());
+                switch_to_block(inout b, done);
+                return ins_uextend(inout b, ty_i64(), valid);
+            }
+            let from = ins_iadd(inout b, start, y);
+            let count = ins_isub(inout b, z, y);
+            seq_fill_elems(
+                inout b,
+                in m,
+                handle,
+                from,
+                count,
+                value,
+                desc,
+                self.optimize,
+                NO_VALUE_WORD,
+                invariant
+            );
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
+        if form == SEQ_SUM_BE16 {
+            let chunk = w.next() != 0;
+            let (handle, start, len) = if chunk {
+                self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
+            };
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let p = self.seq_elem_addr(inout b, handle, start, zero, STRIDE_BYTE);
+            return sum_be16(inout b, in m, zero, p, len, self.optimize);
         }
         if form == SEQ_TRUNCATE {
             let len = self.seq_word(inout b, x, HEADER_LEN);
@@ -3721,7 +3972,7 @@ impl Body {
             };
             if hoisted {
                 let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
-                return load_elem(inout b, addr, stride, lane);
+                return self.load_seq_elem(inout b, in m, addr, stride, lane);
             }
             let index = w.next();
             let size = w.next();
@@ -3731,7 +3982,7 @@ impl Body {
                 return Value { id: invalid() };
             }
             let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
-            return load_elem(inout b, addr, stride, lane);
+            return self.load_seq_elem(inout b, in m, addr, stride, lane);
         }
         if form == SEQ_TRY_BYTE_AT {
             // `str_op`'s `try_byte_at` (#2654): the bound check, then
@@ -3877,7 +4128,8 @@ impl Body {
         inout w: Words,
         x: Value,
         y: Value,
-        value: Value
+        value: Value,
+        hoisted: bool
     ) -> Value eff [Ffi[Cranelift]] {
         let chunk = w.next() != 0;
         let bytes = w.next();
@@ -3888,6 +4140,13 @@ impl Body {
         } else {
             self.seq_view(inout b, x)
         };
+        if hoisted {
+            // A write `bounds_hoist` proved in bounds: stored with no check,
+            // its result the constant 1 (`byte_seq_op`'s unchecked write).
+            let addr = self.seq_elem_addr(inout b, handle, start, y, STRIDE_BYTE);
+            wide_store(inout b, addr, value, bytes, big);
+            return ins_iconst(inout b, ty_i64(), 1);
+        }
         let width = ins_iconst(inout b, ty_i64(), wrapping_i64(bytes));
         let below = ins_icmp(inout b, cc_ule(), y, len);
         let room = ins_isub(inout b, len, y);
@@ -4268,6 +4527,83 @@ impl Body {
             }
         }
         zero
+    }
+
+    // `replace(inout place, value)` of a `ChunkSeq` handle: the place's old
+    // handle loaded, `value` stored in its place and the old one returned, a
+    // local kept in a register restored from its place afterwards (the
+    // walk's `seq_place_primitive`). Invalid for a local with no home.
+    fn seq_replace(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        inout w: Words,
+        value: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let tag = w.next();
+        let l = w.next();
+        if tag == SWAP_VIEW {
+            return self.narrow_replace(inout b, in m, l, w.next(), value);
+        }
+        let mut local = NO_SWAP_LOCAL;
+        let pa = if tag == SWAP_LOCAL {
+            let address = at32(in self.addresses, l);
+            if address == invalid() {
+                return Value { id: invalid() };
+            }
+            local = l;
+            use_var(inout b, Var { id: address })
+        } else {
+            self.place(inout b, inout w, l)
+        };
+        let old = ins_load(inout b, ty_i64(), PLAIN, pa, 0);
+        ins_store(inout b, PLAIN, value, pa, 0);
+        if local != NO_SWAP_LOCAL {
+            let stored = ins_load(inout b, ty_i64(), PLAIN, pa, 0);
+            self.def_local(inout b, local, stored);
+        }
+        old
+    }
+
+    // `replace(inout slot, value)` of a narrow element view's local
+    // (`seq_place_primitive`): the element read at its width into a scratch
+    // word (`address`), the old value loaded and the new one stored there,
+    // the local redefined from it and stored to the element, then the
+    // scratch written back (`seq_element_writeback`).
+    fn narrow_replace(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        l: u64,
+        stride: u64,
+        value: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let mut address = invalid();
+        for k in 0..self.narrow.len() / NARROW_WORDS {
+            if at64(in self.narrow, wrapping_mul(k, NARROW_WORDS)) == l {
+                address = wrapping_u32(at64(in self.narrow, wrapping_add(wrapping_mul(k, NARROW_WORDS), 1)));
+            }
+        }
+        if address == invalid() {
+            return Value { id: invalid() };
+        }
+        let pointer = use_var(inout b, Var { id: address });
+        let kind = at64(in self.kinds, l);
+        let value = body_coerce(inout b, value, kind, self.optimize);
+        let current = load_elem(inout b, pointer, stride, LANE_I64);
+        let scratch = self.uninit_storage(inout b, in m, widen_u64(WORD_BYTES));
+        ins_store(inout b, PLAIN, current, scratch, 0);
+        let old = ins_load(inout b, ty_i64(), PLAIN, scratch, 0);
+        let narrowed = body_coerce(inout b, value, kind, self.optimize);
+        ins_store(inout b, PLAIN, narrowed, scratch, 0);
+        let stored = ins_load(inout b, ty_i64(), PLAIN, scratch, 0);
+        def_var(inout b, var_at(in self.locals, l), stored);
+        let home = use_var(inout b, Var { id: address });
+        self.store_elem(inout b, home, stored, stride, kind);
+        let back = ins_load(inout b, ty_i64(), PLAIN, scratch, 0);
+        let home2 = use_var(inout b, Var { id: address });
+        self.store_elem(inout b, home2, back, stride, kind);
+        old
     }
 
     // `extend_ascii_lowercase` of a byte `ChunkSeq` (#4621): `seq_reserve`
@@ -4808,6 +5144,24 @@ impl Body {
         (x, start, len)
     }
 
+    // `seq_load_elem`: a scalar element loaded at `addr`, a struct or enum
+    // one copied to fresh storage (`storage`, written whole).
+    fn load_seq_elem(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        addr: Value,
+        stride: u64,
+        lane: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        if lane != LANE_PRODUCT {
+            return load_elem(inout b, addr, stride, lane);
+        }
+        let copy = self.storage(inout b, in m, stride);
+        self.copy_words(inout b, addr, copy, stride);
+        copy
+    }
+
     // `seq_elem_addr` of element `i` from `start`: from an invariant
     // handle, `data + start * stride` first, which Cranelift computes
     // once.
@@ -4934,6 +5288,8 @@ impl Body {
     ) -> bool eff [Ffi[Cranelift]] {
         let kind_word = w.next();
         let never_call = (kind_word & NEVER_CALL) != 0;
+        let replayed = (kind_word & REPLAYED) != 0;
+        let refresh_only = (kind_word & REFRESH_ONLY) != 0;
         let kind = kind_word & wrapping_sub(NEVER_CALL, 1);
         let dest = w.next();
         let post = w.next();
@@ -4947,10 +5303,18 @@ impl Body {
         if kind == INST_DROP_TEMP {
             self.ensure_runtime(inout b, inout m);
             let value = self.value(dest);
-            seq_free(inout b, inout m, value);
+            if ops.len() == 0 {
+                seq_free(inout b, inout m, value);
+            } else {
+                // The operands are the sequence's drop tree: it owns elements.
+                let mut pos: u64 = 0;
+                emit_drop_tree_words(in ops.as_slice(), inout pos, inout b, inout m, value);
+            }
             return true;
         }
-        self.read_operands(inout b, in ops);
+        if (kind_word & NO_READ) == 0 {
+            self.read_operands(inout b, in ops);
+        }
         // A read of a slice parameter read at entry is its receiver.
         for k in 0..ops.len() {
             let i = at64(in ops, k);
@@ -4958,6 +5322,15 @@ impl Body {
             if !is_invalid(receiver) {
                 let ok = self.values.try_set(i, receiver.id);
             }
+        }
+        if refresh_only {
+            // The walk names each argument (`ir_temp`) before the repeated
+            // read; the receiver's is made by the call, after it.
+            self.early_temps = ChunkSeq::new[u32]();
+            for k in 1..n {
+                self.early_temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+            }
+            return true;
         }
         // `set_location`, after the operands' reads; the arm's own
         // `expr_located` sets and restores the same location.
@@ -5021,11 +5394,15 @@ impl Body {
             }
             // A struct slot's value is copied into the slot's own storage,
             // which the binding then names (`DROP_REBIND_COPY`).
-            let at = if local != NO_LOCAL {
+            let mut at = if local != NO_LOCAL {
                 self.field_slot(local)
             } else {
                 NO_LOCAL
             };
+            // A sequence slot is its handle, with no storage to copy into.
+            if at != NO_LOCAL && self.field_slot_is_seq(at) {
+                at = NO_LOCAL;
+            }
             if at != NO_LOCAL {
                 let size = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_SIZE));
                 let storage = Value {
@@ -5071,6 +5448,39 @@ impl Body {
                 }
             }
             ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_BIND_VIEW {
+            // `seq_bind_view` of an eight-byte element (`bind_alias`): the
+            // element loaded into `x`, whose home is then the element's
+            // address (`set_pointer`).
+            let local = w.next();
+            let stride = w.next();
+            let lane = w.next();
+            let at = self.fused_at(at64(in ops, 0));
+            if at == NO_LOCAL {
+                return false;
+            }
+            let addr_var = Var {
+                id: wrapping_u32(at64(in self.fused, wrapping_add(at, FUSED_ADDR)))
+            };
+            let addr = use_var(inout b, addr_var);
+            let element = load_elem(inout b, addr, stride, lane);
+            let narrow = stride != STRIDE_WORD;
+            if narrow {
+                def_var(inout b, var_at(in self.locals, local), element);
+            } else {
+                self.def_local(inout b, local, element);
+            }
+            let pointer_ty = value_type(inout b, addr);
+            let address = declare_var(inout b, pointer_ty);
+            def_var(inout b, address, addr);
+            if narrow {
+                self.narrow.push(local);
+                self.narrow.push(widen_u64(address.id));
+                self.narrow.push(stride);
+            } else {
+                let _ok = self.addresses.try_set(local, address.id);
+            }
+            ins_iconst(inout b, ty_i64(), 0)
         } else if kind == INST_BIND_FIELDS {
             // A destructuring binding frees what the drop slots it names
             // held (`seq_drop_rebind`), binds, then stores a struct slot's
@@ -5090,7 +5500,10 @@ impl Body {
             }
             for k in 0..named.len() {
                 let local = at64(in named, k);
-                let at = self.field_slot(local);
+                let mut at = self.field_slot(local);
+                if at != NO_LOCAL && self.field_slot_is_seq(at) {
+                    at = NO_LOCAL;
+                }
                 if at != NO_LOCAL {
                     let size = at64(in self.field_slots, wrapping_add(at, FIELD_SLOT_SIZE));
                     let storage = Value {
@@ -5112,11 +5525,19 @@ impl Body {
             let local = w.next();
             let temp_kind = w.next();
             let stated = w.next();
+            let free_old = w.next();
             // Assigning a whole drop slot frees what it held
             // (`seq_drop_overwrite`).
             let dropped = self.drop_slot_of(local);
             if dropped != NO_LOCAL {
                 self.drop_free(inout b, inout m, dropped);
+            }
+            // An `inout` sequence parameter frees the handle its address
+            // holds (`drop_replaced`).
+            if free_old == WRITE_FREE_OLD {
+                self.ensure_runtime(inout b, inout m);
+                let held = self.use_local(inout b, local);
+                seq_free(inout b, inout m, held);
             }
             let t = temp(inout b, x);
             let value = body_operand(inout b, t, temp_kind, self.optimize);
@@ -5158,6 +5579,34 @@ impl Body {
                 if dropped != NO_LOCAL {
                     self.drop_free(inout b, inout m, dropped);
                 }
+                let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                for _ in 0..nsteps {
+                    offsets.push(w.next());
+                }
+                // A write that frees the old value does so first, from
+                // the field's address, which the store takes again
+                // (`drop_replaced`, then the assignment).
+                if drop_old == WRITE_FREE_OLD || drop_old == WRITE_DROP_TREE {
+                    let mut old = self.use_local(inout b, local);
+                    for k in 0..nsteps {
+                        old = ins_iadd_imm(inout b, old, wrapping_i64(at64(in offsets, k)));
+                    }
+                    if drop_old == WRITE_FREE_OLD {
+                        self.ensure_runtime(inout b, inout m);
+                        let held = ins_load(inout b, ty_i64(), PLAIN, old, 0);
+                        seq_free(inout b, inout m, held);
+                    } else {
+                        self.ensure_runtime(inout b, inout m);
+                        let mut pos: u64 = 0;
+                        emit_drop_tree_words(
+                            in drop_tree.as_slice(),
+                            inout pos,
+                            inout b,
+                            inout m,
+                            old
+                        );
+                    }
+                }
                 let value = if store >= STORE_AGGREGATE && self.optimize {
                     x
                 } else {
@@ -5173,24 +5622,8 @@ impl Body {
                     }
                 };
                 let mut field = self.use_local(inout b, local);
-                for _ in 0..nsteps {
-                    let off = w.next();
-                    field = ins_iadd_imm(inout b, field, wrapping_i64(off));
-                }
-                if drop_old == WRITE_FREE_OLD {
-                    self.ensure_runtime(inout b, inout m);
-                    let held = ins_load(inout b, ty_i64(), PLAIN, field, 0);
-                    seq_free(inout b, inout m, held);
-                } else if drop_old == WRITE_DROP_TREE {
-                    self.ensure_runtime(inout b, inout m);
-                    let mut pos: u64 = 0;
-                    emit_drop_tree_words(
-                        in drop_tree.as_slice(),
-                        inout pos,
-                        inout b,
-                        inout m,
-                        field
-                    );
+                for k in 0..nsteps {
+                    field = ins_iadd_imm(inout b, field, wrapping_i64(at64(in offsets, k)));
                 }
                 if store >= STORE_AGGREGATE {
                     self.copy_words(inout b, value, field, wrapping_sub(store, STORE_AGGREGATE));
@@ -5264,8 +5697,13 @@ impl Body {
             }
             let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
             for k in 0..n {
-                temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+                if k != 0 && wrapping_add(self.early_temps.len(), 1) == n {
+                    temps.push(at32(in self.early_temps, wrapping_sub(k, 1)));
+                } else {
+                    temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+                }
             }
+            self.early_temps = ChunkSeq::new[u32]();
             // `call_function_into`'s storage, resolved before its arguments.
             let home = if fails || dynamic {
                 Value { id: invalid() }
@@ -5420,13 +5858,7 @@ impl Body {
             } else {
                 self.fail_exit_scalar(inout b, inout m, index, error, scalar_kind)
             };
-            if self.optimize {
-                // The call returns `Never`: optimized code traps after it
-                // and goes on in a block nothing reaches (#4048).
-                ins_trap(inout b, trap_user(UNREACHABLE_TRAP));
-                let dead = create_block(inout b);
-                switch_to_block(inout b, dead);
-            }
+            // The trap after a `Never` raise is the call's (`NEVER_CALL`).
             raised
         } else if kind == INST_INOUT_CALL {
             // A pure callee that borrows scalar locals `inout` (#2563):
@@ -5538,6 +5970,9 @@ impl Body {
                 return false;
             }
             let mut result = Value { id: invalid() };
+            let mut kept_results: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut kept_index: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut kept_kind: ChunkSeq[u64] = ChunkSeq::new[u64]();
             if sret_call {
                 let home = self.home_pointer(inout b, in m, dest);
                 result = if !is_invalid(home) {
@@ -5571,6 +6006,21 @@ impl Body {
                 } else {
                     let _ = ins_call(inout b, fun, in args.as_slice());
                 }
+            } else if words_call && size == KEPT_RESULT {
+                // A kept enum result (`scalar_call_words`): the call, then
+                // the borrowed locals restored below, then the words coerced
+                // and defined as `INST_WORDS_CALL` does.
+                let fun = import_function(inout b, inout m, callee);
+                let _ = ins_call(inout b, fun, in args.as_slice());
+                let nw = w.next();
+                for k in 0..nw {
+                    kept_results.push(inst_result(inout b, wrapping_u32(k)).id);
+                    kept_index.push(w.next());
+                    kept_kind.push(w.next());
+                }
+                // The walk's zero for the call's own value comes before the
+                // restores.
+                result = ins_iconst(inout b, ty_i64(), 0);
             } else if words_call {
                 let fun = import_function(inout b, inout m, callee);
                 let _ = ins_call(inout b, fun, in args.as_slice());
@@ -5622,6 +6072,15 @@ impl Body {
                 if address != invalid() {
                     let destination = use_var(inout b, Var { id: address });
                     ins_store(inout b, PLAIN, value, destination, 0);
+                }
+            }
+            if kept_results.len() != 0 {
+                for k in 0..kept_results.len() {
+                    let raw = Value { id: at32(in kept_results, k) };
+                    let v = body_coerce(inout b, raw, at64(in kept_kind, k), self.optimize);
+                    let index = at64(in kept_index, k);
+                    let ok = self.values.try_set(index, v.id);
+                    def_var(inout b, var_at(in self.registers, index), v);
                 }
             }
             result
@@ -6002,7 +6461,21 @@ impl Body {
             // `exit_to` of a struct result, then a block nothing reaches.
             self.drop_all(inout b, inout m);
             let size = w.next();
-            if !self.return_sret(inout b, at64(in ops, 0), size) {
+            let shape_words = w.next();
+            let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..shape_words {
+                if k != 0 {
+                    offsets.push(w.next());
+                }
+            }
+            if self.sret == invalid() && self.result_words != 0 {
+                self.return_kept_words(
+                    inout b,
+                    self.value(at64(in ops, 0)),
+                    shape_words,
+                    in offsets
+                );
+            } else if !self.return_sret(inout b, inout m, at64(in ops, 0), size, false) {
                 return false;
             }
             let dead = create_block(inout b);
@@ -6140,11 +6613,29 @@ impl Body {
             let k0 = w.next();
             let k1 = w.next();
             let rk = w.next();
+            let by = if wide_shift_by(wb) { w.next() } else { 0 };
             let lv = temp(inout b, x);
             let rv = temp(inout b, y);
             let lhs = body_operand(inout b, lv, k0, self.optimize);
             let rhs = body_operand(inout b, rv, k1, self.optimize);
-            let raw = emit_wide_surface(inout b, wb, lhs, rhs, k0, k1);
+            if wide_division(wb) {
+                // `check_divisor` of a partial `/` or `%` (`INST_CHECKED`'s
+                // divisor test) before the division.
+                let divisor = w.next();
+                if divisor != NO_RAISE {
+                    let size = w.next();
+                    let tag = w.next();
+                    let nonzero = ins_icmp_imm(inout b, cc_ne(), rhs, 0);
+                    if !self.raising(inout b, inout m, inout w, nonzero, false, divisor, size, tag) {
+                        return false;
+                    }
+                }
+            }
+            let raw = if wide_shift_by(wb) {
+                emit_wide_shift_by(inout b, wb, lhs, by)
+            } else {
+                emit_wide_surface_recorded(inout b, wb, lhs, rhs, k0, k1, inout self.wide_divs)
+            };
             if is_invalid(raw) {
                 return false;
             }
@@ -6311,6 +6802,81 @@ impl Body {
                 ins_store(inout b, PLAIN, stored, data, 0);
             }
             ptr
+        } else if kind == INST_ATOMIC {
+            // `Codegen::atomic_call` through the call's `ir_temp`s: the
+            // receiver `Atomic { cell }` -> sequence header -> element
+            // address, each value reduced to the cell's width, one atomic.
+            let code = w.next();
+            let bits = w.next();
+            let signed = w.next() != 0;
+            let receiver_size = w.next();
+            let size = w.next();
+            let ok_tag = w.next();
+            let err_tag = w.next();
+            let payload = w.next();
+            let orders = if code == AO_CAS { ATOMIC_CAS_ORDERS } else { ATOMIC_ORDERS };
+            let values = wrapping_sub(wrapping_sub(n, 1), orders);
+            let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..n {
+                temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+            }
+            let home = self.home_pointer(inout b, in m, dest);
+            let receiver_read = w.next();
+            // `Codegen::expr` of the receiver struct copies it: fresh storage,
+            // then the variable read.
+            let receiver = self.storage(inout b, in m, receiver_size);
+            let receiver_value = body_operand(
+                inout b,
+                Var { id: at32(in temps, 0) },
+                receiver_read,
+                self.optimize
+            );
+            self.copy_words(inout b, receiver_value, receiver, receiver_size);
+            let handle = ins_load(inout b, ty_i64(), mem_trusted(), receiver, 0);
+            let data = ins_load(inout b, ty_i64(), mem_trusted(), handle, ATOMIC_HEADER_DATA);
+            let cell_ty = atomic_cell_ty(bits);
+            let mut operands: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..values {
+                let read = w.next();
+                let raw = body_operand(
+                    inout b,
+                    Var { id: at32(in temps, wrapping_add(k, 1)) },
+                    read,
+                    self.optimize
+                );
+                operands.push(
+                    if bits == WORD_BITS {
+                        raw.id
+                    } else {
+                        ins_ireduce(inout b, cell_ty, raw).id
+                    }
+                );
+            }
+            let none = Value { id: invalid() };
+            let first = if values > 0 { Value { id: at32(in operands, 0) } } else { none };
+            let second = if values > 1 { Value { id: at32(in operands, 1) } } else { none };
+            let ptr = if code != AO_CAS {
+                none
+            } else if !is_invalid(home) {
+                home
+            } else {
+                self.zeroed(inout b, in m, size)
+            };
+            atomic_emit(
+                inout b,
+                code,
+                cell_ty.code,
+                signed,
+                data,
+                AtomicOperands {
+                    first: first,
+                    second: second,
+                    ptr: ptr,
+                    ok_tag: wrapping_i64(ok_tag),
+                    err_tag: wrapping_i64(err_tag),
+                    offset: wrapping_i32(payload)
+                }
+            )
         } else if kind == INST_PROJECT_COPY {
             // `Codegen::expr`'s `Field` arm of an aggregate field: the field's
             // address, then its words copied into zeroed storage.
@@ -6584,7 +7150,9 @@ impl Body {
         }
         let v = body_coerce(inout b, v, post, self.optimize);
         let ok = self.values.try_set(dest, v.id);
-        def_var(inout b, var_at(in self.registers, dest), v);
+        if !replayed {
+            def_var(inout b, var_at(in self.registers, dest), v);
+        }
         if never_call && self.optimize {
             // The call returns `Never`: what follows is unreachable (the
             // raise's trap above, for a call).
@@ -6642,6 +7210,19 @@ impl Body {
                 && at64(in self.field_slots, storage_at) == widen_u64(invalid())
             {
                 let storage = alloc(inout b, in m, wrapping_u32(size));
+                // `DROP_SLOTS_STR` zeroes a string's header word by word.
+                if self.field_slot_is_string(at) {
+                    for word in 0..STRING_HEADER_WORDS {
+                        let z = ins_iconst(inout b, ty_i64(), 0);
+                        ins_store(
+                            inout b,
+                            PLAIN,
+                            z,
+                            storage,
+                            wrapping_i32(wrapping_mul(word, WORD_BYTES_64))
+                        );
+                    }
+                }
                 let _ = self.field_slots.try_set(storage_at, widen_u64(storage.id));
             }
             at = wrapping_add(at, FIELD_SLOT_WORDS);
@@ -6933,6 +7514,7 @@ impl Body {
         let mut locals: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut addresses: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut narrow: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut registers: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -6940,22 +7522,29 @@ impl Body {
         let mut entry_reads: ChunkSeq[u32] = ChunkSeq::new[u32]();
         // Its preheaders' header words are its own (`Codegen::exits`).
         let mut header_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        // So do its homes: the nested graph builds none.
+        // So do its homes and the slots of their parents.
         let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut fhomes: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut phomes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut hslot_values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut hslots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut placed: ChunkSeq[u64] = ChunkSeq::new[u64]();
         swap(inout entry_reads, inout self.entry_reads);
         swap(inout header_words, inout self.header_words);
         swap(inout blocks, inout self.blocks);
         swap(inout locals, inout self.locals);
         swap(inout kinds, inout self.kinds);
         swap(inout addresses, inout self.addresses);
+        swap(inout narrow, inout self.narrow);
         swap(inout registers, inout self.registers);
         swap(inout params, inout self.params);
         swap(inout values, inout self.values);
         swap(inout homes, inout self.homes);
         swap(inout fhomes, inout self.fhomes);
         swap(inout phomes, inout self.phomes);
+        swap(inout hslot_values, inout self.hslot_values);
+        swap(inout hslots, inout self.hslots);
+        swap(inout placed, inout self.placed);
         let refresh_all = self.refresh_all;
         let outer_join = self.join;
         if outer_join == invalid() {
@@ -6976,6 +7565,29 @@ impl Body {
         self.blocks.push(entry.id);
         for k in 1..nb {
             self.blocks.push(create_block(inout b).id);
+        }
+        // The values built in a field of a later constructor, or inside a
+        // write's destination, as the function's own plan lists them.
+        let nfield = wrapping_mul(w.next(), FIELD_HOME_WORDS);
+        for k in 0..nfield {
+            let word = w.next();
+            if k % FIELD_HOME_WORDS == 0 {
+                self.homes.push(word);
+            }
+            self.fhomes.push(word);
+        }
+        let nplace = w.next();
+        for _ in 0..nplace {
+            let value = w.next();
+            let local = w.next();
+            let nsteps = w.next();
+            self.homes.push(value);
+            self.phomes.push(value);
+            self.phomes.push(local);
+            self.phomes.push(nsteps);
+            for _ in 0..nsteps {
+                self.phomes.push(w.next());
+            }
         }
         let nl = w.next();
         for k in 0..nl {
@@ -7009,12 +7621,16 @@ impl Body {
         swap(inout locals, inout self.locals);
         swap(inout kinds, inout self.kinds);
         swap(inout addresses, inout self.addresses);
+        swap(inout narrow, inout self.narrow);
         swap(inout registers, inout self.registers);
         swap(inout params, inout self.params);
         swap(inout values, inout self.values);
         swap(inout homes, inout self.homes);
         swap(inout fhomes, inout self.fhomes);
         swap(inout phomes, inout self.phomes);
+        swap(inout hslot_values, inout self.hslot_values);
+        swap(inout hslots, inout self.hslots);
+        swap(inout placed, inout self.placed);
         self.refresh_all = refresh_all;
         self.join = outer_join;
         if self.locations {
@@ -7213,12 +7829,41 @@ impl Body {
     // `return` of struct value index `i` (`size` bytes) through the result
     // pointer: copied a word at a time unless it was built there, then the
     // word 0. False when the function has no result pointer.
-    fn return_sret(inout self, inout b: Builder, i: u64, size: u64) -> bool eff [Ffi[Cranelift]] {
+    fn return_sret(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        i: u64,
+        size: u64,
+        never: bool
+    ) -> bool eff [Ffi[Cranelift]] {
         if self.sret == invalid() {
-            return false;
+            if self.result_words == 0 {
+                return false;
+            }
+            // A register result kept in memory: its words read from the
+            // value's storage a word at a time (`Codegen::return_value`),
+            // `default_value`'s zeroed storage for a `Never`.
+            let from = if never {
+                self.zeroed(inout b, in m, size)
+            } else {
+                self.value(i)
+            };
+            let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..self.result_words {
+                let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
+                r#out.push(ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset)).id);
+            }
+            ins_return(inout b, in r#out.as_slice());
+            return true;
         }
-        if !has_call(in self.homes, i) {
-            let from = self.value(i);
+        if never || !has_call(in self.homes, i) {
+            // A `Never` value is `default_value`'s zeroed storage.
+            let from = if never {
+                self.zeroed(inout b, in m, size)
+            } else {
+                self.value(i)
+            };
             let to = Value { id: self.sret };
             let mut offset: u64 = 0;
             loop {
@@ -7245,6 +7890,29 @@ impl Body {
             self.emit_return_value(inout b, zero);
         }
         true
+    }
+
+    // A register result kept in memory, its words read from the value's
+    // storage `from`: by its shape on the optimize path
+    // (`Codegen::enum_words`), else a word at a time
+    // (`Codegen::return_value`), then returned.
+    fn return_kept_words(
+        inout self,
+        inout b: Builder,
+        from: Value,
+        shape_words: u64,
+        in offsets: ChunkSeq[u64]
+    ) eff [Ffi[Cranelift]] {
+        if self.optimize && shape_words == self.result_words {
+            self.return_shape_words(inout b, from, in offsets);
+            return;
+        }
+        let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..self.result_words {
+            let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
+            r#out.push(ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset)).id);
+        }
+        ins_return(inout b, in r#out.as_slice());
     }
 
     // A small enum's words read from its storage `from` by its shape
@@ -7304,7 +7972,7 @@ impl Body {
             self.emit_return_value(inout b, v);
             return true;
         }
-        if code == TERM_RETURN_SRET {
+        if code == TERM_RETURN_SRET || code == TERM_RETURN_NEVER {
             // A struct result: copied a word at a time to the result
             // pointer unless it was built there, then the word 0.
             let i = w.next();
@@ -7327,20 +7995,37 @@ impl Body {
                 // value's storage: by its shape on the optimize path
                 // (`Codegen::enum_words`), else a word at a time
                 // (`Codegen::return_value`).
-                let from = self.value(i);
-                if self.optimize && shape_words == self.result_words {
-                    self.return_shape_words(inout b, from, in offsets);
-                    return true;
-                }
-                let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-                for k in 0..self.result_words {
-                    let offset = wrapping_mul(k, widen_u64(WORD_BYTES));
-                    r#out.push(ins_load(inout b, ty_i64(), PLAIN, from, wrapping_i32(offset)).id);
-                }
-                ins_return(inout b, in r#out.as_slice());
+                // `default_value` of a `Never`: zeroed storage.
+                let from = if code == TERM_RETURN_NEVER {
+                    self.zeroed(inout b, in m, size)
+                } else {
+                    self.value(i)
+                };
+                self.return_kept_words(inout b, from, shape_words, in offsets);
                 return true;
             }
-            return self.return_sret(inout b, i, size);
+            return self.return_sret(inout b, inout m, i, size, code == TERM_RETURN_NEVER);
+        }
+        if code == TERM_RETURN_MEMORY {
+            // A small enum kept in memory, returned as its words (`Terminator::Return`
+            // with `enum_words`): the drops, then each word read by the
+            // result's shape.
+            let i = w.next();
+            let nw = w.next();
+            let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..nw {
+                if k != 0 {
+                    offsets.push(w.next());
+                }
+            }
+            if self.sret != invalid() || nw != self.result_words || self.join != invalid() {
+                return false;
+            }
+            ops.push(i);
+            self.read_operands(inout b, in ops);
+            self.drop_exit(inout b, inout m);
+            self.return_shape_words(inout b, self.value(i), in offsets);
+            return true;
         }
         if code == TERM_RETURN_WORDS {
             // `ir_graph_at`'s return of a small enum kept as words
@@ -7361,15 +8046,21 @@ impl Body {
             for k in 0..n {
                 let i = w.next();
                 args.push(i);
-                args.push(w.next());
+                let default = w.next();
+                args.push(default);
+                // A product default's size follows it.
+                args.push(if default == LANE_PRODUCT { w.next() } else { 0 });
                 ops.push(i);
             }
             self.read_operands(inout b, in ops);
             let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
             for k in 0..n {
-                let i = at64(in args, wrapping_mul(k, 2));
-                let default = at64(in args, wrapping_add(wrapping_mul(k, 2), 1));
-                let v = if default != 0 {
+                let i = at64(in args, wrapping_mul(k, JUMP_ARG_WORDS));
+                let default = at64(in args, wrapping_add(wrapping_mul(k, JUMP_ARG_WORDS), 1));
+                let size = at64(in args, wrapping_add(wrapping_mul(k, JUMP_ARG_WORDS), 2));
+                let v = if default == LANE_PRODUCT {
+                    self.zeroed(inout b, in m, size)
+                } else if default != 0 {
                     zero_of(inout b, default)
                 } else {
                     self.value(i)
@@ -7440,6 +8131,15 @@ impl Body {
                 } else if akind == MATCH_WIDE {
                     let lit = wide_const(inout b, payload, hi);
                     ins_icmp(inout b, cc_eq(), scr, lit)
+                } else if akind == MATCH_STR {
+                    // `Literal::String`: `string` then `equal`, which is
+                    // `emit_str_order` against 0 (no operand copies).
+                    let lit = self.literal(inout b, inout m, inout w);
+                    if is_invalid(lit) {
+                        return false;
+                    }
+                    let order = emit_str_order(inout b, scr, lit);
+                    ins_icmp_imm(inout b, cc_eq(), order, 0)
                 } else {
                     return false;
                 };
@@ -7485,7 +8185,21 @@ pub const DECLINE_FREES_NO_RUNTIME: u64 = 11;
 // call is not one the walk makes directly, or BODY_ERROR when the words are
 // not a body plan (nothing is declined once emission starts).
 pub fn emit_body(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Cranelift]] {
-    emit_body_words(call_args(call), inout b, inout m)
+    let mut why: u64 = 0;
+    let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let answer = emit_body_words_why_divs(
+        call_args(call),
+        inout b,
+        inout m,
+        inout why,
+        inout wide_divs
+    );
+    if answer == HANDLED {
+        for k in 0..wide_divs.len() {
+            call_result(call, at64(in wide_divs, k));
+        }
+    }
+    answer
 }
 
 // `emit_body` over the request's words themselves: `[optimize, status,
@@ -7508,6 +8222,17 @@ pub fn emit_body_words_why(
     inout b: Builder,
     inout m: Module,
     inout why: u64
+) -> u64 eff [Ffi[Cranelift]] {
+    let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    emit_body_words_why_divs(sink args, inout b, inout m, inout why, inout wide_divs)
+}
+
+fn emit_body_words_why_divs(
+    sink args: ChunkSeq[u64],
+    inout b: Builder,
+    inout m: Module,
+    inout why: u64,
+    inout wide_divs: ChunkSeq[u64]
 ) -> u64 eff [Ffi[Cranelift]] {
     let count = args.len();
     let mut w = Words { args: args, at: 0 };
@@ -7607,7 +8332,7 @@ pub fn emit_body_words_why(
                 rest.push(w.next());
             }
             // In `PRE_VIEW_*` order.
-            pre_views.push(p);
+            pre_views.push(p | (word & PREHEADER_NAMED));
             pre_views.push(if (word & PREHEADER_SLICE) != 0 { 1 } else { 0 });
             pre_views.push(w.next());
             pre_views.push(nr);
@@ -7774,6 +8499,7 @@ pub fn emit_body_words_why(
         fn_addresses: ChunkSeq::new[u32](),
         kinds: ChunkSeq::new[u64](),
         addresses: ChunkSeq::new[u32](),
+        narrow: ChunkSeq::new[u64](),
         registers: ChunkSeq::new[u32](),
         params: ChunkSeq::new[u32](),
         values: ChunkSeq::new[u32](),
@@ -7794,6 +8520,7 @@ pub fn emit_body_words_why(
         invariant: ChunkSeq::new[u32](),
         drops: ChunkSeq::new[u64](),
         field_slots: ChunkSeq::new[u64](),
+        early_temps: ChunkSeq::new[u32](),
         field_trees: ChunkSeq::new[u64](),
         runtime: ChunkSeq::new[u64](),
         fused: ChunkSeq::new[u64](),
@@ -7821,6 +8548,7 @@ pub fn emit_body_words_why(
         hcap_names: ChunkSeq::new[u64](),
         hcap_slots: ChunkSeq::new[u64](),
         discard: invalid(),
+        wide_divs: ChunkSeq::new[u64](),
     };
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
@@ -7843,10 +8571,12 @@ pub fn emit_body_words_why(
     }
     // Locals, in name order; on the unoptimized path each one's slot.
     let nl = w.next();
+    let mut local_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..nl {
         let mut entry = w.next();
         let kind_word = w.next();
         s.kinds.push(kind_word & KIND_MASK);
+        local_names.push(kind_word >> LOCAL_NAME_SHIFT);
         if (kind_word & DROP_SLOT) != 0 {
             s.drops.push(k);
         }
@@ -7902,13 +8632,44 @@ pub fn emit_body_words_why(
             s.spill(inout b, in m, k);
         }
     }
+    name_pre_views(inout pre_views, in local_names);
     s.views = views;
     s.nviews = nviews;
     s.pre_views = pre_views;
     if !s.graph_rest(inout b, inout m, inout w, nb) {
         return BODY_ERROR;
     }
+    for k in 0..s.wide_divs.len() {
+        wide_divs.push(at64(in s.wide_divs, k));
+    }
     HANDLED
+}
+
+// The locals of the `pre_views` rows that name their root (`PREHEADER_NAMED`)
+// as their indexes among the plan's locals, `names` being the symbols of
+// those in order; a root the plan lacks gets an index no local has.
+fn name_pre_views(inout pre_views: ChunkSeq[u64], in names: ChunkSeq[u64]) {
+    let mut v: u64 = 0;
+    loop {
+        if v >= pre_views.len() {
+            break;
+        }
+        let l = at64(in pre_views, wrapping_add(v, PRE_VIEW_LOCAL));
+        let nr = at64(in pre_views, wrapping_add(v, PRE_VIEW_READ_COUNT));
+        let steps = at64(in pre_views, wrapping_add(v, PRE_VIEW_STEP_COUNT));
+        if (l & PREHEADER_NAMED) != 0 {
+            let sym = l & VIEW_PARAM_MASK;
+            let mut at = NONE64;
+            for k in 0..names.len() {
+                if at64(in names, k) == sym {
+                    at = k;
+                    break;
+                }
+            }
+            let ok = pre_views.try_set(wrapping_add(v, PRE_VIEW_LOCAL), at);
+        }
+        v = wrapping_add(wrapping_add(wrapping_add(v, PRE_VIEW_HEADER_WORDS), nr), steps);
+    }
 }
 
 // `emit_drop_glue` of a sequence of scalars: an empty one (handle 0) is not

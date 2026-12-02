@@ -4595,6 +4595,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                     // A `ChunkSeq` local lent `inout` (#2962) is lent as a
                     // scalar local is: its handle word's address.
                     || (p.pass == Pass::Inout && handle_type(&p.ty))
+                    // A `ChunkSeq` handed on `sink` is its handle word, as
+                    // `call_function_into`'s `expr` of the argument gives it.
+                    || (p.pass == Pass::Sink && handle_type(&p.ty))
             })
         {
             return None;
@@ -4908,7 +4911,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         } else {
             args.push(0);
         }
-        crate::codegen_swap::body_request(
+        const WIDE_DIV_WORDS: usize = 5;
+        let mut raw_wide_divs = Vec::new();
+        let handled = crate::codegen_swap::body_request(
             &mut self.b,
             &mut *self.m,
             self.world,
@@ -4917,13 +4922,41 @@ impl<M: Module> Codegen<'_, '_, M> {
             name,
             &self.generic_vars,
             &args,
-        )
+            &mut raw_wide_divs,
+        )?;
+        if handled {
+            let (chunks, remainder) = raw_wide_divs.as_chunks::<WIDE_DIV_WORDS>();
+            if !remainder.is_empty() {
+                return Err(format!(
+                    "body hook returned {} wide division words (expected a multiple of {WIDE_DIV_WORDS})",
+                    raw_wide_divs.len()
+                ));
+            }
+            for chunk in chunks {
+                let lhs = ir::Value::from_u32(chunk[0] as u32);
+                let rhs = ir::Value::from_u32(chunk[1] as u32);
+                let signed = chunk[2] != 0;
+                let start_block = ir::Block::from_u32(chunk[3] as u32);
+                let start = self.b.func.layout.last_inst(start_block).ok_or_else(|| {
+                    format!("wide division start block {start_block:?} has no terminator")
+                })?;
+                let join = ir::Block::from_u32(chunk[4] as u32);
+                self.wide_divisions.push(wide_native::WideDivision::new(
+                    (lhs, rhs, signed),
+                    start,
+                    join,
+                ));
+            }
+        }
+        Ok(handled)
     }
     /// Whether the walk lowers graph `body`'s sequence and string
     /// operations with no drops, element view matches or hoisted header
     /// reads (#2653): true for a graph with none. A `try_get` fused with
-    /// its `match` is planned by the body hook unless the world has
-    /// element views, whose binds name the element in place.
+    /// its `match` is planned by the body hook; where the world has element
+    /// views, only on the optimize path, whose facts name the views' spans
+    /// (the hook binds an eight-byte integer view in place and declines any
+    /// other).
     fn seq_body_plain(&self, body: &crate::ir::FunctionIr) -> bool {
         use crate::ir::Op;
         let has_seq = body
@@ -4950,13 +4983,27 @@ impl<M: Module> Codegen<'_, '_, M> {
         let scalar_graph = self.scalar_graph(body, join.as_ref());
         let graph = scalar_graph.as_ref().map_or(body, |s| &s.f);
         let drops = self.drops_enabled()
-            && (!crate::fip::replace_drops(self.world, graph, None).is_empty()
+            && (!self.replace_drops_plain(graph)
                 || !self.seq_temporaries_plain(graph)
                 || !crate::fip::fail_exit_drops(self.world, graph).is_empty());
         !drops
             && self.seq_slots_plain(graph)
-            && !self.fused_element_view(graph)
+            && (self.operands_only || !self.fused_element_view(graph))
             && self.entry_views(body).is_some()
+    }
+    /// Whether every write of graph `f` that frees what it replaces
+    /// (`fip::replace_drops`) assigns a field, which the body hook frees
+    /// from the old value's drop tree (`INST_WRITE_FIELD`) where it plans
+    /// the write, and leaves to the walk where it does not.
+    fn replace_drops_plain(&self, f: &crate::ir::FunctionIr) -> bool {
+        crate::fip::replace_drops(self.world, f, None)
+            .iter()
+            .all(|&(block, inst)| {
+                matches!(
+                    f.blocks.get(block).and_then(|b| b.instructions.get(inst)).map(|i| &i.op),
+                    Some(crate::ir::Op::Write { place, .. }) if place.contains('.')
+                )
+            })
     }
     /// Whether graph `f` fuses a `try_get` that is an element view (§13),
     /// whose bind names the element in place and stays with the walk. A
@@ -5031,10 +5078,35 @@ impl<M: Module> Codegen<'_, '_, M> {
                         .any(|p| &p.name == *name && p.pass != Pass::Sink)
             })
             .collect::<Vec<_>>();
-        plan.len() == seqs.len()
+        // A struct or `sink` aggregate slot (`Fields`, `Owned`) is the
+        // hook's when its drop tree is one it plans, and the walk's when it
+        // is not. A `String` the body owns is a slot of its own header
+        // (`SeqDrop::Str`); a `sink` parameter has no storage and stays
+        // with the walk.
+        let string_param = f
+            .params
+            .iter()
+            .any(|p| plan.get(&p.name) == Some(&crate::fip::SeqDrop::Str));
+        if string_param {
+            return false;
+        }
+        let planned = plan
+            .values()
+            .filter(|k| matches!(**k, crate::fip::SeqDrop::Seq | crate::fip::SeqDrop::Str))
+            .count();
+        let strings = f
+            .locals
+            .iter()
+            .filter(|(name, ty)| {
+                crate::strings::is_string_type(ty) && plan.contains_key(*name)
+            })
+            .count();
+        planned == seqs.len() + strings
             && seqs.iter().all(|(name, ty)| {
-                plan.get(*name) == Some(&crate::fip::SeqDrop::Seq)
-                    && crate::seq::elem(ty).is_some_and(|e| !self.needs_drop(e))
+                // A sequence of elements that own memory is the hook's when its
+                // drop tree is one it plans (`body_seq_slot_tree`), and the
+                // walk's when the hook declines it.
+                plan.get(*name) == Some(&crate::fip::SeqDrop::Seq) && crate::seq::elem(ty).is_some()
             })
     }
     /// The header hoists of graph `body` the body hook emits (#2653): on

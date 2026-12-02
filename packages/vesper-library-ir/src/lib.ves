@@ -30,7 +30,8 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/place-ir::{
-    Program, put_names, put_program, put_program_section, put_types, read_program
+    Program, put_names, put_program, put_program_section, put_types, read_program,
+    read_program_sized
 };
 use @vesper/codegen-calls::data::{Calls, put_calls, read_calls};
 use @vesper/ir-opt::view::{type_classes};
@@ -324,7 +325,9 @@ pub fn library_inline_apply(
     let base = stage2_heap_mark();
     let mut r = Reader { pos: 0 };
     let c0 = read_ctx(inout r, in input);
+    let program_start = r.pos;
     let mut p = read_program(inout r, in input, in c0);
+    let program_end = r.pos;
     let mut calls = read_calls(inout r, in input, in c0);
     let read_bytes = wrapping_sub(stage2_heap_mark(), base);
     if !optimize || c0.world.box_active {
@@ -332,6 +335,14 @@ pub fn library_inline_apply(
         same.extend(in input);
         return (Status::Ok, same);
     }
+    // The context and calls section are already present in the parked input.
+    // Reserve their measured size as well as the updated program's size and
+    // extra room for types and names interned during inlining.
+    let non_program_words = if base != NO_HEAP_MARK {
+        wrapping_add(program_start, wrapping_sub(r.pos, program_end)) / WORD_BYTES
+    } else {
+        0
+    };
     let m = stage2_heap_mark();
     let (c1, t1) = encode_kept(sink c0, in p, in calls, m);
     let mut c = c1;
@@ -362,7 +373,8 @@ pub fn library_inline_apply(
             in calls,
             in tables,
             in at,
-            base
+            base,
+            non_program_words
         );
         c = kc;
         p = kp;
@@ -375,7 +387,8 @@ pub fn library_inline_apply(
     if at.state == ApplyState::Mismatch {
         return (Status::InlineMismatch, ChunkSeq::new[u8]());
     }
-    (Status::Ok, calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p)))
+    let hint = wrapping_add(calls_input_hint(in p), non_program_words);
+    (Status::Ok, calls_input_bytes_sized(in c, in p, in calls, hint))
 }
 
 // `Walk::Hoist` of an optimized, non-`Box` program in Stage 2's heap:
@@ -385,7 +398,7 @@ fn library_hoist_kept(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
     let base = stage2_heap_mark();
     let mut r = Reader { pos: 0 };
     let c0 = read_ctx(inout r, in input);
-    let p0 = read_program(inout r, in input, in c0);
+    let p0 = read_program_sized(inout r, in input, in c0);
     let calls0 = read_calls(inout r, in input, in c0);
     let rest = r.pos;
     if c0.world.box_active {
@@ -453,7 +466,7 @@ fn keep_state(in c: Ctx, in p: Program, in calls: Calls, base: u64) -> (Ctx, Pro
     stage2_heap_reset(base);
     let mut r = Reader { pos: 0 };
     let kc = read_ctx(inout r, in kept.as_slice());
-    let kp = read_program(inout r, in kept.as_slice(), in kc);
+    let kp = read_program_sized(inout r, in kept.as_slice(), in kc);
     let kcalls = read_calls(inout r, in kept.as_slice(), in kc);
     (kc, kp, kcalls, encoding)
 }
@@ -512,10 +525,12 @@ fn keep_applied(
     in calls: Calls,
     in tables: ApplyTables,
     in at: ApplyAt,
-    base: u64
+    base: u64,
+    non_program_words: u64
 ) -> (Ctx, Program, Calls, ApplyTables, ApplyAt, u64) {
     let top = stage2_heap_mark();
-    let kept = calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p));
+    let hint = wrapping_add(calls_input_hint(in p), non_program_words);
+    let kept = calls_input_bytes_sized(in c, in p, in calls, hint);
     let encoding = wrapping_sub(stage2_heap_mark(), top);
     let high_tables = apply_tables_kept(in tables);
     let high_at = apply_at_kept(in at);

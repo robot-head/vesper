@@ -9,9 +9,9 @@ use @vesper/check-data::types::{TyKind, TyPass, display};
 use @vesper/check-data::util::{add, inc, push_decimal, w};
 use self::enc::{ABI_MEMORY, HEAP_MEMORY, Code, ValTy, code_for, code_new, function_bytes, vt};
 use self::err::{
-    WErr, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_EMPTY_EXPORT_STRUCT, E_NO_WIT_TYPE,
-    E_NARROW_EXPORT_INTEGER, E_FLOAT32_EXPORT, E_UNIT_EXPORT, E_NEVER_EXPORT, U_FLOAT32,
-    U_INTEGER_WIDTH, werr, werr_syms
+    WErr, E_GENERIC_ENTRY, E_INOUT_ENTRY, E_PLUGIN_ENTRY_SIGNATURE, E_PLUGIN_HOST_CAPABILITY,
+    E_EMPTY_EXPORT_STRUCT, E_NO_WIT_TYPE, E_NARROW_EXPORT_INTEGER, E_FLOAT32_EXPORT, E_UNIT_EXPORT,
+    E_NEVER_EXPORT, U_FLOAT32, U_INTEGER_WIDTH, werr, werr_syms
 };
 use self::handlers::{abort_pending};
 use self::lower::{L, body_each, get32};
@@ -88,12 +88,7 @@ fn export_err(site: u64) -> WErr {
 }
 
 fn text(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
-    for i in 0..bytes.len() {
-        match bytes.try_get(i) {
-            Option::Some(byte_val) => r#out.push(byte_val),
-            Option::None => {},
-        }
-    }
+    r#out.extend(in bytes);
 }
 
 fn is_digit(byte_val: u8) -> bool {
@@ -129,13 +124,8 @@ fn ident_word(inout r#out: ChunkSeq[u8], inout word: ChunkSeq[u8], inout merged:
         }
         merged = add(merged, 1);
     }
-    for i in 0..word.len() {
-        match word.try_get(i) {
-            Option::Some(byte_val) => r#out.push(byte_val),
-            Option::None => {},
-        }
-    }
-    word = ChunkSeq::new[u8]();
+    r#out.extend(in word.as_slice());
+    word.clear();
 }
 
 // `component::ident`: a WIT identifier (kebab-case) for a Vesper name.
@@ -309,10 +299,16 @@ impl Wit {
                 text(inout r#out, in "bool".as_bytes());
             } else if scalar == SC_F64 {
                 text(inout r#out, in "f64".as_bytes());
-            } else if scalar == SC_UNIT {
-                Fail::raise(export_err(E_UNIT_EXPORT));
-            } else if scalar == SC_NEVER {
-                Fail::raise(export_err(E_NEVER_EXPORT));
+            } else if scalar == SC_UNIT || scalar == SC_NEVER {
+                refusal.extend(in "wasm32-wasip2: unsupported ExportType: ".as_bytes());
+                lowerer.ctx.write_name(key, inout refusal);
+                refusal.extend(in " inside an exported aggregate".as_bytes());
+                let site = if scalar == SC_UNIT {
+                    E_UNIT_EXPORT
+                } else {
+                    E_NEVER_EXPORT
+                };
+                Fail::raise(export_err(site));
             } else if scalar == SC_F32 {
                 Fail::raise(werr(K_UNSUPPORTED, U_FLOAT32, E_FLOAT32_EXPORT));
             } else if scalar == SC_U16 || scalar == SC_I8 || scalar == SC_I16 || scalar == SC_I32 {
@@ -1219,7 +1215,10 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
         Fail::raise(werr(K_ENTRY, 0, E_FLAT_ENTRY_PARAMS));
     }
     if plugin && lowerer.plan.host.len() > 0 {
-        Fail::raise(werr(K_ENTRY, 0, 24));
+        refusal.extend(
+            in "wasm32-wasip2: entry: a Nexus plugin cannot import host capabilities".as_bytes()
+        );
+        Fail::raise(werr(K_ENTRY, 0, E_PLUGIN_HOST_CAPABILITY));
     }
     let result = lowerer.ctx.default_ty(sig.result);
     let shape = lowerer.ctx.shape(result);
@@ -1255,7 +1254,11 @@ pub fn exports(inout lowerer: L, inout refusal: ChunkSeq[u8]) -> ChunkSeq[u8] ef
             && shape.kind == SH_SCALAR
             && shape.scalar == SC_I64;
         if !ok {
-            Fail::raise(werr(K_ENTRY, 0, 25));
+            refusal.extend(
+                in "wasm32-wasip2: entry: a Nexus plugin entry must have type fn(u32, u64) -> i64"
+                    .as_bytes()
+            );
+            Fail::raise(werr(K_ENTRY, 0, E_PLUGIN_ENTRY_SIGNATURE));
         }
     }
     // Wrapper: canonical parameters -> uniform values -> entry -> result.

@@ -51,6 +51,840 @@ fn links() -> bool {
             .is_ok_and(|o| o.status.success())
 }
 
+#[test]
+fn generator_resumes_and_fuses() {
+    let source = r#"
+gen fn items(start: u64) -> u64 {
+    yield start;
+    yield wrapping_add(start, 1);
+    return;
+}
+fn main() -> u64 {
+    let mut g = items(20);
+    let mut total: u64 = 0;
+    for value in inout g {
+        total = wrapping_add(total, value);
+        break;
+    }
+    for value in inout g {
+        total = wrapping_add(total, value);
+    }
+    for _ in inout g { total = 0; }
+    total
+}
+"#;
+    assert_eq!(differential("generator", source), 41);
+}
+
+#[test]
+fn generator_resumes_suspending_operands_in_evaluation_order() {
+    let source = r#"
+gen fn items() -> u64 {
+    let flag: bool = false && { yield 100; true };
+    if !flag && { yield 2; true } {
+        match { yield 3; 0u64 } {
+            0 => { yield { yield 5; 7 }; }
+            _ => { yield 100; }
+        }
+    }
+    let flag: bool = true || { yield 100; false };
+    if flag { yield 25; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    let mut cursor = items();
+    for value in inout cursor {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_suspending_operands", source), 42);
+}
+
+#[test]
+fn generator_saves_evaluated_tuple_and_sink_operands_once() {
+    let source = r#"
+fn sum(sink left: u64, sink right: u64) -> u64 {
+    wrapping_add(left, right)
+}
+gen fn items() -> u64 {
+    let mut value: u64 = 3;
+    let pair: (u64, u64) = (value, { value = 9; yield value; value });
+    let (left, right) = pair;
+    yield sum(sink left, sink { yield 2; right });
+    yield sum(sink value, sink { value = 8; yield value; 2u64 });
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items() {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_owned_operands", source), 42);
+}
+
+#[test]
+fn generator_initializes_range_and_delegate_sources_once() {
+    let source = r#"
+gen fn child(value: u64) -> u64 { yield value; }
+gen fn parent() -> u64 {
+    let mut start: u64 = 9;
+    for value in start..{ start = 12; yield start; 11u64 } {
+        yield value;
+    }
+    yield from { yield 1; child(10) };
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in parent() { total = wrapping_add(total, value); }
+    total
+}
+"#;
+    assert_eq!(
+        differential("generator_range_and_delegate_sources", source),
+        42
+    );
+}
+
+#[test]
+fn generator_rejects_suspension_across_a_call_loan() {
+    let parsed = parser::parse(
+        r#"
+fn add(inout target: u64, sink delta: u64) { target = wrapping_add(target, delta); }
+gen fn items() -> u64 {
+    let mut value: u64 = 0;
+    add(inout value, sink { yield 1; 2u64 });
+}
+"#,
+    );
+    assert!(
+        parsed.diagnostics.iter().any(|d| d.code == "E0002"),
+        "{:#?}",
+        parsed.diagnostics
+    );
+}
+
+#[test]
+fn generator_restores_live_locals_with_shadowing() {
+    let source = r#"
+gen fn items(start: u64) -> u64 {
+    let mut n: u64 = start;
+    let delta: u64 = 1;
+    let once = 7;
+    yield wrapping_add(n, once);
+    n = wrapping_add(n, delta);
+    yield n;
+    let n: u64 = wrapping_mul(n, 2);
+    yield 3;
+    yield n;
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items(20) {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_locals", source), 93);
+
+    let parameter = r#"
+gen fn items(value: u64) -> u64 {
+    let mut value: u64 = value;
+    yield value;
+    value = wrapping_add(value, 2);
+    let value: i64 = wrapping_sub(wrapping_i64(value), 11);
+    yield wrapping_u64(value);
+    yield wrapping_u64(value);
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items(20) { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_parameter_shadow", parameter), 42);
+}
+
+#[test]
+fn generator_conforms_to_stream_traits() {
+    let source = r#"
+gen fn numbers() -> u64 { yield 20; yield 22; }
+gen fn outcomes() -> Result[u64, bool] {
+    yield Result::Ok(20);
+    yield Result::Err(true);
+    yield Result::Ok(22);
+}
+fn main() -> u64 {
+    let mut numbers = numbers();
+    let first = Stream::next(inout numbers);
+    let second = EffStream::next(inout numbers);
+    let mut outcomes = outcomes();
+    let ok = TryStream::try_next(inout outcomes);
+    let err = TryStream::try_next(inout outcomes);
+    let again = TryStream::try_next(inout outcomes);
+    let done = TryStream::try_next(inout outcomes);
+    match (first, second, ok, err, again, done) {
+        (Option::Some(a), Option::Some(b), Result::Ok(Option::Some(20)),
+            Result::Err(true), Result::Ok(Option::Some(22)), Result::Ok(Option::None)) =>
+            wrapping_add(a, b),
+        _ => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_stream_traits", source), 42);
+}
+
+#[test]
+fn generator_canonical_conformance_survives_prelude_shadowing() {
+    accepted(
+        r#"
+trait Stream[T] { fn other(in self) -> T; }
+trait EffStream[T, r: eff] { fn other(in self) -> T; }
+gen fn items() -> u64 { yield 42; }
+fn main() -> u64 {
+    let mut items = items();
+    (inout items).next().unwrap_or(0)
+}
+"#,
+    );
+}
+
+#[test]
+fn generator_infers_item_type_and_captures_an_owned_receiver() {
+    let source = r#"
+affine struct Seed { values: ChunkSeq[u64] }
+impl Seed {
+    pub gen fn lengths(sink self) {
+        let mut values: ChunkSeq[u64] = self.values;
+        let n: u64 = values.len();
+        yield n;
+        values.push(1);
+        let n: u64 = values.len();
+        yield n;
+    }
+}
+gen fn numbers(first: u64) {
+    yield first;
+    yield 2;
+}
+fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(10);
+    let seed = Seed { values };
+    let mut total: u64 = 0;
+    for length in (sink seed).lengths() {
+        total = wrapping_add(total, length);
+    }
+    for number in numbers(37) {
+        total = wrapping_add(total, number);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_owned_receiver", source), 42);
+}
+
+#[test]
+fn generic_generator_yields_an_owned_parameter() {
+    let source = r#"
+gen fn single[T: mod affine](sink value: T) -> T {
+    yield value;
+}
+fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(42);
+    let mut source = single(sink values);
+    match (inout source).next() {
+        Option::Some(items) => items.try_get(0).unwrap_or(0),
+        Option::None => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_generic", source), 42);
+}
+
+#[test]
+fn inline_generators_lift_nested_affine_and_mutable_captures() {
+    let source = r#"
+fn main() -> u64 {
+    let mut input: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    input.push(10);
+    let mut index: u64 = 19;
+    let outer = gen -> u64 {
+        let child = gen -> u64 {
+            index = wrapping_add(index, input.len());
+            yield index;
+        };
+        yield from child;
+        let index: u64 = 22;
+        yield index;
+    };
+    let mut total: u64 = 0;
+    for item in outer {
+        total = wrapping_add(total, item);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_inline", source), 42);
+}
+
+#[test]
+fn generator_delegates_to_owned_streams_and_borrowed_places() {
+    let source = r#"
+gen fn child(first: u64) -> u64 {
+    yield first;
+    yield wrapping_add(first, 1);
+}
+gen fn parent() -> u64 {
+    yield 5;
+    yield from child(3);
+    let mut cursor = child(5);
+    yield from inout cursor;
+    yield cursor.next().unwrap_or(11);
+}
+fn main() -> u64 {
+    let mut items = parent();
+    let mut total: u64 = 0;
+    let first = (inout items).next();
+    let second = (inout items).next();
+    for item in inout items {
+        total = wrapping_add(total, item);
+    }
+    wrapping_add(total, wrapping_add(first.unwrap_or(100), second.unwrap_or(100)))
+}
+"#;
+    assert_eq!(differential("generator_delegation", source), 34);
+}
+
+#[test]
+fn generator_suspends_in_borrowed_and_owned_stream_loops() {
+    let source = r#"
+gen fn child() -> u64 { yield 20; yield 22; }
+gen fn parent() {
+    let mut source = child();
+    for value in inout source {
+        yield value;
+        break;
+    }
+    yield from inout source;
+}
+gen fn owned() {
+    for value in child() {
+        yield value;
+    }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in parent() {
+        total = wrapping_add(total, value);
+    }
+    for value in owned() {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_stream_loop", source), 84);
+}
+
+#[test]
+fn generator_suspends_while_iterating_a_fresh_owned_sequence() {
+    let source = r#"
+fn values(inout calls: u64) -> ChunkSeq[u64] {
+    calls = wrapping_add(calls, 1);
+    let mut items = ChunkSeq::new[u64]();
+    items.push(100);
+    items.push(19);
+    items.push(23);
+    items.push(0);
+    items.push(100);
+    items
+}
+gen fn items() {
+    let mut calls: u64 = 0;
+    for value in values(inout calls) {
+        if value == 0 { break; }
+        if value == 100 { continue; }
+        yield value;
+    }
+    if calls != 1 { yield 100; }
+}
+fn main() -> u64 {
+    let mut cursor = items();
+    let a = cursor.next();
+    let b = cursor.next();
+    let c = cursor.next();
+    let d = cursor.next();
+    match (a, b, c, d) {
+        (Option::Some(a), Option::Some(b), Option::None, Option::None) => wrapping_add(a, b),
+        _ => 0,
+    }
+}
+"#;
+    assert_eq!(differential("generator_owned_sequence", source), 42);
+}
+
+#[test]
+fn generator_rejects_borrowing_a_noncopy_sequence_item_across_a_step() {
+    let checked = checked(
+        r#"
+affine struct Item { value: u64 }
+fn values() -> ChunkSeq[Item] {
+    let mut items = ChunkSeq::new[Item]();
+    items.push(sink Item { value: 42 });
+    items
+}
+gen fn items() -> u64 {
+    for item in values() { yield item.value; }
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E1522"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn generator_suspends_in_range_loops_and_stops_at_the_integer_limit() {
+    let source = r#"
+gen fn items() -> u64 {
+    for value in 254u8..=255u8 {
+        if value == 254 { continue; }
+        yield widen_u64(value);
+    }
+    for value in 0u64..3 {
+        if value == 2 { break; }
+        yield value;
+    }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items() {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_range", source), 256);
+}
+
+#[test]
+fn generator_resumes_through_branches_and_loops() {
+    let source = r#"
+gen fn items(limit: i64) -> i64 {
+    let mut i = 0;
+    while i < limit {
+        i = wrapping_add(i, 1);
+        if i == 2 { continue; }
+        if i == 4 { break; }
+        if i == 3 {
+            let i: i64 = 10;
+            yield i;
+        } else {
+            match (i, true) {
+                (value, true) => { yield value; },
+                (_, false) => { return; },
+            }
+        }
+        yield wrapping_mul(i, 10);
+    }
+    yield i;
+}
+fn main() -> u64 {
+    let mut values = items(8);
+    let mut total: i64 = 0;
+    for value in inout values {
+        total = wrapping_add(total, value);
+        break;
+    }
+    for value in inout values {
+        total = wrapping_add(total, value);
+    }
+    for _ in inout values { total = 0; }
+    wrapping_u64(total)
+}
+"#;
+    assert_eq!(differential("generator_control_flow", source), 55);
+}
+
+#[test]
+fn generator_resumes_inside_value_producing_bindings() {
+    let source = r#"
+gen fn items(enabled: bool) -> i64 {
+    let base = if enabled {
+        let number: i64 = 5;
+        let _ = yield number;
+        let value: i64 = wrapping_add(number, 10);
+        value
+    } else {
+        15
+    };
+    let selected: Option[i64] = Option::Some(7);
+    let total: i64 = match selected {
+        Option::Some(amount) => {
+            yield amount;
+            wrapping_add(base, amount)
+        },
+        Option::None => base,
+    };
+    yield wrapping_add(total, 8);
+}
+
+fn main() -> i64 {
+    let mut total: i64 = 0;
+    for item in items(true) {
+        total = wrapping_add(total, item);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_binding", source), 42);
+}
+
+#[test]
+fn generator_moves_affine_captures_and_locals_through_slots() {
+    let source = r#"
+gen fn lengths(sink input: ChunkSeq[u64]) -> u64 {
+    yield input.len();
+    let mut values: ChunkSeq[u64] = input;
+    values.push(25);
+    yield values.len();
+    values.push(50);
+    yield values.len();
+}
+fn main() -> u64 {
+    let mut input = ChunkSeq::new[u64]();
+    input.push(10);
+    let mut source = lengths(sink input);
+    let mut total: u64 = 0;
+    for value in inout source {
+        total = wrapping_add(total, value);
+        break;
+    }
+    for value in inout source {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    assert_eq!(differential("generator_affine_capture", source), 6);
+}
+
+#[test]
+fn affine_generator_transfers_linear_items_to_consumers() {
+    let source = r#"
+linear struct Ticket { amount: u64 }
+gen fn tickets() -> Ticket { yield Ticket { amount: 42 }; }
+fn main() -> u64 {
+    let mut amount: u64 = 0;
+    for ticket in tickets() {
+        let Ticket { amount: value } = ticket;
+        amount = value;
+    }
+    amount
+}
+"#;
+    assert_eq!(differential("generator_yields_linear_item", source), 42);
+    let discarded = checked(
+        "linear struct Ticket {} gen fn tickets() -> Ticket { yield Ticket {}; }
+         fn main() { for _ in tickets() {} }",
+    );
+    assert!(discarded.diagnostics.iter().any(|d| d.code == "E0302"));
+}
+
+#[test]
+fn linear_generator_transfers_linear_items_across_resumption() {
+    const SOURCE: &str = r#"
+linear struct Ticket { amount: u64 }
+fn consume(sink ticket: Ticket) -> u64 {
+    let Ticket { amount } = ticket;
+    amount
+}
+linear gen fn tickets(sink last: Ticket) -> Ticket {
+    let mut i: u64 = 0;
+    while i < 2 {
+        yield Ticket { amount: wrapping_add(i, 10) };
+        i = wrapping_add(i, 1);
+    }
+    yield last;
+}
+linear gen fn delegated(sink last: Ticket) -> Ticket {
+    yield from tickets(sink last);
+}
+fn main() -> u64 {
+    let mut cursor = delegated(sink Ticket { amount: 21 });
+    let mut total: u64 = 0;
+    for ticket in inout cursor {
+        total = consume(sink ticket);
+        break;
+    }
+    for ticket in cursor {
+        total = wrapping_add(total, consume(sink ticket));
+    }
+    total
+}
+"#;
+    assert_eq!(differential("linear_generator_linear_items", SOURCE), 42);
+
+    let discarded = checked(
+        "linear struct Ticket {} linear gen fn tickets() -> Ticket { yield Ticket {}; }
+         fn main() { for _ in tickets() {} }",
+    );
+    assert!(discarded.diagnostics.iter().any(|d| d.code == "E0302"));
+    let drained = checked(
+        "linear struct Ticket {} linear gen fn tickets() -> Ticket { yield Ticket {}; }
+         fn main() { let cursor = tickets(); (sink cursor).drain(); }",
+    );
+    assert!(!drained.diagnostics.is_empty());
+}
+
+#[test]
+fn affine_generator_rejects_a_suspended_linear_local() {
+    let checked = checked(
+        r#"
+linear struct Token {}
+fn finish(sink token: Token) {
+    let Token {} = token;
+}
+gen fn items() -> u64 {
+    let token: Token = Token {};
+    yield 1;
+    finish(sink token);
+}
+"#,
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0321"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn generator_rejects_a_borrowed_affine_capture() {
+    let checked = checked("gen fn lengths(in items: ChunkSeq[u64]) -> u64 { yield items.len(); }");
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0320"),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn linear_generator_rejects_aborting_with_a_live_capture() {
+    let source = r#"
+linear struct Ticket {}
+fn finish(sink ticket: Ticket) {
+    let Ticket {} = ticket;
+}
+linear gen fn items(sink ticket: Ticket, abort: bool) -> u64 eff [Fail[RuntimeError]] {
+    yield 1;
+    if abort { Fail::raise(RuntimeError::DivisionByZero); }
+    finish(sink ticket);
+}
+"#;
+    let checked = checked(source);
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0402"
+            && source
+                .get(d.span.clone())
+                .is_some_and(|text| text.contains("Fail::raise"))),
+        "{:#?}",
+        checked.diagnostics
+    );
+}
+
+#[test]
+fn linear_generator_discharges_linear_captures_and_locals() {
+    let source = r#"
+linear struct Ticket { value: u64 }
+fn finish(sink ticket: Ticket) -> u64 {
+    let Ticket { value } = ticket;
+    value
+}
+linear gen fn items(sink ticket: Ticket) -> u64 {
+    let local: Ticket = Ticket { value: 2 };
+    yield 20;
+    yield finish(sink ticket);
+    yield finish(sink local);
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    let ticket = Ticket { value: 20 };
+    for value in items(sink ticket) {
+        total = wrapping_add(total, value);
+    }
+    let mut another = items(sink Ticket { value: 50 });
+    for _ in inout another { break; }
+    (sink another).drain();
+    total
+}
+"#;
+    assert_eq!(differential("generator_linear_captures", source), 42);
+}
+
+#[test]
+fn linear_generator_is_consumed_by_owned_iteration_and_drain() {
+    let source = r#"
+linear gen fn items(start: u64) -> u64 {
+    yield start;
+    yield wrapping_add(start, 2);
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items(20) {
+        total = wrapping_add(total, value);
+    }
+    let mut remaining = items(0);
+    for _ in inout remaining { break; }
+    (sink remaining).drain();
+    total
+}
+"#;
+    assert_eq!(differential("linear_generator", source), 42);
+}
+
+#[test]
+fn linear_generator_exhausts_owned_delegation() {
+    let source = r#"
+linear struct Ticket {}
+linear gen fn child(sink ticket: Ticket) -> i64 {
+    yield 10;
+    let Ticket {} = ticket;
+    yield 12;
+}
+linear gen fn parent() -> i64 {
+    yield from child(sink Ticket {});
+    yield 20;
+}
+fn main() -> i64 {
+    let mut sum: i64 = 0;
+    for item in parent() {
+        sum = wrapping_add(sum, item);
+    }
+    sum
+}
+"#;
+    assert_eq!(differential("linear_generator_delegation", source), 42);
+}
+
+#[test]
+fn linear_generator_rejects_owned_break_and_implicit_drop() {
+    for body in ["for _ in items() { break; }", "let unused = items();"] {
+        let checked = checked(&format!(
+            "linear gen fn items() -> u64 {{ yield 1; }} fn main() {{ {body} }}"
+        ));
+        assert!(
+            checked.diagnostics.iter().any(|d| d.code == "E0302"),
+            "{body}: {:#?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn generator_fuses_on_failure() {
+    let source = r#"
+gen fn quotient(divisor: u64) -> u64 eff [Fail[RuntimeError]] {
+    yield 84 / divisor;
+    yield 42;
+}
+fn main() -> u64 {
+    let mut source = quotient(0);
+    let first = handle Fail[RuntimeError] in {
+        match (inout source).next() {
+            Option::Some(_) => 0,
+            Option::None => 1,
+        }
+    } with {
+        return value => value,
+        raise(error, _) => 40,
+    };
+    let second = handle Fail[RuntimeError] in {
+        match (inout source).next() {
+            Option::Some(_) => 0,
+            Option::None => 2,
+        }
+    } with {
+        return value => value,
+        raise(error, _) => 0,
+    };
+    wrapping_add(first, second)
+}
+"#;
+    assert_eq!(differential("generator_fusion", source), 42);
+
+    let delegated = r#"
+gen fn child() -> u64 eff [Fail[u64]] {
+    yield 20;
+    Fail::raise(22);
+}
+gen fn parent() -> u64 eff [Fail[u64]] {
+    yield from child();
+    yield 100;
+}
+fn main() -> u64 {
+    let mut source = parent();
+    let first = handle Fail[u64] in {
+        source.next().unwrap_or(0)
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    };
+    let second = handle Fail[u64] in {
+        source.next().unwrap_or(0)
+    } with {
+        return value => value,
+        raise(error, _) => error,
+    };
+    let third = handle Fail[u64] in {
+        source.next().unwrap_or(0)
+    } with {
+        return value => value,
+        raise(_, _) => 1,
+    };
+    wrapping_add(first, wrapping_add(second, third))
+}
+"#;
+    assert_eq!(differential("generator_delegated_fusion", delegated), 42);
+}
+
+#[test]
+fn generator_lexical_boundaries() {
+    let ordinary = "fn gen(n: i64) -> i64 { let yield = n; yield }";
+    assert!(parser::parse(ordinary).diagnostics.is_empty());
+    for (source, code) in [
+        ("fn f() { yield 1; }", "E0222"),
+        ("fn f() { yield from inout source; }", "E0222"),
+        ("gen fn f() -> i64 { let k = || { yield 1; }; }", "E0222"),
+        (
+            "gen fn f() -> i64 { handle Fail[i64] in { yield 1; } with { raise(_, _) => (), }; }",
+            "E0222",
+        ),
+        ("gen fn f() -> i64 { return 1; }", "E0220"),
+        ("gen fn f(inout n: i64) -> i64 { yield n; }", "E0320"),
+        ("gen fn f() -> i64 { yield from inout g(); }", "E0320"),
+        (
+            "gen fn f() -> u64 { let s: Str = \"name\"; yield 1; yield s.len(); }",
+            "E0320",
+        ),
+    ] {
+        let parsed = parser::parse(source);
+        assert!(
+            parsed.diagnostics.iter().any(|d| d.code == code),
+            "{source}: expected {code}: {:#?}",
+            parsed.diagnostics
+        );
+    }
+}
+
 /// Runs `main` in the evaluator, the JIT (optimizer on and off) and, where
 /// a C compiler links, an executable; all must agree. The JIT must free
 /// every sequence itself and never free one that is not live.
@@ -228,8 +1062,8 @@ fn main() -> u64 {
     a.push_str("ab");
     let mut b = String::new();
     b.push_str("cde");
-    q.push(a);
-    q.push(b);
+    q.push(sink a);
+    q.push(sink b);
     let mut n: u64 = 0;
     for s in q {
         n = wrapping_add(n, count(s));

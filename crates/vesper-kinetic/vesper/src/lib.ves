@@ -819,3 +819,264 @@ pub fn articulation_step(
         in gravity
     )
 }
+
+// ---------------------------------------------------------------------------
+// snapshot.rs `KineticSnapshotWireHdr`: 48-byte little-endian header codec.
+
+const SNAPSHOT_HDR_LEN: u64 = 48;
+const SNAPSHOT_HASH_LEN: u64 = 32;
+const SNAPSHOT_HASH_OFF: u64 = 16;
+
+fn snap_g8(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn snap_write_le_u64(inout dst: Slice[u8], off: u64, val: u64, count: u64) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let shift = wrapping_u32(wrapping_mul(i, 8));
+        let b = wrapping_u8(wrapping_shr_u64(val, shift));
+        dst.try_set(wrapping_add(off, i), b);
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn snap_read_le_u64(in bytes: Slice[u8], off: u64, count: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let b = widen_u64(snap_g8(in bytes, wrapping_add(off, i)));
+        let shift = wrapping_u32(wrapping_mul(i, 8));
+        acc = acc | wrapping_shl_u64(b, shift);
+        i = wrapping_add(i, 1);
+    }
+    acc
+}
+
+pub fn snapshot_header_encode(
+    tick: u64,
+    active_bodies: u32,
+    manifolds: u32,
+    in hash: Slice[u8],
+    inout dst: Slice[u8]
+) -> bool {
+    if hash.len() != SNAPSHOT_HASH_LEN || dst.len() != SNAPSHOT_HDR_LEN {
+        return false;
+    }
+    snap_write_le_u64(inout dst, 0, tick, 8);
+    snap_write_le_u64(inout dst, 8, widen_u64(active_bodies), 4);
+    snap_write_le_u64(inout dst, 12, widen_u64(manifolds), 4);
+    let mut i: u64 = 0;
+    loop {
+        if i >= SNAPSHOT_HASH_LEN {
+            break;
+        }
+        let b = snap_g8(in hash, i);
+        dst.try_set(wrapping_add(SNAPSHOT_HASH_OFF, i), b);
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+pub fn snapshot_header_decode(
+    in bytes: Slice[u8],
+    inout meta: Slice[u64],
+    inout hash: Slice[u8]
+) -> bool {
+    if bytes.len() != SNAPSHOT_HDR_LEN || meta.len() < 3 || hash.len() != SNAPSHOT_HASH_LEN {
+        return false;
+    }
+    meta.try_set(0, snap_read_le_u64(in bytes, 0, 8));
+    meta.try_set(1, snap_read_le_u64(in bytes, 8, 4));
+    meta.try_set(2, snap_read_le_u64(in bytes, 12, 4));
+    let mut i: u64 = 0;
+    loop {
+        if i >= SNAPSHOT_HASH_LEN {
+            break;
+        }
+        let b = snap_g8(in bytes, wrapping_add(SNAPSHOT_HASH_OFF, i));
+        hash.try_set(i, b);
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// snapshot.rs `hash_world`: 40-byte little-endian body record packing (10 u32 words).
+
+const SNAPSHOT_BODY_WORDS: u64 = 10;
+const SNAPSHOT_BODY_RECORD_LEN: u64 = 40;
+
+pub fn snapshot_body_record_encode(in words: Slice[u32], inout dst: Slice[u8]) -> bool {
+    if words.len() != SNAPSHOT_BODY_WORDS || dst.len() != SNAPSHOT_BODY_RECORD_LEN {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= SNAPSHOT_BODY_WORDS {
+            break;
+        }
+        let w = match words.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        snap_write_le_u64(inout dst, wrapping_mul(i, 4), widen_u64(w), 4);
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// rollback.rs `SnapshotRing`: capacity, world validation, and ring slot selection.
+
+const ROLLBACK_MAX_CAPACITY: u64 = 65536;
+const ROLLBACK_OK: u8 = 0;
+const ROLLBACK_FOREIGN_WORLD: u8 = 1;
+const ROLLBACK_WORLD_SHAPE: u8 = 2;
+const ROLLBACK_RING_FULL: u64 = 0xffffffffffffffff;
+
+pub fn rollback_capacity_ok(capacity: u64) -> bool {
+    capacity != 0 && capacity <= ROLLBACK_MAX_CAPACITY
+}
+
+pub fn rollback_check_world(
+    world_id: u64,
+    ring_world_id: u64,
+    body_count: u64,
+    ring_body_count: u64
+) -> u8 {
+    if world_id != ring_world_id {
+        return ROLLBACK_FOREIGN_WORLD;
+    }
+    if body_count != ring_body_count {
+        return ROLLBACK_WORLD_SHAPE;
+    }
+    ROLLBACK_OK
+}
+
+pub fn rollback_find_free_slot(in occupied: Slice[u8], next: u64) -> u64 {
+    let n = occupied.len();
+    if n == 0 {
+        return ROLLBACK_RING_FULL;
+    }
+    let start = if next >= n { 0 } else { next };
+    let mut s: u64 = start;
+    loop {
+        if s >= n {
+            break;
+        }
+        if snap_g8(in occupied, s) == 0 {
+            return s;
+        }
+        s = wrapping_add(s, 1);
+    }
+    s = 0;
+    loop {
+        if s >= start {
+            break;
+        }
+        if snap_g8(in occupied, s) == 0 {
+            return s;
+        }
+        s = wrapping_add(s, 1);
+    }
+    ROLLBACK_RING_FULL
+}
+
+pub fn rollback_next_slot(slot: u64, capacity: u64) -> u64 {
+    if capacity == 0 {
+        return 0;
+    }
+    let next = wrapping_add(slot, 1);
+    if next >= capacity {
+        return 0;
+    }
+    next
+}
+
+pub fn rollback_check_ticket(ticket_ring_id: u64, ring_id: u64) -> bool {
+    ticket_ring_id == ring_id
+}
+
+pub fn rollback_count_occupied(in occupied: Slice[u8]) -> u64 {
+    let n = occupied.len();
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        if snap_g8(in occupied, i) != 0 {
+            count = wrapping_add(count, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// tile.rs `TiledBodies`: tile count for `len` bodies (16 bodies per tile).
+
+pub fn tile_count_for_bodies(len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    wrapping_add(wrapping_sub(len, 1) >> 4, 1)
+}
+
+pub fn tile_in_bounds(index: u64, len: u64) -> bool {
+    index < len
+}
+
+// ---------------------------------------------------------------------------
+// detfloat.rs `canonical_nan_bits`: checks that every 32-bit or 64-bit LE lane
+// in `bits` is the canonical quiet NaN (`0x7fc00000` or `0x7ff8000000000000`).
+
+const CANONICAL_NAN_F32: u64 = 0x7fc00000;
+const CANONICAL_NAN_F64: u64 = 0x7ff8000000000000;
+
+pub fn detfloat_canonical_nan_bits(lane_bits: u32, in bits: Slice[u8]) -> bool {
+    let n = bits.len();
+    if lane_bits == 32 {
+        if (n & 3) != 0 {
+            return false;
+        }
+        let mut off: u64 = 0;
+        loop {
+            if off >= n {
+                break;
+            }
+            if snap_read_le_u64(in bits, off, 4) != CANONICAL_NAN_F32 {
+                return false;
+            }
+            off = wrapping_add(off, 4);
+        }
+        return true;
+    }
+    if lane_bits == 64 {
+        if (n & 7) != 0 {
+            return false;
+        }
+        let mut off: u64 = 0;
+        loop {
+            if off >= n {
+                break;
+            }
+            if snap_read_le_u64(in bits, off, 8) != CANONICAL_NAN_F64 {
+                return false;
+            }
+            off = wrapping_add(off, 8);
+        }
+        return true;
+    }
+    false
+}

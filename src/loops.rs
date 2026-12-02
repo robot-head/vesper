@@ -24,13 +24,14 @@
 //! `break` or `return` must not drop a live `linear` value. The Place IR
 //! (`loops/ir.rs`) lowers them to a cyclic CFG whose loop headers start with
 //! [`crate::ir::Op::Loop`], so backends without loop support (the verified
-//! backend, Wasm, eBPF, batch JIT) refuse them through their typed
-//! unsupported-operation paths. The evaluator and the native Cranelift
-//! backend run the CFG directly in constant stack.
+//! backend, eBPF, batch JIT) refuse them through their typed
+//! unsupported-operation paths. The evaluator, native Cranelift backend and
+//! non-CPS Wasm lowering run the CFG directly in constant stack.
+//! Lean extraction represents pure loop CFGs with recursive definitions.
 
-/// The Lean extractor's typed refusal for loops and early exits.
-pub const LEAN_REFUSAL: &str = "Lean extraction does not model loop, for, break or return yet; \
-    write the iteration as a tail-recursive function";
+/// The Lean extractor's typed refusal for unsupported control transfers.
+pub const LEAN_REFUSAL: &str = "Lean extraction requires a pure CFG for iterative control flow \
+    and a tail expression for returns";
 
 /// The native backends' typed refusal for `Box[T]` values in a function
 /// with loops or early exits whose drops the elaboration could not plan
@@ -40,7 +41,7 @@ pub const BOX_REFUSAL: &str = "Box values in this function with loop, for, break
     are not reclaimed natively; move the loop into a function without boxes";
 
 /// The Wasm backend's typed refusal ([`crate::wasm_backend::Unsupported::Operation`]).
-pub const WASM_REFUSAL: &str = "Wasm lowering requires acyclic control flow and local returns";
+pub const WASM_REFUSAL: &str = "Wasm lowering requires local returns and acyclic CPS control flow";
 
 /// Whether a parsed module uses this feature's syntax (`loop`, `for`,
 /// `break`, `return`, or `let mut`). The self-hosted Stage 1 front end in

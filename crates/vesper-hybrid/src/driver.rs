@@ -20,7 +20,6 @@ use std::{
 
 use vesper::{
     check, ir, lean, native, native_verifiers::NativeVerifier, optimize, packages, parser,
-    runtime::Runtime,
 };
 
 #[rustfmt::skip]
@@ -467,6 +466,7 @@ impl Session {
         // runs no `Parse` for a package (#1893).
         self.parsed = Some(parser::Parse {
             module: std::mem::take(&mut assembled.module),
+            constants: vec![],
             green: parser::parse("").green,
             diagnostics: vec![],
         });

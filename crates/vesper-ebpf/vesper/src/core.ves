@@ -624,6 +624,20 @@ fn field_value(kind: u64, bits: u64, width: u64, size: u64, signed: bool, inout 
     0
 }
 
+pub fn field_value_word(
+    kind: u64,
+    bits: u64,
+    width: u64,
+    size: u64,
+    signed: bool,
+    inout dst: Slice[u64]
+) -> u64 {
+    let mut val: u64 = 0;
+    let status = field_value(kind, bits, width, size, signed, inout val);
+    dst.try_set(0, val);
+    status
+}
+
 fn is_field(kind: u64) -> bool {
     kind <= CoreReloc::FieldRshiftU64
 }
@@ -1080,4 +1094,186 @@ pub fn target_value(
     }
     bad = 0;
     combine(kind, in w[1..w.len()], inout value)
+}
+
+pub fn essential_name_len(in n: Slice[u8]) -> u64 {
+    essential_len(in n, 0, n.len())
+}
+
+pub fn names_match_slices(in local: Slice[u8], in target: Slice[u8]) -> bool {
+    let tlen = target.len();
+    if tlen == 0 {
+        return local.len() == 0;
+    }
+    let le = essential_len(in local, 0, local.len());
+    let tes = essential_len(in target, 0, tlen);
+    le == tes && same_bytes(in local, 0, in target, 0, le)
+}
+
+const LOCAL_TAG_VOID: u64 = 0;
+const LOCAL_TAG_INT: u64 = 1;
+const LOCAL_TAG_PTR: u64 = 2;
+const LOCAL_TAG_ARRAY: u64 = 3;
+const LOCAL_TAG_STRUCT: u64 = 4;
+const LOCAL_TAG_ENUM: u64 = 5;
+
+pub fn kind_compatible_tags(local_tag: u64, local_union: bool, target_kind: u64) -> bool {
+    if local_tag == LOCAL_TAG_STRUCT {
+        if local_union {
+            target_kind == BtfKind::Union
+        } else {
+            target_kind == BtfKind::Struct
+        }
+    } else if local_tag == LOCAL_TAG_INT || local_tag == LOCAL_TAG_ENUM {
+        target_kind == BtfKind::Int || target_kind == BtfKind::Enum
+    } else if local_tag == LOCAL_TAG_PTR {
+        target_kind == BtfKind::Ptr
+    } else if local_tag == LOCAL_TAG_ARRAY {
+        target_kind == BtfKind::Array
+    } else if local_tag == LOCAL_TAG_VOID {
+        target_kind == BtfKind::Void
+    } else {
+        false
+    }
+}
+
+const BYTE_COLON: u8 = 58;
+const BYTE_ZERO_U64: u64 = 48;
+const DECIMAL_BASE: u64 = 10;
+const MAX_DIV_U32: u64 = 1000000000;
+
+pub fn access_string(in access: Slice[u64]) -> ChunkSeq[u8] {
+    let n = access.len();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        if i > 0 {
+            r#out.push(BYTE_COLON);
+        }
+        let v = match access.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        let mut div: u64 = 1;
+        loop {
+            if div >= MAX_DIV_U32 || v < wrapping_mul(div, DECIMAL_BASE) {
+                break;
+            }
+            div = wrapping_mul(div, DECIMAL_BASE);
+        }
+        let mut rem = v;
+        loop {
+            let d = udiv(rem, div);
+            r#out.push(wrapping_u8(wrapping_add(BYTE_ZERO_U64, d)));
+            rem = wrapping_sub(rem, wrapping_mul(d, div));
+            if div == 1 {
+                break;
+            }
+            div = udiv(div, DECIMAL_BASE);
+        }
+        i = wrapping_add(i, 1);
+    }
+    r#out
+}
+
+const FLAG_FIELD: u64 = 1;
+const FLAG_TYPE: u64 = 2;
+const FLAG_NEEDS_LOCAL_ID: u64 = 4;
+const FLAG_EXISTS: u64 = 8;
+const FLAG_ENUMVAL: u64 = 16;
+
+pub fn kind_flags(code: u64) -> u64 {
+    if code == CoreReloc::FieldByteOffset
+        || code == CoreReloc::FieldByteSize
+        || code == CoreReloc::FieldSigned
+        || code == CoreReloc::FieldLshiftU64
+        || code == CoreReloc::FieldRshiftU64
+    {
+        FLAG_FIELD
+    } else if code == CoreReloc::FieldExists {
+        FLAG_FIELD | FLAG_EXISTS
+    } else if code == CoreReloc::TypeIdLocal || code == CoreReloc::TypeIdTarget {
+        FLAG_TYPE | FLAG_NEEDS_LOCAL_ID
+    } else if code == CoreReloc::TypeExists || code == CoreReloc::TypeMatches {
+        FLAG_TYPE | FLAG_EXISTS
+    } else if code == CoreReloc::TypeSize {
+        FLAG_TYPE
+    } else if code == CoreReloc::EnumvalExists {
+        FLAG_EXISTS | FLAG_ENUMVAL
+    } else if code == CoreReloc::EnumvalValue {
+        FLAG_ENUMVAL
+    } else {
+        0
+    }
+}
+
+const BYTE_PLUS: u8 = 43;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const U32_MAX_VAL: u64 = 4294967295;
+const ARR_BAD_INDEX: u64 = 18446744073709551615;
+const ARR_OUT_OF_RANGE: u64 = 18446744073709551614;
+
+pub fn parse_array_index(in s: Slice[u8], len: u64) -> u64 {
+    let n = s.len();
+    if n == 0 {
+        return ARR_BAD_INDEX;
+    }
+    let first = match s.try_get(0) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    };
+    let mut i: u64 = if first == BYTE_PLUS { 1 } else { 0 };
+    if i >= n {
+        return ARR_BAD_INDEX;
+    }
+    let mut acc: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let b = match s.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        if b < BYTE_ZERO || b > BYTE_NINE {
+            return ARR_BAD_INDEX;
+        }
+        let digit = widen_u64(wrapping_sub(b, BYTE_ZERO));
+        acc = wrapping_add(wrapping_mul(acc, DECIMAL_BASE), digit);
+        if acc > U32_MAX_VAL {
+            return ARR_BAD_INDEX;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if acc >= len { ARR_OUT_OF_RANGE } else { acc }
+}
+
+const PTR_SIZE_U64: u64 = 8;
+
+pub fn local_type_size(base_tag: u64, base_size: u64, in array_lens: Slice[u64]) -> u64 {
+    let mut total = if base_tag == LOCAL_TAG_VOID {
+        0
+    } else if base_tag == LOCAL_TAG_PTR {
+        PTR_SIZE_U64
+    } else {
+        base_size
+    };
+    let n = array_lens.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let len = match array_lens.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        total = wrapping_mul(total, len);
+        i = wrapping_add(i, 1);
+    }
+    total
 }

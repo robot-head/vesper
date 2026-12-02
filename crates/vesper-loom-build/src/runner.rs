@@ -347,7 +347,16 @@ impl Runner {
             return Err(BuildError::IdentityMismatch);
         }
         self.check_destination(prepared, dest, options.destination)?;
-        if options.cache != CachePolicy::Uncached && !self.identity.is_complete() {
+        let cache_policy = match options.cache {
+            CachePolicy::ReadWrite => 0u8,
+            CachePolicy::Verify => 1,
+            CachePolicy::Uncached => 2,
+        };
+        let lookup_action = crate::binding::build_runner_cache_lookup_action(
+            cache_policy,
+            self.identity.is_complete(),
+        );
+        if lookup_action == 1 {
             return Err(BuildError::UnknownFingerprint {
                 missing: self.identity.missing(),
             });
@@ -356,16 +365,22 @@ impl Runner {
 
         let mut existing = None;
         let mut repaired = false;
-        if options.cache != CachePolicy::Uncached {
+        if lookup_action == 2 {
             match self.lookup_verified(prepared) {
                 Ok(found) => existing = found,
-                Err(reason) => match options.on_corrupt {
-                    CorruptionPolicy::Fail => return Err(BuildError::CorruptCache { key, reason }),
-                    CorruptionPolicy::Rebuild => repaired = true,
-                },
+                Err(reason) => {
+                    let on_corrupt = match options.on_corrupt {
+                        CorruptionPolicy::Fail => 0u8,
+                        CorruptionPolicy::Rebuild => 1,
+                    };
+                    if crate::binding::build_runner_corrupt_action(on_corrupt) == 0 {
+                        return Err(BuildError::CorruptCache { key, reason });
+                    }
+                    repaired = true;
+                }
             }
         }
-        if options.cache == CachePolicy::ReadWrite
+        if crate::binding::build_runner_hit_ok(cache_policy, existing.is_some())
             && let Some(hit) = existing.take()
         {
             self.place(&hit.tree, dest, options.destination)?;
@@ -374,16 +389,22 @@ impl Runner {
 
         let fresh = self.run_step(prepared)?;
         let mut newly_recorded = false;
+        let ids_equal = existing
+            .as_ref()
+            .is_some_and(|prev| prev.manifest_id == fresh.manifest_id);
+        if crate::binding::build_runner_divergent_output(
+            cache_policy,
+            existing.is_some(),
+            ids_equal,
+        ) {
+            let prev = existing.as_ref().expect("divergent output requires prev");
+            return Err(BuildError::DivergentOutput {
+                key,
+                existing: prev.manifest_id,
+                proposed: fresh.manifest_id,
+            });
+        }
         if options.cache != CachePolicy::Uncached {
-            if let Some(prev) = &existing
-                && prev.manifest_id != fresh.manifest_id
-            {
-                return Err(BuildError::DivergentOutput {
-                    key,
-                    existing: prev.manifest_id,
-                    proposed: fresh.manifest_id,
-                });
-            }
             match self
                 .store
                 .publish_derivation(&prepared.inputs, fresh.manifest_id)
@@ -402,11 +423,11 @@ impl Runner {
             }
         }
         self.place(&fresh.tree, dest, options.destination)?;
-        let status = match (options.cache, repaired) {
-            (CachePolicy::Uncached, _) => CacheStatus::Uncached,
-            (_, true) => CacheStatus::Repaired,
-            (CachePolicy::Verify, false) => CacheStatus::Verified,
-            (CachePolicy::ReadWrite, false) => CacheStatus::Miss,
+        let status = match crate::binding::build_runner_exec_status(cache_policy, repaired) {
+            4 => CacheStatus::Uncached,
+            2 => CacheStatus::Repaired,
+            3 => CacheStatus::Verified,
+            _ => CacheStatus::Miss,
         };
         Ok(outcome(&fresh, key, status, newly_recorded, true, dest))
     }
@@ -420,16 +441,18 @@ impl Runner {
         let entries = fs::read_dir(&self.scratch).map_err(io("read scratch", &self.scratch))?;
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if !name.to_string_lossy().starts_with(RUN_PREFIX) {
-                continue;
-            }
+            let name_str = name.to_string_lossy();
+            let min_age_ns = u64::try_from(min_age.as_nanos()).unwrap_or(u64::MAX);
             let old = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age >= min_age);
-            if old {
+                .is_some_and(|age| {
+                    let age_ns = u64::try_from(age.as_nanos()).unwrap_or(u64::MAX);
+                    crate::binding::build_runner_sweep_age_ok(age_ns, min_age_ns)
+                });
+            if crate::binding::build_runner_sweep_entry_ok(&name_str, old) {
                 remove_tree(&entry.path()).map_err(io("remove stale run", entry.path()))?;
                 removed += 1;
             }
@@ -466,7 +489,10 @@ impl Runner {
             .canonicalize()
             .map_err(io("canonicalize store", self.store.root()))?;
         for host in &prepared.hosts {
-            if full.starts_with(host) || host.starts_with(&full) {
+            if crate::binding::build_paths_overlap_sym(
+                full.starts_with(host),
+                host.starts_with(&full),
+            ) {
                 return Err(RequestError::LayoutOverlap {
                     what: "destination",
                     path: full,
@@ -478,16 +504,25 @@ impl Runner {
         // Both directions: replacing an ancestor of the store or scratch
         // area would delete it along with the old destination.
         for area in [&store_root, &self.scratch] {
-            if full.starts_with(area) || area.starts_with(&full) {
+            if crate::binding::build_paths_overlap_sym(
+                full.starts_with(area),
+                area.starts_with(&full),
+            ) {
                 return Err(bad("overlaps the store or scratch area"));
             }
         }
         match fs::symlink_metadata(dest) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(bad(&e.to_string())),
-            Ok(_) if policy == DestinationPolicy::CreateNew => Err(bad("already exists")),
-            Ok(m) if m.is_dir() => Ok(()),
-            Ok(_) => Err(bad("exists and is not a directory")),
+            Ok(m) => match crate::binding::build_runner_dest_check(
+                true,
+                m.is_dir(),
+                policy == DestinationPolicy::CreateNew,
+            ) {
+                0 => Ok(()),
+                1 => Err(bad("already exists")),
+                _ => Err(bad("exists and is not a directory")),
+            },
         }
     }
 
@@ -499,7 +534,10 @@ impl Runner {
             Ok(Some(id)) => id,
             Err(e) => return Err(format!("derivation record: {e}")),
         };
-        if id.domain != Domain::Artifact || id.kind != ObjectKind::Blob {
+        if !crate::binding::build_runner_artifact_id_ok(
+            id.domain == Domain::Artifact,
+            id.kind == ObjectKind::Blob,
+        ) {
             return Err(format!("record names {id}, not an artifact blob"));
         }
         let bytes = self
@@ -507,7 +545,8 @@ impl Runner {
             .read_blob(&id)
             .map_err(|e| format!("manifest {id}: {e}"))?;
         let manifest = ResultManifest::decode(&bytes).map_err(|e| format!("manifest {id}: {e}"))?;
-        if manifest.key != prepared.key.to_string() {
+        let expected_key = prepared.key.to_string();
+        if !crate::binding::build_runner_manifest_key_ok(&manifest.key, &expected_key) {
             return Err(format!("manifest {id} belongs to {}", manifest.key));
         }
         let tree = parse_id(&manifest.output_tree, ObjectKind::Tree)?;
@@ -560,7 +599,7 @@ impl Runner {
                         .store
                         .verify_object(&child)
                         .map_err(|e| format!("{child}: {e}"))?;
-                    if size != entry.size {
+                    if !crate::binding::build_runner_entry_size_ok(size, entry.size) {
                         return Err(format!("{child}: size {size} != recorded {}", entry.size));
                     }
                     out.push(OutputFile { path, bytes: size });
@@ -591,22 +630,28 @@ impl Runner {
 
         let step = self.engine.component(prepared.component, &req.component)?;
         let report = self.engine.run(&step, &config, req)?;
-        let outcome = match report.result {
-            Err(diagnostics) => return Err(BuildError::GuestFailed { diagnostics }),
-            Ok(o) if o.diagnostics.iter().any(|d| d.severity == Severity::Error) => {
-                return Err(BuildError::GuestFailed {
-                    diagnostics: o.diagnostics,
-                });
-            }
-            Ok(o) => o,
-        };
+        let has_error_diag = report
+            .result
+            .as_ref()
+            .is_ok_and(|o| o.diagnostics.iter().any(|d| d.severity == Severity::Error));
+        let outcome =
+            if crate::binding::build_runner_guest_outcome_ok(report.result.is_ok(), has_error_diag)
+            {
+                report.result.expect("guest_outcome_ok requires Ok")
+            } else {
+                let diagnostics = match report.result {
+                    Err(diagnostics) => diagnostics,
+                    Ok(o) => o.diagnostics,
+                };
+                return Err(BuildError::GuestFailed { diagnostics });
+            };
         for (guest, tree, dir) in &materialized {
             let after = self.store.ingest_dir(Domain::Source, dir).map_err(|_| {
                 BuildError::InputMutatedDuringRun {
                     guest_path: (*guest).clone(),
                 }
             })?;
-            if after.id != **tree {
+            if !crate::binding::build_runner_ids_equal(&after.id.to_string(), &tree.to_string()) {
                 return Err(BuildError::InputMutatedDuringRun {
                     guest_path: (*guest).clone(),
                 });
@@ -671,7 +716,12 @@ impl Runner {
                 Err(e) => Err(e.into()),
             };
         }
-        if policy == DestinationPolicy::CreateNew {
+        if crate::binding::build_runner_dest_check(
+            true,
+            true,
+            policy == DestinationPolicy::CreateNew,
+        ) == 1
+        {
             return Err(BuildError::Destination {
                 path: dest.to_owned(),
                 reason: "appeared during the build".into(),
@@ -718,7 +768,7 @@ fn snapshot_stable(
     let first = snap()?;
     between();
     let second = snap()?;
-    if first != second {
+    if !crate::binding::build_runner_ids_equal(&first.to_string(), &second.to_string()) {
         return Err(BuildError::InputChangedDuringSnapshot {
             guest_path: guest_path.to_owned(),
             first,
@@ -732,7 +782,8 @@ fn parse_id(text: &str, kind: ObjectKind) -> Result<ObjectId, String> {
     let id: ObjectId = text
         .parse()
         .map_err(|_| format!("invalid object id `{text}`"))?;
-    if id.domain != Domain::Artifact || id.kind != kind {
+    if !crate::binding::build_runner_artifact_id_ok(id.domain == Domain::Artifact, id.kind == kind)
+    {
         return Err(format!("{id} is not an artifact {}", kind.as_str()));
     }
     Ok(id)

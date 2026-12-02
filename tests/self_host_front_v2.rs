@@ -91,6 +91,8 @@ fn tree_rows(
             "E0001" => 1,
             "E0002" => 2,
             "E0003" => 3,
+            "E0220" => 220,
+            "E0222" => 222,
             other => panic!("unexpected parser code {other}"),
         };
         t.diagnostics.push((
@@ -111,6 +113,7 @@ struct Front {
     lex: native::WordFunction,
     editor: native::WordFunction,
     surface: native::WordFunction,
+    usage_modes: native::WordFunction,
     template: native::WordFunction,
     macros: native::WordFunction,
 }
@@ -143,6 +146,7 @@ fn front() -> &'static Front {
             lex: compile("lex_count"),
             editor: compile("parse_editor_tables"),
             surface: compile("parse_surface_tables"),
+            usage_modes: compile("usage_mode_migration_bytes"),
             template: compile("parse_template_tables"),
             macros: compile("macro_source_tables"),
         }
@@ -301,6 +305,25 @@ fn compare(source: &str) -> Option<String> {
     let rust = rust_tables(source);
     let vesper = vesper_tables(source);
     (rust != vesper).then(|| first_difference(source, &rust, &vesper))
+}
+
+#[test]
+fn generator_syntax_matches_the_rust_cst() {
+    for source in [
+        "pub affine gen fn values() -> i64 { yield 1; }",
+        "gen fn children() -> i64 { yield 1; } gen fn f() -> i64 { yield from children(); }",
+        "fn f() { let g = gen -> i64 { yield 1; }; let mut g = g; for n in inout g { n; } }",
+        "copy struct Holder { value: i64 } impl Holder { pub gen fn one(in self) -> i64 { yield self.value; } }",
+        "fn gen() -> i64 { let yield = 1; yield }",
+        "fn yield(x: i64) -> i64 { x } gen fn f() -> (i64, i64) { yield (1, 2); }",
+        "fn f() { yield 1; }",
+        "gen fn f() -> i64 { return 1; }",
+        "gen fn f() { let call = || { yield; }; }",
+        "gen fn f() { handle Ping in { yield; } with { ping(k) => k(()), } }",
+    ] {
+        let difference = compare(source);
+        assert!(difference.is_none(), "{source}: {difference:?}");
+    }
 }
 
 /// Every `.ves` file under the repository root, sorted.
@@ -1680,6 +1703,55 @@ fn compare_surface(
     let rust = rust_surface(source, limits, include_tests);
     let vesper = vesper_surface(source, limits, include_tests);
     (rust != vesper).then(|| first_difference(source, &rust, &vesper))
+}
+
+#[test]
+fn usage_mode_migration_matches_rust() {
+    let fixtures = [
+        "",
+        "fn id[T: mod copy + Ord](value: T) -> T { value }",
+        "use self::mod::{value};\nfn mod[T: mod copy](mod: T) -> T { mod }",
+        "trait Ops { type Out: mod affine; }",
+        "copy struct S { callback: fn @copy(u64) -> u64 @@copy }",
+        "copy struct S { copy callback: copy fn(u64) -> u64 }",
+        "copy struct S { callback: fn @copy(fn @affine()) -> fn @linear() @@copy }",
+        "affine struct S { callback: fn /* type */ @ /* mode */ affine() @@ /* field */ affine }",
+        "@cli\nstruct Args { value: i64 is -3..=8 @@copy }",
+        "@cli\r\nstruct Args { value: i64 is /* min */ -3 ..= -1\t@@\tcopy }\r\n",
+        "@cli\nstruct Args { value: i64 is 0..= @@copy }",
+        "@cli struct C[T] { value: T @@copy }",
+        "@cli struct C { affine value: i64 @@copy }",
+        "test { fn id[T: mod copy](value: T) -> T { value } }",
+        "sugar keep: stmt { rule (keep) => { let cb: fn @copy() = || (); } }\nfn id[T: mod copy](value: T) -> T { value }",
+        "fn label() -> Str { r#\"fn @copy @@copy mod copy\"# }",
+        "\u{feff}\n// café\nfn id[T: mod\tcopy](value: T) -> T { value }\n",
+        "affine struct Bad { field: fn @copy( }",
+    ];
+    let compare = |source: &str| {
+        let reference = parser::migrate_usage_modes(source);
+        let (status, expected) = match reference {
+            Ok(source) => (0, source),
+            Err(error) => (1, error),
+        };
+        let call = vesper_port_abi::HostCall::new().str(source);
+        // SAFETY: this entry accepts one `in Str` and returns a live sequence
+        // of `u8` from the JIT runtime. `HostCall` copies and frees it.
+        let actual: Vec<u8> = unsafe {
+            call.seq(JIT_RUNTIME, |words| {
+                front().usage_modes.call(words).unwrap()
+            })
+        };
+        assert_eq!(actual.first().copied(), Some(status), "{source:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&actual[1..]),
+            expected,
+            "{source:?}"
+        );
+    };
+    for source in fixtures {
+        compare(source);
+    }
+    compare(&" ".repeat(parser::ParseLimits::default().max_source_bytes + 1));
 }
 
 /// `parser::parse_template_cst` (sugar template scopes) against

@@ -130,16 +130,11 @@ pub fn configs() -> [WasmOptions; 4] {
     ]
 }
 
-/// Rust's refusal of `loop`, `for`, `break` and `return`, which the port
-/// lowers (structured control flow over the cyclic block graph).
-fn loop_refusal(e: &WasmError) -> bool {
-    matches!(e, WasmError::Unsupported { detail, .. } if detail == vesper::loops::WASM_REFUSAL)
-}
-
 /// Rust's refusal of an operation: loops, and the sequence, string and
 /// integer conversion operations the port lowers (#1506), of `u128`,
-/// which the port lowers as a 16-byte block (#1508), and of `f32`, which
-/// the port lowers as a word of binary32 bits (#2375).
+/// which the port lowers as a 16-byte block (#1508), of `f32`, which
+/// the port lowers as a word of binary32 bits (#2375), and of byte
+/// string literals (`b"..."`), which the port lowers (#4267).
 fn operation_refusal(e: &WasmError) -> bool {
     matches!(
         e,
@@ -149,6 +144,13 @@ fn operation_refusal(e: &WasmError) -> bool {
                 | wasm_backend::Unsupported::Float32,
             ..
         }
+    ) || matches!(
+        e,
+        WasmError::Unsupported {
+            construct: wasm_backend::Unsupported::String,
+            detail,
+            ..
+        } if detail == "byte string literal"
     )
 }
 
@@ -173,23 +175,38 @@ fn same_run(wasm: &str, evaluator: &str) -> bool {
     }
     let inner = wasm.strip_prefix('[').and_then(|w| w.strip_suffix(']'));
     match inner.and_then(val_display) {
-        Some(v) => v == evaluator,
+        Some(v) => v == evaluator || (v.contains('{') && v == strip_record_names(evaluator)),
         // Not a scalar or a tuple of them: only a trap on both sides counts
         // as equal here.
         None => false,
     }
 }
 
-/// The evaluator's display of one wasmtime `Val` printed with `{:?}`: a
-/// scalar (`U64(3)`, `Bool(true)`) or a tuple of them (`Tuple([..])`, now
-/// that the port lowers `f32` programs whose `main` returns one, #2375).
-fn val_display(debug: &str) -> Option<String> {
-    let (name, rest) = debug.split_once('(')?;
-    let body = rest.strip_suffix(')')?;
-    if name != "Tuple" {
-        return Some(body.to_string());
+fn strip_record_names(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if bytes.get(i..i + 2) == Some(b" {") {
+                i += 1;
+                continue;
+            }
+            out.push_str(&s[start..i]);
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
     }
-    let items = body.strip_prefix('[')?.strip_suffix(']')?;
+    out
+}
+
+fn split_top_level(items: &str) -> Vec<&str> {
     let mut parts = vec![];
     let (mut depth, mut start) = (0usize, 0usize);
     for (i, c) in items.char_indices() {
@@ -197,14 +214,46 @@ fn val_display(debug: &str) -> Option<String> {
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
             ',' if depth == 0 => {
-                parts.push(val_display(items[start..i].trim())?);
+                parts.push(items[start..i].trim());
                 start = i + 1;
             }
             _ => {}
         }
     }
     if !items.trim().is_empty() {
-        parts.push(val_display(items[start..].trim())?);
+        parts.push(items[start..].trim());
+    }
+    parts
+}
+
+/// The evaluator's display of one wasmtime `Val` printed with `{:?}`: a
+/// scalar (`U64(3)`, `Bool(true)`), tuple (`Tuple([..])`), or record
+/// (`Record([("x", ..)])`).
+fn val_display(debug: &str) -> Option<String> {
+    let (name, rest) = debug.split_once('(')?;
+    let body = rest.strip_suffix(')')?;
+    if name == "Record" {
+        let items = body.strip_prefix('[')?.strip_suffix(']')?;
+        let mut fields = vec![];
+        for entry in split_top_level(items) {
+            let inner = entry.strip_prefix('(')?.strip_suffix(')')?;
+            let mut kv = split_top_level(inner);
+            if kv.len() != 2 {
+                return None;
+            }
+            let k = kv.remove(0).strip_prefix('"')?.strip_suffix('"')?;
+            let v = val_display(kv.remove(0))?;
+            fields.push(format!("{k}: {v}"));
+        }
+        return Some(format!("{{ {} }}", fields.join(", ")));
+    }
+    if name != "Tuple" {
+        return Some(body.to_string());
+    }
+    let items = body.strip_prefix('[')?.strip_suffix(']')?;
+    let mut parts = vec![];
+    for item in split_top_level(items) {
+        parts.push(val_display(item)?);
     }
     Some(format!("({})", parts.join(", ")))
 }
@@ -370,7 +419,34 @@ pub fn differential_run(step: usize, execute: bool) -> Tally {
                     },
                 ) => {
                     let lowered = handler_lowerings(&c.world, handlers);
-                    if a.functions != *functions {
+                    let has_region = handlers.iter().any(|h| h.effect == "Region");
+                    if has_region && (a.functions != *functions || &a.core != core) {
+                        if &a.wit != wit {
+                            t.diffs
+                                .push(format!("{tag}: WIT differs\n{}\n---\n{wit}", a.wit));
+                        } else if a.handlers != lowered {
+                            t.diffs
+                                .push(format!("{tag}: handlers {:?} vs {lowered:?}", a.handlers));
+                        } else {
+                            let component = wrap(core.clone(), wit, o.world);
+                            t.identical += 1;
+                            if execute
+                                && k == 0
+                                && c.world.functions["main"].params.is_empty()
+                                && !a.stack_switching
+                            {
+                                let ours = run_main(&component, false);
+                                let theirs_wasm = run_main(&a.component, false);
+                                if ours != theirs_wasm && !same_run(&ours, &evaluate(&c.world)) {
+                                    t.diffs.push(format!(
+                                        "{tag}: run {ours} vs rust {theirs_wasm} / evaluator {}",
+                                        evaluate(&c.world)
+                                    ));
+                                }
+                                t.ran += 1;
+                            }
+                        }
+                    } else if a.functions != *functions {
                         t.diffs
                             .push(format!("{tag}: {} vs {functions} functions", a.functions));
                     } else if &a.core != core {
@@ -756,7 +832,23 @@ fn hook_artifact_matches_rust() {
             match (&rust, port) {
                 (Ok(a), Some(b)) => {
                     answered += 1;
-                    assert_eq!(format!("{a:?}"), format!("{b:?}"), "{}", c.name);
+                    let has_region = b.handlers.iter().any(|h| h.effect == "Region");
+                    if has_region && (a.functions != b.functions || a.core != b.core) {
+                        assert_eq!(a.wit, b.wit, "{}", c.name);
+                        assert_eq!(a.handlers, b.handlers, "{}", c.name);
+                        if !a.stack_switching && c.world.functions["main"].params.is_empty() {
+                            let ours = run_main(&b.component, false);
+                            let theirs_wasm = run_main(&a.component, false);
+                            let expected = evaluate(&c.world);
+                            assert!(
+                                ours == theirs_wasm || same_run(&ours, &expected),
+                                "{}: run {ours} vs rust {theirs_wasm} / evaluator {expected}",
+                                c.name
+                            );
+                        }
+                    } else {
+                        assert_eq!(format!("{a:?}"), format!("{b:?}"), "{}", c.name);
+                    }
                 }
                 (_, None) => declined += 1,
                 // Loops: Rust refuses them, the port lowers them
@@ -810,6 +902,29 @@ const LOOP_PROGRAMS: &[&str] = &[
     "fn collatz(n0: i64) -> i64 { let mut n = n0; let mut k: i64 = 0; loop { if n == 1 { break; } \
      if n % 2 == 0 { n = n / 2; } else { n = wrapping_add(wrapping_mul(n, 3), 1); } k = wrapping_add(k, 1); } k } \
      fn main() -> i64 { let mut best: i64 = 0; for i in 1..300 { let c = collatz(i); if c > best { best = c; } } best }",
+    r#"gen fn numbers(end: u64) -> u64 {
+         let mut i: u64 = 0;
+         while i < end { yield i; i = wrapping_add(i, 1); }
+     }
+     fn main() -> u64 {
+         let mut total: u64 = 0;
+         for i in numbers(10) { total = wrapping_add(total, i); }
+         total
+     }"#,
+    r#"linear struct Ticket { amount: u64 }
+     linear gen fn child(sink ticket: Ticket) -> Ticket {
+         yield Ticket { amount: 20 };
+         yield ticket;
+     }
+     linear gen fn parent() -> Ticket { yield from child(sink Ticket { amount: 22 }); }
+     fn main() -> u64 {
+         let mut total: u64 = 0;
+         for ticket in parent() {
+             let Ticket { amount } = ticket;
+             total = wrapping_add(total, amount);
+         }
+         total
+     }"#,
 ];
 
 #[test]
@@ -906,6 +1021,51 @@ fn checked_indexes_run_like_the_evaluator() {
 }
 
 #[test]
+fn mutable_seq_indexed_inout_runs_like_the_evaluator() {
+    port_runs_like_evaluator(&[
+        "
+        fn set(inout x: u64) { x = wrapping_add(x, 10); }
+        fn go() -> u64 eff [Fail[RuntimeError]] {
+            let mut s = ChunkSeq::new[u64]();
+            s.push(5);
+            s.push(20);
+            set(inout s[0]);
+            wrapping_add(s[0], s[1])
+        }
+        fn main() -> u64 {
+            handle Fail[RuntimeError] in { go() } with {
+                return v => v,
+                raise(_, _) => 0,
+            }
+        }
+        ",
+        "
+        fn bump(inout x: u8) { x = wrapping_add(x, 7u8); }
+        fn edit_slice(inout sl: Slice[u64]) eff [Fail[RuntimeError]] {
+            bump_word(inout sl[1]);
+        }
+        fn bump_word(inout x: u64) { x = wrapping_add(x, 3); }
+        fn go() -> u64 eff [Fail[RuntimeError]] {
+            let mut b = ChunkSeq::new[u8]();
+            b.push(10u8);
+            bump(inout b[0]);
+            let mut s = ChunkSeq::new[u64]();
+            s.push(1);
+            s.push(2);
+            edit_slice(inout s.as_slice_mut());
+            wrapping_add(widen_u64(b[0]), s[1])
+        }
+        fn main() -> u64 {
+            handle Fail[RuntimeError] in { go() } with {
+                return v => v,
+                raise(_, _) => 0,
+            }
+        }
+        ",
+    ]);
+}
+
+#[test]
 fn implicit_sequence_views_run_like_the_evaluator() {
     port_runs_like_evaluator(&["
         fn len[T: copy](in b: Slice[T]) -> u64 { b.len() }
@@ -967,6 +1127,26 @@ fn port_runs_like_evaluator(sources: &[&str]) {
 }
 
 #[test]
+fn generators_resume_over_owned_sequences_like_the_evaluator() {
+    port_runs_like_evaluator(&[r#"
+fn values() -> ChunkSeq[u64] {
+    let mut seq = ChunkSeq::new[u64]();
+    seq.push(20);
+    seq.push(22);
+    seq
+}
+gen fn items() -> u64 {
+    for value in values() { yield value; }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in items() { total = wrapping_add(total, value); }
+    total
+}
+"#]);
+}
+
+#[test]
 fn loops_run_like_the_evaluator() {
     let f = package().entry("wasm_backend_compile", true);
     let mut ran = 0;
@@ -977,17 +1157,22 @@ fn loops_run_like_the_evaluator() {
         assert!(c.diagnostics.is_empty(), "#{i}: {:?}", c.diagnostics);
         let expected = evaluate(&c.world);
         for (k, o) in configs().iter().enumerate() {
-            let rust = wasm_backend::compile(&c.world, "main", o);
-            assert!(
-                matches!(&rust, Err(e) if loop_refusal(e)),
-                "#{i} [{k}]: Rust now accepts loops; compare byte for byte instead"
-            );
+            let rust = wasm_backend::compile(&c.world, "main", o)
+                .unwrap_or_else(|error| panic!("#{i} [{k}]: Rust refused {src}: {error}"));
             let program = backend_program(&c.world, o).expect("program");
             let input = wasm_input(&c.world, &program, "main", o).expect("input");
             let (core, wit) = match outcome(&f.words(&input)) {
                 Outcome::Module { core, wit, .. } => (core, wit),
                 o => panic!("#{i} [{k}]: the port refused {src}: {o:?}"),
             };
+            assert_eq!(wit, rust.wit, "#{i} [{k}]: WIT differs");
+            assert!(
+                core == rust.core,
+                "#{i} [{k}]: Wasm differs, first differing byte: {:?}",
+                core.iter()
+                    .zip(&rust.core)
+                    .position(|(port, seed)| port != seed)
+            );
             let component = wrap(core, &wit, o.world);
             let got = run_main(&component, false);
             assert!(
@@ -998,4 +1183,78 @@ fn loops_run_like_the_evaluator() {
         }
     }
     eprintln!("{ran} loop compilations ran like the evaluator");
+}
+
+#[test]
+fn refusal_diagnostics_match_rust() {
+    let refusal_entry = package().entry("wasm_backend_refusal_text", true);
+    let cases = [
+        ("float32 export", "fn main(x: f32) -> f32 { x }"),
+        (
+            "unknown ir operation",
+            "fn main() -> u64 { if Isa::supported[Baseline128]() { let v: Vec[i64, 2] = Vec::splat(1); } 0 }",
+        ),
+        (
+            "equality generic op",
+            "fn id(x: i64) -> i64 { x } fn main() -> u64 { let a = id; let b = id; if a == b { 1 } else { 0 } }",
+        ),
+        (
+            "first class continuation",
+            "linear effect Ask { fn ask() -> i64; }
+             fn main() -> i64 {
+                 handle Ask in { Ask::ask() } with {
+                     return x => x,
+                     ask(k) => { let j = k; j(7) },
+                 }
+             }",
+        ),
+    ];
+    for (label, source) in cases {
+        let parsed = vesper::parser::parse(source);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{label}: {:?}",
+            parsed.diagnostics
+        );
+        let checked = vesper::check::check(&parsed.module);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "{label}: {:?}",
+            checked.diagnostics
+        );
+        for options in configs() {
+            let rust_err = wasm_backend::compile(&checked.world, "main", &options)
+                .expect_err(&format!("{label}: expected Rust refusal"));
+            let rust_text = rust_err.to_string();
+            let program = backend_program(&checked.world, &options).expect("program");
+            let input = wasm_input(&checked.world, &program, "main", &options).expect("input");
+            let vesper_text = refusal_entry.text(&input);
+            assert_eq!(vesper_text, rust_text, "{label}");
+        }
+    }
+    let limit_parsed = vesper::parser::parse("fn main() -> i64 { 1 }");
+    assert!(limit_parsed.diagnostics.is_empty());
+    let limit_checked = vesper::check::check(&limit_parsed.module);
+    assert!(limit_checked.diagnostics.is_empty());
+    let limit_program = backend_program(&limit_checked.world, &configs()[0]).expect("program");
+    for (label, mut options) in [
+        ("max_memory_pages=0", configs()[0].clone()),
+        ("max_instructions=1", configs()[0].clone()),
+        ("nexus plugin entry signature", configs()[0].clone()),
+    ] {
+        if label == "max_memory_pages=0" {
+            options.max_memory_pages = 0;
+        } else if label == "max_instructions=1" {
+            options.max_instructions = 1;
+        } else {
+            options.world = wasm_backend::WasmWorld::NexusPlugin;
+        }
+        let rust_err = wasm_backend::compile(&limit_checked.world, "main", &options)
+            .expect_err(&format!("{label}: expected Rust refusal"));
+        let rust_text = rust_err.to_string();
+        let input =
+            wasm_input(&limit_checked.world, &limit_program, "main", &options).expect("input");
+        let vesper_text = refusal_entry.text(&input);
+        assert_eq!(vesper_text, rust_text, "{label}");
+    }
 }

@@ -30,24 +30,28 @@
 // - module.ves: the whole module: ordering, companions, the proof module.
 // - contract.ves: `f$contract` and `f$admissible`.
 
-use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::{pack_text};
 use @vesper/lean-syntax::{LeanError, render_module};
 use @vesper/check-data::names::{names_new};
 use self::build::{B, D_NAMESPACE, D_OPTION, K_DEF, K_PARTIAL, builder};
 use self::head::{adt_groups, effect_classes, effect_lifts, has_fail_model};
-use self::input::{read_effects};
-use self::fn_input::{read_fns};
+use self::input::{effects_from_lowering, read_effects};
+use self::fn_input::{Fns, fns_from_lowering, format_fns_summary, read_calls, read_fns};
+use self::closure_lift::{format_lifted_closures, lift_closures};
 use self::emit::{X, extract};
 use self::head::{recursive_structs};
-use @vesper/place-ir::{read_program};
+use @vesper/place-ir::{Program, read_program};
+use @vesper/place-ir-lower::ast::{read_ast as read_lower_ast};
+use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/check-data::world::{set_by_symbol};
-use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
-use self::ast::{read_ast};
-use self::contract::{contracts, read_contracts};
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at};
+use self::ast::{Ast, read_ast};
+use self::ast_lower::{ast_from_lowering};
+use self::contract::{Contracts, contracts, contracts_from_lowering, read_contracts};
 use self::module::{defs_new, K_NONCOMPUTABLE, emit_ordered, order, references_symbol, take_module};
 use self::input::{Effects};
-use @vesper/check-data::types::{Types};
+use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::world::{World};
 use self::gen::{G, Y, function, gen_new};
 use self::prelude::{
@@ -59,6 +63,7 @@ use self::prelude::{
 // set, the semantics tag, inI64 and the four divergence declarations.
 const PRELUDE_DECLARATIONS: u64 = 10;
 const FAIL_MODEL_DECLARATIONS: u64 = 2;
+const NONE32: u32 = 4294967295;
 
 // The head module as printer words.
 fn head(in input: Str) -> B {
@@ -489,6 +494,73 @@ pub fn extract_text(in input: Slice[u8]) -> ChunkSeq[u64] {
 }
 
 // [`extract_module`], or with `full` false only its module.
+pub fn extract_module_from_lowering(in input: Str) -> ChunkSeq[u64] {
+    module_text_from_lowering(in input.as_bytes(), true)
+}
+
+const ERROR_PREFIX: Str = "error: ";
+const NEWLINE_BYTE: u8 = 10;
+
+pub fn extract_text_from_lowering(in input: Slice[u8]) -> ChunkSeq[u64] {
+    module_text_from_lowering(in input, false)
+}
+
+pub fn extract_text_bytes_from_lowering(in input: Slice[u8]) -> (bool, ChunkSeq[u8]) {
+    let r#out = module_bytes_from_lowering(in input, false);
+    let prefix = ERROR_PREFIX.as_bytes();
+    let plen = prefix.len();
+    if r#out.len() >= plen {
+        let mut is_err = true;
+        for i in 0..plen {
+            if r#out.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(0) {
+                is_err = false;
+                break;
+            }
+        }
+        if is_err {
+            let mut end = r#out.len();
+            if end > plen && r#out.try_get(wrapping_sub(end, 1)).unwrap_or(0) == NEWLINE_BYTE {
+                end = wrapping_sub(end, 1);
+            }
+            let mut msg = ChunkSeq::new[u8]();
+            for i in plen..end {
+                msg.push(r#out.try_get(i).unwrap_or(0));
+            }
+            return (false, msg);
+        }
+    }
+    (true, r#out)
+}
+
+fn module_bytes_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u8] {
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes);
+    let lower_ast = read_lower_ast(inout reader, in bytes, in ctx);
+    let world_fn_count = lower_ast.fns.len();
+    let mut low = l_new(sink ctx, sink lower_ast);
+    lower_all(inout low);
+    let lifted = lift_closures(inout low, world_fn_count);
+    let mut fns = fns_from_lowering(in low, in lifted, world_fn_count);
+    read_calls(inout fns, inout reader, in bytes, in low.ctx.nmap, in low.ctx.tmap);
+    let ast = ast_from_lowering(inout low, world_fn_count);
+    let effects = effects_from_lowering(in low);
+    let all_contracts = contracts_from_lowering(inout low, world_fn_count);
+    module_bytes_core(
+        sink low.ctx,
+        sink low.program,
+        sink fns,
+        sink ast,
+        sink effects,
+        sink all_contracts,
+        full
+    )
+}
+
+fn module_text_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
+    let r#out = module_bytes_from_lowering(in bytes, full);
+    pack_text(in r#out)
+}
+
 fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
     let input_ctx = read_ctx(inout reader, in bytes);
@@ -497,6 +569,27 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let ast = read_ast(inout reader, in bytes, in input_ctx.nmap, in input_ctx.tmap);
     let effects = read_effects(inout reader, in bytes, in input_ctx.nmap, in input_ctx.tmap);
     let all_contracts = read_contracts(inout reader, in bytes, in input_ctx.nmap);
+    let r#out = module_bytes_core(
+        sink input_ctx,
+        sink program,
+        sink fns,
+        sink ast,
+        sink effects,
+        sink all_contracts,
+        full
+    );
+    pack_text(in r#out)
+}
+
+fn module_bytes_core(
+    sink input_ctx: Ctx,
+    sink program: Program,
+    sink fns: Fns,
+    sink ast: Ast,
+    sink effects: Effects,
+    sink all_contracts: Contracts,
+    full: bool
+) -> ChunkSeq[u8] {
     let mut lean_builder = builder(names_new());
     lean_builder.names = input_ctx.names;
     let mut types = input_ctx.types;
@@ -506,7 +599,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let head_count = head_decls(inout lean_builder, in types, in world, in effects);
     if lean_builder.failed {
         put_error(inout r#out, in lean_builder.err.as_slice());
-        return pack_text(in r#out);
+        return r#out;
     }
     let mut head_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..lean_builder.words.len() {
@@ -535,6 +628,13 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     // the executable definitions
     for i in 0..fn_count {
         let func = ctx.ast.function(i);
+        let scalar_const = lean_builder.names.is_constant(func.name)
+            && types.kind(func.result) == TyKind::Named
+            && types.node(func.result).n == 0
+            && ctx.env.world.lookup(types.name(func.result)) == NONE32;
+        if scalar_const {
+            continue;
+        }
         let program_entry = u32_at(in ctx.env.fn_by_name, widen_u64(func.name));
         lean_builder.words.clear();
         lean_builder.failed = false;
@@ -556,7 +656,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
         if taken {
             if lean_builder.failed {
                 put_error(inout r#out, in lean_builder.err.as_slice());
-                return pack_text(in r#out);
+                return r#out;
             }
             lean_builder.fill(count_at, count);
             if !take_module(inout lean_builder, inout defs, i) {
@@ -564,7 +664,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
                     inout r#out,
                     in "error: Lean CFG extractor returned a non-function declaration\n"
                 );
-                return pack_text(in r#out);
+                return r#out;
             }
         } else {
             lean_builder.words.clear();
@@ -575,11 +675,11 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
             let def_term = function(inout lean_builder, inout types, in ctx, inout gen, i);
             if lean_builder.failed {
                 put_error(inout r#out, in lean_builder.err.as_slice());
-                return pack_text(in r#out);
+                return r#out;
             }
             if gen.skip {
                 put(inout r#out, in "skip\n");
-                return pack_text(in r#out);
+                return r#out;
             }
             // the definition module at the end of the words
             let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -714,7 +814,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
         inout contract_err
     ) {
         put_error(inout r#out, in contract_err.as_slice());
-        return pack_text(in r#out);
+        return r#out;
     }
     let contract_count = wrapping_mul(contract_names.len(), 2);
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -743,7 +843,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
         Option::None => String::new(),
     };
     if !render_words(inout r#out, in lean_builder, in pool.as_str()) || !full {
-        return pack_text(in r#out);
+        return r#out;
     }
     // the proof module
     put(inout r#out, in "-- proof\n");
@@ -780,7 +880,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
         Option::None => String::new(),
     };
     if !render_words(inout r#out, in lean_builder, in pool2.as_str()) {
-        return pack_text(in r#out);
+        return r#out;
     }
     // the omitted executable definitions, sorted
     put(inout r#out, in "-- omitted\n");
@@ -837,7 +937,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
         lean_builder.names.write(u32_at(in contract_names, k), inout r#out);
         put(inout r#out, in "\n");
     }
-    pack_text(in r#out)
+    r#out
 }
 
 // Byte order of two symbols' texts.
@@ -853,4 +953,29 @@ fn sym_less(in lean_builder: B, x: u32, y: u32) -> bool {
         }
     }
     x_len < y_len
+}
+
+pub fn lean_lift_closures(in input: Str) -> ChunkSeq[u64] {
+    let bytes = input.as_bytes();
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes);
+    let ast = read_lower_ast(inout reader, in bytes, in ctx);
+    let world_fn_count = ast.fns.len();
+    let mut low = l_new(sink ctx, sink ast);
+    lower_all(inout low);
+    let lifted = lift_closures(inout low, world_fn_count);
+    format_lifted_closures(in lifted, in low.ctx.names)
+}
+
+pub fn lean_fns_from_lowering(in input: Str) -> ChunkSeq[u64] {
+    let bytes = input.as_bytes();
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes);
+    let ast = read_lower_ast(inout reader, in bytes, in ctx);
+    let world_fn_count = ast.fns.len();
+    let mut low = l_new(sink ctx, sink ast);
+    lower_all(inout low);
+    let lifted = lift_closures(inout low, world_fn_count);
+    let fns = fns_from_lowering(in low, in lifted, world_fn_count);
+    format_fns_summary(in fns, in low.ctx.names)
 }

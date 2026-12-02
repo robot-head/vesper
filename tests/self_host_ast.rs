@@ -1238,6 +1238,16 @@ fn pattern_conditions_match_rust_parse() {
 }
 
 #[test]
+fn borrowed_stream_loops_lower_like_rust() {
+    for source in [
+        "fn f(inout source: Source) { for item in inout source { item; } }",
+        "fn f(inout source: Sources) { for (a, b) in inout source.field { a; b; break; } }",
+    ] {
+        assert_eq!(compare(source), None);
+    }
+}
+
+#[test]
 fn core_while_matches_rust_parse() {
     assert_eq!(
         compare("fn f(x: u64, limit: u64) { while x < limit && x != 0 { x -= 1; } }"),
@@ -2138,4 +2148,20 @@ fn template_scopes_match_the_rust_ast_on_the_fuzzed_corpus() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn parenthesized_pass_modes_match_the_rust_ast() {
+    let cases = [
+        "fn f() { (in z).m(); }",
+        "fn f() { (inout z).m(); (sink z).m(); }",
+        "fn f() { (in z).f; }",
+        "fn f() { (in z) }",
+        "fn f() { (in z).m(); (inout z).m(); (sink z).m(); (in z).f; (in z) }",
+    ];
+    for src in cases {
+        if let Some(d) = compare(src) {
+            panic!("{src}: {d}");
+        }
+    }
 }
