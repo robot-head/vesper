@@ -59,4 +59,5 @@ STAGE2_OBJECTS = [
     "target",
     "serde",
     "chorus",
+    "tcp",
 ]
