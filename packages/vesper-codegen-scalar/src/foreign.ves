@@ -106,9 +106,10 @@ const RESULT_SCALAR: u64 = 1;
 // A nullable handle (`ValueType::Handle { nullable: true }`): an
 // `Option` of its struct, built from the word.
 const RESULT_OPTION_HANDLE: u64 = 2;
+const RESULT_CWSTR: u64 = 3;
 // A C string (`ValueType::CStr`): an `Option` of a `ChunkSeq[u8]` copy of
 // it, `None` for `NULL`.
-const RESULT_CSTR: u64 = 3;
+const RESULT_CSTR: u64 = 4;
 // A plan form's words: the form, then its scalar word.
 const FORM_WORDS: u64 = 2;
 // The OS error word after the result's (`body_call`): none, or how an
@@ -230,6 +231,20 @@ impl ForeignFacts {
 
     pub fn word(in self, row: u64, k: u64) -> u64 {
         u64_at(in self.words, add(u64_at(in self.a, row), k))
+    }
+
+    // Copying a borrowed UTF-16 pointer creates an owned sequence.
+    pub fn copies_wide_result(in self, name: u32) -> bool {
+        let row = self.row(name);
+        if row == NONE64 || u64_at(in self.n, row) == 0 {
+            return false;
+        }
+        let call = self.word(row, 0);
+        if call != CALL_DIRECT && call != CALL_INDIRECT {
+            return false;
+        }
+        let params = self.word(row, 1);
+        self.word(row, add(2, wrapping_mul(params, FORM_WORDS))) == RESULT_CWSTR
     }
 }
 
@@ -478,7 +493,7 @@ impl Gen {
             }
             extra.push(result);
             extra.push(scalar);
-        } else if result == RESULT_OPTION_HANDLE || result == RESULT_CSTR {
+        } else if result == RESULT_OPTION_HANDLE || result == RESULT_CWSTR || result == RESULT_CSTR {
             if !self.body_foreign_option(value_ty, result, inout extra) {
                 return false;
             }
@@ -513,16 +528,24 @@ impl Gen {
         true
     }
 
-    // The result words of a nullable handle or a C string of `Option` type
-    // `t` (`foreign_result_layout`): `form` (`RESULT_OPTION_HANDLE` or
-    // `RESULT_CSTR`), then its storage size, the `Some` tag, the payload's
-    // offset and the `None` tag.
-    fn body_foreign_option(inout self, t: u32, form: u64, inout extra: ChunkSeq[u64]) -> bool {
+    // A nullable handle, owned wide string or C string carries its Option
+    // storage size, Some tag, payload offset and None tag after its result
+    // form (`foreign_result_layout`).
+    fn body_foreign_option(inout self, t: u32, result: u64, inout extra: ChunkSeq[u64]) -> bool {
         let o = self.body_two_variants(t, in OPTION_SOME, in OPTION_NONE);
         if o.first == NONE64 || o.second == NONE64 {
             return false;
         }
-        extra.push(form);
+        if result == RESULT_CWSTR {
+            if !self.body_seq_type(o.first_ty) {
+                return false;
+            }
+            let elem = self.ctx.types.node(self.ctx.types.arg(o.first_ty, 0));
+            if elem.kind != TyKind::Named || elem.n != 0 || elem.name != self.ctx.world.k.u16_ {
+                return false;
+            }
+        }
+        extra.push(result);
         extra.push(o.size);
         extra.push(o.first);
         extra.push(o.first_offset);

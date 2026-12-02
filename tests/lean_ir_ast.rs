@@ -7,6 +7,10 @@ use std::{
 use vesper::{check, lean, parser, runtime::Runtime};
 
 fn agrees(source: &str) {
+    agrees_with_proofs(source, &[]);
+}
+
+fn agrees_with_proofs(source: &str, proofs: &[&str]) -> String {
     let parsed = parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let checked = check::check(&parsed.module);
@@ -16,6 +20,10 @@ fn agrees(source: &str) {
         .unwrap()
         .to_string();
     let mut rendered = lean::extract(&checked.world).unwrap();
+    for proof in proofs {
+        rendered.push('\n');
+        rendered.push_str(proof);
+    }
     rendered.push_str("\n#eval Vesper.«main»\n");
     let compiler = std::env::var("VESPER_LEAN").unwrap_or_else(|_| "lean".into());
     if Command::new(&compiler).arg("--version").output().is_err() {
@@ -24,7 +32,7 @@ fn agrees(source: &str) {
             "configured Lean compiler is missing"
         );
         eprintln!("Lean validation skipped: install the pinned toolchain or set VESPER_LEAN");
-        return;
+        return expected;
     }
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -49,6 +57,7 @@ fn agrees(source: &str) {
         Some(expected.as_str()),
         "{rendered}"
     );
+    expected
 }
 
 #[test]
@@ -102,6 +111,49 @@ fn main() -> i64 {
     }
 }
 "#,
+    );
+}
+
+#[test]
+fn linear_generator_transfers_its_items_and_exhausts_in_lean() {
+    agrees_with_proofs(
+        include_str!("fixtures/lean_extract/linear_generator.ves"),
+        &[
+            include_str!("../lean/GeneratorStateSafety.lean"),
+            include_str!("fixtures/lean_extract/linear_generator_model.lean"),
+        ],
+    );
+}
+
+#[test]
+fn effectful_generator_preserves_fused_state_on_failure_in_lean() {
+    agrees(include_str!("fixtures/lean_extract/failing_generator.ves"));
+}
+
+#[test]
+fn generator_try_propagates_the_resumed_result_and_fuses_on_error_in_lean() {
+    agrees(include_str!("fixtures/lean_extract/generator_try.ves"));
+}
+
+#[test]
+fn generator_division_and_remainder_fuse_on_zero_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_division.ves"),
+            &[]
+        ),
+        "106"
+    );
+}
+
+#[test]
+fn generator_binary_overflow_raises_and_fuses_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_overflow.ves"),
+            &[]
+        ),
+        "6"
     );
 }
 
