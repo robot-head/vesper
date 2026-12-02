@@ -595,6 +595,11 @@ pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
     finish_exe_phases(r, whole)
 }
 
+/// Run the shipping front end through lowering and persist its native request.
+pub fn park_executable_request(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
+    run_exe_builder(r, Some(EXE_REQUEST_PHASE))
+}
+
 fn finish_exe_phases(r: &ExeRequest<'_>, outcome: ExeOutcome) -> Result<ExeOutcome, String> {
     let result = run_exe_phases(r, outcome);
     for suffix in EXE_PHASE_SUFFIXES {
@@ -961,7 +966,7 @@ pub fn build_shipped(
     // Resetting the guest heap does not return its committed pages to
     // Wasmtime. Give the shipping front end and each native phase its own
     // process so their resident memory never has to fit together.
-    let parked = run_exe_builder(&request, Some(EXE_REQUEST_PHASE))?;
+    let parked = park_executable_request(&request)?;
     let built = if parked.object == EXE_OBJECT_PARKED {
         finish_exe_phases(&request, parked)?
     } else {

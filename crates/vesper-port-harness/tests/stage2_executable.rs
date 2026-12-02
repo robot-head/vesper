@@ -34,7 +34,11 @@ const FIXTURES: &[(&str, bool)] = &[
 /// libraries and the package objects the executable links (#2918). `vesper
 /// emit --emit object` does not take `.vsys` imports, so only the two
 /// executables are compared.
-const FOREIGN_FIXTURES: &[(&str, bool)] = &[("vsys_argc", true), ("vsys_blake3", true)];
+const FOREIGN_FIXTURES: &[(&str, bool)] = &[
+    ("vsys_argc", true),
+    ("vsys_blake3", true),
+    ("vsys_wide_result", true),
+];
 /// The target both compilers build for (an explicit triple with no extra
 /// CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
@@ -99,6 +103,91 @@ fn checked(command: &mut Command) -> Result<(), String> {
 fn outcome(exe: &Path) -> Result<(Option<i32>, Vec<u8>), String> {
     let out = run(&mut Command::new(exe))?;
     Ok((out.status.code(), out.stdout))
+}
+
+/// An optimized checkpoint with one interned name and empty program and calls
+/// sections. Names in this fixture are word-aligned.
+fn checkpoint_with_name(name: &[u8]) -> Vec<u8> {
+    const EMPTY_SECTION_WORDS: usize = 64;
+    let mut wire = Vec::new();
+    for word in [0, 1, 1, name.len() as u64] {
+        wire.extend(word.to_le_bytes());
+    }
+    wire.extend(name);
+    wire.extend([0; EMPTY_SECTION_WORDS * size_of::<u64>()]);
+    wire
+}
+
+#[test]
+fn inline_checkpoint_preserves_words_across_chunk_boundaries() {
+    let Some(builder) = env_path(stage2::EXE_BUILDER_ENV) else {
+        assert!(
+            !bazel(),
+            "{} is required under Bazel",
+            stage2::EXE_BUILDER_ENV
+        );
+        eprintln!(
+            "skipped: set {} to the composed executable builder",
+            stage2::EXE_BUILDER_ENV
+        );
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("probe.o.walk");
+    let words_path = scratch.path().join("probe.o.words");
+    let pending = scratch.path().join("probe.o.walk.pending");
+    std::fs::write(&words_path, []).unwrap();
+    let apply = |input: &[u8], status: &str| {
+        std::fs::write(&path, input).unwrap();
+        checked(
+            Command::new(stage2::wasmtime())
+                .arg("run")
+                .arg("--dir")
+                .arg(format!("{}::.", scratch.path().display()))
+                .args(["--argv0", "exe-builder"])
+                .arg(&builder)
+                .args(["fixture", TRIPLE, "probe.o", "status", "inline-apply"]),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join("status"))
+                .unwrap()
+                .trim(),
+            status
+        );
+        assert!(!pending.exists());
+        std::fs::read(&path).unwrap()
+    };
+    // The encoder also interns built-in type names. Preserve that small
+    // canonical output, changing only this variable-length name and its length.
+    const MARKER: &[u8; 8] = b"markword";
+    const PARKED: &str = "object 7";
+    let small = apply(&checkpoint_with_name(MARKER), PARKED);
+    let start = small
+        .windows(MARKER.len())
+        .position(|bytes| bytes == MARKER)
+        .unwrap();
+    const NAME_BYTES: usize = 2 * 1024 * 1024;
+    let large: Vec<_> = b"checkpoint-word-payload"
+        .iter()
+        .copied()
+        .cycle()
+        .take(NAME_BYTES)
+        .collect();
+    let mut expected = small[..start - size_of::<u64>()].to_vec();
+    expected.extend((large.len() as u64).to_le_bytes());
+    expected.extend(&large);
+    expected.extend(&small[start + MARKER.len()..]);
+    assert!(
+        apply(&checkpoint_with_name(&large), PARKED) == expected,
+        "multichunk walk differed"
+    );
+    assert_eq!(apply(MARKER, "object 2\nmalformed walk file"), MARKER);
+    // A missing input must preserve the last checkpoint and discard any
+    // incomplete write left by an interrupted attempt.
+    std::fs::remove_file(words_path).unwrap();
+    std::fs::write(&pending, MARKER).unwrap();
+    assert_eq!(apply(&small, "object 4"), small);
 }
 
 /// `vesper build`'s link of `object` and the link plan's inputs
@@ -301,6 +390,24 @@ fn stage2_builds_the_rust_free_vesper() {
         .tempdir()
         .unwrap();
     let scratch = scratch_dir.path();
+    // On this compiler-sized graph, a Windows-specific function set fills
+    // the checker's retained-row slab during trait planning. A bad rollover
+    // used to corrupt an earlier generic caller and trap before parking.
+    let windows = scratch.join("windows-request");
+    let windows_object = windows.join("vesper.o");
+    let parked = stage2::park_executable_request(&stage2::ExeRequest {
+        builder: &builder,
+        wasmtime: &wasmtime,
+        package: &package,
+        target: "x86_64-pc-windows-msvc",
+        object: &windows_object,
+        scratch: &windows,
+    })
+    .expect("park the Windows CLI request");
+    assert_eq!(parked.object, stage2::EXE_OBJECT_PARKED, "{}", parked.error);
+    assert!(std::fs::metadata(&windows_object).unwrap().len() > 0);
+    // Release the large request before running the Linux object phases below.
+    std::fs::remove_dir_all(windows).unwrap();
     let object = scratch.join("vesper.o");
     let built = stage2::build_executable(&stage2::ExeRequest {
         builder: &builder,
