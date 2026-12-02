@@ -29,6 +29,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("branch", true),
     ("structs", true),
     ("aggregate_text", true),
+    ("owned_sequence_field", true),
     ("unit", false),
     ("unreached", true),
     ("handlers", true),
