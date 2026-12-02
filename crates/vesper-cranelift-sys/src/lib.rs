@@ -716,6 +716,15 @@ fn ty(code: u32) -> Result<ir::Type, String> {
 fn value(v: u32) -> ir::Value {
     ir::Value::from_u32(v)
 }
+fn builder_value(b: &mut Builder, id: u32) -> Result<ir::Value, String> {
+    if id != INVALID {
+        let val = value(id);
+        if b.fb().func.dfg.value_is_valid(val) {
+            return Ok(val);
+        }
+    }
+    Err(format!("invalid builder value {id}"))
+}
 fn block(v: u32) -> ir::Block {
     ir::Block::from_u32(v)
 }
@@ -1796,8 +1805,13 @@ pub unsafe extern "C" fn vcl_declare_var(b: *mut Builder, ty_code: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_def_var(b: *mut Builder, var: u32, v: u32) {
     with_builder(b, (), |b| {
-        b.fb().def_var(Variable::from_u32(var), value(v));
-        Ok(())
+        if var == INVALID {
+            return Err("invalid variable number".to_owned());
+        }
+        let val = builder_value(b, v)?;
+        b.fb()
+            .try_def_var(Variable::from_u32(var), val)
+            .map_err(|error| format!("defining variable {var}: {error:?}"))
     });
     crate::note(
         b,
@@ -2370,7 +2384,9 @@ pub unsafe extern "C" fn vcl_store(
     offset: i32,
 ) {
     with_builder(b, (), |b| {
-        let i = store(b.fb(), op, fl, value(x), value(addr), offset)?;
+        let x = builder_value(b, x)?;
+        let addr = builder_value(b, addr)?;
+        let i = store(b.fb(), op, fl, x, addr, offset)?;
         placed(b, i);
         Ok(())
     });
