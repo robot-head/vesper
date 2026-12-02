@@ -193,7 +193,10 @@ impl BuildRequest {
                         second: spec.guest_path.clone(),
                     });
                 }
-                if canon.starts_with(other_canon) || other_canon.starts_with(&canon) {
+                if binding::build_paths_overlap_sym(
+                    canon.starts_with(other_canon),
+                    other_canon.starts_with(&canon),
+                ) {
                     return Err(RequestError::OverlappingHostInputs {
                         first: other_canon.clone(),
                         second: canon,
@@ -364,9 +367,9 @@ impl RequestFile {
             .ok_or_else(|| RequestError::Json("missing `version`".into()))?
             .as_u64()
             .ok_or_else(|| RequestError::Json("`version` is not an unsigned integer".into()))?;
-        if version != u64::from(BUILD_REQUEST_VERSION) {
+        if !binding::build_request_version_ok(version) {
             return Err(RequestError::UnsupportedVersion {
-                found: u32::try_from(version).unwrap_or(u32::MAX),
+                found: binding::build_clamp_u32(version) as u32,
                 supported: BUILD_REQUEST_VERSION,
             });
         }
@@ -397,10 +400,16 @@ impl RequestFile {
                 host_path: component_path.clone(),
                 reason: e.to_string(),
             })?;
-        let step = match self.step {
-            StepName::BuildScript => StepKind::BuildScript,
-            StepName::ProcMacro => StepKind::ProcMacro,
-            StepName::DeriveMacro => StepKind::DeriveMacro,
+        let step_id = match self.step {
+            StepName::BuildScript => 0,
+            StepName::ProcMacro => 1,
+            StepName::DeriveMacro => 2,
+        };
+        let step = match crate::binding::build_request_step_kind_id(step_id) {
+            0 => StepKind::BuildScript,
+            1 => StepKind::ProcMacro,
+            2 => StepKind::DeriveMacro,
+            _ => unreachable!("unexpected step kind id"),
         };
         Ok(BuildRequest {
             version: self.version,

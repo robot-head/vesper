@@ -587,8 +587,19 @@ struct Ctx {
 
 impl Ctx {
     fn count_item(&mut self) -> Result<(), MigrateError> {
-        self.items += 1;
-        if crate::exceeds_budget(self.items as u64, self.limits.items as u64) {
+        #[cfg(feature = "vesper-port")]
+        let exceeded = {
+            let mut c = [self.items as u64];
+            let res = crate::binding::migrate_bump_exceeds_budget(&mut c, self.limits.items as u64);
+            self.items = c[0] as usize;
+            res
+        };
+        #[cfg(not(feature = "vesper-port"))]
+        let exceeded = {
+            self.items += 1;
+            crate::exceeds_budget(self.items as u64, self.limits.items as u64)
+        };
+        if exceeded {
             return Err(MigrateError::new(
                 ErrorKind::Limit,
                 None,
@@ -1907,7 +1918,8 @@ fn lift_function(
                     let nonnull = nonnull[i];
                     let shared = *pointee_const;
                     let borrow_mode = crate::binding::migrate_borrow_mode_id(!shared);
-                    let null_note = if nonnull {
+                    let null_id = crate::binding::migrate_ptr_null_note_id(nonnull);
+                    let null_note = if null_id == 1 {
                         "non-null as the header declares (`nonnull`/`_Nonnull`)"
                     } else {
                         "nullable (`Option`) because the header does not declare it `nonnull`"
@@ -1933,14 +1945,14 @@ fn lift_function(
                                 Mode::Inout
                             },
                             footprint: None,
-                            ty: if nonnull {
+                            ty: if null_id == 1 {
                                 slice_ty
                             } else {
                                 format!("Option[{slice_ty}]")
                             },
                         });
-                        sys.push((pname, SysParam::slice(element, access, !nonnull)));
-                        i += 2;
+                        sys.push((pname, SysParam::slice(element, access, null_id == 0)));
+                        i = crate::binding::migrate_c_lift_param_step(i as u64, true) as usize;
                         continue;
                     }
                     if class == 4 {
@@ -1977,7 +1989,7 @@ fn lift_function(
                             Mode::Inout
                         },
                         footprint: None,
-                        ty: if nonnull {
+                        ty: if null_id == 1 {
                             element.name().to_owned()
                         } else {
                             format!("Option[{}]", element.name())
@@ -1988,7 +2000,7 @@ fn lift_function(
                         SysParam::Pointer {
                             pointee: element,
                             access,
-                            nullable: !nonnull,
+                            nullable: null_id == 0,
                         },
                     ));
                 }
@@ -2161,7 +2173,14 @@ fn lift_function(
             }
             CType::Refused(r, d) => return Err(refuse(*r, format!("parameter `{pname}`: {d}"))),
         }
-        i += 1;
+        #[cfg(feature = "vesper-port")]
+        {
+            i = crate::binding::migrate_c_lift_param_step(i as u64, false) as usize;
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        {
+            i += 1;
+        }
     }
     if let Some(why) = crate::synth::aliasing_pair(&sys) {
         return Err(refuse(RefusalReason::AliasingPointers, why));
