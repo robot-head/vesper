@@ -3,7 +3,7 @@ use cranelift_codegen::{
     CodegenError, Context,
     isa::{TargetIsa, unwind::UnwindInfo},
 };
-use cranelift_module::{FuncId, ModuleError, ModuleResult};
+use cranelift_module::FuncId;
 use cranelift_object::{
     ObjectProduct,
     object::{
@@ -26,11 +26,9 @@ impl Unwound {
         name: String,
         ctx: &Context,
         isa: &dyn TargetIsa,
-    ) -> ModuleResult<Self> {
+    ) -> Result<Self, CodegenError> {
         let compiled = ctx.compiled_code().ok_or_else(|| {
-            ModuleError::Compilation(CodegenError::Unsupported(format!(
-                "{name}: no compiled code after definition"
-            )))
+            CodegenError::Unsupported(format!("{name}: no compiled code after definition"))
         })?;
         let info = match compiled.create_unwind_info(isa)? {
             Some(UnwindInfo::WindowsX64(info)) => {
@@ -40,8 +38,8 @@ impl Unwound {
             }
             None => None,
             Some(_) => {
-                return Err(ModuleError::Compilation(CodegenError::Unsupported(
-                    format!("{name}: Cranelift produced non-Windows unwind information"),
+                return Err(CodegenError::Unsupported(format!(
+                    "{name}: Cranelift produced non-Windows unwind information"
                 )));
             }
         };
