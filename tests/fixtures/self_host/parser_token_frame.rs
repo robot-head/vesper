@@ -224,6 +224,20 @@ fn check_lexer(world: &World) {
         "tok",
         "source_len",
         "source_byte",
+        "offset_basis",
+        "syntax_max_source_len",
+        "syntax_token_budget",
+        "syntax_token_count_cell",
+        "syntax_token_base",
+        "syntax_token_cells",
+        "syntax_start_field",
+        "syntax_end_field",
+        "syntax_parent_field",
+        "error_kind",
+        "eof_kind",
+        "max_tokens",
+        "invalid_token_message",
+        "lex_result_code",
     ] {
         let row = &world.functions[name].effects;
         assert!(row.tail.is_none() && row.instances.iter().all(|e| e.name == "Fail"));

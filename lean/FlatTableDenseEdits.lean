@@ -7,6 +7,8 @@ Keys here are equivalence classes of the lawful key equality. A position
 denotes the result of probing, with the missing sentinel represented by none.
 The separate refinement obligation is to show that the open-addressed index
 implements these position changes, including through rebuild. -/
+noncomputable section
+
 namespace Vesper.FlatTableDenseEdits
 
 variable {K V : Type} [DecidableEq K]
