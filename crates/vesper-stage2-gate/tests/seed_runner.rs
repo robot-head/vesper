@@ -961,6 +961,11 @@ fn main() -> u64 {
             ("omitted", "42", "E0302"),
             ("branch", "if flag { resume(20) } else { 22 }", "E0309"),
             (
+                "nested-abort",
+                "{ let next = handle Ask in { outer.stop() } with { return resume => resume, ask(_, inner) => inner(7), }; resume(next) }",
+                "E0301",
+            ),
+            (
                 "repeated",
                 "{ let answer = resume(20); resume(answer) }",
                 "E0303",
