@@ -359,6 +359,26 @@ fn small_sources_match_rust() {
     );
 }
 
+#[test]
+fn operations_on_declared_capability_labels_reach_post_checks() {
+    let effect = "linear effect Counter { fn next() -> i64; }";
+    for body in [
+        "fn tick() -> i64 eff [c: Counter] { c.next() }",
+        "fn tick() -> i64 eff [a: Counter, b: Counter] { wrapping_add(a.next(), b.next()) }",
+    ] {
+        let source = format!("{effect}\n{body}");
+        assert!(rust(&source).unwrap().is_empty());
+        assert_eq!(vesper_fields(&source), Err("post-checks".into()));
+    }
+    for (source, code) in [
+        (format!("{effect}\nfn tick() -> i64 eff [c: Counter] {{ c.next() }}\nfn bad() -> i64 {{ tick() }}"), "E0401"),
+        ("linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }".into(), "E0400"),
+    ] {
+        assert!(rust(&source).unwrap().iter().any(|d| d.code == code));
+        assert_eq!(vesper_fields(&source), Err("effects".into()));
+    }
+}
+
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a
 /// different message: each must match Rust or decline in both entries.
 const REVIEW_SOURCES: &[&str] = &[
