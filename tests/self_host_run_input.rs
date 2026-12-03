@@ -90,7 +90,7 @@ const PROGRAMS: &[(&str, &str)] = &[
          fn main() -> (Option[i64], Option[i64], bool) { (pick(true), pick(false), pick(true) == pick(true)) }",
     ),
     (
-        "handler_is_declined",
+        "primitive_failure_handler",
         "fn d(a: u64, b: u64) -> u64 { handle Fail[RuntimeError] in { a / b } with { \
          return v => wrapping_add(v, 1), raise(e, k) => 0 } } fn main() -> u64 { d(7, 0) }",
     ),
@@ -158,10 +158,14 @@ fn corpus_paths() -> Vec<std::path::PathBuf> {
 }
 
 fn rust_answer(world: &World, optimize: bool, fuel: u64) -> Answer {
+    rust_entry_answer(world, "main", optimize, fuel)
+}
+
+fn rust_entry_answer(world: &World, entry: &str, optimize: bool, fuel: u64) -> Answer {
     let mut runtime = vesper::runtime::Runtime::new(world);
     runtime.fuel = fuel;
     runtime.optimize = optimize;
-    match runtime.run("main", vec![]) {
+    match runtime.run(entry, vec![]) {
         Ok(v) => Answer::Value(v.to_string()),
         Err(e) => Answer::Error(e),
     }
@@ -209,14 +213,16 @@ fn check_selected_entry_sites() {
         vesper_entry_answer(source, "clean", DEFAULT_FUEL),
         Answer::Value("42".into())
     );
-    for name in [
-        "direct",
-        "reference",
-        "indirect",
-        "operation",
-        "closure",
-        "propagate",
-    ] {
+    let world = checked(source).expect("selected entry fixture checks");
+    for name in ["direct", "reference", "operation", "propagate"] {
+        assert_eq!(
+            vesper_entry_answer(source, name, DEFAULT_FUEL),
+            rust_entry_answer(&world, name, false, DEFAULT_FUEL),
+            "entry {name}"
+        );
+    }
+    // Indirect targets can reach the unsupported closure in this module.
+    for name in ["indirect", "closure"] {
         assert_eq!(
             vesper_entry_answer(source, name, DEFAULT_FUEL),
             Answer::Declined("run input: a handler, closure, `?` or effect operation call".into()),
@@ -232,6 +238,44 @@ fn check_selected_entry_sites() {
         vesper_answer(indirect_without_sites, DEFAULT_FUEL),
         Answer::Value("42".into())
     );
+}
+
+#[test]
+fn run_input_stateful_handler_matches_rust() {
+    on_compiler_stack(|| {
+        let source = r#"
+            linear effect Counter { fn next() -> i64; }
+            fn tick(n: i64) -> i64 eff [c: Counter] { wrapping_add(c.next(), n) }
+            fn main() -> i64 {
+                let bias: i64 = 3;
+                handle c: Counter state counter = 5 in {
+                    wrapping_add(tick(7), c.next())
+                } with {
+                    return (value, counter) => wrapping_add(value, counter),
+                    next(counter, resume) => resume(counter, wrapping_add(counter, bias)),
+                }
+            }
+        "#;
+        let world = checked(source).expect("stateful handler checks");
+        let complete = rust_answer(&world, false, DEFAULT_FUEL);
+        assert_eq!(complete, Answer::Value("31".into()));
+        let mut low = 0;
+        let mut high = DEFAULT_FUEL;
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if rust_answer(&world, false, middle) == complete {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        for fuel in [low, high, DEFAULT_FUEL] {
+            assert_eq!(
+                vesper_answer(source, fuel),
+                rust_answer(&world, false, fuel)
+            );
+        }
+    });
 }
 
 #[test]
