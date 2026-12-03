@@ -11,7 +11,7 @@ use @vesper/cranelift::{
     ins_iconst, ins_imul, ins_ineg, ins_ireduce, ins_ishl, ins_ishl_imm, ins_isplit, ins_isub,
     ins_jump, ins_popcnt, ins_select, ins_sextend, ins_sshr, ins_sshr_imm, ins_udiv, ins_uextend,
     ins_umulhi, ins_ushr, ins_ushr_imm, inst_result, invalid, is_invalid, switch_to_block, ty_i128,
-    ty_i64, ty_i8, vals2
+    ty_i64, ty_i8, unsigned_low_words, vals2
 };
 use super::body::{
     CK_ADD, CK_DIV, CK_MUL, BIT_OP_CLZ, BIT_OP_CTZ, BIT_OP_POPCNT, BIT_OP_WRAPPING_NEG, DIGIT_BASE,
@@ -140,6 +140,45 @@ fn wide_signed_product(
     (wide_magnitude(inout b, magnitude, negative), overflow)
 }
 
+// When one high word is zero, only one cross product contributes.
+fn widened_product(
+    inout b: Builder,
+    wide: Value,
+    word: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let al = ins_isplit(inout b, wide);
+    let ah = inst_result(inout b, 1);
+    let c = ins_umulhi(inout b, ah, word);
+    let cross_high = ins_icmp_imm(inout b, cc_ne(), c, 0);
+    let cross = ins_imul(inout b, ah, word);
+    let low_high = ins_umulhi(inout b, al, word);
+    let high = ins_iadd(inout b, low_high, cross);
+    let carry = ins_icmp(inout b, cc_ult(), high, cross);
+    let overflow = ins_bor(inout b, cross_high, carry);
+    let low = ins_imul(inout b, al, word);
+    (ins_iconcat(inout b, low, high), overflow)
+}
+
+fn wide_unsigned_product(
+    inout b: Builder,
+    lhs: Value,
+    rhs: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
+    let (left, right) = unsigned_low_words(inout b, lhs, rhs);
+    if !is_invalid(left) && !is_invalid(right) {
+        let low = ins_imul(inout b, left, right);
+        let high = ins_umulhi(inout b, left, right);
+        return (ins_iconcat(inout b, low, high), Value { id: invalid() });
+    }
+    if !is_invalid(left) {
+        return widened_product(inout b, rhs, left);
+    }
+    if !is_invalid(right) {
+        return widened_product(inout b, lhs, right);
+    }
+    wide_product(inout b, lhs, rhs)
+}
+
 // The overflow flag of a planned wide arithmetic operation. The checked
 // product is also the value of the expression.
 pub fn wide_checked_test(
@@ -158,7 +197,11 @@ pub fn wide_checked_test(
         return ins_band(inout b, is_min, is_minus_one);
     }
     if op == CK_MUL {
-        let (value, overflow) = wide_signed_product(inout b, lhs, rhs);
+        let (value, overflow) = if kind == KIND_WIDE_U128 {
+            wide_unsigned_product(inout b, lhs, rhs)
+        } else {
+            wide_signed_product(inout b, lhs, rhs)
+        };
         product = value;
         return overflow;
     }
@@ -193,7 +236,10 @@ fn saturating_wide(
 ) -> Value eff [Ffi[Cranelift]] {
     if op == WBIN_SAT_MUL {
         if unsigned {
-            let (product, overflow) = wide_product(inout b, lhs, rhs);
+            let (product, overflow) = wide_unsigned_product(inout b, lhs, rhs);
+            if is_invalid(overflow) {
+                return product;
+            }
             let max = wide_const(inout b, ALL_WORD_BITS, ALL_WORD_BITS);
             return wide_select(inout b, overflow, max, product);
         }

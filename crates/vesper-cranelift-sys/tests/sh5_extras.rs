@@ -311,6 +311,60 @@ fn vector_float_conversions_match_the_rust_builder() {
     }
 }
 
+#[test]
+fn batched_low_word_query_preserves_the_last_instruction() {
+    let _serial = serial();
+    let m = shim_module(TRIPLES[0]);
+    // SAFETY: all values belong to this live builder.
+    unsafe {
+        let sig = vcl_sig_new(m, 0);
+        let b = vcl_builder_new(m, sig);
+        let entry = vcl_create_block(b);
+        vcl_switch_to_block(b, entry);
+        let lo = vcl_iconst(b, ty(types::I64), 42);
+        let hi = vcl_iconst(b, ty(types::I64), 2);
+        let zero = vcl_binary_imm(b, codes::binary_imm::BAND_IMM, hi, 1);
+        let concat = vcl_iconcat(b, lo, zero);
+        let general = vcl_iconcat(b, lo, hi);
+        let widened = vcl_convert(b, codes::convert::UEXTEND, ty(types::I128), lo);
+        let query = batch::head(batch::UNSIGNED_LOW_WORD, 0, 0);
+        let records = [
+            query,
+            u64::from(widened),
+            query,
+            u64::from(concat),
+            query,
+            u64::from(general),
+        ];
+        let mut answers = [INVALID; 3];
+        assert_eq!(
+            vcl_emit(
+                b,
+                records.as_ptr(),
+                records.len(),
+                answers.as_mut_ptr(),
+                answers.len()
+            ),
+            answers.len() as u32
+        );
+        assert_eq!(answers, [lo, lo, INVALID]);
+        assert_eq!(vcl_inst_result(b, 0), widened);
+        let malformed = [query, u64::from(INVALID)];
+        assert_eq!(
+            vcl_emit(
+                b,
+                malformed.as_ptr(),
+                malformed.len(),
+                answers.as_mut_ptr(),
+                answers.len()
+            ),
+            INVALID
+        );
+        vcl_builder_free(b);
+        vcl_module_free(m);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Declaration listing.
 
