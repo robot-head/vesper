@@ -643,6 +643,51 @@ fn ownership_uses_the_resolved_loan_of_whole_sequence_views() {
 }
 
 #[test]
+fn ownership_keeps_bound_str_byte_views_read_only_and_in_scope() {
+    let read = "fn count(in bytes: Slice[u8]) -> u64 { bytes.len() }";
+    let good = format!(
+        "{read}
+         fn view(in s: Str, lo: u64) -> u64 {{
+             let bytes = s.as_bytes();
+             let tail = bytes[lo..bytes.len()];
+             wrapping_add(count(in tail), count(in bytes[lo..bytes.len()]))
+         }}"
+    );
+    assert!(rust(&good).unwrap().is_empty());
+    assert_eq!(vesper_fields(&good), Err("post-checks".into()));
+
+    let direct = format!("{read} fn view(in s: Str) -> u64 {{ count(in s.as_bytes()) }}");
+    assert!(rust(&direct).unwrap().is_empty());
+    assert_eq!(vesper_fields(&direct), Err("post-checks".into()));
+
+    let escaped = "fn view(in s: Str) -> Slice[u8] {
+        let bytes = s.as_bytes();
+        let tail = bytes[0..bytes.len()];
+        tail
+    }";
+    let capture = format!(
+        "{read}
+         fn view(in s: Str) -> fn() -> u64 {{
+             let bytes = s.as_bytes();
+             || count(in bytes)
+         }}"
+    );
+    let overlap = "fn both(in a: Slice[u8], inout b: Slice[u8]) {}
+        fn view(in s: Str) {
+            let bytes = s.as_bytes();
+            both(in bytes, inout bytes[0..bytes.len()]);
+        }";
+    for (bad, code) in [(escaped, "E0305"), (&capture, "E0310"), (overlap, "E0301")] {
+        assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
+        assert_eq!(vesper_fields(bad), Err("skipped-function".into()), "{bad}");
+    }
+
+    let mutable = good.replace("let bytes", "let mut bytes");
+    assert!(rust(&mutable).unwrap().iter().any(|d| d.code == "E1531"));
+    assert!(vesper_fields(&mutable).is_err());
+}
+
+#[test]
 fn ownership_recognizes_terminal_returns_of_affine_values() {
     let source = "struct Args { values: ChunkSeq[u8] }
         fn discard(sink value: Args) {}
