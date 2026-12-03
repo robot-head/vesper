@@ -39,8 +39,8 @@
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::names::{Names};
 use @vesper/codegen-seq::{
-    RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_LAST_MEMORY, SEQ_REPLACE_PRODUCT,
-    SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
+    RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_FINISH_EMPTY, SEQ_LAST_MEMORY,
+    SEQ_REPLACE_PRODUCT, SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
 };
 use @vesper/check-data::types::{TyKind, debug_type, default_type, display};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
@@ -356,6 +356,7 @@ const SEQ_FIND: u64 = 47;
 // `ChunkSeq::clear` of one-word elements (no drops): the length set to
 // 0 when it was not.
 const SEQ_CLEAR: u64 = 48;
+const FINISH_LABEL: Str = "Finish";
 const CLEAR_LABEL: Str = "Clear";
 // `ChunkSeq::truncate` of elements with nothing to drop: the length
 // lowered to the shorter of itself and the operand.
@@ -5535,6 +5536,15 @@ impl Gen {
         if kept != 0 {
             return false;
         }
+        if chunk && n == 1 && self.ctx.names.spells(label, in FINISH_LABEL.as_bytes()) {
+            extra.push(SEQ_FINISH_EMPTY);
+            return self.body_raise(
+                in h,
+                ops_s.runtime_error,
+                ops_s.index_out_of_bounds,
+                inout extra
+            );
+        }
         if chunk && n == 1 && self.ctx.names.spells(label, in POP_LABEL.as_bytes()) {
             // `pop` with the `Option` built in memory (#4621): the same
             // test and element load, then `seq_option`'s storage.
@@ -7100,7 +7110,7 @@ impl Gen {
         if slots.len() == 0 {
             return true;
         }
-        // Names bound from a borrow: dropped from `slots` at the end.
+        // Names bound from a borrow or moved into a handler are owned elsewhere.
         let mut refused: ChunkSeq[u64] = ChunkSeq::new[u64]();
         // value id -> its defining instruction + 1
         let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -7122,6 +7132,9 @@ impl Gen {
                 // and one leaving from a handler's graph (`seq_drop_exit(0)`).
                 if i.op == Op::Closure {
                     return self.drop_refused(DROP_INST);
+                }
+                if i.op == Op::Handle {
+                    self.handler_moved_names(i, inout refused);
                 }
                 for k in 0..slots.len() {
                     let name = u64_at(in slots, k);
@@ -7706,6 +7719,8 @@ impl Gen {
                     || self.ctx.names.spells(pool.label, in EXTEND_LOWER_LABEL.as_bytes())
                 {
                     uses = uses | RUNTIME_GROWS;
+                } else if self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes()) {
+                    uses = uses | RUNTIME_FREES;
                 } else if pool.label == self.ops.seq_new {
                     uses = uses | RUNTIME_EMPTY_HEADER;
                 } else if self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())

@@ -33,7 +33,7 @@ use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program, program_new};
 use self::ast::{
     Ast, Ex, FnR, Gn, Pm, Pt, ast_empty, handler_parameters, handler_return_input, hd_body_ty,
-    hd_out_ty, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS
+    hd_out_ty, call_arg_mode_word, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS
 };
 use self::ops::{
     SEQ_FINISH_LABEL, OwnedStream, SeqRes, TiledRes, VecRes, has_stream_dispatch, is_seq_type,
@@ -3906,6 +3906,33 @@ fn lower_verification_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     value
 }
 
+// A single direct call that takes an outer sequence by value moves the whole
+// binding into the handler. Standalone source handlers can lack move facts.
+fn handler_tail_move(in l: L, body: u64) -> u32 {
+    let block = l.ast.ex(body);
+    if block.kind != X_BLOCK || block.n != 0 || block.b == NONE64 {
+        return NONE32;
+    }
+    let call = l.ast.ex(block.b);
+    if call.kind != X_CALL || call.n != 1 || l.ast.ex(call.a).kind != X_NAME {
+        return NONE32;
+    }
+    let mode = l.ast.x(call.b);
+    if mode != call_arg_mode_word(TyPass::Sink, true) {
+        return NONE32;
+    }
+    let arg = l.ast.ex(l.ast.x(add(call.b, CALL_ARG_VALUE_OFFSET)));
+    if arg.kind != X_NAME || !has_alias(in l, n32(arg.a)) {
+        return NONE32;
+    }
+    let root = alias_of(in l, n32(arg.a));
+    if is_seq_type(in l.ctx, local_of(in l, root)) {
+        root
+    } else {
+        NONE32
+    }
+}
+
 fn handler(inout l: L, ex: Ex) -> u32 {
     prepare_handler(inout l, ex);
     let handler_row = l.ast.handler(ex.a);
@@ -3950,7 +3977,19 @@ fn handler(inout l: L, ex: Ex) -> u32 {
     put(inout l, w(state_value), Tag::Value);
     put(inout l, handler_row.pool, Tag::Pool);
     put_aliases(inout l);
-    put_moves(inout l, handler_row.move_start, handler_row.move_count, in initialized);
+    let moved = if handler_row.move_count == 0 && !handler_row.has_state {
+        handler_tail_move(in l, handler_row.body)
+    } else {
+        NONE32
+    };
+    if moved == NONE32 {
+        put_moves(inout l, handler_row.move_start, handler_row.move_count, in initialized);
+    } else {
+        put(inout l, 1, Tag::Raw);
+        put(inout l, w(moved), Tag::Name);
+        // Path zero is the whole binding.
+        put(inout l, 0, Tag::Path);
+    }
     emit(inout l, Op::Handle, ops_start, ex.s0, ex.s1)
 }
 
