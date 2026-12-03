@@ -741,9 +741,10 @@ fn fail_only(world: &World, f: &Function) -> bool {
 fn inline_fail_row(world: &World, f: &Function) -> bool {
     f.effects.tail.is_none()
         && f.effects.instances.iter().any(|e| e.name == "Fail")
-        && f.effects.instances.iter().any(|e| {
-            crate::capability_effects::is_capability_effect(&e.name) && !e.args.is_empty()
-        })
+        && f.effects
+            .instances
+            .iter()
+            .any(|e| crate::capability_effects::is_capability_effect(&e.name) && !e.args.is_empty())
         && f.effects.instances.iter().all(|e| {
             (e.name == "Fail" && e.label.is_none() && e.args.len() == 1)
                 || ((crate::capability_effects::is_capability_effect(&e.name)
