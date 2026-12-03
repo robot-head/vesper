@@ -688,6 +688,36 @@ fn ownership_keeps_bound_str_byte_views_read_only_and_in_scope() {
 }
 
 #[test]
+fn ownership_recognizes_shared_view_operands_of_sequence_builtins() {
+    let header = "fn banner(in arch: Str) -> ChunkSeq[u8] {
+        let mut text = ChunkSeq::new[u8]();";
+    let direct = format!("{header} text.extend(in arch.as_bytes()); text }}");
+    let bound = format!(
+        "{header} let bytes = arch.as_bytes(); text.extend(in bytes[0..bytes.len()]); text }}"
+    );
+    for good in [direct, bound] {
+        assert!(rust(&good).unwrap().is_empty(), "{good}");
+        assert_eq!(vesper_fields(&good), Err("post-checks".into()), "{good}");
+    }
+
+    for (bad, code, reason) in [
+        (
+            "fn bad(inout text: ChunkSeq[u8]) { text.extend(in text.as_slice()); }",
+            "E0301",
+            "ownership-call",
+        ),
+        (
+            "fn bad(in text: ChunkSeq[u8], in arch: Str) { text.extend(in arch.as_bytes()); }",
+            "E0307",
+            "ownership-shared",
+        ),
+    ] {
+        assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
+        assert_eq!(vesper_fields(bad), Err(reason.into()), "{bad}");
+    }
+}
+
+#[test]
 fn ownership_recognizes_terminal_returns_of_affine_values() {
     let source = "struct Args { values: ChunkSeq[u8] }
         fn discard(sink value: Args) {}
