@@ -637,13 +637,17 @@ fn wide_bits_and_match(x: u128, y: u128) -> u64 {
     };
     wrapping_u64(z) ^ widen_u64(c) ^ tag
 }
+fn wide_saturation(a: i128, b: i128, u: u128, v: u128) -> u64 {
+    wrapping_u64((a +| b) -| b) ^ wrapping_u64((u +| v) -| v)
+}
 fn main() -> i64 {
     let a: i128 = widen_i128(rt_step(19));
     let b: i128 = widen_i128(wrapping_i64(ct_mix(13, 29)));
     let w: i128 = wide_arith(a, b);
     let u: u64 = wide_bits_and_match(widen_u128(100), widen_u128(200));
     let f: i64 = saturating_i64(df_add(1.5, 2.5));
-    wrapping_i64(w) ^ wrapping_i64(u) ^ f
+    let sat = wide_saturation(a, b, widen_u128(100), widen_u128(200));
+    wrapping_i64(w) ^ wrapping_i64(u) ^ f ^ wrapping_i64(sat)
 }
 ";
 
@@ -658,7 +662,18 @@ fn vesper_scalar_bodies_part_6d() {
             panic!("the part 6d scalar program does not build: {e}");
         }
         let before = EMITTED.load(Ordering::Relaxed);
+        EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|names| names.borrow_mut().clear());
         let total = both("scalars_6d", &checked.world, true);
+        let saturation_count = |names: Vec<String>| {
+            names
+                .iter()
+                .filter(|name| *name == "wide_saturation")
+                .count()
+        };
+        let all_saturation = saturation_count(EMITTED_NAMES.with(|names| names.take()));
+        let optimized_saturation = saturation_count(EMITTED_OPTIMIZED.with(|names| names.take()));
+        assert!(optimized_saturation > 0 && all_saturation > optimized_saturation);
         let emitted = EMITTED.load(Ordering::Relaxed) - before;
         eprintln!(
             "scalars_6d: {}; {emitted} functions emitted from Vesper",
