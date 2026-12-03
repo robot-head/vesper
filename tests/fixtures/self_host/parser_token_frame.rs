@@ -68,10 +68,15 @@ struct Operands<'a> {
     defs: BTreeMap<ValueId, &'a Op>,
     locals: BTreeMap<String, Option<ValueId>>,
     constants: &'a BTreeMap<String, i128>,
+    reset: &'a BTreeSet<i128>,
 }
 
 impl<'a> Operands<'a> {
-    fn new(f: &'a FunctionIr, constants: &'a BTreeMap<String, i128>) -> Self {
+    fn new(
+        f: &'a FunctionIr,
+        constants: &'a BTreeMap<String, i128>,
+        reset: &'a BTreeSet<i128>,
+    ) -> Self {
         let mut locals: BTreeMap<_, _> = f.params.iter().map(|p| (p.name.clone(), None)).collect();
         let mut defs = BTreeMap::new();
         for instruction in f.blocks.iter().flat_map(|b| &b.instructions) {
@@ -101,6 +106,7 @@ impl<'a> Operands<'a> {
             defs,
             locals,
             constants,
+            reset,
         }
     }
 
@@ -129,12 +135,20 @@ impl<'a> Operands<'a> {
                 .map_or_else(Range::unknown, |n| Range::constant(*n)),
             Some(Op::Call {
                 callee,
+                args,
                 capability: None,
                 ..
-            }) if callee == "syntax_cell" => Range {
-                low: 0,
-                ..Range::unknown()
-            },
+            }) if callee == "syntax_cell" => {
+                let address = self.range(args[0].value);
+                if address.low == address.high && self.reset.contains(&address.low) {
+                    Range {
+                        low: 0,
+                        ..Range::unknown()
+                    }
+                } else {
+                    Range::unknown()
+                }
+            }
             Some(Op::Binary(op, a, b)) => {
                 let op: fn(i128, i128) -> i128 = match op.as_str() {
                     "+" => |a, b| a + b,
@@ -159,9 +173,65 @@ fn named_references(expr: &Expr) -> Vec<String> {
     names
 }
 
+fn check_lexer(world: &World) {
+    check_body(
+        world,
+        "syntax_lex_steps",
+        &["k", "s"],
+        "if k == 0 || s.done { s } else if k == 1 { syntax_lex_step(s) }
+         else { syntax_lex_steps(k - k / 2, syntax_lex_steps(k / 2, s)) }",
+    );
+    check_body(world, "syntax_lex", &[],
+        "if source_len() > syntax_max_source_len() { fail_i(Diag::Limit(0)) }
+         else {
+             let s = syntax_lex_steps(syntax_token_budget(), Lexer { pos: 0, h: offset_basis(), count: 0, done: false });
+             syntax_put(syntax_token_count_cell(), s.count);
+             digest(mix(s.h, s.count))
+         }");
+    check_body(world, "syntax_lex_step", &["s"],
+        "if s.done { s } else {
+            let start = s.pos;
+            let t = handle Fail[Diag] in { lex_at(start) } with {
+                return value => value,
+                raise(error, resume) => tok(error_kind(), start, syntax_lex_error_end(start)),
+            };
+            if t.kind == error_kind() {
+                syntax_diag(invalid_token_message(), t.start, t.end, 0, 0, lex_result_code());
+            } else { () };
+            if t.kind != eof_kind() && s.count >= max_tokens() { fail_lexer(Diag::Limit(s.pos)) }
+            else {
+                let base = syntax_token_base() + s.count * syntax_token_cells();
+                syntax_put(base, t.kind);
+                syntax_put(base + syntax_start_field(), t.start);
+                syntax_put(base + syntax_end_field(), t.end);
+                syntax_put(base + syntax_parent_field(), 0);
+                Lexer { pos: t.end, h: mix_token(s.h, t), count: s.count + 1, done: t.kind == eof_kind() }
+            }
+        }");
+    check_body(
+        world,
+        "fail_lexer",
+        &["d"],
+        "let r: Result[Lexer, Diag] = Err(d); r?",
+    );
+    // These calls run between or after record writes; none can touch the buffer.
+    for name in [
+        "digest",
+        "mix",
+        "mix_token",
+        "lex_at",
+        "syntax_lex_error_end",
+        "tok",
+        "source_len",
+        "source_byte",
+    ] {
+        let row = &world.functions[name].effects;
+        assert!(row.tail.is_none() && row.instances.iter().all(|e| e.name == "Fail"));
+    }
+}
+
 fn check_frame(world: &World) {
-    // Every normal syntax_cell value is nonnegative. Its bad-index branch
-    // cannot return, even when an enclosing parser handler catches the error.
+    check_lexer(world);
     check_body(
         world,
         "fail_i",
@@ -198,6 +268,33 @@ fn check_frame(world: &World) {
     let split = statements.iter().position(|s| matches!(s, Statement::Let { value, .. }
         if matches!(&value.kind, ExprKind::Call { callee, args, .. } if matches!(&callee.kind, ExprKind::Name(n) if n == "syntax_lex") && args.is_empty())))
         .expect("parser must first run the stream lexer");
+    // A producer may reuse the same region. Only cells explicitly reset
+    // by parse_build are known nonnegative before the first ordinary write.
+    let mut reset = BTreeSet::new();
+    for s in &statements[..split] {
+        let Statement::Expr(expr) = s else {
+            panic!("unexpected parser initializer")
+        };
+        let ExprKind::Call { callee, args, .. } = &expr.kind else {
+            panic!("expected reset")
+        };
+        assert!(matches!(&callee.kind, ExprKind::Name(n) if n == "syntax_put"));
+        let [index, value] = args.as_slice() else {
+            panic!("expected reset arguments")
+        };
+        assert!(matches!(
+            value.expr.kind,
+            ExprKind::Literal(Literal::Int(0))
+        ));
+        let ExprKind::Call { callee, args, .. } = &index.expr.kind else {
+            panic!("metadata address")
+        };
+        let ExprKind::Name(n) = &callee.kind else {
+            panic!("metadata constant")
+        };
+        assert!(args.is_empty());
+        reset.insert(constants[n]);
+    }
     let mut work = named_references(tail);
     for stmt in &statements[split + 1..] {
         let expr = match stmt {
@@ -206,6 +303,13 @@ fn check_frame(world: &World) {
         };
         work.extend(named_references(expr));
     }
+    assert!(work.iter().all(|n| !matches!(
+        n.as_str(),
+        "syntax_put" | "SyntaxMemory::write" | "SyntaxMemory::read"
+    )));
+    // Recovery can record a diagnostic between successive lexer steps.
+    // Its writes have the same preservation obligations as parser writes.
+    work.push("syntax_diag".into());
     let mut seen = BTreeSet::new();
     while let Some(name) = work.pop() {
         let Some(f) = world.functions.get(&name) else {
@@ -225,7 +329,7 @@ fn check_frame(world: &World) {
         }
         if refs.iter().any(|r| r == "syntax_put") {
             let f = &ir.functions[&name];
-            let env = Operands::new(f, &constants);
+            let env = Operands::new(f, &constants, &reset);
             let mut writes = 0;
             for ins in f.blocks.iter().flat_map(|b| &b.instructions) {
                 if let Op::Call {

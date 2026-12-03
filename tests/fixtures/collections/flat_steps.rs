@@ -1,6 +1,9 @@
 //! Symbolically replay FlatTable probe and rebuild steps. The current
 //! slot/entry are arbitrary at a loop header. Case splits only supply
 //! occupancy, equality, or loop bounds, never a selected concrete table.
+//! Dense edits and capacity selection are summarized by their extraction
+//! proofs. Sequence reads and writes use their in-bounds semantics after
+//! interpreting the checked control flow under FlatTable's index invariant.
 use std::collections::{BTreeMap, BTreeSet};
 use vesper::{
     ast::{Effects, Literal, Pass, PatternKind},
@@ -74,6 +77,7 @@ enum Method {
     Remove,
     At,
     None,
+    Position,
 }
 
 #[derive(Clone, Copy)]
@@ -213,12 +217,24 @@ impl<'a> State<'a> {
                 }
                 &[Event::ReadSlot]
             }
+            _ => panic!("unexpected driver loop"),
         };
         assert_eq!(self.events, events);
     }
 
     fn result(&self, value: V) {
         use Event as Ev;
+        if self.method == Method::Position {
+            let mut expected = vec![Ev::Hash, Ev::Mix, Ev::Find];
+            if self.case.target {
+                expected.push(Ev::ReadFoundSlot);
+                assert_eq!(value, Entry);
+            } else {
+                assert_eq!(value, NoneId);
+            }
+            assert_eq!(self.events, expected);
+            return;
+        }
         if matches!(self.method, Method::Insert | Method::Remove) {
             assert!(self.headers.is_empty());
             let mut expected = vec![Ev::Hash, Ev::Mix, Ev::Find];
@@ -237,7 +253,12 @@ impl<'a> State<'a> {
             } else if self.case.target {
                 expected.extend([Ev::ReadFoundSlot, Ev::MarkTombstone, Ev::IncrementTombs]);
                 if !self.case.entries_done {
-                    expected.extend([Ev::ReadLastHash, Ev::FindLastSlot, Ev::RedirectSlot, Ev::RewriteHash]);
+                    expected.extend([
+                        Ev::ReadLastHash,
+                        Ev::FindLastSlot,
+                        Ev::RedirectSlot,
+                        Ev::RewriteHash,
+                    ]);
                 }
                 expected.extend([Ev::MoveKey, Ev::PopHash, Ev::Remove]);
                 assert_eq!(value, Prior);
@@ -251,7 +272,14 @@ impl<'a> State<'a> {
             assert!(self.headers.is_empty());
             if self.method == Method::At {
                 assert_eq!(self.events, [Ev::ReadKey]);
-                assert_eq!(value, if self.case.target { StoredKey } else { Fallback });
+                assert_eq!(
+                    value,
+                    if self.case.target {
+                        StoredKey
+                    } else {
+                        Fallback
+                    }
+                );
             } else {
                 assert!(self.events.is_empty());
                 assert_eq!(value, Word(MAX_WORD));
@@ -493,7 +521,10 @@ impl<'a> State<'a> {
                 self.events.push(Event::Compare);
                 Bool(self.case.key_equal)
             }
-            (Some("FlatTable::place$mono$u64.u64"), [Table, CachedHash, E] | [Table, H, DenseLength]) => {
+            (
+                Some("FlatTable::place$mono$u64.u64"),
+                [Table, CachedHash, E] | [Table, H, DenseLength],
+            ) => {
                 place(&args[0], &[], Pass::Inout);
                 assert!(args[1..].iter().all(|a| a.pass == Pass::In));
                 self.events.push(Event::Place);
@@ -504,7 +535,7 @@ impl<'a> State<'a> {
     }
 }
 
-fn option_pattern(pattern: &PatternKind) -> (bool, Option<&str>) {
+fn option_pattern(pattern: &PatternKind) -> (Option<bool>, Option<&str>) {
     match pattern {
         PatternKind::Constructor {
             name,
@@ -515,12 +546,12 @@ fn option_pattern(pattern: &PatternKind) -> (bool, Option<&str>) {
                 let PatternKind::Bind(slot) = &payload.kind else {
                     panic!("unexpected Option payload")
                 };
-                (true, Some(slot))
+                (Some(true), Some(slot))
             }
-            ("Option::None", []) => (false, None),
+            ("Option::None", []) => (Some(false), None),
             _ => panic!("unexpected Option constructor"),
         },
-        PatternKind::Wild => (true, None),
+        PatternKind::Wild => (None, None),
         _ => panic!("unexpected Option pattern"),
     }
 }
@@ -548,6 +579,19 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
             ("self", Pass::Inout, Table),
             ("capacity", Pass::In, Capacity),
         ],
+        Method::Insert => &[
+            ("self", Pass::Inout, Table),
+            ("k", Pass::In, Key),
+            ("v", Pass::Sink, Val),
+        ],
+        Method::Remove => &[("self", Pass::Inout, Table), ("k", Pass::In, Key)],
+        Method::At => &[
+            ("s", Pass::In, GenericSlice),
+            ("i", Pass::In, I),
+            ("fallback", Pass::In, Fallback),
+        ],
+        Method::None => &[],
+        Method::Position => &[("self", Pass::In, Table), ("k", Pass::In, Key)],
     };
     assert_eq!(params.len(), f.params.len());
     for ((name, pass, _), p) in params.iter().zip(&f.params) {
@@ -572,6 +616,7 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
         assert!(seen.insert(pc), "unexpected probe loop");
         let block = &f.blocks[pc];
         for ins in &block.instructions {
+            assert!(!ins.fallible);
             let value = match &ins.op {
                 Op::Loop => {
                     assert!(matches!(block.instructions[0].op, Op::Loop));
@@ -592,6 +637,7 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
                         "mask" => Mask,
                         "slots" => Slots,
                         "keys" => Keys,
+                        "vals" => Vals,
                         "hashes" => Hashes,
                         "tombs" => Tombs,
                         _ => panic!("unexpected FlatTable field {field}"),
@@ -604,9 +650,9 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
                             assert!(s.slots.insert(slot, s.values[value]).is_none());
                         }
                         _ => {
-                            assert_eq!(s.values[value], SomeKey);
+                            assert!(matches!(s.values[value], SomeKey | NoKey));
                             let (matched, slot) = option_pattern(&pattern.kind);
-                            assert!(matched);
+                            assert!(matched.is_none_or(|b| b == (s.values[value] == SomeKey)));
                             if let Some(slot) = slot {
                                 assert!(s.slots.insert(slot, StoredKey).is_none());
                             }
@@ -618,6 +664,7 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
                     let value = s.values[value];
                     match (place.as_str(), value) {
                         ("self.tombs", LessTombs) => s.events.push(Event::DecrementTombs),
+                        ("self.tombs", MoreTombs) => s.events.push(Event::IncrementTombs),
                         ("self.mask", NewMask) => s.events.push(Event::SetMask),
                         ("self.tombs", Word(0)) => s.events.push(Event::ResetTombs),
                         (slot, Next | Plus | NextEntry) => {
@@ -641,6 +688,12 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
                     let inputs: Vec<_> = args.iter().map(|a| s.values[&a.value]).collect();
                     s.call(callee, args, &inputs)
                 }
+                Op::Data(name, fields) if name == "Option::None" && fields.is_empty() => Absent,
+                Op::Exit { value, owner } if owner == &f.name => {
+                    assert!(matches!(block.terminator, Terminator::Unreachable));
+                    s.result(s.values[value]);
+                    return;
+                }
                 op => panic!("unexpected probe instruction {op:?}"),
             };
             s.values.insert(ins.dest, value);
@@ -663,9 +716,14 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
                 *block
             }
             Terminator::Match { value, arms } => {
-                assert_eq!(s.values[value], SomeKey);
+                assert!(matches!(s.values[value], SomeKey | NoKey));
                 arms.iter()
-                    .find_map(|(pat, block)| option_pattern(&pat.kind).0.then_some(*block))
+                    .find_map(|(pat, block)| {
+                        option_pattern(&pat.kind)
+                            .0
+                            .is_none_or(|present| present == (s.values[value] == SomeKey))
+                            .then_some(*block)
+                    })
                     .unwrap()
             }
             other => panic!("unexpected probe terminator {other:?}"),
@@ -676,24 +734,32 @@ fn replay(f: &FunctionIr, method: Method, case: Case) {
 fn check(program: &Program) {
     const INSTANCE: &str = "$mono$u64.u64";
     for (name, method) in [
-        ("find_slot", Method::Find),
-        ("slot_of", Method::Slot),
-        ("place", Method::Place),
-        ("rebuild", Method::Rebuild),
+        (format!("{METHODS}find_slot{INSTANCE}"), Method::Find),
+        (format!("{METHODS}slot_of{INSTANCE}"), Method::Slot),
+        (format!("{METHODS}place{INSTANCE}"), Method::Place),
+        (format!("{METHODS}rebuild{INSTANCE}"), Method::Rebuild),
+        (format!("{METHODS}insert{INSTANCE}"), Method::Insert),
+        (format!("{METHODS}remove{INSTANCE}"), Method::Remove),
+        (format!("{METHODS}position{INSTANCE}"), Method::Position),
+        (format!("{MODULE}at"), Method::At),
+        (format!("{MODULE}none_1id"), Method::None),
     ] {
-        let f = &program.functions[&format!("{METHODS}{name}{INSTANCE}")];
+        let f = &program.functions[&name];
         for cell in [CellKind::Empty, CellKind::Tomb, CellKind::Live] {
-            for bits in 0..32 {
+            const BRANCH_COUNT: usize = 5;
+            for bits in 0..1 << BRANCH_COUNT {
+                let [query_hash, key_equal, target, slots_done, entries_done]: [bool;
+                    BRANCH_COUNT] = std::array::from_fn(|i| bits & (1 << i) != 0);
                 replay(
                     f,
                     method,
                     Case {
                         cell,
-                        query_hash: bits & 1 != 0,
-                        key_equal: bits & 2 != 0,
-                        target: bits & 4 != 0,
-                        slots_done: bits & 8 != 0,
-                        entries_done: bits & 16 != 0,
+                        query_hash,
+                        key_equal,
+                        target,
+                        slots_done,
+                        entries_done,
                     },
                 );
             }
@@ -708,7 +774,8 @@ fn flat_table_probe_and_rebuild_steps() {
          pub fn main() -> u64 {\n\
              let mut table = flat_table_new[u64, u64]();\n\
              table.insert(3, 5);\n\
-             table.remove(3).unwrap_or(0)\n\
+             let index = table.position(3);\n\
+             index ^ table.remove(3).unwrap_or(0)\n\
          }\n",
     );
     check(&vesper::ir::lower(&super::load(&package.0)));
