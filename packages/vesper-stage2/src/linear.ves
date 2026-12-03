@@ -84,6 +84,8 @@ const PATH_SEPARATOR_BYTES: u64 = 2;
 const INDEX_WRITE_PREFIX: Str = "[]";
 const SET_OPERATION: Str = "set";
 const TRY_SET_OPERATION: Str = "try_set";
+// Capabilities the checker declares itself: rows may name them, but they have
+// no operations to perform.
 const SHORT_AND: Str = "&&";
 const SHORT_OR: Str = "||";
 const SHORT_DEFAULT: Str = "??";
@@ -1345,9 +1347,54 @@ fn forget(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
         }
         forget(inout c, inout lc, in a, h.body);
         for ci in 0..inc(h.op_count) {
-            forget(inout c, inout lc, in a, a.clause(add(h.return_clause, ci)).body);
+            let clause = a.clause(add(h.return_clause, ci));
+            // A clause binder of the same name shadows the live continuation.
+            if !clause_binds_resume(in lc, in a, clause) {
+                forget(inout c, inout lc, in a, clause.body);
+            }
         }
     }
+}
+
+fn clause_binds_resume(in lc: Lc, in a: Ast, clause: Cl) -> bool {
+    if lc.resume == NONE64 {
+        return false;
+    }
+    let symbol = binding(in lc, lc.resume).name;
+    for i in 0..clause.pattern_count {
+        if pattern_binds_symbol(in a, a.x(add(clause.pattern_start, i)), symbol) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pattern_binds_symbol(in a: Ast, pid: u64, symbol: u32) -> bool {
+    if pid == NONE64 {
+        return false;
+    }
+    let p = a.pt(pid);
+    if p.kind == Pat::Bind {
+        return n32(p.a) == symbol;
+    }
+    if p.kind == Pat::Tuple {
+        for i in 0..p.n {
+            if pattern_binds_symbol(in a, a.px(add(p.b, i)), symbol) {
+                return true;
+            }
+        }
+    } else if p.kind == Pat::Constructor {
+        for i in 0..p.n {
+            if pattern_binds_symbol(
+                in a,
+                a.px(add(p.b, inc(wrapping_mul(i, PAIR_WORDS)))),
+                symbol
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn guard_access(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, write: bool) {
@@ -1382,6 +1429,13 @@ fn live_continuation(in lc: Lc) -> u64 {
         }
     }
     NONE64
+}
+
+// The operator `e` itself can fail once its operands have run.
+fn check_operator_resume_abort(inout c: Ctx, inout lc: Lc, e: Ex) {
+    if lc.resume != NONE64 && (c.world.is_partial(e.s0, e.s1) || c.world.may_overflow(e.s0, e.s1)) {
+        check_resume_abort(inout lc, e);
+    }
 }
 
 fn check_resume_abort(inout lc: Lc, e: Ex) {
@@ -1438,7 +1492,19 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             return;
         }
     }
-    if lc.resume != NONE64 && (k == X_TRY || k == X_HANDLE) {
+    // An operator fails after its operands run, so a continuation they
+    // resume is no longer live when it does; those are checked afterwards.
+    let operator = k == X_BINARY || k == X_UNARY;
+    if lc.resume != NONE64
+        && (
+            k
+                == X_TRY
+                // A nested handler only ends its own body: the operations and
+            // calls inside it are checked where they occur.
+            || (!operator && c.world.is_partial(e.s0, e.s1))
+                || (!operator && c.world.may_overflow(e.s0, e.s1))
+        )
+    {
         check_resume_abort(inout lc, e);
     }
     if !moving
@@ -1507,6 +1573,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             && (c.names.spells(n32(e.a), in GENERATOR_YIELD.as_bytes())
                 || c.names.spells(n32(e.a), in GENERATOR_DELEGATE.as_bytes()));
         walk(inout c, inout lc, in a, e.b, generator_move);
+        check_operator_resume_abort(inout c, inout lc, e);
     } else if k == X_BINARY {
         walk(inout c, inout lc, in a, e.b, false);
         if lc.resume != NONE64
@@ -1521,6 +1588,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         } else {
             walk(inout c, inout lc, in a, e.c, false);
         }
+        check_operator_resume_abort(inout c, inout lc, e);
     } else if k == X_ASSIGN {
         guard_access(inout c, inout lc, in a, e.b, true);
         let write_index = if c.names.has_prefix(n32(e.a), in INDEX_WRITE_PREFIX.as_bytes()) {
@@ -2658,8 +2726,12 @@ fn resumptive_expression(
         return false;
     }
     if e.kind == X_FOR && a.ex(e.b).kind != X_RANGE {
-        // A user cursor's conversion and polling can abort implicitly.
-        return false;
+        // A user cursor's conversion and polling can abort implicitly. A
+        // builtin sequence's cannot: its loop is as total as its body.
+        let iter = a.ex(e.b);
+        if !is_seq_type(in c, c.world.expr_type(iter.s0, iter.s1)) {
+            return false;
+        }
     }
     if e.kind == X_CALL {
         let callee = a.ex(e.a);
