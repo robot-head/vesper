@@ -413,7 +413,7 @@ theorem path_covers (laws : LawfulKeys eq hash) (n : Nat) (positive : 0 < n)
       (fun _ => Nat.mod_lt _ positive) k a
 
 theorem source_insert_contract {V : Type} (c : RawChecked laws slots keys hashes capacity size tombs)
-    (capacityBound : capacity ≤ 1152921504606846976)
+    (capacityBound : capacity < UInt64.size - 1)
     (values : Array V) (valueCount : values.size = size)
     (k : Key) (v : V) (target : Nat)
     (retained : target = 0 → size + tombs + 1 < capacity)
@@ -438,7 +438,6 @@ theorem source_insert_contract {V : Type} (c : RawChecked laws slots keys hashes
   subst size
   have room := space_before_insert c
   have fits : values.size + 1 < UInt64.size - 1 := by
-    change values.size + 1 < 18446744073709551615
     omega
   let old := fun a => decodeSlot laws keys (slots a)
   have checked := source_index_refines c

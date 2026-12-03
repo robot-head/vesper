@@ -81,3 +81,18 @@ The third refinement report records the production byte spans, audited theorems 
 | Parser token ownership | A successful `parse_build` assigns every nontrivia token before EOF an owner greater than 1. The grammar check tracks balanced opens and closes and cursor advancement. For the malformed input `;`, recovery closes an empty item and consumes the unexpected token under owner 1. The diagnostic makes the return negative. |
 
 The collection IR checks run on the typed instantiations in the package fixtures. The Lean theorems quantify over keys satisfying the stated equality, hashing or ordering laws. These results cover the listed obligations. Whole-function native admission and the full BTree arena validity postcondition remain separate proof obligations.
+
+## BTree arena representation
+
+The fourth refinement report follows one physical BTree through insertion. It records the production declarations, typed checks and kernel-audited theorems for each obligation. The package defines separate leaf and internal row IDs. Each allocated key or value-ID row reserves 16 cells and each internal child row reserves 17. The model uses those padded lengths, the allocation counts, and the package convention that a reachable value ID indexes both its payload and its key in the dense arenas. [Refinement report](native-verifier-refinements-v4.json) · [Package layout](../../packages/vesper-std/collections/src/btree.ves)
+
+| Observation | Checked result |
+| --- | --- |
+| Allocation and row writes | The allocator returns the previous count. Appending padding preserves every old cell. For representable lengths on normal return, the word offset reaches the intended row and slot. Writing one cell preserves every other coordinate. |
+| Reachable nodes | Split propagation preserves the old reachable addresses and introduces the new leaf and a contiguous interval of internal IDs. Every reachable node has one occurrence. No nonempty path from a reachable node returns to that node. Previously allocated rows outside the edited path retain their contents. |
+| Cursor and key lookup | Starting at the physical root, following child zero and settling past empty leaves enumerates the linked rows in order. Each advance reads the key and value ID from the same slot. Key lookup returns the binding observed in that traversal, including for comparator-equivalent keys. |
+| Dense values | Replacement returns the previous payload. Fresh insertion appends one payload and one key. Traversal contains every dense value ID exactly once and lookup at any inequivalent key preserves its old value. |
+
+The aggregate theorem `normal_insert_contract` covers an empty root, replacement, insertion into a leaf with room, and insertion into a full leaf. Every well-formed input with a lawful comparator selects a modeled branch. Each normal return preserves the same arena invariant, including inherited separator bounds for empty subtrees. Another insertion can therefore use the theorem on the resulting tree. The typed checks replay the production allocator, search, cursor and mutation code. Direct native admission of this combined proof remains open. [Insertion contract](../../lean/BTreeArenaContract.lean)
+
+The FlatTable capacity extraction now includes the production `MAX_LOAD_TEST_CAPACITY` declaration. The certificate checks its value and uses it to justify the word arithmetic in the resize decision. The native replay still gives 11 verified whole-function contracts out of 18. [Native outcomes](native-verifier-corpus-v6.json)

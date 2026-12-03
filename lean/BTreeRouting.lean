@@ -55,7 +55,7 @@ private theorem first_child_bounds {lo hi : Option K} {first : List (E K V)} {ed
     (route : Routed cmp hi lo first edges) : Within cmp lo (upperOf hi edges) first := by
   cases route <;> assumption
 
-private theorem replace_first {lo hi : Option K} {old new : List (E K V)} {edges}
+theorem replace_first {lo hi : Option K} {old new : List (E K V)} {edges}
     (route : Routed cmp hi lo old edges)
     (bounds : Within cmp lo (upperOf hi edges) new) : Routed cmp hi lo new edges := by
   cases route with
@@ -114,7 +114,7 @@ structure Context (lo hi focus : Option K) (frame : Frame K (E K V)) : Prop wher
   suffix : Routed cmp hi focus [] frame.after
   capacity : frame.before.length + frame.after.length ≤ rowCapacity
 
-private theorem prepend_routed {hi lo focus : Option K} {front : List (List (E K V) × K)}
+theorem prepend_routed {hi lo focus : Option K} {front : List (List (E K V) × K)}
     {child : List (E K V)} {edges} (leading : Prefix cmp hi lo front focus)
     (tail : Routed cmp hi focus child edges) :
     Routed cmp hi lo (prepend front child edges).1 (prepend front child edges).2 := by
@@ -214,7 +214,7 @@ theorem split_parent_routed (laws : Laws cmp) {lo hi : Option K}
         lt_le cmp laws (f.1 bound member) (neq_gt_of_lt cmp keySep), promote.2⟩
       exact ⟨.next b fToSep lhs, promoted, rhs⟩
 
-private theorem flatten_bounds (laws : Laws cmp) {lo hi : Option K} {first : List (E K V)} {edges}
+theorem flatten_bounds (laws : Laws cmp) {lo hi : Option K} {first : List (E K V)} {edges}
     (route : Routed cmp hi lo first edges) :
     Within cmp lo hi (first ++ visits BTreeComposition.leafOnly edges) := by
   induction route with

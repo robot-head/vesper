@@ -302,7 +302,7 @@ mod propagation {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct Memory {
         cells: BTreeMap<(String, Index), V>,
         sizes: BTreeMap<String, Index>,
@@ -503,6 +503,8 @@ mod propagation {
                     }
                     Op::Seq { op, args } => {
                         let recv = &args[0];
+                        let mutates = matches!(op, SeqOp::Clear | SeqOp::Push | SeqOp::TrySet);
+                        assert_eq!(recv.pass, if mutates { Pass::Inout } else { Pass::In });
                         let place = recv.place.as_ref().unwrap();
                         let target = match place.path.as_slice() {
                             [field] if place.root == "self" => V::Field(field.clone()),
@@ -524,20 +526,32 @@ mod propagation {
                         capability: None,
                         ..
                     } => {
+                        if let Some(target) = ir.functions.get(callee) {
+                            assert_eq!(args.len(), target.params.len());
+                            for (arg, param) in args.iter().zip(&target.params) {
+                                assert_eq!(arg.pass, param.pass);
+                                assert!(!param.projection_passes.contains(&Pass::Inout));
+                            }
+                        }
                         let argv: Vec<_> = args.iter().map(|a| values[&a.value].clone()).collect();
                         match (callee.as_str(), argv.as_slice()) {
                             (
                                 AT
                                 | "vesper_2std__collections__btree__at"
-                                | "vesper_2std__collections__btree_1cursor__at",
-                                [V::Field(field), i, _],
-                            ) => mem.get(field, i.index()).clone(),
-                            (
-                                NONE_ID
+                                | "vesper_2std__collections__btree_1cursor__at"
+                                | NONE_ID
                                 | "vesper_2std__collections__btree__none_1id"
                                 | "vesper_2std__collections__btree_1cursor__none_1id",
-                                [],
-                            ) => V::Index(Index(Base::Zero, 0, u64::MAX)),
+                                _,
+                            ) => {
+                                assert!(args.iter().all(|arg| arg.pass == Pass::In));
+                                let Outcome::Return(value) =
+                                    run(ir, mem, &ir.functions[callee], &argv, false)
+                                else {
+                                    panic!("array read or sentinel did not return")
+                                };
+                                value
+                            }
                             (target, [V::Tree, V::Cursor(leaf, pos)])
                                 if target.starts_with(&format!("{METHODS}settle$mono$")) =>
                             {
@@ -773,6 +787,86 @@ mod propagation {
             checked = true;
         }
         assert!(checked);
+    }
+
+    // A sparse heap permits try_set only at an existing cell. Before the
+    // call, only an arbitrary distinct old row is materialized. Disjoint
+    // unmaterialized rows cannot be read or written on this path. A push
+    // appends at the tracked old size, even when its element equals padding.
+    fn check_allocation(ir: &Program, allocator: &FunctionIr, leaf: bool) {
+        let fresh = Index::var(Base::Fresh);
+        let other = Index::var(Base::Node);
+        let key = V::Atom("padding key", 0);
+        let missing = V::Index(Index(Base::Zero, 0, u64::MAX));
+        let columns: &[(&str, usize, &V)] = if leaf {
+            &[
+                ("lkeys", CAPACITY, &key),
+                ("lvids", CAPACITY, &missing),
+                ("lcount", 1, &V::n(0)),
+                ("lnext", 1, &missing),
+                ("lprev", 1, &missing),
+            ]
+        } else {
+            &[
+                ("ikeys", CAPACITY, &key),
+                ("ikids", CHILDREN, &missing),
+                ("icount", 1, &V::n(0)),
+            ]
+        };
+        let mut mem = Memory::default();
+        for &(field, width, _) in columns {
+            mem.sizes
+                .insert(field.to_owned(), fresh.times(width as u64));
+            for slot in 0..width {
+                mem.put(field, other.slot(width, slot), V::Atom("old cell", slot));
+            }
+        }
+        let mut expected = mem.clone();
+        for &(field, width, fill) in columns {
+            for slot in 0..width {
+                expected.put(field, fresh.slot(width, slot), fill.clone());
+            }
+            expected
+                .sizes
+                .insert(field.to_owned(), fresh.plus(1).times(width as u64));
+        }
+        assert!(
+            matches!(run(ir,&mut mem,allocator,&[V::Tree,key.clone()],false),
+            Outcome::Return(V::Index(id)) if id == fresh)
+        );
+        assert_eq!(mem, expected);
+    }
+
+    #[test]
+    fn fresh_arena_rows_append_exact_padding_and_preserve_existing_cells() {
+        let dir = super::super::driver(super::super::DRIVER);
+        let ir = vesper::ir::lower(&super::super::load(&dir.0));
+        for (name, leaf) in [("new_internal", false), ("new_leaf", true)] {
+            let mut checked = false;
+            for f in ir
+                .functions
+                .values()
+                .filter(|f| f.name.starts_with(&format!("{METHODS}{name}$mono$")))
+            {
+                check_allocation(&ir, f, leaf);
+                let mut short = f.clone();
+                let bound = short
+                    .blocks
+                    .iter_mut()
+                    .flat_map(|b| &mut b.instructions)
+                    .find_map(|i| match &mut i.op {
+                        Op::Constant(Literal::Int(value)) if *value == CAPACITY as i128 => {
+                            Some(value)
+                        }
+                        _ => None,
+                    })
+                    .expect("allocator loop must bound the padded row");
+                *bound -= 1;
+                assert!(std::panic::catch_unwind(|| check_allocation(&ir, &short, leaf)).is_err());
+                checked = true;
+            }
+            assert!(checked, "missing production {name}");
+        }
     }
 
     // Start immediately after descent. The only incoming local is the
