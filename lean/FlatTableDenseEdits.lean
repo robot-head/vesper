@@ -454,4 +454,21 @@ theorem physical_rebuild (home : K → Nat) (capacity : Nat) (rows : List (K × 
     rebuild_from path capacity (cycle_covers home capacity bounded) rows empty []
       (by simpa using room) (by intro _ _; rfl) valid (fun k _ => absent k) distinct
 
+-- Every live dense position is in bounds and names just one equivalence class.
+-- In particular the append index is outside the range of all old positions.
+theorem set_preserves_other (t : Dense K V) (k q : K) (v : V) (apart : q ≠ k)
+    (bound : ∀ a i, t.position a = some i → i < t.size)
+    (unique : ∀ a b i, t.position a = some i → t.position b = some i → a = b) :
+    lookup (set t k v).1 q = lookup t q := by
+  cases hq : t.position q with
+  | none => simp [lookup, set, apart, hq]
+  | some j =>
+    cases hk : t.position k with
+    | none =>
+      have ne := Nat.ne_of_lt (bound q j hq)
+      simp [lookup, set, apart, hk, hq, ne]
+    | some i =>
+      have ne : j ≠ i := fun eq => apart (unique q k i (eq ▸ hq) hk)
+      simp [lookup, set, apart, hk, hq, ne]
+
 end Vesper.FlatTableDenseEdits

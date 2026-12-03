@@ -1,6 +1,7 @@
 """Replay supporting theorems against declarations taken directly from the package blobs."""
 
-load("./bounded-stdio.axl", "utf8")
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./collection-readback.axl", "mutate_collection")
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "command")
 
@@ -13,10 +14,11 @@ _SORT = "packages/vesper-std/sort/src/"
 _VERIFY_TIMEOUT_SECONDS = 180
 _AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
 _MODELS = [
+    ("BTreeInsertion", ["find_value_after_insert", "split_entries_implement_edit", "leaf_separator_routes_lookup", "promote_under_ancestors"]),
     ("CompilerDeclarationTraversal", ["CheckerInput.check_normal_return"]),
     ("SortRunComposition", ["StableExecution.contract", "insertion_frame", "merge_frame"]),
     ("IntrosortPartition", ["partition", "partition_terminates", "quick_correct", "Heap.heapsort", "Heap.range", "Heap.child_words", "Heap.offset_word"]),
-    ("FlatTableDenseEdits", ["physical_placement", "physical_removal", "physical_rebuild"]),
+    ("FlatTableDenseEdits", ["physical_placement", "physical_removal", "physical_rebuild", "insert_slot_readback", "insert_slot_frame", "rebuild_complete"]),
 ]
 _LINKED_MEMBERS = [
     (_SORT + "stable.ves", "stable_sort", "Vesper.SortRunComposition.StableExecution.contract", "stable_merge_refines_the_left_biased_merge_step"),
@@ -70,6 +72,9 @@ _TYPED_CHECKS = [
 # Each group is a self-contained extraction unit. Keep dependency order
 # explicit, including the package constants and effects used by its functions.
 _CASES = [
+    (_PROOFS + "flat_table_insert.proofs.lean", ["FlatTableInsert.insert_readback", "FlatTableInsert.replace_readback"], [
+        (_FLAT, "fn", ["encode_entry", "decode_entry", "append_entry", "write_slot", "replace_value"]),
+    ]),
     (_PROOFS + "flat_table_capacity.proofs.lean", ["Vesper.rebuild_leaves_room"], [
         (_FLAT, "const", ["KEEP_INDEX"]), (_FLAT, "fn", ["rebuild_capacity"]),
     ]),
@@ -79,7 +84,7 @@ _CASES = [
     (_PROOFS + "flat_table_values.proofs.lean", ["Vesper.replace_binding_exact", "Vesper.remove_binding_exact"], [
         (_FLAT, "fn", ["replace_binding", "remove_binding"]),
     ]),
-    (_PROOFS + "btree_arenas.proofs.lean", ["BTreeArenas.append_binding", "BTreeArenas.write_entry", "BTreeArenas.replace_entry", "BTreeArenas.replace_found", "BTreeArenas.split_links"], [
+    (_PROOFS + "btree_arenas.proofs.lean", ["BTreeArenas.insert_readback", "BTreeArenas.append_binding", "BTreeArenas.write_entry", "BTreeArenas.replace_entry", "BTreeArenas.replace_found", "BTreeArenas.split_links"], [
         (_BTREE, "fn", ["none_id", "at", "write_leaf_entry", "push_value", "replace_value", "link_leaf_after"]),
     ]),
     (_PROOFS + "stable_run_end.proofs.lean", ["Vesper.run_end_exact", "Vesper.run_end_progress"], [
@@ -106,6 +111,48 @@ _CASES = [
         (_COMPILER + "syntax_tree.ves", "fn", ["syntax_token_budget"]),
     ]),
 ]
+
+_READBACK_MUTANTS = {
+    "BTreeArenas.insert_readback": "btree",
+    "FlatTableInsert.insert_readback": "flat-table",
+}
+_LEAN_DIAGNOSTIC_LIMIT = 128 * 1024
+
+def _check_readback_mutant(ctx, root, work, vesper, lean, source, proof, theorem):
+    name = _READBACK_MUTANTS[theorem]
+    path = work + "/" + name + "-mutant.ves"
+    ctx.std.fs.write(path, mutate_collection(source, name))
+    # A malformed edit or an extraction error must fail this gate. Verify the
+    # mutated model by itself before checking the original theorem against it.
+    argv = ["verify", path, "--extract", "--emit-lean", "--lean", lean, "--timeout", str(_VERIFY_TIMEOUT_SECONDS)]
+    for axiom in _AXIOMS:
+        argv.extend(["--allow-axiom", axiom])
+    model = capture(ctx, vesper, argv, root)
+    script = ctx.std.fs.read_to_string(root + "/" + proof)
+    lines = script.splitlines()
+    declaration = "theorem " + theorem.split(".")[-1] + " "
+    starts = [i for i, line in enumerate(lines) if line.startswith(declaration)]
+    if len(starts) != 1:
+        fail("Missing or ambiguous theorem: " + theorem)
+    start = starts[0]
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if lines[i] and not lines[i].startswith(" "):
+            end = i
+            break
+    prefix = model + "\n"
+    offset = len(prefix.split("\n"))
+    combined = work + "/" + name + "-mutant.lean"
+    ctx.std.fs.write(combined, prefix + script)
+    run = bounded_run(ctx, root, work, lean, ["--json", combined], timeout = _VERIFY_TIMEOUT_SECONDS, stdout_limit = _LEAN_DIAGNOSTIC_LIMIT, stderr_limit = _LEAN_DIAGNOSTIC_LIMIT, label = name + "-extract")
+    if run.code != 1:
+        fail("The mutant did not fail Lean proof checking: " + theorem)
+    for line in utf8(run.stdout).splitlines():
+        diagnostic = json.decode(line)
+        location = diagnostic.get("pos", {}).get("line", 0)
+        if diagnostic.get("severity") == "error" and start + offset <= location and location < end + offset:
+            return dict(collection = name, theorem = theorem, status = "rejected", proof_line = location - offset + 1)
+    fail("Lean did not reject the mutated " + theorem + " proof: " + utf8(run.stdout))
 
 def _run_audit(ctx, vesper, argv, root, lean, theorems):
     argv = argv + ["--lean", lean, "--timeout", str(_VERIFY_TIMEOUT_SECONDS), "--json"]
@@ -148,13 +195,15 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
                 fragments.append(utf8(source[declaration["start"]:declaration["end"]]))
                 declarations.append(declaration)
         unit = work + "/refinement.ves"
-        ctx.std.fs.write(unit, "\n\n".join(fragments) + "\n")
+        source = "\n\n".join(fragments) + "\n"
+        ctx.std.fs.write(unit, source)
         result = _run_audit(ctx, vesper, ["verify", unit, "--extract", "--proofs", root + "/" + proof], root, lean, theorems)
         if result["status"] != "kernel_checked":
             fail("Extraction proof rejected: " + proof)
         blobs[proof] = capture(ctx, "git", ["hash-object", "--", proof], root).strip()
         cases.append(dict(
             proofs = proof,
+            mutations = [_check_readback_mutant(ctx, root, work, vesper, lean, source, proof, name) for name in theorems if name in _READBACK_MUTANTS],
             declarations = declarations,
             status = result["status"],
             theorems = _theorems(result["audit"], theorems),

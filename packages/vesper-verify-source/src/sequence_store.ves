@@ -1,0 +1,71 @@
+// Connect each source store to the typed receiver, index and value. The read
+// instructions generated for direct place arguments carry empty field paths.
+use self::record_layout::Name;
+use @vesper/check-data::types::TyPass;
+use @vesper/place-ir-lower::lower::L;
+use @vesper/place-ir::{Op, PoolKind, Tag};
+const STORE_OPERATION: Str = "TrySet";
+const ARGUMENT_HEADER: u64 = 2;
+const ARGUMENT_WORDS: u64 = 4;
+const ARGUMENT_ROOT: u64 = 2;
+const ARGUMENT_PATH: u64 = 3;
+const STORE_ARGUMENTS: u64 = 3;
+const VALUE_ARGUMENT: u64 = 2;
+
+pub copy struct Store {
+    pub receiver: Name,
+    pub index: Name,
+    pub value: Name
+}
+fn argument(in l: L, in src: Slice[u8], base: u64, parameter: u64, name: Name, pass: u8) -> bool {
+    let at = wrapping_add(
+        wrapping_add(base, ARGUMENT_HEADER),
+        wrapping_mul(parameter, ARGUMENT_WORDS)
+    );
+    let root = wrapping_add(at, ARGUMENT_ROOT);
+    let path = wrapping_add(at, ARGUMENT_PATH);
+    let symbol = l.program.op(root);
+    l.program.tag(at) == Tag::Raw
+        && l.program.op(at) == widen_u64(pass)
+        && l.program.tag(wrapping_add(at, 1)) == Tag::Value
+        && l.program.tag(root) == Tag::OptName
+        && symbol != 0
+        && l.ctx.names.spells(wrapping_u32(wrapping_sub(symbol, 1)), in src[name.start..name.end])
+        && l.program.tag(path) == Tag::Path
+        && l.program.op(path) < l.program.path_count()
+        && l.program.path(l.program.op(path)).n == 0
+}
+pub fn agree(in l: L, in src: Slice[u8], in stores: ChunkSeq[Store]) -> bool {
+    if l.program.fn_count() != 1 {
+        return false;
+    }
+    let mut count: u64 = 0;
+    for i in 0..l.program.insts.len() {
+        let ins = l.program.inst(i);
+        if ins.op != Op::Seq {
+            continue;
+        }
+        let store = match stores.try_get(count) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        if ins.n != wrapping_add(ARGUMENT_HEADER, wrapping_mul(STORE_ARGUMENTS, ARGUMENT_WORDS))
+            || l.program.tag(ins.a) != Tag::Pool
+            || l.program.op(ins.a) >= l.program.pool.len()
+            || l.program.op(wrapping_add(ins.a, 1)) != STORE_ARGUMENTS
+        {
+            return false;
+        }
+        let op = l.program.pool_row(l.program.op(ins.a));
+        if op.kind != PoolKind::MakeSeq
+            || !l.ctx.names.spells(op.label, in STORE_OPERATION.as_bytes())
+            || !argument(in l, in src, ins.a, 0, store.receiver, TyPass::Inout)
+            || !argument(in l, in src, ins.a, 1, store.index, TyPass::Sink)
+            || !argument(in l, in src, ins.a, VALUE_ARGUMENT, store.value, TyPass::Sink)
+        {
+            return false;
+        }
+        count = wrapping_add(count, 1);
+    }
+    count == stores.len()
+}
