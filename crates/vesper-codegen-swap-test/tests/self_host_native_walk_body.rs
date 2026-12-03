@@ -12523,8 +12523,8 @@ fn vesper_inout_enum_words_match() {
 }
 
 /// A `Never` value returned from the tail of an endless `loop` (ignis
-/// `topological_order`): a one-word enum result, a struct result through
-/// the result pointer and a scalar.
+/// `topological_order` and the verifier's `condition`): an enum result
+/// with and without a payload, a struct through the result pointer and a scalar.
 const DEAD_TAILS: &str = "
 copy enum Outcome {
     Ordered,
@@ -12545,6 +12545,26 @@ fn tail(n: u64) -> Outcome {
         k = wrapping_add(k, 1);
     }
     Outcome::Cyclic
+}
+
+fn tail_option(n: u64, limit: u64) -> Option[u64] {
+    if n > 100 {
+        return None;
+    }
+    let mut left = if n < limit {
+        match tail_option(wrapping_add(n, 1), limit) {
+            Some(v) => v,
+            None => return None,
+        }
+    } else {
+        n
+    };
+    loop {
+        if left == 42 { return Some(left); }
+        if left > 43 { return None; }
+        left = wrapping_add(left, 1);
+    }
+    Some(left)
 }
 
 fn tail_pair(n: u64) -> Pair {
@@ -12572,7 +12592,8 @@ fn tail_num(n: u64) -> u64 {
 fn main() -> i64 {
     let c = match tail(3) { Outcome::Ordered => 1, Outcome::Cyclic => 2 };
     let p = tail_pair(2);
-    wrapping_i64(wrapping_add(c, wrapping_add(tail_num(2), wrapping_add(p.a, p.b))))
+    let payload = tail_option(3, 11).unwrap_or(0);
+    wrapping_i64(wrapping_add(payload, wrapping_add(c, wrapping_add(tail_num(2), wrapping_add(p.a, p.b)))))
 }
 ";
 
@@ -12584,7 +12605,13 @@ fn vesper_dead_tail_returns_match() {
         let checked = vesper::check::check(&parsed.module);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
         let before = EMITTED_HERE.with(std::cell::Cell::get);
+        EMITTED_OPTIMIZED.with(|names| names.borrow_mut().clear());
         let total = both("dead_tails", &checked.world, true);
+        let optimized = EMITTED_OPTIMIZED.with(|names| names.take());
+        assert!(
+            optimized.iter().any(|name| name == "tail_option"),
+            "{optimized:?}"
+        );
         let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
         eprintln!(
             "dead_tails: {}; {emitted} functions emitted from Vesper",
