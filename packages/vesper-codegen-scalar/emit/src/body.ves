@@ -39,8 +39,8 @@
 
 use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
 use @vesper/codegen-seq::{
-    RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_LAST_MEMORY, SEQ_TRUNCATE_DROP,
-    SEQ_TRY_SET_DROP, SHAPE_TEXT
+    RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_LAST_MEMORY, SEQ_REPLACE_PRODUCT,
+    SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
 };
 use @vesper/cranelift::{
     Block, FuncId, Ty, Value, Var, append_block_param, call_args, call_result, cc_eq, cc_ne,
@@ -3871,8 +3871,13 @@ impl Body {
         if form == SEQ_SWAP {
             return self.seq_swap(inout b, in m, inout w);
         }
-        if form == SEQ_REPLACE {
-            return self.seq_replace(inout b, in m, inout w, y);
+        if form == SEQ_REPLACE || form == SEQ_REPLACE_PRODUCT {
+            let size = if form == SEQ_REPLACE_PRODUCT {
+                w.next()
+            } else {
+                0
+            };
+            return self.seq_replace(inout b, in m, inout w, y, size);
         }
         if form == SEQ_STR_SUB_STR {
             self.ensure_runtime(inout b, inout m);
@@ -4828,16 +4833,15 @@ impl Body {
         zero
     }
 
-    // `replace(inout place, value)` of a `ChunkSeq` handle: the place's old
-    // handle loaded, `value` stored in its place and the old one returned, a
-    // local kept in a register restored from its place afterwards (the
-    // walk's `seq_place_primitive`). Invalid for a local with no home.
+    // `seq_place_primitive` returns the old value before installing its
+    // replacement. An aggregate result owns a fresh copy of the old bytes.
     fn seq_replace(
         inout self,
         inout b: Builder,
         in m: Module,
         inout w: Words,
-        value: Value
+        value: Value,
+        size: u64
     ) -> Value eff [Ffi[Cranelift]] {
         let tag = w.next();
         let l = w.next();
@@ -4855,6 +4859,12 @@ impl Body {
         } else {
             self.place(inout b, inout w, l)
         };
+        if size != 0 {
+            let old = self.uninit_storage(inout b, in m, size);
+            self.copy_words(inout b, pa, old, size);
+            self.copy_words(inout b, value, pa, size);
+            return old;
+        }
         let ty = value_type(inout b, value);
         let old = ins_load(inout b, ty, PLAIN, pa, 0);
         ins_store(inout b, PLAIN, value, pa, 0);
