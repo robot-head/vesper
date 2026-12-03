@@ -139,6 +139,7 @@ pub enum LinearCode: _ {
 
 copy struct Lb {
     name: u32,
+    continuation: bool,
     // Owned (`let`, a sink parameter, or a pattern over an owned value)
     // and of a supported non-copy type.
     tracked: bool,
@@ -467,6 +468,7 @@ fn binding(in lc: Lc, i: u64) -> Lb {
         Option::None =>
             Lb {
                 name: 0,
+                continuation: false,
                 tracked: false,
                 stream: false,
                 strict_linear: false,
@@ -567,6 +569,7 @@ fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1
     let stream = owned && has_name(in lc.stream_types, ty);
     lc.env.push(Lb {
         name: name,
+        continuation: false,
         tracked: mode != TyMode::Copy || stream,
         stream,
         strict_linear,
@@ -725,7 +728,7 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         return;
     }
     let mut b = binding(in lc, i);
-    if i == lc.resume {
+    if b.continuation {
         report(inout lc, LinearCode::ResumeEscape, b);
         return;
     }
@@ -764,7 +767,7 @@ fn forget_name(inout lc: Lc, name: u32) {
     let i = find(in lc, name);
     if i != NONE64 {
         let b = binding(in lc, i);
-        if i == lc.resume {
+        if b.continuation {
             report(inout lc, LinearCode::ResumeEscape, b);
         } else if b.strict_linear || (b.owned && has_name(in lc.affine_spills, b.ty)) {
             report(inout lc, LinearCode::UnsafeStreamMove, b);
@@ -1367,13 +1370,54 @@ fn guard_access(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, write: bool) {
     }
 }
 
+fn live_continuation(in lc: Lc) -> u64 {
+    if lc.resume != NONE64 {
+        for i in lc.resume..lc.env.len() {
+            let b = binding(in lc, i);
+            if b.continuation && b.state == Own::Live {
+                return i;
+            }
+        }
+    }
+    NONE64
+}
+
 fn check_resume_abort(inout lc: Lc, e: Ex) {
-    if lc.resume != NONE64 && binding(in lc, lc.resume).state == Own::Live {
-        let mut resume = binding(in lc, lc.resume);
+    let live = live_continuation(in lc);
+    if live != NONE64 {
+        let mut resume = binding(in lc, live);
         resume.s0 = e.s0;
         resume.s1 = e.s1;
         report(inout lc, LinearCode::ResumeAbort, resume);
     }
+}
+
+// Transfer the obligation between lexical bindings. Branch joins and scope
+// exits then check the state of each binding just like any linear owner.
+fn bind_continuation(inout lc: Lc, in a: Ast, value: Ex, pat: u64) -> bool {
+    if lc.dead || lc.resume == NONE64 || value.kind != X_NAME {
+        return false;
+    }
+    let p = a.pt(pat);
+    if p.kind != Pat::Bind {
+        return false;
+    }
+    let source = find(in lc, n32(value.a));
+    if source == NONE64 || !binding(in lc, source).continuation {
+        return false;
+    }
+    let mut alias = binding(in lc, source);
+    if lc.guard_limit != NONE64 {
+        report(inout lc, LinearCode::GuardAccess, alias);
+    } else if alias.state != Own::Live {
+        report(inout lc, LinearCode::Reused, alias);
+    }
+    set_state(inout lc, source, Own::Moved);
+    alias.name = n32(p.a);
+    alias.s0 = p.s0;
+    alias.s1 = p.s1;
+    lc.env.push(alias);
+    true
 }
 
 // Walks expression `id`; `moving` when its value is consumed.
@@ -1484,7 +1528,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         if target.kind == X_NAME {
             // An assignment gives the binding a new value.
             let i = find(in lc, n32(target.a));
-            if i != NONE64 && i == lc.resume {
+            if i != NONE64 && binding(in lc, i).continuation {
                 report(inout lc, LinearCode::ResumeEscape, binding(in lc, i));
             }
             if i != NONE64 && binding(in lc, i).state != Own::Unknown {
@@ -1512,6 +1556,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             if is_let {
                 let pat = a.x(inc(at));
                 let value_expr = a.ex(value);
+                if bind_continuation(inout lc, in a, value_expr, pat) {
+                    continue;
+                }
                 let ty = c.world.expr_type(value_expr.s0, value_expr.s1);
                 let owned = owned_value(in lc, in a, value);
                 if (owned || generator_resource(in c, in lc, ty))
@@ -2288,9 +2335,12 @@ fn inherent_function_name(in c: Ctx, in a: Ast, callee: Ex) -> u32 {
 
 fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_call: bool) {
     let callee = a.ex(e.a);
-    if lc.resume != NONE64 && callee.kind == X_NAME && find(in lc, n32(callee.a)) == lc.resume {
-        walk_resume(inout c, inout lc, in a, e);
-        return;
+    if lc.resume != NONE64 && callee.kind == X_NAME {
+        let i = find(in lc, n32(callee.a));
+        if i != NONE64 && binding(in lc, i).continuation {
+            walk_resume(inout c, inout lc, in a, e, i);
+            return;
+        }
     }
     if region_call(inout c, inout lc, in a, e, callee) {
         check_resume_abort(inout lc, e);
@@ -2394,8 +2444,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
             }
         }
     }
-    if lc.resume != NONE64
-        && binding(in lc, lc.resume).state == Own::Live
+    if live_continuation(in lc) != NONE64
         && !resumptive_call(inout c, in a, e, callee, name, value_type, constructs)
     {
         check_resume_abort(inout lc, e);
@@ -2448,7 +2497,7 @@ fn generator_body_resumption(inout c: Ctx, in a: Ast, function: u32, operation: 
     false
 }
 
-fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
+fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, owner: u64) {
     // Argument evaluation still owns the continuation and can itself abort.
     for i in 0..e.n {
         walk(inout c, inout lc, in a, a.x(inc(add(e.b, wrapping_mul(i, PAIR_WORDS)))), true);
@@ -2456,13 +2505,13 @@ fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
     if lc.dead {
         return;
     }
-    let resume = binding(in lc, lc.resume);
+    let resume = binding(in lc, owner);
     if lc.guard_limit != NONE64 {
         report(inout lc, LinearCode::GuardAccess, resume);
     } else if resume.state != Own::Live {
         report(inout lc, LinearCode::Reused, resume);
     } else {
-        set_state(inout lc, lc.resume, Own::Moved);
+        set_state(inout lc, owner, Own::Moved);
     }
 }
 
@@ -3133,6 +3182,7 @@ fn check_linear_handler(
         lc.resume = lc.env.len();
         lc.env.push(Lb {
             name: n32(param.a),
+            continuation: true,
             tracked: true,
             stream: false,
             strict_linear: false,
