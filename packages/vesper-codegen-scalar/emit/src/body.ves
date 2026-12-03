@@ -1066,6 +1066,25 @@ struct OptionEdges {
 }
 
 // Full `Codegen::coerce` including `I64 <-> I128` widening/narrowing.
+fn lane_tag(inout b: Builder, v: Value) -> u64 eff [Ffi[Cranelift]] {
+    let code = value_type(inout b, v).code;
+    if code == TyCode::I8 {
+        1
+    } else if code == TyCode::I16 {
+        2
+    } else if code == TyCode::I32 {
+        3
+    } else if code == TyCode::I64 {
+        4
+    } else if code == TyCode::I128 {
+        5
+    } else if code == TyCode::F32 {
+        6
+    } else {
+        7
+    }
+}
+
 fn body_coerce(
     inout b: Builder,
     v: Value,
@@ -1615,6 +1634,8 @@ pub struct Body {
     // Emitted 128-bit divisions (`(lhs, rhs, signed, start_block, join)` each)
     // for host-side `fuse_wide_divisions`.
     wide_divs: ChunkSeq[u64],
+    // Diagnostic: what a lane self-check found (0 when none).
+    fault: u64,
 }
 
 impl Body {
@@ -5781,6 +5802,18 @@ impl Body {
                 copy_bytes(inout b, x, storage, wrapping_u32(size));
                 self.def_local(inout b, local, storage);
             } else if local != NO_LOCAL {
+                let got = lane_tag(inout b, x);
+                let declared_wide = is_wide_kind(at64(in self.kinds, local));
+                if declared_wide != (got == 5) {
+                    self.fault = wrapping_add(
+                        wrapping_mul(
+                            wrapping_add(wrapping_mul(local, 1000), at64(in self.kinds, local)),
+                            10
+                        ),
+                        got
+                    );
+                    return false;
+                }
                 self.def_local(inout b, local, x);
             }
             ins_iconst(inout b, ty_i64(), 0)
@@ -8992,6 +9025,7 @@ fn emit_body_words_why_divs(
         hbase: ChunkSeq::new[u64](),
         discard: invalid(),
         wide_divs: ChunkSeq::new[u64](),
+        fault: 0,
     };
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
@@ -9080,6 +9114,7 @@ fn emit_body_words_why_divs(
     s.nviews = nviews;
     s.pre_views = pre_views;
     if !s.graph_rest(inout b, inout m, inout w, nb) {
+        why = s.fault;
         return BODY_ERROR;
     }
     for k in 0..s.wide_divs.len() {
