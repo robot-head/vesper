@@ -1675,7 +1675,7 @@ pub fn main() -> u64 {
         let error = build(stem, &manifest(stem, &[], &[]), borrowed)
             .expect_err("reject a borrowed sequence capture");
         assert!(
-            error.contains("requires supported affine suspension points"),
+            error.contains("must be consumed by a `for` loop in its module"),
             "{error}"
         );
     });
@@ -1737,6 +1737,197 @@ pub fn main() -> u64 {
         assert!(
             error.contains("requires supported affine suspension points"),
             "{error}"
+        );
+    });
+}
+
+#[test]
+fn stage2_lowers_generators_with_types_from_the_checker() {
+    // No local is annotated and the item type is omitted: both come from the
+    // probe pass of type-aware generator lowering (issue #5442).
+    const SOURCE: &str = r#"
+gen fn count(first: u64) {
+    let second = wrapping_add(first, 1);
+    let third = wrapping_add(second, 1);
+    yield first;
+    yield second;
+    yield third;
+}
+
+gen fn branching(limit: u64) {
+    let mut index = 0;
+    let bound = wrapping_add(limit, 0);
+    while index < bound {
+        let doubled = wrapping_add(index, index);
+        if doubled == 2 { yield doubled; }
+        index = wrapping_add(index, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in count(10) { total = wrapping_add(total, item); }
+    for item in branching(4) { total = wrapping_add(total, item); }
+    if total == 35 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("checker-typed-generators", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the checker-typed Stage 2 generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_binds_pattern_names_across_generator_suspension() {
+    // `value` is bound by a pattern of a match that suspends: its type comes
+    // from the probe pass (issue #5442).
+    const SOURCE: &str = r#"
+fn maybe(index: u64) -> Option[u64] {
+    if index < 3 { Option::Some(index) } else { Option::None }
+}
+
+gen fn walk(limit: u64) -> u64 {
+    let mut index: u64 = 0;
+    while index < limit {
+        match maybe(index) {
+            Option::Some(value) => {
+                yield wrapping_add(value, 10);
+                yield value;
+            },
+            Option::None => { yield 100; },
+        }
+        index = wrapping_add(index, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in walk(5) { total = wrapping_add(total, item); }
+    if total == 236 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("pattern-bindings-across-suspension", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the pattern-binding Stage 2 generator"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_suspends_inside_range_for_loops() {
+    // A `for` over a range that yields: the loop variable's type comes from
+    // the probe pass (issue #5442).
+    const SOURCE: &str = r#"
+gen fn skipping(limit: u64) -> u64 {
+    for index in 0..limit {
+        if index == 2 { continue; }
+        yield wrapping_add(index, 1);
+    }
+}
+
+gen fn nested(rows: u64) -> u64 {
+    for row in 0..rows {
+        for column in 0..row {
+            yield wrapping_add(wrapping_mul(row, 10), column);
+        }
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in skipping(5) { total = wrapping_add(total, item); }
+    for item in nested(4) { total = wrapping_add(total, item); }
+    if total == 12 + (10 + 20 + 21 + 30 + 31 + 32) { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("range-for-across-suspension", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the range-for Stage 2 generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_inlines_generators_with_borrowed_parameters() {
+    // A generator that borrows a sequence keeps no frame: its consumer's
+    // `for` loop runs the generator's body with each `yield` as the loop body
+    // (issue #5442, push style).
+    const SOURCE: &str = r#"
+gen fn doubled(in values: ChunkSeq[u64]) -> u64 {
+    let mut at: u64 = 0;
+    while at < values.len() {
+        if let Option::Some(value) = values.try_get(at) {
+            yield wrapping_mul(value, 2);
+        }
+        at = wrapping_add(at, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(3);
+    values.push(4);
+    let mut total: u64 = 0;
+    for item in doubled(values) { total = wrapping_add(total, item); }
+    for item in doubled(values) { total = wrapping_add(total, wrapping_add(item, 1)); }
+    if total == 14 + 16 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("borrowed-generator-parameters", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the push-style Stage 2 generator"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_inlines_delegating_generators_over_borrowed_fields() {
+    // Push style with a field place as the argument, and `yield from` between
+    // two borrowed generators: both run in the consumer's loop.
+    const SOURCE: &str = r#"
+struct Book { words: ChunkSeq[u64], extra: ChunkSeq[u64] }
+
+gen fn each(in values: ChunkSeq[u64]) -> u64 {
+    for at in 0..values.len() {
+        if let Option::Some(value) = values.try_get(at) {
+            yield value;
+        }
+    }
+}
+
+gen fn both(in book: Book) -> u64 {
+    yield from each(book.words);
+    yield 100;
+    yield from each(book.extra);
+}
+
+pub fn main() -> u64 {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(2);
+    let mut extra = ChunkSeq::new[u64]();
+    extra.push(3);
+    let book = Book { words: words, extra: extra };
+    let mut total: u64 = 0;
+    for item in both(book) { total = wrapping_add(total, item); }
+    for item in each(book.extra) { total = wrapping_add(total, wrapping_mul(item, 10)); }
+    if total == 106 + 30 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("borrowed-generator-delegation", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the delegating push-style generators"),
+            PROBE_OK
         );
     });
 }
