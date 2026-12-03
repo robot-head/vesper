@@ -372,13 +372,6 @@ fn stage2_executables_match_rust() {
 /// The Rust-free `vesper` (packages/vesper-cli, Stage 2 retirement slice
 /// 4g, #2831), relative to this crate.
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
-/// @vesper/exe-builder's `OBJECT_FAILED`: native-lib refused definitions.
-const OBJECT_FAILED: u64 = 2;
-/// The progress meter while the body hook still refuses some of the
-/// Rust-free `vesper`'s definitions: at most this many may be refused.
-/// Lower it as the native walk lanes land; once it reaches 0 the
-/// executable is built and must answer as the Rust compiler does.
-const MAX_CLI_REFUSED: usize = 16;
 /// The arguments both `vesper`s must answer byte for byte.
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
 /// What the Rust-free `vesper` says for a command it does not have yet.
@@ -386,31 +379,6 @@ const NOT_YET: &str = "not yet in the Rust-free vesper";
 /// A compiler command the Rust-free `vesper` does not run yet (`fmt`,
 /// `graph`, `ebpf` and the tool hand-off run in Vesper since #2906).
 const NOT_YET_COMMAND: &str = "jit";
-
-/// The refused count of native-lib's executable error (its last line,
-/// `<refused> of <count> definitions refused`).
-fn refused_count(error: &str) -> Option<usize> {
-    let summary = error
-        .trim_end()
-        .lines()
-        .last()?
-        .strip_suffix(" definitions refused")?;
-    let (refused, total) = summary.split_once(" of ")?;
-    let refused = refused.parse::<usize>().ok()?;
-    let total = total.parse::<usize>().ok()?;
-    (refused > 0 && refused <= total).then_some(refused)
-}
-
-#[test]
-fn object_refusal_requires_a_valid_definition_count() {
-    assert_eq!(
-        refused_count("body missing\n3 of 16 definitions refused\n"),
-        Some(3)
-    );
-    assert_eq!(refused_count("0 of 16 definitions refused"), None);
-    assert_eq!(refused_count("17 of 16 definitions refused"), None);
-    assert_eq!(refused_count("3 of the inputs were missing"), None);
-}
 
 #[test]
 fn stage2_builds_the_rust_free_vesper() {
@@ -456,36 +424,9 @@ fn stage2_builds_the_rust_free_vesper() {
     assert!(std::fs::metadata(&windows_object).unwrap().len() > 0);
     // Release the large request before running the Linux object phases below.
     std::fs::remove_dir_all(windows).unwrap();
-    let object = scratch.join("vesper.o");
-    let built = stage2::build_executable(&stage2::ExeRequest {
-        builder: &builder,
-        wasmtime: &wasmtime,
-        package: &package,
-        target: TRIPLE,
-        object: &object,
-        scratch: &scratch.join("scratch"),
-    })
-    .unwrap_or_else(|e| panic!("the Rust-free vesper build failed: {e}"));
-    if built.object != 0 {
-        assert_eq!(
-            built.object, OBJECT_FAILED,
-            "the Rust-free vesper object was declined: {}",
-            built.error
-        );
-        let refused = refused_count(&built.error)
-            .unwrap_or_else(|| panic!("no refused count in: {}", built.error));
-        eprintln!(
-            "the Rust-free vesper: {refused} definitions refused (at most {MAX_CLI_REFUSED})"
-        );
-        assert!(
-            refused <= MAX_CLI_REFUSED,
-            "{refused} definitions refused, more than {MAX_CLI_REFUSED}: {}",
-            built.error
-        );
-        return;
-    }
     let exe = scratch.join("vesper");
-    link(&object, &built.link, scratch, &exe).unwrap();
+    stage2::build_shipped(&builder, &wasmtime, &package, TRIPLE, &exe, scratch)
+        .unwrap_or_else(|e| panic!("the Rust-free vesper build failed: {e}"));
     for args in CLI_ANSWERS {
         let ours = run(Command::new(&exe).args(*args)).unwrap();
         let theirs = run(Command::new(&compiler).args(*args)).unwrap();
