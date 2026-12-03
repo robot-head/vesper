@@ -4,7 +4,9 @@
 use self::codes::{
     Absent, Ehdr, Et, Ident, Out, Page, Pf, Phdr, Pt, Shdr, Shf, Shn, Sht, Stb, Stt, SymEnt
 };
-use self::util::{add, sub, max64, grow, push16, push32, push64, put_str, rd8, rd16, rd32, rd64};
+use self::util::{
+    add, sub, max64, align_up, grow, push16, push32, push64, put_str, rd8, rd16, rd32, rd64
+};
 use self::obj::{section_header};
 use self::link::{Piece};
 
@@ -91,21 +93,7 @@ fn append_name(inout table: ChunkSeq[u8], in name: Slice[u8]) -> u32 {
     at
 }
 
-fn place(inout r#out: ChunkSeq[u8], in data: ChunkSeq[u8], align: u64) -> u64 {
-    let len = r#out.len();
-    if align <= 1 {
-        r#out.extend(in data.as_slice());
-        return len;
-    }
-    let at = if len % align == 0 {
-        len
-    } else {
-        wrapping_mul(add(len / align, 1), align)
-    };
-    r#out.resize(at, 0);
-    r#out.extend(in data.as_slice());
-    at
-}
+const ELF_TABLE_ALIGN: u64 = 8;
 
 // Freestanding images have one executable and one writable load segment.
 const LOAD_SEGMENT_COUNT: u64 = 2;
@@ -119,33 +107,22 @@ fn load_segment(index: u64, section_count: u64) -> OutSeg {
     }
 }
 
-// `elf::write_executable`. Returns the bytes; `placements` gets one row per
-// segment.
-pub fn write_executable(
-    machine: u16,
-    e_flags: u32,
-    entry: u64,
+// Compute ELF-relative offsets before serializing the link result.
+pub fn executable_layout(
     in secs: ChunkSeq[OutSec],
-    in pieces: ChunkSeq[Piece],
-    in piece_data: ChunkSeq[u8],
-    in names: ChunkSeq[u8],
-    in syms: ChunkSeq[OutSym],
+    inout file_offsets: ChunkSeq[u64],
     inout placements: ChunkSeq[Placement]
-) -> ChunkSeq[u8] {
-    let phnum = LOAD_SEGMENT_COUNT;
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    r#out.resize(add(Ehdr::Bytes, wrapping_mul(phnum, Phdr::Bytes)), 0);
-    let mut file_offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+) -> u64 {
+    let mut end = add(Ehdr::Bytes, wrapping_mul(LOAD_SEGMENT_COUNT, Phdr::Bytes));
     file_offsets.resize(secs.len(), 0);
-    for k in 0..phnum {
+    for k in 0..LOAD_SEGMENT_COUNT {
         let seg = load_segment(k, secs.len());
         let first = s_at(in secs, seg.first);
-        let mut off = r#out.len();
+        let mut off = end;
         let page_offset = first.address % Page::Bytes;
         if off % Page::Bytes != page_offset {
             off = add(off, (add(page_offset, sub(Page::Bytes, off % Page::Bytes))) % Page::Bytes);
         }
-        r#out.resize(off, 0);
         let seg_base = first.address;
         let mut file_end = off;
         let mut mem_end = seg_base;
@@ -155,7 +132,6 @@ pub fn write_executable(
             let ok = file_offsets.try_set(i, at);
             if !out_sec.nobits {
                 file_end = add(at, out_sec.mem_bytes);
-                r#out.resize(file_end, 0);
             }
             mem_end = max64(mem_end, add(out_sec.address, out_sec.mem_bytes));
         }
@@ -165,8 +141,31 @@ pub fn write_executable(
             file_bytes: sub(file_end, off),
             mem_bytes: sub(mem_end, seg_base)
         });
+        end = file_end;
     }
-    // Copy from the relocation buffer to each piece's final file offset.
+    end
+}
+
+// Append the ELF directly after the link result metadata.
+pub fn write_executable(
+    machine: u16,
+    e_flags: u32,
+    entry: u64,
+    in secs: ChunkSeq[OutSec],
+    in pieces: ChunkSeq[Piece],
+    in req: Slice[u8],
+    in piece_data: ChunkSeq[u8],
+    in names: ChunkSeq[u8],
+    in syms: ChunkSeq[OutSym],
+    in file_offsets: ChunkSeq[u64],
+    in placements: ChunkSeq[Placement],
+    payload_end: u64,
+    inout r#out: ChunkSeq[u8]
+) {
+    let phnum = LOAD_SEGMENT_COUNT;
+    let base = r#out.len();
+    r#out.resize(add(base, payload_end), 0);
+    // Stream each piece from the input or relocation buffer to its file offset.
     // The zero-filled space between pieces provides the section alignment.
     for piece in pieces {
         if piece.data_len == 0 {
@@ -175,9 +174,13 @@ pub fn write_executable(
         let section = widen_u64(piece.out_index);
         let start = file_offsets.try_get(section).unwrap_or(0);
         let address = s_at(in secs, section).address;
-        let dest = add(start, sub(piece.address, address));
-        let ok = r#out
-            .try_copy_from(dest, in piece_data[piece.data_at..add(piece.data_at, piece.data_len)]);
+        let dest = add(base, add(start, sub(piece.address, address)));
+        let end = add(piece.data_at, piece.data_len);
+        if piece.relocated {
+            let ok = r#out.try_copy_from(dest, in piece_data[piece.data_at..end]);
+        } else {
+            let ok = r#out.try_copy_from(dest, in req[piece.data_at..end]);
+        }
     }
     // String tables and symbols.
     let mut shstrtab: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -190,35 +193,24 @@ pub fn write_executable(
     let symtab_name = append_name(inout shstrtab, in ".symtab".as_bytes());
     let strtab_name = append_name(inout shstrtab, in ".strtab".as_bytes());
     let shstrtab_name = append_name(inout shstrtab, in ".shstrtab".as_bytes());
-    let mut strtab: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    strtab.push(0);
-    let mut symtab: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    symtab.resize(SymEnt::Bytes, 0);
+    let symtab_off = align_up(payload_end, ELF_TABLE_ALIGN);
+    let symtab_len = wrapping_mul(add(syms.len(), 1), SymEnt::Bytes);
+    let strtab_off = add(symtab_off, symtab_len);
+    r#out.resize(add(base, strtab_off), 0);
+    r#out.push(0);
+    // The first symbol is null. Fill each following slot as its name is appended.
+    let mut slot = add(base, add(symtab_off, SymEnt::Bytes));
     let mut locals: u64 = 0;
     for pass in 0..2 {
-        for i in 0..syms.len() {
-            let symbol = match syms.try_get(i) {
-                Option::Some(v) => v,
-                Option::None =>
-                    OutSym {
-                        name_at: 0,
-                        name_len: 0,
-                        value: 0,
-                        size: 0,
-                        global: false,
-                        function: false,
-                        section: Absent::Row
-                    },
-            };
+        for symbol in syms {
             if symbol.global == (pass == 1) {
                 if !symbol.global {
                     locals = add(locals, 1);
                 }
-                let name = append_name(
-                    inout strtab,
-                    in names[symbol.name_at..add(symbol.name_at, symbol.name_len)]
-                );
-                push32(inout symtab, name);
+                let name = wrapping_u32(sub(r#out.len(), add(base, strtab_off)));
+                r#out.extend(in names[symbol.name_at..add(symbol.name_at, symbol.name_len)]);
+                r#out.push(0);
+                let ok = r#out.try_write_u32_le(slot, name);
                 let bind: u8 = if symbol.global {
                     Stb::Global
                 } else {
@@ -229,30 +221,24 @@ pub fn write_executable(
                 } else {
                     Stt::Notype
                 };
-                symtab.push((bind << Stb::Shift) | kind);
-                symtab.push(0);
+                let ok_info = r#out.try_set(add(slot, SymEnt::Info), (bind << Stb::Shift) | kind);
                 let shndx: u16 = if symbol.section == Absent::Row {
                     Shn::Abs
                 } else {
                     wrapping_u16(add(symbol.section, 1))
                 };
-                push16(inout symtab, shndx);
-                push64(inout symtab, symbol.value);
-                push64(inout symtab, symbol.size);
+                let ok_section = r#out.try_write_u16_le(add(slot, SymEnt::Shndx), shndx);
+                let ok_value = r#out.try_write_u64_le(add(slot, SymEnt::Value), symbol.value);
+                let ok_size = r#out.try_write_u64_le(add(slot, SymEnt::Size), symbol.size);
+                slot = add(slot, SymEnt::Bytes);
             }
         }
     }
     let first_global = add(1, locals);
-    let symtab_off = place(inout r#out, in symtab, 8);
-    let strtab_off = place(inout r#out, in strtab, 1);
-    let shstrtab_off = place(inout r#out, in shstrtab, 1);
-    let len = r#out.len();
-    let shoff = if len % 8 == 0 {
-        len
-    } else {
-        wrapping_mul(add(len / 8, 1), 8)
-    };
-    r#out.resize(shoff, 0);
+    let shstrtab_off = sub(r#out.len(), base);
+    r#out.extend(in shstrtab.as_slice());
+    let shoff = align_up(sub(r#out.len(), base), ELF_TABLE_ALIGN);
+    r#out.resize(add(base, shoff), 0);
     let shnum = add(secs.len(), 4);
     let null_header = grow(inout r#out, Shdr::Bytes);
     for i in 0..secs.len() {
@@ -296,10 +282,10 @@ pub fn write_executable(
         0,
         0,
         symtab_off,
-        symtab.len(),
+        symtab_len,
         strtab_index,
         first_global,
-        8,
+        ELF_TABLE_ALIGN,
         SymEnt::Bytes
     );
     header_at(
@@ -309,7 +295,7 @@ pub fn write_executable(
         0,
         0,
         strtab_off,
-        strtab.len(),
+        sub(shstrtab_off, strtab_off),
         0,
         0,
         1,
@@ -352,7 +338,7 @@ pub fn write_executable(
     push16(inout header, Shdr::Bytes);
     push16(inout header, wrapping_u16(shnum));
     push16(inout header, wrapping_u16(sub(shnum, 1)));
-    let ok = r#out.try_copy_from(0, in header.as_slice());
+    let ok = r#out.try_copy_from(base, in header.as_slice());
     for k in 0..phnum {
         let seg = load_segment(k, secs.len());
         let placement = match placements.try_get(k) {
@@ -368,10 +354,9 @@ pub fn write_executable(
         push64(inout phdr, placement.file_bytes);
         push64(inout phdr, placement.mem_bytes);
         push64(inout phdr, Page::Bytes);
-        let ok2 = r#out
-            .try_copy_from(add(Ehdr::Bytes, wrapping_mul(k, Phdr::Bytes)), in phdr.as_slice());
+        let at = add(base, add(Ehdr::Bytes, wrapping_mul(k, Phdr::Bytes)));
+        let ok2 = r#out.try_copy_from(at, in phdr.as_slice());
     }
-    r#out
 }
 
 // A section header with an address (`elf::write_executable`'s
