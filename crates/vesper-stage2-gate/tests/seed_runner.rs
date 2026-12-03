@@ -286,6 +286,120 @@ impl Read for Point {
 }
 
 #[test]
+fn stage2_requires_named_trait_evidence_at_cross_module_calls() {
+    with_large_stack(|| {
+        let dir = fresh("named-trait-dispatch");
+        let compiler = stage_a(&dir);
+        let package = dir.join("wrap");
+        let source = r#"
+use self::records::{Envelope};
+use self::writes::{write_number, write_again, skip_write};
+
+pub fn main() -> u64 {
+    handle Fail[u64] in {
+        let mut dst = ChunkSeq::new[u64]();
+        let value = Envelope { n: 19 };
+        write_again(inout dst, in value);
+        let number: u64 = 23;
+        write_number(inout dst, in number);
+        dst.try_get(0).unwrap_or(0) +% dst.try_get(1).unwrap_or(0)
+    } with {
+        return answer => answer,
+        raise(error, _) => error,
+    }
+}"#;
+        write_probe(&package, &manifest("named-trait-dispatch"), source);
+        for (file, module) in [
+            (
+                "protocol.ves",
+                r#"
+pub trait JsonWrite {
+    fn write_json(in self, inout dst: ChunkSeq[u64]) eff [Fail[u64]];
+}
+
+pub trait OtherWrite {
+    fn write_json(in self, inout dst: ChunkSeq[u64]);
+}
+
+impl JsonWrite for u64 {
+    fn write_json(in self, inout dst: ChunkSeq[u64]) eff [Fail[u64]] {
+        dst.push(self);
+    }
+}"#,
+            ),
+            (
+                "records.ves",
+                r#"
+use self::protocol::{JsonWrite, OtherWrite};
+
+pub copy struct Envelope {
+    pub n: u64
+}
+
+impl JsonWrite for Envelope {
+    fn write_json(in self, inout dst: ChunkSeq[u64]) eff [Fail[u64]] {
+        if self.n == 0 {
+            Fail::raise(3u64);
+        }
+        dst.push(self.n);
+    }
+}
+
+impl OtherWrite for Envelope {
+    fn write_json(in self, inout dst: ChunkSeq[u64]) {
+        dst.push(99u64);
+    }
+}"#,
+            ),
+            (
+                "writes.ves",
+                r#"
+use self::protocol::{JsonWrite as Sink};
+
+pub fn write_number[T: Sink](inout dst: ChunkSeq[u64], in value: T) eff [Fail[u64]] {
+    value.write_json(inout dst);
+}
+
+pub fn write_again[T: self::protocol::JsonWrite](
+    inout dst: ChunkSeq[u64], in value: T
+) eff [Fail[u64]] {
+    write_number(inout dst, in value);
+}
+
+pub fn skip_write[T: Sink](in value: T) {}
+"#,
+            ),
+        ] {
+            std::fs::write(package.join("src").join(file), module).unwrap();
+        }
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        let failing = source.replace("Envelope { n: 19 }", "Envelope { n: 0 }");
+        std::fs::write(package.join("src/lib.ves"), failing).unwrap();
+        let component = build_compiler_package_probe(&compiler, &dir).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            3
+        );
+
+        let unbound = source.replace(
+            "write_number(inout dst, in number);",
+            "skip_write(in true);",
+        );
+        std::fs::write(package.join("src/lib.ves"), unbound).unwrap();
+        let error = build_compiler_package_probe(&compiler, &dir).unwrap_err();
+        assert!(
+            error.contains("E0608") && error.contains("bool:") && error.contains("JsonWrite"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
 fn stage2_wasm_uses_the_projected_integer_width() {
     with_large_stack(|| {
         let dir = fresh("wasm-associated-type-width");
@@ -921,6 +1035,122 @@ fn main() -> u64 {
                 42
             );
         }
+    });
+}
+
+#[test]
+fn stage2_checks_linear_handler_resumptions_on_each_path() {
+    with_large_stack(|| {
+        let dir = fresh("linear-handler-resumption");
+        let compiler = stage_a(&dir);
+        let source = r#"
+linear effect Ask { fn ask(flag: bool) -> u64; }
+effect Stop { fn stop() -> u64; }
+
+fn reply(flag: bool) -> u64 { if flag { 20 } else { 22 } }
+
+fn main() -> u64 {
+    handle outer: Stop in {
+        handle Ask in {
+            wrapping_add(Ask::ask(true), Ask::ask(false))
+        } with {
+            ask(flag, resume) => CLAUSE,
+        }
+    } with {
+        stop(_resume) => 0,
+    }
+}
+"#;
+        let positive = source.replace(
+            "CLAUSE",
+            "if flag { resume(reply(flag)) } else { let answer = resume(reply(flag)); answer }",
+        );
+        let component = build(&compiler, &dir, "linear-handler-branches", &positive).unwrap();
+        assert_eq!(
+            support::run(&component, &support::Ctx::default()).unwrap(),
+            42
+        );
+
+        for (name, clause, diagnostic) in [
+            ("omitted", "42", "E0302"),
+            ("branch", "if flag { resume(20) } else { 22 }", "E0309"),
+            (
+                "nested-abort",
+                "{ let next = handle Ask in { outer.stop() } with { return resume => resume, ask(_, inner) => inner(7), }; resume(next) }",
+                "E0301",
+            ),
+            (
+                "repeated",
+                "{ let answer = resume(20); resume(answer) }",
+                "E0303",
+            ),
+            ("alias-leak", "{ let saved = resume; 20 }", "E0302"),
+            (
+                "alias-reuse",
+                "{ let saved = resume; wrapping_add(saved(20), resume(20)) }",
+                "E0303",
+            ),
+            (
+                "escape",
+                "{ let pair = (resume, 20); let (f, n) = pair; f(n) }",
+                "E0305",
+            ),
+            (
+                "alias-argument-abort",
+                "{ let saved = resume; saved(outer.stop()) }",
+                "E0301",
+            ),
+            ("argument-abort", "resume(outer.stop())", "E0301"),
+        ] {
+            let negative = source.replace("CLAUSE", clause);
+            let error = build(&compiler, &dir, name, &negative).unwrap_err();
+            assert!(error.contains(diagnostic), "{name}: {error}");
+        }
+
+        let wildcard = source.replace("ask(flag, resume) => CLAUSE", "ask(flag, _) => 42");
+        let error = build(&compiler, &dir, "wildcard", &wildcard).unwrap_err();
+        assert!(error.contains("E0405"), "{error}");
+
+        // Standalone lowering may resolve this effect dynamically even
+        // though the helper omits it from its declared row.
+        let transitive_abort = positive.replace(
+            "fn reply(flag: bool) -> u64 { if flag { 20 } else { 22 } }",
+            "fn hidden_abort() -> u64 { Stop::stop() } fn reply(_flag: bool) -> u64 { hidden_abort() }",
+        );
+        let error = build(
+            &compiler,
+            &dir,
+            "omitted-transitive-effect",
+            &transitive_abort,
+        )
+        .unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+        let indirect_abort = source
+            .replace("fn reply", "fn stop_now() -> u64 { Stop::stop() } fn reply")
+            .replace("CLAUSE", "{ let get = stop_now; resume(get()) }");
+        let error = build(&compiler, &dir, "indirect-before-resume", &indirect_abort).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+
+        let annotated_abort = transitive_abort.replace(
+            "fn reply(_flag: bool) -> u64",
+            "fn reply(_flag: bool) -> u64 eff [Realtime]",
+        );
+        let error =
+            build(&compiler, &dir, "marker-transitive-abort", &annotated_abort).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
+
+        let checked_argument = r#"
+linear effect Ask { fn ask(n: u64) -> u64; }
+fn probe(start: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        handle Ask in { Ask::ask(start) } with { ask(n, k) => k(n + 1), }
+    } with { return v => v, raise(_, _) => 0, }
+}
+fn main() -> u64 { probe(41) }
+"#;
+        let error =
+            build(&compiler, &dir, "checked-resume-argument", checked_argument).unwrap_err();
+        assert!(error.contains("E0301"), "{error}");
     });
 }
 

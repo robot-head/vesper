@@ -52,7 +52,7 @@ use @vesper/ast::{Ast, ListRef, TypeNode, expr_at, none, type_at};
 use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, lexical_regions_only, region_active
 };
-use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
+use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new, static_str_results};
 use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
@@ -279,10 +279,15 @@ struct Typed {
 // built-in `Region` effect is declined for the fip stream too: its
 // normalized signatures are not written.
 fn typed(in source: Str, inout code: u64) -> Option[Typed] {
-    typed_for_lowering(in source, false, inout code)
+    typed_for_lowering(in source, false, false, inout code)
 }
 
-fn typed_for_lowering(in source: Str, verification: bool, inout code: u64) -> Option[Typed] {
+fn typed_for_lowering(
+    in source: Str,
+    verification: bool,
+    verification_regions: bool,
+    inout code: u64
+) -> Option[Typed] {
     let typing = if verification {
         verification_typing_input_words(in source)
     } else {
@@ -295,7 +300,7 @@ fn typed_for_lowering(in source: Str, verification: bool, inout code: u64) -> Op
     // The world `check::check` collects, as check-world's typing input
     // does: with the Beacon prelude when the module names `Trace`.
     let w = checked_collected(in source);
-    typed_from(sink w, in typing, verification, inout code)
+    typed_from(sink w, in typing, verification, verification_regions, inout code)
 }
 
 // `typed` over the module `a` the caller lowered (a package graph's merged
@@ -307,7 +312,7 @@ fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
         return Option::None;
     }
     let w = checked_collected_of(in a);
-    typed_from(sink w, in typing, false, inout code)
+    typed_from(sink w, in typing, false, false, inout code)
 }
 
 // The typed world of the collected world `w` and its typing input
@@ -316,6 +321,7 @@ fn typed_from(
     sink w: Collected,
     in typing: ChunkSeq[u64],
     verification: bool,
+    verification_regions: bool,
     inout code: u64
 ) -> Option[Typed] {
     let buf = le_bytes(in typing, 1);
@@ -323,6 +329,8 @@ fn typed_from(
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes);
     let mut ck = ck_new(sink ctx);
+    ck.verification_scalar_handlers = verification;
+    ck.verification_region_returns = verification_regions && lexical_regions_only(in w);
     check_exprs(inout reader, in bytes, inout ck);
     let text = copy_seq(in ck.r#out);
     let rows = read_rows(in ck.ctx, in text);
@@ -764,11 +772,15 @@ fn identity(n: u64) -> ChunkSeq[u32] {
 // after `PRODUCED` its diagnostics (`ir_check_words`' format). Without
 // `with_program` a decline of the IR check is the answer's first word.
 fn lower_and_check(in source: Str, with_program: bool) -> ChunkSeq[u64] {
-    check_lowered(in lower_input(in source), with_program)
+    check_lowered(in lower_input(in source), with_program, false)
 }
 
 // `lower_and_check` of a lowering input already built.
-fn check_lowered(in lowering: LowerInput, with_program: bool) -> ChunkSeq[u64] {
+fn check_lowered(
+    in lowering: LowerInput,
+    with_program: bool,
+    check_local_returns: bool
+) -> ChunkSeq[u64] {
     let first = word_at(in lowering.words, 0);
     if first != PRODUCED {
         return status(first);
@@ -799,7 +811,7 @@ fn check_lowered(in lowering: LowerInput, with_program: bool) -> ChunkSeq[u64] {
     } else if lowering.element_views {
         check_status = DECLINED_ELEMENT_VIEW;
     }
-    let body = ir_body(inout l, world_fns);
+    let body = ir_body(inout l, world_fns, check_local_returns);
     if check_status == PRODUCED && body.open_calls != 0 {
         check_status = DECLINED_OPEN_ROW_CALL;
     }
@@ -831,6 +843,12 @@ fn check_lowered(in lowering: LowerInput, with_program: bool) -> ChunkSeq[u64] {
 // `DECLINED_OPEN_ROW_CALL` or `DECLINED_ELEMENT_VIEW`).
 pub fn ir_check_from_source(in source: Str) -> ChunkSeq[u64] {
     lower_and_check(in source, false)
+}
+
+// Ghost computations must discharge their linear frame on explicit returns
+// as well as on the final expression.
+pub fn ir_check_ghost_from_source(in source: Str) -> ChunkSeq[u64] {
+    check_lowered(in lower_input(in source), false, true)
 }
 
 // `ir_check_from_source` with the lowered program ahead of the IR check's
@@ -996,7 +1014,7 @@ pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
     }
     let world_bytes = le_bytes(in regions, 1);
     let world = post_world_bytes(in world_bytes.as_slice());
-    if world.str_result {
+    if world.str_result && !static_str_results(in t.ck) {
         return post_declined(REASON_STR_RESULT);
     }
     post.add_diags(in world.tiled);
@@ -1031,7 +1049,7 @@ pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
     }
     const_diagnostics(inout t.ck.ctx, in t.w, inout post);
     if post.len() == 0 {
-        let checked = check_lowered(in lower_typed(inout t), false);
+        let checked = check_lowered(in lower_typed(inout t), false, false);
         let ir_first = word_at(in checked, 0);
         if ir_first != PRODUCED {
             return post_declined_code(ir_first);
@@ -1070,6 +1088,16 @@ pub fn lowered_from_source(in source: Str, inout code: u64) -> Option[L] {
     lowered_source(in source, false, false, inout code)
 }
 
+pub fn lowered_run_source(
+    in source: Str,
+    inout atomic_prelude: bool,
+    inout code: u64
+) -> Option[L] {
+    let mut t = typed_for_lowering(in source, false, false, inout code)?;
+    atomic_prelude = preludes(in t.w).atomic;
+    lowered_world(inout t, false, false, inout code)
+}
+
 pub fn lowered_for_verification(in source: Str, inout code: u64) -> Option[L] {
     lowered_source(in source, true, false, inout code)
 }
@@ -1084,7 +1112,12 @@ fn lowered_source(
     verification_regions: bool,
     inout code: u64
 ) -> Option[L] {
-    let mut t = match typed_for_lowering(in source, verification_matches, inout code) {
+    let mut t = match typed_for_lowering(
+        in source,
+        verification_matches,
+        verification_regions,
+        inout code
+    ) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
@@ -1262,13 +1295,11 @@ fn first_row_from(in rows: ChunkSeq[SpanRow], start: u64) -> u64 {
     lo
 }
 
-// The types `optimize::optimize` reads for `source` and its parse `ast`
-// (the module with no sugar expansion), or None when the checker does not
-// type the source in Vesper yet or a `let` is inferred a type the AST
-// cannot spell yet.
+// The types the optimizer reads for this module. For a package its names
+// have already been resolved in `ast`; the joined source indexes its spans.
 pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
     let mut code = PRODUCED;
-    let mut t = match typed(in source, inout code) {
+    let mut t = match typed_of(in source, in ast, inout code) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };

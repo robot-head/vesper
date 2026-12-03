@@ -146,9 +146,7 @@ fn plan_of(world: &vesper::check::World, program: &Program, optimize: bool) -> P
         // the compile installed.
         let foreign_target = body_target();
         input.extend(foreign_facts::facts(world, program, foreign_target));
-        if optimize {
-            input.extend(aggregate_facts::facts(world, program));
-        }
+        input.extend(aggregate_facts::body_facts(world, program, optimize));
         let names: Vec<&String> = program.functions.keys().collect();
         let words = vesper().plan.words(&input);
         let mut rest = &words[..];
@@ -639,13 +637,17 @@ fn wide_bits_and_match(x: u128, y: u128) -> u64 {
     };
     wrapping_u64(z) ^ widen_u64(c) ^ tag
 }
+fn wide_saturation(a: i128, b: i128, u: u128, v: u128) -> u64 {
+    wrapping_u64((a +| b) -| b) ^ wrapping_u64((u +| v) -| v)
+}
 fn main() -> i64 {
     let a: i128 = widen_i128(rt_step(19));
     let b: i128 = widen_i128(wrapping_i64(ct_mix(13, 29)));
     let w: i128 = wide_arith(a, b);
     let u: u64 = wide_bits_and_match(widen_u128(100), widen_u128(200));
     let f: i64 = saturating_i64(df_add(1.5, 2.5));
-    wrapping_i64(w) ^ wrapping_i64(u) ^ f
+    let sat = wide_saturation(a, b, widen_u128(100), widen_u128(200));
+    wrapping_i64(w) ^ wrapping_i64(u) ^ f ^ wrapping_i64(sat)
 }
 ";
 
@@ -660,7 +662,18 @@ fn vesper_scalar_bodies_part_6d() {
             panic!("the part 6d scalar program does not build: {e}");
         }
         let before = EMITTED.load(Ordering::Relaxed);
+        EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+        EMITTED_OPTIMIZED.with(|names| names.borrow_mut().clear());
         let total = both("scalars_6d", &checked.world, true);
+        let saturation_count = |names: Vec<String>| {
+            names
+                .iter()
+                .filter(|name| *name == "wide_saturation")
+                .count()
+        };
+        let all_saturation = saturation_count(EMITTED_NAMES.with(|names| names.take()));
+        let optimized_saturation = saturation_count(EMITTED_OPTIMIZED.with(|names| names.take()));
+        assert!(optimized_saturation > 0 && all_saturation > optimized_saturation);
         let emitted = EMITTED.load(Ordering::Relaxed) - before;
         eprintln!(
             "scalars_6d: {}; {emitted} functions emitted from Vesper",
@@ -718,6 +731,215 @@ fn vesper_scalar_bodies_part_6e() {
         assert!(
             emitted >= min_emitted,
             "part 6e functions should come from Vesper (expected >= {min_emitted}, got {emitted})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Checked 128-bit arithmetic as `@vesper/run::wide::checked_wide` writes it.
+const SCALARS_WIDE_CHECKED: &str = "
+const B_ADD: u8 = 1;
+const B_SUB: u8 = 2;
+const B_MUL: u8 = 3;
+const B_DIV: u8 = 4;
+const B_REM: u8 = 5;
+const F_OK: u8 = 0;
+const F_OVERFLOW: u8 = 1;
+const F_DIV_ZERO: u8 = 2;
+fn signed_arith(op: u8, a: i128, b: i128) -> Option[i128] {
+    handle Fail[ArithOverflow] in {
+        Option::Some(
+            if op == B_ADD {
+                a + b
+            } else if op == B_SUB {
+                a - b
+            } else {
+                a * b
+            }
+        )
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn unsigned_arith(op: u8, a: u128, b: u128) -> Option[u128] {
+    handle Fail[ArithOverflow] in {
+        Option::Some(
+            if op == B_ADD {
+                a + b
+            } else if op == B_SUB {
+                a - b
+            } else {
+                a * b
+            }
+        )
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn signed_div_rem(op: u8, a: i128, b: i128) -> Option[i128] {
+    handle Fail[RuntimeError] in {
+        handle Fail[ArithOverflow] in {
+            Option::Some(if op == B_DIV { a / b } else { a % b })
+        } with {
+            return value => value,
+            raise(e, resume) => Option::None,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn unsigned_div_rem(op: u8, a: u128, b: u128) -> Option[u128] {
+    handle Fail[RuntimeError] in {
+        Option::Some(if op == B_DIV { a / b } else { a % b })
+    } with {
+        return value => value,
+        raise(e, resume) => Option::None,
+    }
+}
+
+fn checked_wide(signed: bool, op: u8, a: u128, b: u128, inout failure: u8) -> u128 {
+    let divides = op == B_DIV || op == B_REM;
+    if divides && b == 0 {
+        failure = F_DIV_ZERO;
+        return 0;
+    }
+    let mut ok = false;
+    let mut result: u128 = 0;
+    if signed {
+        let x = signed_of(a);
+        let y = signed_of(b);
+        let minus_one: i128 = wrapping_sub(0, 1);
+        let outcome = if op == B_REM && y == minus_one {
+            // MIN % -1 is 0, as for every signed kind.
+            Option::Some(0)
+        } else if divides {
+            signed_div_rem(op, x, y)
+        } else {
+            signed_arith(op, x, y)
+        };
+        match outcome {
+            Option::Some(value) => {
+                ok = true;
+                result = pattern_of_i128(value);
+            }
+            Option::None => {}
+        }
+    } else {
+        let outcome = if divides {
+            unsigned_div_rem(op, a, b)
+        } else {
+            unsigned_arith(op, a, b)
+        };
+        match outcome {
+            Option::Some(value) => {
+                ok = true;
+                result = value;
+            }
+            Option::None => {}
+        }
+    }
+    if !ok {
+        failure = F_OVERFLOW;
+        return 0;
+    }
+    result
+}
+
+fn signed_of(pattern: u128) -> i128 {
+    wrapping_i128(pattern)
+}
+
+fn pattern_of_i128(n: i128) -> u128 {
+    wrapping_u128(n)
+}
+fn main() -> i64 {
+    let mut f: u8 = 0;
+    let r = checked_wide(true, B_ADD, widen_u128(5), widen_u128(7), inout f);
+    let s = checked_wide(false, B_MUL, widen_u128(5), widen_u128(7), inout f);
+    let d = checked_wide(true, B_DIV, widen_u128(35), widen_u128(7), inout f);
+    wrapping_i64(wrapping_u64(r ^ s ^ d)) ^ widen_i64(f)
+}
+";
+
+#[test]
+fn vesper_wide_checked_arithmetic_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SCALARS_WIDE_CHECKED);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the wide checked program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("wide_checked", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "wide_checked: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The evaluator's wide pattern table: `ChunkSeq[u128]` push, `try_get` and
+/// 128-bit rotations by a 128-bit count (hybrid_run `wide_val`/`wide_pattern`).
+const SCALARS_WIDE_TABLE: &str = "
+struct Machine {
+    wides: ChunkSeq[u128],
+    count: u64,
+}
+fn wide_val(inout machine: Machine, pattern: u128) -> u64 {
+    let index = machine.wides.len();
+    machine.wides.push(pattern);
+    index
+}
+fn wide_pattern(in machine: Machine, index: u64) -> u128 {
+    match machine.wides.try_get(index) {
+        Option::Some(pattern) => pattern,
+        Option::None => 0,
+    }
+}
+fn rotate_wide(left: bool, a: u128, amount: u128) -> u128 {
+    if left {
+        rotate_left(a, amount)
+    } else {
+        rotate_right(a, amount)
+    }
+}
+fn main() -> i64 {
+    let mut m = Machine { wides: ChunkSeq::new[u128](), count: 0 };
+    let i = wide_val(inout m, widen_u128(5));
+    let j = wide_val(inout m, rotate_wide(true, widen_u128(9), widen_u128(3)));
+    let a = wide_pattern(in m, i);
+    let b = wide_pattern(in m, j);
+    let c = wide_pattern(in m, 7);
+    wrapping_i64(wrapping_u64(a ^ b ^ c))
+}
+";
+
+#[test]
+fn vesper_wide_pattern_table_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SCALARS_WIDE_TABLE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the wide table program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("wide_table", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "wide_table: {}; {emitted} functions emitted from Vesper",
+            total.summary()
         );
         assert!(total.is_clean(), "{}", total.summary());
     });
@@ -4101,6 +4323,68 @@ fn vesper_inout_sequence_params_to_fail_only_callees_match() {
 /// `relay` at both optimizer settings, once per comparison.
 const MIN_SEQ_PARAM_FAIL_EMITTED: u64 = 2;
 
+/// A callee whose row names `Isa[Avx2]` beside `Fail`: `fail_only` refuses
+/// it (the `Isa` instance has an argument), so `plain_call` has no callee
+/// word and the Rust walk expands it inline (`call_function_into`'s
+/// `specialized_function` branch, #5108). Resonance's `ramp_tick` calls
+/// `v_ramp8` like this.
+const INLINE_ISA_SOURCE: &str = "
+enum Oops {
+    Big,
+}
+fn stepped(p: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    if p > 100 {
+        Fail::raise(Oops::Big);
+    }
+    wrapping_add(p, 1)
+}
+fn relay(p: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    wrapping_add(stepped(p), stepped(wrapping_add(p, 1)))
+}
+fn main() -> u64 {
+    handle Fail[Oops] in {
+        if Isa::supported[Avx2]() {
+            wrapping_add(relay(3), relay(200))
+        } else {
+            0
+        }
+    } with {
+        return value => value,
+        raise(error, resume) => 1000,
+    }
+}
+";
+
+#[test]
+fn vesper_inline_isa_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INLINE_ISA_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("inline_isa", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "inline_isa: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_INLINE_ISA_EMITTED,
+            "only {emitted} inline_isa functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Nothing is emitted from Vesper yet: `plain_call` has no word for the
+/// `[Isa[Avx2], Fail[Oops]]` callee, so the body hook declines `relay` (emit
+/// check 9). Raise this to 2 (`relay` at both optimizer settings, once per
+/// comparison) when the inline arm lands (#5108).
+const MIN_INLINE_ISA_EMITTED: u64 = 0;
+
 /// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
 /// passive for the frame, and a foreign operation is a direct call of its
 /// import symbol.
@@ -4440,6 +4724,10 @@ fn stage2_shipping_fixture_bodies_match_rust() {
             ("nested_sequence_handles", &["element", "total"][..]),
             ("sequence_last", &["scalar", "chunk_pair", "slice_pair"][..]),
             ("sequence_truncate_drop", &["trim", "trim_rows"][..]),
+            (
+                "sequence_try_set_drop",
+                &["set_number", "set_row", "set_text", "set_view"][..],
+            ),
             ("aggregate_text_equality", &["same", "different"][..]),
         ] {
             let source =
@@ -4454,10 +4742,6 @@ fn stage2_shipping_fixture_bodies_match_rust() {
                 let diff = compare(fixture, &checked.world, "main", hooks(), optimize, false);
                 let names = EMITTED_NAMES.with(|names| names.take());
                 for function in functions {
-                    // The unoptimized nested-handle body still uses the Rust fallback.
-                    if fixture == "nested_sequence_handles" && !optimize {
-                        continue;
-                    }
                     assert!(
                         names.iter().any(|name| name == function),
                         "{function} declined with optimize={optimize}; emitted {names:?}"
@@ -4466,6 +4750,25 @@ fn stage2_shipping_fixture_bodies_match_rust() {
                 assert!(diff.is_clean(), "optimize={optimize}: {}", diff.summary());
             }
         }
+    });
+}
+
+#[test]
+fn c_string_list_body_matches_rust() {
+    big_stack(|| {
+        let fixture = check_harness::repo()
+            .join("crates/vesper-port-harness/tests/stage2_executable/vsys_cstr_list");
+        let vsys = std::fs::read_to_string(fixture.join("lists.vsys")).unwrap();
+        let source = std::fs::read_to_string(fixture.join("src/main.ves")).unwrap();
+        EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+        let (diff, _) = foreign_bodies(&vsys, &source, "C string lists");
+        let names = EMITTED_NAMES.with(|names| names.take());
+        assert_eq!(
+            names.iter().filter(|name| *name == "main").count(),
+            diff.worlds,
+            "emitted {names:?}"
+        );
+        assert!(diff.is_clean(), "{}", diff.summary());
     });
 }
 
@@ -12314,8 +12617,8 @@ fn vesper_inout_enum_words_match() {
 }
 
 /// A `Never` value returned from the tail of an endless `loop` (ignis
-/// `topological_order`): a one-word enum result, a struct result through
-/// the result pointer and a scalar.
+/// `topological_order` and the verifier's `condition`): an enum result
+/// with and without a payload, a struct through the result pointer and a scalar.
 const DEAD_TAILS: &str = "
 copy enum Outcome {
     Ordered,
@@ -12336,6 +12639,26 @@ fn tail(n: u64) -> Outcome {
         k = wrapping_add(k, 1);
     }
     Outcome::Cyclic
+}
+
+fn tail_option(n: u64, limit: u64) -> Option[u64] {
+    if n > 100 {
+        return None;
+    }
+    let mut left = if n < limit {
+        match tail_option(wrapping_add(n, 1), limit) {
+            Some(v) => v,
+            None => return None,
+        }
+    } else {
+        n
+    };
+    loop {
+        if left == 42 { return Some(left); }
+        if left > 43 { return None; }
+        left = wrapping_add(left, 1);
+    }
+    Some(left)
 }
 
 fn tail_pair(n: u64) -> Pair {
@@ -12363,7 +12686,8 @@ fn tail_num(n: u64) -> u64 {
 fn main() -> i64 {
     let c = match tail(3) { Outcome::Ordered => 1, Outcome::Cyclic => 2 };
     let p = tail_pair(2);
-    wrapping_i64(wrapping_add(c, wrapping_add(tail_num(2), wrapping_add(p.a, p.b))))
+    let payload = tail_option(3, 11).unwrap_or(0);
+    wrapping_i64(wrapping_add(payload, wrapping_add(c, wrapping_add(tail_num(2), wrapping_add(p.a, p.b)))))
 }
 ";
 
@@ -12375,7 +12699,13 @@ fn vesper_dead_tail_returns_match() {
         let checked = vesper::check::check(&parsed.module);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
         let before = EMITTED_HERE.with(std::cell::Cell::get);
+        EMITTED_OPTIMIZED.with(|names| names.borrow_mut().clear());
         let total = both("dead_tails", &checked.world, true);
+        let optimized = EMITTED_OPTIMIZED.with(|names| names.take());
+        assert!(
+            optimized.iter().any(|name| name == "tail_option"),
+            "{optimized:?}"
+        );
         let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
         eprintln!(
             "dead_tails: {}; {emitted} functions emitted from Vesper",

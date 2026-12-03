@@ -179,6 +179,10 @@ gen fn items() -> u64 {
     if doubled == 6.0f32 { yield 9; }
     let quotient = { yield 4; 20.0f64 } / { yield 1; 0.0f64 };
     if quotient == (1.0f64 / 0.0f64) { yield 11; }
+    let greater: bool = state > { yield 0; -3.25 };
+    if !greater { yield 100; }
+    let rounded_literal: bool = { yield 0; 16777217.0 } == rounded;
+    if !rounded_literal { yield 100; }
 }
 fn main() -> u64 {
     let mut total: u64 = 0;
@@ -520,6 +524,35 @@ fn main() -> u64 {
 }
 "#;
     assert_eq!(differential("generator_stream_traits", source), 42);
+}
+
+#[test]
+fn generator_poll_dispatch_preserves_labelled_slots_and_infers_open_rows() {
+    let source = r#"
+linear effect Read { fn read() -> i64; }
+gen fn readings[r: eff]() -> i64 eff [left: Read, right: Read | r] {
+    yield left.read();
+    yield right.read();
+}
+fn main() -> i64 {
+    let mut cursor = readings[eff []]();
+    handle left: Read in {
+        handle right: Read in {
+            let a = EffStream::next(inout cursor).unwrap_or(0);
+            let b = (inout cursor).next().unwrap_or(0);
+            wrapping_add(wrapping_mul(a, 2), b)
+        } with { return value => value, read(k) => k(30), }
+    } with { return value => value, read(k) => k(6), }
+}
+"#;
+    assert_eq!(differential("generator_labelled_open_row", source), 42);
+    let unhandled = source.replace("readings[eff []]", "readings[eff [Fail[bool]]]");
+    assert!(
+        checked(&unhandled)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E0401")
+    );
 }
 
 #[test]
@@ -917,34 +950,189 @@ fn main() -> u64 {
 }
 
 #[test]
-fn generator_rejects_projection_of_a_resumed_noncopy_temporary() {
-    for source in [
+fn generator_projects_owned_field_and_releases_its_affine_temporary() {
+    let source = r#"
+affine struct Packet { retained: ChunkSeq[u64], discarded: ChunkSeq[u64] }
+fn packet(inout calls: u64) -> Packet {
+    calls = wrapping_add(calls, 1);
+    let mut retained = ChunkSeq::new[u64]();
+    retained.push(27);
+    let mut discarded = ChunkSeq::new[u64]();
+    discarded.push(0);
+    Packet { retained, discarded }
+}
+gen fn items() -> u64 {
+    let mut calls: u64 = 0;
+    let retained = ({ yield 10; packet(inout calls) }).retained;
+    yield 5;
+    if calls == 1 { yield retained.try_get(0).unwrap_or(0); }
+}
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in items() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_affine_temporary_field", source), 42);
+}
+
+#[test]
+fn generator_rejects_projection_of_a_resumed_linear_temporary() {
+    let checked = checked(
         r#"
 linear struct Ticket { value: u64 }
 gen fn items() -> u64 {
     yield ({ yield 0; Ticket { value: 42 } }).value;
 }
 "#,
-        r#"
-copy struct Packet { value: u64, contents: ChunkSeq[u64] }
-gen fn items() -> u64 {
-    yield ({ yield 0; Packet { value: 42, contents: ChunkSeq::new[u64]() } }).value;
+    );
+    assert!(
+        checked.diagnostics.iter().any(|d| d.code == "E0306"),
+        "{:#?}",
+        checked.diagnostics
+    );
 }
-"#,
-    ] {
-        let parsed = parser::parse(source);
+
+#[test]
+fn generator_resumes_iteration_over_nested_sequence_fields() {
+    let source = r#"
+affine struct Bucket[T: mod copy] { items: ChunkSeq[T] }
+affine struct Store { bucket: Bucket[u64], seen: u64 }
+copy struct Row { samples: [u64; 2] }
+gen fn fixed() -> u64 {
+    let row: Row = Row { samples: [19, 23] };
+    for sample in row.samples { yield sample; }
+}
+gen fn values() -> u64 {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(19);
+    items.push(21);
+    let mut store: Store = Store { bucket: Bucket { items }, seen: 0 };
+    for value in store.bucket.items {
+        yield value;
+        store.seen = wrapping_add(store.seen, 1);
+    }
+    yield store.seen;
+}
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in values() { total = wrapping_add(total, value); }
+    if total != 42 { return 0; }
+    let mut sum: u64 = 0;
+    for value in fixed() { sum = wrapping_add(sum, value); }
+    sum
+}
+"#;
+    assert_eq!(differential("generator_nested_sequence_field", source), 42);
+    for mutation in ["store.bucket.items.push(1);", "let moved = store;"] {
+        let invalid = source.replace("yield value;", &format!("yield value; {mutation}"));
+        let parsed = parser::parse(&invalid);
         assert!(
-            parsed.diagnostics.iter().any(|d| d.code == "E0002"),
-            "{:#?}",
+            parsed.diagnostics.iter().any(|d| d.code == "E0301"),
+            "{mutation}: {:#?}",
             parsed.diagnostics
         );
     }
 }
 
 #[test]
-fn generator_rejects_borrowing_a_noncopy_sequence_item_across_a_step() {
-    let checked = checked(
+fn generator_resumes_iteration_over_frame_owned_named_sequences() {
+    let source = r#"
+gen fn readings(sink source: ChunkSeq[u64]) -> u64 {
+    for item in source {
+        if item == 2 { continue; }
+        if item == 4 { break; }
+        yield wrapping_add(item, source.len());
+    }
+    yield source.len();
+    for source in source { yield source; }
+}
+
+gen fn growing() -> u64 {
+    let mut source = ChunkSeq::new[u64]();
+    source.push(20);
+    for item in source { yield item; }
+    source.push(22);
+    yield source.try_get(1).unwrap_or(0);
+}
+
+pub fn main() -> u64 {
+    let mut source = ChunkSeq::new[u64]();
+    source.push(1); source.push(2); source.push(3); source.push(4);
+    let mut cursor = readings(sink source);
+    if let Option::Some(5) = cursor.next() {} else { return 0; }
+    if let Option::Some(7) = cursor.next() {} else { return 0; }
+    if let Option::Some(4) = cursor.next() {} else { return 0; }
+    if let Option::Some(1) = cursor.next() {} else { return 0; }
+    if let Option::Some(2) = cursor.next() {} else { return 0; }
+    if let Option::Some(3) = cursor.next() {} else { return 0; }
+    if let Option::Some(4) = cursor.next() {} else { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    if let Option::Some(_) = cursor.next() { return 0; }
+    let mut total: u64 = 0;
+    for item in growing() { total = wrapping_add(total, item); }
+    total
+}
+"#;
+    assert_eq!(differential("generator_named_chunkseq_loan", source), 42);
+}
+
+#[test]
+fn generator_reserves_the_named_sequence_throughout_iteration() {
+    const SOURCE: &str = r#"
+fn consume(sink source: ChunkSeq[u64]) {}
+fn append(inout source: ChunkSeq[u64]) { source.push(1); }
+gen fn items(sink input: ChunkSeq[u64]) -> u64 {
+    let mut source: ChunkSeq[u64] = input;
+    for item in source {
+        yield item;
+        ACCESS
+    }
+}
+"#;
+    for access in [
+        "source.push(item);",
+        "source = ChunkSeq::new[u64]();",
+        "consume(sink source);",
+        "append(inout source);",
+        "let view = source.as_slice();",
+        "let view = source[0..1];",
+        "let callback = || source.len();",
+    ] {
+        let parsed = parser::parse(&SOURCE.replace("ACCESS", access));
+        assert!(
+            parsed.diagnostics.iter().any(|d| d.code == "E0301"),
+            "{access}: {:#?}",
+            parsed.diagnostics
+        );
+    }
+    let borrowed = parser::parse(
+        "gen fn items(in source: ChunkSeq[u64]) -> u64 { for item in source { yield item; } }",
+    );
+    assert!(
+        borrowed.diagnostics.iter().any(|d| d.code == "E0320"),
+        "{:#?}",
+        borrowed.diagnostics
+    );
+    let retained = parser::parse(
         r#"
+gen fn items(sink source: ChunkSeq[u64]) -> u64 {
+    let view: Slice[u64] = source.as_slice();
+    for item in source { yield item; }
+    yield view.len();
+}
+"#,
+    );
+    assert!(
+        retained.diagnostics.iter().any(|d| d.code == "E0320"),
+        "{:#?}",
+        retained.diagnostics
+    );
+}
+
+#[test]
+fn generator_rejects_borrowing_a_noncopy_sequence_item_across_a_step() {
+    const SOURCE: &str = r#"
 affine struct Item { value: u64 }
 fn values() -> ChunkSeq[Item] {
     let mut items = ChunkSeq::new[Item]();
@@ -952,15 +1140,18 @@ fn values() -> ChunkSeq[Item] {
     items
 }
 gen fn items() -> u64 {
-    for item in values() { yield item.value; }
+    PREFIX
+    for item in SOURCE { yield item.value; }
 }
-"#,
-    );
-    assert!(
-        checked.diagnostics.iter().any(|d| d.code == "E1522"),
-        "{:#?}",
-        checked.diagnostics
-    );
+"#;
+    for (prefix, source) in [("", "values()"), ("let xs = values();", "xs")] {
+        let checked = checked(&SOURCE.replace("PREFIX", prefix).replace("SOURCE", source));
+        assert!(
+            checked.diagnostics.iter().any(|d| d.code == "E1522"),
+            "{:#?}",
+            checked.diagnostics
+        );
+    }
 }
 
 #[test]
@@ -1318,6 +1509,27 @@ fn main() -> i64 {
 }
 "#;
     assert_eq!(differential("linear_generator_delegation", source), 42);
+}
+
+#[test]
+fn generic_generator_exhausts_specialized_child() {
+    let source = r#"
+linear gen fn once[T: mod copy](sink item: T) -> T { yield item; }
+linear gen fn twice[U: mod copy](sink value: U) -> U {
+    let child = once(value);
+    yield from child;
+    yield from once[U](value);
+}
+gen fn same[T: mod copy](sink first: T, sink second: T) -> T { yield first; yield second; }
+gen fn inferred(x: u32) -> u32 { yield from same(0, x); }
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in twice[u64](20) { total = total +% item; }
+    for item in inferred(2) { total = total +% widen_u64(item); }
+    total
+}
+"#;
+    assert_eq!(differential("generic_generator_delegation", source), 42);
 }
 
 #[test]
