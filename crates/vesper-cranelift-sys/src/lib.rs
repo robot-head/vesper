@@ -36,6 +36,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod codes;
+pub mod value_facts;
 pub mod windows_unwind;
 
 /// The Cranelift crates the shim wraps, for Rust hosts that build the same
@@ -3486,6 +3487,9 @@ pub mod batch {
     pub const TERNARY: u64 = 8; // [head, x, y, z]
     pub const LOAD: u64 = 9; // [head, flags, addr, offset]
     pub const STORE: u64 = 10; // [head, flags, x, addr, offset] (no result)
+    /// Query the original word of a zero-extended I128, or INVALID. This
+    /// record emits no instruction and leaves the last instruction alone.
+    pub const UNSIGNED_LOW_WORD: u64 = 11; // [head, x]
 
     /// The words of each kind's instruction, its head included.
     pub const ICONST_WORDS: usize = 2;
@@ -3498,6 +3502,7 @@ pub mod batch {
     pub const TERNARY_WORDS: usize = 4;
     pub const LOAD_WORDS: usize = 4;
     pub const STORE_WORDS: usize = 5;
+    pub const UNSIGNED_LOW_WORD_WORDS: usize = 2;
 
     /// The kind's bits of an instruction's first word.
     pub const KIND_MASK: u64 = 0xff;
@@ -3514,10 +3519,9 @@ pub mod batch {
     }
 }
 
-/// Emit a batch of word-encoded instructions (see [`batch`]); writes one
-/// entry of `out` per instruction (the result value, or `INVALID` for a
-/// store) and returns how many instructions it emitted, or `INVALID` on
-/// error (the builder's error says which).
+/// Process a batch of word-encoded operations (see [`batch`]); writes one
+/// entry of `out` per record. Stores and unanswered low-word queries write
+/// `INVALID`. Returns the number processed, or `INVALID` on error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_emit(
     b: *mut Builder,
@@ -3562,19 +3566,28 @@ fn emit(b: &mut Builder, code: &[u64], out: &mut [u32]) -> Result<u32, String> {
             (head >> batch::TYPE_SHIFT) as u32,
         );
         let arg = |k: usize| code.get(pc + k).copied().ok_or_else(short);
-        let val = |k: usize, out: &[u32]| -> Result<ir::Value, String> {
+        let operand = |k: usize, out: &[u32]| -> Result<u32, String> {
             let w = arg(k)?;
             if w & BATCH_RESULT != 0 {
                 let i = (w & BATCH_RESULT_INDEX_MASK) as usize;
                 out.get(..n)
                     .and_then(|done| done.get(i))
-                    .map(|&v| value(v))
+                    .copied()
                     .ok_or_else(|| format!("batch result {i} is not defined yet"))
             } else {
-                Ok(value(w as u32))
+                Ok(w as u32)
             }
         };
+        if kind == batch::UNSIGNED_LOW_WORD {
+            let v = builder_value(b, operand(1, out)?)?;
+            out[n] = value_facts::unsigned_low_word(&b.fb().func.dfg, v)
+                .map_or(INVALID, |word| word.as_u32());
+            n += 1;
+            pc += batch::UNSIGNED_LOW_WORD_WORDS;
+            continue;
+        }
         let fb = b.fb();
+        let val = |k, out: &[u32]| operand(k, out).map(value);
         let (v, width) = match kind {
             batch::ICONST => (Some(iconst(fb, t, arg(1)? as i64)?), batch::ICONST_WORDS),
             batch::BINARY => (
