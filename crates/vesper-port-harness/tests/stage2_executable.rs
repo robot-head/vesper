@@ -79,6 +79,9 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[
 /// CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 const BATCH_FIXTURE: &str = "vsys_blake3";
+// Stage 2 specializes this scalar handler before native emission. Qualify
+// its linked result against the Rust compiler's general handler lowering.
+const STATEFUL_FIXTURE: &str = "stateful_handlers";
 /// `vesper build`'s linker on this target.
 const LINKER: &str = "cc";
 /// Why @vesper/exe-builder declines the object (`OBJECT_*`).
@@ -352,7 +355,8 @@ fn stage2_executables_match_rust() {
             FOREIGN_FIXTURES
                 .iter()
                 .map(|&(name, status)| (name, (status, false))),
-        );
+        )
+        .chain(std::iter::once((STATEFUL_FIXTURE, (true, false))));
     for (name, checks) in fixtures {
         match compare(&builder, &wasmtime, &compiler, name, checks, &scratch) {
             Ok(()) => eprintln!("{name}: identical"),
@@ -364,7 +368,7 @@ fn stage2_executables_match_rust() {
         failures.is_empty(),
         "{} of {} fixtures differ:\n{}",
         failures.len(),
-        FIXTURES.len() + FOREIGN_FIXTURES.len(),
+        FIXTURES.len() + FOREIGN_FIXTURES.len() + 1,
         failures.join("\n")
     );
 }
