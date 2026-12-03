@@ -554,6 +554,22 @@ fn stateful_handler_captures_only_proven_scalar_copies() {
     }
 }
 
+#[test]
+fn ownership_allows_a_scalar_read_from_a_sibling_record_field() {
+    let fields = "struct Args { values: ChunkSeq[u8], ends: ChunkSeq[u64] }";
+    let disjoint = format!(
+        "{fields} fn append_end(inout args: Args) {{ args.ends.push(args.values.len()); }}"
+    );
+    assert!(rust(&disjoint).unwrap().is_empty());
+    assert_eq!(vesper_fields(&disjoint), Err("post-checks".into()));
+
+    let overlap = format!(
+        "{fields} fn append_end(inout args: Args) {{ args.ends.extend(in args.ends.as_slice()); }}"
+    );
+    assert!(rust(&overlap).unwrap().iter().any(|d| d.code == "E0301"));
+    assert_eq!(vesper_fields(&overlap), Err("ownership-call".into()));
+}
+
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a
 /// different message: each must match Rust or decline in both entries.
 const REVIEW_SOURCES: &[&str] = &[

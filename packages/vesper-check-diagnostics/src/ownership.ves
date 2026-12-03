@@ -206,6 +206,50 @@ fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
         && mode_at(inout ck, seq_elem(in ck, ty), ex.start) == TyMode::Copy
 }
 
+// A built-in scalar query of a distinct field of the same named record.
+// The argument must be only that query: there are no other operands,
+// dynamic projections, or enclosing scopes to conceal a use of the loan.
+fn sibling_field_query(inout ck: Ck, receiver_id: u32, arg: Ex) -> bool {
+    let receiver = ck.ex(receiver_id);
+    if receiver.kind != E_FIELD || arg.kind != E_CALL || arg.n != 0 {
+        return false;
+    }
+    let query = ck.ex(arg.x);
+    if query.kind != E_FIELD {
+        return false;
+    }
+    let field = ck.ex(query.x);
+    if field.kind != E_FIELD || field.y == receiver.y {
+        return false;
+    }
+    let recv_base = ck.ex(receiver.x);
+    let read_base = ck.ex(field.x);
+    if recv_base.kind != E_NAME || read_base.kind != E_NAME || recv_base.x != read_base.x {
+        return false;
+    }
+    let base_ty = u32_at(in ck.field_base_types, widen_u64(receiver_id));
+    if base_ty == NONE32 || base_ty != u32_at(in ck.field_base_types, widen_u64(query.x)) {
+        return false;
+    }
+    let node = ck.ctx.types.node(base_ty);
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    let adt_index = ck.ctx.world.lookup(node.name);
+    if adt_index == NONE32 {
+        return false;
+    }
+    let adt = ck.ctx.world.adt(adt_index);
+    if adt.is_enum || adt.tile != 0 || adt.vn != 1 {
+        return false;
+    }
+    let variant = ck.ctx.world.variant(widen_u64(adt.va));
+    variant.named
+        && ck.ctx.world.find_field(variant, receiver.y) != NONE32
+        && ck.ctx.world.find_field(variant, field.y) != NONE32
+        && shared_builtin_read(inout ck, ex_type(in ck, query.x), query.y, arg)
+}
+
 // Whether a call may break a loan: an `inout` argument whose binding
 // another argument (or the receiver) names, a function value that is not
 // `copy` lent by an expression other than a closure or a parameter. Marks
@@ -242,7 +286,9 @@ fn call_conflicts(
                     let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
                     if widen_u64(arg.expr) < ck.exs.len() {
                         let a = ck.ex(arg.expr);
-                        if names_inside(in ck, root, a.start, a.end) {
+                        if names_inside(in ck, root, a.start, a.end)
+                            && !sibling_field_query(inout ck, callee.x, a)
+                        {
                             return true;
                         }
                     }
