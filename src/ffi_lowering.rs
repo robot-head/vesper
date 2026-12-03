@@ -2212,6 +2212,8 @@ pub mod plan_probe {
     /// A scalar lent through a pointer (`foreign_pointee`): a word of
     /// scratch holding the place's value, copied back after the call.
     pub const BODY_PARAM_SCALAR_POINTER: u64 = 6;
+    /// A list of C strings: a `malloc` copy of a byte slice whose NUL-ended
+    /// strings a NULL-terminated pointer array points at.
     pub const BODY_PARAM_CSTR_LIST: u64 = 7;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;

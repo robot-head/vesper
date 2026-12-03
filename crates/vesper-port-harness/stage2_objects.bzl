@@ -52,6 +52,7 @@ STAGE2_OBJECTS = [
     "hybrid_ir_inline",
     "hybrid_ir_opt",
     "hybrid_layout",
+    "hybrid_pact",
     "hybrid_place_ir",
     "hybrid_stack_bound",
     "highlight",
@@ -76,4 +77,7 @@ STAGE2_OBJECTS = [
     "chorus",
     "tcp",
     "quarry",
+    "stddriver",
+    "tensor",
+    "hybrid_freestanding",
 ]
