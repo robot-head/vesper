@@ -4557,11 +4557,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         let key = instance_key(callee, &vars);
         let result_type = crate::numeric::default_type(&f.result);
         let shape = aggregates::enum_shape(self.world, &result_type);
-        // A struct result the callee returns in registers (#2893): the
-        // caller stores the words to storage that needs no zeroing, as
-        // `call_function_into` does for `result_words`.
+        // `call_function_into` stores packed aggregate results in a buffer.
+        // This includes enums whose variants share payload storage: a
+        // Result[u64,u32] uses two ABI words for its three scalar enum words.
         let buffer_result = !fails
-            && shape.is_none()
             && self.abi.of(&key).result_words.is_some()
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate());
