@@ -16,7 +16,7 @@
 // `O` rows) is an abortable checkpoint.
 
 use @vesper/check-core-typing::exprs::{Ck, Ex, checked_mode_at, fn_index};
-use @vesper/check-data::types::{TyKind, TyMode, substitute};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{constructor};
 
@@ -105,6 +105,8 @@ const WRAPPING_MUL: Str = "wrapping_mul";
 copy struct Bound {
     name: u32,
     lin: u8,
+    // A known scalar local or a scalar parameter passed by value or shared borrow.
+    capture_copy: bool,
     owned: bool,
     consumed: bool,
     start: u64,
@@ -324,6 +326,7 @@ fn bound_at(in st: Proof, i: u64) -> Bound {
             Bound {
                 name: NONE32,
                 lin: LIN_UNKNOWN,
+                capture_copy: false,
                 owned: true,
                 consumed: false,
                 start: 0,
@@ -467,6 +470,7 @@ fn join(inout st: Proof, in left: ChunkSeq[Bound], in right: ChunkSeq[Bound]) {
         r#out.push(Bound {
             name: a.name,
             lin: lin,
+            capture_copy: a.capture_copy && b.capture_copy,
             owned: a.owned,
             consumed: a.consumed || b.consumed,
             start: a.start,
@@ -900,6 +904,7 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
         st.binds.push(Bound {
             name: x.name,
             lin: bound_lin,
+            capture_copy: false,
             owned: owned,
             consumed: false,
             start: x.start,
@@ -953,7 +958,18 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
                     st.ok = false;
                 }
             }
+            let next = st.binds.len();
             bind_pattern(inout ck, inout st, s.pat, ty, true, true);
+            // A direct scalar let stores a copy, including a read from a
+            // borrowed scalar. Destructured patterns may bind element views.
+            if ck.pats.pat(s.pat).kind == PAT_BIND
+                && next < st.binds.len()
+                && known_scalar(in ck, ty)
+            {
+                let mut b = bound_at(in st, next);
+                b.capture_copy = true;
+                set_bound(inout st, next, b);
+            }
         } else {
             walk(inout ck, inout st, s.value, true);
             let ty = ex_type(in ck, s.value);
@@ -1179,10 +1195,9 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
                 own_name = true;
             }
         }
-        // For a stateful handler the proof has only the outer binding's
-        // linearity, which cannot distinguish a copy from an affine value
-        // or an `inout` borrow (both forbidden captures).
-        if (b.lin != LIN_NO || ex.z != NONE32)
+        // Stateful clauses can snapshot a known copy. Inout borrows and
+        // bindings whose ownership or type is unknown still need E0404.
+        if (b.lin != LIN_NO || (ex.z != NONE32 && !b.capture_copy))
             && !own_name
             && names_inside(in ck, b.name, body.start, body.end)
         {
@@ -1221,14 +1236,20 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     st.binds = outer;
 }
 
+fn known_scalar(in ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Lit
+        || (node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name))
+}
+
 // A `handle` evaluates its state before installation. Scalar state is copy
 // and needs no linear state guard. Other state still requires its own proof.
 fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     if ex.z != NONE32 {
-        let node = ck.ctx.types.node(ex_type(in ck, ex.z));
-        if node.kind != TyKind::Lit
-            && !(node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name))
-        {
+        if !known_scalar(in ck, ex_type(in ck, ex.z)) {
             st.ok = false;
             return;
         }
@@ -1455,6 +1476,8 @@ pub fn linear_proof(
         st.binds.push(Bound {
             name: p.name,
             lin: lin,
+            capture_copy: (p.pass == TyPass::Sink || p.pass == TyPass::In)
+                && known_scalar(in ck, p.ty),
             owned: p.pass == P_SINK,
             consumed: false,
             start: p.start,
