@@ -612,6 +612,37 @@ fn ownership_allows_a_scalar_read_from_a_sibling_record_field() {
 }
 
 #[test]
+fn ownership_uses_the_resolved_loan_of_whole_sequence_views() {
+    let args = "struct Args { ends: ChunkSeq[u64] }";
+    let shared = format!(
+        "{args}
+         fn read(in ends: Slice[u64], in other: Slice[u64]) -> u64 {{ ends.len() }}
+         fn good(in a: Args) -> u64 {{ read(in a.ends.as_slice(), in a.ends.as_slice()) }}"
+    );
+    let write = format!("{args} fn write(inout ends: Slice[u64]) {{}}");
+    let mutable =
+        format!("{write} fn good(inout a: Args) {{ write(inout a.ends.as_slice_mut()); }}");
+    for good in [shared, mutable] {
+        assert!(rust(&good).unwrap().is_empty(), "{good}");
+        assert_eq!(vesper_fields(&good), Err("post-checks".into()), "{good}");
+    }
+
+    for method in ["as_slice", "as_slice_mut"] {
+        let bad = format!("{write} fn bad(in a: Args) {{ write(inout a.ends.{method}()); }}");
+        assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0307"));
+        assert_eq!(vesper_fields(&bad), Err("ownership-shared".into()), "{bad}");
+    }
+
+    let overlap = format!(
+        "{args}
+         fn combine(in first: Slice[u64], inout second: Slice[u64]) {{}}
+         fn bad(inout a: Args) {{ combine(in a.ends.as_slice(), inout a.ends.as_slice_mut()); }}"
+    );
+    assert!(rust(&overlap).unwrap().iter().any(|d| d.code == "E0301"));
+    assert_eq!(vesper_fields(&overlap), Err("ownership-call".into()));
+}
+
+#[test]
 fn ownership_recognizes_terminal_returns_of_affine_values() {
     let source = "struct Args { values: ChunkSeq[u8] }
         fn discard(sink value: Args) {}

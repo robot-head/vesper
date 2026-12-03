@@ -9,7 +9,9 @@
 // `linear_proof` (linear.ves), which also follows its moves.
 
 use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, fn_index};
-use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, is_text, seq_elem};
+use @vesper/check-core-typing::methods::{
+    is_method, is_seq_or_slice, is_text, seq_elem, sequence_view_pass
+};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{u32_at};
 use @vesper/check-data::world::{Variant, constructor};
@@ -341,6 +343,7 @@ fn call_conflicts(
     inout ck: Ck,
     in user: ChunkSeq[u8],
     in spans: ChunkSeq[u64],
+    e: u32,
     ex: Ex,
     inout borrowed: ChunkSeq[u8],
     inout writes: ChunkSeq[Write]
@@ -351,7 +354,9 @@ fn call_conflicts(
     if callee.kind == E_FIELD {
         let mut pass = method_pass(inout ck, callee.y, 0);
         let ty = ex_type(in ck, callee.x);
-        if shared_builtin_read(inout ck, ty, callee.y, ex) {
+        if ck.shared_view_args.try_get(widen_u64(e)).unwrap_or(false)
+            || shared_builtin_read(inout ck, ty, callee.y, ex)
+        {
             pass = P_IN;
         } else if pass == P_SINK && builtin_receiver(inout ck, ty) {
             // Conservatively count other builtin loans as writes.
@@ -403,7 +408,14 @@ fn call_conflicts(
         if pass != P_INOUT {
             continue;
         }
-        let root = place_root(in ck, arg.expr);
+        let mut root = place_root(in ck, arg.expr);
+        if root == NONE32 && a.kind == E_CALL {
+            let view = ck.ex(a.x);
+            let ty = ex_type(in ck, view.x);
+            if let Option::Some(_) = sequence_view_pass(in ck, a, view, ty) {
+                root = place_root(in ck, view.x);
+            }
+        }
         writes.push(Write { root: root, start: a.start, end: a.end });
         if root == NONE32 {
             continue;
@@ -586,7 +598,15 @@ pub fn maybe_ownership_error(
                 return OWNERSHIP_CALL;
             }
             mark(inout callees, ex.x);
-            if call_conflicts(inout ck, in user, in spans, ex, inout borrowed, inout writes) {
+            if call_conflicts(
+                inout ck,
+                in user,
+                in spans,
+                wrapping_u32(i),
+                ex,
+                inout borrowed,
+                inout writes
+            ) {
                 return OWNERSHIP_CALL;
             }
         } else if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
