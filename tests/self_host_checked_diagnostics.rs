@@ -761,15 +761,50 @@ fn frozen_binding_guard_respects_resolved_mutable_places() {
 }
 
 #[test]
-fn frozen_binding_guard_respects_resolved_integer_conversions() {
-    let source = "fn read() -> u32 { let byte: u8 = 5; widen_u32(byte) }";
-    assert!(rust(source).unwrap().is_empty());
-    assert_eq!(vesper_fields(source), Err("post-checks".into()));
+fn frozen_binding_guard_respects_resolved_numeric_intrinsics() {
+    for source in [
+        "fn read() -> u32 { let byte: u8 = 5; widen_u32(byte) }",
+        "fn read() -> u64 {
+            let word: u64 = 5;
+            let shift: u64 = 1;
+            rotate_left(word, shift)
+        }",
+    ] {
+        assert!(rust(source).unwrap().is_empty());
+        assert_eq!(vesper_fields(source), Err("post-checks".into()));
+    }
 
     let shadowed = "fn widen_u32(inout byte: u8) -> u32 { byte = 5; 32 }
         fn read() -> u32 { let byte: u8 = 5; widen_u32(inout byte) }";
-    assert!(rust(shadowed).unwrap().iter().any(|d| d.code == "E0313"));
-    assert_eq!(vesper_fields(shadowed), Err("frozen-binding".into()));
+    let local = "fn mutate(inout byte: u8) -> u32 { byte = 5; 32 }
+        fn read() -> u32 {
+            let mut widen_u32 = mutate;
+            let byte: u8 = 5;
+            widen_u32(byte)
+        }";
+    for source in [shadowed, local] {
+        assert!(rust(source).unwrap().iter().any(|d| d.code == "E0313"));
+        assert_eq!(vesper_fields(source), Err("frozen-binding".into()));
+    }
+}
+
+#[test]
+fn frozen_binding_guard_respects_owned_constructor_operands() {
+    let declarations = "struct Payload { bytes: ChunkSeq[u8] }
+        enum Packet { Value(Payload) }";
+    let binding = "let payload = Payload { bytes: ChunkSeq::new[u8]() };";
+    let good =
+        format!("{declarations} fn packet() -> Packet {{ {binding} Packet::Value(payload) }}");
+    assert!(rust(&good).unwrap().is_empty());
+    assert_eq!(vesper_fields(&good), Err("post-checks".into()));
+
+    let reused = format!(
+        "{declarations} fn packet() -> u64 {{
+            {binding} let packet = Packet::Value(payload); payload.bytes.len()
+        }}"
+    );
+    assert!(rust(&reused).unwrap().iter().any(|d| d.code == "E0303"));
+    assert_eq!(vesper_fields(&reused), Err("ownership-move".into()));
 }
 
 #[test]
