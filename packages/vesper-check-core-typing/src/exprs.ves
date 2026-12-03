@@ -34,7 +34,7 @@ use self::methods::{
     view_place, index_expr, string_comparison, string_literal, string_method, text_operand,
     byte_string_type, conversion_call, conversion_expr, conversion_of, is_conversion,
     element_view_scrutinee, seq_finish, is_seq_or_slice, seq_elem, is_slice, shared_sequence_view,
-    sequence_view_pass
+    sequence_view_pass, str_bytes_view
 };
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
@@ -416,8 +416,14 @@ pub copy struct Bind {
     name: u32,
     ty: u32,
     pass: u8,
+    bound_bytes_view: bool,
     // The binding's pattern (NONE32 for a parameter or a continuation).
-    pat: u32,
+    pat: u32
+}
+
+copy struct BoundBytesView {
+    expr: u32,
+    name: u32
 }
 
 // A loop frame (`ControlFrame::Loop`): whether `break` takes a value, the
@@ -498,8 +504,8 @@ pub struct Ck {
     ex_types: ChunkSeq[u32],
     // Resolved root types for direct field receivers, outside the `T` rows.
     field_base_types: ChunkSeq[u32],
-    // Whether this whole sequence view is the direct shared argument of a
-    // resolved named function.
+    // A direct shared argument of a resolved named function, or the
+    // initializer of a bounded shared byte view.
     shared_view_args: ChunkSeq[bool],
     skip: bool,
     // The start of the `s[i]` argument lent to an `in` parameter being
@@ -1517,14 +1523,14 @@ pub fn lookup(in ck: Ck, name: u32) -> u32 {
 pub fn binding(in ck: Ck, i: u32) -> Bind {
     match ck.env.try_get(w(i)) {
         Option::Some(x) => x,
-        Option::None => Bind { name: 0, ty: 0, pass: 0, pat: NONE32 },
+        Option::None => Bind { name: 0, ty: 0, pass: 0, pat: NONE32, bound_bytes_view: false },
     }
 }
 
 fn bind_name(inout ck: Ck, name: u32, ty: u32, pass: u8, pat: u32) {
     note(inout ck, ty);
     note_pattern(inout ck.facts, pat, ty);
-    ck.env.push(Bind { name: name, ty: ty, pass: pass, pat: pat });
+    ck.env.push(Bind { name: name, ty: ty, pass: pass, pat: pat, bound_bytes_view: false });
 }
 
 pub fn named(inout ck: Ck, name: u32) -> u32 {
@@ -1663,7 +1669,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
     } else if ex.kind == E_FIELD {
         field_expr(inout ck, e, ex)
     } else if ex.kind == E_BLOCK {
-        block_expr(inout ck, ex, expected)
+        block_expr(inout ck, e, ex, expected)
     } else if ex.kind == E_CALL {
         call_expr(inout ck, ex, expected)
     } else if ex.kind == E_UNARY {
@@ -2614,11 +2620,64 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     field_ty
 }
 
-fn block_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+// The expression stream is postorder. Uses of a byte view in this block
+// follow its initializer and precede the block itself. Only checked reads
+// and confined shared slice loans qualify. Deferred bodies may capture it.
+fn confined_bytes_view(in ck: Ck, view: BoundBytesView, block: u32) -> bool {
+    for i in inc(w(view.expr))..w(block) {
+        let ex = ck.ex(n32(i));
+        if ex.kind == E_CLOSURE || ex.kind == E_HANDLE {
+            return false;
+        }
+        if ex.kind == E_NAME
+            && ex.y == 0
+            && ex.x == view.name
+            && !ck.shared_view_args.try_get(i).unwrap_or(false)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn immutable_bytes_source(inout ck: Ck, value: Ex) -> bool {
+    let interval = value.kind == E_INDEX && value.y != 0;
+    let base = if interval {
+        value.x
+    } else {
+        str_bytes_view(in ck, value)
+    };
+    if base == NONE32 {
+        return false;
+    }
+    let receiver = ck.ex(base);
+    if receiver.kind != E_NAME || receiver.y != 0 {
+        return false;
+    }
+    let resolved = lookup(in ck, receiver.x);
+    if resolved == NONE32 {
+        return false;
+    }
+    let source = binding(in ck, resolved);
+    if source.pass != P_IN {
+        return false;
+    }
+    if interval {
+        if !source.bound_bytes_view {
+            return false;
+        }
+        let set = ck.shared_view_args.try_set(w(base), true);
+        return true;
+    }
+    source.pat == NONE32
+}
+
+fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
     let mark = ck.env.len();
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let mut result = ck.ctx.types.unit;
+    let mut byte_views = ChunkSeq::new[BoundBytesView]();
     for i in 0..w(ex.n) {
         if ck.skip {
             return hole;
@@ -2685,6 +2744,9 @@ fn block_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                     pat_extra.end
                 );
             }
+            let bound_view = !stmt.mutable
+                && ck.pats.pat(stmt.pat).kind == P_BIND
+                && immutable_bytes_source(inout ck, value_ex);
             let pass = if value_ex.kind == E_BYTE_STRING {
                 if stmt.mutable || ck.pats.pat(stmt.pat).kind != P_BIND {
                     error(
@@ -2695,10 +2757,19 @@ fn block_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                     );
                 }
                 P_IN
+            } else if bound_view {
+                byte_views.push(BoundBytesView { expr: stmt.value, name: pat_extra.name });
+                P_IN
             } else {
                 P_SINK
             };
             bind_mode(inout ck, stmt.pat, let_ty, pass);
+            if bound_view {
+                let bound = lookup(in ck, pat_extra.name);
+                let mut view = binding(in ck, bound);
+                view.bound_bytes_view = true;
+                let set = ck.env.try_set(w(bound), view);
+            }
         } else {
             let stmt_ty = expr(inout ck, stmt.value);
             if ck.skip {
@@ -2720,6 +2791,15 @@ fn block_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     if ck.ctx.types.name(result) != known.never && ex.x != NONE32 {
         result = expr_expected(inout ck, ex.x, expected);
+    }
+    for i in 0..byte_views.len() {
+        if let Option::Some(view) = byte_views.try_get(i) {
+            if !confined_bytes_view(in ck, view, block) {
+                ck.skip = true;
+                return hole;
+            }
+            let set = ck.shared_view_args.try_set(w(view.expr), true);
+        }
     }
     ck.env.truncate(mark);
     result
@@ -5765,11 +5845,17 @@ fn apply_args(
             return hole;
         }
         ck.lent_closure = NONE64;
-        if receiver == NONE32 && !value_callee && param.pass == P_IN && arg_ex.kind == E_CALL {
-            let callee = ck.ex(arg_ex.x);
-            let receiver_ty = u32_at(in ck.ex_types, w(callee.x));
-            if let Option::Some(pass) = sequence_view_pass(in ck, arg_ex, callee, receiver_ty) {
-                if pass == P_IN {
+        if receiver == NONE32 && !value_callee && param.pass == P_IN && !projected {
+            if arg_ex.kind == E_NAME {
+                let set = ck.shared_view_args.try_set(w(arg.expr), true);
+            } else if arg_ex.kind == E_INDEX && arg_ex.y != 0 && is_slice(in ck, checked_arg) {
+                if ck.ex(arg_ex.x).kind == E_NAME {
+                    let set = ck.shared_view_args.try_set(w(arg_ex.x), true);
+                }
+            } else if arg_ex.kind == E_CALL {
+                if immutable_bytes_source(inout ck, arg_ex)
+                    || shared_whole_sequence(in ck, arg_ex)
+                {
                     let set = ck.shared_view_args.try_set(w(arg.expr), true);
                 }
             }
@@ -5839,6 +5925,15 @@ fn apply_args(
         check_bound(inout ck, generic, in vars, ex.start, ex.end);
     }
     substitute(inout ck.ctx.types, sig.result, in vars)
+}
+
+fn shared_whole_sequence(in ck: Ck, view: Ex) -> bool {
+    let callee = ck.ex(view.x);
+    let receiver = u32_at(in ck.ex_types, w(callee.x));
+    match sequence_view_pass(in ck, view, callee, receiver) {
+        Option::Some(pass) => pass == P_IN,
+        Option::None => false,
+    }
 }
 
 // `World::calls`: the instantiation `vars` of the call at `start..end`,
