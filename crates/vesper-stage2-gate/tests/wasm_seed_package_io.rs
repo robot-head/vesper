@@ -1742,6 +1742,45 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_lowers_generators_with_types_from_the_checker() {
+    // No local is annotated and the item type is omitted: both come from the
+    // probe pass of type-aware generator lowering (issue #5442).
+    const SOURCE: &str = r#"
+gen fn count(first: u64) {
+    let second = wrapping_add(first, 1);
+    let third = wrapping_add(second, 1);
+    yield first;
+    yield second;
+    yield third;
+}
+
+gen fn branching(limit: u64) {
+    let mut index = 0;
+    let bound = wrapping_add(limit, 0);
+    while index < bound {
+        let doubled = wrapping_add(index, index);
+        if doubled == 2 { yield doubled; }
+        index = wrapping_add(index, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in count(10) { total = wrapping_add(total, item); }
+    for item in branching(4) { total = wrapping_add(total, item); }
+    if total == 35 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("checker-typed-generators", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the checker-typed Stage 2 generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_resumes_inline_generators_with_copy_captures() {
     const SOURCE: &str = r#"
 fn gen() -> u64 { 3 }
