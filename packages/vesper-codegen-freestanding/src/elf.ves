@@ -8,7 +8,7 @@ use self::util::{
     add, sub, max64, align_up, grow, push16, push32, push64, put_str, rd8, rd16, rd32, rd64
 };
 use self::obj::{section_header};
-use self::link::{Linked, Piece, symbol_section};
+use self::link::{Linked, Piece, append_symbol_name, symbol_section};
 
 pub fn pf_rx() -> u32 {
     Pf::R | Pf::X
@@ -86,6 +86,7 @@ const ELF_TABLE_ALIGN: u64 = 8;
 const LOAD_SEGMENT_COUNT: u64 = 2;
 const EXECUTABLE_LOAD_SEGMENT: u64 = 0;
 
+// Load segment `index`: the code sections, then the data sections.
 fn load_segment(index: u64, section_count: u64) -> OutSeg {
     if index == EXECUTABLE_LOAD_SEGMENT {
         OutSeg { first: Out::Text, end: Out::Data, flags: pf_rx() }
@@ -102,8 +103,8 @@ pub fn executable_layout(
 ) -> u64 {
     let mut end = add(Ehdr::Bytes, wrapping_mul(LOAD_SEGMENT_COUNT, Phdr::Bytes));
     file_offsets.resize(secs.len(), 0);
-    for k in 0..LOAD_SEGMENT_COUNT {
-        let seg = load_segment(k, secs.len());
+    for index in 0..LOAD_SEGMENT_COUNT {
+        let seg = load_segment(index, secs.len());
         let first = s_at(in secs, seg.first);
         let mut off = end;
         let page_offset = first.address % Page::Bytes;
@@ -142,7 +143,6 @@ pub fn write_executable(
     in pieces: ChunkSeq[Piece],
     in req: Slice[u8],
     in piece_data: ChunkSeq[u8],
-    in names: ChunkSeq[u8],
     in syms: ChunkSeq[Linked],
     in file_offsets: ChunkSeq[u64],
     in placements: ChunkSeq[Placement],
@@ -195,7 +195,7 @@ pub fn write_executable(
                     locals = add(locals, 1);
                 }
                 let name = wrapping_u32(sub(r#out.len(), add(base, strtab_off)));
-                r#out.extend(in names[symbol.name_at..add(symbol.name_at, symbol.name_len)]);
+                append_symbol_name(in req, symbol, inout r#out);
                 r#out.push(0);
                 let ok = r#out.try_write_u32_le(slot, name);
                 let bind: u8 = if symbol.global {
@@ -327,7 +327,7 @@ pub fn write_executable(
     push16(inout header, wrapping_u16(shnum));
     push16(inout header, wrapping_u16(sub(shnum, 1)));
     let ok = r#out.try_copy_from(base, in header.as_slice());
-    for k in 0..phnum {
+    for k in 0..LOAD_SEGMENT_COUNT {
         let seg = load_segment(k, secs.len());
         let placement = match placements.try_get(k) {
             Option::Some(v) => v,
