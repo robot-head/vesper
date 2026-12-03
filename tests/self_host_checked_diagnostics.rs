@@ -330,6 +330,11 @@ fn small_sources_match_rust() {
         "fn invert(x: u64) -> u64 { !x }",
         "fn a(x: u64) -> u64 { a(x, x) }",
         "struct S { a: u64 } fn g(s: S) -> u64 { s.b }",
+        include_str!("../examples/rejected/error_unwind.ves"),
+        "linear struct L {} fn step() -> Result[u64, u64] { Err(1) }
+         fn f(sink z: L, sink a: L) eff [Fail[u64]] {
+             step()?; let L {} = a; step()?; let L {} = z;
+         }",
     ];
     for source in sources {
         let r = rust(source).expect("parses");
@@ -337,6 +342,12 @@ fn small_sources_match_rust() {
         assert_eq!(vesper(source), Answer::Rows(rows_of(&r)), "{source}");
         assert_eq!(vesper_fields(source), Ok(hybrid_fields(&r)), "{source}");
     }
+    // A Result operand can consume the last obligation before it raises.
+    let moved = "linear struct L {} fn step(sink x: L) -> Result[u64, u64] {
+        let L {} = x; Err(1)
+    } fn f(sink x: L) eff [Fail[u64]] { step(sink x)?; }";
+    assert!(rust(moved).unwrap().is_empty());
+    assert_eq!(vesper_fields(moved), Err("post-checks".into()));
     // A clean world needs the checks the chain does not run yet.
     assert_eq!(
         vesper("fn f(x: u64) -> u64 { x }"),
