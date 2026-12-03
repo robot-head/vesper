@@ -1,6 +1,14 @@
 # Native verifier corpus
 
-The v5 native checker verifies 11 of the original 18 package functions. All 18 have written contracts. Stable sort's `write_next` also passes parsing, checking, formatting and ghost erasure. Its contract specifies the destination's entire post-write view and the next output index. The report lists it under `supporting_members` so the original denominator stays comparable across versions. [Current source results](native-verifier-corpus-v5.json)
+The v7 native checker verifies 11 of the original 18 functions and two supporting functions. For an arbitrary in-bounds index, the CLIF `set_u64` writer proves both readback and preservation of the entire sequence view. Deleting its store refutes the postcondition. [v7 source results](native-verifier-corpus-v7.json)
+
+FlatTable's insert proof starts from a valid physical index. It follows a probe through replacement or fresh insertion, including a rebuild into a different capacity, and establishes both the previous binding and lookup at every key. The generic package check follows insertion and lookup through the cached hash test and the key comparator. A separate typed replay checks probe and rebuild steps on `FlatTable[u64, u64]`. An independent executable oracle checks 432 histories covering collisions, wraparound, tombstones, replacement, and growth. Shifting the replacement index by one fails both the extracted proof and the executable readback check. [FlatTable model](../../lean/FlatTableDenseEdits.lean)
+
+BTree's proof follows comparator-directed search through an arbitrary number of ancestor rows. Leaf entries store dense value IDs. Under the tree's allocation and reverse-key invariants, inserting a fresh key or replacing an equivalent key returns the previous binding, and every other lookup retains its value. Production extraction covers row search, allocation, overlapping leaf shifts, split copies, parent splicing, internal row writes, and the value arena. The generic package checks follow the insertion and lookup drivers through each branch and loop backedge. The recursive row-copy workers use extracted fuel companions with explicit sufficient fuel. An independent oracle checks all 81 four-write histories over three keys and a 160-key trace crossing both leaf and internal splits. Writing the leaf slot as the value ID fails the extracted arena theorem and the executable oracle. [BTree model](../../lean/BTreeInsertion.lean) · [Source refinement replay](native-verifier-collection-refinements-v3.json)
+
+These map results use the source refinement runner. Standalone native verification of the two public `insert` declarations still returns `invalid`. Their full contracts also include representation-validity obligations beyond lookup. The inventory records those verdicts alongside the bounded checks.
+
+The v5 native checker verifies 11 of the original 18 package functions. All 18 have written contracts. Stable sort's `write_next` also passes parsing, checking, formatting and ghost erasure. Its contract specifies the destination's entire post-write view and the next output index. The report lists it under `supporting_members` so the original denominator stays comparable across versions. [v5 source results](native-verifier-corpus-v5.json)
 
 In v4 the checker verified `c_find` against the complete Stage 1 checker unit. A successful lookup supplies the current declaration offset as a witness, and the recursive path forwards the same name and requested kind. [v4 results](native-verifier-corpus-v4.json)
 
@@ -36,6 +44,14 @@ The v4 collection and sorting models established the following properties.
 | BTree `insert` | Ordered fresh-key insertion, leaf splits and separator promotion preserving key and child sequences. [Insertion model](../../lean/BTreeInsertion.lean) | Relate arena writes, links, replacement and propagation through parent nodes to the model. |
 | `stable_sort`, `sort` | Insertion and left-biased merging preserve original positions, order, and equal-key stability. [Run composition](../../lean/SortRunComposition.lean) | Establish the slice and scratch writes for stable sort and the partition and heap paths for introsort. |
 
+## Equality in datatype proofs
+
+Ordinary functions can return a nominal constructor, select a field, or return the value of a nested match. The verifier typechecks the executable signature and body with their datatype declarations. Each return expression supplies the value of `result` for that path's postcondition. Erasure removes the contract clauses and retains the body. These checks cover single-expression bodies with exhaustive matches over the supported datatypes.
+
+Use `=~=` to compare snapshots of values with an abstract type parameter. For example, `@proof fn identity[T](in x:T) ensures x =~= x {}` holds for every instantiation. The same operator applies to an enclosing record or enum, including recursive types. Record field projection and match-arm captures preserve the field's declared type.
+
+The datatype verifier accepts runtime `==` and `!=` for `bool`, `u64`, and supported concrete datatypes built from them. It checks every reachable constructor payload before applying structural equality. A `T: mod copy` parameter can hold a floating-point NaN, for which `x == x` is false. Runtime comparisons that depend on such a parameter receive `invalid`. A counterexample to a parametric snapshot claim uses an actual Boolean instantiation of its type parameters.
+
 ## Replay against package declarations
 
 Run `aspect ci inventory-native-contracts -- --refinements` with Lean 4.35.0 and the repository Rust toolchain. The runner selects the listed declarations from their package blobs, extracts them together with their dependencies, and invokes `vesper verify --extract` on each unit. The runner also checks the traversal and merge models and invokes the named Rust tests against the production checker and sort units. The report records the byte ranges, model hash, theorem names, axioms and any omitted executable definitions. [Extraction results](native-verifier-refinements-v1.json)
@@ -50,3 +66,20 @@ Run `aspect ci inventory-native-contracts -- --refinements` with Lean 4.35.0 and
 | Type checking `c_check` | Typed-source checks cover token origins and replay steps of the comparators and recursive validators. The Lean traversal theorem relates successful reservation and visitation to the required per-declaration calls and namespace uniqueness. | Connect the complete execution trace to that theorem in the package verifier. |
 
 Run `cargo test --test std_sort` for the sort IR checks and `cargo test --test self_host_check validator_trace::` for checker traversal. These checks use the production compiler units. [Merge step](../../tests/fixtures/sort/merge_step.rs) · [Heap and pivot checks](../../tests/fixtures/sort/swap_permutation.rs) · [Validator steps](../../tests/fixtures/self_host/validator_steps.rs)
+
+## Corpus v6
+
+Five v5 value-equality clauses were refuted by IEEE NaNs under the scoped contracts. The table witnesses use valid tables and lawful keys. The sort witnesses use the production total-order float model. Each witness observes the original payload bits and a false executable equality comparison. The revised clauses use ghost value identity `=~=`, including for values inside an `Option`. The report replays all five new witnesses and the six earlier witnesses against the packages. [Native inventory](native-verifier-corpus-v6.json)
+
+The refinement runner audits named Lean theorems after compilation and records their axioms. It replays the typed-source checks and records the package source blobs. [Refinement results](native-verifier-refinements-v2.json)
+
+| Contract | Source-linked results |
+| --- | --- |
+| `stable_sort` | The IR check follows insertion, paired merge passes, width growth and final scratch copy. The Lean theorem proves sortedness, permutation and stable origins for the resulting execution model. |
+| `sort` | The IR check follows both recursive paths, partition, insertion and the heap fallback. Lean proves partition termination, the ordered frame and permutation of heapsort, and the recursive composition. Source replay covers the two package instantiations used by the test. |
+| `c_check` | Cursor-indexed normal returns derive the reservation and visitor traces. The Lean theorem gives zero, ordered validators, a completed validation for every declaration and a false name comparison for every eligible same-namespace pair. |
+| FlatTable `insert`, `remove` | Extracted value helpers prove replacement and dense removal. Typed IR replay checks both mutation drivers, lookup, placement and rebuild. The probe model proves placement and removal preserve reachability and the lookup results of other keys, with dense indices remapped on removal. |
+| BTree `insert` | Extraction proves replacement through the value arena and the exact forward and backward leaf-link writes. Typed replay connects the equal-key branch to the matching value ID. |
+| `parse_build` | The sparse storage recurrence gives read-after-write and preserves every other address. The lexer budget proof establishes a nonempty stream ending in an EOF token, and typed-source replay checks that the grammar preserves the token count, kinds and spans. |
+
+The native gate verifies 11 of 18 contracts and the stable-sort write helper. All 18 parse and format. The linked sort and checker results rely on the audited Lean models and the typed-source checks. The native verifier still lacks admission for those combined proofs. FlatTable still needs the bridge from its concrete index invariant to the probe model. BTree still needs descent and split propagation at arbitrary height. The parser still needs the EOF byte offset and nontrivia ownership proofs across the complete parse.
