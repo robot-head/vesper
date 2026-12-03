@@ -38,7 +38,6 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
 use self::closures::{closure_free};
-pub use self::pact_materialize::{materialize_pact_method, rewrite_pact_method};
 
 const NONE64: u64 = 18446744073709551615;
 
@@ -1849,9 +1848,129 @@ pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Opti
     let mut world = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout world);
     let mut declarations = ChunkSeq::new[u64]();
-    declarations.push(name_of(inout e, in identity));
-    declaration_functions(inout e, in w, inout declarations);
-    declaration_tail(inout e, in module, inout declarations)?;
+    pact_declarations(inout e, in w, in module, in identity, inout declarations)?;
+    let mut r#out = ChunkSeq::new[u64]();
+    finish(in e, in world, in declarations, inout r#out);
+    Option::Some(r#out)
+}
+
+fn pact_declarations(
+    inout e: Enc,
+    in w: Collected,
+    in module: Ast,
+    in identity: Str,
+    inout words: ChunkSeq[u64]
+) -> Option[Unit] {
+    words.push(name_of(inout e, in identity));
+    declaration_functions(inout e, in w, inout words);
+    declaration_tail(inout e, in module, inout words)
+}
+
+// Default limits of the Rust Pact session used by the source checker.
+const PACT_MAX_DEPTH: u64 = 48;
+const PACT_MAX_STEPS: u64 = 100000;
+const PACT_MAX_FIXPOINT_ITERATIONS: u64 = 16;
+
+fn pact_session_metadata(
+    inout e: Enc,
+    in w: Collected,
+    in module: Ast,
+    in package: Str,
+    in version: Str,
+    in fingerprint: Str,
+    inout words: ChunkSeq[u64]
+) -> Option[Unit] {
+    words.push(name_of(inout e, in package));
+    words.push(name_of(inout e, in version));
+    words.push(PACT_MAX_DEPTH);
+    words.push(PACT_MAX_STEPS);
+    words.push(PACT_MAX_FIXPOINT_ITERATIONS);
+    words.push(name_of(inout e, in fingerprint));
+
+    let prelude = collected_of(in lower_source(in "").ast);
+    let adts = sorted_keys(in prelude.c.adts);
+    words.push(adts.len());
+    for id in adts.as_slice() {
+        let name = key_text(in prelude.c.adts, id);
+        words.push(name_of(inout e, in name.as_str()));
+    }
+    let prelude_effects = sorted_keys(in prelude.c.effects);
+    let mut effects = ChunkSeq::new[u64]();
+    let mut effect_count = prelude_effects.len();
+    for id in prelude_effects.as_slice() {
+        let x = entry_at(in prelude.c.effects, id);
+        if x.src != SRC_BASE {
+            return Option::None;
+        }
+        let effect = effect_decl_node(in prelude.s.base, x.node);
+        pact_effect_generics(inout e, in prelude.s.base, effect, false, inout effects);
+    }
+    for id in module.m_items.as_slice() {
+        let item = module.items.get(idx_from_raw[ItemNode](id))?;
+        if item.kind == I_EFFECT {
+            let effect = module.effect_decls.get(idx_from_raw[EffectDeclNode](item.node))?;
+            let name = name_text(in module, effect.name);
+            if w.c.effects.keys.lookup(in name.as_str()).is_some() {
+                pact_effect_generics(inout e, in module, effect, true, inout effects);
+                effect_count = wrapping_add(effect_count, 1);
+            }
+        }
+    }
+    words.push(effect_count);
+    words.extend(in effects.as_slice());
+    Option::Some(())
+}
+
+fn pact_effect_generics(
+    inout e: Enc,
+    in module: Ast,
+    effect: EffectDeclNode,
+    local: bool,
+    inout words: ChunkSeq[u64]
+) {
+    words.push(flag(local));
+    words.push(ast_name(inout e, in module, effect.name));
+    declaration_generics(inout e, in module, effect.generics, inout words);
+}
+
+// Encode a prepared single-package AST for Pact's declaration and coherence
+// checks. Imports must already be resolved, and dependency Pact sessions need
+// their own adapter. The caller supplies the source declaration fingerprint
+// used to bind the session revision.
+pub fn pact_session_input_words_of(
+    in module: Ast,
+    in package: Str,
+    in version: Str,
+    in fingerprint: Str
+) -> Option[ChunkSeq[u64]] {
+    if module.m_uses.len() != 0 {
+        return Option::None;
+    }
+    let w = collected_of(in module);
+    let mut e = enc_new(false);
+    let mut world = ChunkSeq::new[u64]();
+    world_section(inout e, in w, inout world);
+
+    let mut identity = String::new();
+    identity.push_str(in package);
+    identity.push_str(in "@");
+    identity.push_str(in version);
+    let mut declarations = ChunkSeq::new[u64]();
+    pact_declarations(inout e, in w, in module, in identity.as_str(), inout declarations)?;
+    pact_session_metadata(
+        inout e,
+        in w,
+        in module,
+        in package,
+        in version,
+        in fingerprint,
+        inout declarations
+    )?;
+    for id in module.m_model_uses.as_slice() {
+        let use_node = module.model_uses.get(idx_from_raw[ModelUseNode](id))?;
+        declarations.push(widen_u64(use_node.scope_start));
+        declarations.push(widen_u64(use_node.scope_end));
+    }
     let mut r#out = ChunkSeq::new[u64]();
     finish(in e, in world, in declarations, inout r#out);
     Option::Some(r#out)
