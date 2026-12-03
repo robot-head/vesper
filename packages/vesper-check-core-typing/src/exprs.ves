@@ -417,6 +417,7 @@ pub copy struct Bind {
     ty: u32,
     pass: u8,
     bound_bytes_view: bool,
+    mutable: bool,
     // The binding's pattern (NONE32 for a parameter or a continuation).
     pat: u32
 }
@@ -504,6 +505,8 @@ pub struct Ck {
     ex_types: ChunkSeq[u32],
     // Resolved root types for direct field receivers, outside the `T` rows.
     field_base_types: ChunkSeq[u32],
+    // Places whose current lexical binding permits mutation.
+    mutable_places: ChunkSeq[bool],
     // A resolved shared operand or the initializer of a bounded shared
     // byte view.
     shared_view_args: ChunkSeq[bool],
@@ -651,6 +654,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         bounds: bounds_new(),
         ex_types: ChunkSeq::new[u32](),
         field_base_types: ChunkSeq::new[u32](),
+        mutable_places: ChunkSeq::new[bool](),
         shared_view_args: ChunkSeq::new[bool](),
         skip: false,
         lent_element: NONE64,
@@ -827,6 +831,7 @@ fn push_ex(inout ck: Ck, ex: Ex) -> u32 {
     ck.exs.push(ex);
     ck.ex_types.push(NONE32);
     ck.field_base_types.push(NONE32);
+    ck.mutable_places.push(false);
     ck.shared_view_args.push(false);
     id
 }
@@ -1523,14 +1528,28 @@ pub fn lookup(in ck: Ck, name: u32) -> u32 {
 pub fn binding(in ck: Ck, i: u32) -> Bind {
     match ck.env.try_get(w(i)) {
         Option::Some(x) => x,
-        Option::None => Bind { name: 0, ty: 0, pass: 0, pat: NONE32, bound_bytes_view: false },
+        Option::None =>
+            Bind { name: 0, ty: 0, pass: 0, pat: NONE32, bound_bytes_view: false, mutable: false },
     }
 }
 
 fn bind_name(inout ck: Ck, name: u32, ty: u32, pass: u8, pat: u32) {
     note(inout ck, ty);
     note_pattern(inout ck.facts, pat, ty);
-    ck.env.push(Bind { name: name, ty: ty, pass: pass, pat: pat, bound_bytes_view: false });
+    ck.env.push(Bind {
+        name: name,
+        ty: ty,
+        pass: pass,
+        pat: pat,
+        bound_bytes_view: false,
+        mutable: false
+    });
+}
+
+fn mark_mutable_place(inout ck: Ck, e: u32, bind: u32) {
+    if bind != NONE32 && binding(in ck, bind).mutable {
+        let set = ck.mutable_places.try_set(w(e), true);
+    }
 }
 
 pub fn named(inout ck: Ck, name: u32) -> u32 {
@@ -2763,7 +2782,15 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
             } else {
                 P_SINK
             };
+            let binding_start = ck.env.len();
             bind_mode(inout ck, stmt.pat, let_ty, pass);
+            if stmt.mutable && pass == P_SINK {
+                for j in binding_start..ck.env.len() {
+                    let mut local = binding(in ck, n32(j));
+                    local.mutable = true;
+                    let set = ck.env.try_set(j, local);
+                }
+            }
             if bound_view {
                 let bound = lookup(in ck, pat_extra.name);
                 let mut view = binding(in ck, bound);
@@ -4775,6 +4802,7 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     record(inout ck, ex.x, expected);
+    mark_mutable_place(inout ck, ex.x, bind_index);
     if ex.y == B_SHL || ex.y == B_SHR {
         shift_amount(inout ck, ex.z, ex.y, NONE32);
     } else {
@@ -4842,6 +4870,7 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
     }
     let element = item(in ck.ctx.types, w(array_node.a));
     record(inout ck, ex.x, array_ty);
+    mark_mutable_place(inout ck, ex.x, bind_index);
     let index_ex = ck.ex(index);
     // `a.set(i, v)`: the pair spans the callee `a.set`, before `i`.
     let set_form = operands.end <= index_ex.start;
@@ -5298,7 +5327,12 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let root = place_of(in ck, callee.x, inout path);
-    if root != NONE32 && lookup(in ck, root) == NONE32 {
+    let bind = if root != NONE32 {
+        lookup(in ck, root)
+    } else {
+        NONE32
+    };
+    if root != NONE32 && bind == NONE32 {
         let base = ck.ex(callee.x);
         if base.kind == E_NAME && path.len() == 0 {
             let cap = region_capability(inout ck, root);
@@ -5314,6 +5348,7 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
         ck.skip = true;
         return hole;
     }
+    mark_mutable_place(inout ck, callee.x, bind);
     let text = string_method(inout ck, ex, callee);
     if ck.skip {
         return hole;
@@ -5784,6 +5819,10 @@ fn apply_args(
         }
         let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut place = place_of(in ck, arg.expr, inout path);
+        if place != NONE32 && param.pass == P_INOUT {
+            let bind = lookup(in ck, place);
+            mark_mutable_place(inout ck, arg.expr, bind);
+        }
         if place == NONE32 && view_place(in ck, arg.expr) {
             // `seq_view_place`: a view of a place lends that place.
             place = 0;
@@ -6013,6 +6052,7 @@ fn run_body(
     for e in w(first)..ck.ex_types.len() {
         let ok = ck.ex_types.try_set(e, NONE32);
         let cleared = ck.field_base_types.try_set(e, NONE32);
+        let cleared_mutable = ck.mutable_places.try_set(e, false);
         let cleared_view = ck.shared_view_args.try_set(e, false);
     }
     let sig = ck.fsig(sig_index);
@@ -6020,6 +6060,12 @@ fn run_body(
         let param = ck.param(add(w(sig.param_start), i));
         let ty = bind_capabilities(inout ck, param.ty, sig);
         bind_name(inout ck, param.name, ty, param.pass, NONE32);
+        if param.pass == P_INOUT || param.pass == P_SINK {
+            let index = wrapping_sub(ck.env.len(), 1);
+            let mut local = binding(in ck, n32(index));
+            local.mutable = true;
+            let set = ck.env.try_set(index, local);
+        }
     }
     note(inout ck, sig.result);
     ck.fn_result = sig.result;
