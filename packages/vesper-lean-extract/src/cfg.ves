@@ -12,6 +12,7 @@ use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{World};
 use @vesper/check-data::names::{GENERATOR_STATE_FIELD, Names};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
+use self::build::{ARITH_OVERFLOW_TYPE, RUNTIME_ERROR_TYPE};
 use self::fn_input::{Fns, Sig};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 
@@ -19,6 +20,7 @@ pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
 const FAIL_RAISE: Str = "Fail::raise";
 const GENERATOR_NEXT_SUFFIX: Str = "::next";
+const NARROW_PREFIX: Str = "narrow_";
 const REPLACE_OP_NAME: Str = "Replace";
 const RESULT_TYPE_ARGS: u32 = 2;
 
@@ -480,6 +482,131 @@ fn owned_child_argument(in program: Program, in func: Fun, at: u64) -> bool {
         && path.n == 0
 }
 
+fn checked_machine_integer(in types: Types, in world: World, inst: InstRow) -> bool {
+    inst.fallible != 0 && machine_integer(in types, in world, inst.ty)
+}
+
+pub fn machine_integer(in types: Types, in world: World, ty: u32) -> bool {
+    let result = types.node(ty);
+    let k = world.k;
+    result.kind == TyKind::Named
+        && result.n == 0
+        && k.is_integer(result.name)
+        && !k.is_wide(result.name)
+}
+
+fn fails_with(in names: Names, in types: Types, failure: u32, in expected: Str) -> bool {
+    if failure == NONE32 {
+        return false;
+    }
+    let error = types.node(failure);
+    error.kind == TyKind::Named && error.n == 0 && names.spells(error.name, in expected.as_bytes())
+}
+
+// The operand of a checked division or remainder whose only possible
+// failure is a zero divisor in a matching single Fail row.
+pub fn checked_zero_divisor(
+    in program: Program,
+    in names: Names,
+    in types: Types,
+    in world: World,
+    inst: InstRow,
+    failure: u32
+) -> u64 {
+    if inst.op != Op::Binary
+        || !checked_machine_integer(in types, in world, inst)
+        || !fails_with(in names, in types, failure, in RUNTIME_ERROR_TYPE)
+        || !world.is_partial(inst.s0, inst.s1)
+        || world.may_overflow(inst.s0, inst.s1)
+    {
+        return NONE64;
+    }
+    let op = n32(program.op(inst.a));
+    if !names.spells(op, in "/".as_bytes()) && !names.spells(op, in "%".as_bytes()) {
+        return NONE64;
+    }
+    program.op(add(inst.a, 2))
+}
+
+fn overflow_integer(
+    in names: Names,
+    in types: Types,
+    in world: World,
+    inst: InstRow,
+    failure: u32
+) -> bool {
+    checked_machine_integer(in types, in world, inst)
+        && fails_with(in names, in types, failure, in ARITH_OVERFLOW_TYPE)
+        && !world.is_partial(inst.s0, inst.s1)
+        && world.may_overflow(inst.s0, inst.s1)
+}
+
+pub fn checked_arithmetic_overflow(
+    in program: Program,
+    in names: Names,
+    in types: Types,
+    in world: World,
+    inst: InstRow,
+    failure: u32
+) -> bool {
+    if (inst.op != Op::Binary && inst.op != Op::Unary)
+        || !overflow_integer(in names, in types, in world, inst, failure)
+    {
+        return false;
+    }
+    let op = n32(program.op(inst.a));
+    if inst.op == Op::Unary {
+        let kind = types.node(inst.ty).name;
+        let k = world.k;
+        return names.spells(op, in "-".as_bytes())
+            && (kind == k.i8_
+                || kind == k.i16_
+                || kind == k.i32_
+                || kind == k.i64_
+                || kind == k.isize_);
+    }
+    names.spells(op, in "+".as_bytes())
+        || names.spells(op, in "-".as_bytes())
+        || names.spells(op, in "*".as_bytes())
+}
+
+pub fn conversion_opcode(in names: Names, operation: u32, target: u32, in family: Str) -> bool {
+    let prefix = family.as_bytes();
+    if names.size(operation) != add(prefix.len(), names.size(target)) {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if names.byte(operation, i) != prefix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    for i in 0..names.size(target) {
+        if names.byte(operation, add(prefix.len(), i)) != names.byte(target, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn checked_narrowing(
+    in program: Program,
+    in names: Names,
+    in types: Types,
+    in world: World,
+    in func: Fun,
+    inst: InstRow,
+    failure: u32
+) -> bool {
+    if inst.op != Op::Unary || !overflow_integer(in names, in types, in world, inst, failure) {
+        return false;
+    }
+    let operation = n32(program.op(inst.a));
+    let target = types.node(inst.ty).name;
+    let operand = program.op(inc(inst.a));
+    conversion_opcode(in names, operation, target, in NARROW_PREFIX)
+        && machine_integer(in types, in world, func.value_ty(operand))
+}
+
 pub fn takes(
     in program: Program,
     in names: Names,
@@ -516,10 +643,33 @@ pub fn takes(
                 }
                 continue;
             }
-            if inst.fallible != 0
-                || world.is_partial(inst.s0, inst.s1)
-                || world.may_overflow(inst.s0, inst.s1)
+            if checked_zero_divisor(in program, in names, in types, in world, inst, failure)
+                != NONE64
+                || checked_arithmetic_overflow(
+                    in program,
+                    in names,
+                    in types,
+                    in world,
+                    inst,
+                    failure
+                )
+                || checked_narrowing(
+                    in program,
+                    in names,
+                    in types,
+                    in world,
+                    in func,
+                    inst,
+                    failure
+                )
             {
+                continue;
+            }
+            // Synthetic match-arm binds can share a checked expression's
+            // span without evaluating the expression themselves.
+            let source_failure = inst.op != Op::Bind
+                && (world.is_partial(inst.s0, inst.s1) || world.may_overflow(inst.s0, inst.s1));
+            if inst.fallible != 0 || source_failure {
                 return false;
             }
             if inst.op == Op::Handle

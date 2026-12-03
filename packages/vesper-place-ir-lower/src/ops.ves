@@ -6,10 +6,11 @@
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD, GENERATOR_STATE_FIELD, Names};
 use @vesper/check-data::types::{
-    EffNode, Types, TyKind, TyMode, TyPass, substitute, substitute_row, vars_new
+    EffNode, Types, TyKind, TyMode, TyPass, Vars, bind_type_parameters, substitute, substitute_row,
+    vars_new
 };
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u8_at, w};
-use @vesper/check-data::world::{World, bounds_new, mode_of};
+use @vesper/check-data::world::{Bounds, World, bounds_new, mode_of};
 use self::ast::{Ast, Ex, FnR, X_CALL};
 use @vesper/place-ir::codes::{Lit};
 
@@ -79,29 +80,99 @@ pub copy struct OwnedStream {
 
 pub const STREAM_NEXT: Str = "next";
 pub const INTO_STREAM: Str = "into_stream";
+// X_FOR.x marks a selected Pact whose evidence failed during specialization.
+pub const INVALID_STREAM_DISPATCH: u64 = 1;
 const STREAM_RESULT: Str = "Option";
 
-fn stream_method(
+pub copy struct StreamTarget {
+    name: u32,
+    bound_stub: bool,
+    bound_type: u32,
+    stub_result: u32,
+    stub_effects: u32,
+}
+
+pub fn stream_target(name: u32) -> StreamTarget {
+    StreamTarget {
+        name,
+        bound_stub: false,
+        bound_type: NONE32,
+        stub_result: NONE32,
+        stub_effects: NONE32
+    }
+}
+
+pub fn has_stream_dispatch(loop_: Ex) -> bool {
+    loop_.n != 0 || loop_.m != 0 || loop_.x == INVALID_STREAM_DISPATCH
+}
+
+// An implicit stream call has only a receiver, so every type argument
+// must be determined by its exact type.
+pub fn stream_receiver_vars(in a: Ast, in types: Types, method: FnR, ty: u32) -> Option[Vars] {
+    if method.param_count != 1 {
+        return Option::None;
+    }
+    let mut parameters = ChunkSeq::new[u32]();
+    for i in 0..method.generic_count {
+        let generic = a.generic(add(method.generic_start, i));
+        if generic.is_row {
+            return Option::None;
+        }
+        parameters.push(generic.name);
+    }
+    let mut vars = vars_new();
+    let receiver = a.param(method.param_start);
+    if !bind_type_parameters(
+        in types,
+        receiver.ty,
+        ty,
+        in parameters,
+        0,
+        parameters.len(),
+        inout vars
+    ) {
+        return Option::None;
+    }
+    for i in 0..parameters.len() {
+        if vars.get(u32_at(in parameters, i)) == NONE32 {
+            return Option::None;
+        }
+    }
+    Option::Some(vars)
+}
+
+pub fn stream_method(
     in a: Ast,
     in names: Names,
     inout types: Types,
     in world: World,
     ty: u32,
     in member: Str,
-    pass: u8
+    pass: u8,
+    target: StreamTarget,
+    in bounds: Bounds
 ) -> Option[FnR] {
     if ty == NONE32 || types.kind(ty) != TyKind::Named {
         return Option::None;
     }
-    let mut qualified = ChunkSeq::new[u8]();
-    names.write(types.name(ty), inout qualified);
-    qualified.extend(in "::".as_bytes());
-    qualified.extend(in member.as_bytes());
-    let index = a.fn_index(names.lookup(in qualified.as_slice()));
+    let name = if target.name == NONE32 {
+        let mut qualified = ChunkSeq::new[u8]();
+        names.write(types.name(ty), inout qualified);
+        qualified.extend(in "::".as_bytes());
+        qualified.extend(in member.as_bytes());
+        names.lookup(in qualified.as_slice())
+    } else {
+        target.name
+    };
+    let index = a.fn_index(name);
     if index == NONE64 {
         return Option::None;
     }
     let mut method = a.function(index);
+    if target.bound_stub && target.stub_result != NONE32 {
+        method.result = target.stub_result;
+        method.effects = target.stub_effects;
+    }
     if method.param_count != 1 || types.row(method.effects).tail != 0 {
         return Option::None;
     }
@@ -115,6 +186,33 @@ fn stream_method(
         } else {
             Option::None
         };
+    }
+    if target.name != NONE32 {
+        let vars = match stream_receiver_vars(in a, in types, method, ty) {
+            Option::Some(vars) => vars,
+            Option::None => return Option::None,
+        };
+        if substitute(inout types, receiver.ty, in vars) != ty {
+            return Option::None;
+        }
+        if target.bound_stub {
+            // The stub's synthetic Self has no source-level mode bound.
+            // The caller's explicit mode is checked on the loop source.
+            if method.generic_count != 1 {
+                return Option::None;
+            }
+        } else {
+            for i in 0..method.generic_count {
+                let generic = a.generic(add(method.generic_start, i));
+                let arg = vars.get(generic.name);
+                if mode_of(inout types, in names, in world, arg, in bounds) > generic.bound {
+                    return Option::None;
+                }
+            }
+        }
+        method.result = substitute(inout types, method.result, in vars);
+        method.effects = substitute_row(inout types, method.effects, in vars);
+        return Option::Some(method);
     }
     // The generated frame and its next method share a parameter list of
     // copy types. Arbitrary generic methods also need proof of their
@@ -198,7 +296,9 @@ fn pull_stream(
     in world: World,
     cursor: u32,
     convert: u32,
-    convert_effects: u32
+    convert_effects: u32,
+    next_target: StreamTarget,
+    in bounds: Bounds
 ) -> Option[OwnedStream] {
     let method = match stream_method(
         in a,
@@ -207,16 +307,16 @@ fn pull_stream(
         in world,
         cursor,
         in STREAM_NEXT,
-        TyPass::Inout
+        TyPass::Inout,
+        next_target,
+        in bounds
     ) {
         Option::Some(method) => method,
         Option::None => return Option::None,
     };
     let result = method.result;
-    if types.kind(result) != TyKind::Named
-        || types.arity(result) != 1
-        || !names.spells(types.name(result), in STREAM_RESULT.as_bytes())
-    {
+    let item = stream_item(in names, in types, result);
+    if item == NONE32 {
         return Option::None;
     }
     Option::Some(OwnedStream {
@@ -226,13 +326,23 @@ fn pull_stream(
         next_args: method.generic_count,
         exhaust: NONE32,
         result,
-        item: types.arg(result, 0),
+        item,
         move_source: false,
         convert_effects,
         next_effects: method.effects,
         may_abort: stream_row_may_abort(in a, in types, convert_effects)
             || stream_row_may_abort(in a, in types, method.effects)
     })
+}
+
+pub fn stream_item(in names: Names, in types: Types, result: u32) -> u32 {
+    if types.kind(result) != TyKind::Named
+        || types.arity(result) != 1
+        || !names.spells(types.name(result), in STREAM_RESULT.as_bytes())
+    {
+        return NONE32;
+    }
+    types.arg(result, 0)
 }
 
 fn stream_row_may_abort(in a: Ast, in types: Types, effects: u32) -> bool {
@@ -304,11 +414,55 @@ pub fn owned_stream(
     in names: Names,
     inout types: Types,
     in world: World,
-    iter: Ex,
+    loop_: Ex,
     ty: u32
 ) -> Option[OwnedStream] {
+    if loop_.x == INVALID_STREAM_DISPATCH {
+        return Option::None;
+    }
+    let bounds = bounds_new();
+    owned_stream_targets(
+        in a,
+        in names,
+        inout types,
+        in world,
+        loop_,
+        ty,
+        stream_target(n32(wrapping_sub(loop_.n, 1))),
+        stream_target(n32(wrapping_sub(loop_.m, 1))),
+        in bounds
+    )
+}
+
+pub fn owned_stream_targets(
+    in a: Ast,
+    in names: Names,
+    inout types: Types,
+    in world: World,
+    loop_: Ex,
+    ty: u32,
+    convert_target: StreamTarget,
+    next_target: StreamTarget,
+    in bounds: Bounds
+) -> Option[OwnedStream] {
+    let iter = a.ex(loop_.b);
     let empty = types.empty_row;
-    let found = match pull_stream(in a, in names, inout types, in world, ty, NONE32, empty) {
+    let direct = if convert_target.name == NONE32 {
+        pull_stream(
+            in a,
+            in names,
+            inout types,
+            in world,
+            ty,
+            NONE32,
+            empty,
+            next_target,
+            in bounds
+        )
+    } else {
+        Option::None
+    };
+    let found = match direct {
         Option::Some(stream) => Option::Some(stream),
         Option::None => {
             let convert = match stream_method(
@@ -318,7 +472,9 @@ pub fn owned_stream(
                 in world,
                 ty,
                 in INTO_STREAM,
-                TyPass::Sink
+                TyPass::Sink,
+                convert_target,
+                in bounds
             ) {
                 Option::Some(method) => method,
                 Option::None => return Option::None,
@@ -330,7 +486,9 @@ pub fn owned_stream(
                 in world,
                 convert.result,
                 convert.name,
-                convert.effects
+                convert.effects,
+                next_target,
+                in bounds
             )
         },
     };
@@ -338,7 +496,6 @@ pub fn owned_stream(
         Option::Some(stream) => stream,
         Option::None => return Option::None,
     };
-    let bounds = bounds_new();
     let mode = mode_of(inout types, in names, in world, ty, in bounds);
     let owned_binding = iter.kind == X_NAME;
     let temporary = iter.kind == X_CALL || iter.kind == X_STRUCT;
@@ -365,7 +522,9 @@ pub fn owned_stream(
             in world,
             stream.cursor,
             in GENERATOR_EXHAUST_METHOD,
-            TyPass::Sink
+            TyPass::Sink,
+            stream_target(NONE32),
+            in bounds
         ) {
             Option::Some(method) => method,
             Option::None => return Option::None,

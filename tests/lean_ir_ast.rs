@@ -10,7 +10,7 @@ fn agrees(source: &str) {
     agrees_with_proofs(source, &[]);
 }
 
-fn agrees_with_proofs(source: &str, proofs: &[&str]) {
+fn agrees_with_proofs(source: &str, proofs: &[&str]) -> String {
     let parsed = parser::parse(source);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let checked = check::check(&parsed.module);
@@ -32,7 +32,7 @@ fn agrees_with_proofs(source: &str, proofs: &[&str]) {
             "configured Lean compiler is missing"
         );
         eprintln!("Lean validation skipped: install the pinned toolchain or set VESPER_LEAN");
-        return;
+        return expected;
     }
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -57,6 +57,7 @@ fn agrees_with_proofs(source: &str, proofs: &[&str]) {
         Some(expected.as_str()),
         "{rendered}"
     );
+    expected
 }
 
 #[test]
@@ -132,6 +133,72 @@ fn effectful_generator_preserves_fused_state_on_failure_in_lean() {
 #[test]
 fn generator_try_propagates_the_resumed_result_and_fuses_on_error_in_lean() {
     agrees(include_str!("fixtures/lean_extract/generator_try.ves"));
+}
+
+#[test]
+fn generator_division_and_remainder_fuse_on_zero_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_division.ves"),
+            &[]
+        ),
+        "106"
+    );
+}
+
+#[test]
+fn generator_binary_overflow_raises_and_fuses_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_overflow.ves"),
+            &[]
+        ),
+        "6"
+    );
+}
+
+#[test]
+fn generator_negation_raises_on_signed_minimum_and_fuses_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_negation.ves"),
+            &[]
+        ),
+        "4"
+    );
+}
+
+#[test]
+fn generator_narrowing_checks_both_bounds_and_fuses_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_narrowing.ves"),
+            &[]
+        ),
+        "11"
+    );
+}
+
+#[test]
+fn generator_integer_casts_preserve_values_and_wrapping_after_yield_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_integer_casts.ves"),
+            &[]
+        ),
+        "1"
+    );
+}
+
+#[test]
+fn generator_saturating_casts_clamp_after_yield_in_lean() {
+    assert_eq!(
+        agrees_with_proofs(
+            include_str!("fixtures/lean_extract/generator_saturating_casts.ves"),
+            &[]
+        ),
+        "1"
+    );
 }
 
 #[test]

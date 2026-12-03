@@ -4,8 +4,9 @@
 use crate::{
     ast::*,
     check::{Place, World},
-    ir::{Argument, Block, FunctionIr, Op, Terminator, ValueId},
+    ir::{Argument, Block, FunctionIr, Instruction, Op, Terminator, ValueId},
     lean_nodes as nodes,
+    numeric::{Conversion, IntegerKind},
     seq::SeqOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -348,6 +349,116 @@ fn owned_fail_poll(
         && callee.params[0].projections.is_empty()
 }
 
+// A marked zero-divisor check can use the generator's single Fail row.
+// Signed division with a separately reachable overflow uses a different
+// error type, so this path only admits a divisor check on its own.
+fn checked_zero_divisor(
+    world: &World,
+    instruction: &Instruction,
+    failure: Option<&Type>,
+) -> Option<ValueId> {
+    let Op::Binary(op, _, divisor) = &instruction.op else {
+        return None;
+    };
+    let key = (instruction.span.start, instruction.span.end);
+    (matches!(op.as_str(), "/" | "%")
+        && checked_machine_kind(instruction).is_some()
+        && fails_with(failure, crate::lean::RUNTIME_ERROR_TYPE)
+        && world.partial_ops.contains(&key)
+        && !world.overflow_ops.contains(&key))
+    .then_some(*divisor)
+}
+
+fn checked_machine_kind(instruction: &Instruction) -> Option<IntegerKind> {
+    if !instruction.fallible {
+        return None;
+    }
+    machine_kind(&instruction.ty)
+}
+
+fn machine_kind(ty: &Type) -> Option<IntegerKind> {
+    let Type::Named(name, args) = ty else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    IntegerKind::from_name(name).filter(|kind| !kind.wide())
+}
+
+fn fails_with(failure: Option<&Type>, expected: &str) -> bool {
+    matches!(failure, Some(Type::Named(name, args)) if name == expected && args.is_empty())
+}
+
+fn overflow_kind(
+    world: &World,
+    instruction: &Instruction,
+    failure: Option<&Type>,
+) -> Option<IntegerKind> {
+    let key = (instruction.span.start, instruction.span.end);
+    if !fails_with(failure, crate::numeric::OVERFLOW_TYPE)
+        || world.partial_ops.contains(&key)
+        || !world.overflow_ops.contains(&key)
+    {
+        return None;
+    }
+    checked_machine_kind(instruction)
+}
+
+fn checked_arithmetic_overflow(
+    world: &World,
+    instruction: &Instruction,
+    failure: Option<&Type>,
+) -> Option<IntegerKind> {
+    let kind = overflow_kind(world, instruction, failure)?;
+    match &instruction.op {
+        Op::Binary(op, ..) if matches!(op.as_str(), "+" | "-" | "*") => Some(kind),
+        Op::Unary(op, _) if op == "-" && kind.signed() => Some(kind),
+        _ => None,
+    }
+}
+
+fn checked_narrowing(
+    world: &World,
+    f: &FunctionIr,
+    instruction: &Instruction,
+    failure: Option<&Type>,
+) -> Option<(IntegerKind, IntegerKind, ValueId)> {
+    let (Conversion::Narrow, source, target, operand) = machine_integer_conversion(f, instruction)?
+    else {
+        return None;
+    };
+    (overflow_kind(world, instruction, failure)? == target).then_some((source, target, operand))
+}
+
+fn machine_integer_conversion(
+    f: &FunctionIr,
+    instruction: &Instruction,
+) -> Option<(Conversion, IntegerKind, IntegerKind, ValueId)> {
+    let Op::Unary(operation, operand) = &instruction.op else {
+        return None;
+    };
+    let (conversion, target) = crate::numeric::conversion(operation)?;
+    if machine_kind(&instruction.ty)? != target {
+        return None;
+    }
+    let source = machine_kind(f.values.get(operand)?)?;
+    Some((conversion, source, target, *operand))
+}
+
+fn total_machine_conversion(
+    f: &FunctionIr,
+    instruction: &Instruction,
+) -> Option<(Conversion, IntegerKind, IntegerKind, ValueId)> {
+    if instruction.fallible {
+        return None;
+    }
+    let (conversion, source, target, operand) = machine_integer_conversion(f, instruction)?;
+    (matches!(conversion, Conversion::Wrapping | Conversion::Saturating)
+        || (conversion == Conversion::Widen && source.widens_to(target)))
+    .then_some((conversion, source, target, operand))
+}
+
 /// Return structured declarations, leaving rendering to the module boundary.
 pub(crate) fn extract_function_nodes(
     world: &World,
@@ -363,9 +474,19 @@ pub(crate) fn extract_function_nodes(
                     if name == RESULT_TYPE && matches!(args.as_slice(), [item, declared_error]
                         if item == &i.ty && declared_error == error));
             }
+            if checked_zero_divisor(world, i, failure).is_some()
+                || checked_arithmetic_overflow(world, i, failure).is_some()
+                || checked_narrowing(world, f, i, failure).is_some()
+            {
+                return false;
+            }
+            // Match-arm binds can share the first arm expression's source
+            // span. Their own instruction never evaluates that expression.
+            let key = (i.span.start, i.span.end);
+            let source_failure = !matches!(i.op, Op::Bind { .. })
+                && (world.partial_ops.contains(&key) || world.overflow_ops.contains(&key));
             i.fallible
-                || world.partial_ops.contains(&(i.span.start, i.span.end))
-                || world.overflow_ops.contains(&(i.span.start, i.span.end))
+                || source_failure
                 || match &i.op {
                     Op::Handle { .. } | Op::Index(..) => true,
                     Op::Closure { .. } => failure.is_some(),
@@ -951,11 +1072,30 @@ impl Emitter<'_> {
             }
         })
     }
-    fn instruction(
-        &self,
-        i: &crate::ir::Instruction,
-        out: &mut Vec<DoStatement>,
-    ) -> Result<(), String> {
+    fn instruction(&self, i: &Instruction, out: &mut Vec<DoStatement>) -> Result<(), String> {
+        let mut narrowed = None;
+        if let Some(divisor) = checked_zero_divisor(self.world, i, self.failure) {
+            self.sync_frame(out)?;
+            out.push(crate::lean::zero_divisor_check(value(divisor)?));
+        } else if let Some(kind) = checked_arithmetic_overflow(self.world, i, self.failure) {
+            let in_range = match &i.op {
+                Op::Unary(_, operand) => {
+                    nodes::in_range("neg", kind, value(*operand)?, Term::Tuple(vec![]))
+                }
+                Op::Binary(op, a, b) => nodes::in_range(op, kind, value(*a)?, value(*b)?),
+                _ => None,
+            }
+            .ok_or("missing Lean range check for generator arithmetic")?;
+            self.sync_frame(out)?;
+            out.push(crate::lean::overflow_check(in_range));
+        } else if let Some((source, target, operand)) =
+            checked_narrowing(self.world, self.f, i, self.failure)
+        {
+            let (fits, converted) = nodes::narrow_machine_integer(source, target, value(operand)?)?;
+            self.sync_frame(out)?;
+            out.push(crate::lean::overflow_check(fits));
+            narrowed = Some(converted);
+        }
         let rhs = match &i.op {
             Op::Constant(l) => Term::Ascribe {
                 value: Box::new(nodes::typed_literal(l, &i.ty)?),
@@ -1087,6 +1227,18 @@ impl Emitter<'_> {
                 if crate::float_math::lean_refusal(op).is_some() =>
             {
                 return Err(crate::float_math::lean_refusal(op).unwrap());
+            }
+            Op::Unary(..) if let Some(converted) = narrowed => converted,
+            Op::Unary(..)
+                if let Some((conversion, source, target, operand)) =
+                    total_machine_conversion(self.f, i) =>
+            {
+                let operand = value(operand)?;
+                if conversion == Conversion::Saturating {
+                    nodes::saturating_machine_integer(source, target, operand)?
+                } else {
+                    nodes::total_machine_integer(source, target, operand)?
+                }
             }
             Op::Unary(op, v) => Term::Unary {
                 op: match op.as_str() {

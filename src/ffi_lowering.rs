@@ -2018,7 +2018,8 @@ pub mod plan_probe {
     /// slice, the struct's bytes for a pointer, 0 for the others), then
     /// the result's two: [`BODY_RESULT_UNIT`] and 0,
     /// [`BODY_RESULT_SCALAR`] and its scalar word, or
-    /// [`BODY_RESULT_OPTION_HANDLE`] and 0, then how the call reads the
+    /// a nullable pointer form ([`BODY_RESULT_OPTION_HANDLE`] or [`BODY_RESULT_CWSTR`])
+    /// and 0, then how the call reads the
     /// OS error code (`errno` imports, a `(value, code)` pair):
     /// [`BODY_ERRNO_NONE`], [`BODY_ERRNO_LOCATION`], [`BODY_ERRNO_ERROR`]
     /// or [`BODY_ERRNO_LAST_ERROR`] (`os_error_symbol` of `target`).
@@ -2055,6 +2056,7 @@ pub mod plan_probe {
                     words.extend([BODY_PARAM_SLICE, element.size() as u64])
                 }
                 ParameterType::CStr => words.extend([BODY_PARAM_CSTR, 0]),
+                ParameterType::CStrList => words.extend([BODY_PARAM_CSTR_LIST, 0]),
                 // A struct already in its C layout is lent in place.
                 ParameterType::Pointer {
                     pointee: sys::Pointee::Struct(w),
@@ -2075,9 +2077,12 @@ pub mod plan_probe {
         match function.result() {
             sys::ValueType::Unit => words.extend([BODY_RESULT_UNIT, 0]),
             sys::ValueType::Scalar(s) => words.extend([BODY_RESULT_SCALAR, scalar(*s)]),
+            sys::ValueType::CWStr => words.extend([BODY_RESULT_CWSTR, 0]),
             sys::ValueType::Handle { nullable: true, .. } => {
                 words.extend([BODY_RESULT_OPTION_HANDLE, 0])
             }
+            // A C string result: a `ChunkSeq[u8]` copy of it, in an `Option`.
+            sys::ValueType::CStr => words.extend([BODY_RESULT_CSTR, 0]),
             _ => return Some((symbol, vec![BODY_CALL_OTHER])),
         }
         let errno = if function.reads_errno() {
@@ -2099,9 +2104,20 @@ pub mod plan_probe {
             && !(apple && function.variadic_from().is_some())
             && function.mapping_length().is_none()
             && (function.is_indirect()
-                || runtime_words(&symbol, &words)
-                    && cpu::code_for(&symbol, architecture).is_ok_and(|c| c.is_none()));
-        Some((symbol, if plain { words } else { vec![BODY_CALL_OTHER] }))
+                || cpu::code_for(&symbol, architecture).is_ok_and(|c| c.is_none()));
+        if !plain {
+            return Some((symbol, vec![BODY_CALL_OTHER]));
+        }
+        // A runtime symbol with another C signature is called through the
+        // runtime's declaration (`foreign_import`).
+        if !function.is_indirect()
+            && let Some((params, result)) = crate::native::ffi::runtime_import(&symbol)
+            && !runtime_words(&symbol, &words)
+        {
+            words[0] = BODY_CALL_SHARED;
+            words.extend([params as u64, u64::from(result)]);
+        }
+        Some((symbol, words))
     }
     /// Whether a direct call of `symbol` with `words` may be planned: a
     /// symbol the runtime does not import, or one whose C signature is
@@ -2159,6 +2175,7 @@ pub mod plan_probe {
                 BODY_PARAM_SLICE => key.extend([SIGNATURE_WORD, SIGNATURE_WORD]),
                 BODY_PARAM_HANDLE
                 | BODY_PARAM_CSTR
+                | BODY_PARAM_CSTR_LIST
                 | BODY_PARAM_POINTER
                 | BODY_PARAM_SCALAR_POINTER => key.push(SIGNATURE_WORD),
                 _ => return None,
@@ -2168,7 +2185,10 @@ pub mod plan_probe {
         match rest {
             [BODY_RESULT_UNIT, ..] => {}
             [BODY_RESULT_SCALAR, word, ..] => key.push(carrier(*word)),
-            [BODY_RESULT_OPTION_HANDLE, ..] => key.push(SIGNATURE_WORD),
+            [
+                BODY_RESULT_OPTION_HANDLE | BODY_RESULT_CWSTR | BODY_RESULT_CSTR,
+                ..,
+            ] => key.push(SIGNATURE_WORD),
             _ => return None,
         }
         Some(key)
@@ -2177,6 +2197,11 @@ pub mod plan_probe {
     pub const BODY_CALL_OTHER: u64 = 0;
     pub const BODY_CALL_DIRECT: u64 = 1;
     pub const BODY_CALL_INDIRECT: u64 = 2;
+    /// A direct call of a symbol the runtimes import with a C signature other
+    /// than their word signature (`runtime_import`): made through the
+    /// runtime's declaration, called with the C signature. After the words come
+    /// the runtime's parameter count and whether it returns.
+    pub const BODY_CALL_SHARED: u64 = 3;
     pub const BODY_PARAM_SCALAR: u64 = 0;
     pub const BODY_PARAM_BOOL: u64 = 1;
     pub const BODY_PARAM_HANDLE: u64 = 2;
@@ -2186,9 +2211,15 @@ pub mod plan_probe {
     /// A scalar lent through a pointer (`foreign_pointee`): a word of
     /// scratch holding the place's value, copied back after the call.
     pub const BODY_PARAM_SCALAR_POINTER: u64 = 6;
+    /// A list of C strings: a `malloc` copy of a byte slice whose NUL-ended
+    /// strings a NULL-terminated pointer array points at.
+    pub const BODY_PARAM_CSTR_LIST: u64 = 7;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
+    pub const BODY_RESULT_CWSTR: u64 = 3;
+    /// A C string: an `Option` of a `ChunkSeq[u8]` copy, `None` for `NULL`.
+    pub const BODY_RESULT_CSTR: u64 = 4;
     /// [`body_call`]'s OS error words: none, or the code read after the
     /// call through `__errno_location`, `__error` or `GetLastError`.
     pub const BODY_ERRNO_NONE: u64 = 0;

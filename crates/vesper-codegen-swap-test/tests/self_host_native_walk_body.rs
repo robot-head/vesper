@@ -544,7 +544,8 @@ fn float_ops(a: f32, b: f32) -> f64 {
     x *= 2.0;
     let y: f64 = widen_f64(-x);
     let m: f64 = fma(y, 0.5, min(abs(y), max(floor(y), ceil(y))));
-    let r: f64 = round(trunc(m) + 0.25);
+    let rem32: f32 = x % 0.75;
+    let r: f64 = round(trunc(m) + 0.25) + widen_f64(rem32) + y % 1.5;
     let bits: u64 = to_bits_f64(r);
     from_bits_f64(bits)
 }
@@ -4408,6 +4409,64 @@ fn checked_bodies(
         total.add(d);
     }
     (total, EMITTED.load(Ordering::Relaxed) - before)
+}
+
+#[test]
+fn nullable_wide_string_body_matches_rust() {
+    big_stack(|| {
+        let fixture = check_harness::repo()
+            .join("crates/vesper-port-harness/tests/stage2_executable/vsys_wide_result");
+        let vsys = std::fs::read_to_string(fixture.join("wide.vsys")).unwrap();
+        let source = std::fs::read_to_string(fixture.join("src/main.ves")).unwrap();
+        EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+        let (diff, _) = foreign_bodies(&vsys, &source, "nullable wide string");
+        // Both optimizer settings must emit the function that copies the C result.
+        let names = EMITTED_NAMES.with(|names| names.take());
+        assert_eq!(
+            names.iter().filter(|name| *name == "read_wide").count(),
+            diff.worlds,
+            "emitted {names:?}"
+        );
+        assert!(diff.is_clean(), "{}", diff.summary());
+    });
+}
+
+#[test]
+fn stage2_shipping_fixture_bodies_match_rust() {
+    big_stack(|| {
+        let fixtures =
+            check_harness::repo().join("crates/vesper-port-harness/tests/stage2_executable");
+        for (fixture, functions) in [
+            ("nested_sequence_handles", &["element", "total"][..]),
+            ("sequence_last", &["scalar", "chunk_pair", "slice_pair"][..]),
+            ("sequence_truncate_drop", &["trim", "trim_rows"][..]),
+            ("aggregate_text_equality", &["same", "different"][..]),
+        ] {
+            let source =
+                std::fs::read_to_string(fixtures.join(fixture).join("src/main.ves")).unwrap();
+            let parsed = vesper::parser::parse(&source);
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let checked = vesper::check::check(&parsed.module);
+            assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+            for optimize in [true, false] {
+                PLAN.with(|plan| *plan.borrow_mut() = None);
+                EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+                let diff = compare(fixture, &checked.world, "main", hooks(), optimize, false);
+                let names = EMITTED_NAMES.with(|names| names.take());
+                for function in functions {
+                    // The unoptimized nested-handle body still uses the Rust fallback.
+                    if fixture == "nested_sequence_handles" && !optimize {
+                        continue;
+                    }
+                    assert!(
+                        names.iter().any(|name| name == function),
+                        "{function} declined with optimize={optimize}; emitted {names:?}"
+                    );
+                }
+                assert!(diff.is_clean(), "optimize={optimize}: {}", diff.summary());
+            }
+        }
+    });
 }
 
 #[test]

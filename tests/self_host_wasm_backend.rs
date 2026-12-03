@@ -17,6 +17,7 @@ use vesper::ir::{Op, Program};
 use vesper::seq::SeqOp;
 use vesper::wasm_backend::{self, EffectLowering, WasmArtifact, WasmError, WasmOptions};
 use wasm_words::*;
+use wasmtime::component::Val;
 
 /// One program the backend is asked to compile.
 pub struct WasmCase {
@@ -134,16 +135,14 @@ pub fn configs() -> [WasmOptions; 4] {
 
 /// Rust's refusal of an operation: loops, and the sequence, string and
 /// integer conversion operations the port lowers (#1506), of `u128`,
-/// which the port lowers as a 16-byte block (#1508), of `f32`, which
-/// the port lowers as a word of binary32 bits (#2375), and of byte
-/// string literals (`b"..."`), which the port lowers (#4267).
+/// which the port lowers as a 16-byte block (#1508), and of byte string
+/// literals (`b"..."`), which the port lowers (#4267).
 fn operation_refusal(e: &WasmError) -> bool {
     matches!(
         e,
         WasmError::Unsupported {
             construct: wasm_backend::Unsupported::Operation
-                | wasm_backend::Unsupported::IntegerWidth
-                | wasm_backend::Unsupported::Float32,
+                | wasm_backend::Unsupported::IntegerWidth,
             ..
         }
     ) || matches!(
@@ -360,7 +359,11 @@ fn engine(stack_switching: bool) -> wasmtime::Engine {
 
 /// Run a nullary command `main` under Wasmtime; its result, or the trap.
 pub fn run_main(component: &[u8], stack_switching: bool) -> String {
-    use wasmtime::component::{Component, Linker, Val};
+    call_main(component, stack_switching, &[])
+}
+
+fn call_main(component: &[u8], stack_switching: bool, args: &[Val]) -> String {
+    use wasmtime::component::{Component, Linker};
     let engine = engine(stack_switching);
     let component = match Component::new(&engine, component) {
         Ok(c) => c,
@@ -387,7 +390,7 @@ pub fn run_main(component: &[u8], stack_switching: bool) -> String {
         .expect("main export");
     let func = instance.get_func(&mut store, main).expect("main func");
     let mut results = vec![Val::Bool(false); func.ty(&store).results().len()];
-    match func.call(&mut store, &[], &mut results) {
+    match func.call(&mut store, args, &mut results) {
         Ok(()) => format!("{results:?}"),
         Err(_) => "trap".into(),
     }
@@ -1271,6 +1274,345 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_checked_narrowing_fuses_on_overflow() {
+    let source = r#"
+gen fn items(small: i64, signed: i64, unsigned: u64) -> u64 eff [Fail[ArithOverflow]] {
+    yield 20;
+    yield widen_u64(narrow_u8(small));
+    yield narrow_u64(signed);
+    yield wrapping_u64(narrow_i64(unsigned));
+    yield 1;
+}
+fn drive(small: i64, signed: i64, unsigned: u64) -> u64 {
+    let mut cursor = items(small, signed, unsigned);
+    let mut total: u64 = 0;
+    let failure = handle Fail[ArithOverflow] in {
+        for value in inout cursor {
+            total = wrapping_add(total, value);
+        }
+        0u64
+    } with { return value => value, raise(_, _) => 1000, };
+    let exhausted = handle Fail[ArithOverflow] in {
+        cursor.next().is_none()
+    } with { return value => value, raise(_, _) => false, };
+    if exhausted { wrapping_add(total, failure) } else { 0 }
+}
+fn main() -> bool {
+    drive(255, 0, 4) == 280
+        && drive(-1, 0, 0) == 1020
+        && drive(256, 0, 0) == 1020
+        && drive(20, -1, 0) == 1040
+        && drive(20, 1, 18446744073709551615) == 1041
+}
+"#;
+    assert_generator_backend_parity(source, "true");
+}
+
+#[test]
+fn generator_preserves_narrow_integers_across_yields() {
+    let source = r#"
+gen fn steps(start: i32) -> i32 eff [Fail[ArithOverflow]] {
+    let mut current: i32 = start;
+    yield current;
+    current = wrapping_add(current, 1);
+    yield current;
+    yield current + 1;
+}
+fn collect_steps(start: i32) -> (i64, bool) {
+    let mut cursor = steps(start);
+    let mut value: i64 = 0;
+    let failed = handle Fail[ArithOverflow] in {
+        for item in inout cursor { value = wrapping_add(value, widen_i64(item)); }
+        false
+    } with { return value => value, raise(_, _) => true, };
+    let fused = handle Fail[ArithOverflow] in {
+        cursor.next().is_none()
+    } with { return value => value, raise(_, _) => false, };
+    (value, failed && fused)
+}
+gen fn widths(small: i8, medium: i16, word: u16) -> i64 {
+    let signed8: i8 = wrapping_mul(small, 4);
+    let signed16: i16 = wrapping_add(medium, 1);
+    let unsigned16: u16 = wrapping_add(word, 1);
+    yield widen_i64(signed8);
+    yield widen_i64(signed16 >>% 17);
+    yield widen_i64(~unsigned16);
+    yield widen_i64(~signed8);
+    yield widen_i64(wrapping_i16(65535u32));
+}
+fn main() -> bool {
+    let mut total: i64 = 0;
+    for item in widths(32, 32767, 65535) { total = wrapping_add(total, item); }
+    collect_steps(-15) == (-42, false)
+        && collect_steps(2147483646) == (4294967293, true)
+        && collect_steps(2147483647) == (-2147483648, false)
+        && total == 49149
+}
+"#;
+    assert_generator_backend_parity(source, "true");
+}
+
+#[test]
+fn generator_preserves_binary32_words_across_suspension() {
+    let source = r#"
+gen fn values(start: f32) -> f32 {
+    let mut current: f32 = start;
+    yield current;
+    current = (current + 2.0) * 3.0;
+    yield current / 2.0;
+    yield -(current % 2.0);
+}
+gen fn keep_bits(bits: u32) -> f32 {
+    let current: f32 = f32::from_bits(bits);
+    yield current;
+    yield -current;
+    yield current % 2.0;
+}
+fn main() -> bool {
+    let mut stream = values(2.5);
+    let a = stream.next().unwrap_or(0.0);
+    let b = stream.next().unwrap_or(0.0);
+    let c = stream.next().unwrap_or(0.0);
+    let mut zeros = keep_bits(2147483648);
+    let negative = zeros.next().unwrap_or(1.0);
+    let positive = zeros.next().unwrap_or(1.0);
+    let remainder = zeros.next().unwrap_or(1.0);
+    let mut payloads = keep_bits(2143289401);
+    let nan = payloads.next().unwrap_or(0.0);
+    let negative_nan = payloads.next().unwrap_or(0.0);
+    let bound: f32 = -32769.0;
+    let midpoint: i64 = 16777217;
+    let rounded: f32 = 16777216.0;
+    a == 2.5 && b == 6.75 && widen_f64(c) == -1.5 && stream.next().is_none()
+        && to_bits_f32(negative) == 2147483648 && to_bits_f32(positive) == 0
+        && to_bits_f32(remainder) == 2147483648 && (negative, true) == (positive, true)
+        && to_bits_f32(nan) == 2143289401 && to_bits_f32(negative_nan) == 4290773049
+        && (nan, true) != (nan, true) && nearest_f32(midpoint) == rounded
+        && saturating_i16(bound) == -32768
+}
+"#;
+    assert_generator_backend_parity(source, "true");
+}
+
+fn assert_generator_backend_parity(source: &str, expected: &str) {
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert_eq!(evaluate(&checked.world), expected);
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper Wasm");
+        assert!(
+            rust.core == vesper.core,
+            "core module differs for {options:?}"
+        );
+        let rust_result = run_main(&rust.component, rust.stack_switching);
+        let vesper_result = run_main(&vesper.component, vesper.stack_switching);
+        assert!(same_run(&rust_result, expected), "Rust Wasm: {rust_result}");
+        assert_eq!(vesper_result, rust_result, "{options:?}");
+    }
+}
+
+#[test]
+fn generator_narrow_component_arguments_and_results_match_both_backends() {
+    let source = r#"
+copy struct Parcel { byte: i8, short: i16, word: i32, upper: u16 }
+copy enum Input { Compact(Parcel), Shifted(i64, i8, i16, i32), Wide(i64, i64, i64, i64) }
+copy struct Leaf { value: i16 }
+gen fn parcels(sink input: Input) -> Input {
+    yield Input::Wide(0, 0, 0, 0);
+    yield input;
+}
+pub fn inspect(input: Input) -> (i64, Input) {
+    let mut cursor = parcels(sink input);
+    cursor.next();
+    let value = cursor.next().unwrap_or(Input::Wide(0, 0, 0, 0));
+    let total = match value {
+        Input::Compact(p) => wrapping_add(wrapping_add(widen_i64(p.byte), widen_i64(p.short)),
+            wrapping_add(widen_i64(p.word), widen_i64(p.upper))),
+        Input::Shifted(base, byte, short, word) => wrapping_add(wrapping_add(base, widen_i64(byte)),
+            wrapping_add(widen_i64(short), widen_i64(word))),
+        Input::Wide(_, _, _, _) => 0,
+    };
+    (total, value)
+}
+gen fn shorts(value: i16) -> i16 { yield 0; yield value; }
+pub fn leaf(value: i16) -> Leaf {
+    let mut cursor = shorts(value);
+    cursor.next();
+    Leaf { value: cursor.next().unwrap_or(0) }
+}
+fn verify() -> bool {
+    let compact = Input::Compact(Parcel { byte: -128, short: -32768, word: -2147483648, upper: 65535 });
+    let shifted = Input::Shifted(17, -7, -130, -65537);
+    inspect(compact) == (-2147451009, compact) && inspect(shifted) == (-65657, shifted)
+        && leaf(-32768) == Leaf { value: -32768 }
+}
+"#;
+    let compact = Val::Variant(
+        "compact".into(),
+        Some(Box::new(Val::Record(vec![
+            ("byte".into(), Val::S8(i8::MIN)),
+            ("short".into(), Val::S16(i16::MIN)),
+            ("word".into(), Val::S32(i32::MIN)),
+            ("upper".into(), Val::U16(u16::MAX)),
+        ]))),
+    );
+    let shifted = Val::Variant(
+        "shifted".into(),
+        Some(Box::new(Val::Tuple(vec![
+            Val::S64(17),
+            Val::S8(-7),
+            Val::S16(-130),
+            Val::S32(-65537),
+        ]))),
+    );
+    assert_generator_component_parity(
+        source,
+        &[
+            (
+                "inspect",
+                vec![
+                    (
+                        compact.clone(),
+                        Val::Tuple(vec![Val::S64(-2147451009), compact]),
+                    ),
+                    (shifted.clone(), Val::Tuple(vec![Val::S64(-65657), shifted])),
+                ],
+            ),
+            (
+                "leaf",
+                vec![(
+                    Val::S16(i16::MIN),
+                    Val::Record(vec![("value".into(), Val::S16(i16::MIN))]),
+                )],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn generator_f32_component_arguments_and_results_match_both_backends() {
+    let source = r#"
+copy struct Cell { value: f32 }
+copy enum Word { Float(f32), Bits(u32) }
+copy enum Wide { Float(Cell), Double(f64), Integer(i64) }
+gen fn keep(value: f32) -> f32 { yield -value; yield value; }
+pub fn scalar(value: f32) -> f32 {
+    let mut cursor = keep(value);
+    cursor.next();
+    cursor.next().unwrap_or(0.0)
+}
+pub fn leaf(cell: Cell) -> Cell { Cell { value: scalar(cell.value) } }
+pub fn join_word(input: Word) -> (Word, u32) {
+    match input {
+        Word::Float(value) => {
+            let resumed = scalar(value);
+            (Word::Float(resumed), to_bits_f32(resumed))
+        }
+        Word::Bits(bits) => (Word::Bits(bits), bits),
+    }
+}
+pub fn join_wide(input: Wide) -> (Wide, u32) {
+    match input {
+        Wide::Float(cell) => {
+            let resumed = leaf(cell);
+            (Wide::Float(resumed), to_bits_f32(resumed.value))
+        }
+        Wide::Double(value) => (Wide::Double(value), 0),
+        Wide::Integer(value) => (Wide::Integer(value), 0),
+    }
+}
+fn verify() -> bool {
+    let zero: f32 = -0.0;
+    let negative: f32 = -3.25;
+    let cell = Cell { value: zero };
+    let word = Word::Float(negative);
+    let wide = Wide::Float(cell);
+    to_bits_f32(scalar(zero)) == 2147483648 && scalar(negative) == negative
+        && to_bits_f32(leaf(cell).value) == 2147483648
+        && join_word(word) == (word, 3226468352u32)
+        && join_word(Word::Bits(2147483648)) == (Word::Bits(2147483648), 2147483648u32)
+        && join_wide(wide) == (wide, 2147483648u32)
+        && join_wide(Wide::Double(-13.5)) == (Wide::Double(-13.5), 0u32)
+        && join_wide(Wide::Integer(-99)) == (Wide::Integer(-99), 0u32)
+}
+"#;
+    let zero = Val::Float32(-0.0);
+    let negative = Val::Float32(-3.25);
+    let cell = Val::Record(vec![("value".into(), zero.clone())]);
+    let variant = |name: &str, value| Val::Variant(name.into(), Some(Box::new(value)));
+    let tagged = |name, value, bits| {
+        let input = variant(name, value);
+        (input.clone(), Val::Tuple(vec![input, Val::U32(bits)]))
+    };
+    let sign = (-0.0f32).to_bits();
+    assert_generator_component_parity(
+        source,
+        &[
+            (
+                "scalar",
+                vec![(zero.clone(), zero), (negative.clone(), negative.clone())],
+            ),
+            ("leaf", vec![(cell.clone(), cell.clone())]),
+            (
+                "join_word",
+                vec![
+                    tagged("float", negative, (-3.25f32).to_bits()),
+                    tagged("bits", Val::U32(sign), sign),
+                ],
+            ),
+            (
+                "join_wide",
+                vec![
+                    tagged("float", cell, sign),
+                    tagged("double", Val::Float64(-13.5), 0),
+                    tagged("integer", Val::S64(-99), 0),
+                ],
+            ),
+        ],
+    );
+}
+
+fn assert_generator_component_parity(source: &str, entries: &[(&str, Vec<(Val, Val)>)]) {
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let evaluator = vesper::runtime::Runtime::new(&checked.world)
+        .run("verify", vec![])
+        .expect("evaluator");
+    assert_eq!(evaluator.to_string(), "true");
+    let port = package().entry("wasm_backend_compile", true);
+    for (entry, cases) in entries {
+        for options in configs() {
+            let rust = wasm_backend::compile(&checked.world, entry, &options).expect("Rust Wasm");
+            let vesper = compile_with(&checked.world, entry, &options, |input| port.words(input))
+                .expect("Vesper Wasm");
+            assert_eq!(rust.wit, vesper.wit);
+            assert!(
+                rust.core == vesper.core,
+                "{entry}: core modules differ for {options:?}"
+            );
+            for (param, expected) in cases {
+                let args = std::slice::from_ref(param);
+                let rust_result = call_main(&rust.component, rust.stack_switching, args);
+                let vesper_result = call_main(&vesper.component, vesper.stack_switching, args);
+                assert_eq!(
+                    rust_result,
+                    format!("{:?}", [expected]),
+                    "{entry}: {options:?}"
+                );
+                assert_eq!(vesper_result, rust_result, "{entry}: {options:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn oversized_sequence_capacity_traps_in_both_backends() {
     let port = package().entry("wasm_backend_compile", true);
     for source in [
@@ -1348,7 +1690,6 @@ fn loops_run_like_the_evaluator() {
 fn refusal_diagnostics_match_rust() {
     let refusal_entry = package().entry("wasm_backend_refusal_text", true);
     let cases = [
-        ("float32 export", "fn main(x: f32) -> f32 { x }"),
         (
             "unknown ir operation",
             "fn main() -> u64 { if Isa::supported[Baseline128]() { let v: Vec[i64, 2] = Vec::splat(1); } 0 }",

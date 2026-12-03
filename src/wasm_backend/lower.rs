@@ -26,7 +26,10 @@ use crate::{
     ast::*,
     check::World,
     ir::{Argument, FunctionIr, Op, Program, Terminator, ValueId},
-    numeric::{Conversion, IntegerKind, conversion},
+    numeric::{
+        Conversion, IntegerKind, conversion,
+        float::{self, FloatKind},
+    },
     seq::SeqOp,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +38,10 @@ use wasm_encoder::{
     BlockType, Function, Handle, HeapType, Instruction as I, MemArg, RefType, ValType,
 };
 
+mod floats;
 mod sequence;
+
+use floats::{F32_FROM_WORD, F32_SIGN_MASK, push_f32};
 
 /// Mark unproven bodies, then propagate through reverse direct calls.
 fn non_aborting_instances<'a>(program: &Program, plan: &'a Plan) -> BTreeSet<&'a str> {
@@ -266,16 +272,6 @@ fn mem(offset: u64) -> MemArg {
         align: layout::ALIGN_8_LOG2,
         memory_index: 0,
     }
-}
-
-fn integer(s: Scalar) -> Option<IntegerKind> {
-    Some(match s {
-        Scalar::I64 => IntegerKind::I64,
-        Scalar::U64 => IntegerKind::U64,
-        Scalar::U32 => IntegerKind::U32,
-        Scalar::U8 => IntegerKind::U8,
-        _ => return None,
-    })
 }
 
 impl<'a> Lowerer<'a> {
@@ -1412,13 +1408,18 @@ impl<'a> Lowerer<'a> {
                 I::I64Load(mem(off)),
             ]);
             let test = match layout::shape(l.world, t)? {
-                Shape::Scalar(scalar) if scalar != Scalar::F64 => I::I64Eq,
+                Shape::Scalar(scalar) if !matches!(scalar, Scalar::F32 | Scalar::F64) => I::I64Eq,
                 _ => I::Call(l.eq_fn(t)?),
             };
             code.push(test);
             Ok(())
         };
         match layout::shape(self.world, ty)? {
+            Shape::Scalar(Scalar::F32) => {
+                push_f32(&mut code, a);
+                push_f32(&mut code, b);
+                code.push(I::F32Eq);
+            }
             Shape::Scalar(Scalar::F64) => code.extend([
                 I::LocalGet(a),
                 I::F64ReinterpretI64,
@@ -1521,8 +1522,13 @@ impl<'a> Lowerer<'a> {
         use crate::runtime::Value;
         Ok(match (layout::shape(self.world, ty)?, value) {
             (Shape::Scalar(Scalar::I64), Value::Int(n)) => n as u64,
-            (Shape::Scalar(Scalar::U8 | Scalar::U32 | Scalar::U64), Value::UInt(n, _)) => n,
+            (Shape::Scalar(Scalar::I8 | Scalar::I16 | Scalar::I32), Value::SInt(n, _)) => n as u64,
+            (
+                Shape::Scalar(Scalar::U8 | Scalar::U16 | Scalar::U32 | Scalar::U64),
+                Value::UInt(n, _),
+            ) => n,
             (Shape::Scalar(Scalar::Bool), Value::Bool(b)) => u64::from(b),
+            (Shape::Scalar(Scalar::F32), Value::Float32(n)) => u64::from(n.to_bits()),
             (Shape::Scalar(Scalar::F64), Value::Float(n)) => n.to_bits(),
             (Shape::Scalar(Scalar::Unit), Value::Tuple(values)) if values.is_empty() => 0,
             (Shape::Tuple(types), Value::Tuple(values)) => {
@@ -3271,6 +3277,13 @@ impl<'l, 'a> Emit<'l, 'a> {
                 let s = layout::shape(self.l.world, ty)?.scalar();
                 self.get(v);
                 match (l, s) {
+                    (Literal::Float(_), Some(Scalar::F32)) => {
+                        self.code.extend(F32_FROM_WORD);
+                        let c = self.constant_bits(l, ty)?;
+                        self.push(I::I64Const(c));
+                        self.code.extend(F32_FROM_WORD);
+                        self.push(I::F32Eq);
+                    }
                     (Literal::Float(x), _) => {
                         self.code
                             .extend([I::F64ReinterpretI64, I::F64Const((*x).into()), I::F64Eq])
@@ -3402,12 +3415,51 @@ impl<'l, 'a> Emit<'l, 'a> {
                 return Err(WasmError::Invalid(format!("literal {n} does not fit {ty}")));
             }
             Literal::Bool(b) => i64::from(*b),
+            Literal::Float(x) if FloatKind::from_type(ty) == Some(FloatKind::F32) => {
+                i64::from((*x as f32).to_bits())
+            }
             Literal::Float(x) => x.to_bits() as i64,
             Literal::String(_) => return Err(self.err(Unsupported::String, "string literal")),
             Literal::ByteString(_) => {
                 return Err(self.err(Unsupported::String, "byte string literal"));
             }
         })
+    }
+
+    fn narrow_integer_conversion(
+        &mut self,
+        source: u32,
+        from: IntegerKind,
+        to: IntegerKind,
+    ) -> Result<(), WasmError> {
+        let check_upper = from.max_u128() > to.max_u128();
+        // For a bounded unsigned target, an unsigned upper check also rejects
+        // negative inputs, whose sign-extended bit patterns exceed the bound.
+        let check_lower = from.min() < to.min() && (to.signed() || !check_upper);
+        if check_lower {
+            self.code
+                .extend([I::LocalGet(source), I::I64Const(to.min() as i64), I::I64LtS]);
+        }
+        if check_upper {
+            self.code.extend([
+                I::LocalGet(source),
+                I::I64Const(to.max_u128() as i64),
+                if from.signed() && to.signed() {
+                    I::I64GtS
+                } else {
+                    I::I64GtU
+                },
+            ]);
+        }
+        if check_lower && check_upper {
+            self.push(I::I32Or);
+        }
+        if check_lower || check_upper {
+            self.push(I::If(BlockType::Empty));
+            self.raise_overflow()?;
+            self.push(I::End);
+        }
+        Ok(())
     }
 
     fn saturating_conversion(
@@ -3419,26 +3471,18 @@ impl<'l, 'a> Emit<'l, 'a> {
         use crate::numeric::IntegerKind as K;
 
         let (source, from) = match from {
-            Scalar::F64 => {
+            Scalar::F32 | Scalar::F64 => {
                 let local = self.local();
-                let trunc = if to.signed() {
-                    I::I64TruncSatF64S
-                } else {
-                    I::I64TruncSatF64U
-                };
-                self.code.extend([
-                    I::LocalGet(source),
-                    I::F64ReinterpretI64,
-                    trunc,
-                    I::LocalSet(local),
-                ]);
+                self.float_trunc_sat(source, from, to.signed());
+                self.push(I::LocalSet(local));
                 (local, if to.signed() { K::I64 } else { K::U64 })
             }
-            Scalar::I64 => (source, K::I64),
-            Scalar::U64 => (source, K::U64),
-            Scalar::U32 => (source, K::U32),
-            Scalar::U8 => (source, K::U8),
-            _ => return Err(self.err(Unsupported::Operation, "saturating cast source")),
+            scalar => (
+                source,
+                scalar
+                    .integer_kind()
+                    .ok_or_else(|| self.err(Unsupported::Operation, "saturating cast source"))?,
+            ),
         };
         self.push(I::LocalGet(source));
         if from.min() < to.min() {
@@ -3472,6 +3516,25 @@ impl<'l, 'a> Emit<'l, 'a> {
                 Unsupported::GenericOperation,
                 format!("primitive operation on {ty}"),
             )),
+        }
+    }
+
+    /// Restore the uniform value after a wrapping operation's full-word result.
+    fn wrap_integer_word(&mut self, kind: IntegerKind) {
+        if kind.bits() == u64::BITS {
+            return;
+        }
+        if kind.unsigned() {
+            self.code
+                .extend([I::I64Const(kind.mask() as i64), I::I64And]);
+        } else {
+            let shift = i64::from(u64::BITS - kind.bits());
+            self.code.extend([
+                I::I64Const(shift),
+                I::I64Shl,
+                I::I64Const(shift),
+                I::I64ShrS,
+            ]);
         }
     }
 
@@ -3555,27 +3618,44 @@ impl<'l, 'a> Emit<'l, 'a> {
                 let s = self.scalar_of(&self.vty(*v))?;
                 let d = self.dest(inst.dest);
                 match (op.as_str(), s) {
-                    (_, Scalar::I64 | Scalar::U64 | Scalar::U32 | Scalar::U8)
-                        if let Some((kind @ (Conversion::Widen | Conversion::Wrapping), to)) =
-                            conversion(op) =>
+                    (_, s)
+                        if let Some((
+                            kind @ (Conversion::Widen | Conversion::Narrow | Conversion::Wrapping),
+                            to,
+                        )) = conversion(op)
+                            && let Some(from) = s.integer_kind() =>
                     {
                         self.scalar_of(&ty)?;
-                        // Integer operands already carry their numeric value in one
-                        // word. Only wrapping to a smaller word changes its bits.
+                        if kind == Conversion::Narrow {
+                            self.narrow_integer_conversion(x, from, to)?;
+                        }
                         self.push(I::LocalGet(x));
-                        if kind == Conversion::Wrapping && to.mask() != u64::MAX {
-                            self.code.extend([I::I64Const(to.mask() as i64), I::I64And]);
+                        if kind == Conversion::Wrapping {
+                            self.wrap_integer_word(to);
                         }
                     }
                     (_, _) if let Some((Conversion::Saturating, to)) = conversion(op) => {
                         self.scalar_of(&ty)?;
                         self.saturating_conversion(x, s, to)?;
                     }
-                    ("~", Scalar::I64 | Scalar::U64 | Scalar::U32 | Scalar::U8) => {
-                        let mask = match s {
-                            Scalar::U8 => i64::from(u8::MAX),
-                            Scalar::U32 => i64::from(u32::MAX),
-                            _ => -1,
+                    (_, Scalar::F32 | Scalar::F64)
+                        if let Some(to) = float::saturating_conversion(op) =>
+                    {
+                        self.scalar_of(&ty)?;
+                        self.saturating_conversion(x, s, to)?;
+                    }
+                    (_, _) if let Some((_, to)) = float::float_conversion(op) => {
+                        self.float_conversion(x, s, to)?;
+                    }
+                    (_, _) if float::bits_intrinsic(op).is_some() => {
+                        // A checked bit reinterpretation already carries the right word.
+                        self.get(x);
+                    }
+                    ("~", s) if let Some(kind) = s.integer_kind() => {
+                        let mask = if kind.signed() {
+                            -1
+                        } else {
+                            kind.mask() as i64
                         };
                         self.code
                             .extend([I::LocalGet(x), I::I64Const(mask), I::I64Xor]);
@@ -3590,10 +3670,14 @@ impl<'l, 'a> Emit<'l, 'a> {
                         I::F64Neg,
                         I::I64ReinterpretF64,
                     ]),
-                    ("-", Scalar::I64) => {
+                    ("-", Scalar::F32) => {
+                        self.code
+                            .extend([I::LocalGet(x), I::I64Const(F32_SIGN_MASK), I::I64Xor])
+                    }
+                    ("-", s) if let Some(kind) = s.integer_kind().filter(|k| k.signed()) => {
                         self.code.extend([
                             I::LocalGet(x),
-                            I::I64Const(i64::MIN),
+                            I::I64Const(kind.min() as i64),
                             I::I64Eq,
                             I::If(BlockType::Empty),
                         ]);
@@ -3602,7 +3686,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                         self.code
                             .extend([I::I64Const(0), I::LocalGet(x), I::I64Sub]);
                     }
-                    ("-", Scalar::U64 | Scalar::U32 | Scalar::U8) => {
+                    ("-", s) if s.integer_kind().is_some_and(IntegerKind::unsigned) => {
                         self.code.extend([
                             I::LocalGet(x),
                             I::I64Eqz,
@@ -4280,6 +4364,9 @@ impl<'l, 'a> Emit<'l, 'a> {
         s1: Scalar,
         s2: Scalar,
     ) -> Result<u32, WasmError> {
+        if s1 == Scalar::F32 || s2 == Scalar::F32 {
+            return self.f32_binary(op, x, y);
+        }
         let d = self.local();
         if s1 == Scalar::F64 || s2 == Scalar::F64 {
             let f = |c: &mut Vec<I<'static>>| {
@@ -4341,17 +4428,26 @@ impl<'l, 'a> Emit<'l, 'a> {
             return Ok(d);
         }
         if let Some(base) = crate::numeric::wrapping_shift(op)
-            && let (Some(kind), Some(_)) = (integer(s1), integer(s2))
+            && let (Some(kind), Some(_)) = (s1.integer_kind(), s2.integer_kind())
         {
             // Wasm masks the shift count to the width of the instruction.
-            if kind == IntegerKind::U32 {
+            if kind.bits() == u32::BITS {
+                let shift = match base {
+                    "<<" => I::I32Shl,
+                    _ if kind.signed() => I::I32ShrS,
+                    _ => I::I32ShrU,
+                };
                 self.code.extend([
                     I::LocalGet(x),
                     I::I32WrapI64,
                     I::LocalGet(y),
                     I::I32WrapI64,
-                    if base == "<<" { I::I32Shl } else { I::I32ShrU },
-                    I::I64ExtendI32U,
+                    shift,
+                    if kind.signed() {
+                        I::I64ExtendI32S
+                    } else {
+                        I::I64ExtendI32U
+                    },
                     I::LocalSet(d),
                 ]);
                 return Ok(d);
@@ -4367,14 +4463,11 @@ impl<'l, 'a> Emit<'l, 'a> {
                     .extend([I::I64Const(i64::from(kind.bits()) - 1), I::I64And]);
             }
             self.push(shift);
-            if kind.bits() < u64::BITS {
-                self.code
-                    .extend([I::I64Const(kind.mask() as i64), I::I64And]);
-            }
+            self.wrap_integer_word(kind);
             self.push(I::LocalSet(d));
             return Ok(d);
         }
-        let kind = match (integer(s1), integer(s2)) {
+        let kind = match (s1.integer_kind(), s2.integer_kind()) {
             (Some(a), Some(b)) => {
                 if a.unsigned() {
                     a
@@ -4389,7 +4482,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                 ));
             }
         };
-        let signed = kind == IntegerKind::I64;
+        let signed = kind.signed();
         let cmp = |c: &mut Vec<I<'static>>, ins: I<'static>| {
             c.extend([I::LocalGet(x), I::LocalGet(y), ins, I::I64ExtendI32U])
         };
@@ -4429,7 +4522,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                 self.code
                     .extend([I::LocalGet(x), I::LocalGet(y), ins, I::End]);
             }
-            "wrapping_add" | "wrapping_sub" | "wrapping_mul" if kind == IntegerKind::U32 => {
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" if kind.bits() == u32::BITS => {
                 let ins = match op {
                     "wrapping_add" => I::I32Add,
                     "wrapping_sub" => I::I32Sub,
@@ -4441,7 +4534,11 @@ impl<'l, 'a> Emit<'l, 'a> {
                     I::LocalGet(y),
                     I::I32WrapI64,
                     ins,
-                    I::I64ExtendI32U,
+                    if signed {
+                        I::I64ExtendI32S
+                    } else {
+                        I::I64ExtendI32U
+                    },
                 ]);
             }
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
@@ -4451,10 +4548,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                     _ => I::I64Mul,
                 };
                 self.code.extend([I::LocalGet(x), I::LocalGet(y), ins]);
-                if kind.bits() < 64 {
-                    self.code
-                        .extend([I::I64Const(kind.mask() as i64), I::I64And]);
-                }
+                self.wrap_integer_word(kind);
             }
             "+" | "-" | "*" => {
                 self.overflow_check(op, kind, x, y)?;
@@ -4473,7 +4567,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                 if signed && op == "/" {
                     self.code.extend([
                         I::LocalGet(x),
-                        I::I64Const(i64::MIN),
+                        I::I64Const(kind.min() as i64),
                         I::I64Eq,
                         I::LocalGet(y),
                         I::I64Const(-1),
@@ -4485,7 +4579,7 @@ impl<'l, 'a> Emit<'l, 'a> {
                     self.push(I::End);
                 }
                 if signed && op == "%" {
-                    // i64::MIN % -1 is 0 (Wasm's rem_s agrees and does not trap).
+                    // MIN % -1 is 0. Wasm's rem_s agrees and does not trap.
                     self.code
                         .extend([I::LocalGet(x), I::LocalGet(y), I::I64RemS]);
                 } else {
@@ -4526,7 +4620,7 @@ impl<'l, 'a> Emit<'l, 'a> {
     ) -> Result<(), WasmError> {
         use IntegerKind as K;
         match (op, kind) {
-            ("+" | "*", K::U8 | K::U32) => {
+            ("+" | "*", K::U8 | K::U16 | K::U32) => {
                 let ins = if op == "+" { I::I64Add } else { I::I64Mul };
                 self.code.extend([
                     I::LocalGet(x),
@@ -4536,7 +4630,28 @@ impl<'l, 'a> Emit<'l, 'a> {
                     I::I64GtU,
                 ]);
             }
-            ("-", K::U8 | K::U32 | K::U64) => {
+            ("+" | "-" | "*", K::I8 | K::I16 | K::I32) => {
+                // Every operation on a signed subword fits the signed i64 scratch.
+                let result = self.local();
+                let op = match op {
+                    "+" => I::I64Add,
+                    "-" => I::I64Sub,
+                    _ => I::I64Mul,
+                };
+                self.code.extend([
+                    I::LocalGet(x),
+                    I::LocalGet(y),
+                    op,
+                    I::LocalTee(result),
+                    I::I64Const(kind.min() as i64),
+                    I::I64LtS,
+                    I::LocalGet(result),
+                    I::I64Const(kind.max() as i64),
+                    I::I64GtS,
+                    I::I32Or,
+                ]);
+            }
+            ("-", K::U8 | K::U16 | K::U32 | K::U64) => {
                 self.code
                     .extend([I::LocalGet(x), I::LocalGet(y), I::I64LtU])
             }

@@ -96,6 +96,7 @@ pub(super) fn lower(
     header: Header<'_>,
     mut body: Expr,
     function_results: &BTreeMap<String, Type>,
+    record_fields: &RecordFields,
 ) -> Result<Lowered, Diagnostic> {
     let Header {
         state_type,
@@ -106,7 +107,13 @@ pub(super) fn lower(
         mode,
         span,
     } = header;
-    let mut bindings = Bindings::new(params, function_results, span, Some(&item_type));
+    let mut bindings = Bindings::new(
+        params,
+        function_results,
+        record_fields,
+        span,
+        Some(&item_type),
+    );
     if mode == Mode::Linear {
         for p in params {
             bindings
@@ -821,6 +828,7 @@ struct Bindings<'a> {
     locals: BTreeMap<String, Local>,
     params: BTreeMap<String, Type>,
     function_results: &'a BTreeMap<String, Type>,
+    record_fields: &'a RecordFields,
     ranges: BTreeMap<usize, RangeState>,
     generated_at: &'a Span,
     item_type: Option<&'a Type>,
@@ -830,9 +838,10 @@ pub(super) fn infer_item_type(
     mut body: Expr,
     params: &[Param],
     function_results: &BTreeMap<String, Type>,
+    record_fields: &RecordFields,
 ) -> Result<Type, Diagnostic> {
     let span = body.span.clone();
-    let mut bindings = Bindings::new(params, function_results, &span, None);
+    let mut bindings = Bindings::new(params, function_results, record_fields, &span, None);
     bindings.rename(&mut body, &BTreeMap::new());
     let mut item_type = None;
     let mut integer = false;
@@ -886,6 +895,7 @@ impl<'a> Bindings<'a> {
     fn new(
         params: &[Param],
         function_results: &'a BTreeMap<String, Type>,
+        record_fields: &'a RecordFields,
         generated_at: &'a Span,
         item_type: Option<&'a Type>,
     ) -> Self {
@@ -911,6 +921,7 @@ impl<'a> Bindings<'a> {
                 .map(|p| (p.name.clone(), p.ty.clone()))
                 .collect(),
             function_results,
+            record_fields,
             ranges: BTreeMap::new(),
             generated_at,
             item_type,
@@ -1016,6 +1027,27 @@ impl<'a> Bindings<'a> {
                 };
                 self.rename(value, names);
             }
+            ExprKind::Binary(op, left, right)
+                if let Some(operator) = NumericOperator::from_spelling(op)
+                    && (contains_yield(left) || contains_yield(right)) =>
+            {
+                let prelude = self.split_numeric_operands(operator, left, right, names);
+                self.prepend(value, prelude);
+            }
+            ExprKind::Index(base, index) if contains_yield(base) || contains_yield(index) => {
+                let prelude = self.split_array_index(base, index, names);
+                self.prepend(value, prelude);
+            }
+            ExprKind::Field(base, _) if contains_yield(base) => {
+                self.rename(base, names);
+                let ty = self.simple_type(base);
+                if is_known_copy_type(&ty, self.record_fields) {
+                    // The receiver is fully evaluated before the projection.
+                    // Copy values have no unselected ownership to discharge.
+                    let saved = self.capture_operand(base, ty);
+                    self.prepend(value, [saved]);
+                }
+            }
             ExprKind::Tuple(values) => {
                 let prefix = values.iter().rposition(contains_yield);
                 let prelude = self.split_operands(values.iter_mut(), prefix, names);
@@ -1050,6 +1082,27 @@ impl<'a> Bindings<'a> {
             }
             ExprKind::Unary(op, operand) if op == "!" => {
                 let prelude = self.suspending_operand(operand, Type::named("bool"), names);
+                self.prepend(value, prelude);
+            }
+            ExprKind::Unary(op, operand)
+                if contains_yield(operand)
+                    && let Some(operator) = NumericOperator::from_prefix(op)
+                        .or_else(|| conversion_result(op).map(|_| NumericOperator::Cast)) =>
+            {
+                let literal = if matches!(operator, NumericOperator::Cast) {
+                    self.literal_operand_prelude(operand, names, |literal| {
+                        matches!(
+                            literal,
+                            Literal::Int(_) | Literal::WideInt(_) | Literal::Float(_)
+                        )
+                    })
+                } else {
+                    None
+                };
+                let prelude = literal.or_else(|| {
+                    self.rename_numeric_operand(operator, operand, names)
+                        .map(|ty| self.capture_operand(operand, ty))
+                });
                 self.prepend(value, prelude);
             }
             ExprKind::Try(operand) => {
@@ -1096,18 +1149,27 @@ impl<'a> Bindings<'a> {
                 }
                 let span = self.generated_at;
                 let mut ty = self.simple_type(iter);
-                if let Type::Named(sequence, items) = &ty
-                    && sequence == "ChunkSeq"
-                    && let [item] = items.as_slice()
-                    && matches!(
-                        iter.kind,
-                        ExprKind::Call { .. }
-                            | ExprKind::Block { .. }
-                            | ExprKind::If { .. }
-                            | ExprKind::Match { .. }
-                    )
+                let indexed_item = match &ty {
+                    Type::Named(sequence, items) if sequence == "ChunkSeq" && items.len() == 1 => {
+                        items.first()
+                    }
+                    _ => fixed_array_item_type(&ty),
+                };
+                let can_index = match &iter.kind {
+                    ExprKind::Name(name) => {
+                        matches!(ty, Type::Tuple(_)) && self.is_immutable_binding(name)
+                    }
+                    ExprKind::Tuple(_)
+                    | ExprKind::Call { .. }
+                    | ExprKind::Block { .. }
+                    | ExprKind::If { .. }
+                    | ExprKind::Match { .. } => true,
+                    _ => false,
+                };
+                if let Some(item) = indexed_item
+                    && can_index
                 {
-                    value.kind = self.owned_sequence_loop(pat, iter, body, &ty, item, names);
+                    value.kind = self.owned_indexed_loop(pat, iter, body, &ty, item, names);
                     return;
                 }
                 let mut produced = self.method_result(&ty, "next");
@@ -1241,6 +1303,114 @@ impl<'a> Bindings<'a> {
         statements
     }
 
+    fn split_numeric_operands(
+        &mut self,
+        operator: NumericOperator,
+        left: &mut Expr,
+        right: &mut Expr,
+        names: &Names,
+    ) -> Vec<Statement> {
+        let right_suspends = contains_yield(right);
+        let mut captures = Vec::new();
+        for (operand, save) in [(left, true), (right, right_suspends)] {
+            if !save || matches!(operand.kind, ExprKind::Literal(_)) {
+                walk_names(operand, &mut rename_reference, &mut |_| true, names);
+                continue;
+            }
+            let Some(ty) = self.rename_numeric_operand(operator, operand, names) else {
+                return vec![];
+            };
+            captures.push((operand, ty));
+        }
+        // The left value must be saved before the right operand can change
+        // its source. Keep the operator at the original point of use so
+        // its overflow and division effects happen after both evaluations.
+        captures
+            .into_iter()
+            .map(|(operand, ty)| self.capture_operand(operand, ty))
+            .collect()
+    }
+
+    fn rename_numeric_operand(
+        &mut self,
+        operator: NumericOperator,
+        operand: &mut Expr,
+        names: &Names,
+    ) -> Option<Type> {
+        self.rename(operand, names);
+        operator.fixed_operand_type(operand, self.simple_type(operand))
+    }
+
+    fn split_array_index(
+        &mut self,
+        base: &mut Expr,
+        index: &mut Expr,
+        names: &Names,
+    ) -> Vec<Statement> {
+        use vesper_core::numeric::IntegerKind;
+
+        self.rename(base, names);
+        let base_ty = self.simple_type(base);
+        if fixed_array_item_type(&base_ty).is_none() {
+            return vec![];
+        }
+        let copy_base = match &base.kind {
+            ExprKind::Name(name) => self.is_immutable_binding(name),
+            ExprKind::Tuple(_)
+            | ExprKind::Call { .. }
+            | ExprKind::Block { .. }
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. } => true,
+            _ => false,
+        };
+        if !copy_base {
+            return vec![];
+        }
+        if !contains_yield(index) {
+            walk_names(index, &mut rename_reference, &mut |_| true, names);
+            return vec![self.capture_operand(base, base_ty)];
+        }
+        if let Some(prelude) = self.literal_operand_prelude(
+            index,
+            names,
+            |literal| matches!(literal, Literal::Int(n) if !IntegerKind::default_for(*n).wide()),
+        ) {
+            return vec![self.capture_operand(base, base_ty), prelude];
+        }
+        let Some(index_ty) = self
+            .rename_numeric_operand(NumericOperator::IntegerOnly, index, names)
+            .filter(|ty| IntegerKind::from_type(ty).is_some_and(|k| !k.wide()))
+        else {
+            return vec![];
+        };
+        // Retain a by-value copy of the array, so polling the index never
+        // has to hold or reconstruct a borrow of its source.
+        vec![
+            self.capture_operand(base, base_ty),
+            self.capture_operand(index, index_ty),
+        ]
+    }
+
+    fn is_immutable_binding(&self, name: &str) -> bool {
+        self.locals
+            .get(name)
+            .map_or_else(|| self.params.contains_key(name), |local| !local.mutable)
+    }
+
+    fn literal_operand_prelude(
+        &mut self,
+        operand: &mut Expr,
+        names: &Names,
+        accepts: fn(&Literal) -> bool,
+    ) -> Option<Statement> {
+        // Run the block and leave its scope before using the literal. Its
+        // consumer still sees the literal's usual typing and bounds facts.
+        let literal = take_literal_tail(operand, self.generated_at, accepts)?;
+        let mut block = std::mem::replace(operand, literal);
+        self.rename(&mut block, names);
+        Some(Statement::Expr(block))
+    }
+
     fn capture_operand(&mut self, operand: &mut Expr, ty: Type) -> Statement {
         let span = operand.span.clone();
         let local = self.local(&ty, false, &span);
@@ -1338,7 +1508,7 @@ impl<'a> Bindings<'a> {
             .unwrap_or(Type::Infer)
     }
 
-    fn owned_sequence_loop(
+    fn owned_indexed_loop(
         &mut self,
         pat: &mut Pattern,
         iter: &mut Expr,
@@ -1351,21 +1521,54 @@ impl<'a> Bindings<'a> {
         let mut scope = names.clone();
         self.rename_pattern(pat, &mut scope, item_ty, false);
         self.rename(body, &scope);
-        let sequence = self.local(sequence_ty, false, span);
+        let mut statements = Vec::new();
+        let sequence = if let ExprKind::Name(source) = &iter.kind {
+            // The immutable array already has a binding in the frame.
+            source.clone()
+        } else {
+            let source = self.local(sequence_ty, false, span);
+            let value = std::mem::replace(iter, expr(ExprKind::Tuple(vec![]), span));
+            statements.push(bind(&source, sequence_ty.clone(), value, span));
+            source
+        };
         let index_ty = Type::named("u64");
         let index = self.local(&index_ty, true, span);
         let option_ty = Type::Named("Option".into(), vec![item_ty.clone()]);
         let polled = self.local(&option_ty, false, span);
         let index_value = || name(&index, span);
-        let mut get = receiver_call(name(&sequence, span), Pass::In, "try_get", span);
-        if let ExprKind::Call { args, .. } = &mut get.kind {
-            args.push(Arg {
-                pass: Pass::In,
-                explicit: false,
-                expr: index_value(),
-                projections: vec![],
-            });
-        }
+        let get = if let Type::Tuple(items) = sequence_ty {
+            let in_bounds = expr(
+                ExprKind::Binary(
+                    "<".into(),
+                    Box::new(index_value()),
+                    Box::new(integer(items.len() as i128, span)),
+                ),
+                span,
+            );
+            let item = expr(
+                ExprKind::Index(Box::new(name(&sequence, span)), Box::new(index_value())),
+                span,
+            );
+            expr(
+                ExprKind::If {
+                    condition: Box::new(in_bounds),
+                    then: Box::new(some(item, item_ty.clone(), span)),
+                    otherwise: Some(Box::new(none(span.clone()))),
+                },
+                span,
+            )
+        } else {
+            let mut get = receiver_call(name(&sequence, span), Pass::In, "try_get", span);
+            if let ExprKind::Call { args, .. } = &mut get.kind {
+                args.push(Arg {
+                    pass: Pass::In,
+                    explicit: false,
+                    expr: index_value(),
+                    projections: vec![],
+                });
+            }
+            get
+        };
         let advance = expr(
             ExprKind::Assign(
                 "=".into(),
@@ -1409,13 +1612,13 @@ impl<'a> Bindings<'a> {
             },
             span,
         );
-        let iter = std::mem::replace(iter, expr(ExprKind::Tuple(vec![]), span));
         let mut start = bind(&index, index_ty, integer(0, span), span);
         if let Statement::Let { mutable, .. } = &mut start {
             *mutable = true;
         }
+        statements.push(start);
         ExprKind::Block {
-            statements: vec![bind(&sequence, sequence_ty.clone(), iter, span), start],
+            statements,
             tail: Some(Box::new(expr(ExprKind::Loop(Box::new(poll)), span))),
         }
     }
@@ -1457,6 +1660,7 @@ impl<'a> Bindings<'a> {
                     .cloned()
             },
             self.function_results,
+            self.record_fields,
         )
     }
 }
@@ -1473,14 +1677,32 @@ pub(super) fn estimate_type(
     value: &Expr,
     binding_type: &impl Fn(&str) -> Option<Type>,
     function_results: &BTreeMap<String, Type>,
+    record_fields: &RecordFields,
 ) -> Type {
-    let estimate = |value: &Expr| estimate_type(value, binding_type, function_results);
+    let estimate =
+        |value: &Expr| estimate_type(value, binding_type, function_results, record_fields);
     match &value.kind {
         ExprKind::Name(name) => binding_type(name).unwrap_or(Type::Infer),
         ExprKind::Literal(Literal::Int(_)) => Type::named("i64"),
         ExprKind::Literal(Literal::Bool(_)) => Type::named("bool"),
         ExprKind::Literal(Literal::Float(_)) => Type::named("f64"),
         ExprKind::Struct { name, .. } => Type::named(name),
+        ExprKind::Field(base, field) => match estimate(base) {
+            Type::Named(name, args) if args.is_empty() => record_fields
+                .get(&name)
+                .and_then(|fields| fields.get(field))
+                .cloned()
+                .unwrap_or(Type::Infer),
+            Type::Tuple(items) => field
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| items.get(index).cloned())
+                .unwrap_or(Type::Infer),
+            _ => Type::Infer,
+        },
+        ExprKind::Index(base, _) => fixed_array_item_type(&estimate(base))
+            .cloned()
+            .unwrap_or(Type::Infer),
         ExprKind::Unary(op, _) if op == YIELD_MARKER || op == BORROW_DELEGATE_MARKER => {
             Type::unit()
         }
@@ -1489,8 +1711,27 @@ pub(super) fn estimate_type(
                 estimate(operand)
             } else if op == "!" {
                 Type::named("bool")
+            } else if let Some(operator) = NumericOperator::from_prefix(op) {
+                operator
+                    .fixed_operand_type(operand, estimate(operand))
+                    .unwrap_or(Type::Infer)
             } else {
                 conversion_result(op).unwrap_or(Type::Infer)
+            }
+        }
+        ExprKind::Binary(op, left, right)
+            if let Some(operator) = NumericOperator::from_spelling(op)
+                && !needs_numeric_literal_context(left)
+                && !needs_numeric_literal_context(right) =>
+        {
+            let ty = estimate(left);
+            if operator.accepts(&ty) && ty == estimate(right) {
+                match operator {
+                    NumericOperator::Comparison => Type::named("bool"),
+                    _ => ty,
+                }
+            } else {
+                Type::Infer
             }
         }
         ExprKind::Try(operand) => match estimate(operand) {
@@ -1553,6 +1794,99 @@ fn conversion_result(name: &str) -> Option<Type> {
             vesper_core::numeric::float::float_conversion(name)
                 .map(|(_, kind)| Type::named(kind.name()))
         })
+}
+
+fn fixed_array_item_type(ty: &Type) -> Option<&Type> {
+    let Type::Tuple(items) = ty else {
+        return None;
+    };
+    items
+        .first()
+        .filter(|item| is_copy_scalar_or_tuple(item) && items.iter().all(|other| other == *item))
+}
+
+#[derive(Clone, Copy)]
+enum NumericOperator {
+    Arithmetic,
+    Comparison,
+    IntegerOnly,
+    Cast,
+}
+
+impl NumericOperator {
+    fn from_prefix(op: &str) -> Option<Self> {
+        match op {
+            "-" => Some(Self::Arithmetic),
+            "~" => Some(Self::IntegerOnly),
+            _ => None,
+        }
+    }
+
+    fn from_spelling(op: &str) -> Option<Self> {
+        use vesper_core::numeric;
+
+        match op {
+            "+" | "-" | "*" | "/" | "%" => Some(Self::Arithmetic),
+            "==" | "!=" | "<" | "<=" | ">" | ">=" => Some(Self::Comparison),
+            _ if numeric::is_bit_operator(op)
+                || numeric::wrapping_operator(op).is_some()
+                || numeric::wrapping_shift(op).is_some()
+                || numeric::saturating_operator(op).is_some() =>
+            {
+                Some(Self::IntegerOnly)
+            }
+            _ => None,
+        }
+    }
+
+    fn accepts(self, ty: &Type) -> bool {
+        use vesper_core::numeric::{FloatKind, IntegerKind};
+
+        IntegerKind::from_type(ty).is_some()
+            || (!matches!(self, Self::IntegerOnly) && FloatKind::from_type(ty).is_some())
+    }
+
+    fn fixed_operand_type(self, value: &Expr, ty: Type) -> Option<Type> {
+        (self.accepts(&ty) && !needs_numeric_literal_context(value)).then_some(ty)
+    }
+}
+
+fn take_literal_tail(
+    value: &mut Expr,
+    generated_at: &Span,
+    accepts: fn(&Literal) -> bool,
+) -> Option<Expr> {
+    match &mut value.kind {
+        ExprKind::Block {
+            tail: Some(tail), ..
+        } => take_literal_tail(tail, generated_at, accepts),
+        ExprKind::Literal(literal) if accepts(literal) => Some(std::mem::replace(
+            value,
+            expr(ExprKind::Tuple(vec![]), generated_at),
+        )),
+        _ => None,
+    }
+}
+
+/// A temporary would fix the width of these results before the operator's
+/// usual type context is available. Direct literals can stay in the operator.
+fn needs_numeric_literal_context(value: &Expr) -> bool {
+    match &value.kind {
+        ExprKind::Literal(Literal::Int(_) | Literal::Float(_)) => true,
+        ExprKind::Block { tail, .. } => tail.as_deref().is_some_and(needs_numeric_literal_context),
+        ExprKind::If {
+            then, otherwise, ..
+        } => {
+            needs_numeric_literal_context(then)
+                || otherwise
+                    .as_deref()
+                    .is_some_and(needs_numeric_literal_context)
+        }
+        ExprKind::Match { arms, .. } => arms
+            .iter()
+            .any(|(_, arm)| needs_numeric_literal_context(arm)),
+        _ => false,
+    }
 }
 
 /// Visit references in an expression that stays in a single block, with
