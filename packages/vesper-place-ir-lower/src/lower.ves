@@ -21,6 +21,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::names::{Names, REGION_DEFAULT_CAPACITY};
 use @vesper/check-regions-seqs::regions::{box_label};
+use @vesper/check-core-typing::relations::{unresolved};
 use @vesper/check-data::types::{
     Types, Vars, default_type, substitute, vars_new, TyKind, TyMode, TyPass, RESULT_NAME,
     RESULT_ARITY, RESULT_ERROR_ARG, RESULT_OK_CTOR, RESULT_ERROR_CTOR
@@ -1555,6 +1556,20 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
 }
 
 fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
+    try_constructor(inout l, ex, constructor, field);
+    if field == NONE32 {
+        return;
+    }
+    let kind: u8 = if bind == NONE32 { Pat::Wild } else { Pat::Bind };
+    put(inout l, widen_u64(kind), Tag::Raw);
+    put(inout l, ex.s0, Tag::Raw);
+    put(inout l, ex.s1, Tag::Raw);
+    if bind != NONE32 {
+        put(inout l, w(bind), Tag::Name);
+    }
+}
+
+fn try_constructor(inout l: L, ex: Ex, constructor: u32, field: u32) {
     put(inout l, widen_u64(Pat::Constructor), Tag::Raw);
     put(inout l, ex.s0, Tag::Raw);
     put(inout l, ex.s1, Tag::Raw);
@@ -1567,13 +1582,6 @@ fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
     }
     put(inout l, 1, Tag::Raw);
     put(inout l, w(field), Tag::Name);
-    let kind: u8 = if bind == NONE32 { Pat::Wild } else { Pat::Bind };
-    put(inout l, widen_u64(kind), Tag::Raw);
-    put(inout l, ex.s0, Tag::Raw);
-    put(inout l, ex.s1, Tag::Raw);
-    if bind != NONE32 {
-        put(inout l, w(bind), Tag::Name);
-    }
 }
 
 fn wild_pattern(inout l: L, ex: Ex) {
@@ -2638,14 +2646,25 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     branch(inout l, l.cur_block, condition, body_block, exit);
     l.cur_block = body_block;
     let at = read_slot(inout l, index, pos, index_ty);
-    let bounds = bounds_new();
+    let mut bounds = bounds_new();
+    for i in 0..l.fn_generic_count {
+        let generic = l.ast.generic(add(l.fn_generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
     let copy_sequence = source != ForSource::Array
         && mode_of(inout l.ctx.types, in l.ctx.names, in l.ctx.world, elem_ty, in bounds)
             == TyMode::Copy;
-    if copy_sequence {
+    let pat = l.ast.pt(ex.a);
+    let lend = in_place
+        && !copy_sequence
+        && (pat.kind == Pat::Bind || pat.kind == Pat::Wild)
+        && !unresolved(in l.ctx.types, elem_ty);
+    if copy_sequence || lend {
         let mark = l.alias_trail.len();
         begin_for_body(inout l, exit);
-        copy_for_element(inout l, ex, iter, seq_slot, iter_ty, elem_ty, at, index_ty);
+        checked_for_element(inout l, ex, iter, seq_slot, iter_ty, elem_ty, at, index_ty, lend);
         finish_for_body(inout l, mark);
         let latch = new_block(inout l);
         jump(inout l, l.cur_block, latch, NONE32);
@@ -2688,7 +2707,7 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
 
 // The checked element loop reads Option[T] with try_get. Bind the original
 // pattern only in the Some arm. The wildcard arm rejoins the loop latch.
-fn copy_for_element(
+fn checked_for_element(
     inout l: L,
     ex: Ex,
     iter: Ex,
@@ -2696,7 +2715,8 @@ fn copy_for_element(
     iter_ty: u32,
     elem_ty: u32,
     at: u32,
-    index_ty: u32
+    index_ty: u32,
+    lend: bool
 ) {
     let pos = iter.s0;
     let unit_ty = l.ctx.types.unit;
@@ -2726,14 +2746,28 @@ fn copy_for_element(
     let match_at = l.operands.len();
     put(inout l, w(item), Tag::Value);
     put(inout l, OPTION_MATCH_ARMS, Tag::Raw);
-    try_pattern(inout l, ex, some, field, payload_name);
+    if lend {
+        try_constructor(inout l, ex, some, field);
+        pattern(inout l, ex.a, elem_ty, false);
+    } else {
+        try_pattern(inout l, ex, some, field, payload_name);
+    }
     put(inout l, some_arm, Tag::Block);
     wild_pattern(inout l, ex);
     put(inout l, none_arm, Tag::Block);
     set_term(inout l, l.cur_block, Term::Match, match_at);
     l.cur_block = some_arm;
-    let payload = bind_try_payload(inout l, ex, item, some, field, elem_ty);
-    bind_for_element(inout l, ex, payload, elem_ty);
+    if lend {
+        // Bind the name directly to the element's storage inside Some.
+        let bind_at = l.operands.len();
+        put(inout l, w(item), Tag::Value);
+        try_constructor(inout l, ex, some, field);
+        pattern(inout l, ex.a, elem_ty, true);
+        let _bound = emit_at(inout l, Op::Bind, bind_at, pos, pos, unit_ty);
+    } else {
+        let payload = bind_try_payload(inout l, ex, item, some, field, elem_ty);
+        bind_for_element(inout l, ex, payload, elem_ty);
+    }
     let body = expr(inout l, ex.c);
     let some_result = emit_at(inout l, Op::Unit, l.operands.len(), pos, pos, unit_ty);
     jump(inout l, l.cur_block, join, some_result);
