@@ -4,9 +4,7 @@ import Init.Data.List.Range
 
 /-! The dense value and index edits of FlatTable, using mathematical indices.
 Keys here are equivalence classes of the lawful key equality. A position
-denotes the result of probing, with the missing sentinel represented by none.
-The separate refinement obligation is to show that the open-addressed index
-implements these position changes, including through rebuild. -/
+denotes the result of probing, with the missing sentinel represented by none. -/
 noncomputable section
 
 namespace Vesper.FlatTableDenseEdits
@@ -99,17 +97,17 @@ inductive Slot (K : Type) where
   | tombstone
   | occupied (key : K) (entry : Nat)
 
-def probe (q : K) : List (Slot K) → Option Nat
+noncomputable def probe (q : K) : List (Slot K) → Option Nat
   | [] | .empty :: _ => none
   | .tombstone :: rest => probe q rest
   | .occupied k i :: rest => if k = q then some i else probe q rest
 
-def hasFree : List (Slot K) → Bool
+noncomputable def hasFree : List (Slot K) → Bool
   | [] => false
   | .empty :: _ | .tombstone :: _ => true
   | .occupied _ _ :: rest => hasFree rest
 
-def placeFirst (k : K) (i : Nat) : List (Slot K) → List (Slot K)
+noncomputable def placeFirst (k : K) (i : Nat) : List (Slot K) → List (Slot K)
   | [] => []
   | .empty :: rest | .tombstone :: rest => .occupied k i :: rest
   | .occupied a j :: rest => .occupied a j :: placeFirst k i rest
@@ -156,7 +154,7 @@ abbrev Paths (K : Type) := K → List Nat
 
 def scan (s : Slots K) (path : Paths K) (q : K) := probe q ((path q).map s)
 
-def firstFree (s : Slots K) : List Nat → Option Nat
+noncomputable def firstFree (s : Slots K) : List Nat → Option Nat
   | [] => none
   | a :: rest => match s a with
     | .empty | .tombstone => some a
@@ -379,12 +377,12 @@ private theorem spare_address (written : List Nat) (capacity : Nat) (room : writ
   simp at bound
   omega
 
-def rebuildSlots (path : Paths K) (s : Slots K) : List (K × Nat) → Option (Slots K)
+noncomputable def rebuildSlots (path : Paths K) (s : Slots K) : List (K × Nat) → Option (Slots K)
   | [] => some s
   | (k, i) :: rest => (firstFree s (path k)).bind fun p =>
     rebuildSlots path (store s p (.occupied k i)) rest
 
-def indexAfter (base : K → Option Nat) : List (K × Nat) → K → Option Nat
+noncomputable def indexAfter (base : K → Option Nat) : List (K × Nat) → K → Option Nat
   | [], q => base q
   | (k, i) :: rest, q => if q = k then some i else indexAfter base rest q
 
