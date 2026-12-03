@@ -1,9 +1,10 @@
 //! Replay the physical search and insertion descent on lowered package IR.
-//! Branch observations range over occupied words and every comparison;
-//! the loop header represents an arbitrary legal cursor.
+//! The extracted row probes and leaf edits have independent Lean contracts.
+//! Here the loop header represents an arbitrary cursor and the returned
+//! bound is an arbitrary probe payload.
 use std::collections::{BTreeMap, BTreeSet};
 use vesper::{
-    ast::{Literal, Pass, Pattern, PatternKind},
+    ast::{Expr, ExprKind, Literal, Pass, Pattern, PatternKind},
     ir::{FunctionIr, Op, Terminator, ValueId},
     seq::SeqOp,
 };
@@ -56,15 +57,15 @@ const CURSOR: V = N("i");
 const HEIGHT: V = N("h");
 const END: V = N("n");
 const FOUND: V = N("found");
+const BOUND: V = N("bound");
+const LESS: V = N("less");
 const NONE_ID: V = N("none_id");
 
 #[derive(Clone, Copy)]
 enum Case {
     Scan {
         child: bool,
-        end: bool,
-        present: bool,
-        ordering: &'static str,
+        selected: bool,
     },
     Walk {
         insert: bool,
@@ -76,11 +77,42 @@ enum Case {
         present: bool,
         ordering: &'static str,
     },
-    LeafShift {
-        end: bool,
+    LeafRow {
+        shift: bool,
     },
     LeafCount,
     Kid,
+}
+
+fn comparator(expr: &Expr) -> V {
+    let ExprKind::Closure { params, body, .. } = &expr.kind else {
+        panic!("expected an ordering closure");
+    };
+    let [first, second] = params.as_slice() else {
+        panic!("expected two borrowed keys");
+    };
+    assert!(params.iter().all(|p| p.pass == Pass::In));
+    let ExprKind::Binary(operator, lhs, rhs) = &body.kind else {
+        panic!("expected cmp == Less");
+    };
+    assert_eq!(operator.as_str(), "==");
+    assert_eq!(rhs.kind, ExprKind::Name("Less".into()));
+    let ExprKind::Call {
+        callee,
+        types,
+        args,
+    } = &lhs.kind
+    else {
+        panic!("missing key comparison");
+    };
+    assert_eq!(callee.kind, ExprKind::Name(CMP.into()));
+    assert!(types.is_empty());
+    assert_eq!(args.len(), params.len());
+    for (arg, param) in args.iter().zip([first, second]) {
+        assert_eq!(arg.pass, Pass::In);
+        assert_eq!(arg.expr.kind, ExprKind::Name(param.name.clone()));
+    }
+    LESS
 }
 
 fn constructor(p: &Pattern) -> Option<&str> {
@@ -146,27 +178,12 @@ impl<'a> Replay<'a> {
                 self.locals.insert(node, NODE);
                 self.locals.insert(height, HEIGHT);
             }
-            Case::LeafShift { .. } => {
-                let i = self.local("_i");
-                let n = self.local("_n");
-                let base = self.local("_base");
-                let occupied = read_at("lcount", LEAF, W(0));
-                assert_eq!(self.locals[i], occupied);
-                assert_eq!(self.locals[n], occupied);
-                assert_eq!(self.locals[base], mul(LEAF, KEYS_PER_ROW));
-                self.locals.insert(i, CURSOR);
-                self.locals.insert(n, END);
-            }
             _ => panic!("unexpected BTree loop"),
         }
     }
 
     fn branch(&self, demand: &V) -> bool {
         match self.case {
-            Case::Scan { end, .. } => {
-                assert_eq!(*demand, op(">=", [CURSOR, END]));
-                end
-            }
             Case::Walk { end, .. } if *demand == op("==", [HEIGHT, W(0)]) => end,
             Case::Walk { insert: true, .. } if *demand == op("==", [N("root"), NONE_ID]) => false,
             Case::Position { empty, .. } if *demand == op("==", [N("root"), NONE_ID]) => empty,
@@ -183,15 +200,37 @@ impl<'a> Replay<'a> {
                 );
                 end
             }
-            Case::LeafShift { end } => {
-                assert_eq!(*demand, op("<=", [CURSOR, SLOT]));
-                end
+            Case::LeafRow { shift } => {
+                assert_eq!(*demand, op("<", [SLOT, read_at("lcount", LEAF, W(0))]));
+                shift
             }
             _ => panic!("unexpected BTree guard {demand:?}"),
         }
     }
 
     fn call(&mut self, callee: &str, inputs: Vec<V>) -> V {
+        if let Case::Scan { child, .. } = self.case {
+            let probe = if child { "child_1probe" } else { "leaf_1probe" };
+            if callee == format!("{MODULE}{probe}") {
+                assert_eq!(
+                    inputs,
+                    [
+                        N(if child { "ikeys" } else { "lkeys" }),
+                        mul(ROW, KEYS_PER_ROW),
+                        END,
+                        CURSOR,
+                        KEY,
+                        LESS
+                    ]
+                );
+                self.events.push(op("probe", inputs));
+                return op("probe_result", []);
+            }
+        }
+        if callee == format!("{EDIT}insert_1leaf_1entries") {
+            self.events.push(op("insert_entries", inputs));
+            return Unit;
+        }
         let pref = callee.strip_prefix(METHODS);
         let method = pref.and_then(|name| name.strip_suffix(self.method_suffix));
         match method {
@@ -225,10 +264,6 @@ impl<'a> Replay<'a> {
                         assert!(inputs.is_empty());
                         NONE_ID
                     }
-                    "write_1leaf_1entry" => {
-                        self.events.push(op("write_entry", inputs));
-                        Unit
-                    }
                     _ => panic!("unexpected BTree callee {callee}"),
                 }
             }
@@ -240,29 +275,13 @@ impl<'a> Replay<'a> {
             panic!("unexpected BTree match");
         };
         match (*label, self.case) {
-            ("get", Case::Scan { child, present, .. }) => {
-                assert_eq!(
-                    *inputs,
-                    [
-                        N(if child { "ikeys" } else { "lkeys" }),
-                        addr(ROW, KEYS_PER_ROW, CURSOR)
-                    ]
-                );
-                self.events.push(value.clone());
-                if present {
+            ("probe_result", Case::Scan { selected, .. }) => {
+                assert!(inputs.is_empty());
+                if selected {
                     "Option::Some"
                 } else {
                     "Option::None"
                 }
-            }
-            (
-                "cmp",
-                Case::Scan {
-                    child, ordering, ..
-                },
-            ) => {
-                assert_eq!(*inputs, if child { [KEY, FOUND] } else { [FOUND, KEY] });
-                ordering
             }
             ("get", Case::Position { present, .. }) => {
                 assert_eq!(
@@ -290,12 +309,8 @@ impl<'a> Replay<'a> {
     fn back_edge(&self) {
         match self.case {
             Case::Scan {
-                present: true,
-                end: false,
-                child,
-                ordering,
+                selected: false, ..
             } => {
-                assert_eq!(ordering == "Less", !child);
                 assert_eq!(self.locals[self.local("_i")], inc(CURSOR));
                 assert_eq!(self.events.len(), 1);
             }
@@ -318,41 +333,15 @@ impl<'a> Replay<'a> {
                     }
                 );
             }
-            Case::LeafShift { end: false } => {
-                assert_eq!(self.locals[self.local("_i")], dec(CURSOR));
-                let from = addr(LEAF, KEYS_PER_ROW, dec(CURSOR));
-                let to = addr(LEAF, KEYS_PER_ROW, CURSOR);
-                assert_eq!(
-                    self.events,
-                    [
-                        op(
-                            "set",
-                            [N("lkeys"), to.clone(), read_at("lkeys", from.clone(), KEY)]
-                        ),
-                        op("set", [N("lvids"), to, read_at("lvids", from, N("value"))]),
-                    ]
-                );
-            }
             _ => panic!("unexpected BTree back edge"),
         }
     }
 
     fn expected_return(&self) -> V {
         match self.case {
-            Case::Scan { end: true, .. } => {
-                assert!(self.events.is_empty());
-                END
-            }
-            Case::Scan { present: false, .. } => {
+            Case::Scan { selected: true, .. } => {
                 assert_eq!(self.events.len(), 1);
-                END
-            }
-            Case::Scan {
-                child, ordering, ..
-            } => {
-                assert_eq!(ordering == "Less", child);
-                assert_eq!(self.events.len(), 1);
-                CURSOR
+                BOUND
             }
             Case::Walk {
                 insert: false,
@@ -387,21 +376,28 @@ impl<'a> Replay<'a> {
                     NONE_ID
                 }
             }
-            Case::LeafShift { end: true } => {
+            Case::LeafRow { shift } => {
+                let n = read_at("lcount", LEAF, W(0));
+                let distance = if shift {
+                    op("wrapping_sub", [n.clone(), SLOT])
+                } else {
+                    W(0)
+                };
                 assert_eq!(
                     self.events,
                     [
                         op(
-                            "write_entry",
+                            "insert_entries",
                             [
                                 N("lkeys"),
                                 N("lvids"),
                                 addr(LEAF, KEYS_PER_ROW, SLOT),
+                                distance,
                                 KEY,
                                 N("value")
                             ]
                         ),
-                        op("set", [N("lcount"), LEAF, inc(END)]),
+                        op("set", [N("lcount"), LEAF, inc(n)]),
                     ]
                 );
                 Unit
@@ -420,17 +416,26 @@ fn replay(f: &FunctionIr, method_suffix: &str, case: Case) {
         Case::Scan { .. } => &[TREE, ROW, KEY],
         Case::Kid => &[TREE, ROW, SLOT],
         Case::LeafCount => &[TREE, ROW],
-        Case::LeafShift { .. } => &[TREE, LEAF, SLOT, KEY, N("value")],
+        Case::LeafRow { .. } => &[
+            N("lkeys"),
+            N("lvids"),
+            N("lcount"),
+            LEAF,
+            SLOT,
+            KEY,
+            N("value"),
+        ],
     };
     assert_eq!(f.params.len(), args.len());
-    let may_write = matches!(
-        case,
-        Case::Walk { insert: true, .. } | Case::LeafShift { .. }
-    );
+    let may_write = matches!(case, Case::Walk { insert: true, .. } | Case::LeafRow { .. });
     assert_eq!(
         f.params[0].pass,
         if may_write { Pass::Inout } else { Pass::In }
     );
+    if matches!(case, Case::LeafRow { .. }) {
+        assert!(f.params[..3].iter().all(|p| p.pass == Pass::Inout));
+        assert!(f.params[3..].iter().all(|p| p.pass == Pass::In));
+    }
     assert!(f.external_captures.is_empty());
     let mut m = Replay {
         f,
@@ -459,6 +464,10 @@ fn replay(f: &FunctionIr, method_suffix: &str, case: Case) {
             assert!(!ins.fallible);
             let v = match &ins.op {
                 Op::Unit => Unit,
+                Op::Closure { expr, moves, .. } if matches!(case, Case::Scan { .. }) => {
+                    assert!(moves.is_empty());
+                    comparator(expr)
+                }
                 Op::Loop => {
                     m.begin_loop(pc);
                     Unit
@@ -503,7 +512,14 @@ fn replay(f: &FunctionIr, method_suffix: &str, case: Case) {
                             let PatternKind::Bind(slot) = &p.kind else {
                                 panic!("missing record binder");
                             };
-                            assert!(m.locals.insert(slot, FOUND).is_none());
+                            let payload = if matches!(case, Case::Scan { .. }) {
+                                assert_eq!(v, op("probe_result", []));
+                                BOUND
+                            } else {
+                                assert!(matches!(v, V::Tagged("get", _)));
+                                FOUND
+                            };
+                            assert!(m.locals.insert(slot, payload).is_none());
                         }
                         PatternKind::Constructor { fields, .. } if fields.is_empty() => {}
                         PatternKind::Wild => {}
@@ -525,7 +541,7 @@ fn replay(f: &FunctionIr, method_suffix: &str, case: Case) {
                         "wrapping_mul" => "wrapping_mul",
                         "==" => "==",
                         ">=" => ">=",
-                        "<=" => "<=",
+                        "<" => "<",
                         _ => panic!("unexpected BTree arithmetic {tag}"),
                     },
                     [m.values[a].clone(), m.values[b].clone()],
@@ -539,12 +555,15 @@ fn replay(f: &FunctionIr, method_suffix: &str, case: Case) {
                         panic!("unknown arena receiver");
                     };
                     let place = args[0].place.as_ref().expect("arena must be a place");
-                    assert_eq!(
-                        (place.root.as_str(), place.path.as_slice()),
-                        (f.params[0].name.as_str(), &[field.to_string()][..])
-                    );
-                    let read = matches!(primitive, SeqOp::AsSlice | SeqOp::TryGet);
-                    assert_eq!(args[0].pass, if read { Pass::In } else { Pass::Inout });
+                    if matches!(case, Case::LeafRow { .. }) {
+                        assert!(place.path.is_empty());
+                        assert_eq!(m.locals[place.root.as_str()], N(field));
+                    } else {
+                        assert_eq!(
+                            (place.root.as_str(), place.path.as_slice()),
+                            (f.params[0].name.as_str(), &[field.to_string()][..])
+                        );
+                    }
                     match primitive {
                         SeqOp::AsSlice => op("slice", inputs),
                         SeqOp::TryGet => op("get", inputs),
@@ -591,15 +610,12 @@ fn replay(f: &FunctionIr, method_suffix: &str, case: Case) {
                         }
                         return;
                     }
-                    if callee.ends_with("__write_1leaf_1entry") {
+                    if callee == &format!("{EDIT}insert_1leaf_1entries") {
                         assert_eq!([args[0].pass, args[1].pass], [Pass::Inout, Pass::Inout]);
                         for (arg, field) in args[..2].iter().zip(["lkeys", "lvids"]) {
-                            let place = arg
-                                .place
-                                .as_ref()
-                                .expect("entry write must address an arena");
-                            assert_eq!(place.root, f.params[0].name);
-                            assert_eq!(place.path, [field]);
+                            let place = arg.place.as_ref().expect("expected borrowed leaf arena");
+                            assert!(place.path.is_empty());
+                            assert_eq!(m.locals[place.root.as_str()], N(field));
                         }
                         assert!(args[2..].iter().all(|a| a.pass == Pass::In));
                     } else {
@@ -668,25 +684,26 @@ fn production_btree_descent_and_leaf_edits_match_the_model() {
             .unwrap();
         let get = |name| &ir.functions[&format!("{METHODS}{name}{suffix}")];
         let mut reversed = get("leaf_pos").clone();
-        let mut cmp = reversed
+        let closure = reversed
             .blocks
             .iter_mut()
-            .flat_map(|b| &mut b.instructions)
-            .filter_map(|instruction| match &mut instruction.op {
-                Op::Call { callee, args, .. } if callee == CMP => Some(args),
+            .flat_map(|block| &mut block.instructions)
+            .find_map(|ins| match &mut ins.op {
+                Op::Closure { expr, .. } => Some(expr),
                 _ => None,
-            });
-        cmp.next().expect("missing leaf comparison").swap(0, 1);
-        assert!(cmp.next().is_none());
+            })
+            .expect("missing search comparator");
+        let ExprKind::Closure { params, .. } = &mut closure.kind else {
+            panic!("expected closure");
+        };
+        params.swap(0, 1);
         assert!(
             std::panic::catch_unwind(|| replay(
                 &reversed,
                 suffix,
                 Case::Scan {
                     child: false,
-                    end: false,
-                    present: true,
-                    ordering: "Less",
+                    selected: true
                 }
             ))
             .is_err()
@@ -694,42 +711,17 @@ fn production_btree_descent_and_leaf_edits_match_the_model() {
         for end in [false, true] {
             replay(insert, suffix, Case::Walk { insert: true, end });
             replay(get("find_leaf"), suffix, Case::Walk { insert: false, end });
-            replay(get("leaf_insert_at"), suffix, Case::LeafShift { end });
+            replay(
+                &ir.functions[&format!("{EDIT}insert_1leaf_1row")],
+                suffix,
+                Case::LeafRow { shift: end },
+            );
         }
         replay(get("kid"), suffix, Case::Kid);
         replay(get("leaf_count"), suffix, Case::LeafCount);
         for (child, name) in [(true, "child_slot"), (false, "leaf_pos")] {
-            replay(
-                get(name),
-                suffix,
-                Case::Scan {
-                    child,
-                    end: true,
-                    present: false,
-                    ordering: "Equal",
-                },
-            );
-            replay(
-                get(name),
-                suffix,
-                Case::Scan {
-                    child,
-                    end: false,
-                    present: false,
-                    ordering: "Equal",
-                },
-            );
-            for ordering in ["Less", "Equal", "Greater"] {
-                replay(
-                    get(name),
-                    suffix,
-                    Case::Scan {
-                        child,
-                        end: false,
-                        present: true,
-                        ordering,
-                    },
-                );
+            for selected in [false, true] {
+                replay(get(name), suffix, Case::Scan { child, selected });
             }
         }
         for (empty, end, present) in [

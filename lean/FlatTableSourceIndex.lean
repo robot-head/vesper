@@ -3,7 +3,8 @@ import FlatTableSlotOf
 
 namespace Vesper.FlatTableSourceIndex
 
-open Vesper.FlatTableDenseEdits Vesper.FlatTableIndex Vesper.FlatTableSlotOf
+open Vesper.FlatTableDenseEdits hiding tombstoneWord decodeSlot
+open Vesper.FlatTableIndex Vesper.FlatTableSlotOf
 
 variable {Key : Type} {eq : Key → Key → Bool} {hash : Key → UInt64}
 

@@ -203,6 +203,7 @@ mod propagation {
     const CHILDREN: usize = CAPACITY + 1;
     const PIVOT: usize = CAPACITY / 2;
     const METHODS: &str = "vesper_2std__collections__btree__CacheBTree::";
+    const EDIT_HELPERS: &str = "vesper_2std__collections__btree_1edit__";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum Base {
@@ -365,7 +366,7 @@ mod propagation {
         ir: &Program,
         mem: &mut Memory,
         f: &FunctionIr,
-        args: &[V],
+        call_inputs: &[V],
         outer: bool,
         leaf_entry: Option<(usize, String)>,
     ) -> Outcome {
@@ -373,7 +374,7 @@ mod propagation {
             .params
             .iter()
             .map(|p| p.name.clone())
-            .zip(args.iter().cloned())
+            .zip(call_inputs.iter().cloned())
             .collect();
         let mut values = BTreeMap::<ValueId, V>::new();
         let mut block = 0;
@@ -581,21 +582,47 @@ mod propagation {
                                 );
                                 V::Unit
                             }
-                            (
-                                "vesper_2std__collections__btree_1edit__push_1value"
-                                | "vesper_2std__collections__btree_1edit__write_1leaf_1entry"
-                                | "vesper_2std__collections__btree_1edit__link_1leaf_1after",
-                                _,
-                            ) => {
+                            (target, _) if target.starts_with(EDIT_HELPERS) => {
+                                // Replay the production helper body, following the
+                                // same arena through nested and recursive calls.
+                                if target == f.name {
+                                    let remaining = |inputs: &[V]| {
+                                        let word = |name: &str| {
+                                            let at = f
+                                                .params
+                                                .iter()
+                                                .position(|p| p.name == name)
+                                                .unwrap();
+                                            let Index(Base::Zero, 0, n) = inputs[at].index() else {
+                                                panic!("row copy needs a bounded count")
+                                            };
+                                            n
+                                        };
+                                        let count = word("count");
+                                        assert!(count <= CHILDREN as u64);
+                                        if target.strip_prefix(EDIT_HELPERS)
+                                            == Some("append_1parent_1row")
+                                        {
+                                            count.checked_sub(word("i")).unwrap()
+                                        } else {
+                                            count
+                                        }
+                                    };
+                                    assert!(remaining(&argv) < remaining(call_inputs));
+                                }
                                 for (arg, value) in args
                                     .iter()
                                     .zip(&argv)
                                     .filter(|(a, _)| a.pass == Pass::Inout)
                                 {
                                     let place = arg.place.as_ref().unwrap();
-                                    assert_eq!(place.root, "self");
-                                    assert_eq!(place.path.len(), 1);
-                                    assert_eq!(value, &V::Field(place.path[0].clone()));
+                                    let receiver = match place.path.as_slice() {
+                                        [field] if place.root == "self" => V::Field(field.clone()),
+                                        [] => locals[&place.root].clone(),
+                                        _ => panic!("unexpected arena projection"),
+                                    };
+                                    assert!(matches!(receiver, V::Field(_)));
+                                    assert_eq!(value, &receiver);
                                 }
                                 let Outcome::Return(value) =
                                     run(ir, mem, &ir.functions[callee], &argv, false)
@@ -849,8 +876,16 @@ mod propagation {
                 .filter(|f| f.name.starts_with(&format!("{METHODS}{name}$mono$")))
             {
                 check_allocation(&ir, f, leaf);
-                let mut short = f.clone();
+                let mut short = ir.clone();
+                let allocator = if leaf {
+                    "vesper_2std__collections__btree_1edit__allocate_1leaf"
+                } else {
+                    "vesper_2std__collections__btree_1edit__allocate_1internal"
+                };
                 let bound = short
+                    .functions
+                    .get_mut(allocator)
+                    .unwrap()
                     .blocks
                     .iter_mut()
                     .flat_map(|b| &mut b.instructions)
@@ -860,9 +895,9 @@ mod propagation {
                         }
                         _ => None,
                     })
-                    .expect("allocator loop must bound the padded row");
+                    .expect("allocator must supply the padded key row width");
                 *bound -= 1;
-                assert!(std::panic::catch_unwind(|| check_allocation(&ir, &short, leaf)).is_err());
+                assert!(std::panic::catch_unwind(|| check_allocation(&short, f, leaf)).is_err());
                 checked = true;
             }
             assert!(checked, "missing production {name}");
@@ -999,8 +1034,40 @@ mod propagation {
             .filter(|f| f.name.starts_with(INSERT))
             .collect();
         assert!(!functions.is_empty());
+        // Leave the copied keys in the right row but write their value IDs
+        // back to the source. The split must detect the broken pairing.
+        let mut mismatched = ir.clone();
+        let copy = mismatched
+            .functions
+            .get_mut(&format!("{EDIT_HELPERS}copy_1leaf_1entries"))
+            .unwrap();
+        let mut transfers = copy
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.instructions)
+            .filter_map(|inst| match &mut inst.op {
+                Op::Call { callee, args, .. }
+                    if callee == &format!("{EDIT_HELPERS}copy_1leaf_1range")
+                        && args[0]
+                            .place
+                            .as_ref()
+                            .is_some_and(|place| place.root == "ids") =>
+                {
+                    Some(args)
+                }
+                _ => None,
+            });
+        let [_, source, destination, _, _] = transfers.next().unwrap().as_mut_slice() else {
+            panic!("unexpected leaf range copy signature")
+        };
+        *destination = source.clone();
+        assert!(transfers.next().is_none());
         for f in functions {
             insert_first_leaf(&ir, f);
+            assert!(
+                std::panic::catch_unwind(|| insert_leaf(&mismatched, f, CAPACITY, PIVOT, true))
+                    .is_err()
+            );
             for n in 0..=CAPACITY {
                 for pos in 0..=n {
                     for next in [false, true] {
