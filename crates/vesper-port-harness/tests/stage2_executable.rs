@@ -42,6 +42,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("sink_string", true),
     ("unit", false),
     ("unit_patterns", true),
+    ("never_result", true),
     ("unreached", true),
     ("entry_inline", true),
     ("entry_table", true),
