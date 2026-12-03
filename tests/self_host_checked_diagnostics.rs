@@ -761,6 +761,18 @@ fn frozen_binding_guard_respects_resolved_mutable_places() {
 }
 
 #[test]
+fn frozen_binding_guard_respects_resolved_integer_conversions() {
+    let source = "fn read() -> u32 { let byte: u8 = 5; widen_u32(byte) }";
+    assert!(rust(source).unwrap().is_empty());
+    assert_eq!(vesper_fields(source), Err("post-checks".into()));
+
+    let shadowed = "fn widen_u32(inout byte: u8) -> u32 { byte = 5; 32 }
+        fn read() -> u32 { let byte: u8 = 5; widen_u32(inout byte) }";
+    assert!(rust(shadowed).unwrap().iter().any(|d| d.code == "E0313"));
+    assert_eq!(vesper_fields(shadowed), Err("frozen-binding".into()));
+}
+
+#[test]
 fn ownership_recognizes_terminal_returns_of_affine_values() {
     let source = "struct Args { values: ChunkSeq[u8] }
         fn discard(sink value: Args) {}
