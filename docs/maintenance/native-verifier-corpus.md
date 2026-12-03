@@ -67,3 +67,17 @@ The refinement runner audits named Lean theorems after compilation and records t
 | `parse_build` | The sparse storage recurrence gives read-after-write and preserves every other address. The lexer budget proof establishes a nonempty stream ending in an EOF token, and typed-source replay checks that the grammar preserves the token count, kinds and spans. |
 
 The native gate verifies 11 of 18 contracts and the stable-sort write helper. All 18 parse and format. The linked sort and checker results rely on the audited Lean models and the typed-source checks. The native verifier still lacks admission for those combined proofs. FlatTable still needs the bridge from its concrete index invariant to the probe model. BTree still needs descent and split propagation at arbitrary height. The parser still needs the EOF byte offset and nontrivia ownership proofs across the complete parse.
+
+## Concrete collection and parser proofs
+
+The third refinement report records the production byte spans, audited theorems and typed-source checks for each obligation. The package contracts and the native verifier results are identical to corpus v6. Replay this evidence with `aspect ci inventory-native-contracts -- --refinements` using the repository Rust toolchain and Lean 4.35.0. [Refinement report](native-verifier-refinements-v3.json) · [Native outcomes](native-verifier-corpus-v6.json)
+
+| Obligation | What the replay checks |
+| --- | --- |
+| FlatTable index preservation | The two loops in `index_valid` establish a bijection between occupied slots and dense entries. The proofs follow the actual slot encoding, cached hashes and masked probe order through replacement, tombstone reuse, rebuild and swap-removal. Removal preserves the binding of every inequivalent query key. |
+| BTree descent | Under the tree's ordering and child-range invariants, physical descent finds exactly the reachable comparator-equivalent binding. The recorded path leads to the selected leaf. The paired key and value-ID shifts implement ordered insertion at its lower bound. |
+| BTree split propagation | The leaf split promotes the first key of the right leaf. The typed replay checks the contents of both rows, the leaf-chain writes, and every legal parent row occupancy and insertion position. Lean proves the ordered traversal splice, correct separator routing and equal leaf depth after propagation through any number of parents. The height grows by at most one. |
+| Parser EOF offset | The scanner certificate discharges 306 conditions from 33 checked scanner and recovery functions, including trivia and escape paths. The stream induction places the final EOF token at the immutable input's byte length on normal completion. Grammar operations preserve the token spans. |
+| Parser token ownership | A successful `parse_build` assigns every nontrivia token before EOF an owner greater than 1. The grammar check tracks balanced opens and closes and cursor advancement. For the malformed input `;`, recovery closes an empty item and consumes the unexpected token under owner 1. The diagnostic makes the return negative. |
+
+The collection IR checks run on the typed instantiations in the package fixtures. The Lean theorems quantify over keys satisfying the stated equality, hashing or ordering laws. These results cover the listed obligations. Whole-function native admission and the full BTree arena validity postcondition remain separate proof obligations.

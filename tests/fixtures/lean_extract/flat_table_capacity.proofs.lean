@@ -15,4 +15,16 @@ theorem rebuild_leaves_room (capacity size tombs : UInt64)
       UInt64.toNat_add, UInt64.toNat_mul, UInt64.toNat_ofNat, sub, Nat.reducePow,
       Nat.reduceMod] at * <;> simp (disch := omega) only [Nat.mod_eq_of_lt] at * <;> omega
 
+theorem rebuild_power_of_two (capacity size tombs : UInt64)
+    (bound : capacity ≤ 1152921504606846976) (power : capacity.toNat.isPowerOfTwo)
+    (rebuilding : rebuild_capacity capacity size tombs ≠ 0) :
+    (rebuild_capacity capacity size tombs).toNat.isPowerOfTwo := by
+  simp [rebuild_capacity, Id.run, pure] at rebuilding ⊢
+  split <;> (try split) <;> simp_all
+  have boundNat := UInt64.le_iff_toNat_le.mp bound
+  change capacity.toNat ≤ 1152921504606846976 at boundNat
+  rw [Nat.mod_eq_of_lt (show capacity.toNat * 2 < 2 ^ 64 by omega)]
+  apply Nat.isPowerOfTwo_mul_two_of_isPowerOfTwo
+  exact power
+
 end Vesper

@@ -39,7 +39,7 @@ theorem ordered_insert {lt : α → α → Prop} (pre post : List α) (entry : �
 
 -- leaf_pos scans while the candidate compares Less. In the fresh-binding
 -- branch every existing key compares strictly on one side of the new key.
-def leafPos (lt : α → α → Prop) [DecidableRel lt] (key : α) : List α → Nat
+noncomputable def leafPos (lt : α → α → Prop) [DecidableRel lt] (key : α) : List α → Nat
   | [] => 0
   | a :: rest => if lt a key then leafPos lt key rest + 1 else 0
 
