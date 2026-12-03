@@ -15,7 +15,10 @@ mod support;
 mod vwasm;
 
 use std::path::Path;
-use support::programs::{absolute_preopen, answer, build, guest_name, manifest, shared_stage_a};
+use support::packages::write_probe;
+use support::programs::{
+    absolute_preopen, answer, build, build_dir, guest_name, manifest, shared_stage_a,
+};
 use support::{
     COMPONENT_HEADER, Ctx, ENTRY_INTERFACE, fresh, remove_stage2_sidecars, repo, run,
     run_stage2_wasmtime_cli, wasmtime_cli_bin, with_large_stack,
@@ -1672,12 +1675,15 @@ pub fn main() -> u64 {
         let borrowed = "gen fn words(in wire: ChunkSeq[u64]) -> u64 { yield wire.len(); }
             pub fn main() -> u64 { 0 }";
         let stem = "generator-borrowed-sequence";
-        let error = build(stem, &manifest(stem, &[], &[]), borrowed)
-            .expect_err("reject a borrowed sequence capture");
-        assert!(
-            error.contains("must be consumed by a `for` loop in its module"),
-            "{error}"
-        );
+        // Nothing consumes it, so push style drops it: no frame is needed.
+        build(stem, &manifest(stem, &[], &[]), borrowed)
+            .expect("drop a borrowed generator that nothing consumes");
+        let consumed = "gen fn words(in wire: ChunkSeq[u64]) -> u64 { yield wire.len(); }
+            pub fn main() -> u64 { let wire = ChunkSeq::new[u64](); let mut seen = words(wire); 0 }";
+        let stem = "generator-borrowed-sequence-unconsumed";
+        let error = build(stem, &manifest(stem, &[], &[]), consumed)
+            .expect_err("a borrowed generator used outside a `for` loop has no frame");
+        assert!(!error.is_empty(), "{error}");
     });
 }
 
@@ -1927,6 +1933,44 @@ pub fn main() -> u64 {
         let component = build_std("borrowed-generator-delegation", &[], SOURCE);
         assert_eq!(
             run(&component, &Ctx::default()).expect("run the delegating push-style generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
+fn stage2_inlines_borrowed_generators_into_other_modules() {
+    // The generator lives in `src/stream.ves`; its consumer is in `lib.ves`.
+    const LIB: &str = r#"
+use self::stream::{doubled};
+
+pub fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(3);
+    values.push(4);
+    let mut total: u64 = 0;
+    for item in doubled(values) { total = wrapping_add(total, item); }
+    if total == 14 { 42 } else { 0 }
+}
+"#;
+    const STREAM: &str = r#"
+pub gen fn doubled(in values: ChunkSeq[u64]) -> u64 {
+    for at in 0..values.len() {
+        if let Option::Some(value) = values.try_get(at) {
+            yield wrapping_mul(value, 2);
+        }
+    }
+}
+"#;
+    with_large_stack(|| {
+        let stem = "borrowed-generator-modules";
+        let dir = fresh(stem);
+        write_probe(&dir.join("wrap"), &manifest(stem, &[], &[]), LIB);
+        std::fs::write(dir.join("wrap/src/stream.ves"), STREAM).unwrap();
+        let component = build_dir(&dir).unwrap_or_else(|e| panic!("stage A on {stem}: {e}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the cross-module push-style generator"),
             PROBE_OK
         );
     });

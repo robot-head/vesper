@@ -1,4 +1,5 @@
 // Lower the standalone generator subset to ordinary constructors and stream frames.
+use self::merge::{copy_function_into};
 use self::{
     Ast, ast_new, expr_at, ExprNode, StmtNode, ArgNode, ParamNode, GenericNode, FieldNode,
     VariantNode, AdtNode, FnNode, ImplNode, ItemNode, TraitRefNode, ConfNode, TypeNode, EffectsNode,
@@ -2792,6 +2793,7 @@ const GENERATOR_PUSH_LOCAL_PREFIX: Str = "$generator_push_";
 pub const PUSH_AST_MODE: u8 = 4;
 const CLONE_UNMAPPED: u64 = 18446744073709551615;
 const PUSH_INLINE_DEPTH: u64 = 8;
+const PUSH_REFUSED: u64 = 18446744073709551615;
 
 struct CloneEnv {
     // Name substitutions, innermost last: `from[i]` reads as `to[i]`.
@@ -3175,16 +3177,16 @@ fn clone_yield(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
     mk(inout l, EX_BLOCK, w(n.start), w(n.end), statements, body, none())
 }
 
-const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop in its module, with plain names as arguments, no break, continue or return in the loop body, and no return in the generator";
+pub const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop whose arguments are plain places, with no break, continue or return in the loop body and no return in the generator";
 const NO_ITEM_NODE: u32 = 4294967295;
 
-// Inline every push-style shell at its consumers and drop its function. False
-// when a consumer is outside the supported shape or a shell has no consumer.
+// Inline every push-style shell at its consumers in this module. False when a
+// consumer is outside the supported shape. The shells' functions stay until
+// `drop_push_shells`, since another module's consumer may still copy them.
 fn inline_push_shells(inout l: L, in shells: ChunkSeq[GeneratorShell]) -> bool {
     let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
     let delegate = l.ast.names.intern(in GENERATOR_DELEGATE).id();
     let borrowed = l.ast.names.intern(in GENERATOR_BORROW_DELEGATE).id();
-    let mut dropped = ChunkSeq::new[u32]();
     for s in 0..shells.len() {
         let shell = match shells.try_get(s) {
             Option::Some(shell) => shell,
@@ -3193,19 +3195,99 @@ fn inline_push_shells(inout l: L, in shells: ChunkSeq[GeneratorShell]) -> bool {
         if shell.mode != PUSH_AST_MODE {
             continue;
         }
-        if inline_push_shell(inout l, in shells, shell, yield_symbol, delegate, borrowed) == 0 {
+        if inline_push_shell(inout l, in shells, shell, yield_symbol, delegate, borrowed)
+            == PUSH_REFUSED
+        {
             return false;
         }
-        dropped.push(shell.id);
     }
-    if dropped.len() == 0 {
+    true
+}
+
+// Inline into `ast` the consumers of the push-style generators of `from`, a
+// module of the same build. Names of assembled modules are qualified, so a
+// consumer's call and the generator's function carry the same name text. The
+// generators are copied into `ast` as proxies first, so the same-module
+// inliner finds them. False when a consumer is outside the supported shape.
+pub fn inline_push_consumers(inout ast: Ast, in from: Ast) -> bool {
+    let theirs = generator_shells(in from);
+    let mut any = false;
+    for i in 0..theirs.len() {
+        if let Option::Some(shell) = theirs.try_get(i) {
+            any = any || shell.mode == PUSH_AST_MODE;
+        }
+    }
+    if !any {
         return true;
     }
+    let mut l = l_for_assembled(sink ast);
+    let mut proxies = ChunkSeq::new[GeneratorShell]();
+    // The generator's own shells stay available for delegation.
+    let own = generator_shells(in l.ast);
+    for i in 0..own.len() {
+        if let Option::Some(shell) = own.try_get(i) {
+            if shell.mode == PUSH_AST_MODE {
+                proxies.push(shell);
+            }
+        }
+    }
+    let mut copied = ChunkSeq::new[GeneratorShell]();
+    for i in 0..theirs.len() {
+        if let Option::Some(shell) = theirs.try_get(i) {
+            if shell.mode != PUSH_AST_MODE {
+                continue;
+            }
+            let id = copy_function_into(inout l.ast, in from, shell.id);
+            if let Option::Some(proxy) = generator_shell(in l.ast, id) {
+                // The copied range belongs to the other module's arena.
+                let local = GeneratorShell {
+                    id: proxy.id,
+                    mode: proxy.mode,
+                    first: 0,
+                    end: 0,
+                    body: proxy.body
+                };
+                proxies.push(local);
+                copied.push(local);
+            }
+        }
+    }
+    let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
+    let delegate = l.ast.names.intern(in GENERATOR_DELEGATE).id();
+    let borrowed = l.ast.names.intern(in GENERATOR_BORROW_DELEGATE).id();
+    let mut accepted = true;
+    for i in 0..copied.len() {
+        if let Option::Some(shell) = copied.try_get(i) {
+            if inline_push_shell(inout l, in proxies, shell, yield_symbol, delegate, borrowed)
+                == PUSH_REFUSED
+            {
+                accepted = false;
+            }
+        }
+    }
+    ast = replace(inout l.ast, sink ast_new());
+    accepted
+}
+
+// Remove the push-style generators of `ast` from its module and from the
+// arena: every consumer in the build has been inlined.
+pub fn drop_push_shells(inout ast: Ast) {
+    let shells = generator_shells(in ast);
+    let mut dropped = ChunkSeq::new[u32]();
+    for s in 0..shells.len() {
+        if let Option::Some(shell) = shells.try_get(s) {
+            if shell.mode == PUSH_AST_MODE {
+                dropped.push(shell.id);
+            }
+        }
+    }
+    if dropped.len() == 0 {
+        return;
+    }
     let mut kept = ChunkSeq::new[u32]();
-    for i in 0..l.ast.m_items.len() {
-        let item_id = u32_at(in l.ast.m_items, i);
-        let item = l.ast
-            .items
+    for i in 0..ast.m_items.len() {
+        let item_id = u32_at(in ast.m_items, i);
+        let item = ast.items
             .get_or(idx_from_raw[ItemNode](item_id), ItemNode { kind: 0, node: NO_ITEM_NODE });
         let mut remove = false;
         if item.kind == FN_ITEM {
@@ -3217,16 +3299,29 @@ fn inline_push_shells(inout l: L, in shells: ChunkSeq[GeneratorShell]) -> bool {
             kept.push(item_id);
         }
     }
-    l.ast.m_items.truncate(0);
+    ast.m_items.truncate(0);
     for i in 0..kept.len() {
-        l.ast.m_items.push(u32_at(in kept, i));
+        ast.m_items.push(u32_at(in kept, i));
     }
     for j in 0..dropped.len() {
-        let mut f = fn_at(in l, u32_at(in dropped, j));
+        let id = u32_at(in dropped, j);
+        let mut f = ast.fns.get_or(
+            idx_from_raw[FnNode](id),
+            FnNode {
+                name: none(),
+                fip: false,
+                generics: 0,
+                params: 0,
+                result: none(),
+                effects: none(),
+                body: none(),
+                start: 0,
+                end: 0
+            }
+        );
         f.body = none();
-        l.ast.fns.set(idx_from_raw[FnNode](u32_at(in dropped, j)), f);
+        ast.fns.set(idx_from_raw[FnNode](id), f);
     }
-    true
 }
 
 fn inline_push_shell(
@@ -3256,10 +3351,10 @@ fn inline_push_shell(
         }
         // A consumer inside the generator itself would be recursion.
         if id >= shell.first && id < shell.end {
-            return 0;
+            return PUSH_REFUSED;
         }
         if list_len(in l.ast, iter.c) != count {
-            return 0;
+            return PUSH_REFUSED;
         }
         let mut env = clone_env(true);
         env.yield_symbol = yield_symbol;
@@ -3274,11 +3369,11 @@ fn inline_push_shell(
         }
         let mut outer = clone_env(false);
         if !clone_bind_arguments(inout l, f.params, iter.c, inout outer, inout env) {
-            return 0;
+            return PUSH_REFUSED;
         }
         let cloned = clone_expression(inout l, shell.body, inout env);
         if env.refused {
-            return 0;
+            return PUSH_REFUSED;
         }
         let row = ex(in l, cloned);
         let replacement = ExprNode {
