@@ -58,6 +58,7 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[
     ("vsys_blake3", true),
     ("vsys_wide_result", true),
     ("vsys_cstr_list", true),
+    ("vsys_stdout", true),
 ];
 /// The target both compilers build for (an explicit triple with no extra
 /// CPU features, so objects do not depend on the machine).
@@ -546,11 +547,9 @@ const GUEST_ROOT: &str = "/w";
 const NO_LINKER: &str = "vesper: could not invoke native linker 'cc': ";
 /// `vesper build`'s object beside the executable (`with_extension`).
 const OBJECT_EXTENSION: &str = "vesper.o";
-/// Fixtures the Rust-free `vesper build` declines with a message, and
-/// leaves no object for: a capability verifier the Rust CLI runs
-/// (`Realtime`), and a `.vsys` operation Stage 2's native code does not
-/// yet cover (@vesper-std/fs).
-const DECLINED: &[&str] = &["declined_realtime", "declined_vsys"];
+/// A capability verifier the Rust CLI runs (`Realtime`). The Rust-free
+/// `vesper build` reports a diagnostic and leaves no object.
+const DECLINED: &str = "declined_realtime";
 /// How each declined build begins its message.
 const DECLINED_MESSAGE: &str = "vesper: ";
 /// What a `.vsys` build says under WASI when a package object needs the
@@ -559,7 +558,11 @@ const NO_ASSEMBLER: &str = "vesper: could not invoke assembler 'cc': ";
 /// `.vsys` fixtures whose object the Rust-free `vesper build` writes: the
 /// link plan is the host's, so `build` ends at the missing process (a
 /// native linker, or the compiler for a package's C objects).
-const VSYS_FIXTURES: &[(&str, &str)] = &[("vsys_argc", NO_LINKER), ("vsys_blake3", NO_ASSEMBLER)];
+const VSYS_FIXTURES: &[(&str, &str)] = &[
+    ("vsys_argc", NO_LINKER),
+    ("vsys_blake3", NO_ASSEMBLER),
+    ("vsys_stdout", NO_LINKER),
+];
 /// `build` arguments both `vesper`s refuse before reading any file, with
 /// the same message and status.
 const BUILD_ARGUMENT_ERRORS: &[&[&str]] = &[
@@ -870,10 +873,8 @@ fn rust_free_vesper_build_matches_rust() {
             ));
         }
     }
-    for name in DECLINED {
-        if let Err(e) = cli_declines(&wasmtime, &cli, name, DECLINED_MESSAGE, false, &scratch) {
-            failures.push(format!("{name}: {e}"));
-        }
+    if let Err(e) = cli_declines(&wasmtime, &cli, DECLINED, DECLINED_MESSAGE, false, &scratch) {
+        failures.push(format!("{DECLINED}: {e}"));
     }
     for &(name, expected) in VSYS_FIXTURES {
         if let Err(e) = cli_declines(&wasmtime, &cli, name, expected, true, &scratch) {
