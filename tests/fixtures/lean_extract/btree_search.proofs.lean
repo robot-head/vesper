@@ -1,73 +1,55 @@
 namespace BTreeSearch
 open Vesper
 
-private theorem scan_window (keys : Array K) (base count : UInt64) (stop : K → Bool)
-    (answer : UInt64)
-    (observed : ∀ (i : UInt64), i < count → ∃ x,
+-- The checked HIR of both search loops starts at zero, returns the payload
+-- of Some and advances one slot on None. The step is the extracted function.
+noncomputable def scan (step : UInt64 → Option UInt64) : Nat → UInt64 → Option UInt64
+  | 0, _ => none
+  | fuel + 1, i =>
+    match step i with
+    | some result => some result
+    | none => scan step fuel (i + 1)
+
+private theorem scan_to_first (keys : Array K) (base count : UInt64) (stop : K → Bool)
+    (answer : UInt64) (bound : answer ≤ count)
+    (observed : ∀ i : UInt64, i < count → ∃ x,
       keys[(base + i).toNat]? = some x ∧
       (i < answer → stop x = false) ∧ (i = answer → stop x = true))
-    (fuel : Nat) (lo hi : UInt64) (valid : lo ≤ hi) (inside : hi ≤ count)
-    (start : lo ≤ answer) (enough : hi.toNat - lo.toNat < fuel) :
-    «row_bound$fuel» (m := Option) fuel keys base count lo hi stop =
-      some (if answer < hi then answer else hi) := by
-  induction fuel generalizing lo hi with
+    (fuel : Nat) (i : UInt64) (start : i ≤ answer) (enough : count.toNat - i.toNat < fuel) :
+    scan (fun j => row_probe keys base count j stop) fuel i = some answer := by
+  induction fuel generalizing i with
   | zero => omega
   | succ f ih =>
-    by_cases equal : lo = hi
-    · subst hi
-      simp [«row_bound$fuel», UInt64.not_lt.mpr start]
-    have nonempty : lo < hi := Nat.lt_of_le_of_ne valid (fun h => equal (UInt64.toNat_inj.mp h))
-    have wordWidth : (hi - lo).toNat = hi.toNat - lo.toNat :=
-      UInt64.toNat_sub_of_le _ _ valid
-    by_cases one : hi - lo = 1
-    · have widthOne : hi.toNat - lo.toNat = 1 := by rw [← wordWidth, one]; rfl
-      obtain ⟨x, atIndex, before, hit⟩ := observed lo (Nat.lt_of_lt_of_le nonempty inside)
-      simp only [UInt64.toNat_add] at atIndex
-      by_cases found : lo = answer
-      · subst answer
-        simp [«row_bound$fuel», UInt64.not_le.mpr nonempty, one, atIndex, hit rfl, nonempty]
-      · have smaller : lo < answer := Nat.lt_of_le_of_ne start (fun h => found (UInt64.toNat_inj.mp h))
-        have endLe : hi ≤ answer := by
-          change hi.toNat ≤ answer.toNat
-          change lo.toNat < answer.toNat at smaller
-          omega
-        simp [«row_bound$fuel», UInt64.not_le.mpr nonempty, one, atIndex, before smaller, UInt64.not_lt.mpr endLe]
-    · let mid := lo + (hi - lo) / 2
-      have hiFits := hi.toNat_lt_size
-      have loLt : lo.toNat < hi.toNat := nonempty
-      have widthGt : 1 < hi.toNat - lo.toNat := by
-        apply Classical.byContradiction
-        intro h
-        have e : (hi - lo).toNat = (1 : UInt64).toNat := by rw [wordWidth]; change _ = 1; omega
-        exact one (UInt64.toNat_inj.mp e)
-      have midVal : mid.toNat = lo.toNat + (hi.toNat - lo.toNat) / 2 := by
-        dsimp [mid]
-        rw [UInt64.toNat_add, UInt64.toNat_div, wordWidth]
-        change _ % UInt64.size = _
-        apply Nat.mod_eq_of_lt
-        change lo.toNat + (hi.toNat - lo.toNat) / 2 < UInt64.size
-        omega
-      have left : lo < mid := by change lo.toNat < mid.toNat; omega
-      have right : mid < hi := by change mid.toNat < hi.toNat; omega
-      have h₁ := ih lo mid (UInt64.le_of_lt left) (UInt64.le_trans (UInt64.le_of_lt right) inside) start (by omega)
-      by_cases prior : answer < mid
-      · rw [ite_eq_left prior] at h₁
-        have small := UInt64.lt_trans prior right
-        have neq : answer ≠ mid := fun e => (UInt64.lt_irrefl _ (e ▸ prior))
-        dsimp [mid] at h₁ neq
-        simp [«row_bound$fuel», UInt64.not_le.mpr nonempty, one, h₁, neq, small]
-      · have beyond : mid ≤ answer := UInt64.not_lt.mp prior
-        rw [ite_eq_right prior] at h₁
-        have h₂ := ih mid hi (UInt64.le_of_lt right) inside beyond (by omega)
-        dsimp [mid] at h₁ h₂
-        simp [«row_bound$fuel», UInt64.not_le.mpr nonempty, one, h₁, h₂]
+    by_cases done : i = count
+    · subst i
+      have same : answer = count := UInt64.toNat_inj.mp (Nat.le_antisymm bound start)
+      simp [scan, row_probe, same, Id.run, bind, pure]
+    have inside : i < count :=
+      Nat.lt_of_le_of_ne (Nat.le_trans start bound) (fun h => done (UInt64.toNat_inj.mp h))
+    obtain ⟨x, atIndex, before, hit⟩ := observed i inside
+    simp only [UInt64.toNat_add] at atIndex
+    by_cases found : i = answer
+    · subst answer
+      simp [scan, row_probe, UInt64.not_le.mpr inside, Id.run, bind, pure, atIndex, hit rfl]
+    have smaller : i.toNat < answer.toNat := Nat.lt_of_le_of_ne start (fun h => found (UInt64.toNat_inj.mp h))
+    have inc : (i + 1).toNat = i.toNat + 1 := by
+      rw [UInt64.toNat_add]
+      apply Nat.mod_eq_of_lt
+      have lim := count.toNat_lt_size
+      change i.toNat < count.toNat at inside
+      change i.toNat + 1 < UInt64.size
+      omega
+    have next : i + 1 ≤ answer := by change (i + 1).toNat ≤ answer.toNat; omega
+    have ic : i.toNat < count.toNat := inside
+    have rest := ih (i + 1) next (by omega)
+    simpa [scan, row_probe, UInt64.not_le.mpr inside, Id.run, bind, pure, atIndex, before smaller] using rest
 
--- An occupied arena row refines the list supplied to leafPos or route.
--- The result is the first selected position, or the count if there is none.
+-- A row is the occupied keys of the physical arena. No sortedness is
+-- needed to locate a first match, so this also covers lawful equal keys.
 theorem first_selected (keys : Array K) (base count : UInt64) (row : List K)
     (stop : K → Bool) (size : row.length = count.toNat)
     (occupied : ∀ i : UInt64, i < count → keys[(base + i).toNat]? = row[i.toNat]?) :
-    «row_bound$fuel» (m := Option) (count.toNat + 1) keys base count 0 count stop =
+    scan (fun i => row_probe keys base count i stop) (count.toNat + 1) 0 =
       some (row.findIdx stop).toUInt64 := by
   let a := (row.findIdx stop).toUInt64
   have bound : row.findIdx stop ≤ count.toNat := size ▸ List.findIdx_le_length
@@ -86,29 +68,21 @@ theorem first_selected (keys : Array K) (base count : UInt64) (row : List K)
       apply List.findIdx_of_getElem?_eq_some (xs := row)
       rw [← aNat]
       exact List.getElem?_eq_getElem iRow
-  have checked := scan_window keys base count stop a selected (count.toNat + 1)
-    0 count (by change 0 ≤ count.toNat; omega) (UInt64.le_rfl)
-    (by change 0 ≤ a.toNat; omega) (by simp)
-  by_cases before : a < count
-  · simpa [before, a] using checked
-  · have same : a = count := UInt64.toNat_inj.mp (by
-      have le := UInt64.not_lt.mp before
-      change count.toNat ≤ a.toNat at le
-      omega)
-    simpa [same, a] using checked
+  exact scan_to_first keys base count stop a (show a.toNat ≤ count.toNat from aNat ▸ bound)
+    selected (count.toNat + 1) 0 (Nat.zero_le _) (by simp)
 
 theorem leaf_slot (keys : Array K) (base count : UInt64) (row : List K) (key : K)
     (less : K → K → Bool) (size : row.length = count.toNat)
     (occupied : ∀ i : UInt64, i < count → keys[(base + i).toNat]? = row[i.toNat]?) :
-    «leaf_bound$fuel» (m := Option) (count.toNat + 2) keys base count key less =
-      some (row.findIdx fun x => !less x key).toUInt64 := by
-  simpa [«leaf_bound$fuel»] using first_selected keys base count row (fun x => !less x key) size occupied
+    scan (fun i => leaf_probe keys base count i key less) (count.toNat + 1) 0 =
+      some (row.findIdx fun x => !less x key).toUInt64 :=
+  first_selected keys base count row (fun x => !less x key) size occupied
 
 theorem child_slot (keys : Array K) (base count : UInt64) (row : List K) (key : K)
     (less : K → K → Bool) (size : row.length = count.toNat)
     (occupied : ∀ i : UInt64, i < count → keys[(base + i).toNat]? = row[i.toNat]?) :
-    «child_bound$fuel» (m := Option) (count.toNat + 2) keys base count key less =
-      some (row.findIdx fun x => less key x).toUInt64 := by
-  simpa [«child_bound$fuel»] using first_selected keys base count row (fun x => less key x) size occupied
+    scan (fun i => child_probe keys base count i key less) (count.toNat + 1) 0 =
+      some (row.findIdx fun x => less key x).toUInt64 :=
+  first_selected keys base count row (fun x => less key x) size occupied
 
 end BTreeSearch

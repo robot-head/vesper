@@ -67,57 +67,51 @@ fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
     }
 }
 
-// Visit occupied slots from left to right. A missing arena slot ends the scan
-// with the row count. Halving the interval bounds stack depth even for a
-// malformed count; a valid sixteen-slot row needs at most five frames.
-fn row_bound[K: mod copy](
+// One iteration of a row scan. An absent slot ends the search at the count;
+// None means the occupied slot did not meet the bound and the scan continues.
+fn row_probe[K: mod copy](
     in keys: ChunkSeq[K],
     base: u64,
     count: u64,
-    lo: u64,
-    hi: u64,
+    i: u64,
     stop: fn(in K) -> bool
-) -> u64 {
-    if lo >= hi {
-        hi
+) -> Option[u64] {
+    if i >= count {
+        Option::Some(count)
     } else {
-        let width = wrapping_sub(hi, lo);
-        if width == 1 {
-            match keys.try_get(wrapping_add(base, lo)) {
-                Option::Some(x) => if stop(in x) { lo } else { hi },
-                Option::None => count,
-            }
-        } else {
-            let mid = wrapping_add(lo, width / 2);
-            let result = row_bound(in keys, base, count, lo, mid, stop);
-            if result != mid {
-                result
+        match keys.try_get(wrapping_add(base, i)) {
+            Option::Some(x) => if stop(in x) {
+                Option::Some(i)
             } else {
-                row_bound(in keys, base, count, mid, hi, stop)
-            }
+                Option::None
+            },
+            Option::None => Option::Some(count),
         }
     }
 }
 
-fn leaf_bound[K: mod copy](
+fn leaf_probe[K: mod copy](
     in keys: ChunkSeq[K],
     base: u64,
     n: u64,
+    i: u64,
     key: K,
     less: fn(in K, in K) -> bool
-) -> u64 {
-    row_bound(in keys, base, n, 0, n, |in x| !less(in x, in key))
+) -> Option[u64] {
+    row_probe(in keys, base, n, i, |in x| !less(in x, in key))
 }
 
-fn child_bound[K: mod copy](
+fn child_probe[K: mod copy](
     in keys: ChunkSeq[K],
     base: u64,
     n: u64,
+    i: u64,
     key: K,
     less: fn(in K, in K) -> bool
-) -> u64 {
-    row_bound(in keys, base, n, 0, n, |in x| less(in key, in x))
+) -> Option[u64] {
+    row_probe(in keys, base, n, i, |in x| less(in key, in x))
 }
+
 // An empty ordered map.
 pub fn btree_new[K: mod copy + Ord, V: mod affine]() -> CacheBTree[K, V] {
     CacheBTree {
@@ -188,14 +182,34 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     fn child_slot(in self, node: u64, k: K) -> u64 {
         let n = at(in self.icount.as_slice(), node, 0);
         let base = wrapping_mul(node, 16);
-        child_bound(in self.ikeys, base, n, k, |in a, in b| a.cmp(b) == Less)
+        let mut i: u64 = 0;
+        loop {
+            match child_probe(in self.ikeys, base, n, i, k, |in a, in b| a.cmp(b) == Less) {
+                Option::Some(bound) => {
+                    break bound;
+                },
+                Option::None => {
+                    i = wrapping_add(i, 1);
+                },
+            }
+        }
     }
 
     // The first position in `leaf` whose key is not below `k`.
     fn leaf_pos(in self, leaf: u64, k: K) -> u64 {
         let n = self.leaf_count(leaf);
         let base = wrapping_mul(leaf, 16);
-        leaf_bound(in self.lkeys, base, n, k, |in a, in b| a.cmp(b) == Less)
+        let mut i: u64 = 0;
+        loop {
+            match leaf_probe(in self.lkeys, base, n, i, k, |in a, in b| a.cmp(b) == Less) {
+                Option::Some(bound) => {
+                    break bound;
+                },
+                Option::None => {
+                    i = wrapping_add(i, 1);
+                },
+            }
+        }
     }
 
     // The leaf whose range holds `k` (the tree must be non-empty).
