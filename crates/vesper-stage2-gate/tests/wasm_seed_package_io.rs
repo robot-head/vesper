@@ -5340,3 +5340,52 @@ fn stage2_compiles_package_under_seed_runner() {
         std::fs::remove_dir_all(dir).unwrap();
     });
 }
+
+#[test]
+fn stage2_keeps_linear_resumptions_across_owned_sequence_loops() {
+    // The handler clause calls a helper that drains an owned sequence while
+    // the linear continuation is live. A builtin sequence's conversion and
+    // polling cannot abort, so the call is a verified resumptive call.
+    const SOURCE: &str = r#"
+fn append(inout cells: ChunkSeq[u64], sink row: ChunkSeq[u64]) -> u64 {
+    let mut kept = 0u64;
+    for value in row {
+        cells.push(value);
+        kept = wrapping_add(kept, 1);
+    }
+    kept
+}
+
+fn produce() -> () eff [Emit[ChunkSeq[u64]]] {
+    let mut row = ChunkSeq::new[u64]();
+    row.push(20);
+    row.push(22);
+    Emit::emit(sink row);
+}
+
+pub fn main() -> u64 {
+    let cells = handle Emit[ChunkSeq[u64]] state batch = ChunkSeq::new[u64]() in {
+        produce()
+    } with {
+        return (_, batch) => batch,
+        emit(row, batch, resume) => {
+            let mut batch = batch;
+            let kept = append(inout batch, sink row);
+            resume((), sink batch)
+        },
+    };
+    let mut total = 0u64;
+    for value in cells {
+        total = wrapping_add(total, value);
+    }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("linear-resume-owned-sequence-loop", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the handler over an owned sequence loop"),
+            PROBE_OK
+        );
+    });
+}
