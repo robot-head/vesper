@@ -1,0 +1,483 @@
+"""Replay one arbitrary traversal or promotion step in the checked generic BTree drivers."""
+
+load("./lib/process.axl", "capture")
+
+_PACKAGE = "packages/vesper-std/collections"
+_EDIT = "vesper_2std__collections__btree_1edit__"
+_TREE = "vesper_2std__collections__btree__CacheBTree"
+_NONE = "Option::None"
+_UNIT = "()"
+_MISSING_NODE = (1 << 64) - 1
+_LEAF_WIDTH = 16
+_SPLIT = 8
+_CHILD_WIDTH = _LEAF_WIDTH + 1
+_CONSTANTS = {"LEAF_WIDTH": _LEAF_WIDTH, "LEAF_SPLIT_AT": _SPLIT, "INTERNAL_KEY_WIDTH": _LEAF_WIDTH, "INTERNAL_CHILD_WIDTH": _CHILD_WIDTH}
+_ARITH = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}
+# Symbolic values come from the independent path description, never from
+# a helper's body. Calls and state writes have to consume an expected event.
+def _event(name, args = (), result = _UNIT):
+    return (name, tuple(args), result)
+
+def _observe(st, name, args = ()):
+    if st["error"]:
+        return _UNIT
+    i = st["pc"]
+    if i >= len(st["trace"]) or st["trace"][i][:2] != (name, tuple(args)):
+        st["error"] = "event %d: expected %s, got %s" % (i, st["trace"][i:i+1], (name, tuple(args)))
+        return _UNIT
+    st["pc"] = i + 1
+    return st["trace"][i][2]
+
+def _unsupported(st, what):
+    st["error"] = "unsupported " + what
+    return _UNIT
+
+def _field(st, base, name):
+    if base != "self":
+        return _unsupported(st, "field access on " + str(base))
+    field = "self." + name
+    return st["fields"].get(field, field)
+
+def _comparison_closure(st, closure):
+    # A row-search predicate receives the selected generic Ord dictionary.
+    # Retain argument order, the comparison operator and the ordering tested.
+    params = closure["params"]
+    if len(params) != 2 or any([p["pass"] != "In" or p["projections"] for p in params]) or closure["effects"] != {"instances": [], "tail": None}:
+        return _unsupported(st, "comparator parameters")
+    binary = closure["body"]["kind"].get("Binary")
+    if not binary or binary[0] not in ("==", "!="):
+        return _unsupported(st, "comparator expression")
+    call = binary[1]["kind"].get("Call")
+    ordering = binary[2]["kind"].get("Name")
+    if not call or call["types"] or len(call["args"]) != 1 or ordering not in ("Less", "Equal", "Greater"):
+        return _unsupported(st, "comparator call")
+    receiver = call["callee"]["kind"].get("Field")
+    arg = call["args"][0]
+    if not receiver or receiver[1] != "cmp" or arg["pass"] != "In":
+        return _unsupported(st, "comparator receiver")
+    names = [p["name"] for p in params]
+    left = receiver[0]["kind"].get("Name")
+    right = arg["expr"]["kind"].get("Name")
+    if left not in names or right not in names:
+        return _unsupported(st, "captured comparison operand")
+    return ("cmp", names.index(left), names.index(right), binary[0], ordering)
+
+def _expr(st, env, node):
+    if st["error"]:
+        return _UNIT
+    term = node["kind"]
+    if "Closure" in term:
+        return _comparison_closure(st, term["Closure"])
+    if "Name" in term:
+        name = term["Name"]
+        if name in env:
+            return env[name]
+        return name if name == _NONE else _unsupported(st, "free variable " + name)
+    if "Literal" in term and "Int" in term["Literal"]:
+        return term["Literal"]["Int"]
+    if "Binary" in term:
+        op, left, right = term["Binary"]
+        return (op, _expr(st, env, left), _expr(st, env, right))
+    if "Field" in term:
+        obj, name = term["Field"]
+        return _field(st, _expr(st, env, obj), name)
+    if "Call" not in term:
+        return _unsupported(st, "expression " + str(term.keys()))
+    call = term["Call"]
+    callee = call["callee"]["kind"]
+    if call["types"]:
+        return _unsupported(st, "explicit type arguments")
+    receiver = None
+    if "Field" in callee:
+        obj, name = callee["Field"]
+        receiver = _expr(st, env, obj)
+    elif "Name" in callee:
+        name = callee["Name"]
+        if name.startswith(st["namespace"]):
+            name = name.removeprefix(st["namespace"]).replace("_1", "_")
+        elif name not in _ARITH or name in env:
+            return _unsupported(st, "callee " + name)
+    else:
+        return _unsupported(st, "indirect call")
+    argv = []
+    for arg in call["args"]:
+        v = _expr(st, env, arg["expr"])
+        if arg["pass"] != "In":
+            v = (arg["pass"], v)
+        argv.append(v)
+    if receiver == None:
+        if name in _ARITH and len(argv) == 2:
+            return (_ARITH[name], argv[0], argv[1])
+        if name.startswith("const$") and not argv:
+            return st["constants"][name.removeprefix("const$")]
+        return _observe(st, name, argv)
+    if name == "as_slice" and not argv:
+        return ("slice", receiver)
+    return _observe(st, "." + name, [receiver] + argv)
+
+def _locals_at_head(st, env, mutable):
+    bindings = _observe(st, "loop head")
+    if st["error"]:
+        return []
+    names = []
+    for initial, arbitrary in bindings:
+        found = [n for n in env if n in mutable and env[n] == initial]
+        if len(found) != 1:
+            _unsupported(st, "loop-carried binding for " + str(initial))
+            return []
+        names.append(found[0])
+        env[found[0]] = arbitrary
+    if sorted(names) != sorted(mutable.keys()):
+        _unsupported(st, "additional loop-carried variable")
+    return names
+
+def _block(st, env, mutable, node):
+    code = node["kind"]["Block"]
+    scope = dict(env)
+    active = dict(mutable)
+    control, result = None, _UNIT
+    for stmt in code["statements"]:
+        if st["error"]:
+            break
+        if "Let" in stmt:
+            let = stmt["Let"]
+            name = let["pat"]["kind"].get("Bind")
+            if not name or name in scope:
+                _unsupported(st, "shadowing or destructuring")
+                break
+            scope[name] = _expr(st, scope, let["value"])
+            if let.get("mutable", False):
+                active[name] = True
+        elif "Expr" in stmt:
+            control, value = _exec(st, scope, active, stmt["Expr"])
+            if control != None:
+                result = value
+                break
+        else:
+            _unsupported(st, "statement " + str(stmt.keys()))
+    if control == None and code["tail"] != None and not st["error"]:
+        control, result = _exec(st, scope, active, code["tail"])
+    # Block-local binders expire. Writes to outer mutable slots survive.
+    for n in mutable:
+        env[n] = scope[n]
+    return control, result
+
+def _exec(st, env, mutable, node):
+    term = node["kind"]
+    if "Block" in term:
+        return _block(st, env, mutable, node)
+    if "If" in term:
+        cond = term["If"]
+        value = _observe(st, "branch", [_expr(st, env, cond["condition"])])
+        branch = cond["then"] if value else cond["otherwise"]
+        return _exec(st, env, mutable, branch) if branch != None else (None, _UNIT)
+    if "Loop" in term:
+        names = _locals_at_head(st, env, mutable)
+        if st["error"]:
+            return "invalid", _UNIT
+        control, result = _exec(st, env, mutable, term["Loop"])
+        values = [env[n] for n in names]
+        if control == "break":
+            _observe(st, "exit loop", values)
+            return None, result
+        if control == None:
+            _observe(st, "continue loop", values)
+            # This iteration has reached the induction hypothesis.
+            return "continue", _UNIT
+        return control, result
+    if "Break" in term:
+        return "break", _expr(st, env, term["Break"]) if term["Break"] != None else _UNIT
+    if "Return" in term:
+        result = _expr(st, env, term["Return"])
+        _observe(st, "return", [result])
+        return "return", result
+    if "Match" in term:
+        match = term["Match"]
+        choice = _observe(st, "match", [_expr(st, env, match["value"])])
+        tag = choice[0] if type(choice) == "tuple" else choice
+        for pattern, arm in match["arms"]:
+            kind = pattern["kind"]
+            if kind == "Wild":
+                return _exec(st, env, mutable, arm)
+            ctor = kind.get("Constructor") if type(kind) == "dict" else None
+            if ctor == None or ctor["named"]:
+                return "invalid", _unsupported(st, "pattern")
+            if ctor["name"] == tag:
+                if not ctor["fields"] and type(choice) != "tuple":
+                    return _exec(st, env, mutable, arm)
+                if len(ctor["fields"]) != 1 or type(choice) != "tuple" or len(choice) != 2:
+                    return "invalid", _unsupported(st, "constructor payload")
+                field, pattern = ctor["fields"][0]
+                name = pattern["kind"].get("Bind")
+                if field != "0" or not name or name in env:
+                    return "invalid", _unsupported(st, "constructor binding")
+                scope = dict(env)
+                scope[name] = choice[1]
+                control, result = _exec(st, scope, mutable, arm)
+                for outer in mutable:
+                    env[outer] = scope[outer]
+                return control, result
+        return "invalid", _unsupported(st, "missing match arm")
+    if "Assign" in term:
+        op, place, rhs = term["Assign"]
+        if op != "=":
+            return "invalid", _unsupported(st, "assignment " + op)
+        value = _expr(st, env, rhs)
+        loc = place["kind"]
+        if "Name" in loc and loc["Name"] in mutable:
+            env[loc["Name"]] = value
+        elif "Field" in loc and _expr(st, env, loc["Field"][0]) == "self":
+            field = "self." + loc["Field"][1]
+            _observe(st, "write field", [field, value])
+            st["fields"][field] = value
+        else:
+            return "invalid", _unsupported(st, "assignment place")
+        return None, _UNIT
+    return None, _expr(st, env, node)
+
+def _check(method, params, trace, constants, namespace = _EDIT):
+    if method["generics"] or method["effects"] != {"instances": [], "tail": None}:
+        return "unexpected generic or effect parameters"
+    if len(method["params"]) != len(params):
+        return "wrong number of parameters"
+    env = {}
+    for param, (ty, mode, value) in zip(method["params"], params):
+        if param["pass"] != mode or param["ty"] != ty or param["projections"]:
+            return "wrong parameter type or mode"
+        env[param["name"]] = value
+    st = dict(trace = trace, pc = 0, constants = constants, namespace = namespace, fields = {}, error = "")
+    control, result = _block(st, env, {}, method["body"])
+    if control == None:
+        _observe(st, "return", [result])
+    if st["error"]:
+        return st["error"]
+    if st["pc"] != len(trace) or control not in (None, "return", "continue"):
+        return "premature end of trace at %d" % st["pc"]
+    return ""
+
+def _named(n):
+    return {"Named": [n, []]}
+
+def _inout(place):
+    return ("Inout", "self." + place)
+
+def _slice(field):
+    return ("slice", "self." + field)
+
+def _leaf_write(leaf, pos):
+    return _event("insert_leaf_row", [_inout("lkeys"), _inout("lvids"), _inout("lcount"), leaf, pos, "key", "id"])
+
+def _push_value():
+    return _event("push_value", [_inout("vals"), _inout("vkeys"), "key", ("Sink", "value")], "id")
+
+def _branch(op, a, b, decision):
+    return _event("branch", [(op, a, b)], decision)
+
+def _write(field, value):
+    return _event("write field", ["self." + field, value])
+
+def _returns(value):
+    return _event("return", [value])
+
+def _empty(is_empty):
+    return [_event("none_id", result = "missing"), _branch("==", "self.root", "missing", is_empty)]
+
+def _descent():
+    return _empty(False) + [
+        _event(".clear", ["self.path"]), _event(".clear", ["self.slots"]),
+        _event("loop head", result = [("self.root", "node"), ("self.height", "height")]),
+    ]
+
+def _leaf(equal, order):
+    # Stop at an arbitrary leaf, with all traversed ancestors on the two stacks.
+    path = _descent() + [
+        _branch("==", "height", 0, True), _event("exit loop", ["node", "height"]),
+        _event(".leaf_count", ["self", "node"], "count"), _event(".leaf_pos", ["self", "node", "key"], "pos"),
+        _branch("<", "pos", "count", equal),
+    ]
+    if equal:
+        slot = ("+", ("*", "node", _LEAF_WIDTH), "pos")
+        path += [
+            _event("at", [_slice("lkeys"), slot, "key"], "found"), _event(".cmp", ["found", "key"], "ordering"),
+            _event("match", ["ordering"], order),
+        ]
+    return path
+
+def _insert_cases():
+    cases = {
+        "empty root": _empty(True) + [
+            _event(".new_leaf", ["self", "key"], "leaf"), _push_value(), _leaf_write("leaf", 0),
+            _write("root", "leaf"), _write("height", 0), _write("len", 1), _returns(_NONE),
+        ],
+        "descend one level": _descent() + [
+            _branch("==", "height", 0, False), _event(".child_slot", ["self", "node", "key"], "slot"),
+            _event(".push", ["self.path", "node"]), _event(".push", ["self.slots", "slot"]),
+            _event(".kid", ["self", "node", "slot"], "child"), _event("continue loop", ["child", ("-", "height", 1)]),
+        ],
+        "replace equal key": _leaf(True, "Equal") + [
+            _event("none_id", result = "missing"),
+            _event("at", [_slice("lvids"), ("+", ("*", "node", _LEAF_WIDTH), "pos"), "missing"], "id"),
+            _event("replace_value", [_inout("vals"), "id", ("Sink", "value")], "previous"), _returns("previous"),
+        ],
+    }
+    for order in ("PastEnd", "Less", "Greater"):
+        start = _leaf(order != "PastEnd", order) + [_write("len", ("+", "self.len", 1)), _push_value()]
+        cases[order + " with room"] = start + [_branch("<", "count", _LEAF_WIDTH, True), _leaf_write("node", "pos"), _returns(_NONE)]
+        for left in (True, False):
+            dest = "node" if left else "right"
+            pos = "pos" if left else ("-", "pos", _SPLIT)
+            cases[order + " split " + dest] = start + [
+                _branch("<", "count", _LEAF_WIDTH, False), _event(".new_leaf", ["self", "key"], "right"),
+                _event("split_leaf_rows", [_inout("lkeys"), _inout("lvids"), _inout("lcount"), "node", "right", "key"]),
+                _event(".leaf_next", ["self", "node"], "next"),
+                _event("link_leaf_after", [_inout("lnext"), _inout("lprev"), "node", "right", "next"]),
+                _branch("<=", "pos", _SPLIT, left), _leaf_write(dest, pos),
+                _event("at", [_slice("lkeys"), ("*", "right", _LEAF_WIDTH), "key"], "separator"),
+                _event(".insert_parent", ["self", "separator", "right"]), _returns(_NONE),
+            ]
+    return cases
+
+def _parent_cases():
+    sep, child, depth = "separator", "child", "depth"
+    initial = [_event(".len", ["self.path"], "path length"),
+               _event("loop head", result = [("first key", sep), ("first child", child), ("path length", depth)])]
+    prev = ("-", depth, 1)
+    cbase = ("*", "new root", _CHILD_WIDTH)
+    prefix = initial + [
+        _branch("==", depth, 0, False),
+        _event("at", [_slice("path"), prev, 0], "parent"), _event("at", [_slice("slots"), prev, 0], "slot"),
+        _event("at", [_slice("icount"), "parent", 0], "count"),
+        _event(".clear", ["self.split_keys"]), _event(".clear", ["self.split_kids"]),
+        _event("append_parent_row", [_inout("split_keys"), _inout("split_kids"), _slice("ikeys"), _slice("ikids"),
+            ("*", "parent", _LEAF_WIDTH), ("*", "parent", _CHILD_WIDTH), 0, "count", "slot", sep, child]),
+    ]
+    return {
+        "create root": initial + [
+            _branch("==", depth, 0, True), _event(".new_internal", ["self", sep], "new root"),
+            _event(".try_set", ["self.ikids", cbase, "self.root"]), _event(".try_set", ["self.ikids", ("+", cbase, 1), child]),
+            _event(".try_set", ["self.ikeys", ("*", "new root", _LEAF_WIDTH), sep]), _event(".try_set", ["self.icount", "new root", 1]),
+            _write("root", "new root"), _write("height", ("+", "self.height", 1)), _event("exit loop", [sep, child, depth]), _returns(_UNIT),
+        ],
+        "splice into nonfull parent": prefix + [
+            _branch("<", "count", _LEAF_WIDTH, True), _event(".write_internal", ["self", "parent", 0, ("+", "count", 1), sep, child]),
+            _event("exit loop", [sep, child, prev]), _returns(_UNIT),
+        ],
+        "propagate full parent": prefix + [
+            _branch("<", "count", _LEAF_WIDTH, False), _event("at", [_slice("split_keys"), _SPLIT, sep], "promoted"),
+            _event(".new_internal", ["self", sep], "right"),
+            _event(".write_internal", ["self", "parent", 0, _SPLIT, sep, child]),
+            _event(".write_internal", ["self", "right", _SPLIT + 1, _SPLIT, sep, child]),
+            _event("continue loop", ["promoted", "right", prev]),
+        ],
+    }
+
+def _methods(hir):
+    instances = [i["Impl"] for i in hir["items"] if "Impl" in i and
+                 i["Impl"]["ty"] == {"Named": [_TREE, [_named("K"), _named("V")]]} and
+                 i["Impl"]["generics"] == [{"name": "K", "bound": "Copy", "row": False},
+                                           {"name": "V", "bound": "Affine", "row": False}]]
+    wanted = ["insert", "insert_parent", "write_internal", "new_leaf", "new_internal"]
+    functions = [f for impl in instances for f in impl["methods"] if f["name"] in wanted]
+    if sorted([f["name"] for f in functions]) != sorted(wanted):
+        fail("Missing or ambiguous generic BTree insertion driver")
+    return {f["name"]: f for f in functions}
+
+def _constants(hir):
+    values = {}
+    sentinel = [i["Function"] for i in hir["items"] if "Function" in i and i["Function"]["name"] == _EDIT + "none_1id"]
+    if len(sentinel) != 1:
+        fail("Missing BTree insertion sentinel")
+    f = sentinel[0]
+    block = f["body"]["kind"]["Block"]
+    if f["params"] or block["statements"] or block["tail"]["kind"] != {"Literal": {"Int": _MISSING_NODE}}:
+        fail("BTree insertion and search disagree on the missing node")
+    for item in hir["items"]:
+        f = item.get("Function")
+        if f == None or not f["name"].startswith(_EDIT + "const$"):
+            continue
+        name = f["name"].removeprefix(_EDIT + "const$").replace("_1", "_")
+        if name not in _CONSTANTS:
+            continue
+        body = f["body"]["kind"]["Block"]
+        if body["statements"] or f["params"] or name in values:
+            fail("Ambiguous BTree row width: " + name)
+        values[name] = body["tail"]["kind"]["Literal"]["Int"]
+    if values != _CONSTANTS:
+        fail("Production BTree widths disagree with the checked row and split theorems")
+    return values
+
+def _cases():
+    receiver = ("Infer", "Inout", "self")
+    k = _named("K")
+    u = _named("u64")
+    unit = {"Tuple": []}
+    return {
+        "insert": ([receiver, (k, "In", "key"), (_named("V"), "Sink", "value")], {"Named": ["Option", [_named("V")]]}, _insert_cases()),
+        "insert_parent": ([receiver, (k, "In", "first key"), (u, "In", "first child")], unit, _parent_cases()),
+        "new_leaf": ([receiver, (k, "In", "key")], u, {"new leaf arenas": [
+            _event("allocate_leaf", [_inout("lkeys"), _inout("lvids"), _inout("lcount"), _inout("lnext"), _inout("lprev"), "key"], "fresh"),
+            _returns("fresh"),
+        ]}),
+        "new_internal": ([receiver, (k, "In", "key")], u, {"new internal arenas": [
+            _event("allocate_internal", [_inout("ikeys"), _inout("ikids"), _inout("icount"), "key"], "fresh"),
+            _returns("fresh"),
+        ]}),
+        "write_internal": ([receiver, (u, "In", "node"), (u, "In", "from"), (u, "In", "count"), (k, "In", "key"), (u, "In", "child")], unit, {"write scratch to internal arenas": [
+            _event("write_internal_row", [_inout("ikeys"), _inout("ikids"), _inout("icount"), _slice("split_keys"), _slice("split_kids"),
+                "node", "from", "count", "key", "child"]), _returns(_UNIT),
+        ]}),
+    }
+
+def _read_hir(ctx, root, vesper, package):
+    capture(ctx, vesper, ["check", package, "--json"], root)
+    return json.decode(capture(ctx, vesper, ["emit", package, "--no-opt", "--emit", "hir", "--json"], root))
+
+def _verify(hir):
+    methods = _methods(hir)
+    constants = _constants(hir)
+    checked = []
+    for name, (params, result, cases) in _cases().items():
+        if methods[name]["result"] != result:
+            fail("Unexpected result type for " + name)
+        for path, trace in cases.items():
+            mismatch = _check(methods[name], params, trace, constants)
+            if mismatch:
+                return checked, name, path, mismatch
+            checked.append(name + ": " + path)
+    return checked, "", "", ""
+
+def check_btree_insert_flow(ctx, root, vesper):
+    """Check all loop exits/backedges, helper places and public return values."""
+    package = root + "/" + _PACKAGE
+    hir = _read_hir(ctx, root, vesper, package)
+    checked, method, path, mismatch = _verify(hir)
+    if mismatch:
+        fail("BTree %s / %s: %s" % (method, path, mismatch))
+    work = ctx.std.fs.mkdtemp()
+    ctx.defer(lambda: ctx.std.fs.remove_dir_all(work))
+    ctx.std.fs.create_dir_all(work + "/src")
+    ctx.std.fs.copy(package + "/Loom.toml", work + "/Loom.toml")
+    for entry in ctx.std.fs.read_dir(package + "/src"):
+        if entry.is_file and entry.path.endswith(".ves"):
+            ctx.std.fs.copy(package + "/src/" + entry.path, work + "/src/" + entry.path)
+    source = _PACKAGE + "/src/btree_edit.ves"
+    live = ctx.std.fs.read_to_string(root + "/" + source)
+    controls = []
+    for original, replacement, expected_method in [
+        ("self.kid(node, slot)", "self.kid(slot, node)", "insert"),
+        ("if n < INTERNAL_KEY_WIDTH", "if n <= INTERNAL_KEY_WIDTH", "insert_parent"),
+    ]:
+        if len(live.split(original)) != 2:
+            fail("Expected one BTree mutation site: " + original)
+        ctx.std.fs.write(work + "/src/btree_edit.ves", live.replace(original, replacement))
+        _, found, path, mismatch = _verify(_read_hir(ctx, root, vesper, work))
+        if found != expected_method or not mismatch:
+            fail("BTree flow admitted mutation: " + replacement)
+        controls.append(dict(method = found, path = path, original = original, replacement = replacement, mismatch = mismatch))
+    return dict(source = source, source_blob = capture(ctx, "git", ["hash-object", "--", source], root).strip(),
+                representation = "type-checked generic package HIR before optimization", paths = checked,
+                mutations = controls)
+
+replay_method = _check
+event = _event
+read_btree_hir = _read_hir

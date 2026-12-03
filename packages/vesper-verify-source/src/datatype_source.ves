@@ -22,14 +22,12 @@ use @vesper/front::kinds::{
     k_and, k_colon, k_colon_colon, k_comma, k_eof, k_eq_eq, k_fn, k_int, k_lower, k_upper,
     k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_l_bracket, k_r_bracket, k_enum, k_ne
 };
-use @vesper-std/verify::{from_decimal, to_u64};
 
 const BOOLEAN: Str = "bool";
 const WORD: Str = "u64";
 const FIRST_FRESH_NUMERAL: u64 = 2;
 const MAX_PARAMETERS: u64 = 16;
 const MAX_DEPTH: u64 = 16;
-const WORD_DECIMAL_DIGITS: u64 = 20;
 const LEMMA_LIMIT: u64 = 32;
 const SNAPSHOT_EQUALITY: Str = "=~=";
 
@@ -259,7 +257,9 @@ fn formals(
     while kind(in p) != k_r_paren() {
         let borrowed = take_word(inout p, in src, in "in");
         let owned = !borrowed && take_word(inout p, in src, in "sink");
-        if q.runtime && spells(in p, in src, in "result") { return false; }
+        if q.runtime && spells(in p, in src, in "result") {
+            return false;
+        }
         let name = match symbol(inout p, k_lower()) {
             Option::Some(v) => v,
             Option::None => return false
@@ -328,39 +328,46 @@ fn term_expected(
     let mut node = primary(inout p, in src, in layouts, inout q, depth, expected)?;
     while take(inout p, @vesper/front::kinds::k_dot()) {
         let sort = q.arena.sorts.try_get(node)?;
-        let layout = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))?;
-        if !layout.record {
+        if let Option::Some(layout) = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+            if !layout.record {
+                return Option::None;
+            }
+            if let Option::Some(variant) = layout.variants.try_get(0) {
+                let index = field_index(in variant.labels, symbol(inout p, k_lower())?)?;
+                if head(in q.arena, node) == variant.head {
+                    node = child(in q.arena, node, index);
+                    continue;
+                }
+                let mut cached: Option[u64] = Option::None;
+                for field in q.projections {
+                    if field.record == node && field.index == index {
+                        cached = Option::Some(field.node);
+                        break;
+                    }
+                }
+                if let Option::Some(value) = cached {
+                    node = value;
+                    continue;
+                }
+                // A struct has exactly one constructor. Its reconstruction defines
+                // total selectors even when the record is symbolic.
+                let mut fields = ChunkSeq::new[u64]();
+                for field_sort in variant.fields {
+                    let field = fresh(inout q, field_sort)?;
+                    q.projections
+                        .push(Projection { record: node, index: fields.len(), node: field });
+                    fields.push(field);
+                }
+                let view = term_node(inout q, variant.head, sort, true, in fields)?;
+                let fact = relation(inout q, node, view, true)?;
+                q.views.push(fact);
+                node = fields.try_get(index)?;
+            } else {
+                return Option::None;
+            }
+        } else {
             return Option::None;
         }
-        let variant = layout.variants.try_get(0)?;
-        let index = field_index(in variant.labels, symbol(inout p, k_lower())?)?;
-        if head(in q.arena, node) == variant.head {
-            node = child(in q.arena, node, index);
-            continue;
-        }
-        let mut cached: Option[u64] = Option::None;
-        for field in q.projections {
-            if field.record == node && field.index == index {
-                cached = Option::Some(field.node);
-                break;
-            }
-        }
-        if let Option::Some(value) = cached {
-            node = value;
-            continue;
-        }
-        // A struct has exactly one constructor. Its reconstruction defines
-        // total selectors even when the record is symbolic.
-        let mut fields = ChunkSeq::new[u64]();
-        for field_sort in variant.fields {
-            let field = fresh(inout q, field_sort)?;
-            q.projections.push(Projection { record: node, index: fields.len(), node: field });
-            fields.push(field);
-        }
-        let view = term_node(inout q, variant.head, sort, true, in fields)?;
-        let fact = relation(inout q, node, view, true)?;
-        q.views.push(fact);
-        node = fields.try_get(index)?;
     }
     Option::Some(node)
 }
@@ -376,14 +383,22 @@ fn primary(
     if depth >= MAX_DEPTH {
         return Option::None;
     }
-    if kind(in p) == k_int() {
+    if kind(in p) == k_int() || kind(in p) == @vesper/front::kinds::k_suffixed_int() {
         let first = w32(in p.tokens.start, p.pos);
         let end = token_end(in p.tokens, p.pos);
-        if wrapping_sub(end, first) > WORD_DECIMAL_DIGITS {
+        let digits = if kind(in p) == k_int() {
+            end
+        } else {
+            let suffix = @vesper/front::util::integer_suffix_start(in src, first, end);
+            if !src[suffix..end].eq(in WORD.as_bytes()) {
+                return Option::None;
+            }
+            suffix
+        };
+        let (valid, value) = @vesper/front::parse::integer_word(in src, first, digits);
+        if !valid {
             return Option::None;
         }
-        let mathematical = from_decimal(in src[first..end])?;
-        let value = to_u64(in mathematical)?;
         advance(inout p);
         return numeral(inout q, value);
     }
@@ -395,7 +410,9 @@ fn primary(
     }
     if kind(in p) == k_lower() {
         if let Option::Some(result) = q.visible_result {
-            if take_word(inout p, in src, in "result") { return Option::Some(result); }
+            if take_word(inout p, in src, in "result") {
+                return Option::Some(result);
+            }
         }
         let name = symbol(inout p, k_lower())?;
         return parameter(in q, name);
@@ -450,16 +467,21 @@ fn primary(
             }
             let mut field_sort: Option[u64] = Option::None;
             if let Option::Some(sort) = selected {
-                let layout = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))?;
-                for variant in layout.variants {
-                    if variant.name == ctor {
-                        let index = if record {
-                            field_index(in variant.labels, labels.try_get(fields.len())?)?
-                        } else {
-                            fields.len()
-                        };
-                        field_sort = variant.fields.try_get(index);
+                if let Option::Some(layout) = layouts
+                    .try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))
+                {
+                    for variant in layout.variants {
+                        if variant.name == ctor {
+                            let index = if record {
+                                field_index(in variant.labels, labels.try_get(fields.len())?)?
+                            } else {
+                                fields.len()
+                            };
+                            field_sort = variant.fields.try_get(index);
+                        }
                     }
+                } else {
+                    return Option::None;
                 }
             }
             let field = match shorthand {
@@ -504,13 +526,24 @@ fn primary(
                 advance(inout p);
                 while take(inout p, @vesper/front::kinds::k_dot()) {
                     let sort = selected?;
-                    let layout = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))?;
-                    if !layout.record {
+                    if let Option::Some(layout) = layouts
+                        .try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))
+                    {
+                        if !layout.record {
+                            return Option::None;
+                        }
+                        if let Option::Some(variant) = layout.variants.try_get(0) {
+                            let index = field_index(
+                                in variant.labels,
+                                symbol(inout p, k_lower())?
+                            )?;
+                            selected = variant.fields.try_get(index);
+                        } else {
+                            return Option::None;
+                        }
+                    } else {
                         return Option::None;
                     }
-                    let variant = layout.variants.try_get(0)?;
-                    let index = field_index(in variant.labels, symbol(inout p, k_lower())?)?;
-                    selected = variant.fields.try_get(index);
                 }
             }
         }
@@ -521,38 +554,41 @@ fn primary(
     let mut ordered = ChunkSeq::new[u64]();
     for i in 0..layouts.len() {
         let sort = wrapping_add(i, FIRST_NOMINAL_SORT);
-        let layout = layouts.try_get(i)?;
-        if layout.name == name
-            && layout.record == record
-            && (selected == Option::None || selected == Option::Some(sort))
-        {
-            for variant in layout.variants {
-                if variant.name == ctor
-                    && variant.fields.len() == fields.len()
-                    && (selected != Option::None || variant.infers_arguments)
-                {
-                    let mut compatible = true;
-                    let mut args = ChunkSeq::new[u64]();
-                    for j in 0..fields.len() {
-                        let index = if record {
-                            field_index(in labels, variant.labels.try_get(j)?)?
-                        } else {
-                            j
-                        };
-                        let node = fields.try_get(index)?;
-                        args.push(node);
-                        compatible = compatible
-                            && q.arena.sorts.try_get(node) == variant.fields.try_get(j);
-                    }
-                    if compatible {
-                        if result != Option::None {
-                            return Option::None;
+        if let Option::Some(layout) = layouts.try_get(i) {
+            if layout.name == name
+                && layout.record == record
+                && (selected == Option::None || selected == Option::Some(sort))
+            {
+                for variant in layout.variants {
+                    if variant.name == ctor
+                        && variant.fields.len() == fields.len()
+                        && (selected != Option::None || variant.infers_arguments)
+                    {
+                        let mut compatible = true;
+                        let mut args = ChunkSeq::new[u64]();
+                        for j in 0..fields.len() {
+                            let index = if record {
+                                field_index(in labels, variant.labels.try_get(j)?)?
+                            } else {
+                                j
+                            };
+                            let node = fields.try_get(index)?;
+                            args.push(node);
+                            compatible = compatible
+                                && q.arena.sorts.try_get(node) == variant.fields.try_get(j);
                         }
-                        result = Option::Some((variant.head, sort));
-                        ordered = args;
+                        if compatible {
+                            if result != Option::None {
+                                return Option::None;
+                            }
+                            result = Option::Some((variant.head, sort));
+                            ordered = args;
+                        }
                     }
                 }
             }
+        } else {
+            return Option::None;
         }
     }
     if selected == Option::None && result == Option::None {
@@ -624,12 +660,15 @@ fn operator(
             continue;
         }
         seen.push(next);
-        let layout = layouts.try_get(wrapping_sub(next, FIRST_NOMINAL_SORT))?;
-        if layout.rigid {
+        if let Option::Some(layout) = layouts.try_get(wrapping_sub(next, FIRST_NOMINAL_SORT)) {
+            if layout.rigid {
+                return Option::None;
+            }
+            for variant in layout.variants {
+                pending.extend(in variant.fields.as_slice());
+            }
+        } else {
             return Option::None;
-        }
-        for variant in layout.variants {
-            pending.extend(in variant.fields.as_slice());
         }
     }
     Option::Some(Option::Some(equal))
@@ -671,8 +710,10 @@ fn pattern_variant(inout p: Parser, in layout: Layout) -> Option[u64] {
     }
     let ctor = symbol(inout p, k_upper())?;
     for i in 0..layout.variants.len() {
-        if layout.variants.try_get(i)?.name == ctor {
-            return Option::Some(i);
+        if let Option::Some(variant) = layout.variants.try_get(i) {
+            if variant.name == ctor {
+                return Option::Some(i);
+            }
         }
     }
     Option::None
@@ -700,54 +741,69 @@ fn pattern_fields(
     if depth >= MAX_DEPTH {
         return Option::None;
     }
-    let layout = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))?;
-    let variant = layout.variants.try_get(index)?;
-    let mut fields = ChunkSeq::new[u64]();
-    if variant.fields.len() != 0 {
-        if !wildcard && !take(inout p, k_l_paren()) {
-            return Option::None;
-        }
-        for field_sort in variant.fields {
-            if !wildcard && fields.len() != 0 && !take(inout p, k_comma()) {
-                return Option::None;
-            }
-            let field = if !wildcard && kind(in p) == k_upper() {
-                let inner = layouts.try_get(wrapping_sub(field_sort, FIRST_NOMINAL_SORT))?;
-                if inner.variants.len() != 1 || pattern_variant(inout p, in inner)? != 0 {
+    if let Option::Some(layout) = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+        if let Option::Some(variant) = layout.variants.try_get(index) {
+            let mut fields = ChunkSeq::new[u64]();
+            if variant.fields.len() != 0 {
+                if !wildcard && !take(inout p, k_l_paren()) {
                     return Option::None;
                 }
-                pattern_fields(
-                    inout p,
-                    in src,
-                    in layouts,
-                    inout q,
-                    scope,
-                    field_sort,
-                    0,
-                    wrapping_add(depth, 1),
-                    false
-                )?
-            } else {
-                let field = fresh(inout q, field_sort)?;
-                if !wildcard && !take_word(inout p, in src, in "_") {
-                    if q.runtime && spells(in p, in src, in "result") { return Option::None; }
-                    let capture = symbol(inout p, k_lower())?;
-                    for j in scope..q.parameters.len() {
-                        if q.parameters.try_get(j)?.name == capture {
+                for field_sort in variant.fields {
+                    if !wildcard && fields.len() != 0 && !take(inout p, k_comma()) {
+                        return Option::None;
+                    }
+                    let field = if !wildcard && kind(in p) == k_upper() {
+                        if let Option::Some(inner) = layouts
+                            .try_get(wrapping_sub(field_sort, FIRST_NOMINAL_SORT))
+                        {
+                            if inner.variants.len() != 1
+                                || pattern_variant(inout p, in inner)? != 0
+                            {
+                                return Option::None;
+                            }
+                            pattern_fields(
+                                inout p,
+                                in src,
+                                in layouts,
+                                inout q,
+                                scope,
+                                field_sort,
+                                0,
+                                wrapping_add(depth, 1),
+                                false
+                            )?
+                        } else {
                             return Option::None;
                         }
-                    }
-                    q.parameters.push(Parameter { name: capture, node: field });
+                    } else {
+                        let field = fresh(inout q, field_sort)?;
+                        if !wildcard && !take_word(inout p, in src, in "_") {
+                            if q.runtime && spells(in p, in src, in "result") {
+                                return Option::None;
+                            }
+                            let capture = symbol(inout p, k_lower())?;
+                            for j in scope..q.parameters.len() {
+                                if q.parameters.try_get(j)?.name == capture {
+                                    return Option::None;
+                                }
+                            }
+                            q.parameters.push(Parameter { name: capture, node: field });
+                        }
+                        field
+                    };
+                    fields.push(field);
                 }
-                field
-            };
-            fields.push(field);
-        }
-        if !wildcard && !take(inout p, k_r_paren()) {
+                if !wildcard && !take(inout p, k_r_paren()) {
+                    return Option::None;
+                }
+            }
+            term_node(inout q, variant.head, sort, true, in fields)
+        } else {
             return Option::None;
         }
+    } else {
+        return Option::None;
     }
-    term_node(inout q, variant.head, sort, true, in fields)
 }
 
 fn contains(in seen: ChunkSeq[u64], index: u64) -> bool {
@@ -776,7 +832,8 @@ fn match_goal(
     if depth >= MAX_DEPTH || goals.len() >= MAX_ATOMS {
         return Option::None;
     }
-    if take(inout p, k_l_paren()) {
+    let block = q.runtime && q.visible_result == Option::None && kind(in p) == k_l_brace();
+    if take(inout p, if block { k_l_brace() } else { k_l_paren() }) {
         match_goal(
             inout p,
             in src,
@@ -788,7 +845,7 @@ fn match_goal(
             expected,
             wrapping_add(depth, 1)
         )?;
-        if !take(inout p, k_r_paren()) {
+        if !take(inout p, if block { k_r_brace() } else { k_r_paren() }) {
             return Option::None;
         }
         return Option::Some(true);
@@ -828,82 +885,85 @@ fn match_goal(
     }
     let scrutinee = term(inout p, in src, in layouts, inout q, 0)?;
     let sort = q.arena.sorts.try_get(scrutinee)?;
-    let layout = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT))?;
-    if layout.rigid {
-        return Option::None;
-    }
-    if !take(inout p, k_l_brace()) {
-        return Option::None;
-    }
-    let mut seen = ChunkSeq::new[u64]();
-    while kind(in p) != k_r_brace() {
-        let wildcard = take_word(inout p, in src, in "_");
-        let mut cases = ChunkSeq::new[u64]();
-        if wildcard {
-            for i in 0..layout.variants.len() {
-                if !contains(in seen, i) {
-                    cases.push(i);
-                }
-            }
-        } else {
-            let index = pattern_variant(inout p, in layout)?;
-            if contains(in seen, index) {
-                return Option::None;
-            }
-            cases.push(index);
-        }
-        if cases.len() == 0 {
+    if let Option::Some(layout) = layouts.try_get(wrapping_sub(sort, FIRST_NOMINAL_SORT)) {
+        if layout.rigid {
             return Option::None;
         }
-        let arm = p.pos;
-        for index in cases {
-            seen.push(index);
-            p.pos = arm;
-            let scope = q.parameters.len();
-            let constructor = pattern_fields(
-                inout p,
-                in src,
-                in layouts,
-                inout q,
-                scope,
-                sort,
-                index,
-                depth,
-                wildcard
-            )?;
-            if !take(inout p, @vesper/front::kinds::k_fat_arrow()) {
+        if !take(inout p, k_l_brace()) {
+            return Option::None;
+        }
+        let mut seen = ChunkSeq::new[u64]();
+        while kind(in p) != k_r_brace() {
+            let wildcard = take_word(inout p, in src, in "_");
+            let mut cases = ChunkSeq::new[u64]();
+            if wildcard {
+                for i in 0..layout.variants.len() {
+                    if !contains(in seen, i) {
+                        cases.push(i);
+                    }
+                }
+            } else {
+                let index = pattern_variant(inout p, in layout)?;
+                if contains(in seen, index) {
+                    return Option::None;
+                }
+                cases.push(index);
+            }
+            if cases.len() == 0 {
                 return Option::None;
             }
-            let path = guards.len();
-            guards.push(relation(inout q, scrutinee, constructor, true)?);
-            loop {
-                let arm_start = w32(in p.tokens.start, p.pos);
-                match_goal(
+            let arm = p.pos;
+            for index in cases {
+                seen.push(index);
+                p.pos = arm;
+                let scope = q.parameters.len();
+                let constructor = pattern_fields(
                     inout p,
                     in src,
                     in layouts,
                     inout q,
-                    inout guards,
-                    inout goals,
-                    arm_start,
-                    expected,
-                    wrapping_add(depth, 1)
+                    scope,
+                    sort,
+                    index,
+                    depth,
+                    wildcard
                 )?;
-                if expected != Option::None || !take(inout p, k_and()) {
-                    break;
+                if !take(inout p, @vesper/front::kinds::k_fat_arrow()) {
+                    return Option::None;
                 }
+                let path = guards.len();
+                guards.push(relation(inout q, scrutinee, constructor, true)?);
+                loop {
+                    let arm_start = w32(in p.tokens.start, p.pos);
+                    match_goal(
+                        inout p,
+                        in src,
+                        in layouts,
+                        inout q,
+                        inout guards,
+                        inout goals,
+                        arm_start,
+                        expected,
+                        wrapping_add(depth, 1)
+                    )?;
+                    if expected != Option::None || !take(inout p, k_and()) {
+                        break;
+                    }
+                }
+                guards.truncate(path);
+                q.parameters.truncate(scope);
             }
-            guards.truncate(path);
-            q.parameters.truncate(scope);
+            if !take(inout p, k_comma()) {
+                break;
+            }
         }
-        if !take(inout p, k_comma()) {
-            break;
+        if seen.len() != layout.variants.len() || !take(inout p, k_r_brace()) {
+            return Option::None;
         }
-    }
-    if seen.len() != layout.variants.len() || !take(inout p, k_r_brace()) {
+        Option::Some(true)
+    } else {
         return Option::None;
     }
-    Option::Some(true)
 }
 
 fn literal(fact: Condition, opposite: bool) -> u64 {
@@ -944,7 +1004,7 @@ fn proof(
     in layouts: ChunkSeq[Layout],
     inout q: Query,
     signature_start: u64,
-    definitions_end: u64,
+    in definitions: Slice[u8],
     item_start: u64,
     budget: u64,
     inout receipts: Receipts
@@ -954,7 +1014,9 @@ fn proof(
         return invalid;
     }
     let result = if q.runtime {
-        if !take_word(inout p, in src, in "->") { return invalid; }
+        if !take_word(inout p, in src, in "->") {
+            return invalid;
+        }
         let sort = match read_sort(inout p, in src, in layouts, 0) {
             Option::Some(sort) => sort,
             Option::None => return invalid
@@ -1019,21 +1081,37 @@ fn proof(
     let mut returns = ChunkSeq::new[Goal]();
     if let Option::Some(node) = result {
         let mut guards = ChunkSeq::new[Condition]();
-        if match_goal(inout p, in src, in layouts, inout q, inout guards, inout returns,
-            p.last_end, Option::Some((node, true)), 0) == Option::None || returns.len() == 0 {
+        if match_goal(
+            inout p,
+            in src,
+            in layouts,
+            inout q,
+            inout guards,
+            inout returns,
+            p.last_end,
+            Option::Some((node, true)),
+            0
+        )
+            == Option::None
+            || returns.len() == 0
+        {
             return invalid;
         }
     }
-    if !take(inout p, k_r_brace()) { return invalid; }
+    if !take(inout p, k_r_brace()) {
+        return invalid;
+    }
     if q.runtime {
         // Check the original executable bytes, retaining both signature and body.
         // Every accepted body term is a formal, a selector, a constructor or a
         // match leaf, so it has no external function dependencies.
         let mut executable = ChunkSeq::new[u8]();
-        executable.extend(in src[..definitions_end]);
+        executable.extend(in definitions);
         executable.extend(in src[item_start..q.clauses_start]);
         executable.extend(in src[q.clauses_end..p.last_end]);
-        if !declarations_typed(in executable.as_slice()) { return invalid; }
+        if !declarations_typed(in executable.as_slice()) {
+            return invalid;
+        }
     }
     required.extend(in q.views.as_slice());
     if !witnessed(
@@ -1062,44 +1140,44 @@ fn proof(
     }
     let branches = if q.runtime { returns.len() } else { 1 };
     for branch in 0..branches {
-      for goal in goals {
-        let mut premises = ChunkSeq::new[Condition]();
-        premises.extend(in required.as_slice());
-        if q.runtime {
-            let leaf = match returns.try_get(branch) {
-                Option::Some(v) => v,
-                Option::None => return invalid
+        for goal in goals {
+            let mut premises = ChunkSeq::new[Condition]();
+            premises.extend(in required.as_slice());
+            if q.runtime {
+                if let Option::Some(leaf) = returns.try_get(branch) {
+                    premises.extend(in leaf.guards.as_slice());
+                    premises.push(leaf.fact);
+                } else {
+                    return invalid;
+                }
+            }
+            premises.extend(in goal.guards.as_slice());
+            if contradicted(
+                in q,
+                in premises,
+                Option::Some(goal.fact),
+                in src[goal.start..goal.end],
+                budget,
+                inout receipts
+            ) {
+                continue;
+            }
+            let negated = Condition { atom: goal.fact.atom, equal: !goal.fact.equal };
+            let status = if witnessed(
+                in layouts,
+                in q.numbers,
+                in q.arena,
+                in q.projections,
+                in premises,
+                Option::Some(negated),
+                budget
+            ) {
+                REFUTED
+            } else {
+                UNKNOWN
             };
-            premises.extend(in leaf.guards.as_slice());
-            premises.push(leaf.fact);
+            return Report { status: status, start: goal.start, end: goal.end };
         }
-        premises.extend(in goal.guards.as_slice());
-        if contradicted(
-            in q,
-            in premises,
-            Option::Some(goal.fact),
-            in src[goal.start..goal.end],
-            budget,
-            inout receipts
-        ) {
-            continue;
-        }
-        let negated = Condition { atom: goal.fact.atom, equal: !goal.fact.equal };
-        let status = if witnessed(
-            in layouts,
-            in q.numbers,
-            in q.arena,
-            in q.projections,
-            in premises,
-            Option::Some(negated),
-            budget
-        ) {
-            REFUTED
-        } else {
-            UNKNOWN
-        };
-        return Report { status: status, start: goal.start, end: goal.end };
-      }
     }
     unlocated(VERIFIED)
 }
@@ -1119,8 +1197,7 @@ pub fn check(
         Option::Some(v) => v,
         Option::None => return invalid,
     };
-    let definitions_end = p.last_end;
-    if p.last_end != 0 && !declarations_typed(in src[..p.last_end]) {
+    if registry.source.len() != 0 && !declarations_typed(in registry.source.as_slice()) {
         return invalid;
     }
     let mut erased = ChunkSeq::new[u8]();
@@ -1129,6 +1206,9 @@ pub fn check(
     }
     let mut found = false;
     while kind(in p) != k_eof() {
+        if self::datatype_layout::skip(inout p, in registry) {
+            continue;
+        }
         let start = w32(in p.tokens.start, p.pos);
         let ghost = take_word(inout p, in src, in "@");
         if ghost && !take_word(inout p, in src, in "proof") {
@@ -1165,7 +1245,7 @@ pub fn check(
                 in registry.layouts,
                 inout q,
                 signature_start,
-                definitions_end,
+                in registry.source.as_slice(),
                 start,
                 budget,
                 inout receipts

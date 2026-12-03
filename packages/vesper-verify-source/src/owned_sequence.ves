@@ -8,16 +8,15 @@ use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
 use @vesper/front::kinds::{k_eof, k_lower, k_upper};
 use @vesper/front::lex::token_end;
 use @vesper/front::util::w32;
-use @vesper/place-ir::{Op, PoolKind, Tag};
+use self::record_layout::Name;
+use self::sequence_store::Operation;
+use @vesper/front::parse::integer_word;
 
 const EMPTY_VIEW: Str = "seq_new";
 const APPENDED: Str = "appended";
-const NEW_LABEL: Str = "New";
-const PUSH_LABEL: Str = "Push";
 
 struct Root {
     name: u32,
-    entry: bool,
     writable: bool,
     suffix: ChunkSeq[u32]
 }
@@ -32,6 +31,12 @@ fn ident(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
         return Option::None;
     }
     symbol(inout p, k_lower())
+}
+fn placed(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
+    let start = w32(in p.tokens.start, p.pos);
+    let end = token_end(in p.tokens, p.pos);
+    let sym = ident(inout p, in src)?;
+    Option::Some(Name { sym: sym, start: start, end: end })
 }
 fn has(in values: ChunkSeq[u32], id: u32) -> bool {
     for v in values {
@@ -98,12 +103,7 @@ pub fn check(
             {
                 return Option::None;
             }
-            roots.push(Root {
-                name: id,
-                entry: true,
-                writable: true,
-                suffix: ChunkSeq::new[u32]()
-            });
+            roots.push(Root { name: id, writable: true, suffix: ChunkSeq::new[u32]() });
         } else {
             if symbol(inout p, k_upper()) != Option::Some(ty) {
                 return Option::None;
@@ -117,6 +117,7 @@ pub fn check(
     if !take_word(inout p, in src, in ")") {
         return Option::None;
     }
+    let entry_count = roots.len();
     let mut returns = false;
     if take_word(inout p, in src, in "->") {
         if take_word(inout p, in src, in self::slice_word::CHUNK_SEQ) {
@@ -172,12 +173,13 @@ pub fn check(
     if !take_word(inout p, in src, in "{") {
         return Option::None;
     }
-    let mut events = ChunkSeq::new[bool]();
+    let mut events = ChunkSeq::new[Operation]();
     let mut returned: Option[u64] = Option::None;
     while kind(in p) != @vesper/front::kinds::k_r_brace() {
         if take_word(inout p, in src, in "let") {
             let mutable = take_word(inout p, in src, in "mut");
-            let id = ident(inout p, in src)?;
+            let slot = placed(inout p, in src)?;
+            let id = slot.sym;
             if index(in roots, id) != Option::None
                 || has(in values, id)
                 || !words(inout p, in src, in "= ChunkSeq :: new")
@@ -186,30 +188,50 @@ pub fn check(
             {
                 return Option::None;
             }
-            roots.push(Root {
-                name: id,
-                entry: false,
-                writable: mutable,
-                suffix: ChunkSeq::new[u32]()
-            });
-            events.push(true);
+            roots.push(Root { name: id, writable: mutable, suffix: ChunkSeq::new[u32]() });
+            events.push(Operation::Allocate(slot));
         } else {
-            let id = ident(inout p, in src)?;
-            let owner = index(in roots, id)?;
+            let receiver = placed(inout p, in src)?;
+            let owner = index(in roots, receiver.sym)?;
             if spells(in p, in src, in "}") {
                 // An inout parameter is borrowed. Moving it out would leave
                 // the caller's root uninitialized at function exit.
-                if roots.try_get(owner)?.entry {
+                if owner < entry_count {
                     return Option::Some(unlocated(INVALID));
                 }
                 returned = Option::Some(owner);
                 break;
             }
-            if !words(inout p, in src, in ". push (") {
+            if !take_word(inout p, in src, in ".") {
                 return Option::None;
             }
-            let value = ident(inout p, in src)?;
-            if !has(in values, value) || !words(inout p, in src, in ") ;") {
+            let mut at: Option[u64] = Option::None;
+            if take_word(inout p, in src, in "try_set") {
+                // A fresh root has a completely known length at each store.
+                if owner < entry_count
+                    || !take_word(inout p, in src, in "(")
+                    || kind(in p) != @vesper/front::kinds::k_int()
+                {
+                    return Option::None;
+                }
+                let (ok, word) = integer_word(
+                    in src,
+                    w32(in p.tokens.start, p.pos),
+                    token_end(in p.tokens, p.pos)
+                );
+                if !ok {
+                    return Option::None;
+                }
+                self::boolean_contract::advance(inout p);
+                if !take_word(inout p, in src, in ",") {
+                    return Option::None;
+                }
+                at = Option::Some(word);
+            } else if !words(inout p, in src, in "push (") {
+                return Option::None;
+            }
+            let value = placed(inout p, in src)?;
+            if !has(in values, value.sym) || !words(inout p, in src, in ") ;") {
                 return Option::None;
             }
             match roots.try_get_mut(owner) {
@@ -217,11 +239,19 @@ pub fn check(
                     if !r.writable {
                         return Option::Some(unlocated(INVALID));
                     }
-                    r.suffix.push(value);
+                    match at {
+                        Option::Some(i) => {
+                            let written = r.suffix.try_set(i, value.sym);
+                            events.push(Operation::WriteLiteral(receiver, i, value));
+                        },
+                        Option::None => {
+                            r.suffix.push(value.sym);
+                            events.push(Operation::Append(receiver, value));
+                        },
+                    }
                 },
                 Option::None => return Option::None,
             }
-            events.push(false);
         }
     }
     if !take_word(inout p, in src, in "}")
@@ -242,47 +272,30 @@ pub fn check(
         Option::Some(ir) => ir,
         Option::None => return Option::Some(unlocated(INVALID)),
     };
-    if l.program.fn_count() != 1 {
-        return Option::Some(unlocated(INVALID));
-    }
-    let mut consumed: u64 = 0;
-    for i in 0..l.program.insts.len() {
-        let ins = l.program.inst(i);
-        if ins.op == Op::Seq {
-            if ins.n == 0 || l.program.tag(ins.a) != Tag::Pool {
-                return Option::Some(unlocated(INVALID));
-            }
-            let op = l.program.pool_row(l.program.op(ins.a));
-            let allocate = match events.try_get(consumed) {
-                Option::Some(v) => v,
-                Option::None => return Option::Some(unlocated(INVALID)),
-            };
-            let label = if allocate { NEW_LABEL } else { PUSH_LABEL };
-            if op.kind != PoolKind::MakeSeq || !l.ctx.names.spells(op.label, in label.as_bytes()) {
-                return Option::Some(unlocated(INVALID));
-            }
-            consumed = wrapping_add(consumed, 1);
-        }
-    }
-    if consumed != events.len() {
+    if !self::sequence_store::agree(in l, in src, in events) {
         return Option::Some(unlocated(INVALID));
     }
     let selected = match target {
         Option::Some(i) => i,
         Option::None => returned?
     };
-    let actual = roots.try_get(selected)?;
-    let base = if actual.entry {
+    let base = if selected < entry_count {
         Option::Some(selected)
     } else {
         Option::None
     };
-    let mut equal = base == prefix && actual.suffix.len() == expected.len();
-    for j in 0..expected.len() {
-        if actual.suffix.try_get(j) != expected.try_get(j) {
-            equal = false;
-        }
-    }
+    let equal = match roots.try_get(selected) {
+        Option::Some(actual) => {
+            let mut same = base == prefix && actual.suffix.len() == expected.len();
+            for j in 0..expected.len() {
+                if actual.suffix.try_get(j) != expected.try_get(j) {
+                    same = false;
+                }
+            }
+            same
+        },
+        Option::None => return Option::None,
+    };
     // Distinct entry roots may have different lengths. For equal prefixes,
     // different lengths or unequal generic arguments witness inequality.
     if !equal {

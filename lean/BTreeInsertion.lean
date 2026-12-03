@@ -4,6 +4,8 @@
    and writes implement these list operations is a separate obligation. -/
 import Std
 
+noncomputable section
+
 namespace Vesper.BTreeInsertion
 
 def splice (xs : List α) (pos : Nat) (entry : α) : List α :=
@@ -39,7 +41,7 @@ theorem ordered_insert {lt : α → α → Prop} (pre post : List α) (entry : �
 
 -- leaf_pos scans while the candidate compares Less. In the fresh-binding
 -- branch every existing key compares strictly on one side of the new key.
-def leafPos (lt : α → α → Prop) [DecidableRel lt] (key : α) : List α → Nat
+noncomputable def leafPos (lt : α → α → Prop) [DecidableRel lt] (key : α) : List α → Nat
   | [] => 0
   | a :: rest => if lt a key then leafPos lt key rest + 1 else 0
 
@@ -142,7 +144,7 @@ theorem internal_split_preserves_rows (keys : List K) (children : List C)
 -- An occupied internal row has one leftmost child and one right child per
 -- separator. This is child_slot's scan: equality continues into the right
 -- child. The child can itself be a lookup on an arbitrarily deep subtree.
-def route (cmp : K → K → Ordering) (q : K) (first : C) : List (K × C) → C
+noncomputable def route (cmp : K → K → Ordering) (q : K) (first : C) : List (K × C) → C
   | [] => first
   | (sep, child) :: rest =>
     if cmp q sep = .lt then first else route cmp q child rest
@@ -173,7 +175,7 @@ structure SearchFrame (K V : Type) where
   before : List (Lookup K V × K)
   after : List (K × Lookup K V)
 
-def routeBefore (cmp : K → K → Ordering) (q : K) (focused : Option V) :
+noncomputable def routeBefore (cmp : K → K → Ordering) (q : K) (focused : Option V) :
     List (Lookup K V × K) → Option V
   | [] => focused
   | (child, sep) :: rest => if cmp q sep = .lt then child q else routeBefore cmp q focused rest
@@ -231,7 +233,7 @@ theorem SearchFrame.lookup_edit (frame : SearchFrame K V) (cmp : K → K → Ord
 
 -- Frames are top-down, as recorded by insert. Rebuilding them from the
 -- bottom applies lookup at each ancestor to the rebuilt child.
-def stackLookup (cmp : K → K → Ordering) (frames : List (SearchFrame K V))
+noncomputable def stackLookup (cmp : K → K → Ordering) (frames : List (SearchFrame K V))
     (focus : Lookup K V) : Lookup K V :=
   frames.foldr (fun f child => f.lookup cmp child) focus
 
@@ -284,7 +286,7 @@ theorem search_insert_through_ancestors (cmp : K → K → Ordering) (laws : Ord
 
 -- Follow the very same separator comparisons to construct the path, retaining
 -- concrete node identifiers for descent and lookup functions for the siblings.
-def selectFrame (cmp : K → K → Ordering) (key : K) (search : C → Lookup K V)
+noncomputable def selectFrame (cmp : K → K → Ordering) (key : K) (search : C → Lookup K V)
     (first : C) : List (K × C) → C × SearchFrame K V
   | [] => (first, ⟨[], []⟩)
   | (sep, child) :: rest =>
@@ -317,14 +319,14 @@ theorem selectFrame_follows_route (cmp : K → K → Ordering) (key : K)
 
 -- An arena supplies a node's first child and the occupied separator/child
 -- pairs. At height zero find_leaf stops and position searches the leaf.
-def findNode (cmp : K → K → Ordering) (row : C → C × List (K × C))
+noncomputable def findNode (cmp : K → K → Ordering) (row : C → C × List (K × C))
     (key : K) : Nat → C → C
   | 0, node => node
   | h + 1, node =>
     let (first, children) := row node
     findNode cmp row key h (route cmp key first children)
 
-def ancestorStack (cmp : K → K → Ordering) (row : C → C × List (K × C))
+noncomputable def ancestorStack (cmp : K → K → Ordering) (row : C → C × List (K × C))
     (leaf : C → Lookup K V) (key : K) : Nat → C → List (SearchFrame K V)
   | 0, _ => []
   | h + 1, node =>
@@ -436,7 +438,7 @@ theorem untouched_search (cmp : K → K → Ordering) (row : C → C × List (K 
 
 -- As in position, search stops at the first occupied key that is not less
 -- than the query. At that position only comparator equality observes a value.
-def leafLookup (cmp : K → K → Ordering) (q : K) : List (K × V) → Option V
+noncomputable def leafLookup (cmp : K → K → Ordering) (q : K) : List (K × V) → Option V
   | [] => none
   | (head, value) :: tail =>
     match cmp head q with
@@ -444,7 +446,7 @@ def leafLookup (cmp : K → K → Ordering) (q : K) : List (K × V) → Option V
     | .eq => some value
     | .gt => none
 
-def editBinding (cmp : K → K → Ordering) (key : K) (value : V) :
+noncomputable def editBinding (cmp : K → K → Ordering) (key : K) (value : V) :
     List (K × V) → List (K × V)
   | [] => [(key, value)]
   | (head, previous) :: tail =>
@@ -623,5 +625,139 @@ theorem leaf_separator_routes_lookup (cmp : K → K → Ordering) (laws : OrderL
     have afterPivot := (laws.reverse pivot q).mpr h
     simpa [h] using leaf_skip_prefix cmp q left ((pivot, v) :: rest)
       (fun p hp => laws.strict_trans p.1 pivot q (boundary p hp) afterPivot)
+
+-- The physical scans in BTreeSearch.leaf_slot and BTreeSearch.child_slot
+-- return these first indices. Equality stops a leaf scan and continues a
+-- separator scan, including for distinct comparator-equivalent keys.
+theorem leaf_slot_is_leaf_pos (cmp : K → K → Ordering) (q : K) (row : List K) :
+    row.findIdx (fun x => !decide (cmp x q = .lt)) =
+      leafPos (fun a b => cmp a b = .lt) q row := by
+  induction row with
+  | nil => rfl
+  | cons x xs ih =>
+    by_cases less : cmp x q = .lt <;> simp [List.findIdx_cons, leafPos, less, ih]
+
+theorem child_slot_selects_route (cmp : K → K → Ordering) (q : K) (first : C)
+    (row : List (K × C)) :
+    (first :: row.map Prod.snd)[(row.map Prod.fst).findIdx (fun sep => decide (cmp q sep = .lt))]?
+      = some (route cmp q first row) := by
+  induction row generalizing first with
+  | nil => rfl
+  | cons p xs ih =>
+    obtain ⟨sep, next⟩ := p
+    by_cases less : cmp q sep = .lt
+    · simp [route, List.findIdx_cons, less]
+    · simpa [route, List.findIdx_cons, less] using ih next
+
+
+-- The flat storage uses a dense identifier in each occupied leaf entry.
+-- Resolving that identifier is the final step of get, including for affine
+-- values that have neither a comparator nor an equality operation.
+private def readId (values : Array V) (id : Option UInt64) : Option V :=
+  id.bind (fun slot => values[slot.toNat]?)
+
+private theorem equal_right (cmp : K → K → Ordering) (laws : OrderLaws cmp)
+    {a b : K} (equiv : cmp a b = .eq) (x : K) : cmp x a = cmp x b := by
+  have lx := laws.equal_left equiv x
+  have ax := laws.reverse a x
+  have bx := laws.reverse b x
+  have xa := laws.reverse x a
+  have xb := laws.reverse x b
+  cases ha : cmp x a <;> cases hb : cmp x b <;> simp_all
+
+private theorem route_equiv (cmp : K → K → Ordering) (laws : OrderLaws cmp)
+    {a b : K} (equiv : cmp a b = .eq) (first : C) (children : List (K × C)) :
+    route cmp a first children = route cmp b first children := by
+  induction children generalizing first with
+  | nil => rfl
+  | cons p rest ih =>
+    rcases p with ⟨sep, next⟩
+    simp [route, laws.equal_left equiv sep, ih]
+
+private theorem node_equiv (cmp : K → K → Ordering) (laws : OrderLaws cmp)
+    {a b : K} (equiv : cmp a b = .eq) (row : C → C × List (K × C)) (height : Nat) (root : C) :
+    findNode cmp row a height root = findNode cmp row b height root := by
+  induction height generalizing root with
+  | zero => rfl
+  | succ h ih => simp only [findNode, route_equiv cmp laws equiv, ih]
+
+private theorem lookup_equiv (cmp : K → K → Ordering) (laws : OrderLaws cmp)
+    {a b : K} (equiv : cmp a b = .eq) (entries : List (K × V)) :
+    leafLookup cmp a entries = leafLookup cmp b entries := by
+  induction entries with
+  | nil => rfl
+  | cons p tail ih =>
+    rcases p with ⟨key, val⟩
+    simp only [leafLookup, equal_right cmp laws equiv key, ih]
+
+noncomputable def findId (cmp : K → K → Ordering) (row : C → C × List (K × C))
+    (occupied : C → List (K × UInt64)) (root : C) (height : Nat) (q : K) :=
+  leafLookup cmp q (occupied (findNode cmp row q height root))
+
+-- A replacement reuses the value slot the key search found. A fresh insert
+-- stores the old arena length in the leaf before looking through the grown
+-- arena. Both updates use the same physical operations as the extracted
+-- replace_value and push_value workers.
+noncomputable def denseInsert (cmp : K → K → Ordering) (row : C → C × List (K × C))
+    (occupied : C → List (K × UInt64)) (root : C) (height : Nat)
+    (values : Array V) (key : K) (val : V) : Option V × Lookup K V :=
+  let search := findId cmp row occupied root height
+  match search key with
+  | some id =>
+    (values[id.toNat]?, fun q => readId (values.setIfInBounds id.toNat val) (search q))
+  | none =>
+    let leaf := fun c q => leafLookup cmp q (occupied c)
+    let focus := findNode cmp row key height root
+    let frames := ancestorStack cmp row leaf key height root
+    let edited := editBinding cmp key values.size.toUInt64 (occupied focus)
+    (none, fun q => readId (values.push val) (stackLookup cmp frames (fun x => leafLookup cmp x edited) q))
+
+theorem dense_insert_readback (cmp : K → K → Ordering) (laws : OrderLaws cmp)
+    (row : C → C × List (K × C)) (occupied : C → List (K × UInt64))
+    (root : C) (height : Nat) (key q : K) (values : Array V) (reverseKeys : Array K)
+    (val : V) (room : values.size < UInt64.size)
+    (valid : ∀ k slot, findId cmp row occupied root height k = some slot →
+      slot.toNat < values.size ∧ ∃ representative, reverseKeys[slot.toNat]? = some representative ∧
+        cmp representative k = .eq) :
+    let old := fun k => readId values (findId cmp row occupied root height k)
+    let (prev, get) := denseInsert cmp row occupied root height values key val
+    prev = old key ∧ get q = if cmp key q = .eq then some val else old q := by
+  let search := findId cmp row occupied root height
+  change (denseInsert cmp row occupied root height values key val).1 = readId values (search key) ∧ _
+  cases hit : search key with
+  | none =>
+    have edit := find_value_after_insert cmp laws row occupied root height key q values.size.toUInt64
+    have word : values.size.toUInt64.toNat = values.size := Nat.mod_eq_of_lt room
+    simp only [search] at hit
+    simp only [denseInsert, hit, readId, Option.bind_none, edit, true_and]
+    by_cases same : cmp key q = .eq
+    · simp [same, word]
+    · cases found : findId cmp row occupied root height q with
+      | none => simp_all [findId]
+      | some id =>
+        have allocated := (valid q id found).1
+        simp [findId] at found
+        simp [same, found, Array.getElem?_push, Nat.ne_of_lt allocated]
+  | some slot =>
+    have ⟨bound, representative, paired, keyEq⟩ := valid key slot hit
+    simp only [search] at hit
+    simp only [denseInsert, hit, readId, Option.bind_some, true_and]
+    by_cases equiv : cmp key q = .eq
+    · have route := node_equiv cmp laws equiv row height root
+      have same : findId cmp row occupied root height key = findId cmp row occupied root height q := by
+        simp only [findId, route, lookup_equiv cmp laws equiv]
+      simp [equiv, ← same, hit, Array.getElem?_setIfInBounds_self_of_lt bound]
+    · simp only [equiv, ↓reduceIte]
+      cases found : findId cmp row occupied root height q with
+      | none => rfl
+      | some other =>
+        have distinct : slot ≠ other := by
+          intro eq
+          subst other
+          obtain ⟨_, rep, sameSlot, related⟩ := valid q slot found
+          rw [paired] at sameSlot
+          cases sameSlot
+          exact equiv ((laws.equal_left (laws.eq_reverse keyEq) q).trans related)
+        exact Array.getElem?_setIfInBounds_ne (fun same => distinct (UInt64.toNat_inj.mp same))
 
 end Vesper.BTreeInsertion
