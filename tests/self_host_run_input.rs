@@ -29,9 +29,8 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use vesper::check::World;
 
-/// The stack of the thread that checks and runs the corpus (deep programs
-/// recurse far).
-const CORPUS_STACK_BYTES: usize = 256 << 20;
+/// Checking and compiling the run-input package recurses deeply.
+const COMPILER_STACK_BYTES: usize = 256 << 20;
 
 /// The default fuel of `vesper run`.
 const DEFAULT_FUEL: u64 = 10_000_000;
@@ -183,6 +182,10 @@ fn vesper_entry_answer(source: &str, name: &str, fuel: u64) -> Answer {
 
 #[test]
 fn run_input_checks_effect_sites_from_the_selected_entry() {
+    on_compiler_stack(check_selected_entry_sites);
+}
+
+fn check_selected_entry_sites() {
     let source = r#"
         linear effect Read { fn number() -> u64; }
         fn operation() -> u64 eff [Read] { Read::number() }
@@ -233,9 +236,13 @@ fn run_input_checks_effect_sites_from_the_selected_entry() {
 
 #[test]
 fn run_input_from_source_matches_rust() {
+    on_compiler_stack(differential);
+}
+
+fn on_compiler_stack(run: fn()) {
     std::thread::Builder::new()
-        .stack_size(CORPUS_STACK_BYTES)
-        .spawn(differential)
+        .stack_size(COMPILER_STACK_BYTES)
+        .spawn(run)
         .unwrap()
         .join()
         .unwrap();
