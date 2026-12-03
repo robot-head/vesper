@@ -46,7 +46,8 @@ use @vesper/driver::triple::{driver_target_os, is_wasi_target, vsys_target_abi};
 use @vesper/vsys::{parse_library};
 use @vesper/vsys::lexer::{VsysError};
 // `include_str` calls, expanded as the loader reads a module.
-use self::host::{HostSession, dh_step, dh_text};
+use self::host::{HostSession, dh_needs_package_identities, dh_package_identities, dh_step, dh_text};
+use self::package_identity::{PackageIdentities, PackageIdentity};
 use self::includes::{IncludeText, IoEnd, NOT_UTF8, expand_includes, push_decimal};
 use self::lossy::lossy;
 // The parse errors of a graph with manifest errors, and the sugar regions
@@ -1788,6 +1789,31 @@ fn object_extension(in path: Slice[u8]) -> bool {
 
 // ---------------------------------------------------------- the input
 
+fn graph_package_identities(
+    in text: Slice[u8],
+    in packages: Slice[u64],
+    in modules: Slice[u64]
+) -> PackageIdentities {
+    let mut identities = ChunkSeq::with_capacity[PackageIdentity](packages.len() / PKG);
+    for p in 0..packages.len() / PKG {
+        let at = wrapping_mul(p, PKG);
+        let name_start = w(in packages, at);
+        let name_end = w(in packages, wrapping_add(at, PKG_NAME_END));
+        let version_start = w(in packages, wrapping_add(at, PKG_VERSION));
+        let version_end = w(in packages, wrapping_add(at, PKG_VERSION_END));
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in text[name_start..name_end]);
+        let mut version = ChunkSeq::new[u8]();
+        version.extend(in text[version_start..version_end]);
+        identities.push(sink PackageIdentity { name: name, version: version });
+    }
+    let mut owners = ChunkSeq::with_capacity[u64](modules.len() / MODULE);
+    for m in 0..modules.len() / MODULE {
+        owners.push(w(in modules, wrapping_mul(m, MODULE)));
+    }
+    PackageIdentities { packages: identities, module_owners: owners }
+}
+
 // The assembler's input (`Loading::assembly_input`) of the graph read.
 fn assembly_input(in l: Ld) -> ChunkSeq[u8] {
     let mut o = assembly_envelope(in l, in ChunkSeq::new[u64]());
@@ -3170,5 +3196,52 @@ pub fn read_graph(
     if dh_step(inout s, step_graph(), in arg.as_slice()) != 0 {
         return GraphRead::GraphHandedBack;
     }
+    if dh_needs_package_identities() {
+        let identities = graph_package_identities(
+            in l.t.as_slice(),
+            in l.pkgs.as_slice(),
+            in l.mods.as_slice()
+        );
+        dh_package_identities(inout s, sink identities);
+    }
     GraphRead::GraphReadDone(input, assembly, origins)
+}
+
+test {
+    fn test_graph_handoff_keeps_module_owners_and_exact_versions() -> bool {
+        let pool = "@fixture/root1.2.3-rc.1+rev@fixture/dependency2.7.0";
+        let mut packages = ChunkSeq::new[u64]();
+        packages.resize(PKG * 2, 0);
+        let _ = packages.try_set(PKG_NAME_END, 13);
+        let _ = packages.try_set(PKG_VERSION, 13);
+        let _ = packages.try_set(PKG_VERSION_END, 27);
+        let _ = packages.try_set(PKG, 27);
+        let _ = packages.try_set(PKG + PKG_NAME_END, 46);
+        let _ = packages.try_set(PKG + PKG_VERSION, 46);
+        let _ = packages.try_set(PKG + PKG_VERSION_END, 51);
+        let mut modules = ChunkSeq::new[u64]();
+        modules.resize(MODULE * 3, 0);
+        let _ = modules.try_set(MODULE, 1);
+        let handoff = graph_package_identities(
+            in pool.as_bytes(),
+            in packages.as_slice(),
+            in modules.as_slice()
+        );
+        let root = match handoff.packages.try_get(0) {
+            Option::Some(found) => found,
+            Option::None => return false,
+        };
+        let dependency = match handoff.packages.try_get(1) {
+            Option::Some(found) => found,
+            Option::None => return false,
+        };
+        eq(in root.name.as_slice(), in "@fixture/root".as_bytes())
+            && eq(in root.version.as_slice(), in "1.2.3-rc.1+rev".as_bytes())
+            && eq(in dependency.name.as_slice(), in "@fixture/dependency".as_bytes())
+            && eq(in dependency.version.as_slice(), in "2.7.0".as_bytes())
+            && handoff.module_owners.len() == 3
+            && handoff.module_owners.try_get(0) == Option::Some(0)
+            && handoff.module_owners.try_get(1) == Option::Some(1)
+            && handoff.module_owners.try_get(2) == Option::Some(0)
+    }
 }
