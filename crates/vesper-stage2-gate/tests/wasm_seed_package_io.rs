@@ -1781,6 +1781,44 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_binds_pattern_names_across_generator_suspension() {
+    // `value` is bound by a pattern of a match that suspends: its type comes
+    // from the probe pass (issue #5442).
+    const SOURCE: &str = r#"
+fn maybe(index: u64) -> Option[u64] {
+    if index < 3 { Option::Some(index) } else { Option::None }
+}
+
+gen fn walk(limit: u64) -> u64 {
+    let mut index: u64 = 0;
+    while index < limit {
+        match maybe(index) {
+            Option::Some(value) => {
+                yield wrapping_add(value, 10);
+                yield value;
+            },
+            Option::None => { yield 100; },
+        }
+        index = wrapping_add(index, 1);
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in walk(5) { total = wrapping_add(total, item); }
+    if total == 236 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("pattern-bindings-across-suspension", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the pattern-binding Stage 2 generator"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_resumes_inline_generators_with_copy_captures() {
     const SOURCE: &str = r#"
 fn gen() -> u64 { 3 }

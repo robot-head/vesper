@@ -1099,8 +1099,45 @@ fn plan_generator_value(
             let pattern = index *% GENERATOR_MATCH_ARM_WORDS;
             let pat = list_at(in l.ast, node.b, pattern);
             let body = list_at(in l.ast, node.b, inc(pattern));
-            let pc = open_generator_step(inout flow, live);
-            let next = generator_number(inout l, start, false, pc);
+            let mut bound = ChunkSeq::new[u32]();
+            collect_pattern_bindings(in l.ast, pat, inout bound);
+            // Each name the arm binds gets a frame slot, visible to the arm's step.
+            let mut chain = live;
+            let mut slots = ChunkSeq::new[u64]();
+            for b in 0..bound.len() {
+                let binding = u32_at(in bound, b);
+                let ty = generator_binding_type(in l, binding);
+                if ty == none() || !generator_copy_capture(in l.ast, flow.generics, ty) {
+                    flow.supported = false;
+                    return;
+                }
+                let slot = flow.locals.len();
+                let local = generator_local(
+                    inout l,
+                    ty,
+                    false,
+                    pat_at(in l.ast, binding).a,
+                    slot,
+                    chain
+                );
+                flow.locals.push(local);
+                slots.push(slot);
+                chain = inc(slot);
+            }
+            let pc = open_generator_step(inout flow, chain);
+            let mut next = generator_number(inout l, start, false, pc);
+            if slots.len() != 0 {
+                // `(pc, slot + 1, ...)`: the select step saves these slots in the arm.
+                let carried = mark(in l);
+                push(inout l, next);
+                for b in 0..slots.len() {
+                    let slot_index = slots.try_get(b).unwrap_or(0);
+                    let slot_number = generator_number(inout l, start, false, inc(slot_index));
+                    push(inout l, slot_number);
+                }
+                let carried = list_from(inout l, carried);
+                next = mk(inout l, EX_TUPLE, start, generator_at(in l), carried, none(), none());
+            }
             push(inout l, pat);
             push(inout l, next);
             let body = mk(inout l, EX_BLOCK, start, generator_at(in l), 0, body, none());
@@ -1269,7 +1306,7 @@ fn plan_generator_borrow_delegate(
 fn generator_match_flow(in l: L, in flow: GeneratorFlow, node: ExprNode) -> bool {
     // Ordinary matches stay in one step and keep their value typing.
     node.kind == EX_MATCH
-        && generator_patterns_without_bindings(in l.ast, node.b)
+        && generator_patterns_bindable(in l, node.b)
         && generator_contains_control(in l, in flow, node)
 }
 
@@ -1283,36 +1320,44 @@ fn generator_contains_control(in l: L, in flow: GeneratorFlow, node: ExprNode) -
     false
 }
 
-fn generator_patterns_without_bindings(in ast: Ast, arms: u32) -> bool {
-    for index in 0..(list_len(in ast, arms) / GENERATOR_MATCH_ARM_WORDS) {
-        let pat = list_at(in ast, arms, index *% GENERATOR_MATCH_ARM_WORDS);
-        if generator_pattern_binds(in ast, pat) {
-            return false;
+// Whether every name the arms' patterns bind has a type from the probe pass.
+// At parse time there is none, so only binding-free patterns pass there.
+fn generator_patterns_bindable(in l: L, arms: u32) -> bool {
+    for index in 0..(list_len(in l.ast, arms) / GENERATOR_MATCH_ARM_WORDS) {
+        let pat = list_at(in l.ast, arms, index *% GENERATOR_MATCH_ARM_WORDS);
+        let mut bound = ChunkSeq::new[u32]();
+        collect_pattern_bindings(in l.ast, pat, inout bound);
+        for i in 0..bound.len() {
+            if generator_binding_type(in l, u32_at(in bound, i)) == none() {
+                return false;
+            }
         }
     }
     true
 }
 
-fn generator_pattern_binds(in ast: Ast, id: u32) -> bool {
+fn generator_binding_type(in l: L, pat: u32) -> u32 {
+    match l.generator_pattern_types.try_get(w(pat)) {
+        Option::Some(ty) => ty,
+        Option::None => none(),
+    }
+}
+
+// The pattern ids of the names `id` binds, outermost first.
+fn collect_pattern_bindings(in ast: Ast, id: u32, inout bound: ChunkSeq[u32]) {
     let pat = pat_at(in ast, id);
     if pat.kind == PAT_BIND {
-        return true;
-    }
-    if pat.kind == PAT_TUPLE {
+        bound.push(id);
+    } else if pat.kind == PAT_TUPLE {
         for index in 0..list_len(in ast, pat.a) {
-            if generator_pattern_binds(in ast, list_at(in ast, pat.a, index)) {
-                return true;
-            }
+            collect_pattern_bindings(in ast, list_at(in ast, pat.a, index), inout bound);
         }
     } else if pat.kind == PAT_CONSTRUCTOR {
         for index in 0..(list_len(in ast, pat.b) / NAMED_PATTERN_FIELD_WORDS) {
             let child = inc(index *% NAMED_PATTERN_FIELD_WORDS);
-            if generator_pattern_binds(in ast, list_at(in ast, pat.b, child)) {
-                return true;
-            }
+            collect_pattern_bindings(in ast, list_at(in ast, pat.b, child), inout bound);
         }
     }
-    false
 }
 
 fn generator_at(in l: L) -> u64 {
@@ -1636,6 +1681,7 @@ fn generator_flow_action(
             }
         },
         GeneratorAction::SelectGenerator(choose) => {
+            let choose = generator_save_arm_bindings(inout l, frame, in locals, choose);
             let bind = generator_binding(inout l, frame.start, temporary, frame.pc_type, choose);
             push(inout l, bind);
             generator_flow_scope(inout l, frame, in locals, step.save, true);
@@ -1647,6 +1693,60 @@ fn generator_flow_action(
     let pc = generator_name(inout l, frame.start, pc_name);
     let assign = l.ast.names.intern(in "=").id();
     mk(inout l, EX_ASSIGN, frame.start, generator_at(in l), assign, pc, next)
+}
+
+// A match arm that binds names carries `(pc, slot + 1, ...)`: rebuild it as a
+// block that saves each bound slot where the name is still in scope, then
+// yields the pc.
+fn generator_save_arm_bindings(
+    inout l: L,
+    frame: GeneratorFrame,
+    in locals: ChunkSeq[GeneratorLocal],
+    choose: u32
+) -> u32 {
+    let node = ex(in l, choose);
+    if node.kind != EX_MATCH {
+        return choose;
+    }
+    let arms = mark(in l);
+    let mut changed = false;
+    for index in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+        let at = index *% GENERATOR_MATCH_ARM_WORDS;
+        let pat = list_at(in l.ast, node.b, at);
+        let value = list_at(in l.ast, node.b, inc(at));
+        let carried = ex(in l, value);
+        if carried.kind != EX_TUPLE || list_len(in l.ast, carried.a) == 0 {
+            push(inout l, pat);
+            push(inout l, value);
+            continue;
+        }
+        changed = true;
+        let saves = mark(in l);
+        for k in 1..list_len(in l.ast, carried.a) {
+            let slot = lit_at(in l.ast, ex(in l, list_at(in l.ast, carried.a, k)).a).bits;
+            if let Option::Some(local) = locals.try_get(wrapping_sub(slot, 1)) {
+                generator_save(inout l, frame, local, local.name);
+            }
+        }
+        let statements = list_from(inout l, saves);
+        let target = list_at(in l.ast, carried.a, 0);
+        let block = mk(
+            inout l,
+            EX_BLOCK,
+            frame.start,
+            generator_at(in l),
+            statements,
+            target,
+            none()
+        );
+        push(inout l, pat);
+        push(inout l, block);
+    }
+    let arms = list_from(inout l, arms);
+    if !changed {
+        return choose;
+    }
+    mk(inout l, EX_MATCH, w(node.start), generator_at(in l), node.a, arms, none())
 }
 
 fn generator_delegate_poll(
@@ -2195,6 +2295,8 @@ pub const ORACLE_TUPLE: u32 = 2;
 // into `names`, a tuple `ORACLE_TUPLE, count, elements...`.
 pub struct GeneratorOracle {
     pub exprs: ChunkSeq[u32],
+    // The same by pattern id, for the bindings of patterns.
+    pub pats: ChunkSeq[u32],
     pub words: ChunkSeq[u32],
     pub names: ChunkSeq[String]
 }
@@ -2312,6 +2414,19 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
     let mut l = l_for_assembled(sink ast);
     let mut failure = ChunkSeq::new[u8]();
     let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
+    for i in 0..l.ast.pats.len() {
+        let offset = match oracle.pats.try_get(i) {
+            Option::Some(offset) => offset,
+            Option::None => none(),
+        };
+        let ty = if offset == none() {
+            none()
+        } else {
+            let (ty, _) = oracle_type(inout l, in oracle, offset);
+            ty
+        };
+        l.generator_pattern_types.push(ty);
+    }
     for i in 0..shells.len() {
         let shell = match shells.try_get(i) {
             Option::Some(shell) => shell,
