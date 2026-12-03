@@ -40,7 +40,7 @@
 use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
 use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_LAST_MEMORY, SEQ_TRUNCATE_DROP,
-    SHAPE_TEXT
+    SEQ_TRY_SET_DROP, SHAPE_TEXT
 };
 use @vesper/cranelift::{
     Block, FuncId, Ty, Value, Var, append_block_param, call_args, call_result, cc_eq, cc_ne,
@@ -3896,9 +3896,14 @@ impl Body {
             };
             return ins_iconst(inout b, ty_i64(), stored);
         }
-        if form == SEQ_TRY_SET || form == SEQ_SLICE_TRY_SET {
-            let slice = form == SEQ_SLICE_TRY_SET;
-            return self.seq_try_set(inout b, inout m, inout w, x, y, z, slice);
+        if form == SEQ_TRY_SET || form == SEQ_SLICE_TRY_SET || form == SEQ_TRY_SET_DROP {
+            let has_tree = form == SEQ_TRY_SET_DROP;
+            let slice = if has_tree {
+                w.next() != 0
+            } else {
+                form == SEQ_SLICE_TRY_SET
+            };
+            return self.seq_try_set(inout b, inout m, inout w, x, y, z, slice, has_tree);
         }
         if form == SEQ_SET || form == SEQ_SLICE_SET {
             let stride = w.next();
@@ -4651,10 +4656,16 @@ impl Body {
         x: Value,
         y: Value,
         z: Value,
-        slice: bool
+        slice: bool,
+        has_tree: bool
     ) -> Value eff [Ffi[Cranelift]] {
         let stride = w.next();
         let kind = w.next();
+        let tree = w.at;
+        let drops = has_tree && module_kind(in m) != module_freestanding();
+        if has_tree && !drops {
+            skip_drop_tree_words(in w.args.as_slice(), inout w.at);
+        }
         let (handle, start, len) = if slice {
             self.seq_view(inout b, x)
         } else {
@@ -4663,7 +4674,7 @@ impl Body {
         let valid = ins_icmp(inout b, cc_ult(), y, len);
         // A struct element (`elem_is_agg`) is stored behind the test even
         // on the optimize path.
-        if self.optimize && kind != PUSH_KIND_PRODUCT {
+        if self.optimize && kind != PUSH_KIND_PRODUCT && !drops {
             if self.discard == invalid() {
                 self.discard = create_stack_slot(inout b, DISCARD_BYTES, SLOT_ALIGN_SHIFT).id;
             }
@@ -4680,9 +4691,22 @@ impl Body {
             ins_brif0(inout b, valid, yes, no);
             switch_to_block(inout b, yes);
             let addr = self.seq_elem_addr(inout b, handle, start, y, stride);
+            if drops {
+                self.ensure_runtime(inout b, inout m);
+                let old = if kind == PUSH_KIND_PRODUCT {
+                    addr
+                } else {
+                    ins_load(inout b, ty_i64(), PLAIN, addr, 0)
+                };
+                emit_drop_tree_words(in w.args.as_slice(), inout w.at, inout b, inout m, old);
+            }
             self.store_elem(inout b, addr, z, stride, kind);
             ins_jump(inout b, done, in none.as_slice());
             switch_to_block(inout b, no);
+            if drops {
+                let mut pos = tree;
+                emit_drop_tree_words(in w.args.as_slice(), inout pos, inout b, inout m, z);
+            }
             ins_jump(inout b, done, in none.as_slice());
             switch_to_block(inout b, done);
         }

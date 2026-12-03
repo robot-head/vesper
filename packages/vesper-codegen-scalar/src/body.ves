@@ -40,7 +40,7 @@ use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-data::names::{Names};
 use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_LAST_MEMORY, SEQ_TRUNCATE_DROP,
-    SHAPE_TEXT
+    SEQ_TRY_SET_DROP, SHAPE_TEXT
 };
 use @vesper/check-data::types::{TyKind, debug_type, default_type, display};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
@@ -5663,13 +5663,44 @@ impl Gen {
             let (word_stride, lane) = self.body_elem(receiver);
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
             let try_set = label == ops_s.seq_try_set;
+            if try_set && !hoisted && type_needs_drop(inout self.ctx, elem) {
+                if contains_box(inout self.ctx, elem) {
+                    return false;
+                }
+                let handle = self.body_seq_type(elem) || self.body_string_type(elem);
+                if !handle && self.body_lane(elem) != LANE_PRODUCT {
+                    return false;
+                }
+                let size = if handle {
+                    STRIDE_WORD
+                } else {
+                    self.body_product_size(elem)
+                };
+                if size == 0 {
+                    return false;
+                }
+                extra.push(SEQ_TRY_SET_DROP);
+                extra.push(if slice { 1 } else { 0 });
+                extra.push(size);
+                extra.push(
+                    if handle {
+                        self.body_kind(elem)
+                    } else {
+                        PUSH_KIND_PRODUCT
+                    }
+                );
+                return self.body_drop_tree(elem, inout extra);
+            }
             let mut stride = word_stride;
             let mut kind = self.body_kind(elem);
             if stride == 0 && (try_set || hoisted) {
                 // A struct or enum element with nothing to drop: `try_set`
                 // (and a store `bounds_hoist` proved in bounds) copies its
                 // words (`seq_store_elem`), as `push` does.
-                if self.body_lane(elem) != LANE_PRODUCT || type_needs_drop(inout self.ctx, elem) {
+                if self.body_lane(elem) != LANE_PRODUCT
+                    || type_needs_drop(inout self.ctx, elem)
+                    || (!hoisted && contains_box(inout self.ctx, elem))
+                {
                     return false;
                 }
                 stride = self.body_product_size(elem);
@@ -7646,11 +7677,12 @@ impl Gen {
                     uses = uses | RUNTIME_EMPTY_HEADER;
                 } else if self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())
                     || self.ctx.names.spells(pool.label, in CLEAR_LABEL.as_bytes())
+                    || pool.label == self.ops.seq_try_set
                 {
                     let value = self.body_value(in h, self.program.op(inc(add(i.a, CALL_ARGS))));
                     if value != NONE64 {
                         let seq = default_type(inout self.ctx.types, n32(u64_at(in h.vty, value)));
-                        if self.body_seq_type(seq) {
+                        if self.body_seq_type(seq) || self.body_slice_type(seq) {
                             let elem = self.ctx.types.arg(seq, 0);
                             if type_needs_drop(inout self.ctx, elem) {
                                 uses = uses | RUNTIME_DROP_RANGE;
