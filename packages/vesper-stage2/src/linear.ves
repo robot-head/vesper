@@ -40,6 +40,7 @@ use @vesper/place-ir-lower::lower::{
 use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
 use self::facts::{children};
 use self::handler_facts::{region_block};
+use self::handler_rows::{is_capability_effect};
 use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
 use self::traits::{split_last_colon};
@@ -1437,12 +1438,7 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
             return;
         }
     }
-    if lc.resume != NONE64
-        && (k == X_TRY
-            || k == X_HANDLE
-            || c.world.is_partial(e.s0, e.s1)
-            || c.world.may_overflow(e.s0, e.s1))
-    {
+    if lc.resume != NONE64 && (k == X_TRY || k == X_HANDLE) {
         check_resume_abort(inout lc, e);
     }
     if !moving
@@ -1811,6 +1807,14 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         }
     } else if k != X_LITERAL {
         forget(inout c, inout lc, in a, id);
+    }
+    // A checked operation can abort after its operands have been evaluated.
+    // An operand may have already resumed the continuation.
+    if !lc.dead
+        && lc.resume != NONE64
+        && (c.world.is_partial(e.s0, e.s1) || c.world.may_overflow(e.s0, e.s1))
+    {
+        check_resume_abort(inout lc, e);
     }
 }
 
@@ -2577,7 +2581,7 @@ fn resumptive_function(
     depth: u64
 ) -> bool {
     if !decl.has_body
-        || decl.effects != c.types.empty_row
+        || !capability_only_signature(in c, in a, decl.effects)
         || depth >= RESUMPTIVE_CALL_DEPTH_BUDGET
     {
         return false;
@@ -2589,6 +2593,33 @@ fn resumptive_function(
     // outgoing calls. The scan stops as soon as any of those paths is unsafe.
     checked.push(decl.name);
     resumptive_expression(inout c, in a, decl.body, inout checked, inc(depth), NONE32, NONE32)
+}
+
+// Marker capabilities constrain code generation and have no operations
+// to perform. The body and every named callee still need verification.
+fn capability_only_signature(in c: Ctx, in a: Ast, row: u32) -> bool {
+    if row == c.types.empty_row {
+        return true;
+    }
+    if row == NONE32 {
+        return false;
+    }
+    let effects = c.types.row(row);
+    if effects.tail != 0 {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..w(effects.n) {
+        let effect = c.types.effect_at(add(w(effects.a), i));
+        let decl = a.effect_index(effect.name);
+        if effect.label != 0
+            || (decl != NONE64 && a.effect_decl(decl).op_count != 0)
+            || !is_capability_effect(in c.names, effect.name, inout text)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn names_local_value(in a: Ast, symbol: u32) -> bool {
