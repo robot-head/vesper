@@ -379,6 +379,78 @@ fn operations_on_declared_capability_labels_reach_post_checks() {
     }
 }
 
+#[test]
+fn scalar_handler_state_preserves_linear_obligations() {
+    let counting = include_str!("fixtures/packages/workspace/geometry/src/counting.ves");
+    let initialized = "linear struct Ticket { id: i64 }
+        fn spend(sink t: Ticket) -> i64 { let Ticket { id } = t; id }
+        linear effect Counter { fn next() -> i64; }
+        fn count(sink t: Ticket) -> i64 {
+            let value = handle c: Counter state count = spend(sink t) in { c.next() } with {
+                return (v, count) => wrapping_add(v, count),
+                next(count, resume) => resume(count, 1),
+            }; value
+        }";
+    let owned_result = "linear struct Ticket { id: i64 }
+        linear effect Get { fn next() -> Ticket; }
+        fn count() -> i64 { handle c: Get state ready = true in { c.next() } with {
+            return (t, ready) => { let Ticket { id } = t; if ready { id } else { 0 } },
+            next(ready, resume) => resume(Ticket { id: 1 }, ready),
+        } }";
+    for source in [counting, initialized, owned_result] {
+        assert!(rust(source).unwrap().is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
+    }
+    for (source, code) in [
+        (initialized.replace("resume(count, 1)", "count"), "E0302"),
+        (
+            initialized.replace(
+                "resume(count, 1)",
+                "wrapping_add(resume(count, 1), resume(count, 2))",
+            ),
+            "E0303",
+        ),
+        (
+            initialized.replace("}; value", "}; let _ = spend(sink t); value"),
+            "E0303",
+        ),
+        (
+            initialized
+                .replace(
+                    "fn count(sink t: Ticket)",
+                    "fn count(sink t: Ticket, inout captured: i64)",
+                )
+                .replace("wrapping_add(v, count)", "wrapping_add(v, captured)"),
+            "E0404",
+        ),
+        (
+            owned_result.replace(
+                "(t, ready) => { let Ticket { id } = t; if ready { id } else { 0 } }",
+                "(_, ready) => 0",
+            ),
+            "E0302",
+        ),
+    ] {
+        assert!(
+            rust(&source).unwrap().iter().any(|d| d.code == code),
+            "{source}"
+        );
+        assert_eq!(
+            vesper_fields(&source),
+            Err("ownership-linear".into()),
+            "{source}"
+        );
+    }
+    let linear_state = "linear struct Ticket { id: i64 }
+        linear effect Read { fn next() -> i64; }
+        fn count(sink seed: Ticket) -> i64 { handle c: Read state t = seed in { c.next() } with {
+            return (value, t) => { let Ticket { id } = t; wrapping_add(value, id) },
+            next(t, resume) => resume(1, sink t),
+        } }";
+    assert!(rust(linear_state).unwrap().is_empty());
+    assert_eq!(vesper_fields(linear_state), Err("ownership-linear".into()));
+}
+
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a
 /// different message: each must match Rust or decline in both entries.
 const REVIEW_SOURCES: &[&str] = &[

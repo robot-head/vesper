@@ -9,7 +9,7 @@
 // Result `?` and checks that all other obligations hold. It
 // answers false, and the caller declines, for every construct it does not
 // follow exactly: a linear value bound or consumed in a loop, a closure
-// near a linear value, handler state, a move out of part of a linear
+// near a linear value, non-scalar handler state, a move out of part of a linear
 // value, a pass it cannot resolve, a linear temporary that is borrowed or
 // dropped. Every call to a function with an open row or a non-linear
 // effect, every `?` and every failing operation (core typing's `P` and
@@ -1097,14 +1097,17 @@ fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
 // and the continuation), NONE8 for an unknown operation.
 // Also its type (NONE32 for the continuation) and whether it may be
 // linear (a continuation is only for a linear effect).
-fn clause_pass(inout ck: Ck, effect: u32, op: u32, i: u64) -> (u8, u32, bool) {
+fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if sig.effect != effect || !names_method(inout ck, sig.name, op) {
+        if sig.effect != ex.y || !names_method(inout ck, sig.name, op) {
             continue;
         }
+        if i == widen_u64(sig.param_count) && ex.z != NONE32 {
+            return (P_SINK, ex_type(in ck, ex.z), false);
+        }
         if i >= widen_u64(sig.param_count) {
-            return (P_SINK, NONE32, !abortable_effect(in ck, effect));
+            return (P_SINK, NONE32, !abortable_effect(in ck, ex.y));
         }
         let p = ck.param(wrapping_add(widen_u64(sig.param_start), i));
         return (p.pass, p.ty, true);
@@ -1153,7 +1156,13 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
                 own_name = true;
             }
         }
-        if b.lin != LIN_NO && !own_name && names_inside(in ck, b.name, body.start, body.end) {
+        // For a stateful handler the proof has only the outer binding's
+        // linearity, which cannot distinguish a copy from an affine value
+        // or an `inout` borrow (both forbidden captures).
+        if (b.lin != LIN_NO || ex.z != NONE32)
+            && !own_name
+            && names_inside(in ck, b.name, body.start, body.end)
+        {
             st.ok = false;
             return;
         }
@@ -1163,9 +1172,20 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     for i in 0..widen_u64(cl.pat_count) {
         let pat = u32_at(in ck.clause_pats, wrapping_add(widen_u64(cl.pat_start), i));
         if c == 0 {
-            bind_pattern(inout ck, inout st, pat, ex_type(in ck, ex.x), true, true);
+            let mut ty = ex_type(in ck, ex.x);
+            if ex.z != NONE32 {
+                if ty == NONE32 || ck.ctx.types.kind(ty) == TyKind::Infer {
+                    st.ok = false;
+                    return;
+                }
+                let mut pair = ChunkSeq::new[u32]();
+                pair.push(ty);
+                pair.push(ex_type(in ck, ex.z));
+                ty = ck.ctx.types.tuple(in pair);
+            }
+            bind_pattern(inout ck, inout st, pat, ty, true, true);
         } else {
-            let (pass, ty, may_lin) = clause_pass(inout ck, ex.y, cl.name, i);
+            let (pass, ty, may_lin) = clause_pass(inout ck, ex, cl.name, i);
             if pass == NONE8 {
                 st.ok = false;
                 return;
@@ -1178,13 +1198,18 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     st.binds = outer;
 }
 
-// A `handle` expression without handler state: its body in the enclosing
-// environment, where no jump is followed, then each clause in its own.
+// A `handle` evaluates its state before installation. Scalar state is copy
+// and needs no linear state guard. Other state still requires its own proof.
 fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     if ex.z != NONE32 {
-        // Linear handler state (`state_guards`) is not followed.
-        st.ok = false;
-        return;
+        let node = ck.ctx.types.node(ex_type(in ck, ex.z));
+        if node.kind != TyKind::Lit
+            && !(node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name))
+        {
+            st.ok = false;
+            return;
+        }
+        walk(inout ck, inout st, ex.z, true);
     }
     let floor = st.loop_floor;
     let args = st.args;
