@@ -18,7 +18,7 @@ use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use @vesper/pact::term::{kd_row, kd_type};
 use self::decl::{Bind, Conf, Decls, Gen, Par, Sig, TRef, TraitRow, Where};
 use self::frontend::{Fe, fe_new};
-use self::session::{PactSession, SolveOutcome, session_open_reader, solve_spec};
+use self::session::{ModelScope, PactSession, SolveOutcome, session_open_reader, solve_spec};
 use self::session_input::{
     QArg, QGoal, QuerySpec, put_num, put_str, put_sym, read_q_names, read_q_types, sym
 };
@@ -38,10 +38,21 @@ const ST_ERR: u8 = 2;
 pub struct ResolveOutcome {
     pub status: u8,
     pub text: ChunkSeq[u8],
+    pub selection: Option[MethodSelection],
+}
+
+// Location of the selected implementation method in the prepared AST. The
+// generated function name is in ResolveOutcome.text for a successful call.
+pub copy struct MethodSelection {
+    pub implementation_start: u64,
+    pub implementation_end: u64,
+    pub method_start: u64,
+    pub method_end: u64,
+    pub receiver_mode: u8,
 }
 
 fn none_outcome() -> ResolveOutcome {
-    ResolveOutcome { status: ST_NONE, text: ChunkSeq::new[u8]() }
+    ResolveOutcome { status: ST_NONE, text: ChunkSeq::new[u8](), selection: Option::None }
 }
 
 pub fn err_diag(
@@ -66,7 +77,7 @@ pub fn err_diag(
         }
     }
     r#out.push(10);
-    ResolveOutcome { status: ST_ERR, text: r#out }
+    ResolveOutcome { status: ST_ERR, text: r#out, selection: Option::None }
 }
 
 fn err_str(in code: Str, span_start: u64, span_end: u64, in msg: Str) -> ResolveOutcome {
@@ -349,13 +360,14 @@ fn conf_has_generated_fn(in sess: PactSession, conf: Conf, fn_name: u32) -> bool
     false
 }
 
-fn conf_has_method(in decls: Decls, conf: Conf, method: u32) -> bool {
+fn conf_method(in decls: Decls, conf: Conf, method: u32) -> Option[Sig] {
     for i in 0..w(conf.method_count) {
-        if sig_at(in decls, add(w(conf.method_start), i)).name == method {
-            return true;
+        let sig = sig_at(in decls, add(w(conf.method_start), i));
+        if sig.name == method {
+            return Option::Some(sig);
         }
     }
-    false
+    Option::None
 }
 
 fn put_conf_path(in sess: PactSession, conf: Conf, inout r#out: ChunkSeq[u8]) {
@@ -659,7 +671,7 @@ fn bound_stub(
     put_sym(inout r#out, in sess.ctx.names, trait_row.name);
     r#out.push(36);
     put_sym(inout r#out, in sess.ctx.names, method);
-    ResolveOutcome { status: ST_OK, text: r#out }
+    ResolveOutcome { status: ST_OK, text: r#out, selection: Option::None }
 }
 
 pub struct CxHeader {
@@ -1130,7 +1142,8 @@ fn resolve_call_one(
     if found_traits.len() == 1 {
         let conf_idx = u64_at(in found_conf, 0);
         let conf = conf_at(in sess.decls, conf_idx);
-        if !conf_has_method(in sess.decls, conf, method) {
+        let signature = conf_method(in sess.decls, conf, method);
+        if !signature.is_some() {
             let mut msg = ChunkSeq::new[u8]();
             put_conf_path(in sess, conf, inout msg);
             put_str(inout msg, " has no method '");
@@ -1147,7 +1160,21 @@ fn resolve_call_one(
             method,
             inout r#out
         );
-        return ResolveOutcome { status: ST_OK, text: r#out };
+        let selection = match signature {
+            Option::Some(sig) => if conf.gen_count == 0 && sig.gen_count == 0 && sig.par_count > 0 {
+                Option::Some(MethodSelection {
+                    implementation_start: conf.span_start,
+                    implementation_end: conf.span_end,
+                    method_start: sig.span_start,
+                    method_end: sig.span_end,
+                    receiver_mode: par_at(in sess.decls, w(sig.par_start)).pass
+                })
+            } else {
+                Option::None
+            },
+            Option::None => Option::None,
+        };
+        return ResolveOutcome { status: ST_OK, text: r#out, selection: selection };
     }
 
     if found_traits.len() == 0 {
@@ -1239,6 +1266,100 @@ fn resolve_call_one(
     put_sym(inout msg, in sess.ctx.names, method);
     put_str(inout msg, "(...)");
     err_diag("E0609", span_start, span_end, in msg)
+}
+
+// Compare scope starts ascending, then enclosing scope ends descending,
+// then the positions of sequential activations ascending.
+fn model_scope_precedes(first: ModelScope, second: ModelScope) -> bool {
+    if first.scope_start != second.scope_start {
+        first.scope_start < second.scope_start
+    } else if first.scope_end != second.scope_end {
+        first.scope_end > second.scope_end
+    } else {
+        first.use_start < second.use_start
+    }
+}
+
+fn closed_context(in scopes: Slice[ModelScope], at: u64) -> CxHeader {
+    let mut active = ChunkSeq::new[ModelScope]();
+    for i in 0..scopes.len() {
+        if let Option::Some(scope) = scopes.try_get(i) {
+            if scope.scope_start <= at && at < scope.scope_end && scope.use_end <= at {
+                let mut dest = active.len();
+                active.push(scope);
+                while dest > 0 {
+                    let prev_idx = wrapping_sub(dest, 1);
+                    let prev = active.try_get(prev_idx).unwrap_or(scope);
+                    if !model_scope_precedes(scope, prev) {
+                        break;
+                    }
+                    let _ = active.try_set(dest, prev);
+                    dest = prev_idx;
+                }
+                let _ = active.try_set(dest, scope);
+            }
+        }
+    }
+    let mut context = CxHeader {
+        env_params: ChunkSeq::new[Gen](),
+        assumptions: ChunkSeq::new[QGoal](),
+        args: ChunkSeq::new[QArg](),
+        scope_at: ChunkSeq::with_capacity[u32](active.len()),
+        scope_len: ChunkSeq::with_capacity[u32](active.len()),
+        scope_models: ChunkSeq::with_capacity[u32](active.len())
+    };
+    for scope in active.as_slice() {
+        context.scope_at.push(n32(context.scope_models.len()));
+        context.scope_len.push(1);
+        context.scope_models.push(scope.model);
+    }
+    context
+}
+
+// Resolve a closed dot call from the checker's type table. Re-intern names
+// before using them as Pact ids. The caller supplies the receiver from
+// typing and checks the selected function's signature and body separately.
+pub fn resolve_closed_method(
+    inout sess: PactSession,
+    in names: Names,
+    in types: Types,
+    owner: u32,
+    method: u32,
+    receiver: u32,
+    start: u64,
+    end: u64
+) -> ResolveOutcome {
+    if !sess.ok
+        || sess.model_scopes.len() != sess.decls.uses.len()
+        || receiver >= wrapping_u32(types.size())
+        || types.node(receiver).kind != K_NAMED
+        || types.arity(receiver) != 0
+    {
+        return none_outcome();
+    }
+    let mut name = ChunkSeq::new[u8]();
+    names.write(owner, inout name);
+    let owner_id = sess.ctx.names.intern(in name.as_slice());
+    let mut closed = false;
+    for i in 0..sess.decls.fns.len() {
+        let f = sess.decls.fn_row(i);
+        if f.name == owner_id {
+            closed = f.gen_count == 0;
+            break;
+        }
+    }
+    if !closed {
+        return none_outcome();
+    }
+    name.clear();
+    names.write(method, inout name);
+    let method_id = sess.ctx.names.intern(in name.as_slice());
+    name.clear();
+    names.write(types.node(receiver).name, inout name);
+    let receiver_name = sess.ctx.names.intern(in name.as_slice());
+    let receiver_id = sess.ctx.types.named0(receiver_name);
+    let context = closed_context(in sess.model_scopes.as_slice(), start);
+    resolve_call_one(inout sess, in context, owner_id, method_id, false, receiver_id, start, end)
 }
 
 fn match_type(
@@ -2092,7 +2213,7 @@ pub fn normalize_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         if ok {
             let mut text = ChunkSeq::new[u8]();
             display(in sess.ctx.types, in sess.ctx.names, res_ty, inout text);
-            let outcome = ResolveOutcome { status: ST_OK, text: text };
+            let outcome = ResolveOutcome { status: ST_OK, text: text, selection: Option::None };
             push_packed_outcome(inout r#out, in outcome);
         } else {
             push_packed_outcome(inout r#out, in err);

@@ -67,6 +67,15 @@ pub struct PactSession {
     pub r#out: ChunkSeq[u8],
     pub revision: ChunkSeq[u8],
     pub solver: S,
+    pub model_scopes: ChunkSeq[ModelScope],
+}
+
+pub copy struct ModelScope {
+    pub model: u32,
+    pub use_start: u64,
+    pub use_end: u64,
+    pub scope_start: u64,
+    pub scope_end: u64,
 }
 
 struct Scope {
@@ -1252,6 +1261,7 @@ fn failed_session(
         r#out: r#out,
         revision: ChunkSeq::new[u8](),
         solver: empty_s(),
+        model_scopes: ChunkSeq::new[ModelScope](),
     }
 }
 
@@ -1452,6 +1462,7 @@ pub fn session_open_reader(inout reader: Reader, in bytes: Slice[u8]) -> PactSes
         r#out: r#out,
         revision: revision,
         solver: solver,
+        model_scopes: ChunkSeq::new[ModelScope](),
     }
 }
 
@@ -2201,6 +2212,44 @@ pub fn session_solve(inout sess: PactSession, in qbytes: Slice[u8]) -> ChunkSeq[
 pub fn session_open(in bytes: Slice[u8]) -> PactSession {
     let mut reader = Reader { pos: 0 };
     session_open_reader(inout reader, in bytes)
+}
+
+const MODEL_SCOPE_BYTES: u64 = 16;
+
+// Prepared AST streams add two lexical extent words for every declaration
+// of `use model` without changing the harness's original session stream.
+pub fn session_open_prepared(in bytes: Slice[u8]) -> Option[PactSession] {
+    let mut reader = Reader { pos: 0 };
+    let mut sess = session_open_reader(inout reader, in bytes);
+    if !sess.ok {
+        return Option::Some(sess);
+    }
+    let count = sess.decls.uses.len();
+    if reader.pos > bytes.len()
+        || wrapping_sub(bytes.len(), reader.pos) / MODEL_SCOPE_BYTES != count
+        || wrapping_sub(bytes.len(), reader.pos) % MODEL_SCOPE_BYTES != 0
+    {
+        return Option::None;
+    }
+    for i in 0..count {
+        let use_row = sess.decls.use_row(i);
+        let scope_start = reader.word(in bytes);
+        let scope_end = reader.word(in bytes);
+        if scope_start > use_row.span_start
+            || use_row.span_end > scope_end
+            || use_row.span_start > use_row.span_end
+        {
+            return Option::None;
+        }
+        sess.model_scopes.push(ModelScope {
+            model: use_row.model,
+            use_start: use_row.span_start,
+            use_end: use_row.span_end,
+            scope_start: scope_start,
+            scope_end: scope_end
+        });
+    }
+    Option::Some(sess)
 }
 
 // Stateless JIT/harness entrypoint returning packed diagnostic text lines (`session_open` only).

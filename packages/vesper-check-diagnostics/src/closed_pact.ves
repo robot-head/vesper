@@ -1,10 +1,13 @@
-use @vesper/ast::{Ast, ConfNode, FnNode, ItemNode, ParamNode, TraitNode, ast_clone_in_heap, list_at, list_len, none};
+use @vesper/ast::{
+    Ast, ConfNode, FnNode, ItemNode, ParamNode, TraitNode, ast_clone_in_heap, list_at, list_len,
+    none
+};
 use @vesper/check-collect::{name_text, needs_other_frontend};
 use @vesper/check-collect::codes::{I_CONFORMANCE, I_TRAIT};
 use @vesper/check-core-typing::exprs::{check_exprs, ck_new};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::util::{push_decimal};
-use @vesper/check-pact::{resolve_closed_method, session_is_ok, session_open};
+use @vesper/check-pact::{resolve_closed_method, session_is_ok, session_open_prepared};
 use @vesper/check-world::{pact_session_input_words_of, typing_input_words_of};
 use @vesper/check-world::pact_materialize::{materialize_pact_method, rewrite_pact_method};
 use @vesper-std/arena::{idx_from_raw};
@@ -53,7 +56,9 @@ fn collect_checked_items(
                 let f = original.fns.get(idx_from_raw[FnNode](list_at(in original, r.methods, i)))?;
                 let start = widen_u64(f.start);
                 let target = target_name(start)?;
-                let receiver = original.params.get(idx_from_raw[ParamNode](list_at(in original, f.params, 0)))?;
+                let receiver = original
+                    .params
+                    .get(idx_from_raw[ParamNode](list_at(in original, f.params, 0)))?;
                 if !materialize_pact_method(
                     inout elaborated,
                     in source,
@@ -76,8 +81,8 @@ fn collect_checked_items(
 // stay inside this check. The resulting AST keeps every source method body
 // so ordinary diagnostics and post-checks both cover it.
 pub fn elaborate_closed_pact(in source: Str, in original: Ast, in package: Str) -> Option[Ast] {
-    if original.m_uses.len() != 0
-        || original.m_model_uses.len() != 0
+    if original.traits.len() == 0
+        || original.m_uses.len() != 0
         || original.m_bounds.len() != 0
         || needs_other_frontend(in source, in original)
     {
@@ -90,12 +95,13 @@ pub fn elaborate_closed_pact(in source: Str, in original: Ast, in package: Str) 
         in ""
     )?;
     let bytes = stream_bytes(in words, 0);
-    let mut session = session_open(in bytes.as_slice());
+    let mut session = session_open_prepared(in bytes.as_slice())?;
     if !session_is_ok(in session) {
         return Option::None;
     }
     let mut scratch = String::new();
     let mut elaborated = ast_clone_in_heap(in original, inout scratch);
+    elaborated.m_model_uses.clear();
     let mut method_names = ChunkSeq::new[u32]();
     collect_checked_items(in source, in original, inout elaborated, inout method_names)?;
     if method_names.len() == 0 {
@@ -149,4 +155,40 @@ pub fn elaborate_closed_pact(in source: Str, in original: Ast, in package: Str) 
         }
     }
     Option::None
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use @vesper/ast::merge::{ast_merge};
+    use super::{CheckedFields, checked_fields_of, is_clean_decline};
+
+    const TEST_PACKAGE: Str = "@test/closed-pact";
+    const NAMED_IMPL: Str = "copy struct Item { value: u64 }\ntrait Score { fn score(in self) -> u64; }\nmodel Alternate: Score for Item { fn score(in self) -> u64 { self.value } }";
+
+    fn check_with_activation(in body: Str) -> bool {
+        let mut source = String::new();
+        source.push_str(in NAMED_IMPL);
+        source.push_str(in body);
+        let mut modules = ChunkSeq::new[Ast]();
+        modules.push(lower_source(in source.as_str()).ast);
+        let original = ast_merge(in modules);
+        let elaborated = elaborate_closed_pact(in source.as_str(), in original, in TEST_PACKAGE);
+        match elaborated {
+            Option::Some(ast) => match checked_fields_of(in source.as_str(), in ast) {
+                CheckedFields::Declined(reason) => is_clean_decline(in reason.as_slice()),
+                CheckedFields::Fields(_, _) => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_merged_receiver_uses_lexical_model() -> bool {
+        check_with_activation(
+            in "\nfn read(in item: Item) -> u64 { use model Alternate; item.score() }"
+        )
+    }
+
+    fn test_merged_receiver_cannot_use_inactive_model() -> bool {
+        !check_with_activation(in "\nfn read(in item: Item) -> u64 { item.score() }")
+    }
 }
