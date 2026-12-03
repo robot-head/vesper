@@ -9,12 +9,13 @@
 // `linear_proof` (linear.ves), which also follows its moves.
 
 use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, fn_index};
+use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, is_text, seq_elem};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{u32_at};
 use @vesper/check-data::world::{constructor};
 use self::linear::{
-    FailUnwind, builtin_receiver, ex_type, linear_function, linear_proof, marked, mode_at,
-    names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
+    FailUnwind, builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked,
+    mode_at, names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
 };
 
 const NONE32: u32 = 4294967295;
@@ -188,6 +189,23 @@ fn mark(inout seen: ChunkSeq[u8], e: u32) {
     let ok = seen.try_set(widen_u64(e), 1);
 }
 
+// Builtin queries which take a shared receiver and return an independent
+// value. A non-copy element view and mutable element access keep their
+// conservative loan checks.
+fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let seq = is_seq_or_slice(in ck, ty);
+    if ex.n == 0 && is_method(in ck, method, "len") {
+        return seq || is_text(in ck, ty);
+    }
+    seq
+        && ex.n == 1
+        && is_method(in ck, method, "try_get")
+        && mode_at(inout ck, seq_elem(in ck, ty), ex.start) == TyMode::Copy
+}
+
 // Whether a call may break a loan: an `inout` argument whose binding
 // another argument (or the receiver) names, a function value that is not
 // `copy` lent by an expression other than a closure or a parameter. Marks
@@ -205,9 +223,11 @@ fn call_conflicts(
     let mut hi = ex.end;
     if callee.kind == E_FIELD {
         let mut pass = method_pass(inout ck, callee.y, 0);
-        if pass == P_SINK && builtin_receiver(inout ck, ex_type(in ck, callee.x)) {
-            // The sequence and text methods of `Checker::call` lend their
-            // receiver (counted as an `inout` write).
+        let ty = ex_type(in ck, callee.x);
+        if shared_builtin_read(inout ck, ty, callee.y, ex) {
+            pass = P_IN;
+        } else if pass == P_SINK && builtin_receiver(inout ck, ty) {
+            // Conservatively count other builtin loans as writes.
             pass = P_INOUT;
         }
         if pass != P_SINK {
@@ -421,6 +441,8 @@ pub fn maybe_ownership_error(
         } else if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             mark(inout borrowed, ex.x);
             writes.push(Write { root: place_root(in ck, ex.x), start: ex.start, end: ex.end });
+        } else if ex.kind == E_FOR && copy_slice_iter(inout ck, ex.x) {
+            mark(inout borrowed, ex.x);
         } else if ex.kind == E_INDEX {
             mark(inout borrowed, ex.x);
         } else if ex.kind == E_CLOSURE {

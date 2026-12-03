@@ -4395,15 +4395,50 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
     result
 }
 
-// `Checker::for_expr` over a range: the bounds join to the loop variable's
-// kind. A `for` over an array, a sequence or a slice is not ported yet.
+// The read-only slice arm of Checker::for_sequence. Restrict this proof
+// to an `in Slice[T]` parameter or an interval of one: the sequence cannot
+// change during the loop and each element can be copied into its pattern.
+fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let base = if iter.kind == E_INDEX && iter.y != 0 {
+        ck.ex(iter.x)
+    } else {
+        iter
+    };
+    let slot = if base.kind == E_NAME {
+        lookup(in ck, base.x)
+    } else {
+        NONE32
+    };
+    if slot == NONE32 {
+        ck.skip = true;
+        return hole;
+    }
+    let b = binding(in ck, slot);
+    if b.pass != P_IN || b.pat != NONE32 || !is_slice(in ck, b.ty) {
+        ck.skip = true;
+        return hole;
+    }
+    let element = seq_elem(in ck, b.ty);
+    if mode(inout ck, element) != TyMode::Copy || unresolved(in ck.ctx.types, element) {
+        ck.skip = true;
+        return hole;
+    }
+    let actual = expr(inout ck, ex.x);
+    if ck.skip || actual != b.ty {
+        ck.skip = true;
+        return hole;
+    }
+    for_body(inout ck, ex, element)
+}
+
+// The bounds of a range join to the loop variable's kind.
 fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let iter = ck.ex(ex.x);
     if iter.kind != E_RANGE {
-        ck.skip = true;
-        return hole;
+        return for_shared_slice(inout ck, ex, iter);
     }
     // A range of unsuffixed literals takes the kind of the loop
     // variable's uses (`literal_element`).
@@ -4458,6 +4493,10 @@ fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
     extra_row(inout ck, iter.start, iter.start, element);
     let bool_ty = named(inout ck, known.bool_);
     extra_row(inout ck, iter.end, iter.end, bool_ty);
+    for_body(inout ck, ex, element)
+}
+
+fn for_body(inout ck: Ck, ex: Ex, element: u32) -> u32 {
     let pat_extra = ck.patx(ex.y);
     if !irrefutable(
         inout ck.ctx.types,
