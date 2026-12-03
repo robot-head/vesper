@@ -2612,6 +2612,65 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_suspends_inside_inclusive_range_for_loops() {
+    // `lo..=hi` that yields: both bounds are visited, an empty range runs
+    // nothing, and a bound at the type's maximum ends instead of wrapping.
+    const SOURCE: &str = r#"
+gen fn through(first: u64, last: u64) -> u64 {
+    for index in first..=last {
+        if index == 3 { continue; }
+        yield index;
+    }
+}
+
+gen fn at_maximum(first: u8) -> u8 {
+    for index in first..=255 { yield index; }
+}
+
+fn pick(value: u64) -> u64 { value }
+fn top() -> u8 { 255 }
+
+gen fn computed(first: u64, last: u64) -> u64 {
+    let low = pick(first);
+    for index in low..=pick(last) { yield index; }
+}
+
+gen fn computed_maximum(first: u8) -> u8 {
+    let low = first;
+    for index in low..=top() { yield index; }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in through(1, 4) { total = wrapping_add(total, item); }
+    if total != 1 + 2 + 4 { return 0; }
+    let mut empty: u64 = 0;
+    for _ in through(5, 4) { empty = wrapping_add(empty, 1); }
+    if empty != 0 { return 0; }
+    let mut single: u64 = 0;
+    for item in through(9, 9) { single = wrapping_add(single, item); }
+    if single != 9 { return 0; }
+    let mut count: u64 = 0;
+    for _ in at_maximum(253) { count = wrapping_add(count, 1); }
+    if count != 3 { return 0; }
+    let mut computed_total: u64 = 0;
+    for item in computed(2, 4) { computed_total = wrapping_add(computed_total, item); }
+    if computed_total != 2 + 3 + 4 { return 0; }
+    let mut computed_count: u64 = 0;
+    for _ in computed_maximum(254) { computed_count = wrapping_add(computed_count, 1); }
+    if computed_count == 2 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("inclusive-range-for-across-suspension", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the inclusive range-for generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_inlines_generators_with_borrowed_parameters() {
     // A generator that borrows a sequence keeps no frame: its consumer's
     // `for` loop runs the generator's body with each `yield` as the loop body
