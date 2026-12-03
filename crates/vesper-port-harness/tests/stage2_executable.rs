@@ -33,6 +33,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("float_views", true),
     ("wide_seq", true),
     ("slice_iteration", true),
+    ("lent_iteration", true),
     ("branch", true),
     ("structs", true),
     ("aggregate_text", true),
