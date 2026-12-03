@@ -632,6 +632,7 @@ const FBIN_LE: u64 = 10;
 const FBIN_GT: u64 = 11;
 const FBIN_GE: u64 = 12;
 const FBIN_REM: u64 = 13;
+// The C library's float remainders, imported like Rust's `fmod` call.
 const FMOD_SYMBOL: Str = "fmod";
 const FMODF_SYMBOL: Str = "fmodf";
 
@@ -866,6 +867,8 @@ const FOREIGN_CALL_INDIRECT: u64 = 2;
 // A runtime symbol called through the runtime's declaration (`foreign_import`).
 const FOREIGN_CALL_SHARED: u64 = 3;
 const FOREIGN_PARAM_CSTR: u64 = 4;
+// A list of C strings: a copy of a byte slice and a pointer array to its strings.
+const FOREIGN_PARAM_CSTR_LIST: u64 = 7;
 const FOREIGN_PARAM_POINTER: u64 = 5;
 const FOREIGN_SOURCE_STRUCT_IN: u64 = 9;
 const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
@@ -876,7 +879,6 @@ const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
 // kind.
 const FOREIGN_SOURCE_SPLIT: u64 = 12;
 const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
-const FOREIGN_PARAM_CSTR_LIST: u64 = 7;
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
 const FOREIGN_REFUSAL: u64 = 1;
@@ -897,6 +899,9 @@ const PAIR_CODE_OFFSET: u64 = 3;
 const PAIR_CODE_KIND: u64 = 4;
 // A pair value kind word of an aggregate copied whole: this, plus its bytes.
 const PAIR_AGGREGATE: u64 = 4294967296;
+// Added to a narrow scalar's kind in the `Ok` size word of a refusable call
+// with no `errno`: the value is coerced to its type before it is stored.
+const FOREIGN_OK_NARROW: u64 = 8589934592;
 // `ffi::CSTR_ALLOC_TRAP`: `malloc` of a C string's copy failed.
 const CSTR_ALLOC_TRAP: u32 = 7;
 // The C library functions a C string argument calls (`foreign_libc`).
@@ -1550,6 +1555,9 @@ pub struct Body {
     invariant: ChunkSeq[u32],
     // The sequence drop slots, by local index, in name order.
     drops: ChunkSeq[u64],
+    // Where the graph being emitted's own drop slots start in `drops`: a nested
+    // graph frees from there on at its `return` (`seq_drop_exit` of its depth).
+    drop_base: u64,
     // The struct drop slots (#2909): (local, size, tree start, tree
     // length, storage) each, the trees' words in `field_trees`.
     field_slots: ChunkSeq[u64],
@@ -1607,6 +1615,9 @@ pub struct Body {
     hcap_n: ChunkSeq[u64],
     hcap_names: ChunkSeq[u64],
     hcap_slots: ChunkSeq[u64],
+    // Where each handler in scope starts in `drops` (`exits_depth`): what a raise
+    // frees, the slots of the graphs the handled body opened.
+    hbase: ChunkSeq[u64],
     // the function's `try_set` discard slot (`Codegen::discard_slot`), or
     // invalid
     discard: u32,
@@ -2051,6 +2062,10 @@ impl Body {
     // in name order.
     fn drop_exit(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
         if self.join != invalid() {
+            // A nested graph's `return` frees the slots it declared.
+            for k in self.drop_base..self.drops.len() {
+                self.drop_free(inout b, inout m, at64(in self.drops, k));
+            }
             return;
         }
         for k in 0..self.drops.len() {
@@ -2920,6 +2935,9 @@ impl Body {
             let copied = at64(in refusal, REFUSAL_OK_SIZE);
             if copied == 0 {
                 ins_store(inout b, PLAIN, value, at, 0);
+            } else if copied >= FOREIGN_OK_NARROW {
+                let narrowed = coerce(inout b, value, wrapping_sub(copied, FOREIGN_OK_NARROW), self.optimize);
+                ins_store(inout b, PLAIN, narrowed, at, 0);
             } else {
                 // `copy_bytes` of the aggregate payload.
                 let mut off: u64 = 0;
@@ -7859,6 +7877,11 @@ impl Body {
                 self.fn_addresses.push(at32(in addresses, k));
             }
         }
+        let saved_base = self.drop_base;
+        let saved_drops = self.drops.len();
+        let saved_locals = self.fn_locals.len();
+        let saved_fields = self.field_slots.len();
+        self.drop_base = saved_drops;
         self.join = join.id;
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let entry = create_block(inout b);
@@ -7897,7 +7920,18 @@ impl Body {
             let name = w.next();
             let lane = w.next();
             let kind_word = w.next();
+            // A drop slot's storage size and tree follow its kind.
+            let mut slot_size: u64 = 0;
+            let mut slot_tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            if (kind_word & FIELDS_SLOT) != 0 {
+                slot_size = w.next();
+                let n = w.next();
+                for _ in 0..n {
+                    slot_tree.push(w.next());
+                }
+            }
             let mut slot = self.lookup(name);
+            let fresh = slot == NONE64;
             if slot == NONE64 {
                 let var = zeroed(inout b, lane);
                 let register = self.optimize && (kind_word & NESTED_REGISTER) != 0;
@@ -7916,8 +7950,29 @@ impl Body {
                 self.spill(inout b, in m, k);
                 let ok = self.saddr.try_set(slot, at32(in self.addresses, k));
             }
+            // A drop slot this graph declares is freed at its exits: the
+            // function's slots stand for it from here (`drop_slot_of`).
+            if fresh && (kind_word & DROP_SLOT) != 0 {
+                let index = self.fn_locals.len();
+                self.fn_locals.push(at32(in self.svar, slot));
+                self.fn_addresses.push(at32(in self.saddr, slot));
+                self.drops.push(index);
+                if (kind_word & FIELDS_SLOT) != 0 {
+                    self.field_slots.push(index);
+                    self.field_slots.push(slot_size);
+                    self.field_slots.push(self.field_trees.len());
+                    self.field_slots.push(slot_tree.len());
+                    self.field_slots.push(widen_u64(invalid()));
+                    self.field_trees.extend(in slot_tree.as_slice());
+                }
+            }
         }
         let ok = self.graph_rest(inout b, inout m, inout w, nb);
+        self.drops.truncate(saved_drops);
+        self.fn_locals.truncate(saved_locals);
+        self.fn_addresses.truncate(saved_locals);
+        self.field_slots.truncate(saved_fields);
+        self.drop_base = saved_base;
         swap(inout entry_reads, inout self.entry_reads);
         swap(inout header_words, inout self.header_words);
         swap(inout blocks, inout self.blocks);
@@ -8018,6 +8073,7 @@ impl Body {
         self.herr.push(err_name);
         self.hcont.push(cont_name);
         self.hclause.push(clause);
+        self.hbase.push(self.drops.len());
         self.hcap_a.push(self.hcap_names.len());
         self.hcap_n.push(captured_names.len());
         self.hcap_names.extend(in captured_names.as_slice());
@@ -8029,6 +8085,7 @@ impl Body {
         let he = self.herr.pop();
         let hn_cont = self.hcont.pop();
         let hc = self.hclause.pop();
+        let _ = self.hbase.pop();
         let ha = self.hcap_a.pop();
         let hn = self.hcap_n.pop();
         if is_invalid(body) {
@@ -8085,6 +8142,17 @@ impl Body {
         depth: u64,
         error: Value
     ) -> Value eff [Ffi[Cranelift]] {
+        // `raise` never resumes: the slots the handled body owns are freed
+        // here and left out of the clause, which is emitted without them.
+        let base = at64(in self.hbase, depth);
+        let mut unwound: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for k in base..self.drops.len() {
+            unwound.push(at64(in self.drops, k));
+        }
+        for k in 0..unwound.len() {
+            self.drop_free(inout b, inout m, at64(in unwound, k));
+        }
+        self.drops.truncate(base);
         let a = at64(in self.hcap_a, depth);
         let n = at64(in self.hcap_n, depth);
         let mut cap_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -8114,6 +8182,7 @@ impl Body {
         w.at = back;
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
+        self.drops.extend(in unwound.as_slice());
         if is_invalid(r#out) {
             return r#out;
         }
@@ -8818,6 +8887,7 @@ fn emit_body_words_why_divs(
         entry_reads: ChunkSeq::new[u32](),
         invariant: ChunkSeq::new[u32](),
         drops: ChunkSeq::new[u64](),
+        drop_base: 0,
         field_slots: ChunkSeq::new[u64](),
         early_temps: ChunkSeq::new[u32](),
         field_trees: ChunkSeq::new[u64](),
@@ -8846,6 +8916,7 @@ fn emit_body_words_why_divs(
         hcap_n: ChunkSeq::new[u64](),
         hcap_names: ChunkSeq::new[u64](),
         hcap_slots: ChunkSeq::new[u64](),
+        hbase: ChunkSeq::new[u64](),
         discard: invalid(),
         wide_divs: ChunkSeq::new[u64](),
     };
