@@ -674,6 +674,36 @@ fn ownership_follows_disjoint_sink_arguments_in_returned_calls() {
     }
 }
 
+#[test]
+fn ownership_follows_unique_affine_fields_in_returned_records() {
+    let source = "struct Args { values: ChunkSeq[u8] }
+        struct Parsed { value: Args, flag: bool }
+        fn choose(sink value: Args, limit: u64) -> Parsed {
+            for i in 0..limit {
+                if i == 0 { return Parsed { value: value, flag: true }; }
+            }
+            Parsed { value: value, flag: false }
+        }";
+    assert!(rust(source).unwrap().is_empty());
+    assert_eq!(vesper_fields(source), Err("post-checks".into()));
+
+    let overlap = "struct Args { values: ChunkSeq[u8] }
+        struct Parsed { first: Args, second: Args }
+        fn choose(sink value: Args) -> Parsed {
+            return Parsed { first: value, second: value };
+        }";
+    let borrowed = source.replace("choose(sink value", "choose(in value");
+    let incomplete = source.replace("value: value, flag: true", "value: value");
+    for (bad, code) in [
+        (overlap, "E0303"),
+        (&borrowed, "E0305"),
+        (&incomplete, "E0204"),
+    ] {
+        assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
+        assert_eq!(vesper_fields(bad), Err("ownership-move".into()), "{bad}");
+    }
+}
+
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a
 /// different message: each must match Rust or decline in both entries.
 const REVIEW_SOURCES: &[&str] = &[

@@ -12,7 +12,7 @@ use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, fn_index};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, is_text, seq_elem};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{u32_at};
-use @vesper/check-data::world::{constructor};
+use @vesper/check-data::world::{Variant, constructor};
 use self::linear::{
     FailUnwind, builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked,
     mode_at, names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
@@ -23,6 +23,7 @@ const NONE64: u64 = 18446744073709551615;
 
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
 const E_NAME: u8 = 5;
+const E_STRUCT: u8 = 7;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_MATCH: u8 = 14;
@@ -191,6 +192,67 @@ fn mark(inout seen: ChunkSeq[u8], e: u32) {
     let ok = seen.try_set(widen_u64(e), 1);
 }
 
+fn ordinary_record(in ck: Ck, ty: u32) -> Option[Variant] {
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named {
+        return Option::None;
+    }
+    let index = ck.ctx.world.lookup(node.name);
+    if index == NONE32 {
+        return Option::None;
+    }
+    let adt = ck.ctx.world.adt(index);
+    if adt.is_enum || adt.tile != 0 || adt.vn != 1 {
+        return Option::None;
+    }
+    let variant = ck.ctx.world.variant(widen_u64(adt.va));
+    if variant.named {
+        Option::Some(variant)
+    } else {
+        Option::None
+    }
+}
+
+fn mark_unique_move(in ck: Ck, inout returns: ChunkSeq[u8], container: Ex, operand: u32) {
+    let taken = ck.ex(operand);
+    if taken.kind == E_NAME
+        && taken.y == 0
+        && !names_inside(in ck, taken.x, container.start, taken.start)
+        && !names_inside(in ck, taken.x, taken.end, container.end)
+    {
+        mark(inout returns, operand);
+    }
+}
+
+// Only a complete explicit record supplies every value here. An omitted
+// field could evaluate a default outside the recorded initializer operands.
+fn mark_returned_record(in ck: Ck, inout returns: ChunkSeq[u8], e: u32, value: Ex) {
+    let variant = match ordinary_record(in ck, ex_type(in ck, e)) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    if value.n != variant.fc {
+        return;
+    }
+    let count = widen_u64(value.n);
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(count, false);
+    for i in 0..count {
+        let name = u32_at(in ck.field_names, wrapping_add(widen_u64(value.a), i));
+        let field = ck.ctx.world.find_field(variant, name);
+        if field == NONE32 || ck.ctx.world.field(widen_u64(field)).modality != 0 {
+            return;
+        }
+        let index = wrapping_sub(widen_u64(field), widen_u64(variant.fa));
+        if seen.try_get(index).unwrap_or(true) || !seen.try_set(index, true) {
+            return;
+        }
+    }
+    for i in 0..count {
+        mark_unique_move(in ck, inout returns, value, ck.kid(wrapping_add(widen_u64(value.a), i)));
+    }
+}
+
 // A direct `return call(...)` also exits the frame after taking an argument
 // by value. Allow a bare explicit sink only when the rest of the call never
 // mentions that binding, regardless of argument order.
@@ -198,6 +260,10 @@ fn mark_return_operands(in ck: Ck, inout returns: ChunkSeq[u8], e: u32) {
     let value = ck.ex(e);
     if value.kind == E_NAME {
         mark(inout returns, e);
+        return;
+    }
+    if value.kind == E_STRUCT {
+        mark_returned_record(in ck, inout returns, e, value);
         return;
     }
     if value.kind != E_CALL {
@@ -212,14 +278,7 @@ fn mark_return_operands(in ck: Ck, inout returns: ChunkSeq[u8], e: u32) {
         if !arg.explicit || arg.pass != P_SINK || widen_u64(arg.expr) >= ck.exs.len() {
             continue;
         }
-        let taken = ck.ex(arg.expr);
-        if taken.kind == E_NAME
-            && taken.y == 0
-            && !names_inside(in ck, taken.x, value.start, taken.start)
-            && !names_inside(in ck, taken.x, taken.end, value.end)
-        {
-            mark(inout returns, arg.expr);
-        }
+        mark_unique_move(in ck, inout returns, value, arg.expr);
     }
 }
 
@@ -265,21 +324,11 @@ fn sibling_field_query(inout ck: Ck, receiver_id: u32, arg: Ex) -> bool {
     if base_ty == NONE32 || base_ty != u32_at(in ck.field_base_types, widen_u64(query.x)) {
         return false;
     }
-    let node = ck.ctx.types.node(base_ty);
-    if node.kind != TyKind::Named {
-        return false;
-    }
-    let adt_index = ck.ctx.world.lookup(node.name);
-    if adt_index == NONE32 {
-        return false;
-    }
-    let adt = ck.ctx.world.adt(adt_index);
-    if adt.is_enum || adt.tile != 0 || adt.vn != 1 {
-        return false;
-    }
-    let variant = ck.ctx.world.variant(widen_u64(adt.va));
-    variant.named
-        && ck.ctx.world.find_field(variant, receiver.y) != NONE32
+    let variant = match ordinary_record(in ck, base_ty) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    ck.ctx.world.find_field(variant, receiver.y) != NONE32
         && ck.ctx.world.find_field(variant, field.y) != NONE32
         && shared_builtin_read(inout ck, ex_type(in ck, query.x), query.y, arg)
 }
@@ -413,8 +462,8 @@ fn bound_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
     false
 }
 
-// A returned name or sink argument from a direct returned call has no
-// successor in the function. Closures and handlers can delimit other scopes.
+// A marked return operand has no successor in the function. Closures and
+// handlers can delimit other scopes.
 fn returns_from_function(in ck: Ck, moved: Ex, function_end: u64) -> bool {
     if moved.kind != E_NAME || function_end == NONE64 {
         return false;
