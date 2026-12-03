@@ -451,6 +451,39 @@ fn scalar_handler_state_preserves_linear_obligations() {
     assert_eq!(vesper_fields(linear_state), Err("ownership-linear".into()));
 }
 
+#[test]
+fn ownership_respects_each_checked_functions_mode_bounds() {
+    let option_methods = "fn read(values: Option[u8]) -> u8 {
+        values.unwrap_or(0)
+    }";
+    let copy = "fn discard_copy[T: mod copy](sink value: Option[T]) {
+        match value { Option::Some(_) => (), Option::None => () }
+    }";
+    let linear = "fn discard_linear[T: mod linear](sink value: Option[T]) {
+        match value { Option::Some(_) => (), Option::None => () }
+    }";
+    let affine = "fn discard_affine[T: mod affine](sink value: T) {}
+        fn use_twice[T: mod affine](sink value: T) {
+            discard_affine[T](sink value);
+            discard_affine[T](sink value);
+        }";
+    for source in [option_methods, copy] {
+        assert!(rust(source).unwrap().is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
+    }
+    for (source, code, reason) in [
+        (format!("{copy}\n{linear}"), "E0302", "ownership-linear"),
+        (format!("{linear}\n{copy}"), "E0302", "ownership-linear"),
+        (affine.into(), "E0303", "ownership-move"),
+    ] {
+        assert!(
+            rust(&source).unwrap().iter().any(|d| d.code == code),
+            "{source}"
+        );
+        assert_eq!(vesper_fields(&source), Err(reason.into()), "{source}");
+    }
+}
+
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a
 /// different message: each must match Rust or decline in both entries.
 const REVIEW_SOURCES: &[&str] = &[
