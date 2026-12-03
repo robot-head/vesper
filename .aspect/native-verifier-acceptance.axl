@@ -5,6 +5,7 @@ counts measure the selected contracts and keep unsupported inputs distinct
 from solver unknowns and successful proofs.
 """
 
+load("./lib/kernel-decoding.axl", "check_decoder_contracts")
 load("./lib/verify-comments.axl", "lift_header")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
@@ -46,6 +47,12 @@ _MAGNITUDE_MUTANTS = [
     ("lrat_signed_over_shifted.ves", "encoded >>% 2"),
 ]
 _RUP_OCCURRENCE_SOURCE = "packages/vesper-cert/src/rup_occurrence.ves"
+_LRAT_ADDITION_SOURCE = "packages/vesper-cert/src/lrat_addition.ves"
+_LRAT_ADDITION_BODY = "if complete { false } else { fresh && capacity }"
+_LRAT_ADDITION_POST = "ensures result == (!complete && fresh && capacity)"
+_REFUTATION_STEP_SOURCE = "packages/vesper-cert/src/refutation_step.ves"
+_REFUTATION_STEP_BODY = "if terminal { derived && empty } else { derived }"
+_REFUTATION_STEP_POST = "ensures result == (derived && (!terminal || empty))"
 _RUP_OCCURRENCE_POSTCONDITION = "ensures result == (!satisfied && (falsified || !competing))"
 _RUP_OCCURRENCE_IMPLEMENTATION = """if satisfied {
         false
@@ -173,8 +180,6 @@ _CARRIED_STATE_UPDATE = "resume(previous-1,previous-1)"
 _CARRIED_STATE_OPERATION = "{Feed::read()}"
 _CARRIED_STATE_FORWARDER = "{read_feed()}"
 _CARRIED_STATE_LOOP = """linear effect Feed {fn read()->u64;}
-fn read_feed()->u64 eff [Feed] %s
-fn step()->u64 eff [Feed] %s
 fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {
     let mut i=n;
     handle Feed state s=i in {
@@ -182,7 +187,59 @@ fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {
         i
     } with {return (value,end)=>end,read(previous,resume)=>%s,}
 }
-""" % (_CARRIED_STATE_OPERATION, _CARRIED_STATE_FORWARDER, _CARRIED_STATE_HEADER, _CARRIED_STATE_UPDATE)
+fn step()->u64 eff [Feed] %s
+fn read_feed()->u64 eff [Feed] %s
+""" % (_CARRIED_STATE_HEADER, _CARRIED_STATE_UPDATE, _CARRIED_STATE_FORWARDER, _CARRIED_STATE_OPERATION)
+_CARRIED_PAYLOAD_CALL = "Feed::read(i-1)"
+_CARRIED_PAYLOAD_LOOP = """linear effect Feed {fn read(value:u64)->u64;}
+fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {
+    let mut i=n;
+    handle Feed state s=i in {
+        %s {i=%s;};
+        i
+    } with {return (value,end)=>end,read(payload,previous,resume)=>resume(payload,previous-1),}
+}
+""" % (_CARRIED_STATE_HEADER, _CARRIED_PAYLOAD_CALL)
+_PAYLOAD_STEP_BODY = "read_feed(value)-%1"
+_PAYLOAD_ADJUSTMENT = "read_feed(value-%1)"
+_PAYLOAD_FORWARDERS = """fn step(value:u64)->u64 eff [Feed] {%s}
+fn read_feed(value:u64)->u64 eff [Feed] {Feed::read(value)}
+""" % _PAYLOAD_STEP_BODY
+_GRADED_HANDLER_RETURN = """linear effect Feed {fn read(value:u64)->u64;}
+fn drain(n:u64)->u64 eff [Fail[ArithOverflow], %s]
+    requires n>0
+    ensures result==7
+{
+    let mut i=region scratch(8) {let initial=scratch.box(n);scratch.get(in initial)};
+    handle Feed state s=i in {
+        while i>0 invariant i>0 decreases i {
+            i=%s;
+            if i==0 {return 7;};
+        };
+        i
+    } with {return (value,end)=>end+%%2,read(payload,previous,resume)=>resume(payload,previous-1),}
+}
+""" % (_REGION_GRADE, _CARRIED_PAYLOAD_CALL)
+_ITERATION_REGION_GRADE = "Region @ <= 8*n"
+_SHORT_ITERATION_REGION_GRADE = "Region @ <= 7*n"
+_GRADED_HANDLER_ITERATIONS = """linear effect Feed {fn read(value:u64)->u64;}
+fn drain(n:u64)->u64 eff [Fail[ArithOverflow], %s]
+    ensures result==0
+{
+    let mut remaining=n;
+    while remaining>0 invariant remaining==remaining decreases remaining {
+        let payload=region scratch(8) {
+            let allocation=scratch.box(remaining);
+            scratch.get(in allocation)
+        };
+        remaining=handle Feed state count=remaining in {Feed::read(payload)} with {
+            return (value,next)=>next,
+            read(argument,previous,resume)=>resume(previous,argument-1),
+        };
+    };
+    remaining
+}
+""" % _ITERATION_REGION_GRADE
 
 _WORD_STABILITY = """fn masked(x:u8)->u8
     ensures result==(x & 15)
@@ -395,7 +452,14 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
     over_budget = graded.replace(_REGION_GRADE, _EXCEEDED_REGION_GRADE)
     lost_carried_state = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_UPDATE, "resume(previous-1,previous)")
     cyclic_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_OPERATION, "{step()}")
-    changed_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_FORWARDER, "{read_feed()+%1}")
+    changed_forwarding = _CARRIED_STATE_LOOP.replace(_CARRIED_STATE_FORWARDER, "{read_feed()+%read_feed()}")
+    wrong_payload = _CARRIED_PAYLOAD_LOOP.replace(_CARRIED_PAYLOAD_CALL, "Feed::read(i)")
+    missing_payload = _CARRIED_PAYLOAD_LOOP + "fn step()->u64 eff [Feed] {Feed::read()}\n"
+    forwarded_payload = _CARRIED_PAYLOAD_LOOP.replace(_CARRIED_PAYLOAD_CALL, "step(i)") + _PAYLOAD_FORWARDERS
+    adjusted_payload = forwarded_payload.replace(_PAYLOAD_STEP_BODY, _PAYLOAD_ADJUSTMENT)
+    wrong_forwarder_result = forwarded_payload.replace(_PAYLOAD_STEP_BODY, "read_feed(value)+%1")
+    early_return_over_budget = _GRADED_HANDLER_RETURN.replace(_REGION_GRADE, _EXCEEDED_REGION_GRADE)
+    iterations_over_budget = _GRADED_HANDLER_ITERATIONS.replace(_ITERATION_REGION_GRADE, _SHORT_ITERATION_REGION_GRADE)
     fixtures = [
         ("nested_result.ves", _NESTED_RESULT, [_VERIFIED], "", "", False),
         ("nested_result_mutant.ves", _NESTED_RESULT.replace("Flag::On => true", "Flag::On => false"), [_REFUTED], _POSTCONDITION, "ensures result", False),
@@ -414,6 +478,16 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("stateful_handler_carried_state_lost_write.ves", lost_carried_state, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
         ("stateful_handler_forwarding_cycle.ves", cyclic_forwarding, [_INVALID], "", "", False),
         ("stateful_handler_forwarding_computation.ves", changed_forwarding, [_INVALID], "", "", False),
+        ("stateful_handler_payload.ves", _CARRIED_PAYLOAD_LOOP, [_VERIFIED], "", "", False),
+        ("stateful_handler_wrong_payload.ves", wrong_payload, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
+        ("stateful_handler_missing_payload.ves", missing_payload, [_INVALID], "", "", False),
+        ("stateful_handler_forwarded_payload.ves", forwarded_payload, [_VERIFIED], "", "", False),
+        ("stateful_handler_adjusted_payload.ves", adjusted_payload, [_VERIFIED], "", "", False),
+        ("stateful_handler_wrong_forwarder_result.ves", wrong_forwarder_result, [_REFUTED], _INVARIANT, _CARRIED_STATE_HEADER, False),
+        ("stateful_handler_graded_return.ves", _GRADED_HANDLER_RETURN, [_VERIFIED], "", "", False),
+        ("stateful_handler_graded_return_over_budget.ves", early_return_over_budget, [_REFUTED], _POSTCONDITION, _EXCEEDED_REGION_GRADE, False),
+        ("stateful_handler_graded_iterations.ves", _GRADED_HANDLER_ITERATIONS, [_VERIFIED], "", "", False),
+        ("stateful_handler_graded_iterations_over_budget.ves", iterations_over_budget, [_REFUTED], _POSTCONDITION, _SHORT_ITERATION_REGION_GRADE, False),
         ("masked.ves", _WORD_STABILITY, [_VERIFIED], "", "", True),
         ("finite_map.ves", _FINITE_MAP, [_VERIFIED], "", "", False),
         ("division_fault.ves", _DIVISION_FAULT, [_REFUTED], _POSTCONDITION, "x / y", False),
@@ -496,6 +570,7 @@ def _verify_native_source(ctx: TaskContext) -> int:
     check(ctx, binary, ["compile", artifact, "-o", packaged], directory)
 
     _proof_comment_format(ctx, binary, packaged, directory)
+    check_decoder_contracts(ctx, root, binary, packaged, directory, _kernel_outcomes)
     # A verified first obligation must hand off to the next one on a search miss.
     source = "fn id(x:bool)->bool ensures result==x {x} fn wrong(x:bool)->bool ensures !result {id(x)}"
     for budget in ["1", "3", "5"]:
@@ -524,6 +599,23 @@ def _verify_native_source(ctx: TaskContext) -> int:
     _kernel_outcomes(
         ctx, root, binary, packaged, directory, _RUP_OCCURRENCE_SOURCE, _RUP_OCCURRENCE_IMPLEMENTATION,
         [_RUP_OCCURRENCE_POSTCONDITION], _RUP_OCCURRENCE_MUTANTS,
+    )
+    _kernel_outcomes(
+        ctx, root, binary, packaged, directory, "packages/vesper-cert/src/datatype_projection.ves",
+        "        equal_instances && field_present",
+        ["ensures result == (is_constructor && equal_instances && field_present)"],
+        [("datatype_project_unequal_instances.ves", "        field_present"),
+         ("datatype_project_missing_field.ves", "        equal_instances")],
+    )
+    _kernel_outcomes(
+        ctx, root, binary, packaged, directory, _LRAT_ADDITION_SOURCE, _LRAT_ADDITION_BODY,
+        [_LRAT_ADDITION_POST], [("lrat_reuse_id.ves", "!complete && capacity"),
+                                ("lrat_add_after_conflict.ves", "fresh && capacity")],
+    )
+    _kernel_outcomes(
+        ctx, root, binary, packaged, directory, _REFUTATION_STEP_SOURCE, _REFUTATION_STEP_BODY,
+        [_REFUTATION_STEP_POST], [("lrat_finish_nonempty.ves", "derived"),
+                                  ("lrat_trust_unproved_empty.ves", "if terminal { empty } else { derived }")],
     )
     return 0
 
