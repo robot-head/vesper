@@ -718,6 +718,49 @@ fn ownership_recognizes_shared_view_operands_of_sequence_builtins() {
 }
 
 #[test]
+fn frozen_binding_guard_respects_resolved_mutable_places() {
+    let sources = [
+        (
+            "fn observe() -> u64 { let count: u64 = 5; count }
+             fn acc() -> u64 {
+                 let mut count: u64 = 0;
+                 count = wrapping_add(count, 1);
+                 count
+             }",
+            "let mut count: u64 = 0",
+            "let count: u64 = 0",
+        ),
+        (
+            "fn change(inout count: u64) { count = wrapping_add(count, 1); }
+             fn observe() -> u64 {
+                 let count: u64 = 2;
+                 let inner = { let mut count: u64 = 1; change(inout count); count };
+                 count
+             }",
+            "let mut count: u64 = 1",
+            "let count: u64 = 1",
+        ),
+        (
+            "struct Counter { n: u64 }
+             impl Counter {
+                 fn bump(inout self) { self.n = wrapping_add(self.n, 1); }
+             }
+             fn observe() -> u64 { let tally = Counter { n: 5 }; tally.n }
+             fn acc() -> u64 { let mut tally = Counter { n: 0 }; tally.bump(); tally.n }",
+            "let mut tally",
+            "let tally",
+        ),
+    ];
+    for (good, mutable, frozen) in sources {
+        assert!(rust(good).unwrap().is_empty(), "{good}");
+        assert_eq!(vesper_fields(good), Err("post-checks".into()), "{good}");
+        let bad = good.replace(mutable, frozen);
+        assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0313"));
+        assert_eq!(vesper_fields(&bad), Err("frozen-binding".into()), "{bad}");
+    }
+}
+
+#[test]
 fn ownership_recognizes_terminal_returns_of_affine_values() {
     let source = "struct Args { values: ChunkSeq[u8] }
         fn discard(sink value: Args) {}
