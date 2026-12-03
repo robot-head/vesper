@@ -36,6 +36,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("structs", true),
     ("aggregate_text", true),
     ("owned_sequence_field", true),
+    ("replace_aggregate", true),
     ("sink_string", true),
     ("unit", false),
     ("unit_patterns", true),
