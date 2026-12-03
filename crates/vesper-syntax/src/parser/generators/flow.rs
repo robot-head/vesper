@@ -1039,14 +1039,23 @@ impl<'a> Bindings<'a> {
                 self.prepend(value, prelude);
             }
             ExprKind::Field(base, _) if contains_yield(base) => {
-                self.rename(base, names);
-                let ty = self.simple_type(base);
-                if is_known_copy_type(&ty, self.record_fields) {
-                    // The receiver is fully evaluated before the projection.
-                    // Copy values have no unselected ownership to discharge.
-                    let saved = self.capture_operand(base, ty);
-                    self.prepend(value, [saved]);
+                let prelude = self.suspending_operand(base, Type::Infer, names);
+                if prelude.is_some() {
+                    // Keep the receiver a temporary. A projection of a named
+                    // place could otherwise partially move a linear receiver.
+                    let saved = std::mem::replace(
+                        &mut **base,
+                        expr(ExprKind::Tuple(vec![]), self.generated_at),
+                    );
+                    **base = expr(
+                        ExprKind::Block {
+                            statements: vec![],
+                            tail: Some(Box::new(saved)),
+                        },
+                        self.generated_at,
+                    );
                 }
+                self.prepend(value, prelude);
             }
             ExprKind::Tuple(values) => {
                 let prefix = values.iter().rposition(contains_yield);
@@ -1311,13 +1320,32 @@ impl<'a> Bindings<'a> {
         names: &Names,
     ) -> Vec<Statement> {
         let right_suspends = contains_yield(right);
+        self.rename(left, names);
+        if right_suspends {
+            self.rename(right, names);
+        } else {
+            walk_names(right, &mut rename_reference, &mut |_| true, names);
+        }
+        // Comparisons return bool. A typed operand supplies the numeric width
+        // for a contextual literal in the other operand's suspended block.
+        let comparison_type = if matches!(operator, NumericOperator::Comparison) {
+            [&*left, &*right]
+                .into_iter()
+                .find_map(|value| operator.fixed_operand_type(value, self.simple_type(value)))
+        } else {
+            None
+        };
         let mut captures = Vec::new();
         for (operand, save) in [(left, true), (right, right_suspends)] {
             if !save || matches!(operand.kind, ExprKind::Literal(_)) {
-                walk_names(operand, &mut rename_reference, &mut |_| true, names);
                 continue;
             }
-            let Some(ty) = self.rename_numeric_operand(operator, operand, names) else {
+            let ty = if needs_numeric_literal_context(operand) {
+                comparison_type.clone()
+            } else {
+                operator.fixed_operand_type(operand, self.simple_type(operand))
+            };
+            let Some(ty) = ty else {
                 return vec![];
             };
             captures.push((operand, ty));
@@ -1873,6 +1901,7 @@ fn take_literal_tail(
 fn needs_numeric_literal_context(value: &Expr) -> bool {
     match &value.kind {
         ExprKind::Literal(Literal::Int(_) | Literal::Float(_)) => true,
+        ExprKind::Unary(op, operand) if op == "-" => needs_numeric_literal_context(operand),
         ExprKind::Block { tail, .. } => tail.as_deref().is_some_and(needs_numeric_literal_context),
         ExprKind::If {
             then, otherwise, ..

@@ -4986,6 +4986,16 @@ impl<M: Module> Codegen<'_, '_, M> {
     /// and entry views. Both variants of its plan carry checked element-view spans.
     fn seq_body_plain(&self, body: &crate::ir::FunctionIr) -> bool {
         use crate::ir::Op;
+        if self.drops_enabled()
+            && body.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+                matches!(&i.op, Op::Project(base, field)
+                    if self.needs_drop(&i.ty)
+                        || !self.projection_drop_fields(&body.values[base], field)
+                            .is_ok_and(|fields| fields.is_empty()))
+            })
+        {
+            return false;
+        }
         let has_seq = body
             .blocks
             .iter()
@@ -5054,6 +5064,26 @@ impl<M: Module> Codegen<'_, '_, M> {
             .values()
             .flatten()
             .any(|v| self.needs_drop(&f.values.get(v).cloned().unwrap_or(Type::Infer)))
+    }
+    /// A by-value projection transfers the selected field out of its
+    /// temporary and releases the other fields. Box drops have their own
+    /// plan, so this lists only fields handled by sequence/string drop glue.
+    fn projection_drop_fields(
+        &self,
+        ty: &Type,
+        selected: &str,
+    ) -> Result<Vec<LayoutField>, String> {
+        if !self.needs_drop(ty) {
+            return Ok(vec![]);
+        }
+        let ty = crate::numeric::default_type(&substitute(ty, &self.generic_vars));
+        let LayoutKind::Product(fields) = Layout::of(self.world, &ty)?.kind else {
+            return Ok(vec![]);
+        };
+        Ok(fields
+            .into_iter()
+            .filter(|field| field.name != selected && self.needs_drop(&field.ty))
+            .collect())
     }
     /// A `ChunkSeq` whose elements free nothing.
     fn seq_of_scalars(&self, ty: &Type) -> bool {
@@ -6401,6 +6431,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                     self.b.switch_to_block(dead);
                 }
                 if inst.ty.name() != "Never" {
+                    if self.drops_enabled()
+                        && let Op::Project(base, field) = &inst.op
+                    {
+                        for field in self.projection_drop_fields(&f.values[base], field)? {
+                            let address = self.offset(values[base], field.offset);
+                            self.drop_in_place(address, &field.ty)?;
+                        }
+                    }
                     self.drop_temporaries(&temporaries, f, i, inst_idx, &values)?;
                 }
                 if !self.in_fip_fn
