@@ -3129,6 +3129,66 @@ pub unsafe extern "C" fn vcl_function_address(m: *mut Module, func: u32) -> u64 
     })
 }
 
+/// Call a defined, published, nullary scalar entry in the host process. The
+/// expected type must match the declaration. Floating results are returned
+/// as their unmodified bit patterns. On failure the output stays unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_jit_invoke_scalar(
+    m: *mut Module,
+    func: u32,
+    ty: u32,
+    out: *mut u64,
+    out_len: usize,
+) -> u32 {
+    with_module(m, STATUS_FAILED, |m| {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if out.is_null() || out_len == 0 {
+                return Err("missing JIT result buffer".into());
+            }
+            let id = func_id(m, func)?;
+            let Backend::Jit(jit) = &m.m else {
+                return Err("only a JIT module can invoke an entry".into());
+            };
+            let ty = codes::ty(ty).ok_or("unknown JIT entry result type")?;
+            let signature = &jit.declarations().get_function_decl(id).signature;
+            if signature.call_conv != jit.isa().default_call_conv()
+                || !signature.params.is_empty()
+                || signature.returns.as_slice() != [AbiParam::new(ty)]
+            {
+                return Err("JIT entry signature differs from the requested host ABI".into());
+            }
+            let code = jit.function(id)?;
+            // SAFETY: publication supplies the entry address and keeps the code
+            // alive. We verified its exact signature and host calling convention.
+            let bits = unsafe {
+                match ty {
+                    ir::types::I64 => {
+                        std::mem::transmute::<*const u8, unsafe extern "C" fn() -> u64>(code)()
+                    }
+                    ir::types::F32 => u64::from(
+                        std::mem::transmute::<*const u8, unsafe extern "C" fn() -> f32>(code)()
+                            .to_bits(),
+                    ),
+                    ir::types::F64 => {
+                        std::mem::transmute::<*const u8, unsafe extern "C" fn() -> f64>(code)()
+                            .to_bits()
+                    }
+                    _ => return Err("unsupported scalar JIT result type".into()),
+                }
+            };
+            // SAFETY: the caller supplied a writable nonempty u64 CSlice.
+            unsafe { out.write(bits) };
+            Ok(STATUS_OK)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (m, func, ty, out, out_len);
+            Err("no JIT under Wasm".into())
+        }
+    })
+}
+
 /// How many functions the module has declared (its `declarations()`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_module_function_count(m: *const Module) -> u32 {
@@ -3745,6 +3805,7 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_jit_module_new,
         vcl_module_finalize,
         vcl_function_address,
+        vcl_jit_invoke_scalar,
         vcl_module_function_count,
         vcl_module_function_name,
         vcl_module_get_function,

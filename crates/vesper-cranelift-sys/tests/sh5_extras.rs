@@ -748,6 +748,61 @@ fn windows_coff_keeps_unwind_tables_without_definition_readback() {
 }
 
 #[test]
+fn jit_invokes_published_nullary_scalars_with_the_declared_abi() {
+    let _lock = serial();
+    // SAFETY: each result buffer is writable and all function handles stay
+    // in their defining module until its final call.
+    unsafe {
+        let empty = std::ptr::null();
+        let m = vcl_jit_module_new(empty, 0, empty, 0, std::ptr::null(), 0);
+        assert!(!m.is_null(), "{}", new_error());
+        let entries = [
+            ("word", types::I64, u64::MAX),
+            ("single", types::F32, u64::from((-0.0_f32).to_bits())),
+            ("double", types::F64, (-19.75_f64).to_bits()),
+        ];
+        let mut ids = Vec::new();
+        for (name, lane, bits) in entries {
+            let sig = vcl_sig_new(m, 0);
+            vcl_sig_return(m, sig, ty(lane));
+            let id = decl(m, name, Linkage::Export, sig);
+            let b = vcl_builder_new(m, sig);
+            let block = vcl_create_block(b);
+            vcl_switch_to_block(b, block);
+            let value = match lane {
+                types::I64 => vcl_iconst(b, ty(lane), bits as i64),
+                types::F32 => vcl_f32const(b, bits as u32),
+                types::F64 => vcl_f64const(b, bits),
+                _ => unreachable!(),
+            };
+            vcl_return(b, &value, 1);
+            vcl_seal_all_blocks(b);
+            assert_eq!(vcl_define_function(m, id, b), 0, "{}", module_error(m));
+            ids.push(id);
+        }
+        let mut result = 0;
+        assert_ne!(
+            vcl_jit_invoke_scalar(m, ids[0], ty(types::I64), &mut result, 1),
+            0
+        );
+        assert_eq!(result, 0);
+        assert!(module_error(m).contains("not finalized"));
+        assert_eq!(vcl_module_finalize(m), 0, "{}", module_error(m));
+        for ((_, lane, bits), id) in entries.into_iter().zip(ids.iter().copied()) {
+            assert_eq!(vcl_jit_invoke_scalar(m, id, ty(lane), &mut result, 1), 0);
+            assert_eq!(result, bits);
+        }
+        let previous = result;
+        assert_ne!(
+            vcl_jit_invoke_scalar(m, ids[0], ty(types::F64), &mut result, 1),
+            0
+        );
+        assert_eq!(result, previous);
+        vcl_module_free(m);
+    }
+}
+
+#[test]
 fn functions_defined_from_bytes_match_the_rust_module() {
     let _serial = serial();
     for triple in TRIPLES {
