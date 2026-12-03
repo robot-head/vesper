@@ -56,6 +56,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("handler_owned_parameter", true),
     ("aggregate_text_equality", true),
     ("nested_sequence_handles", true),
+    ("nested_sequence_pop", true),
     ("sequence_last", true),
     ("sequence_truncate_drop", true),
     ("sequence_try_set_drop", true),
