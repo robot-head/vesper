@@ -191,6 +191,38 @@ fn mark(inout seen: ChunkSeq[u8], e: u32) {
     let ok = seen.try_set(widen_u64(e), 1);
 }
 
+// A direct `return call(...)` also exits the frame after taking an argument
+// by value. Allow a bare explicit sink only when the rest of the call never
+// mentions that binding, regardless of argument order.
+fn mark_return_operands(in ck: Ck, inout returns: ChunkSeq[u8], e: u32) {
+    let value = ck.ex(e);
+    if value.kind == E_NAME {
+        mark(inout returns, e);
+        return;
+    }
+    if value.kind != E_CALL {
+        return;
+    }
+    let callee = ck.ex(value.x);
+    if callee.kind != E_NAME || callee.y != 0 || fn_index(in ck, callee.x) == NONE32 {
+        return;
+    }
+    for i in 0..widen_u64(value.n) {
+        let arg = arg_at(in ck, wrapping_add(widen_u64(value.a), i));
+        if !arg.explicit || arg.pass != P_SINK || widen_u64(arg.expr) >= ck.exs.len() {
+            continue;
+        }
+        let taken = ck.ex(arg.expr);
+        if taken.kind == E_NAME
+            && taken.y == 0
+            && !names_inside(in ck, taken.x, value.start, taken.start)
+            && !names_inside(in ck, taken.x, taken.end, value.end)
+        {
+            mark(inout returns, arg.expr);
+        }
+    }
+}
+
 // Builtin queries which take a shared receiver and return an independent
 // value. A non-copy element view and mutable element access keep their
 // conservative loan checks.
@@ -381,8 +413,8 @@ fn bound_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
     false
 }
 
-// A bare name returned by the enclosing function has no successor in that
-// activation. A closure or handler can delimit a different return scope.
+// A returned name or sink argument from a direct returned call has no
+// successor in the function. Closures and handlers can delimit other scopes.
 fn returns_from_function(in ck: Ck, moved: Ex, function_end: u64) -> bool {
     if moved.kind != E_NAME || function_end == NONE64 {
         return false;
@@ -543,7 +575,7 @@ pub fn maybe_ownership_error(
         if ex.kind == E_MATCH {
             mark(inout scrutinees, ex.x);
         } else if ex.kind == E_RETURN && ex.y != 0 {
-            mark(inout returns, ex.x);
+            mark_return_operands(in ck, inout returns, ex.x);
         }
     }
     for i in 0..count {

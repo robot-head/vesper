@@ -643,6 +643,37 @@ fn ownership_recognizes_terminal_returns_of_affine_values() {
     }
 }
 
+#[test]
+fn ownership_follows_disjoint_sink_arguments_in_returned_calls() {
+    let source = "struct Args { values: ChunkSeq[u8] }
+        fn consume(sink value: Args) {}
+        fn choose(sink value: Args, limit: u64) {
+            for i in 0..limit {
+                if i == 0 { return consume(sink value); }
+            }
+            consume(sink value);
+        }";
+    assert!(rust(source).unwrap().is_empty());
+    assert_eq!(vesper_fields(source), Err("post-checks".into()));
+
+    let prior_move = source.replace("for i", "consume(sink value);\n            for i");
+    assert!(rust(&prior_move).unwrap().iter().any(|d| d.code == "E0303"));
+    assert_eq!(vesper_fields(&prior_move), Err("ownership-move".into()));
+
+    for (params, args) in [
+        ("sink first: Args, in second: Args", "sink value, in value"),
+        ("in first: Args, sink second: Args", "in value, sink value"),
+    ] {
+        let bad = format!(
+            "struct Args {{ values: ChunkSeq[u8] }}
+             fn consume({params}) {{}}
+             fn choose(sink value: Args) {{ return consume({args}); }}"
+        );
+        assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0301"));
+        assert_eq!(vesper_fields(&bad), Err("ownership-move".into()), "{bad}");
+    }
+}
+
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a
 /// different message: each must match Rust or decline in both entries.
 const REVIEW_SOURCES: &[&str] = &[
