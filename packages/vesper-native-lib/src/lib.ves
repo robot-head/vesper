@@ -1455,7 +1455,7 @@ fn walk_failure(status: u64) -> ChunkSeq[u8] {
     failed(in message.as_slice())
 }
 
-fn walk_error(status: u64) -> ChunkSeq[u8] {
+pub fn walk_error(status: u64) -> ChunkSeq[u8] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in NO_WALK_PROGRAM.as_bytes());
     push_dec(inout message, status);
@@ -1842,6 +1842,60 @@ fn define_walked(
     publish: bool,
     in batches: Slice[u8]
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let (ok, error, clif) = define_into(
+        inout m,
+        in req,
+        inout r,
+        in triple,
+        in calls,
+        in exports,
+        in d,
+        in walk,
+        rest,
+        locations,
+        executable,
+        keep,
+        in main,
+        in batches
+    );
+    if !ok {
+        module_free(sink m);
+        return (false, error, clif);
+    }
+    match module_finish(sink m) {
+        Option::Some(product) => {
+            if publish {
+                let id = object_publish(sink product);
+                let mut reply = ChunkSeq::with_capacity[u8](WORD_BYTES);
+                push64(inout reply, id);
+                (true, reply, clif)
+            } else {
+                (true, object_bytes(sink product), clif)
+            }
+        },
+        Option::None => {
+            let message = new_error_text();
+            failure(sink message)
+        }
+    }
+}
+
+pub fn define_into(
+    inout m: Module,
+    in req: Slice[u8],
+    inout r: Reader,
+    in triple: Slice[u8],
+    in calls: Slice[u8],
+    in exports: Exports,
+    in d: Declared,
+    in walk: Slice[u8],
+    rest: u64,
+    locations: u64,
+    executable: bool,
+    keep: bool,
+    in main: Slice[u8],
+    in batches: Slice[u8]
+) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let from = if rest > calls.len() {
         calls.len()
     } else {
@@ -1860,7 +1914,6 @@ fn define_walked(
     ) {
         Option::Some(plans) => plans,
         Option::None => {
-            module_free(sink m);
             return failure(malformed_batches());
         },
     };
@@ -1873,7 +1926,6 @@ fn define_walked(
     if !executable {
         let err = self::exports::prime_live_counters(inout m, in req, in r);
         if err.len() != 0 {
-            module_free(sink m);
             return failure(sink err);
         }
     }
@@ -1907,7 +1959,6 @@ fn define_walked(
             }
             if !executable {
                 drained(sink pending);
-                module_free(sink m);
                 return failure(sink err);
             }
             if refused == 0 {
@@ -1921,7 +1972,6 @@ fn define_walked(
     }
     if refused != 0 {
         drained(sink pending);
-        module_free(sink m);
         errors.push(NEWLINE);
         push_dec(inout errors, refused);
         errors.extend(in REFUSED_OF.as_bytes());
@@ -1931,7 +1981,6 @@ fn define_walked(
     }
     let err = define_pending(inout m, sink pending, in pending_at, in d, inout log);
     if err.len() != 0 {
-        module_free(sink m);
         return failure(sink err);
     }
     if !executable {
@@ -1939,32 +1988,14 @@ fn define_walked(
         // a v2 library's runtime glue.
         let err = self::exports::define_wide_entries(inout m, in req, inout r, in d, in exports);
         if err.len() != 0 {
-            module_free(sink m);
             return failure(sink err);
         }
         let err = self::exports::define_v2_glue(inout m, in req, inout r);
         if err.len() != 0 {
-            module_free(sink m);
             return failure(sink err);
         }
     }
-    let clif = clif_log_text(sink log);
-    match module_finish(sink m) {
-        Option::Some(product) => {
-            if publish {
-                let id = object_publish(sink product);
-                let mut reply = ChunkSeq::with_capacity[u8](WORD_BYTES);
-                push64(inout reply, id);
-                (true, reply, clif)
-            } else {
-                (true, object_bytes(sink product), clif)
-            }
-        },
-        Option::None => {
-            let message = new_error_text();
-            failure(sink message)
-        }
-    }
+    (true, ChunkSeq::new[u8](), clif_log_text(sink log))
 }
 
 // A calls input read and written back by @vesper/codegen-calls' writers

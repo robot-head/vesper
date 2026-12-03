@@ -328,7 +328,8 @@ pub fn declare_library(
     in exports: Exports,
     inout d: Declared
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    declare_task(inout m, in input, in exports, false, inout d)
+    let mut result = JitValue::Object;
+    declare_task(inout m, in input, in exports, false, inout d, inout result)
 }
 
 // Declares the instances of the first executable entry task of `input`
@@ -342,7 +343,27 @@ pub fn declare_executable(
     in exports: Exports,
     inout d: Declared
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    declare_task(inout m, in input, in exports, true, inout d)
+    let mut result = JitValue::Object;
+    declare_task(inout m, in input, in exports, true, inout d, inout result)
+}
+
+pub enum JitValue: _ {
+    Object = 0,
+    Requested = 1,
+    Unsigned = 2,
+    Signed = 3,
+    Bool = 4,
+}
+
+pub fn declare_jit(
+    inout m: Module,
+    in input: Slice[u8],
+    in exports: Exports,
+    inout d: Declared,
+    inout result: u8
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    result = JitValue::Requested;
+    declare_task(inout m, in input, in exports, true, inout d, inout result)
 }
 
 fn declare_task(
@@ -350,7 +371,8 @@ fn declare_task(
     in input: Slice[u8],
     in exports: Exports,
     executable: bool,
-    inout d: Declared
+    inout d: Declared,
+    inout jit: u8
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut r = Reader { pos: 0 };
@@ -384,11 +406,32 @@ fn declare_task(
         // `vesper build`'s check of `main`, then `compile_entry`'s.
         let func_index = calls.function(task.entry);
         let mut entry_ok = false;
+        if func_index == NO_FUNCTION && jit == JitValue::Requested {
+            err.extend(in "missing entry function".as_bytes());
+            return err;
+        }
         if func_index != NO_FUNCTION {
             let info = calls.fn_info(func_index);
             let result = c.types.name(info.result);
             entry_ok = info.param_count == 0
                 && (k.is_integer(result) || result == k.unit || result == NO_NAME);
+            if jit == JitValue::Requested {
+                if info.param_count != 0 {
+                    err.extend(in "JIT entry must take no arguments".as_bytes());
+                    return err;
+                }
+                jit = if result == k.u64_ || result == k.usize_ {
+                    JitValue::Unsigned
+                } else if result == k.i64_ || result == k.isize_ {
+                    JitValue::Signed
+                } else if result == k.bool_ {
+                    JitValue::Bool
+                } else {
+                    err.extend(in "Stage 2 JIT does not support this entry result type".as_bytes());
+                    return err;
+                };
+                entry_ok = true;
+            }
         }
         if !entry_ok {
             err.extend(in BAD_MAIN.as_bytes());
