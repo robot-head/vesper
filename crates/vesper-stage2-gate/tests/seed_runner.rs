@@ -949,7 +949,7 @@ fn main() -> u64 {
 "#;
         let positive = source.replace(
             "CLAUSE",
-            "if flag { resume(reply(flag)) } else { let answer = resume(reply(flag)); answer }",
+            "if flag { resume(reply(flag)) } else { let saved = resume; let again = saved; again(reply(flag)) }",
         );
         let component = build(&compiler, &dir, "linear-handler-branches", &positive).unwrap();
         assert_eq!(
@@ -965,7 +965,22 @@ fn main() -> u64 {
                 "{ let answer = resume(20); resume(answer) }",
                 "E0303",
             ),
-            ("escape", "{ let saved = resume; saved(20) }", "E0305"),
+            ("alias-leak", "{ let saved = resume; 20 }", "E0302"),
+            (
+                "alias-reuse",
+                "{ let saved = resume; wrapping_add(saved(20), resume(20)) }",
+                "E0303",
+            ),
+            (
+                "escape",
+                "{ let pair = (resume, 20); let (f, n) = pair; f(n) }",
+                "E0305",
+            ),
+            (
+                "alias-argument-abort",
+                "{ let saved = resume; saved(outer.stop()) }",
+                "E0301",
+            ),
             ("argument-abort", "resume(outer.stop())", "E0301"),
         ] {
             let negative = source.replace("CLAUSE", clause);
