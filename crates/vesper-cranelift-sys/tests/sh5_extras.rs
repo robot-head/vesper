@@ -803,6 +803,45 @@ fn jit_invokes_published_nullary_scalars_with_the_declared_abi() {
 }
 
 #[test]
+#[cfg(unix)]
+fn explicit_jit_imports_only_require_bindings_for_referenced_symbols() {
+    let _lock = serial();
+    let flags = b"vesper_explicit_jit_imports=true";
+    let null = std::ptr::null();
+    // SAFETY: live module and builder handles with the declared signatures.
+    unsafe {
+        let m = vcl_jit_module_new(flags.as_ptr(), flags.len(), null, 0, std::ptr::null(), 0);
+        assert!(!m.is_null(), "{}", new_error());
+        let sig = vcl_sig_new(m, 0);
+        vcl_sig_return(m, sig, ty(types::I32));
+        let getpid = decl(m, "getpid", Linkage::Import, sig);
+        let first = decl(m, "first", Linkage::Export, sig);
+        let b = vcl_builder_new(m, sig);
+        let entry = vcl_create_block(b);
+        vcl_switch_to_block(b, entry);
+        let value = vcl_iconst(b, ty(types::I32), 42);
+        vcl_return(b, &value, 1);
+        vcl_seal_all_blocks(b);
+        assert_eq!(vcl_define_function(m, first, b), 0, "{}", module_error(m));
+        assert_eq!(vcl_module_finalize(m), 0, "{}", module_error(m));
+
+        let second = decl(m, "second", Linkage::Export, sig);
+        let b = vcl_builder_new(m, sig);
+        let entry = vcl_create_block(b);
+        vcl_switch_to_block(b, entry);
+        let callee = vcl_import_function(b, m, getpid);
+        vcl_call(b, callee, std::ptr::null(), 0);
+        let value = vcl_inst_result(b, 0);
+        vcl_return(b, &value, 1);
+        vcl_seal_all_blocks(b);
+        assert_eq!(vcl_define_function(m, second, b), 0, "{}", module_error(m));
+        assert_ne!(vcl_module_finalize(m), 0);
+        assert!(!module_error(m).is_empty());
+        vcl_module_free(m);
+    }
+}
+
+#[test]
 fn functions_defined_from_bytes_match_the_rust_module() {
     let _serial = serial();
     for triple in TRIPLES {

@@ -849,7 +849,10 @@ const FLAG_SEPARATORS: [char; 2] = [';', '\n'];
 const DEFAULT_MODULE_NAME: &str = "vesper";
 
 /// The ISA for `triple` (empty: the host) with Cranelift `flags`.
-fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
+fn isa_for<'a>(
+    triple: &str,
+    flags: impl Iterator<Item = &'a str>,
+) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut fb = settings::builder();
     let mut isa_builder = if triple.is_empty() {
         host_isa_builder()?
@@ -857,7 +860,7 @@ fn isa_for(triple: &str, flags: &str) -> Result<cranelift_codegen::isa::OwnedTar
         let t: target_lexicon::Triple = triple.parse().map_err(|e| format!("triple: {e}"))?;
         cranelift_codegen::isa::lookup(t).map_err(|e| e.to_string())?
     };
-    for line in flags.split(FLAG_SEPARATORS).map(str::trim).filter(|l| {
+    for line in flags.map(str::trim).filter(|l| {
         !l.is_empty()
             && ![
                 SKIP_DEFINITION_READBACK,
@@ -898,7 +901,7 @@ fn host_isa_builder() -> Result<cranelift_codegen::isa::Builder, String> {
 }
 
 fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
-    let isa = isa_for(triple, flags)?;
+    let isa = isa_for(triple, flags.split(FLAG_SEPARATORS))?;
     let name = if name.is_empty() {
         DEFAULT_MODULE_NAME
     } else {
@@ -932,7 +935,10 @@ fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
 
 #[cfg(not(target_family = "wasm"))]
 fn new_jit_module(flags: &str, symbols: &str, addrs: &[u64]) -> Result<Module, String> {
-    let isa = isa_for("", flags)?;
+    const EXPLICIT_IMPORTS: &str = "vesper_explicit_jit_imports=true";
+    let parts = flags.split(FLAG_SEPARATORS).map(str::trim);
+    let explicit = parts.clone().any(|part| part == EXPLICIT_IMPORTS);
+    let isa = isa_for("", parts.filter(|part| *part != EXPLICIT_IMPORTS))?;
     let names: Vec<&str> = symbols
         .split('\n')
         .map(str::trim)
@@ -951,9 +957,11 @@ fn new_jit_module(flags: &str, symbols: &str, addrs: &[u64]) -> Result<Module, S
         .map(|(name, &addr)| (name.to_owned(), addr as usize as *const u8))
         .collect();
     born(MODULE);
-    Ok(Module::empty(Backend::Jit(Box::new(Jit::new(
-        isa, imports,
-    )))))
+    let mut jit = Jit::new(isa, imports);
+    if explicit {
+        jit.require_explicit_imports();
+    }
+    Ok(Module::empty(Backend::Jit(Box::new(jit))))
 }
 
 /// The error of the last module constructor that returned null.
