@@ -60,7 +60,7 @@ use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
     WHY_LAYOUT, WHY_LOCAL_TYPE, WHY_NONE, WHY_NO_BLOCKS, WHY_NOT_PLAIN, WHY_RESULT_LANE,
     WHY_TEMPORARIES, WHY_TERMINATOR, WHY_SPLIT_LOCAL, WHY_TRAILER, WHY_VALUE_LANE, DROP_ELEMENTS,
-    DROP_SINK_PARAM, DROP_INST, DROP_READ_PATH, DROP_BIND, DROP_BIND_LENT, DROP_BIND_SCRUTINEE,
+    DROP_SINK_PARAM, DROP_INST, DROP_READ_PATH, DROP_BIND, DROP_BIND_SCRUTINEE,
     DROP_OWNED_AGGREGATE, DROP_OWNED_LOCAL, DROP_OWNED_PARAM, DROP_STRING, DROP_WRITE_COMPOUND,
     DROP_WRITE_OWNING, DROP_WRITE_UNRESOLVED, TEMP_NO_VALUE, TEMP_AT_ENTRY, TEMP_NOT_SEQ,
     TEMP_ELEMENTS, why_of, SEQ_RECEIVER_CHUNK, SEQ_RECEIVER_NONE, SEQ_RECEIVER_OTHER,
@@ -6864,7 +6864,11 @@ impl Gen {
             }
             let fused = self.body_fused_at(v);
             if fused != NONE64 {
-                if u64_at(in self.fused, add(fused, FUSED_BLOCK)) != bi {
+                // A guard can dispatch on the same lookup again. Loop
+                // versioning can also reuse the value id for two lookups.
+                if u64_at(in self.fused, add(fused, FUSED_BLOCK)) != bi
+                    && !self.body_unique_definition(f, self.program.op(ta))
+                {
                     return false;
                 }
                 return self.body_fused_match(f, ta, v, inout o);
@@ -7215,7 +7219,11 @@ impl Gen {
                             if d.op == Op::Read
                                 && self.program.op(add(d.a, READ_PASS)) != PASS_SINK
                             {
-                                return self.drop_refused(DROP_BIND_LENT);
+                                // A guard can bind a borrowed payload before
+                                // the accepted arm moves it. Its source still
+                                // owns it (fip::seq_drop_plan).
+                                refused.push(name);
+                                continue;
                             }
                         }
                         if shape == Pat::Bind && self.body_scrutinee(f, value) {
@@ -7423,6 +7431,22 @@ impl Gen {
             }
         }
         false
+    }
+
+    fn body_unique_definition(in self, f: FnRow, value: u64) -> bool {
+        let mut found = false;
+        for bi in f.b0..add(f.b0, f.bc) {
+            let block = self.program.block(bi);
+            for ii in block.i0..add(block.i0, block.ic) {
+                if widen_u64(self.program.inst(ii).dest) == value {
+                    if found {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
+        }
+        found
     }
 
     // The `match` on fused read `v` (`Terminator::Match` with

@@ -44,6 +44,8 @@ use self::ops::{
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const LOW32: u64 = 4294967295;
+const TRY_GET_METHOD: Str = "try_get";
+const TRY_GET_MUT_METHOD: Str = "try_get_mut";
 
 // Expression kinds (ast.ves).
 // `$`, which ends a closed foreign operation's open name.
@@ -1656,12 +1658,42 @@ fn match_group_dispatch(
     first
 }
 
+// A checked lookup of a non-copy element, or any mutable element lookup,
+// lends its result to the match. Keeping the Option in an owned match slot
+// would transfer the sequence's element into that slot.
+fn guarded_element_view(inout l: L, source: Ex) -> bool {
+    if source.kind != X_CALL || source.n != 1 {
+        return false;
+    }
+    let callee = l.ast.ex(source.a);
+    if callee.kind != X_FIELD {
+        return false;
+    }
+    let method = n32(callee.b);
+    let mut_view = l.ctx.names.spells(method, in TRY_GET_MUT_METHOD.as_bytes());
+    if !mut_view && !l.ctx.names.spells(method, in TRY_GET_METHOD.as_bytes()) {
+        return false;
+    }
+    let receiver = l.ast.ex(callee.a);
+    let ty = type_at(inout l, receiver.s0, receiver.s1);
+    if !is_seq_type(in l.ctx, ty) && !is_slice_type(in l.ctx, ty) {
+        return false;
+    }
+    let mut path = ChunkSeq::new[u32]();
+    if place(inout l, callee.a, inout path, true) == NONE32 {
+        return false;
+    }
+    let elem = l.ctx.types.arg(ty, 0);
+    mut_view || (elem != l.ctx.types.infer && !copy_type(inout l, elem))
+}
+
 fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let source = l.ast.ex(ex.a);
     let mut path = ChunkSeq::new[u32]();
     let root = place(inout l, ex.a, inout path, false);
     let param = permission(in l, root);
-    let borrowed = param != NONE64 && l.ast.param(param).pass != TyPass::Sink;
+    let borrowed = (param != NONE64 && l.ast.param(param).pass != TyPass::Sink)
+        || guarded_element_view(inout l, source);
     let value = expr(inout l, ex.a);
     let value_ty = val_ty(in l, value);
     let slot = if borrowed {
@@ -2646,16 +2678,7 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     branch(inout l, l.cur_block, condition, body_block, exit);
     l.cur_block = body_block;
     let at = read_slot(inout l, index, pos, index_ty);
-    let mut bounds = bounds_new();
-    for i in 0..l.fn_generic_count {
-        let generic = l.ast.generic(add(l.fn_generic_start, i));
-        if !generic.is_row {
-            bounds.set(generic.name, generic.bound);
-        }
-    }
-    let copy_sequence = source != ForSource::Array
-        && mode_of(inout l.ctx.types, in l.ctx.names, in l.ctx.world, elem_ty, in bounds)
-            == TyMode::Copy;
+    let copy_sequence = source != ForSource::Array && copy_type(inout l, elem_ty);
     let pat = l.ast.pt(ex.a);
     let lend = in_place
         && !copy_sequence
@@ -2703,6 +2726,17 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     jump(inout l, l.cur_block, header, NONE32);
     l.cur_block = exit;
     unit(inout l, ex.s0, ex.s1)
+}
+
+fn copy_type(inout l: L, ty: u32) -> bool {
+    let mut bounds = bounds_new();
+    for i in 0..l.fn_generic_count {
+        let generic = l.ast.generic(add(l.fn_generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
+    mode_of(inout l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds) == TyMode::Copy
 }
 
 // The checked element loop reads Option[T] with try_get. Bind the original
