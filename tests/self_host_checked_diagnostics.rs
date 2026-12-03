@@ -328,6 +328,11 @@ fn missing_traits_on_function_bounds_match_rust() {
         assert!(!ds.is_empty() && ds.iter().all(|d| d.code == "E0601"));
         assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)));
     }
+    let invalid_parameter = "fn f[T](x: T) -> u64 where X: Missing { 0 }";
+    let ds = rust(invalid_parameter).unwrap();
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].code, "E0607");
+    assert_eq!(vesper_fields(invalid_parameter), Ok(hybrid_fields(&ds)));
     let mut injected_traits = vec!["Eq".to_owned(), "Ord".to_owned(), "Hash".to_owned()];
     for prelude in [
         include_str!("../packages/vesper-preludes/preludes/streaming.ves"),
@@ -352,10 +357,39 @@ fn missing_traits_on_function_bounds_match_rust() {
     }
     for source in [
         "trait Present {} fn f[T: Present](x: T) -> u64 { 0 }",
-        "fn f[T](x: T) -> u64 where X: Missing { 0 }",
+        "fn f[T](x: T) -> u64 where X: Missing { 0 } fn g[T: Eq](x: T) -> u64 { 0 }",
         "use model Ghost; fn f[T: Missing](x: T) -> u64 { 0 }",
     ] {
         assert_eq!(vesper_fields(source), Err("frontend".to_owned()));
+    }
+}
+
+#[test]
+fn explicit_local_trait_declarations_match_rust_rejections() {
+    let rejected = [
+        "trait Show[Format] { fn show(in self) -> i64; }
+         fn show_value[T: Show](in x: T) -> i64 { 0 }",
+        "trait Show { fn show(in self) -> i64; }
+         impl Show for i64 { fn show(in self) -> bool { true } }
+         fn show_value[T: Show](in x: T) -> i64 { x.show() }",
+        "trait Show { fn show(in self) -> i64; }
+         fn show_value[T: Missing](in x: T) -> i64 { 0 }",
+    ];
+    for source in rejected {
+        let reference = rust(source).unwrap();
+        assert!(!reference.is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&reference)));
+    }
+    let valid = "trait Show { fn show(in self) -> i64; }
+         impl Show for i64 { fn show(in self) -> i64 { self } }
+         fn show_value[T: Show](in x: T) -> i64 { x.show() }";
+    assert!(rust(valid).unwrap().is_empty());
+    assert_eq!(vesper_fields(valid), Err("frontend".to_owned()));
+    for needs_preparation in [
+        "trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }",
+        "trait Show { fn show(in self) -> i64; } type Alias = i64; fn f[T: Show](x: T) -> Alias { 0 }",
+    ] {
+        assert_eq!(vesper_fields(needs_preparation), Err("frontend".to_owned()));
     }
 }
 
