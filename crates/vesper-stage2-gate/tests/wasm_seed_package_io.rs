@@ -5389,3 +5389,38 @@ pub fn main() -> u64 {
         );
     });
 }
+
+#[test]
+fn stage2_resumes_through_marker_effect_calls() {
+    // A call under an effect row of operation-less marker effects performs no
+    // operation, so it cannot abandon the live linear continuation.
+    const SOURCE: &str = r#"
+effect Marker { }
+linear effect Bus { fn poll(max: u32) -> u32; }
+
+fn count(n: u32) -> u32 eff [Marker] {
+    if n > 4 { 4 } else { n }
+}
+
+fn drive() -> u32 eff [Marker, Bus] {
+    Bus::poll(63)
+}
+
+pub fn main() -> u64 {
+    let got = handle Bus in {
+        drive()
+    } with {
+        return value => value,
+        poll(max, resume) => resume(count(max)),
+    };
+    if got == 4 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("linear-resume-marker-effect", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the handler over a marker effect call"),
+            PROBE_OK
+        );
+    });
+}
