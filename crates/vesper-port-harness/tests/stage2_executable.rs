@@ -43,6 +43,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("unit", false),
     ("unit_patterns", true),
     ("never_result", true),
+    ("handler_lexical_return", true),
     ("unreached", true),
     ("entry_inline", true),
     ("entry_table", true),
