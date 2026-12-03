@@ -1819,6 +1819,42 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_suspends_inside_range_for_loops() {
+    // A `for` over a range that yields: the loop variable's type comes from
+    // the probe pass (issue #5442).
+    const SOURCE: &str = r#"
+gen fn skipping(limit: u64) -> u64 {
+    for index in 0..limit {
+        if index == 2 { continue; }
+        yield wrapping_add(index, 1);
+    }
+}
+
+gen fn nested(rows: u64) -> u64 {
+    for row in 0..rows {
+        for column in 0..row {
+            yield wrapping_add(wrapping_mul(row, 10), column);
+        }
+    }
+}
+
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in skipping(5) { total = wrapping_add(total, item); }
+    for item in nested(4) { total = wrapping_add(total, item); }
+    if total == 12 + (10 + 20 + 21 + 30 + 31 + 32) { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("range-for-across-suspension", &[], SOURCE);
+        assert_eq!(
+            run(&component, &Ctx::default()).expect("run the range-for Stage 2 generators"),
+            PROBE_OK
+        );
+    });
+}
+
+#[test]
 fn stage2_resumes_inline_generators_with_copy_captures() {
     const SOURCE: &str = r#"
 fn gen() -> u64 { 3 }
