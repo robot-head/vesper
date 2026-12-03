@@ -29,6 +29,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("checked_wide", true),
     ("checked_unsigned_product", true),
     ("checked_wide_negation", true),
+    ("mixed_enum_words", true),
     ("truncate_owned", true),
     ("float_views", true),
     ("wide_seq", true),
