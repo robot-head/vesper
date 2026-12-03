@@ -30,8 +30,8 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/place-ir::{
-    Program, put_names, put_program, put_program_section, put_types, read_program,
-    read_program_sized
+    Program, program_order, put_names, put_program, put_program_function, put_program_head,
+    put_program_section, put_types, read_program, read_program_sized
 };
 use @vesper/codegen-calls::data::{Calls, put_calls, read_calls};
 use @vesper/ir-opt::view::{type_classes};
@@ -221,8 +221,9 @@ fn library_walk_staged(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
     if status != Status::Ok {
         return (status, ChunkSeq::new[u8](), rest);
     }
-    // The second hole is free again once the inliner's words are applied.
-    let (second, _live) = keep_stage(sink inlined, a_from, work_a, work_a, live, false);
+    // Both holes are free again once the inliner's words are applied: the
+    // answer goes into them and the heap is reset to its end.
+    let (second, _live) = keep_stage(sink inlined, a_from, work_b, work_b, live, true);
     library_walk_segment(in second.as_slice(), true, Walk::Hoist)
 }
 
@@ -463,16 +464,16 @@ pub fn library_inline_apply(
     optimize: bool,
     in words_bytes: Slice[u8]
 ) -> (u64, ChunkSeq[u8]) {
-    let (status, words) = library_inline_apply_words(in input, optimize, in words_bytes);
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if status == Status::Ok {
-        if words.len() == 0 {
-            bytes.extend(in input);
-        } else {
-            words_into(in words, inout bytes);
-        }
+    let (status, unchanged, c, p, calls, hint) = inline_applied(in input, optimize, in words_bytes);
+    if status != Status::Ok {
+        return (status, ChunkSeq::new[u8]());
     }
-    (status, bytes)
+    if unchanged {
+        let mut same: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](input.len());
+        same.extend(in input);
+        return (status, same);
+    }
+    (status, calls_input_bytes_sized(in c, in p, in calls, hint))
 }
 
 // An empty successful result reuses the original input. Every encoded
@@ -482,6 +483,21 @@ pub fn library_inline_apply_words(
     optimize: bool,
     in words_bytes: Slice[u8]
 ) -> (u64, ChunkSeq[u64]) {
+    let (status, unchanged, c, p, calls, hint) = inline_applied(in input, optimize, in words_bytes);
+    if status != Status::Ok || unchanged {
+        return (status, ChunkSeq::new[u64]());
+    }
+    (status, calls_input_words(in c, in p, in calls, hint))
+}
+
+// The state `library_inline_apply` ends with, for the caller to encode (the
+// status, whether the input is the answer as it is, the state, and the room
+// its words take).
+fn inline_applied(
+    in input: Slice[u8],
+    optimize: bool,
+    in words_bytes: Slice[u8]
+) -> (u64, bool, Ctx, Program, Calls, u64) {
     let base = stage2_heap_mark();
     let mut r = Reader { pos: 0 };
     let c0 = read_ctx(inout r, in input);
@@ -491,7 +507,7 @@ pub fn library_inline_apply_words(
     let mut calls = read_calls(inout r, in input, in c0);
     let read_bytes = wrapping_sub(stage2_heap_mark(), base);
     if !optimize || c0.world.box_active {
-        return (Status::Ok, ChunkSeq::new[u64]());
+        return (Status::Ok, true, c0, p, calls, 0);
     }
     // The context and calls section are already present in the parked input.
     // Reserve their measured size as well as the updated program's size and
@@ -510,19 +526,30 @@ pub fn library_inline_apply_words(
     // passes the limit the state is compacted (`keep_applied`). The limit
     // leaves room for the encoding a compaction and the answer take, at
     // first guessed from the first read, then measured.
-    let mut reserve = wrapping_mul(input.len(), ENCODE_RESERVE_FACTOR);
+    let mut reserve = first_reserve(input.len(), APPLY_OVERSHOOT_BYTES);
     let mut limit = apply_limit(base, reserve);
+    // Where the heap was when the state was last compacted (or first read):
+    // what grew since is the temporaries the answer's encoding would sit on.
+    let mut clean = stage2_heap_mark();
     loop {
         if at.state != ApplyState::Running {
             break;
         }
         let next = apply_some(inout p, inout c.names, in tables, in words_bytes, in at, limit);
         at = next;
-        if at.state != ApplyState::Running {
+        let finished = at.state != ApplyState::Running;
+        if finished
+            && (at.state == ApplyState::Mismatch
+                || limit == 0
+                || wrapping_sub(stage2_heap_mark(), clean) < FINAL_COMPACT_BYTES)
+        {
             break;
         }
         if !keep_fits(base, read_bytes) {
             limit = 0;
+            if finished {
+                break;
+            }
             continue;
         }
         let (kc, kp, kcalls, kt, ka, encoding) = keep_applied(
@@ -539,14 +566,18 @@ pub fn library_inline_apply_words(
         calls = kcalls;
         tables = kt;
         at = ka;
-        reserve = wrapping_add(encoding, encoding / RESERVE_SLACK_SHARE);
+        reserve = measured_reserve(encoding, APPLY_OVERSHOOT_BYTES);
         limit = apply_limit(base, reserve);
-    }
-    if at.state == ApplyState::Mismatch {
-        return (Status::InlineMismatch, ChunkSeq::new[u64]());
+        clean = stage2_heap_mark();
+        if finished {
+            break;
+        }
     }
     let hint = wrapping_add(calls_input_hint(in p), non_program_words);
-    (Status::Ok, calls_input_words(in c, in p, in calls, hint))
+    if at.state == ApplyState::Mismatch {
+        return (Status::InlineMismatch, false, c, p, calls, hint);
+    }
+    (Status::Ok, false, c, p, calls, hint)
 }
 
 // `Walk::Hoist` of an optimized, non-`Box` program in Stage 2's heap:
@@ -568,7 +599,7 @@ fn library_hoist_kept(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
     let mut c = c0;
     let mut p = p0;
     let mut calls = calls0;
-    let mut reserve = wrapping_mul(input.len(), ENCODE_RESERVE_FACTOR);
+    let mut reserve = first_reserve(input.len(), HOIST_OVERSHOOT_BYTES);
     let mut limit = apply_limit(base, reserve);
     let n = p.fn_count();
     // Token threading, then (from `threaded` on) bounds hoisting.
@@ -599,7 +630,7 @@ fn library_hoist_kept(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
         c = kc;
         p = kp;
         calls = kcalls;
-        reserve = wrapping_add(encoding, encoding / RESERVE_SLACK_SHARE);
+        reserve = measured_reserve(encoding, HOIST_OVERSHOOT_BYTES);
         limit = apply_limit(base, reserve);
     }
     (Status::Ok, calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p)), rest)
@@ -629,15 +660,39 @@ fn keep_state(in c: Ctx, in p: Program, in calls: Calls, base: u64) -> (Ctx, Pro
     (kc, kp, kcalls, encoding)
 }
 
-// A compaction's encoding is guessed at this many times its input's bytes
-// before one is measured (the words, their bytes and the counting).
-const ENCODE_RESERVE_FACTOR: u64 = 5;
 // The read back is the first read's size and this share of it again.
 const READ_SLACK_SHARE: u64 = 4;
 
 // A measured encoding's reserve adds this share of it again (a half:
 // the state, and so its encoding, grows between compactions).
 const RESERVE_SLACK_SHARE: u64 = 2;
+// A compaction holds the encoding's bytes (the words go out a few at a
+// time, `calls_input_bytes_sized`) and what the encoding leaves behind, so
+// its reserve is this many encodings, and the pass that crosses the limit
+// may run on past it by up to `APPLY_OVERSHOOT_BYTES` (the first compaction
+// of hybrid_driver's inliner, #5546: the limit crossed by 446 MiB, the
+// encoding 528 MiB).
+// The answer is encoded on a compacted state when the last stretch of
+// applying left at least this much behind (any: the heap is near its limit).
+const FINAL_COMPACT_BYTES: u64 = 1;
+const ENCODING_COPIES: u64 = 1;
+const APPLY_OVERSHOOT_BYTES: u64 = 1073741824;
+// Hoisting checks its limit after each function, so it runs past it by less.
+const HOIST_OVERSHOOT_BYTES: u64 = 268435456;
+
+// The reserve before any encoding is measured: the input is itself an
+// encoding of the state, so its size stands for one.
+fn first_reserve(input_bytes: u64, overshoot: u64) -> u64 {
+    measured_reserve(input_bytes, overshoot)
+}
+
+// The reserve once an encoding of `encoding` bytes is measured.
+fn measured_reserve(encoding: u64, overshoot: u64) -> u64 {
+    wrapping_add(
+        wrapping_add(wrapping_mul(encoding, ENCODING_COPIES), encoding / RESERVE_SLACK_SHARE),
+        overshoot
+    )
+}
 // Less room than this past the reserve stops compacting.
 const MIN_APPLY_STEP_BYTES: u64 = 67108864;
 // The most the heap grows between compactions, so a 64-bit heap (#3008)
@@ -760,10 +815,41 @@ fn calls_input_bytes(in c: Ctx, in p: Program, in calls: Calls) -> ChunkSeq[u8] 
 // `calls_input_bytes` with room for `words` words reserved first, so a
 // big encoding is not copied each time its words outgrow their rows.
 fn calls_input_bytes_sized(in c: Ctx, in p: Program, in calls: Calls, words: u64) -> ChunkSeq[u8] {
-    let o = calls_input_words(in c, in p, in calls, words);
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(o.len(), WORD_BYTES));
-    words_into(in o, inout r#out);
+    // The words go out as bytes a few at a time, so the heap holds the bytes
+    // and one small buffer rather than the whole encoding twice. What the
+    // encoding leaves behind sits above the bytes (the caller resets the
+    // heap past it).
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(words, WORD_BYTES));
+    // The buffer holds the world and, later, the calls section whole (each a
+    // single call): the sections other than the program's, which `words`
+    // counts a share of (`calls_input_hint`), bound each.
+    let mut o: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](wrapping_add(
+        STREAM_FLUSH_WORDS,
+        words / OTHER_SECTIONS_INVERSE_SHARE
+    ));
+    put_names(inout o, in c.names);
+    put_types(inout o, in c.types);
+    put_world(in c.world, inout o);
+    flush_words(inout o, inout r#out);
+    put_program_head(in p, inout o);
+    let order = program_order(in p);
+    for at in 0..p.fn_count() {
+        put_program_function(in p, in order, at, inout o);
+        if o.len() >= STREAM_FLUSH_WORDS {
+            flush_words(inout o, inout r#out);
+        }
+    }
+    put_calls(in calls, in c.types, inout o);
+    flush_words(inout o, inout r#out);
     r#out
+}
+
+// The words buffered at most before they go out as bytes (8 MiB).
+const STREAM_FLUSH_WORDS: u64 = 1048576;
+
+fn flush_words(inout o: ChunkSeq[u64], inout r#out: ChunkSeq[u8]) {
+    words_into(in o, inout r#out);
+    o.clear();
 }
 
 fn calls_input_words(in c: Ctx, in p: Program, in calls: Calls, words: u64) -> ChunkSeq[u64] {
@@ -805,6 +891,8 @@ const FN_FIXED_WORDS: u64 = 2;
 const BLOCK_FIXED_WORDS: u64 = 2;
 // The other sections' room: a quarter of the program section's, and more.
 const OTHER_SECTIONS_SHARE: u64 = 4;
+// The other sections' share of the whole: one in this many words.
+const OTHER_SECTIONS_INVERSE_SHARE: u64 = 5;
 const OTHER_SECTIONS_WORDS: u64 = 1048576;
 
 fn fn_section_words(in p: Program, fi: u64) -> u64 {
