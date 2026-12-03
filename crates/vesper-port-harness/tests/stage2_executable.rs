@@ -495,6 +495,20 @@ fn stage2_builds_the_rust_free_vesper() {
             "vesper {args:?} answers differently"
         );
     }
+    let hello = fixtures().join("hello");
+    for command in ["check", "run"] {
+        let ours = run(Command::new(&exe).arg(command).arg(&hello)).unwrap();
+        let theirs = run(Command::new(&compiler).arg(command).arg(&hello)).unwrap();
+        assert!(
+            theirs.status.success(),
+            "reference {command} failed: {theirs:?}"
+        );
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {command} answers differently for the hello package"
+        );
+    }
     let input = scratch.join("usage-mode.ves");
     let source = "fn id[T: mod copy](value: T) -> T { value }\n";
     std::fs::write(&input, source).unwrap();
