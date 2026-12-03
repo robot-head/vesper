@@ -515,6 +515,45 @@ fn ownership_respects_each_checked_functions_mode_bounds() {
     }
 }
 
+#[test]
+fn stateful_handler_captures_only_proven_scalar_copies() {
+    let local = "linear effect Counter { fn next() -> i64; }
+        fn count() -> i64 {
+            let step: i64 = 3;
+            handle c: Counter state n = 5 in { c.next() } with {
+                return (value, n) => wrapping_add(value, n),
+                next(n, resume) => resume(n, wrapping_add(n, step)),
+            }
+        }";
+    let parameter = |pass: &str| {
+        local
+            .replace("fn count()", &format!("fn count({pass} step: i64)"))
+            .replace("let step: i64 = 3;", "")
+    };
+    for source in [local.to_owned(), parameter("in"), parameter("sink")] {
+        assert!(rust(&source).unwrap().is_empty(), "{source}");
+        assert_eq!(
+            vesper_fields(&source),
+            Err("post-checks".into()),
+            "{source}"
+        );
+    }
+    let affine = format!(
+        "affine struct Cell {{ n: i64 }}\n{}",
+        local
+            .replace("let step: i64 = 3;", "let step = Cell { n: 3 };")
+            .replace("wrapping_add(n, step)", "wrapping_add(n, step.n)")
+    );
+    for source in [parameter("inout"), affine] {
+        assert!(rust(&source).unwrap().iter().any(|d| d.code == "E0404"));
+        assert_eq!(
+            vesper_fields(&source),
+            Err("ownership-linear".into()),
+            "{source}"
+        );
+    }
+}
+
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a
 /// different message: each must match Rust or decline in both entries.
 const REVIEW_SOURCES: &[&str] = &[
