@@ -4438,6 +4438,7 @@ fn stage2_shipping_fixture_bodies_match_rust() {
             ("nested_sequence_handles", &["element", "total"][..]),
             ("sequence_last", &["scalar", "chunk_pair", "slice_pair"][..]),
             ("sequence_truncate_drop", &["trim", "trim_rows"][..]),
+            ("sequence_try_set_drop", &["set_number", "set_row", "set_view"][..]),
             ("aggregate_text_equality", &["same", "different"][..]),
         ] {
             let source =
