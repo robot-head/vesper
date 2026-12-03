@@ -3177,7 +3177,7 @@ fn clone_yield(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
     mk(inout l, EX_BLOCK, w(n.start), w(n.end), statements, body, none())
 }
 
-pub const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop whose arguments are plain places, with no break, continue or return in the loop body and no return in the generator";
+pub const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop whose arguments are plain places, with no break, continue or return in the loop body and no return in the generator, and no `use model` scope in the modules that share it";
 const NO_ITEM_NODE: u32 = 4294967295;
 
 // Inline every push-style shell at its consumers in this module. False when a
@@ -3204,52 +3204,90 @@ fn inline_push_shells(inout l: L, in shells: ChunkSeq[GeneratorShell]) -> bool {
     true
 }
 
-// Inline into `ast` the consumers of the push-style generators of `from`, a
-// module of the same build. Names of assembled modules are qualified, so a
-// consumer's call and the generator's function carry the same name text. The
-// generators are copied into `ast` as proxies first, so the same-module
-// inliner finds them. False when a consumer is outside the supported shape.
-pub fn inline_push_consumers(inout ast: Ast, in from: Ast) -> bool {
-    let theirs = generator_shells(in from);
-    let mut any = false;
-    for i in 0..theirs.len() {
-        if let Option::Some(shell) = theirs.try_get(i) {
-            any = any || shell.mode == PUSH_AST_MODE;
+// Whether function `id` of `ast` is an item of its module, not a proxy copied
+// from another module.
+fn is_item_function(in ast: Ast, id: u32) -> bool {
+    for i in 0..ast.m_items.len() {
+        let item = ast.items.get_or(
+            idx_from_raw[ItemNode](u32_at(in ast.m_items, i)),
+            ItemNode { kind: 0, node: NO_ITEM_NODE }
+        );
+        if item.kind == FN_ITEM && item.node == id {
+            return true;
         }
     }
-    if !any {
+    false
+}
+
+// Copy the push-style generators of `from`, another module of the same build,
+// into `ast` as proxies, and add them to `proxies`. Names of assembled modules
+// are qualified, so a consumer's call and the generator's function carry the
+// same name text. Only the module's own generators are copied, never proxies
+// it imported. False when a `use model` scope in either module would change
+// which conformance the copied body resolves: model scopes are keyed to their
+// defining module.
+pub fn import_push_shells(
+    inout ast: Ast,
+    in from: Ast,
+    inout proxies: ChunkSeq[GeneratorShell]
+) -> bool {
+    let theirs = generator_shells(in from);
+    let mut accepted = true;
+    let mut wanted = ChunkSeq::new[u32]();
+    for i in 0..theirs.len() {
+        if let Option::Some(shell) = theirs.try_get(i) {
+            if shell.mode == PUSH_AST_MODE && is_item_function(in from, shell.id) {
+                wanted.push(shell.id);
+            }
+        }
+    }
+    if wanted.len() == 0 {
+        return true;
+    }
+    if from.m_model_uses.len() != 0 || ast.m_model_uses.len() != 0 {
+        return false;
+    }
+    let taken = replace(inout ast, sink ast_new());
+    let mut l = l_for_assembled(sink taken);
+    for i in 0..wanted.len() {
+        let id = copy_function_into(inout l.ast, in from, u32_at(in wanted, i));
+        if let Option::Some(proxy) = generator_shell(in l.ast, id) {
+            // The copied range belongs to the other module's arena.
+            proxies.push(GeneratorShell {
+                id: proxy.id,
+                mode: proxy.mode,
+                first: 0,
+                end: 0,
+                body: proxy.body
+            });
+        } else {
+            accepted = false;
+        }
+    }
+    ast = replace(inout l.ast, sink ast_new());
+    accepted
+}
+
+// Inline into `ast` the consumers of the imported `proxies`. The module's own
+// push-style generators stay available for delegation. False when a consumer
+// is outside the supported shape.
+pub fn inline_push_proxies(inout ast: Ast, in proxies: ChunkSeq[GeneratorShell]) -> bool {
+    if proxies.len() == 0 {
         return true;
     }
     let taken = replace(inout ast, sink ast_new());
     let mut l = l_for_assembled(sink taken);
-    let mut proxies = ChunkSeq::new[GeneratorShell]();
-    // The generator's own shells stay available for delegation.
+    let mut every = ChunkSeq::new[GeneratorShell]();
+    for i in 0..proxies.len() {
+        if let Option::Some(shell) = proxies.try_get(i) {
+            every.push(shell);
+        }
+    }
     let own = generator_shells(in l.ast);
     for i in 0..own.len() {
         if let Option::Some(shell) = own.try_get(i) {
-            if shell.mode == PUSH_AST_MODE {
-                proxies.push(shell);
-            }
-        }
-    }
-    let mut copied = ChunkSeq::new[GeneratorShell]();
-    for i in 0..theirs.len() {
-        if let Option::Some(shell) = theirs.try_get(i) {
-            if shell.mode != PUSH_AST_MODE {
-                continue;
-            }
-            let id = copy_function_into(inout l.ast, in from, shell.id);
-            if let Option::Some(proxy) = generator_shell(in l.ast, id) {
-                // The copied range belongs to the other module's arena.
-                let local = GeneratorShell {
-                    id: proxy.id,
-                    mode: proxy.mode,
-                    first: 0,
-                    end: 0,
-                    body: proxy.body
-                };
-                proxies.push(local);
-                copied.push(local);
+            if shell.mode == PUSH_AST_MODE && is_item_function(in l.ast, shell.id) {
+                every.push(shell);
             }
         }
     }
@@ -3257,9 +3295,9 @@ pub fn inline_push_consumers(inout ast: Ast, in from: Ast) -> bool {
     let delegate = l.ast.names.intern(in GENERATOR_DELEGATE).id();
     let borrowed = l.ast.names.intern(in GENERATOR_BORROW_DELEGATE).id();
     let mut accepted = true;
-    for i in 0..copied.len() {
-        if let Option::Some(shell) = copied.try_get(i) {
-            if inline_push_shell(inout l, in proxies, shell, yield_symbol, delegate, borrowed)
+    for i in 0..proxies.len() {
+        if let Option::Some(shell) = proxies.try_get(i) {
+            if inline_push_shell(inout l, in every, shell, yield_symbol, delegate, borrowed)
                 == PUSH_REFUSED
             {
                 accepted = false;
