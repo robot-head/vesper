@@ -4664,7 +4664,7 @@ fn stage2_shipping_fixture_bodies_match_rust() {
             ("sequence_truncate_drop", &["trim", "trim_rows"][..]),
             (
                 "sequence_try_set_drop",
-                &["set_number", "set_row", "set_view"][..],
+                &["set_number", "set_row", "set_text", "set_view"][..],
             ),
             ("aggregate_text_equality", &["same", "different"][..]),
         ] {
