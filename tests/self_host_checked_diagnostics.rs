@@ -611,6 +611,38 @@ fn ownership_allows_a_scalar_read_from_a_sibling_record_field() {
     assert_eq!(vesper_fields(&overlap), Err("ownership-call".into()));
 }
 
+#[test]
+fn ownership_recognizes_terminal_returns_of_affine_values() {
+    let source = "struct Args { values: ChunkSeq[u8] }
+        fn discard(sink value: Args) {}
+        fn choose(sink value: Args, limit: u64) -> Args {
+            for i in 0..limit {
+                if i == 0 { return value; }
+            }
+            value
+        }";
+    assert!(rust(source).unwrap().is_empty());
+    assert_eq!(vesper_fields(source), Err("post-checks".into()));
+
+    for (bad, code) in [
+        (
+            source.replace("return value;", "discard(sink value);"),
+            "E0312",
+        ),
+        (
+            source.replace("    for i", "    discard(sink value);\n    for i"),
+            "E0303",
+        ),
+        (
+            source.replace("choose(sink value", "choose(in value"),
+            "E0305",
+        ),
+    ] {
+        assert!(rust(&bad).unwrap().iter().any(|d| d.code == code), "{bad}");
+        assert_eq!(vesper_fields(&bad), Err("ownership-move".into()), "{bad}");
+    }
+}
+
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a
 /// different message: each must match Rust or decline in both entries.
 const REVIEW_SOURCES: &[&str] = &[
