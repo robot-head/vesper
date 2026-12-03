@@ -360,6 +360,37 @@ fn small_sources_match_rust() {
 }
 
 #[test]
+fn shared_slice_loops_borrow_the_iterable() {
+    let valid = "fn check(in bytes: Slice[u8], start: u64) -> u64 {
+        let mut total: u64 = 0;
+        for x in bytes[start..bytes.len()] { total = wrapping_add(total, widen_u64(x)); }
+        wrapping_add(total, widen_u64(bytes.try_get(start).unwrap_or(0)))
+    }";
+    assert!(rust(valid).unwrap().is_empty());
+    assert_eq!(vesper_fields(valid), Err("post-checks".into()));
+
+    let writes = "fn check(in bytes: Slice[u8]) {
+        for x in bytes { let _ = bytes.try_set(0, x); }
+    }";
+    assert!(rust(writes).unwrap().iter().any(|d| d.code == "E0307"));
+    assert_eq!(vesper_fields(writes), Err("ownership-shared".into()));
+
+    let changes_length = "fn check(inout bytes: ChunkSeq[u8]) {
+        for x in bytes { bytes.push(x); }
+    }";
+    assert!(
+        rust(changes_length)
+            .unwrap()
+            .iter()
+            .any(|d| d.code == "E0301")
+    );
+    assert_eq!(
+        vesper_fields(changes_length),
+        Err("skipped-function".into())
+    );
+}
+
+#[test]
 fn operations_on_declared_capability_labels_reach_post_checks() {
     let effect = "linear effect Counter { fn next() -> i64; }";
     for body in [
