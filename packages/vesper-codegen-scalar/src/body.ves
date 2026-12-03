@@ -4953,7 +4953,8 @@ impl Gen {
                     // storage for it takes (0 for a scalar result).
                     // A callee that never returns (`Never`) is typed as the
                     // product it stands for, but has no result storage
-                    // (`SRET_CALL`) to build it in: left to the walk.
+                    // (`SRET_CALL`): its size word is 0 and its word is the
+                    // value, as `call_function_into` makes it.
                     if kind == INST_CALL || kind == INST_FAIL_CALL {
                         let callee_result = if callee == NONE64 {
                             NONE32
@@ -4961,11 +4962,11 @@ impl Gen {
                             self.body_header(self.program.function(callee)).result
                         };
                         let product = self.body_lane(i.ty) == LANE_PRODUCT;
-                        if product && self.body_never(callee_result) {
-                            return false;
-                        }
+                        // The call is a scalar one (a `Never` callee returns
+                        // a word, not result storage): its size word is 0.
+                        let sret = product && !self.body_never(callee_result);
                         extra.push(
-                            if product {
+                            if sret {
                                 self.body_product_size(i.ty)
                             } else {
                                 0
@@ -5661,7 +5662,9 @@ impl Gen {
                 l = self.body_receiver_field(in h, i, inout steps);
             }
             let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
-            let mut stride = word_stride;
+            // A `Box` element is stored as its block's address, one word.
+            let boxed = word_stride == 0 && self.body_box_elem(receiver);
+            let mut stride = if boxed { STRIDE_WORD } else { word_stride };
             let mut kind = self.body_kind(elem);
             if stride == 0 {
                 // A struct or enum element with nothing to drop, copied a
@@ -6339,6 +6342,10 @@ impl Gen {
         let (stride, lane) = self.body_elem(t);
         if stride != 0 {
             return stride;
+        }
+        // A `Box` element is its block's address, one word (#3987).
+        if self.body_box_elem(t) {
+            return STRIDE_WORD;
         }
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(t, 0));
         if self.body_lane(elem) != LANE_PRODUCT {
@@ -7192,7 +7199,10 @@ impl Gen {
                 }
             } else {
                 let seq = default_type(inout self.ctx.types, t);
-                if !self.body_register(self.ctx.types.arg(seq, 0)) {
+                let elem = self.ctx.types.arg(seq, 0);
+                // Elements that own no memory (a register scalar or plain
+                // data) need only the header's release.
+                if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
                     // Elements that own memory are freed by the sequence's
                     // drop tree (`emit_drop_glue`); any other stays with the
                     // walk.
