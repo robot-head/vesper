@@ -21,6 +21,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::names::{Names, REGION_DEFAULT_CAPACITY};
 use @vesper/check-regions-seqs::regions::{box_label};
+use @vesper/check-core-typing::relations::{unresolved};
 use @vesper/check-data::types::{
     Types, Vars, default_type, substitute, vars_new, TyKind, TyMode, TyPass, RESULT_NAME,
     RESULT_ARITY, RESULT_ERROR_ARG, RESULT_OK_CTOR, RESULT_ERROR_CTOR
@@ -32,7 +33,7 @@ use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program, program_new};
 use self::ast::{
     Ast, Ex, FnR, Gn, Pm, Pt, ast_empty, handler_parameters, handler_return_input, hd_body_ty,
-    hd_out_ty, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS
+    hd_out_ty, call_arg_mode_word, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS
 };
 use self::ops::{
     SEQ_FINISH_LABEL, OwnedStream, SeqRes, TiledRes, VecRes, has_stream_dispatch, is_seq_type,
@@ -43,6 +44,8 @@ use self::ops::{
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const LOW32: u64 = 4294967295;
+const TRY_GET_METHOD: Str = "try_get";
+const TRY_GET_MUT_METHOD: Str = "try_get_mut";
 
 // Expression kinds (ast.ves).
 // `$`, which ends a closed foreign operation's open name.
@@ -1548,6 +1551,20 @@ fn lower_try(inout l: L, ex: Ex, value: u32, result: u32, early_return: bool) ->
 }
 
 fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
+    try_constructor(inout l, ex, constructor, field);
+    if field == NONE32 {
+        return;
+    }
+    let kind: u8 = if bind == NONE32 { Pat::Wild } else { Pat::Bind };
+    put(inout l, widen_u64(kind), Tag::Raw);
+    put(inout l, ex.s0, Tag::Raw);
+    put(inout l, ex.s1, Tag::Raw);
+    if bind != NONE32 {
+        put(inout l, w(bind), Tag::Name);
+    }
+}
+
+fn try_constructor(inout l: L, ex: Ex, constructor: u32, field: u32) {
     put(inout l, widen_u64(Pat::Constructor), Tag::Raw);
     put(inout l, ex.s0, Tag::Raw);
     put(inout l, ex.s1, Tag::Raw);
@@ -1560,13 +1577,6 @@ fn try_pattern(inout l: L, ex: Ex, constructor: u32, field: u32, bind: u32) {
     }
     put(inout l, 1, Tag::Raw);
     put(inout l, w(field), Tag::Name);
-    let kind: u8 = if bind == NONE32 { Pat::Wild } else { Pat::Bind };
-    put(inout l, widen_u64(kind), Tag::Raw);
-    put(inout l, ex.s0, Tag::Raw);
-    put(inout l, ex.s1, Tag::Raw);
-    if bind != NONE32 {
-        put(inout l, w(bind), Tag::Name);
-    }
 }
 
 fn wild_pattern(inout l: L, ex: Ex) {
@@ -1641,12 +1651,42 @@ fn match_group_dispatch(
     first
 }
 
+// A checked lookup of a non-copy element, or any mutable element lookup,
+// lends its result to the match. Keeping the Option in an owned match slot
+// would transfer the sequence's element into that slot.
+fn guarded_element_view(inout l: L, source: Ex) -> bool {
+    if source.kind != X_CALL || source.n != 1 {
+        return false;
+    }
+    let callee = l.ast.ex(source.a);
+    if callee.kind != X_FIELD {
+        return false;
+    }
+    let method = n32(callee.b);
+    let mut_view = l.ctx.names.spells(method, in TRY_GET_MUT_METHOD.as_bytes());
+    if !mut_view && !l.ctx.names.spells(method, in TRY_GET_METHOD.as_bytes()) {
+        return false;
+    }
+    let receiver = l.ast.ex(callee.a);
+    let ty = type_at(inout l, receiver.s0, receiver.s1);
+    if !is_seq_type(in l.ctx, ty) && !is_slice_type(in l.ctx, ty) {
+        return false;
+    }
+    let mut path = ChunkSeq::new[u32]();
+    if place(inout l, callee.a, inout path, true) == NONE32 {
+        return false;
+    }
+    let elem = l.ctx.types.arg(ty, 0);
+    mut_view || (elem != l.ctx.types.infer && !copy_type(inout l, elem))
+}
+
 fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let source = l.ast.ex(ex.a);
     let mut path = ChunkSeq::new[u32]();
     let root = place(inout l, ex.a, inout path, false);
     let param = permission(in l, root);
-    let borrowed = param != NONE64 && l.ast.param(param).pass != TyPass::Sink;
+    let borrowed = (param != NONE64 && l.ast.param(param).pass != TyPass::Sink)
+        || guarded_element_view(inout l, source);
     let value = expr(inout l, ex.a);
     let value_ty = val_ty(in l, value);
     let slot = if borrowed {
@@ -2629,14 +2669,16 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     branch(inout l, l.cur_block, condition, body_block, exit);
     l.cur_block = body_block;
     let at = read_slot(inout l, index, pos, index_ty);
-    let bounds = bounds_new();
-    let copy_sequence = source != ForSource::Array
-        && mode_of(inout l.ctx.types, in l.ctx.names, in l.ctx.world, elem_ty, in bounds)
-            == TyMode::Copy;
-    if copy_sequence {
+    let copy_sequence = source != ForSource::Array && copy_type(inout l, elem_ty);
+    let pat = l.ast.pt(ex.a);
+    let lend = in_place
+        && !copy_sequence
+        && (pat.kind == Pat::Bind || pat.kind == Pat::Wild)
+        && !unresolved(in l.ctx.types, elem_ty);
+    if copy_sequence || lend {
         let mark = l.alias_trail.len();
         begin_for_body(inout l, exit);
-        copy_for_element(inout l, ex, iter, seq_slot, iter_ty, elem_ty, at, index_ty);
+        checked_for_element(inout l, ex, iter, seq_slot, iter_ty, elem_ty, at, index_ty, lend);
         finish_for_body(inout l, mark);
         let latch = new_block(inout l);
         jump(inout l, l.cur_block, latch, NONE32);
@@ -2677,9 +2719,20 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     unit(inout l, ex.s0, ex.s1)
 }
 
+fn copy_type(inout l: L, ty: u32) -> bool {
+    let mut bounds = bounds_new();
+    for i in 0..l.fn_generic_count {
+        let generic = l.ast.generic(add(l.fn_generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
+    mode_of(inout l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds) == TyMode::Copy
+}
+
 // The checked element loop reads Option[T] with try_get. Bind the original
 // pattern only in the Some arm. The wildcard arm rejoins the loop latch.
-fn copy_for_element(
+fn checked_for_element(
     inout l: L,
     ex: Ex,
     iter: Ex,
@@ -2687,7 +2740,8 @@ fn copy_for_element(
     iter_ty: u32,
     elem_ty: u32,
     at: u32,
-    index_ty: u32
+    index_ty: u32,
+    lend: bool
 ) {
     let pos = iter.s0;
     let unit_ty = l.ctx.types.unit;
@@ -2717,14 +2771,28 @@ fn copy_for_element(
     let match_at = l.operands.len();
     put(inout l, w(item), Tag::Value);
     put(inout l, OPTION_MATCH_ARMS, Tag::Raw);
-    try_pattern(inout l, ex, some, field, payload_name);
+    if lend {
+        try_constructor(inout l, ex, some, field);
+        pattern(inout l, ex.a, elem_ty, false);
+    } else {
+        try_pattern(inout l, ex, some, field, payload_name);
+    }
     put(inout l, some_arm, Tag::Block);
     wild_pattern(inout l, ex);
     put(inout l, none_arm, Tag::Block);
     set_term(inout l, l.cur_block, Term::Match, match_at);
     l.cur_block = some_arm;
-    let payload = bind_try_payload(inout l, ex, item, some, field, elem_ty);
-    bind_for_element(inout l, ex, payload, elem_ty);
+    if lend {
+        // Bind the name directly to the element's storage inside Some.
+        let bind_at = l.operands.len();
+        put(inout l, w(item), Tag::Value);
+        try_constructor(inout l, ex, some, field);
+        pattern(inout l, ex.a, elem_ty, true);
+        let _bound = emit_at(inout l, Op::Bind, bind_at, pos, pos, unit_ty);
+    } else {
+        let payload = bind_try_payload(inout l, ex, item, some, field, elem_ty);
+        bind_for_element(inout l, ex, payload, elem_ty);
+    }
     let body = expr(inout l, ex.c);
     let some_result = emit_at(inout l, Op::Unit, l.operands.len(), pos, pos, unit_ty);
     jump(inout l, l.cur_block, join, some_result);
@@ -3930,6 +3998,33 @@ fn lower_verification_region(inout l: L, ex: Ex, marker: u32) -> u32 {
     value
 }
 
+// A single direct call that takes an outer sequence by value moves the whole
+// binding into the handler. Standalone source handlers can lack move facts.
+fn handler_tail_move(in l: L, body: u64) -> u32 {
+    let block = l.ast.ex(body);
+    if block.kind != X_BLOCK || block.n != 0 || block.b == NONE64 {
+        return NONE32;
+    }
+    let call = l.ast.ex(block.b);
+    if call.kind != X_CALL || call.n != 1 || l.ast.ex(call.a).kind != X_NAME {
+        return NONE32;
+    }
+    let mode = l.ast.x(call.b);
+    if mode != call_arg_mode_word(TyPass::Sink, true) {
+        return NONE32;
+    }
+    let arg = l.ast.ex(l.ast.x(add(call.b, CALL_ARG_VALUE_OFFSET)));
+    if arg.kind != X_NAME || !has_alias(in l, n32(arg.a)) {
+        return NONE32;
+    }
+    let root = alias_of(in l, n32(arg.a));
+    if is_seq_type(in l.ctx, local_of(in l, root)) {
+        root
+    } else {
+        NONE32
+    }
+}
+
 fn handler(inout l: L, ex: Ex) -> u32 {
     prepare_handler(inout l, ex);
     let handler_row = l.ast.handler(ex.a);
@@ -3974,7 +4069,19 @@ fn handler(inout l: L, ex: Ex) -> u32 {
     put(inout l, w(state_value), Tag::Value);
     put(inout l, handler_row.pool, Tag::Pool);
     put_aliases(inout l);
-    put_moves(inout l, handler_row.move_start, handler_row.move_count, in initialized);
+    let moved = if handler_row.move_count == 0 && !handler_row.has_state {
+        handler_tail_move(in l, handler_row.body)
+    } else {
+        NONE32
+    };
+    if moved == NONE32 {
+        put_moves(inout l, handler_row.move_start, handler_row.move_count, in initialized);
+    } else {
+        put(inout l, 1, Tag::Raw);
+        put(inout l, w(moved), Tag::Name);
+        // Path zero is the whole binding.
+        put(inout l, 0, Tag::Path);
+    }
     emit(inout l, Op::Handle, ops_start, ex.s0, ex.s1)
 }
 

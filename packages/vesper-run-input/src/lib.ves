@@ -7,8 +7,8 @@
 // The chain: @vesper/check-lower-input's typed world and Place IR lowering
 // (`lowered_run_source`), then, as `run_input` writes them, the names, the
 // types, the world, the program section, the fuel, the entry's name and
-// the effect table. M1 (this file) writes the table of a program with no
-// handler, closure, `?` or effect operation call and no float mode, whose
+// the effect table. M1 (this file) writes the table of an entry with no
+// reachable handler, closure, `?` or effect operation call and no float mode, whose
 // table is the two primitive failure keys and empty lists; any other
 // program is declined with a reason, as @vesper/run declines what it does
 // not run, so the caller keeps the Rust evaluator for it until a later
@@ -22,10 +22,10 @@
 use @vesper/check-data::input::{Ctx, put_world};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind};
-use @vesper/check-data::util::{put_text_words};
+use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
 use @vesper/check-lower-input::{lowered_run_source};
 use @vesper/place-ir-lower::lower::L;
-use @vesper/place-ir::{Program, put_names, put_program_section, put_types};
+use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
 use @vesper/place-ir::codes::{Op};
 use @vesper/run::{RUN_DECLINED, run_word_args, run_words, unsigned_division_fault};
 use @vesper/run::{RunOutput, evaluate};
@@ -136,21 +136,90 @@ pub fn has_function(in p: Program, name: u32) -> bool {
     false
 }
 
-// Whether `p` has an instruction whose effect-table row M1 does not write.
-fn has_sites(in p: Program, in names: Names) -> bool {
+fn needs_site(in p: Program, in names: Names, in rows: ChunkSeq[u32], inst: InstRow) -> bool {
+    if inst.op == Op::Handle || inst.op == Op::Closure || inst.op == Op::Try {
+        return true;
+    }
+    if inst.op == Op::Call {
+        let callee = n32(p.op(inst.a));
+        return u32_at(in rows, w(callee)) == 0 && scoped(in names, callee);
+    }
+    false
+}
+
+fn whole_program_needs_sites(in p: Program, in names: Names, in rows: ChunkSeq[u32]) -> bool {
     for k in 0..p.insts.len() {
-        let inst = p.inst(k);
-        if inst.op == Op::Handle || inst.op == Op::Closure || inst.op == Op::Try {
+        if needs_site(in p, in names, in rows, p.inst(k)) {
             return true;
-        }
-        if inst.op == Op::Call {
-            let callee = wrapping_u32(p.op(inst.a));
-            if scoped(in names, callee) && !has_function(in p, callee) {
-                return true;
-            }
         }
     }
     false
+}
+
+fn function_rows(in p: Program, count: u64) -> ChunkSeq[u32] {
+    let mut rows = ChunkSeq::new[u32]();
+    rows.resize(count, 0);
+    for i in 0..p.fn_count() {
+        // The evaluator indexes function rows by symbol, plus one for presence.
+        let _ = rows.try_set(w(p.function(i).name), n32(inc(i)));
+    }
+    rows
+}
+
+fn has_sites(in p: Program, in names: Names) -> bool {
+    let rows = function_rows(in p, names.len());
+    whole_program_needs_sites(in p, in names, in rows)
+}
+
+// Follow the same direct calls and bare function reads as the evaluator's
+// scan. A computed call target can escape this graph, so keep the whole
+// program check when an indirect call is reachable.
+fn entry_needs_sites(in p: Program, in names: Names, entry: u32) -> bool {
+    let rows = function_rows(in p, names.len());
+    let entry_slot = u32_at(in rows, w(entry));
+    if entry_slot == 0 {
+        return whole_program_needs_sites(in p, in names, in rows);
+    }
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(p.fn_count(), false);
+    let mut todo = ChunkSeq::new[u64]();
+    let first = wrapping_sub(w(entry_slot), 1);
+    let _ = seen.try_set(first, true);
+    todo.push(first);
+    loop {
+        let fi = match todo.pop() {
+            Option::Some(i) => i,
+            Option::None => {
+                return false;
+            },
+        };
+        let f = p.function(fi);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = p.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = p.inst(ii);
+                if needs_site(in p, in names, in rows, inst) {
+                    return true;
+                }
+                if inst.op == Op::Indirect {
+                    return whole_program_needs_sites(in p, in names, in rows);
+                }
+                let bare_read = inst.op == Op::Read && p.op(inc(inst.a)) == 0;
+                if inst.op != Op::Call && !bare_read {
+                    continue;
+                }
+                let slot = u32_at(in rows, w(n32(p.op(inst.a))));
+                if slot == 0 {
+                    continue;
+                }
+                let row = wrapping_sub(w(slot), 1);
+                if !seen.try_get(row).unwrap_or(false) {
+                    let _ = seen.try_set(row, true);
+                    todo.push(row);
+                }
+            }
+        }
+    }
 }
 
 fn program_words(in ctx: Ctx, in program: Program, entry: u32, fuel: u64) -> ChunkSeq[u64] {
@@ -288,7 +357,7 @@ fn checked_words(
         why = WHY_FLOAT_MODES;
         return Option::None;
     }
-    if has_sites(in program, in ctx.names) {
+    if entry_needs_sites(in program, in ctx.names, ctx.names.lookup(in entry.as_bytes())) {
         why = WHY_SITES;
         return Option::None;
     }

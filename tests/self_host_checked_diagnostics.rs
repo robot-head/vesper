@@ -330,6 +330,11 @@ fn small_sources_match_rust() {
         "fn invert(x: u64) -> u64 { !x }",
         "fn a(x: u64) -> u64 { a(x, x) }",
         "struct S { a: u64 } fn g(s: S) -> u64 { s.b }",
+        include_str!("../examples/rejected/error_unwind.ves"),
+        "linear struct L {} fn step() -> Result[u64, u64] { Err(1) }
+         fn f(sink z: L, sink a: L) eff [Fail[u64]] {
+             step()?; let L {} = a; step()?; let L {} = z;
+         }",
     ];
     for source in sources {
         let r = rust(source).expect("parses");
@@ -337,6 +342,12 @@ fn small_sources_match_rust() {
         assert_eq!(vesper(source), Answer::Rows(rows_of(&r)), "{source}");
         assert_eq!(vesper_fields(source), Ok(hybrid_fields(&r)), "{source}");
     }
+    // A Result operand can consume the last obligation before it raises.
+    let moved = "linear struct L {} fn step(sink x: L) -> Result[u64, u64] {
+        let L {} = x; Err(1)
+    } fn f(sink x: L) eff [Fail[u64]] { step(sink x)?; }";
+    assert!(rust(moved).unwrap().is_empty());
+    assert_eq!(vesper_fields(moved), Err("post-checks".into()));
     // A clean world needs the checks the chain does not run yet.
     assert_eq!(
         vesper("fn f(x: u64) -> u64 { x }"),
@@ -346,6 +357,98 @@ fn small_sources_match_rust() {
         vesper_fields("fn f(x: u64) -> u64 { x }"),
         Err("post-checks".into())
     );
+}
+
+#[test]
+fn operations_on_declared_capability_labels_reach_post_checks() {
+    let effect = "linear effect Counter { fn next() -> i64; }";
+    for body in [
+        "fn tick() -> i64 eff [c: Counter] { c.next() }",
+        "fn tick() -> i64 eff [a: Counter, b: Counter] { wrapping_add(a.next(), b.next()) }",
+    ] {
+        let source = format!("{effect}\n{body}");
+        assert!(rust(&source).unwrap().is_empty());
+        assert_eq!(vesper_fields(&source), Err("post-checks".into()));
+    }
+    for (source, code) in [
+        (format!("{effect}\nfn tick() -> i64 eff [c: Counter] {{ c.next() }}\nfn bad() -> i64 {{ tick() }}"), "E0401"),
+        ("linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }".into(), "E0400"),
+    ] {
+        assert!(rust(&source).unwrap().iter().any(|d| d.code == code));
+        assert_eq!(vesper_fields(&source), Err("effects".into()));
+    }
+}
+
+#[test]
+fn scalar_handler_state_preserves_linear_obligations() {
+    let counting = include_str!("fixtures/packages/workspace/geometry/src/counting.ves");
+    let initialized = "linear struct Ticket { id: i64 }
+        fn spend(sink t: Ticket) -> i64 { let Ticket { id } = t; id }
+        linear effect Counter { fn next() -> i64; }
+        fn count(sink t: Ticket) -> i64 {
+            let value = handle c: Counter state count = spend(sink t) in { c.next() } with {
+                return (v, count) => wrapping_add(v, count),
+                next(count, resume) => resume(count, 1),
+            }; value
+        }";
+    let owned_result = "linear struct Ticket { id: i64 }
+        linear effect Get { fn next() -> Ticket; }
+        fn count() -> i64 { handle c: Get state ready = true in { c.next() } with {
+            return (t, ready) => { let Ticket { id } = t; if ready { id } else { 0 } },
+            next(ready, resume) => resume(Ticket { id: 1 }, ready),
+        } }";
+    for source in [counting, initialized, owned_result] {
+        assert!(rust(source).unwrap().is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
+    }
+    for (source, code) in [
+        (initialized.replace("resume(count, 1)", "count"), "E0302"),
+        (
+            initialized.replace(
+                "resume(count, 1)",
+                "wrapping_add(resume(count, 1), resume(count, 2))",
+            ),
+            "E0303",
+        ),
+        (
+            initialized.replace("}; value", "}; let _ = spend(sink t); value"),
+            "E0303",
+        ),
+        (
+            initialized
+                .replace(
+                    "fn count(sink t: Ticket)",
+                    "fn count(sink t: Ticket, inout captured: i64)",
+                )
+                .replace("wrapping_add(v, count)", "wrapping_add(v, captured)"),
+            "E0404",
+        ),
+        (
+            owned_result.replace(
+                "(t, ready) => { let Ticket { id } = t; if ready { id } else { 0 } }",
+                "(_, ready) => 0",
+            ),
+            "E0302",
+        ),
+    ] {
+        assert!(
+            rust(&source).unwrap().iter().any(|d| d.code == code),
+            "{source}"
+        );
+        assert_eq!(
+            vesper_fields(&source),
+            Err("ownership-linear".into()),
+            "{source}"
+        );
+    }
+    let linear_state = "linear struct Ticket { id: i64 }
+        linear effect Read { fn next() -> i64; }
+        fn count(sink seed: Ticket) -> i64 { handle c: Read state t = seed in { c.next() } with {
+            return (value, t) => { let Ticket { id } = t; wrapping_add(value, id) },
+            next(t, resume) => resume(1, sink t),
+        } }";
+    assert!(rust(linear_state).unwrap().is_empty());
+    assert_eq!(vesper_fields(linear_state), Err("ownership-linear".into()));
 }
 
 /// Sources where an `ok` once held fewer diagnostics than Rust's, or a
