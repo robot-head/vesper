@@ -949,7 +949,7 @@ fn main() -> u64 {
 "#;
         let positive = source.replace(
             "CLAUSE",
-            "if flag { resume(reply(flag)) } else { let saved = resume; let again = saved; again(reply(flag)) }",
+            "if flag { resume(reply(flag)) } else { let answer = resume(reply(flag)); answer }",
         );
         let component = build(&compiler, &dir, "linear-handler-branches", &positive).unwrap();
         assert_eq!(
