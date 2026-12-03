@@ -1443,6 +1443,191 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_polls_borrowed_and_boxed_dynamic_streams() {
+    const SOURCE: &str = r#"
+trait Stream[T] { fn next(inout self) -> Option[T]; }
+affine struct Ticket { value: Option[u64] }
+affine struct Double { value: Option[u64] }
+affine struct Holder { pending: Ticket, base: u64 }
+impl Stream[u64] for Ticket {
+    fn next(inout self) -> Option[u64] { replace(inout self.value, Option::None) }
+}
+impl Stream[u64] for Double {
+    fn next(inout self) -> Option[u64] {
+        match replace(inout self.value, Option::None) {
+            Option::Some(n) => Option::Some(n *% 2), Option::None => Option::None,
+        }
+    }
+}
+fn first(inout cursor: dyn Stream[u64]) -> u64 {
+    let mut value: u64 = 0;
+    for item in inout cursor { value = item; break; }
+    value
+}
+fn choose(double: bool) -> Box[dyn Stream[u64]] {
+    if double { Box::new(Double { value: Option::Some(10) }) }
+    else { Box::new(Ticket { value: Option::Some(10) }) }
+}
+pub fn main() -> u64 {
+    let mut holder = Holder { pending: Ticket { value: Option::Some(11) }, base: 1 };
+    let mut sum = first(inout holder.pending) +% first(inout holder.pending) +% holder.base;
+    let mut boxed = choose(true);
+    sum = sum +% first(inout boxed) +% first(inout boxed);
+    for item in choose(false) { sum = sum +% item; }
+    sum
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("dynamic-stream-writeback", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let ordered = r#"
+            trait Stream[T] { fn next(inout self) -> Option[T]; }
+            affine struct Counter { pending: Option[u64] }
+            impl Stream[u64] for Counter {
+                fn next(inout self) -> Option[u64] { replace(inout self.pending, Option::None) }
+            }
+            fn read(sink before: u64, inout cursor: dyn Stream[u64], after: u64) -> u64 {
+                for item in inout cursor { return before +% item +% after; }
+                0
+            }
+            pub fn main() -> u64 {
+                let mut before: u64 = 12;
+                let mut counter = Counter { pending: Option::Some(20) };
+                let value = read(sink before, inout counter, { before = 99; 10 });
+                value +% read(0, inout counter, 0)
+            }
+        "#;
+        let component = build_std("dynamic-stream-argument-order", &[], ordered);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let aborted = r#"
+            trait Stream[T] { fn next(inout self) -> Option[T]; }
+            affine struct Counter { left: u64 }
+            impl Stream[u64] for Counter {
+                fn next(inout self) -> Option[u64] {
+                    self.left = self.left -% 1;
+                    Option::Some(self.left)
+                }
+            }
+            fn partial(inout stream: dyn Stream[u64]) -> u64 eff [Fail[u64]] {
+                for item in inout stream { Fail::raise(item); }
+                0
+            }
+            pub fn main() -> u64 {
+                let mut counter = Counter { left: 22 };
+                let value = handle Fail[u64] in { partial(inout counter) }
+                    with { return result => result, raise(error, k) => error, };
+                value +% counter.left
+            }
+        "#;
+        let component = build_std("dynamic-stream-abort-writeback", &[], aborted);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let generated = r#"
+            use @vesper-std/stream::{Stream};
+            gen fn items(value: u64) -> u64 { yield value; }
+            fn first(inout stream: dyn Stream[u64]) -> u64 {
+                for item in inout stream { return item; }
+                0
+            }
+            fn boxed() -> Box[dyn Stream[u64]] { Box::new(items(22)) }
+            pub fn main() -> u64 {
+                let mut concrete = items(20);
+                let mut erased = boxed();
+                first(inout concrete) +% first(inout erased) +% first(inout concrete)
+            }
+        "#;
+        let component = build_std("dynamic-stream-generated-cursors", &["stream"], generated);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let generic = r#"
+            trait Stream[T] { fn next(inout self) -> Option[T]; }
+            struct Number { value: u64 }
+            struct Flag { value: bool }
+            impl Stream[u64] for Number {
+                fn next(inout self) -> Option[u64] { Option::Some(self.value) }
+            }
+            impl Stream[bool] for Flag {
+                fn next(inout self) -> Option[bool] { Option::Some(self.value) }
+            }
+            fn first[T: mod copy](otherwise: T, inout stream: dyn Stream[T]) -> T {
+                for item in inout stream { return item; }
+                otherwise
+            }
+            fn forward[U: mod copy](otherwise: U, inout stream: dyn Stream[U]) -> U {
+                first[U](otherwise, inout stream)
+            }
+            pub fn main() -> u64 {
+                let mut n = Number { value: 42 };
+                let mut flag = Flag { value: true };
+                if forward[bool](false, inout flag) { forward[u64](0, inout n) } else { 0 }
+            }
+        "#;
+        let component = build_std("dynamic-generic-stream-consumer", &[], generic);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let mismatched = r#"
+            trait Stream[T] { fn next(inout self) -> Option[T]; }
+            affine struct Flag { value: bool }
+            impl Stream[bool] for Flag {
+                fn next(inout self) -> Option[bool] { Option::Some(self.value) }
+            }
+            fn first(inout cursor: dyn Stream[u64]) -> u64 {
+                for item in inout cursor { return item; }
+                0
+            }
+            pub fn main() -> u64 {
+                let mut flag = Flag { value: true };
+                first(inout flag)
+            }
+        "#;
+        let stem = "dynamic-stream-wrong-item";
+        let error = build(stem, &manifest(stem, &[], &[]), mismatched)
+            .expect_err("reject a concrete Stream[bool] argument at a dyn Stream[u64] boundary");
+        assert!(error.contains("E0200"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_delegates_generic_constructors() {
+    const SOURCE: &str = r#"
+linear gen fn once[T: mod copy](sink value: T) -> T { yield value; }
+linear gen fn twice[U: mod copy](sink value: U) -> U {
+    let child = once(value);
+    yield from child;
+    yield from once[U](value);
+}
+gen fn pair[A: mod copy, B: mod copy](sink a: A, sink b: B) -> (B, A) { yield (b, a); }
+fn twenty() -> u64 { 20 }
+gen fn pairs() -> (u64, bool) {
+    yield from pair(true, twenty());
+    yield from pair[bool, u64](true, 20);
+}
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in twice[u64](1) { total = total +% item; }
+    for (n, enabled) in pairs() { if enabled { total = total +% n; } }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-generic-delegation", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let affine_parent = SOURCE.replace("linear gen fn twice", "gen fn twice");
+        let stem = "generator-generic-delegation-affine-parent";
+        let error = build(stem, &manifest(stem, &[], &[]), &affine_parent)
+            .expect_err("an affine parent cannot abandon its generic linear child");
+        assert!(error.contains("E0002"), "{error}");
+
+        let weak_bound = format!(
+            "{SOURCE} fn forward[A: mod affine](sink value: A) {{
+                let cursor = once[A](sink value); (sink cursor).drain();
+            }}"
+        );
+        let stem = "generator-generic-delegation-weak-bound";
+        let error = build(stem, &manifest(stem, &[], &[]), &weak_bound)
+            .expect_err("an affine type parameter cannot fill a Copy slot");
+        assert!(error.contains("E0200"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_exhausts_owned_linear_delegates() {
     const SOURCE: &str = r#"
 linear struct Ticket { amount: u64 }
@@ -2071,6 +2256,54 @@ pub fn main() -> u64 { run_case() }
 }
 
 #[test]
+fn stage2_handles_a_linear_generators_complete_effect_row() {
+    const SOURCE: &str = r#"
+linear effect Ask { fn ask(increment: bool, x: u64) -> u64; }
+linear effect Scale { fn scale(x: u64) -> u64; }
+fn request(x: u64) -> u64 eff [Ask] { Ask::ask(true, x) }
+fn adjust(x: u64) -> u64 eff [Ask, Scale] { Scale::scale(request(x)) }
+linear struct Ticket { amount: u64 }
+fn finish(sink ticket: Ticket) { let Ticket { amount: _ } = ticket; }
+linear gen fn items(sink ticket: Ticket) -> u64 eff [Ask, Scale] {
+    yield adjust(ticket.amount);
+    finish(sink ticket);
+}
+pub fn main() -> u64 {
+    let mut cursor = items(sink Ticket { amount: 20 });
+    let first: Option[u64] = handle Ask in {
+        handle Scale in { cursor.next() } with {
+            return x => x, scale(x, k) => k(x *% 2),
+        }
+    } with { return x => x, ask(increment, x, k) => if increment { k(x +% 1) } else { k(x) } };
+    handle Scale in {
+        handle Ask in { (sink cursor).drain() } with {
+            return x => x, ask(increment, x, k) => if increment { k(x +% 1) } else { k(x) },
+        }
+    } with { return x => x, scale(x, k) => k(x *% 2) };
+    first.unwrap_or(0)
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-multiple-linear-effects", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let stem = "generator-incomplete-handler-chain";
+        let source = SOURCE.replacen("else { k(x) }", "else { Option::None }", 1);
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("every handler must resume while the frame owns a ticket");
+        assert!(error.contains("E0309"), "{error}");
+        let stem = "generator-handler-captured-owner";
+        let source = SOURCE
+            .replace("pub fn main()", "fn redeem(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }\npub fn main()")
+            .replace("let mut cursor", "let extra = Ticket { amount: 2 }; let mut cursor")
+            .replacen("k(x +% 1)", "k(redeem(sink extra))", 1)
+            .replace("first.unwrap_or", "finish(sink extra); first.unwrap_or");
+        let error = build(stem, &manifest(stem, &[], &[]), &source)
+            .expect_err("a resuming clause cannot consume an enclosing owner");
+        assert!(error.contains("E0402"), "{error}");
+    });
+}
+
+#[test]
 fn stage2_transfers_linear_capture_owners_in_yield_order() {
     const SOURCE: &str = r#"
 linear struct Ticket { amount: u64 }
@@ -2221,6 +2454,35 @@ pub fn main() -> u64 {
 "#;
     with_large_stack(|| {
         let component = build_std("generator-operand-order", &[], SOURCE);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
+fn stage2_infers_generator_items_and_resumes_composite_operands() {
+    const SOURCE: &str = r#"
+copy struct Counter { count: u64 }
+fn value() -> u64 { 23 }
+fn identity[T: mod copy](item: T) -> T { item }
+gen fn inferred() { yield 1; yield identity(value()); }
+gen fn composite() -> u64 {
+    let mut number: u64 = 1;
+    let pair: (u64, bool) = (
+        { yield 2; number },
+        !{ yield 3; number = 11; false }
+    );
+    let field: u64 = identity[u64](({ yield 4; Counter { count: number } }).count);
+    match pair { (saved, true) => { yield saved +% field; }, _ => {} }
+}
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for x in inferred() { total = total +% x; }
+    for x in composite() { total = total +% x; }
+    if total == 45 { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let component = build_std("generator-composite-operands", &[], SOURCE);
         assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
     });
 }
@@ -2969,7 +3231,30 @@ pub fn main() -> u64 {
 #[test]
 fn stage2_resumes_generator_loops_over_named_sequences() {
     const SOURCE: &str = r#"
+affine struct Bucket[T: mod copy] { items: ChunkSeq[T] }
+affine struct Store { bucket: Bucket[u64], seen: u64 }
+copy struct Row { samples: [u64; 2] }
+gen fn fixed() -> u64 {
+    let row: Row = Row { samples: [19, 23] };
+    for sample in row.samples { yield sample; }
+}
 fn count(in source: ChunkSeq[u64]) -> u64 { source.len() }
+
+gen fn captured(sink store: Store) -> u64 {
+    for item in store.bucket.items { yield item; }
+}
+
+gen fn projected() -> u64 {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(19);
+    items.push(21);
+    let mut store: Store = Store { bucket: Bucket { items }, seen: 0 };
+    for item in store.bucket.items {
+        yield item;
+        store.seen = wrapping_add(store.seen, 1);
+    }
+    yield store.seen;
+}
 
 gen fn readings(sink source: ChunkSeq[u64]) -> u64 {
     for item in source {
@@ -3004,7 +3289,18 @@ pub fn main() -> u64 {
     if let Option::Some(_) = cursor.next() { return 0; }
     let mut total: u64 = 0;
     for item in growing() { total = wrapping_add(total, item); }
-    total
+    if total != 42 { return 0; }
+    let mut projected_sum: u64 = 0;
+    for item in projected() { projected_sum = wrapping_add(projected_sum, item); }
+    if projected_sum != 42 { return 0; }
+    let mut array_sum: u64 = 0;
+    for item in fixed() { array_sum = wrapping_add(array_sum, item); }
+    if array_sum != 42 { return 0; }
+    let mut items = ChunkSeq::new[u64]();
+    items.push(42);
+    let store = Store { bucket: Bucket { items }, seen: 0 };
+    let mut cursor2 = captured(sink store);
+    cursor2.next().unwrap_or(0)
 }
 "#;
     const INVALID: &str = r#"
@@ -3026,6 +3322,17 @@ pub fn main() -> u64 { 0 }
         assert_eq!(
             run(&component, &Ctx::default()).expect("resume loops over named Stage 2 sequences"),
             PROBE_OK
+        );
+        let stem = "generator-sequence-projected-write";
+        let overlapping = SOURCE.replace(
+            "store.seen = wrapping_add(store.seen, 1);",
+            "store.bucket.items.push(1);",
+        );
+        let error = build(stem, &manifest(stem, &[], &[]), &overlapping)
+            .expect_err("reject writes overlapping the projected sequence");
+        assert!(
+            error.contains("E0301 cannot move or modify the iterated sequence 'store'"),
+            "{error}"
         );
         for (stem, operation) in [
             ("generator-sequence-push", "source.push(73);"),
@@ -3150,11 +3457,13 @@ pub fn main() -> u64 {
 fn stage2_resumes_inline_generators_with_copy_captures() {
     const SOURCE: &str = r#"
 fn gen() -> u64 { 3 }
+fn seed() -> u64 { 2 }
+fn copied[T: mod copy](item: T) -> T { item }
 
 fn captured(in base: u64) -> u64 {
     let mut value = base;
     let noise = 100;
-    let step = 2u64;
+    let step = seed();
     let delta = step;
     let step = false;
     let mut cursor = gen -> u64 {
@@ -3186,8 +3495,9 @@ fn nested(base: u64) -> u64 {
 
 fn inferred_literals() -> bool {
     let ready = true;
-    let mut flags = gen { yield ready; };
-    if let Option::Some(true) = flags.next() {} else { return false; }
+    let state = copied((ready, copied[u64](seed())));
+    let mut flags = gen { yield state; };
+    if let Option::Some((true, 2)) = flags.next() {} else { return false; }
     let mut value = 19;
     let delta = 2;
     let mut cursor = gen -> i64 {
@@ -3265,11 +3575,11 @@ pub fn main() -> u64 {
                 "require an independent body",
             ),
             (
-                "inline-generator-unresolved-inferred-capture",
-                "fn seed() -> i64 { 1 }
+                "inline-generator-undetermined-generic-capture",
+                "fn absent[T: mod copy]() -> T { loop {} }
                 fn computed() {
-                    let value = seed();
-                    let _cursor = gen -> i64 { yield value; };
+                    let value = absent();
+                    let _cursor = gen { yield value; };
                 }
                 pub fn main() -> u64 { 0 }",
                 "require known copy captures without exclusive loans",

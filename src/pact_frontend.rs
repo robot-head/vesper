@@ -37,7 +37,7 @@ pub use mono::{
     MonoAdtInput, MonoBoundInput, MonoCallInput, MonoCheckOutcome, MonoFuncInput, MonoPlanOutcome,
     MonoTypeBoundInput,
 };
-pub(crate) use mono::{each_expr, specialize_boxed_stub};
+pub(crate) use mono::{each_expr, specialize_dyn_stub};
 
 use crate::ast::*;
 use crate::check::{self, Checked, TraitCall, TraitCalls, World};
@@ -343,7 +343,7 @@ fn check_lowered_package(
             return fail(d, bindings);
         }
     };
-    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &fe);
+    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &fe, &fe.dyn_params);
     fe.spans.drop_stub_errors(&mut first.diagnostics);
     if first.diagnostics.is_empty() {
         first.diagnostics = crate::dyn_trait::check_forwards(&dyn_lowered, &first.world, &resolved);
@@ -370,7 +370,9 @@ fn check_lowered_package(
             return fail(d, bindings);
         }
     };
-    let (mut checked, _) = check::check_core(&pass2, None);
+    let mut params = fe.dyn_params.clone();
+    params.extend(fe.dyn_instance_params.borrow().clone());
+    let mut checked = check::check_elaborated(&pass2, &params);
     check::call_markers::relocate(|span| {
         (!fe.spans.is_builtin(span)).then(|| fe.spans.source_span(span))
     });
@@ -704,7 +706,7 @@ fn prepare_mono_probe(
         return None;
     }
     let pass1 = elab.pass1_module().ok()?;
-    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &elab);
+    let (mut first, resolved, pass1) = check::check_core_for_pact(pass1, &elab, &elab.dyn_params);
     elab.spans.drop_stub_errors(&mut first.diagnostics);
     if first.diagnostics.is_empty() {
         first.diagnostics = crate::dyn_trait::check_forwards(&dyn_lowered, &first.world, &resolved);
@@ -935,6 +937,7 @@ fn d(code: &str, msg: impl Into<String>, span: &Span) -> Diagnostic {
 /// Injective encoding of a type into impl-key segments (`.`/`-`-separated
 /// identifiers or digits): declaration identities never use spans.
 fn key_segment(t: &Type) -> String {
+    const LABELLED_EFFECT_TAG: &str = "6";
     match t {
         Type::Named(n, args) if args.is_empty() => n.clone(),
         Type::Named(n, args) => format!(
@@ -951,7 +954,13 @@ fn key_segment(t: &Type) -> String {
             "4-0-{}-2",
             e.instances
                 .iter()
-                .map(|i| key_segment(&Type::Named(i.name.clone(), i.args.clone())))
+                .map(|i| {
+                    let effect = key_segment(&Type::Named(i.name.clone(), i.args.clone()));
+                    match &i.label {
+                        Some(label) => format!("{LABELLED_EFFECT_TAG}-{label}-{effect}"),
+                        None => effect,
+                    }
+                })
                 .chain(e.tail.clone())
                 .collect::<Vec<_>>()
                 .join("-1-")
@@ -1158,7 +1167,7 @@ impl Frontend {
         }
         let base = base_module(&dep.module);
         let (world, _) = World::collect(&base);
-        let source = SourcePackage::new(dep.identity.clone(), Arc::new(world), &base)
+        let source = SourcePackage::new(dep.identity.clone(), Arc::new(world), &dep.module)
             .map_err(|e| bridge_diagnostics(&e, &BTreeMap::new()))?
             .with_fingerprint(declaration_fingerprint(&dep.module));
         for item in &dep.module.items {
@@ -1874,13 +1883,17 @@ impl Frontend {
             if !want
                 .instances
                 .iter()
-                .any(|w| w.name == e.name && same_args(&w.args, &e.args))
+                .any(|w| w.label == e.label && w.name == e.name && same_args(&w.args, &e.args))
             {
                 self.diagnostics.push(d(
                     "E0604",
                     format!(
-                        "'{}' performs {}{} but the trait signature does not permit it",
+                        "'{}' performs {}{}{} but the trait signature does not permit it",
                         m.name,
+                        e.label
+                            .as_ref()
+                            .map(|l| format!("{l}: "))
+                            .unwrap_or_default(),
                         e.name,
                         if e.args.is_empty() {
                             String::new()
@@ -1895,13 +1908,6 @@ impl Frontend {
                             )
                         }
                     ),
-                    &m.span,
-                ));
-            }
-            if e.label.is_some() {
-                self.diagnostics.push(d(
-                    "E0607",
-                    "labelled capabilities in trait method signatures are not supported",
                     &m.span,
                 ));
             }
@@ -2145,9 +2151,10 @@ impl Frontend {
     }
 
     fn build_session(&mut self) -> Result<CoherentSession, Vec<Diagnostic>> {
-        let source = SourcePackage::new(self.identity.clone(), self.base_world.clone(), &self.base)
-            .map_err(|e| bridge_diagnostics(&e, &self.spans))?
-            .with_fingerprint(declaration_fingerprint(&self.module));
+        let source =
+            SourcePackage::new(self.identity.clone(), self.base_world.clone(), &self.module)
+                .map_err(|e| bridge_diagnostics(&e, &self.spans))?
+                .with_fingerprint(declaration_fingerprint(&self.module));
         let mut builder = SessionBuilder::new(Arc::new(prelude_world()));
         for (p, b) in &self.deps {
             builder = builder.package(p.clone(), b.clone());

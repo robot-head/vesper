@@ -1118,6 +1118,20 @@ fn difference_obligation_with_receipts(
             return VERIFIED;
         }
     }
+    if receipts.coverage_required && products.len() == 0 && p.observed_reads.len() == 0 {
+        let rows = ChunkSeq::new[Row]();
+        let goal = Option::Some(Constraint::IntegerDifference(copy_edge(in edge)));
+        return contradiction(
+            p.integer_origin,
+            in required,
+            in rows,
+            in goal,
+            in vc,
+            budget,
+            inout receipts
+        );
+    }
+    @vesper/coma::receipt_stream::uncovered(inout receipts);
     obligation(in p, in products, inout required, in edge, budget)
 }
 
@@ -1200,6 +1214,7 @@ fn scoped_assertions(
     loop {
         let start = w32(in p.tokens.start, p.pos);
         if take_word(inout p, in src, in self::scoped_assertion::GHOST) {
+            @vesper/coma::receipt_stream::uncovered(inout receipts);
             let report = self::ring_assertion::calc(
                 inout p,
                 in src,
@@ -1233,8 +1248,11 @@ fn scoped_assertions(
         let mut ring_status = VERIFIED;
         loop {
             match self::ring_assertion::equality(inout p, in src, budget) {
-                Option::Some(v) => if v != VERIFIED {
-                    ring_status = v;
+                Option::Some(v) => {
+                    @vesper/coma::receipt_stream::uncovered(inout receipts);
+                    if v != VERIFIED {
+                        ring_status = v;
+                    }
                 },
                 Option::None => {
                     if !comparison_rows(
@@ -1273,7 +1291,15 @@ fn scoped_assertions(
             let status = if budget == 0 {
                 UNKNOWN
             } else {
-                obligation(in p, in products, inout local, in e, budget)
+                difference_obligation_with_receipts(
+                    in p,
+                    in products,
+                    inout local,
+                    in e,
+                    in src[start..p.last_end],
+                    budget,
+                    inout receipts
+                )
             };
             if status != VERIFIED {
                 return Report { status: status, start: start, end: p.last_end };
@@ -1525,7 +1551,15 @@ fn affine_obligation(
     let claim = match claims.differences.pop() {
         Option::Some(edge) => {
             if linear.len() == 0 {
-                return obligation(in p, in products, inout required, in edge, budget);
+                return difference_obligation_with_receipts(
+                    in p,
+                    in products,
+                    inout required,
+                    in edge,
+                    in vc,
+                    budget,
+                    inout receipts
+                );
             }
             Constraint::IntegerDifference(edge)
         },
@@ -1548,25 +1582,31 @@ fn affine_obligation(
     )
 }
 
-fn guarded_call(
+struct Recursion {
+    symbol: u32,
+    calls: u64,
+    path: Conjunction
+}
+
+fn guarded_calls(
     inout p: Parser,
     in src: Slice[u8],
-    symbol: u32,
     in measure: Measure,
     in required: ChunkSeq[Edge],
     in linear_required: ChunkSeq[Row],
+    inout recursion: Recursion,
+    depth: u64,
     budget: u64,
     inout receipts: Receipts
 ) -> Report {
     let invalid = unlocated(INVALID);
-    let mut local = ChunkSeq::new[Edge]();
-    for e in required {
-        local.push(copy_edge(in e));
+    if depth >= MAX_NESTING {
+        return invalid;
     }
-    let mut linear = ChunkSeq::new[Row]();
-    for row in linear_required {
-        linear.push(copy_row(in row));
-    }
+    // Each call sees the function preconditions and its enclosing guards.
+    // The call has no mutable arguments, so later statements keep those facts.
+    let edge_mark = recursion.path.differences.len();
+    let linear_mark = recursion.path.affine.len();
     let mut guards = ChunkSeq::new[Edge]();
     let mut products = ChunkSeq::new[Product]();
     loop {
@@ -1574,13 +1614,14 @@ fn guarded_call(
             inout p,
             in src,
             inout guards,
-            inout local,
+            inout recursion.path.differences,
             inout products,
-            inout linear
+            inout recursion.path.affine
         )
             || guards.len() != 0
             || products.len() != 0
-            || wrapping_add(local.len(), linear.len()) > MAX_CONSTRAINTS
+            || wrapping_add(recursion.path.differences.len(), recursion.path.affine.len())
+                > MAX_CONSTRAINTS
         {
             return invalid;
         }
@@ -1588,12 +1629,63 @@ fn guarded_call(
             break;
         }
     }
-    if !take(inout p, k_l_brace())
+    if !take(inout p, k_l_brace()) || kind(in p) == k_r_brace() {
+        return invalid;
+    }
+    while kind(in p) != k_r_brace() {
+        let result = if take_word(inout p, in src, in IF) {
+            guarded_calls(
+                inout p,
+                in src,
+                in measure,
+                in required,
+                in linear_required,
+                inout recursion,
+                wrapping_add(depth, 1),
+                budget,
+                inout receipts
+            )
+        } else {
+            recursive_call(
+                inout p,
+                in src,
+                in measure,
+                in required,
+                in linear_required,
+                inout recursion,
+                budget,
+                inout receipts
+            )
+        };
+        if result.status != VERIFIED {
+            return result;
+        }
+    }
+    advance(inout p);
+    let delimiter = take_word(inout p, in src, in ";");
+    recursion.path.differences.truncate(edge_mark);
+    recursion.path.affine.truncate(linear_mark);
+    unlocated(VERIFIED)
+}
+
+fn recursive_call(
+    inout p: Parser,
+    in src: Slice[u8],
+    in measure: Measure,
+    in required: ChunkSeq[Edge],
+    in linear_required: ChunkSeq[Row],
+    inout recursion: Recursion,
+    budget: u64,
+    inout receipts: Receipts
+) -> Report {
+    let invalid = unlocated(INVALID);
+    if recursion.calls >= MAX_RECURSIVE_CALLS
         || kind(in p) != k_lower()
-        || token_sym(in p.tokens, p.pos) != symbol
+        || token_sym(in p.tokens, p.pos) != recursion.symbol
     {
         return invalid;
     }
+    recursion.calls = wrapping_add(recursion.calls, 1);
     let start = w32(in p.tokens.start, p.pos);
     advance(inout p);
     let arguments = match call_arguments(inout p, in src, p.params.len()) {
@@ -1604,11 +1696,8 @@ fn guarded_call(
         return invalid;
     }
     let end = p.last_end;
-    if !take(inout p, k_r_brace()) {
-        return invalid;
-    }
-    let delimiter = take_word(inout p, in src, in ";");
     let call = src[start..end];
+    let products = ChunkSeq::new[Product]();
     let origin = p.integer_origin;
     let mut next = match substitute_affine(
         in arguments,
@@ -1622,8 +1711,8 @@ fn guarded_call(
     let lower = affine_obligation(
         in p,
         in products,
-        inout local,
-        in linear,
+        inout recursion.path.differences,
+        in recursion.path.affine,
         in next,
         true,
         false,
@@ -1640,8 +1729,8 @@ fn guarded_call(
     let decreasing = affine_obligation(
         in p,
         in products,
-        inout local,
-        in linear,
+        inout recursion.path.differences,
+        in recursion.path.affine,
         in next,
         false,
         true,
@@ -1665,8 +1754,8 @@ fn guarded_call(
         let status = affine_obligation(
             in p,
             in products,
-            inout local,
-            in linear,
+            inout recursion.path.differences,
+            in recursion.path.affine,
             in req,
             false,
             false,
@@ -1691,8 +1780,8 @@ fn guarded_call(
         let status = affine_obligation(
             in p,
             in products,
-            inout local,
-            in linear,
+            inout recursion.path.differences,
+            in recursion.path.affine,
             in req,
             false,
             false,
@@ -1965,6 +2054,7 @@ fn check_body(
                 if guards.len() != 0 {
                     element_bounds(in p.observed_reads, p.integer_origin, inout required);
                     for guard in guards {
+                        @vesper/coma::receipt_stream::uncovered(inout receipts);
                         let status = obligation(
                             in p,
                             in products,
@@ -2096,8 +2186,8 @@ fn check_body(
     if outcome.status != VERIFIED {
         return (name, outcome);
     }
-    let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
-    if spells(in p, in src, in IF) {
+    if take_word(inout p, in src, in IF) {
+        let symbol = p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0);
         if !decreases.present || products.len() != 0 || p.integer_option_count != 0 {
             return (name, invalid);
         }
@@ -2115,33 +2205,44 @@ fn check_body(
                 Option::None => return (name, invalid),
             }
         }
-    }
-    let mut calls = 0u64;
-    while take_word(inout p, in src, in IF) {
-        if calls >= MAX_RECURSIVE_CALLS {
-            return (name, invalid);
+        let mut path = self::linear_integer::empty();
+        for edge in required {
+            path.differences.push(copy_edge(in edge));
         }
-        let result = guarded_call(
-            inout p,
-            in src,
-            symbol,
-            in decreases,
-            in required,
-            in linear_required,
-            budget,
-            inout receipts
-        );
-        if result.status != VERIFIED {
-            return (name, result);
+        for row in linear_required {
+            path.affine.push(copy_row(in row));
         }
-        calls = wrapping_add(calls, 1);
+        let mut recursion = Recursion { symbol: symbol, calls: 0, path: path };
+        loop {
+            let result = guarded_calls(
+                inout p,
+                in src,
+                in decreases,
+                in required,
+                in linear_required,
+                inout recursion,
+                0,
+                budget,
+                inout receipts
+            );
+            if result.status != VERIFIED {
+                return (name, result);
+            }
+            if !take_word(inout p, in src, in IF) {
+                break;
+            }
+        }
     }
     if (scoped == 0 && goals.len() == 0) || !take(inout p, k_r_brace()) {
         return (name, invalid);
     }
     let contract = src[signature_start..p.last_end];
     element_bounds(in p.observed_reads, p.integer_origin, inout required);
-    if linear_required.len() != 0 {
+    let mut scalar = products.len() == 0 && p.observed_reads.len() == 0;
+    for sequence in p.sequence_params {
+        scalar = scalar && !sequence;
+    }
+    if linear_required.len() != 0 || (receipts.coverage_required && scalar) {
         let status = contradiction(
             p.integer_origin,
             in required,
@@ -2158,6 +2259,7 @@ fn check_body(
             return (name, unlocated(UNKNOWN));
         }
     } else {
+        @vesper/coma::receipt_stream::uncovered(inout receipts);
         match decide(
             p.integer_origin,
             in products,
@@ -2173,6 +2275,7 @@ fn check_body(
         }
     }
     for g in goals {
+        let before = receipts.audit_proofs;
         let original = required.len();
         for i in g.condition_start..g.condition_end {
             match conditions.try_get(i) {
@@ -2242,6 +2345,7 @@ fn check_body(
         if status != VERIFIED {
             return (name, Report { status: status, start: g.start, end: g.end });
         }
+        @vesper/coma::receipt_stream::require_proofs_since(inout receipts, before, 1);
     }
     if decreases.present {
         let status = affine_obligation(

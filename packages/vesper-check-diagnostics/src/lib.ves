@@ -34,19 +34,28 @@
 
 use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-collect::{collected_of, word32};
+use @vesper/check-collect::{collected_of, name_text, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
-use @vesper/check-core-typing::exprs::{Arg, Ck, Ex, check_exprs, ck_new, fn_index};
+use @vesper/check-core-typing::exprs::{
+    Arg, Ck, Ex, check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE,
+    FROZEN_OWNED_CALLEE
+};
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
-use @vesper/check-world::{typing_input_words_of};
+use @vesper/check-pact::{declaration_diagnostics};
+use @vesper/check-world::{
+    pact_declaration_input_words_of, typing_input_words_of, STANDALONE_PACT_IDENTITY
+};
 use @vesper-std/arena::{idx_from_raw};
+use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::declarations::{maybe_declaration_error};
 use self::effects::{effectful_fn_types, isa_profile_nodes, maybe_invalid_rows};
-use self::linear::{op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic};
+use self::linear::{
+    FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
+};
 use self::ownership::{maybe_ownership_error};
 use self::scopes::{unscoped_generic};
 
@@ -76,6 +85,7 @@ const LOWER_Z: u8 = 122;
 
 // The status word of `typing_input_words`: 1 when it built the stream.
 const STREAM_BUILT: u64 = 1;
+const STREAM_PAYLOAD_WORD: u64 = 1;
 
 // Row tags of core typing's text (`D code start end message`, `L start
 // end label`, `N help`, `S start end`).
@@ -97,6 +107,13 @@ const USE_OUTSIDE_PACKAGE: Str = "E0110";
 const USE_MESSAGE: Str = "`use` imports need a package; check the package directory instead of one file";
 const USE_HELP: Str = "a package is a directory with a Loom.toml and src/**/*.ves";
 
+const ABORT_CODE: Str = "E0402";
+const FAIL_UNWIND_MESSAGE: Str = "potentially abortable effect 'Fail' may discard live linear value '";
+const NAME_QUOTE: Str = "'";
+const LIVE_BINDING: Str = "live linear binding introduced here";
+const ABORT_HELP: Str = "An abortable checkpoint may discard a continuation that still owns this linear binding.";
+const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
+
 // Expression kinds of core typing (`E_*` in exprs.ves).
 const E_NAME: u8 = 5;
 const E_CALL: u8 = 9;
@@ -117,6 +134,9 @@ const COLON: u8 = 58;
 
 // @vesper/ast statement kind of a `let`.
 const STMT_LET: u8 = 1;
+
+const UNKNOWN_TRAIT_CODE: Str = "E0601";
+const UNKNOWN_BOUND_PARAMETER_CODE: Str = "E0607";
 
 // Why an input is declined: the first that applies.
 const REASON_FRONTEND: Str = "frontend";
@@ -824,6 +844,12 @@ fn place_root(in ck: Ck, e: u32) -> u32 {
     NONE32
 }
 
+// A typed place may resolve to a mutable binding which happens to share a
+// name with an unrelated frozen binding. Unknown places retain the guard.
+fn possibly_frozen(in ck: Ck, in frozen: ChunkSeq[u32], e: u32) -> bool {
+    frozen_fact(in ck, e) != FROZEN_MUTABLE_PLACE && contains32(in frozen, place_root(in ck, e))
+}
+
 fn arg_at(in ck: Ck, i: u64) -> Arg {
     match ck.args.try_get(i) {
         Option::Some(arg) => arg,
@@ -882,6 +908,9 @@ fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
+    if frozen_fact(in ck, ex.x) == FROZEN_OWNED_CALLEE {
+        return false;
+    }
     let callee = ck.ex(ex.x);
     let method = callee.kind == E_FIELD;
     let mut f = if callee.kind == E_NAME {
@@ -909,14 +938,14 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
             }
         }
     }
-    if method && contains32(in frozen, place_root(in ck, callee.x)) {
+    if method && possibly_frozen(in ck, in frozen, callee.x) {
         if method_param_inout(inout ck, callee.y, 0) {
             return true;
         }
     }
     for i in 0..widen_u64(ex.n) {
         let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
-        if !contains32(in frozen, place_root(in ck, arg.expr)) {
+        if !possibly_frozen(in ck, in frozen, arg.expr) {
             continue;
         }
         if arg.pass == PASS_INOUT {
@@ -949,7 +978,7 @@ fn borrows_frozen(inout ck: Ck, in frozen: ChunkSeq[u32]) -> bool {
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
         if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
-            if contains32(in frozen, place_root(in ck, ex.x)) {
+            if possibly_frozen(in ck, in frozen, ex.x) {
                 return true;
             }
         } else if ex.kind == E_CALL && call_borrows_frozen(inout ck, ex, in frozen) {
@@ -1002,10 +1031,9 @@ fn use_node(in a: Ast, i: u32) -> UseNode {
 
 // ----- the entries -----------------------------------------------------------
 
-// The words of a stream after its status word, as bytes.
-fn stream_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+fn stream_bytes(in words: ChunkSeq[u64], first: u64) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::with_capacity[u8](wrapping_mul(words.len(), WORD_BYTES));
-    for i in 1..words.len() {
+    for i in first..words.len() {
         let mut word = u64_at(in words, i);
         for k in 0..WORD_BYTES {
             r#out.push(wrapping_u8(word & BYTE_MASK));
@@ -1021,21 +1049,127 @@ fn reason_text(in reason: Str) -> ChunkSeq[u8] {
     r#out
 }
 
+fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in FAIL_UNWIND_MESSAGE.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    message.extend(in NAME_QUOTE.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in ABORT_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (a, b) = add_text(inout d, in LIVE_BINDING.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
+    row.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in ABORT_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // `check::check(source).diagnostics` into `d`, or the reason the chain
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     let a = lower_source(in source).ast;
-    checked_of(in source, in a, inout d)
+    checked_of(in source, in a, true, inout d)
+}
+
+// Pact reports declaration failures before resolving calls and checking any
+// function bodies. A clean declaration pass cannot certify the rest of Check.
+fn rejected_pact_declarations(in source: Str, in a: Ast, inout d: Diags) -> bool {
+    if !has_local_pact_declarations(in source, in a) {
+        return false;
+    }
+    let words = match pact_declaration_input_words_of(in a, in STANDALONE_PACT_IDENTITY) {
+        Option::Some(words) => words,
+        Option::None => return false,
+    };
+    let bytes = stream_bytes(in words, 0);
+    let diagnostics = declaration_diagnostics(in bytes.as_slice());
+    let text = diagnostics.as_slice();
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let line_end = find_byte(in text, at, NEWLINE);
+        // `CODE START END MESSAGE`, from @vesper/check-pact.
+        let code_end = find_byte(in text, at, SPACE);
+        let (start, past_start) = number_at(in text, wrapping_add(code_end, 1));
+        let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+        let message_at = wrapping_add(past_end, 1);
+        let row = new_diag(
+            inout d,
+            in text[at..code_end],
+            in text[message_at..line_end],
+            start,
+            end
+        );
+        d.rows.push(row);
+        at = wrapping_add(line_end, 1);
+    }
+    text.len() != 0
+}
+
+fn report_function_bound(in a: Ast, failure: FunctionBoundFailure, inout d: Diags) {
+    let mut message = ChunkSeq::new[u8]();
+    let (code, start, end) = match failure {
+        FunctionBoundFailure::UnknownTrait(t) => {
+            let name = name_text(in a, t.name);
+            message.extend(in "unknown trait '".as_bytes());
+            message.extend(in name.as_bytes());
+            message.extend(in "'".as_bytes());
+            (UNKNOWN_TRAIT_CODE, t.start, t.end)
+        },
+        FunctionBoundFailure::UnknownParameter(bound, t) => {
+            let param = name_text(in a, bound.param);
+            let trait_name = name_text(in a, t.name);
+            let owner = name_text(in a, bound.owner);
+            message.extend(in "'".as_bytes());
+            message.extend(in param.as_bytes());
+            message.extend(in "' in the bound '".as_bytes());
+            message.extend(in param.as_bytes());
+            message.extend(in ": ".as_bytes());
+            message.extend(in trait_name.as_bytes());
+            message.extend(in "' is not a type parameter of '".as_bytes());
+            message.extend(in owner.as_bytes());
+            message.extend(
+                in "'; where-clauses on functions constrain their own type parameters".as_bytes()
+            );
+            (UNKNOWN_BOUND_PARAMETER_CODE, bound.start, bound.end)
+        },
+    };
+    let row = new_diag(
+        inout d,
+        in code.as_bytes(),
+        in message.as_slice(),
+        widen_u64(start),
+        widen_u64(end)
+    );
+    d.rows.push(row);
 }
 
 // `checked` over the module `a` the caller lowered, `source` being the
 // text its spans index (a package graph's joined sources).
-fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
+fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
     let words = typing_input_words_of(in source, in a);
     if u64_at(in words, 0) != STREAM_BUILT {
+        if standalone && rejected_pact_declarations(in source, in a, inout d) {
+            return ChunkSeq::new[u8]();
+        }
+        match function_bound_failures(in source, in a) {
+            Option::Some(failures) => {
+                for failure in failures.as_slice() {
+                    report_function_bound(in a, failure, inout d);
+                }
+                return ChunkSeq::new[u8]();
+            }
+            Option::None => (),
+        }
         return reason_text(in REASON_FRONTEND);
     }
-    let bytes = stream_bytes(in words);
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes.as_slice());
     let input_types = ctx.types.nodes.len();
@@ -1064,7 +1198,8 @@ fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         return reason_text(in REASON_EFFECTS);
     }
     let user = source_params(in ck, in a);
-    let ownership = maybe_ownership_error(inout ck, in user);
+    let mut unwinds = ChunkSeq::new[FailUnwind]();
+    let ownership = maybe_ownership_error(inout ck, in user, inout unwinds);
     if ownership.len() != 0 {
         return reason_text(in ownership);
     }
@@ -1085,7 +1220,13 @@ fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         if a.m_uses.len() != 0 {
             return reason_text(in REASON_USE);
         }
-        return reason_text(in REASON_CLEAN);
+        if unwinds.len() == 0 {
+            return reason_text(in REASON_CLEAN);
+        }
+    } else if unwinds.len() != 0 {
+        // The ownership walk runs separately from core typing. Mixed diagnostics
+        // need their original evaluation order before the driver can print them.
+        return reason_text(in REASON_UNWIND_ORDER);
     }
     let unported = world_check_reason(in source, in a);
     if unported.len() != 0 {
@@ -1093,6 +1234,12 @@ fn checked_of(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
     }
     if d.unported {
         return reason_text(in REASON_MESSAGE);
+    }
+    for i in 0..unwinds.len() {
+        match unwinds.try_get(i) {
+            Option::Some(unwind) => report_unwind(inout d, in ck, unwind),
+            Option::None => {},
+        }
     }
     let kept = deduplicated(in d);
     d.rows = kept;
@@ -1201,14 +1348,18 @@ fn put_len_bytes(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) 
 // the Rust-free front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
     let a = lower_source(in source).ast;
-    checked_fields_of(in source, in a)
+    checked_fields_in(in source, in a, true)
 }
 
 // `checked_fields` over the module `a` the caller lowered (a package
 // graph's merged module), `source` being the text its spans index.
 pub fn checked_fields_of(in source: Str, in a: Ast) -> CheckedFields {
+    checked_fields_in(in source, in a, false)
+}
+
+fn checked_fields_in(in source: Str, in a: Ast, standalone: bool) -> CheckedFields {
     let mut d = diags_new();
-    let reason = checked_of(in source, in a, inout d);
+    let reason = checked_of(in source, in a, standalone, inout d);
     if reason.len() != 0 {
         return CheckedFields::Declined(reason);
     }

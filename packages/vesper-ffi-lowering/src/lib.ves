@@ -337,6 +337,7 @@ pub struct S {
     libs: ChunkSeq[Lib],
     enums: ChunkSeq[EnumRow],
     variant_names: ChunkSeq[u32],
+    variant_values: ChunkSeq[u64],
     funs: ChunkSeq[Fun],
     params: ChunkSeq[Par],
     wire_structs: ChunkSeq[Ws],
@@ -411,6 +412,7 @@ pub fn s_new() -> S {
         libs: ChunkSeq::new[Lib](),
         enums: ChunkSeq::new[EnumRow](),
         variant_names: ChunkSeq::new[u32](),
+        variant_values: ChunkSeq::new[u64](),
         funs: ChunkSeq::new[Fun](),
         params: ChunkSeq::new[Par](),
         wire_structs: ChunkSeq::new[Ws](),
@@ -1244,7 +1246,7 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
         for j in 0..variant_count {
             let variant_name = field_sym(inout reader, in bytes, inout state);
             state.variant_names.push(variant_name);
-            let value = reader.field(in bytes);
+            state.variant_values.push(reader.count(in bytes));
         }
         state.enums.push(EnumRow {
             name: enum_name,
@@ -2972,6 +2974,14 @@ pub const BODY_PARAM_SCALAR_POINTER: u64 = 6;
 // A list of C strings (`ParameterType::CStrList`): a `malloc` copy of a byte
 // slice, whose NUL-ended strings a NULL-terminated pointer array points at.
 pub const BODY_PARAM_CSTR_LIST: u64 = 7;
+// A checked, NUL-terminated copy of a UTF-16 slice.
+pub const BODY_PARAM_CWSTR: u64 = 8;
+// A non-null inout pointer to contiguous unsigned 32-bit fields. Its word
+// is the C record size in bytes.
+pub const BODY_PARAM_PACKED_U32: u64 = 9;
+// The scalar carrier and a row of ordinal-to-discriminant values after the
+// fixed call facts.
+pub const BODY_PARAM_ENUM: u64 = 10;
 pub const BODY_RESULT_UNIT: u64 = 0;
 pub const BODY_RESULT_SCALAR: u64 = 1;
 // A nullable handle: an `Option` of its struct.
@@ -3008,6 +3018,9 @@ const BITS_32: u64 = 32;
 const BITS_64: u64 = 64;
 // A 64-bit word's bytes.
 const WORD_BYTES: u64 = 8;
+const U32_BYTES: u64 = BITS_32 / BITS_8;
+// Each C DWORD occupies a source word. Both offsets must fit Cranelift's i32.
+const MAX_PACKED_U32_BYTES: u64 = 1073741823;
 
 // `os_error_symbol` of target `target` (a triple, or an OS name) as a
 // body word: BODY_ERRNO_UNSUPPORTED for a target without one.
@@ -3192,6 +3205,34 @@ fn identical_struct(in state: S, lib: u64, name: u32) -> u64 {
     0
 }
 
+fn packed_u32_struct_size(in state: S, lib: u64, name: u32) -> u64 {
+    let row = lib_ws(in state, lib, name);
+    if row == NONE64 {
+        return 0;
+    }
+    let wire = state.ws(row);
+    if wire.size == 0
+        || wire.size > MAX_PACKED_U32_BYTES
+        || wire.align != U32_BYTES
+        || wire.size % U32_BYTES != 0
+        || wire.field_count != wire.size / U32_BYTES
+    {
+        return 0;
+    }
+    for j in 0..wire.field_count {
+        let field = state.wf(add(wire.field_start, j));
+        if field.kind != F_INT
+            || field.bits != BITS_32
+            || field.signed
+            || (field.endian != E_NATIVE && field.endian != E_LITTLE)
+            || field.offset != wrapping_mul(j, U32_BYTES)
+        {
+            return 0;
+        }
+    }
+    wire.size
+}
+
 // The library row of effect `eff_name` (`Ffi$Lib`), or NONE64.
 fn effect_lib(in state: S, eff_name: u32) -> u64 {
     let mut lib = NONE64;
@@ -3268,11 +3309,26 @@ pub fn body_call(
     // Apple targets pass variadic arguments on the stack, after zero
     // padding words; elsewhere a variadic call is a fixed one.
     let mut plain = lib_row.handler == H_DIRECT && !(apple && func.has_variadic) && !func.mapped;
+    let mut enums = ChunkSeq::new[u64]();
     for k in 0..func.param_count {
         let p = state.par(add(func.param_start, k));
         if p.tag == P_VALUE && p.value_ty.tag == VT_SCALAR {
             words.push(BODY_PARAM_SCALAR);
             words.push(body_scalar(p.value_ty.scalar));
+        } else if p.tag == P_VALUE && p.value_ty.tag == VT_ENUM {
+            if let Option::Some(row) = enum_of(in state, lib, p.value_ty.name) {
+                if row.variant_count == 0 {
+                    plain = false;
+                }
+                words.push(BODY_PARAM_ENUM);
+                words.push(body_scalar(row.scalar));
+                enums.push(row.variant_count);
+                for i in 0..row.variant_count {
+                    enums.push(u64_at(in state.variant_values, add(row.variant_start, i)));
+                }
+            } else {
+                plain = false;
+            }
         } else if p.tag == P_VALUE && p.value_ty.tag == VT_BOOL {
             words.push(BODY_PARAM_BOOL);
             words.push(0);
@@ -3285,6 +3341,9 @@ pub fn body_call(
         } else if p.tag == P_CSTR {
             words.push(BODY_PARAM_CSTR);
             words.push(0);
+        } else if p.tag == P_CWSTR {
+            words.push(BODY_PARAM_CWSTR);
+            words.push(0);
         } else if p.tag == P_CSTR_LIST {
             words.push(BODY_PARAM_CSTR_LIST);
             words.push(0);
@@ -3296,6 +3355,14 @@ pub fn body_call(
             // A struct already in its C layout is lent in place.
             words.push(BODY_PARAM_POINTER);
             words.push(identical_struct(in state, lib, p.type_name));
+        } else if p.tag == P_POINTER
+            && !p.nullable
+            && p.elem_is_struct
+            && p.access == A_INOUT
+            && packed_u32_struct_size(in state, lib, p.type_name) != 0
+        {
+            words.push(BODY_PARAM_PACKED_U32);
+            words.push(packed_u32_struct_size(in state, lib, p.type_name));
         } else if p.tag == P_POINTER && !p.nullable && !p.elem_is_struct {
             // A scalar lent through a word of scratch (#2909).
             words.push(BODY_PARAM_SCALAR_POINTER);
@@ -3329,11 +3396,12 @@ pub fn body_call(
     } else {
         words.push(os_error);
     }
+    words.extend(in enums.as_slice());
     // A symbol the runtime also imports is plain when the call's C
     // signature is the runtime's word signature (#2909): the walk then
     // calls the one declaration directly, whichever declares it first.
     if !func.indirect {
-        let symbol = state.text[state.start(link)..state.end(link)];
+        let symbol = state.text[state.start(link).. state.end(link)];
         let shared = body_runtime_params(in symbol);
         if shared != NONE64 {
             // A runtime symbol whose C signature is not the runtime's word
@@ -3343,7 +3411,13 @@ pub fn body_call(
             if plain && !body_runtime_words(in symbol, in words) {
                 let _ = words.try_set(0, BODY_CALL_SHARED);
                 words.push(shared);
-                words.push(if body_runtime_returns(in symbol) { 1 } else { 0 });
+                words.push(
+                    if body_runtime_returns(in symbol) {
+                        1
+                    } else {
+                        0
+                    }
+                );
             }
         } else if !body_symbol_plain(in symbol) {
             plain = false;
@@ -3374,7 +3448,7 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
         let form = words.try_get(k).unwrap_or(NONE64);
         let word = words.try_get(add(k, 1)).unwrap_or(0);
         k = add(k, 2);
-        if form == BODY_PARAM_SCALAR {
+        if form == BODY_PARAM_SCALAR || form == BODY_PARAM_ENUM {
             key.push(body_carrier(word));
         } else if form == BODY_PARAM_BOOL {
             key.push(BITS_8);
@@ -3384,8 +3458,10 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
         } else if form == BODY_PARAM_HANDLE
             || form == BODY_PARAM_CSTR
             || form == BODY_PARAM_CSTR_LIST
+            || form == BODY_PARAM_CWSTR
             || form == BODY_PARAM_POINTER
             || form == BODY_PARAM_SCALAR_POINTER
+            || form == BODY_PARAM_PACKED_U32
         {
             key.push(BITS_64);
         } else {
@@ -3422,14 +3498,21 @@ fn body_carrier(word: u64) -> u64 {
 
 // The scalar carrier of an enum of library `lib`.
 fn enum_scalar(in state: S, lib: u64, name: u32) -> u8 {
+    match enum_of(in state, lib, name) {
+        Option::Some(row) => row.scalar,
+        Option::None => SC_U32,
+    }
+}
+
+fn enum_of(in state: S, lib: u64, name: u32) -> Option[EnumRow] {
     let lib_row = state.lib(lib);
     for i in 0..lib_row.enum_count {
         let row = state.enum_row(add(lib_row.enum_start, i));
         if row.name == name {
-            return row.scalar;
+            return Option::Some(row);
         }
     }
-    SC_U32
+    Option::None
 }
 
 // `carrier`: an ABI type, written; false for `Unit`.

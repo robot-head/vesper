@@ -527,6 +527,35 @@ fn main() -> u64 {
 }
 
 #[test]
+fn generator_poll_dispatch_preserves_labelled_slots_and_infers_open_rows() {
+    let source = r#"
+linear effect Read { fn read() -> i64; }
+gen fn readings[r: eff]() -> i64 eff [left: Read, right: Read | r] {
+    yield left.read();
+    yield right.read();
+}
+fn main() -> i64 {
+    let mut cursor = readings[eff []]();
+    handle left: Read in {
+        handle right: Read in {
+            let a = EffStream::next(inout cursor).unwrap_or(0);
+            let b = (inout cursor).next().unwrap_or(0);
+            wrapping_add(wrapping_mul(a, 2), b)
+        } with { return value => value, read(k) => k(30), }
+    } with { return value => value, read(k) => k(6), }
+}
+"#;
+    assert_eq!(differential("generator_labelled_open_row", source), 42);
+    let unhandled = source.replace("readings[eff []]", "readings[eff [Fail[bool]]]");
+    assert!(
+        checked(&unhandled)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E0401")
+    );
+}
+
+#[test]
 fn generator_pacts_resolve_float_and_narrow_integer_items() {
     let source = r#"
 gen fn floats(start: f32) -> f32 {
@@ -962,6 +991,48 @@ gen fn items() -> u64 {
         "{:#?}",
         checked.diagnostics
     );
+}
+
+#[test]
+fn generator_resumes_iteration_over_nested_sequence_fields() {
+    let source = r#"
+affine struct Bucket[T: mod copy] { items: ChunkSeq[T] }
+affine struct Store { bucket: Bucket[u64], seen: u64 }
+copy struct Row { samples: [u64; 2] }
+gen fn fixed() -> u64 {
+    let row: Row = Row { samples: [19, 23] };
+    for sample in row.samples { yield sample; }
+}
+gen fn values() -> u64 {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(19);
+    items.push(21);
+    let mut store: Store = Store { bucket: Bucket { items }, seen: 0 };
+    for value in store.bucket.items {
+        yield value;
+        store.seen = wrapping_add(store.seen, 1);
+    }
+    yield store.seen;
+}
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for value in values() { total = wrapping_add(total, value); }
+    if total != 42 { return 0; }
+    let mut sum: u64 = 0;
+    for value in fixed() { sum = wrapping_add(sum, value); }
+    sum
+}
+"#;
+    assert_eq!(differential("generator_nested_sequence_field", source), 42);
+    for mutation in ["store.bucket.items.push(1);", "let moved = store;"] {
+        let invalid = source.replace("yield value;", &format!("yield value; {mutation}"));
+        let parsed = parser::parse(&invalid);
+        assert!(
+            parsed.diagnostics.iter().any(|d| d.code == "E0301"),
+            "{mutation}: {:#?}",
+            parsed.diagnostics
+        );
+    }
 }
 
 #[test]
@@ -1438,6 +1509,27 @@ fn main() -> i64 {
 }
 "#;
     assert_eq!(differential("linear_generator_delegation", source), 42);
+}
+
+#[test]
+fn generic_generator_exhausts_specialized_child() {
+    let source = r#"
+linear gen fn once[T: mod copy](sink item: T) -> T { yield item; }
+linear gen fn twice[U: mod copy](sink value: U) -> U {
+    let child = once(value);
+    yield from child;
+    yield from once[U](value);
+}
+gen fn same[T: mod copy](sink first: T, sink second: T) -> T { yield first; yield second; }
+gen fn inferred(x: u32) -> u32 { yield from same(0, x); }
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    for item in twice[u64](20) { total = total +% item; }
+    for item in inferred(2) { total = total +% widen_u64(item); }
+    total
+}
+"#;
+    assert_eq!(differential("generic_generator_delegation", source), 42);
 }
 
 #[test]

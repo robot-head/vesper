@@ -211,16 +211,166 @@ test {
 
     fn test_handler_state_crosses_checked_effect_forwarder_calls() -> bool {
         file_report(
-            in "linear effect Feed {fn read()->u64;} fn read_feed()->u64 eff [Feed] {Feed::read()} fn pass_read()->u64 eff [Feed] {read_feed()} fn step()->u64 eff [Feed] {pass_read()} fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {let mut i=n;handle Feed state s=i in {while i>0 invariant i==i decreases i {i=step();};i} with {return (value,end)=>end,read(previous,resume)=>resume(previous-1,previous-1),}}",
+            in "fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {let mut i=n;handle Feed state s=i in {while i>0 invariant i==i decreases i {i=step();};i} with {return (value,end)=>end,read(previous,resume)=>resume(previous-1,previous-1),}} pub fn step()->u64 eff [Feed] {pass_read()} fn pass_read()->u64 eff [Feed] {read_feed()} fn read_feed()->u64 eff [Feed] {Feed::read()} linear effect Feed {fn read()->u64;}",
             4096
         )
             .status
             == VERIFIED
     }
 
-    fn test_handler_does_not_discard_computation_in_effectful_callee() -> bool {
+    fn test_handler_does_not_discard_second_operation_in_effectful_callee() -> bool {
         file_report(
-            in "linear effect Feed {fn read()->u64;} fn read_feed()->u64 eff [Feed] {Feed::read()} fn step()->u64 eff [Feed] {read_feed()+%1} fn down(n:u64)->u64 eff [Fail[ArithOverflow]] ensures result==0 {let mut i=n;handle Feed state s=i in {while i>0 invariant i==i decreases i {i=step();};i} with {return (value,end)=>end,read(previous,resume)=>resume(previous-1,previous-1),}}",
+            in "linear effect Feed {fn read()->u64;} fn read_feed()->u64 eff [Feed] {Feed::read()} fn step()->u64 eff [Feed] {read_feed()+%read_feed()} fn run()->u64 ensures result==2 {handle Feed state s=0u64 in {step()} with {return (value,end)=>end,read(previous,resume)=>resume(previous,previous+%1),}}",
+            4096
+        )
+            .status
+            == VERIFIED
+    }
+
+    fn test_handler_state_follows_the_effectful_callee_branch() -> bool {
+        file_report(
+            in "linear effect Feed {fn read()->u64;} fn step(n:u64)->u64 eff [Feed] {if n==0 {Feed::read()} else {let first=Feed::read();first+%Feed::read()}} fn run()->u64 ensures result==3 {let one=handle Feed state s=0u64 in {step(0u64)} with {return (value,end)=>end,read(previous,resume)=>resume(previous,previous+%1),};let two=handle Feed state s=0u64 in {step(1u64)} with {return (value,end)=>end,read(previous,resume)=>resume(previous,previous+%1),};one+%two}",
+            4096
+        )
+            .status
+            == VERIFIED
+    }
+
+    fn test_effect_forwarding_cycle_in_a_branch_is_rejected() -> bool {
+        file_report(
+            in "linear effect Feed {fn read()->u64;} fn step(n:u64)->u64 eff [Feed] {if n==0 {Feed::read()} else {step(n)}} fn run(n:u64)->u64 ensures result==n {handle Feed state s=n in {step(n)} with {return (value,end)=>end,read(previous,resume)=>resume(previous,previous),}}",
+            4096
+        )
+            .status
+            == INVALID
+    }
+
+    fn test_handler_helper_preserves_per_operation_state() -> bool {
+        file_report(
+            in "linear effect Feed {fn read()->u64;fn bump(value:u64)->u64;} fn step()->u64 eff [Feed] {let first=Feed::read();Feed::bump(first)} fn run()->u64 ensures result==11 {handle Feed state s=1u64 in {step()} with {return (value,end)=>value+%end,read(previous,resume)=>resume(previous+%2,previous+%1),bump(payload,previous,resume)=>resume(payload+%previous,previous+%4),}}",
+            4096
+        )
+            .status
+            == VERIFIED
+    }
+
+    fn test_effect_helpers_check_each_operations_arity() -> bool {
+        file_report(
+            in "fn identity(x:bool)->bool ensures result==x {x} linear effect Feed {fn read()->u64;fn bump(value:u64)->u64;} fn step()->u64 eff [Feed] {Feed::bump()}",
+            4096
+        )
+            .status
+            == INVALID
+    }
+
+    fn test_effect_projection_rejects_duplicate_operation_names() -> bool {
+        file_report(
+            in "fn identity(x:bool)->bool ensures result==x {x} linear effect Feed {fn read()->u64;fn read(value:u64)->u64;}",
+            4096
+        )
+            .status
+            == INVALID
+    }
+
+    fn test_handler_helpers_preserve_scalar_argument_order() -> bool {
+        file_report(
+            in "linear effect Feed {fn read(left:u64,right:u64)->u64;} fn read_pair(in x:u64,in y:u64)->u64 eff [Feed] {Feed::read(x,y)} fn step(a:u64,b:u64)->u64 eff [Feed] {read_pair(Feed::read(a,b),a+%b,)} fn run()->u64 ensures result==36 {handle Feed state s=1u64 in {step(4u64,2u64)} with {return (value,end)=>value+%end,read(left,right,previous,resume)=>resume(left+%left+%right+%previous,right),}}",
+            4096
+        )
+            .status
+            == VERIFIED
+    }
+
+    fn test_forwarder_arity_counts_nested_arguments_separately() -> bool {
+        file_report(
+            in "fn identity(x:bool)->bool ensures result==x {x} linear effect Feed {fn read(left:u64,right:u64)->u64;} fn read_pair(x:u64,y:u64)->u64 eff [Feed] {Feed::read(x,y)} fn step(a:u64,b:u64)->u64 eff [Feed] {read_pair(Feed::read(a,b))}",
+            4096
+        )
+            .status
+            == INVALID
+    }
+
+    fn test_handler_helpers_accept_four_scalar_arguments() -> bool {
+        file_report(
+            in "linear effect Feed {fn read(a:u64,b:u64,c:u64,d:u64)->u64;} fn step(a:u64,b:u64,c:u64,d:u64)->u64 eff [Feed] {Feed::read(a,b,c,d)} fn run()->u64 ensures result==16 {handle Feed state s=1u64 in {step(1u64,2u64,3u64,4u64)} with {return (value,end)=>value+%end,read(a,b,c,d,previous,resume)=>resume(a+%b+%c+%d+%previous,d+%previous),}}",
+            4096
+        )
+            .status
+            == VERIFIED
+    }
+
+    fn test_nested_handlers_supply_closed_helper_rows() -> bool {
+        file_report(
+            in "linear effect Fetch {fn read()->u64;} linear effect Bump {fn read(value:u64)->u64;} fn fetch()->u64 eff [Fetch] {Fetch::read()} fn paired()->u64 eff [Bump,Fetch] {Bump::read(fetch())} fn run()->u64 ensures result==31 {handle Fetch state f=1u64 in {handle Bump state b=10u64 in {paired()} with {return (value,end)=>value+%end,read(payload,previous,resume)=>resume(payload+%previous,previous+%2),}} with {return (value,end)=>value+%end,read(previous,resume)=>resume(previous+%3,previous+%4),}}",
+            4096
+        )
+            .status
+            == VERIFIED
+    }
+
+    fn test_forwarder_rejects_a_callee_effect_outside_its_row() -> bool {
+        file_report(
+            in "fn identity(x:bool)->bool ensures result==x {x} linear effect Fetch {fn read()->u64;} linear effect Bump {fn read(value:u64)->u64;} fn paired()->u64 eff [Bump,Fetch] {Bump::read(Fetch::read())} fn missing()->u64 eff [Fetch] {paired()}",
+            4096
+        )
+            .status
+            == INVALID
+    }
+
+    fn test_handler_helper_reaches_its_rank_zero_effect() -> bool {
+        file_report(
+            in "linear effect Feed {fn read(value:u64)->u64;} fn countdown(rank:u64,payload:u64)->u64 eff [Feed] {if rank==0 {Feed::read(payload+%rank)} else {countdown(rank-%1,payload)}} fn run(n:u64)->u64 ensures result==8 {handle Feed state s=1u64 in {countdown(n,4u64)} with {return (value,end)=>value+%end,read(payload,previous,resume)=>resume(payload+%previous,previous+%2),}}",
+            4096
+        )
+            .status
+            == VERIFIED
+    }
+
+    fn test_forwarder_rejects_a_self_call_at_rank_zero() -> bool {
+        file_report(
+            in "fn identity(x:bool)->bool ensures result==x {x} linear effect Feed {fn read()->u64;} fn step(rank:u64)->u64 eff [Feed] {if rank==0 {step(rank)} else {step(rank-%1)}}",
+            4096
+        )
+            .status
+            == INVALID
+    }
+
+    fn test_handler_state_keeps_effects_before_recursive_calls() -> bool {
+        file_report(
+            in "linear effect Feed {fn read()->u64;} fn step(rank:u64)->u64 eff [Feed] {if rank==0 {Feed::read()} else {Feed::read();step(rank-%1)}} fn run()->u64 ensures result==3 {handle Feed state s=0u64 in {step(2u64)} with {return (value,end)=>end,read(previous,resume)=>resume(previous,previous+%1),}}",
+            4096
+        )
+            .status
+            == VERIFIED
+    }
+
+    fn test_handler_state_keeps_effects_after_recursive_calls() -> bool {
+        file_report(
+            in "linear effect Feed {fn read(value:u64)->u64;} fn around(rank:u64,value:u64)->u64 eff [Feed] {if rank==0 {Feed::read(value)} else {let before=Feed::read(value+%rank);let child:u64=around(rank-%1,value);Feed::read(child+%before)}} fn run()->u64 ensures result==15 {handle Feed state s=0u64 in {around(1u64,4u64)} with {return (value,end)=>value+%end,read(payload,previous,resume)=>resume(payload+%previous,previous+%1),}}",
+            4096
+        )
+            .status
+            == VERIFIED
+    }
+
+    fn test_forwarder_rejects_shadowed_recursive_parameters() -> bool {
+        file_report(
+            in "fn identity(x:bool)->bool ensures result==x {x} linear effect Feed {fn read(value:u64)->u64;} fn step(rank:u64,value:u64)->u64 eff [Feed] {if rank==0 {Feed::read(value)} else {let rank=1u64;step(rank-%1,value)}}",
+            4096
+        )
+            .status
+            == INVALID
+            && file_report(
+                in "fn identity(x:bool)->bool ensures result==x {x} linear effect Feed {fn read(value:u64)->u64;} fn step(rank:u64,value:u64)->u64 eff [Feed] {if rank==0 {Feed::read(value)} else {let value=0u64;step(rank-%1,value)}}",
+                4096
+            )
+                .status
+                == INVALID
+    }
+
+    fn test_forwarder_rejects_changed_non_rank_parameters() -> bool {
+        file_report(
+            in "fn identity(x:bool)->bool ensures result==x {x} linear effect Feed {fn read(value:u64)->u64;} fn step(rank:u64,value:u64)->u64 eff [Feed] {if rank==0 {Feed::read(value)} else {step(rank-%1,value+%1)}}",
             4096
         )
             .status
@@ -243,6 +393,27 @@ test {
         )
             .status
             == INVALID
+    }
+
+    fn test_unused_forwarders_validate_declarations() -> bool {
+        file_report(
+            in "fn identity(x:bool)->bool ensures result==x {x} fn step()->u64 eff [Feed] {missing()} linear effect Feed {fn read()->u64;}",
+            4096
+        )
+            .status
+            == INVALID
+            && file_report(
+                in "fn identity(x:bool)->bool ensures result==x {x} fn step()->u64 eff [Feed] {Feed::read()} fn step()->u64 eff [Feed] {Feed::read()} linear effect Feed {fn read()->u64;}",
+                4096
+            )
+                .status
+                == INVALID
+            && file_report(
+                in "fn identity(x:bool)->bool ensures result==x {x} fn step()->u64 eff [Feed] {if true {Feed::read()} else {undefined_word}} linear effect Feed {fn read()->u64;}",
+                4096
+            )
+                .status
+                == INVALID
     }
 
     fn test_loop_guard_effects_are_included_in_induction() -> bool {
