@@ -374,11 +374,6 @@ fn stage2_executables_match_rust() {
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 /// The arguments both `vesper`s must answer byte for byte.
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
-/// What the Rust-free `vesper` says for a command it does not have yet.
-const NOT_YET: &str = "not yet in the Rust-free vesper";
-/// A compiler command the Rust-free `vesper` does not run yet (`fmt`,
-/// `graph`, `ebpf` and the tool hand-off run in Vesper since #2906).
-const NOT_YET_COMMAND: &str = "jit";
 
 #[test]
 fn stage2_builds_the_rust_free_vesper() {
@@ -437,7 +432,7 @@ fn stage2_builds_the_rust_free_vesper() {
         );
     }
     let hello = fixtures().join("hello");
-    for command in ["check", "run"] {
+    for command in ["check", "run", "jit"] {
         let ours = run(Command::new(&exe).arg(command).arg(&hello)).unwrap();
         let theirs = run(Command::new(&compiler).arg(command).arg(&hello)).unwrap();
         assert!(
@@ -499,9 +494,6 @@ fn stage2_builds_the_rust_free_vesper() {
             SOURCE_MODE
         );
     }
-    let later = run(Command::new(&exe).arg(NOT_YET_COMMAND)).unwrap();
-    assert_eq!(later.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&later.stderr).contains(NOT_YET));
 }
 
 /// The Rust-free `vesper` built for wasm32-wasip2 (`//:vesper-cli.wasm`,
