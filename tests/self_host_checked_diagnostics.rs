@@ -319,6 +319,47 @@ impl Tally {
 }
 
 #[test]
+fn missing_traits_on_function_bounds_match_rust() {
+    for source in [
+        include_str!("fixtures/bounded_generics/reject/unknown_trait.ves"),
+        "fn f[T: Missing + Other](x: T) -> u64 { false }",
+    ] {
+        let ds = rust(source).unwrap();
+        assert!(!ds.is_empty() && ds.iter().all(|d| d.code == "E0601"));
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)));
+    }
+    let mut injected_traits = vec!["Eq".to_owned(), "Ord".to_owned(), "Hash".to_owned()];
+    for prelude in [
+        include_str!("../packages/vesper-preludes/preludes/streaming.ves"),
+        include_str!("../packages/vesper-preludes/preludes/telemetrable.ves"),
+    ] {
+        let parsed = vesper::parser::parse(prelude);
+        assert!(parsed.diagnostics.is_empty());
+        injected_traits.extend(
+            parsed
+                .module
+                .items
+                .into_iter()
+                .filter_map(|item| match item {
+                    vesper::ast::Item::Trait(t) => Some(t.name),
+                    _ => None,
+                }),
+        );
+    }
+    for name in injected_traits {
+        let source = format!("fn f[T: {name}](x: T) -> u64 {{ 0 }}");
+        assert_eq!(vesper_fields(&source), Err("frontend".to_owned()), "{name}");
+    }
+    for source in [
+        "trait Present {} fn f[T: Present](x: T) -> u64 { 0 }",
+        "fn f[T](x: T) -> u64 where X: Missing { 0 }",
+        "use model Ghost; fn f[T: Missing](x: T) -> u64 { 0 }",
+    ] {
+        assert_eq!(vesper_fields(source), Err("frontend".to_owned()));
+    }
+}
+
+#[test]
 fn small_sources_match_rust() {
     let sources = [
         "fn f() -> u64 { true }",
