@@ -24,6 +24,8 @@ The independent checker is executable and its soundness proof is universal over 
 
 The coverage decision is part of trusted source lowering. For example, a native stack-ceiling calculation without a receipt leaves the enclosing run uncertified even if a neighboring Boolean goal has a valid proof. The standalone receipt audit continues to establish exactly the claims in the supplied manifest. Both entry points trust the construction of the source obligations and faithful execution of the Lean checker.
 
+An early return from nested arenas can produce checked evidence for its return value. A loop in the same function can still require native range reasoning. In the `early_arena_return.ves` acceptance fixture, the native verifier preserves `remaining <= n` after a guarded wrapping decrement. The ordinary command reports `uncertified` because the induction step has no independent receipt. The mutation that returns the wrong value is refuted.
+
 ## Installed checker
 
 Build the installed native layout with `bazel build //:vesper_shipped` or `aspect ci shipped-compiler -- DIRECTORY`. Keep the sibling runtime and checker with the executable when copying the installation. The packaged WASI CLI calls the certificate component with the manifest, receipt and allowed digest bytes. The native installation runs the same component with the sibling `vesper-receipt-runtime` and `vesper-receipt-checker.wasm` files. The native parent compares the bytes echoed after successful replay with the original in-memory request. A staging file that changes between write and replay cannot certify a different request.
