@@ -1,6 +1,11 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
 
-use @vesper/ast::{Ast, ast_clone_in_heap};
+use @vesper/ast::{Ast, ast_clone_in_heap, ast_new};
+use @vesper/ast::generators::{
+    GENERATOR_PUSH_MESSAGE, GeneratorOracle, GeneratorShell, drop_push_shells, generator_shells,
+    import_push_shells, inline_push_proxies, lower_deferred_generators
+};
+use self::generator_probe::{empty_oracle, modules_have_shells, module_oracle};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
@@ -37,9 +42,10 @@ use self::collect::{
     CollectedProgram, collect_program, collect_program_traits, record_native_prelude
 };
 use self::byte_views::{byte_views_valid};
+use self::wasm_streams::{lower_wasm_streams, stream_objects_supported};
 use self::traits::{
-    DynOut, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new, mark_for_instantiation,
-    mono_plan, mono_plan_new
+    DynOut, MonoFailure, MonoPlan, copy_dyn_out, copy_plan, dyn_out, dyn_out_new,
+    mark_for_instantiation, mono_plan, mono_plan_new
 };
 use self::facts::{record_failure_ops};
 use self::handler_rows::{infer_handler_rows};
@@ -61,7 +67,10 @@ use self::sugar_policy::{
     explicit_access_valid, has_failure, policy_inputs, resolve_rows
 };
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
-use self::linear::{LinearCode, check_linear, check_region_linear, write_linear_fault};
+use self::linear::{
+    LinearCode, check_generator_sequence_loans, check_linear, check_region_linear,
+    write_linear_fault
+};
 pub use self::memory_profile::{profile_heap};
 use self::region_flow::{builtin_region, check_region_rewinds};
 use self::region_signatures::{check_region_signatures};
@@ -538,11 +547,12 @@ fn move_front_to_perm(
     sink types0: Types,
     sink world0: World,
     sink sugar0: PolicyInputs,
+    sink objects: DynOut,
     front_perm: u64,
     m_front: u64
-) -> (IrAst, Names, Types, World, PolicyInputs, u64, bool) {
+) -> (IrAst, Names, Types, World, PolicyInputs, DynOut, u64, bool) {
     if m_front == 0 || front_perm >= m_front {
-        return (ir_ast0, names0, types0, world0, sugar0, 0, false);
+        return (ir_ast0, names0, types0, world0, sugar0, objects, 0, false);
     }
     let s_front = stage2_heap_swap(front_perm);
     let ir_c = ir_ast0.deep_clone_in_heap();
@@ -550,13 +560,14 @@ fn move_front_to_perm(
     let types_c = types0.deep_clone_in_heap();
     let world_c = world0.deep_clone_in_heap();
     let sugar_c = copy_inputs(in sugar0);
+    let objects_c = copy_dyn_out(in objects);
     let front_after = stage2_heap_mark();
     let _ = stage2_heap_swap(s_front);
     let used = wrapping_sub(front_after, front_perm);
     if front_after < m_front {
-        (ir_c, names_c, types_c, world_c, sugar_c, used, true)
+        (ir_c, names_c, types_c, world_c, sugar_c, objects_c, used, true)
     } else {
-        (ir_ast0, names0, types0, world0, sugar0, used, false)
+        (ir_ast0, names0, types0, world0, sugar0, objects, used, false)
     }
 }
 
@@ -1161,10 +1172,17 @@ fn lower_assembled_dir(
         },
     };
     profile_heap(profile, in "collect_and_elaborate_traits");
+    let mut mods = mods;
     let prepared = match declarations {
         Option::Some(p) =>
             plain_traits_front(sink p, in mods, inout foreign, in "", profile, inout err),
-        Option::None =>
+        Option::None => {
+            // A library with deferred generator shells is lowered type-aware
+            // first. A front with precomputed declarations was collected
+            // before the rewrite and keeps its shells as ordinary functions.
+            if !lower_deferred_shells(inout mods, Option::None, inout err) {
+                return (Option::None, err);
+            }
             front_with_traits(
                 in mods,
                 inout foreign,
@@ -1173,7 +1191,8 @@ fn lower_assembled_dir(
                 Option::None,
                 profile,
                 inout err
-            ),
+            )
+        },
     };
     let (ir_ast0, names_seed, types_seed, world0, dyn_out) = match prepared {
         Option::Some(front) => front,
@@ -1303,6 +1322,8 @@ fn lower_assembled_dir(
     let mut low = l_new(sink c, sink ir_ast);
     // The packaged native emitter uses the ordinary Fail call path.
     low.expand_effect_tries = true;
+    low.native_scalar_handlers = true;
+    low.native_effect_row_limit = top_fns;
     check_region_rewinds(inout low, inout err);
     if err.len() != 0 {
         return (Option::None, err);
@@ -1336,6 +1357,125 @@ fn rows_of_nested(inout low: L, top_fns: u64) {
             Option::None => {},
         }
     }
+}
+
+// Lowers the deferred generator shells of `mods` (`@vesper/ast::generators`).
+// The package is collected and type-checked once with its shells as ordinary
+// functions; the types of their expressions then drive the generator lowering,
+// which rewrites each shell's module in place. A package without shells skips
+// all of this. The probe's own diagnostics are not reported: the callers of a
+// shell see the wrong result type there, and the real pipeline checks the
+// rewritten modules.
+fn lower_deferred_shells(
+    inout mods: ChunkSeq[AssembledModule],
+    prelude: Option[u32],
+    inout err: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    if !modules_have_shells(in mods) {
+        return true;
+    }
+    let mut foreign = foreign_none();
+    let mut probe_err = ChunkSeq::new[u8]();
+    let mut oracles = ChunkSeq::new[GeneratorOracle]();
+    match front_with_traits(in mods, inout foreign, in "", false, prelude, false, inout probe_err) {
+        Option::Some((ir, names, types, world, _objects)) => {
+            let mut tc_err = ChunkSeq::new[u8]();
+            let (names, types, world, _rows, _pairs, _bad) = typecheck_ast(
+                in ir,
+                sink names,
+                sink types,
+                sink world,
+                sink empty_inputs(),
+                inout tc_err
+            );
+            let mut checked = Ctx {
+                names,
+                types,
+                world,
+                tmap: ChunkSeq::new[u32](),
+                nmap: ChunkSeq::new[u32]()
+            };
+            let (sequence_loops, loan_fault) = check_generator_sequence_loans(in ir, inout checked);
+            if loan_fault.code != LinearCode::None {
+                write_linear_fault(in checked.names, loan_fault, inout err);
+                return false;
+            }
+            for i in 0..mods.len() {
+                if let Option::Some(module) = mods.try_get(i) {
+                    oracles.push(
+                        sink module_oracle(
+                            in module.ast,
+                            in checked.world,
+                            in checked.types,
+                            in checked.names,
+                            in sequence_loops
+                        )
+                    );
+                }
+            }
+        },
+        Option::None => {
+            for i in 0..mods.len() {
+                oracles.push(sink empty_oracle());
+            }
+        },
+    }
+    // A push-style generator is inlined at its consumers, which may sit in
+    // another module of the build.
+    for i in 0..mods.len() {
+        let mut ast = match mods.try_get_mut(i) {
+            Option::Some(module) => replace(inout module.ast, sink ast_new()),
+            Option::None => continue,
+        };
+        let mut accepted = true;
+        // Every module's generators are imported before any consumer is
+        // inlined, so a delegate in a third module does not depend on the
+        // order the modules are visited.
+        let mut proxies = ChunkSeq::new[GeneratorShell]();
+        for j in 0..mods.len() {
+            if j == i {
+                continue;
+            }
+            if let Option::Some(other) = mods.try_get(j) {
+                accepted = import_push_shells(inout ast, in other.ast, inout proxies) && accepted;
+            }
+        }
+        accepted = inline_push_proxies(inout ast, in proxies) && accepted;
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            module.ast = ast;
+        }
+        if !accepted {
+            err.extend(in GENERATOR_PUSH_MESSAGE.as_bytes());
+            return false;
+        }
+    }
+    for i in 0..mods.len() {
+        let mut has_shells = false;
+        if let Option::Some(module) = mods.try_get(i) {
+            let shells = generator_shells(in module.ast);
+            has_shells = shells.len() != 0;
+        }
+        if !has_shells {
+            continue;
+        }
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if let Option::Some(oracle) = oracles.try_get(i) {
+                let ast = replace(inout module.ast, sink ast_new());
+                let (lowered, failure) = lower_deferred_generators(sink ast, in oracle);
+                module.ast = lowered;
+                if failure.len() != 0 {
+                    err.extend(in failure.as_slice());
+                    return false;
+                }
+            }
+        }
+    }
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            drop_push_shells(inout module.ast);
+        }
+    }
+    true
 }
 
 // Collects and lowers `mods` through the trait frontend (traits.ves): a
@@ -1411,9 +1551,22 @@ fn front_with_traits(
     let mut types = types2;
     profile_heap(profile, in "plan_trait_instances");
     let plan = match mono_plan(in ir1, in tr2, in calls, inout names, inout types, in world2) {
-        Option::Some(plan) => plan,
-        Option::None => {
+        Result::Ok(plan) => plan,
+        Result::Err(MonoFailure::InstanceLimit) => {
             err.extend(in "E0615 generic instantiation limit exceeded".as_bytes());
+            return Option::None;
+        },
+        Result::Err(MonoFailure::MissingBound(missing)) => {
+            err.extend(in "E0608 '".as_bytes());
+            names.write(missing.callee, inout err);
+            err.extend(in "' requires ".as_bytes());
+            let receiver_name = types.name(missing.receiver);
+            if receiver_name != 0 {
+                names.write(receiver_name, inout err);
+                err.extend(in ": ".as_bytes());
+            }
+            names.write(missing.trait_name, inout err);
+            err.extend(in ": missing conformance".as_bytes());
             return Option::None;
         },
     };
@@ -1675,6 +1828,11 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     let mut detail = ChunkSeq::new[u8]();
+    if !lower_deferred_shells(inout mods, prelude, inout detail) {
+        write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
+        fault = (FRONTEND_FAILED, detail.len());
+        return Option::None;
+    }
     let mut foreign = foreign_none();
     let (ir_ast0, names_seed, types_seed, world0_in, objects) = match front_with_traits(
         in mods,
@@ -1692,7 +1850,9 @@ fn stage2_lower_entry_impl(
             return Option::None;
         },
     };
-    if objects.vtabs.len() != 0 || objects.stubs.len() != 0 {
+    if (objects.vtabs.len() != 0 || objects.stubs.len() != 0)
+        && (native || !stream_objects_supported(in objects, in names_seed, in types_seed))
+    {
         let message = "boxed trait objects require a backend with vtable support";
         write_err_header(in out_wasm, in "typecheck", in message.as_bytes());
         fault = (FRONTEND_FAILED, message.len());
@@ -1730,12 +1890,13 @@ fn stage2_lower_entry_impl(
         return Option::None;
     }
     write_stage(want_syms, in out_wasm, in "front_clone", inout stage_log);
-    let (ir_ast, names0, types0, world0, sugar, front_used, front_ok) = move_front_to_perm(
+    let (ir_ast, names0, types0, world0, sugar, objects, front_used, front_ok) = move_front_to_perm(
         sink ir_ast0,
         sink names0_in,
         sink types0_in,
         sink world0_in,
         sink sugar0,
+        sink objects,
         front_perm,
         m_front
     );
@@ -1810,11 +1971,20 @@ fn stage2_lower_entry_impl(
         return Option::None;
     }
     entry = c.names.intern(in entry_name.as_bytes());
+    if objects.vtabs.len() != 0 && !lower_wasm_streams(inout ir_ast, inout c, in objects) {
+        let message = "cannot lower an erased stream without its checked polling implementation";
+        write_err_header(in out_wasm, in "lower_all", in message.as_bytes());
+        fault = (FRONTEND_FAILED, message.len());
+        return Option::None;
+    }
     calls = call_rows;
     pairs = call_pairs;
     write_stage(want_syms, in out_wasm, in "lower_all", inout stage_log);
     let top_fns = ir_ast.fns.len();
     let mut low = l_new(sink c, sink ir_ast);
+    low.explicit_match_fallthrough = native;
+    low.native_scalar_handlers = native;
+    low.native_effect_row_limit = top_fns;
     let mut detail = ChunkSeq::new[u8]();
     check_region_rewinds(inout low, inout detail);
     if detail.len() != 0 {

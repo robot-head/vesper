@@ -1868,6 +1868,24 @@ impl<'a> Rewriter<'a> {
 #[doc(hidden)]
 pub mod plan_probe {
     use super::*;
+    use vesper_ffi::{Endian, FieldKind, WireLayout};
+
+    fn packed_u32_struct(layout: &WireLayout) -> bool {
+        const FIELD_BYTES: usize = size_of::<u32>();
+        const BYTES_PER_C_BYTE: usize = size_of::<u64>() / FIELD_BYTES;
+        const MAX_C_BYTES: usize = i32::MAX as usize / BYTES_PER_C_BYTE;
+        layout.size() != 0
+            && layout.size() <= MAX_C_BYTES
+            && layout.alignment() == align_of::<u32>()
+            && layout.size().is_multiple_of(FIELD_BYTES)
+            && layout.fields().len() == layout.size() / FIELD_BYTES
+            && layout.fields().iter().enumerate().all(|(index, field)| {
+                field.offset() == index * FIELD_BYTES
+                    && matches!(field.kind(), FieldKind::Integer(integer)
+                        if integer.bits == u32::BITS as u16
+                            && !integer.signed && integer.endian != Endian::Big)
+            })
+    }
 
     /// How one foreign parameter maps to source (`types::ParamKind`).
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2007,13 +2025,14 @@ pub mod plan_probe {
     /// symbol only with the runtime's word signature (an indirect one's first parameter is the pointer's handle),
     /// its parameters are scalars, `bool`s, handles, slices, C strings
     /// (a call taking one is refused, `Err`, when a string holds a NUL
-    /// byte) or pointers to structs already in their C layout
+    /// byte), packed lists of C strings, or pointers to structs already in their C layout
     /// (`identical_struct`, lent in place) or to scalars (lent
     /// through a word of scratch, [`BODY_PARAM_SCALAR_POINTER`]) and its result is `Unit`, a scalar or a nullable handle (an
     /// `Option` of its struct). Its words are the parameter count, then two
     /// words per parameter, its form ([`BODY_PARAM_SCALAR`],
     /// [`BODY_PARAM_BOOL`], [`BODY_PARAM_HANDLE`], [`BODY_PARAM_SLICE`],
-    /// [`BODY_PARAM_CSTR`] or [`BODY_PARAM_POINTER`]) and its word
+    /// [`BODY_PARAM_CSTR`], [`BODY_PARAM_CSTR_LIST`], [`BODY_PARAM_POINTER`]
+    /// or [`BODY_PARAM_SCALAR_POINTER`]) and its word
     /// (`bits | signed << 8` for a scalar, the element's bytes for a
     /// slice, the struct's bytes for a pointer, 0 for the others), then
     /// the result's two: [`BODY_RESULT_UNIT`] and 0,
@@ -2043,12 +2062,18 @@ pub mod plan_probe {
             BODY_CALL_DIRECT
         };
         let mut words = vec![call, function.parameters().len() as u64];
+        let mut enums = Vec::new();
         for p in function.parameters() {
             match p.ty() {
                 ParameterType::Value(sys::ValueType::Scalar(s)) => {
                     words.extend([BODY_PARAM_SCALAR, scalar(*s)])
                 }
                 ParameterType::Value(sys::ValueType::Bool) => words.extend([BODY_PARAM_BOOL, 0]),
+                ParameterType::Value(sys::ValueType::Enum(e)) => {
+                    words.extend([BODY_PARAM_ENUM, scalar(e.scalar())]);
+                    enums.push(e.variants().len() as u64);
+                    enums.extend(e.variants().iter().map(|(_, value)| *value));
+                }
                 ParameterType::Handle { handle, .. } if handle.mapping().is_none() => {
                     words.extend([BODY_PARAM_HANDLE, 0])
                 }
@@ -2056,6 +2081,7 @@ pub mod plan_probe {
                     words.extend([BODY_PARAM_SLICE, element.size() as u64])
                 }
                 ParameterType::CStr => words.extend([BODY_PARAM_CSTR, 0]),
+                ParameterType::CWStr => words.extend([BODY_PARAM_CWSTR, 0]),
                 ParameterType::CStrList => words.extend([BODY_PARAM_CSTR_LIST, 0]),
                 // A struct already in its C layout is lent in place.
                 ParameterType::Pointer {
@@ -2064,6 +2090,13 @@ pub mod plan_probe {
                     ..
                 } if crate::native::ffi::identical_struct(w.layout(), little) => {
                     words.extend([BODY_PARAM_POINTER, w.layout().size() as u64])
+                }
+                ParameterType::Pointer {
+                    pointee: sys::Pointee::Struct(w),
+                    access: sys::PointerAccess::Inout,
+                    nullable: false,
+                } if little && packed_u32_struct(w.layout()) => {
+                    words.extend([BODY_PARAM_PACKED_U32, w.layout().size() as u64]);
                 }
                 // A scalar lent through a word of scratch (#2909).
                 ParameterType::Pointer {
@@ -2096,6 +2129,7 @@ pub mod plan_probe {
             BODY_ERRNO_NONE
         };
         words.push(errno);
+        words.extend(enums);
         // Apple targets pass variadic arguments on the stack, after zero
         // padding words (`sys::Variadic`); elsewhere a variadic call is a
         // fixed one.
@@ -2170,14 +2204,16 @@ pub mod plan_probe {
             };
             rest = tail;
             match *form {
-                BODY_PARAM_SCALAR => key.push(carrier(*word)),
+                BODY_PARAM_SCALAR | BODY_PARAM_ENUM => key.push(carrier(*word)),
                 BODY_PARAM_BOOL => key.push(SIGNATURE_BOOL),
                 BODY_PARAM_SLICE => key.extend([SIGNATURE_WORD, SIGNATURE_WORD]),
                 BODY_PARAM_HANDLE
                 | BODY_PARAM_CSTR
                 | BODY_PARAM_CSTR_LIST
+                | BODY_PARAM_CWSTR
                 | BODY_PARAM_POINTER
-                | BODY_PARAM_SCALAR_POINTER => key.push(SIGNATURE_WORD),
+                | BODY_PARAM_SCALAR_POINTER
+                | BODY_PARAM_PACKED_U32 => key.push(SIGNATURE_WORD),
                 _ => return None,
             }
         }
@@ -2214,6 +2250,12 @@ pub mod plan_probe {
     /// A list of C strings: a `malloc` copy of a byte slice whose NUL-ended
     /// strings a NULL-terminated pointer array points at.
     pub const BODY_PARAM_CSTR_LIST: u64 = 7;
+    /// A checked, NUL-terminated copy of a UTF-16 slice.
+    pub const BODY_PARAM_CWSTR: u64 = 8;
+    /// A non-null inout pointer to contiguous unsigned 32-bit fields.
+    pub const BODY_PARAM_PACKED_U32: u64 = 9;
+    /// A wire enum's scalar carrier and ordinal-to-discriminant table.
+    pub const BODY_PARAM_ENUM: u64 = 10;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;

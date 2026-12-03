@@ -16,7 +16,7 @@
 //! typed [`FreestandingError::UnsupportedRelocation`]. Undefined symbols are
 //! [`FreestandingError::UnresolvedSymbol`]: nothing is left for a loader.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use object::{
     self, Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SectionKind,
@@ -130,13 +130,13 @@ enum Out {
 
 const OUT_NAMES: [&str; 4] = [".text", ".rodata", ".data", ".bss"];
 
-struct Piece {
+struct Piece<'a> {
     object: usize,
     section: object::SectionIndex,
     out: Out,
     boot: bool,
     align: u64,
-    data: Vec<u8>,
+    data: Cow<'a, [u8]>,
     size: u64,
     address: u64,
 }
@@ -214,17 +214,14 @@ pub fn link(
     let mut pieces = Vec::new();
     for (oi, file) in files.iter().enumerate() {
         for section in file.sections() {
-            let name = section
-                .name()
-                .map_err(|e| bad(&objects[oi].0, e))?
-                .to_string();
-            let Some(out) = classify(&name, &section, &objects[oi].0)? else {
+            let name = section.name().map_err(|e| bad(&objects[oi].0, e))?;
+            let Some(out) = classify(name, &section, &objects[oi].0)? else {
                 continue;
             };
             let data = if out == Out::Bss {
-                Vec::new()
+                &[][..]
             } else {
-                section.data().map_err(|e| bad(&objects[oi].0, e))?.to_vec()
+                section.data().map_err(|e| bad(&objects[oi].0, e))?
             };
             pieces.push(Piece {
                 object: oi,
@@ -232,7 +229,7 @@ pub fn link(
                 out,
                 boot: name == BOOT_SECTION,
                 align: section.align().max(1),
-                data,
+                data: Cow::Borrowed(data),
                 size: section.size(),
                 address: 0,
             });
@@ -244,8 +241,6 @@ pub fn link(
         ));
     }
     // Layout: boot first, then input order within each output section.
-    let mut order: Vec<usize> = (0..pieces.len()).collect();
-    order.sort_by_key(|&i| (pieces[i].out, !pieces[i].boot, i));
     let mut cursor = options.image_base;
     let mut out_ranges = [(0u64, 0u64); OUT_NAMES.len()];
     for (k, range) in out_ranges.iter_mut().enumerate() {
@@ -258,16 +253,15 @@ pub fn link(
             },
         );
         let start = cursor;
-        let members: Vec<usize> = order
-            .iter()
-            .copied()
-            .filter(|&i| pieces[i].out as usize == k)
-            .collect();
-        for i in members {
-            let p = &mut pieces[i];
-            cursor = align_up(cursor, p.align);
-            p.address = cursor;
-            cursor += p.size;
+        for boot in [true, false] {
+            for p in pieces
+                .iter_mut()
+                .filter(|p| p.out as usize == k && p.boot == boot)
+            {
+                cursor = align_up(cursor, p.align);
+                p.address = cursor;
+                cursor += p.size;
+            }
         }
         if k == Out::Bss as usize {
             // The stub clears .bss eight bytes at a time.
@@ -298,7 +292,7 @@ pub fn link(
         .map(|(i, p)| ((p.object, p.section.0), i))
         .collect();
     // Symbols.
-    let mut globals: BTreeMap<String, u64> = BTreeMap::new();
+    let mut globals: BTreeMap<&str, u64> = BTreeMap::new();
     let mut symbols = Vec::new();
     for (oi, file) in files.iter().enumerate() {
         for sym in file.symbols() {
@@ -314,9 +308,7 @@ pub fn link(
             }
             let address = pieces[pi].address + sym.address();
             let global = sym.is_global();
-            if global
-                && (LINKER_SYMBOLS.contains(&name)
-                    || globals.insert(name.to_string(), address).is_some())
+            if global && (LINKER_SYMBOLS.contains(&name) || globals.insert(name, address).is_some())
             {
                 return Err(FreestandingError::DuplicateSymbol(name.into()));
             }
@@ -358,7 +350,7 @@ pub fn link(
                     });
                 };
                 let sym = file.symbol_by_index(si).map_err(|e| bad(oname, e))?;
-                let sym_name = sym.name().unwrap_or("").to_string();
+                let sym_name = sym.name().unwrap_or("");
                 let target = match sym.section() {
                     SymbolSection::Section(ts) => {
                         let tp = piece_of.get(&(oi, ts.0)).ok_or_else(|| {
@@ -369,13 +361,13 @@ pub fn link(
                         pieces[*tp].address + sym.address()
                     }
                     SymbolSection::Undefined => {
-                        if let Some(a) = globals.get(&sym_name) {
+                        if let Some(a) = globals.get(sym_name) {
                             *a
-                        } else if let Some(a) = linker_defined.get(sym_name.as_str()) {
+                        } else if let Some(a) = linker_defined.get(sym_name) {
                             *a
                         } else {
                             return Err(FreestandingError::UnresolvedSymbol {
-                                symbol: sym_name,
+                                symbol: sym_name.into(),
                                 object: oname.clone(),
                             });
                         }
@@ -399,10 +391,10 @@ pub fn link(
                     })?;
                 let range_err = || FreestandingError::RelocationOutOfRange {
                     object: oname.clone(),
-                    symbol: sym_name.clone(),
+                    symbol: sym_name.into(),
                     r_type,
                 };
-                let data = &mut pieces[pi].data;
+                let data = pieces[pi].data.to_mut();
                 apply(
                     options.machine,
                     r_type,
@@ -416,21 +408,14 @@ pub fn link(
             }
         }
     }
+    drop(globals);
     // Output sections.
     let mut out_sections = Vec::new();
     for (k, (start, end)) in out_ranges.iter().enumerate() {
-        let mut data = Vec::new();
-        if k != Out::Bss as usize {
-            data.resize((end - start) as usize, 0);
-            for p in pieces.iter().filter(|p| p.out as usize == k) {
-                let o = (p.address - start) as usize;
-                data[o..o + p.data.len()].copy_from_slice(&p.data);
-            }
-        }
         out_sections.push(OutSection {
             name: OUT_NAMES[k],
             address: *start,
-            data,
+            data: Vec::new(),
             mem_bytes: end - start,
             nobits: k == Out::Bss as usize,
             writable: k >= Out::Data as usize,
@@ -461,26 +446,10 @@ pub fn link(
             .iter()
             .position(|s| addr >= s.address && addr < s.address + s.mem_bytes.max(1))
     };
-    let mut out_symbols: Vec<OutSymbol> = symbols
-        .iter()
-        .map(|s| OutSymbol {
-            name: s.name.clone(),
-            value: s.address,
-            size: s.size,
-            global: s.global,
-            function: section_of(s.address) == Some(0),
-            section: section_of(s.address),
-        })
-        .collect();
+    // Only input symbols have sections. Linker-defined symbols are absolute
+    // even when their addresses lie within an output section.
+    let input_symbols = symbols.len();
     for (name, value) in &linker_defined {
-        out_symbols.push(OutSymbol {
-            name: (*name).into(),
-            value: *value,
-            size: 0,
-            global: true,
-            function: false,
-            section: None,
-        });
         symbols.push(LinkedSymbol {
             object: LINKER_OBJECT.into(),
             name: (*name).into(),
@@ -489,13 +458,42 @@ pub fn link(
             global: true,
         });
     }
-    let (bytes, seg_info) = elf::write_executable(
+    let (bytes, seg_info) = elf::write_executable_with(
         machine,
         e_flags.unwrap_or(0),
         entry,
         &out_sections,
         &segments,
-        &out_symbols,
+        |global| {
+            symbols
+                .iter()
+                .enumerate()
+                .filter(move |(_, s)| s.global == global)
+                .map(|(i, s)| {
+                    let section = if i < input_symbols {
+                        section_of(s.address)
+                    } else {
+                        None
+                    };
+                    OutSymbol {
+                        name: s.name.as_str(),
+                        value: s.address,
+                        size: s.size,
+                        global: s.global,
+                        function: section == Some(Out::Text as usize),
+                        section,
+                    }
+                })
+        },
+        |out, index| {
+            let section = &out_sections[index];
+            let start = out.len();
+            out.resize(start + section.mem_bytes as usize, 0);
+            for piece in pieces.iter().filter(|piece| piece.out as usize == index) {
+                let offset = start + (piece.address - section.address) as usize;
+                out[offset..offset + piece.data.len()].copy_from_slice(&piece.data);
+            }
+        },
     )
     .map_err(FreestandingError::Object)?;
     let layout = Layout {

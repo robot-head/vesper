@@ -1,9 +1,24 @@
 use @vesper/verify-source::boolean_contract::{file_report};
-use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED};
+use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VERIFIED};
 
 const BUDGET: u64 = 16384;
 
+fn nested_arena_return(in expression: Str) -> u64 {
+    let mut source = String::new();
+    source.push_str(
+        in "fn keep(n:u64)->u64 ensures result==n {let mut remaining=n;region outer(8){let kept=outer.box(n);while remaining>0 invariant remaining<=n decreases remaining {region inner(8){let temporary=inner.box(outer.get(in kept));if remaining==1 {return "
+    );
+    source.push_str(in expression);
+    source.push_str(in ";};remaining=wrapping_sub(remaining,1);};};outer.get(in kept)}}");
+    file_report(in source.as_str(), BUDGET).status
+}
+
 test {
+    fn test_nested_arena_return_with_native_countdown_invariant() -> bool {
+        nested_arena_return(in "inner.get(in temporary)") == VERIFIED
+            && nested_arena_return(in "0u64") == REFUTED
+    }
+
     fn test_rewind_releases_capacity_and_preserves_the_prefix() -> bool {
         file_report(
             in "fn f(x:u64)->u64 ensures result==x {region r(16){let a=r.box(x);let m=r.checkpoint();let scratch=r.box(x);r.rewind(sink m);let reuse=r.box(x);r.get(in a)}}",
@@ -11,6 +26,72 @@ test {
         )
             .status
             == VERIFIED
+    }
+
+    fn test_loop_preserves_a_live_arena_and_its_prefix_box() -> bool {
+        let source = "fn f(n:u64,x:u64)->u64 eff [Region @ <= 16*n] requires n>0 ensures result==x {let mut i=n;region r(16){let kept=r.box(x);let original=r.checkpoint();while i>0 invariant i==i decreases i {let mark=r.checkpoint();let temporary=r.box(i);r.rewind(sink mark);i=wrapping_sub(i,1);};r.commit(sink original);r.get(in kept)}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_loop_cannot_treat_a_committed_box_as_rewound() -> bool {
+        let source = "fn f(x:u64)->u64 ensures result==x {let mut i=2u64;region r(16){let kept=r.box(x);while i>0 invariant i==i decreases i {let mark=r.checkpoint();let temporary=r.box(i);r.commit(sink mark);i=wrapping_sub(i,1);};r.get(in kept)}}";
+        file_report(in source, BUDGET).status == INVALID
+    }
+
+    fn test_loop_counts_the_live_prefix_against_capacity() -> bool {
+        let source = "fn f(x:u64)->u64 ensures result==x {let mut i=1u64;region r(8){let kept=r.box(x);while i>0 invariant i==i decreases i {let mark=r.checkpoint();let temporary=r.box(i);r.rewind(sink mark);i=wrapping_sub(i,1);};r.get(in kept)}}";
+        file_report(in source, BUDGET).status == UNKNOWN
+    }
+
+    fn test_zero_trip_does_not_charge_a_live_arena() -> bool {
+        let source = "fn f(x:u64)->u64 eff [Region @ <= 8] ensures result==x {let mut i=0u64;region r(8){let kept=r.box(x);while i>0 invariant i==i decreases i {let mark=r.checkpoint();let temporary=r.box(i);r.rewind(sink mark);i=wrapping_sub(i,1);};r.get(in kept)}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_pre_loop_and_post_loop_boxes_keep_distinct_identities() -> bool {
+        let source = "fn f(n:u64,x:u64)->u64 ensures result==x+%1 {let mut i=n;region r(16){let kept=r.box(x);while i>0 invariant i==i decreases i {let mark=r.checkpoint();let temporary=r.box(i);r.rewind(sink mark);i=wrapping_sub(i,1);};let fresh=r.box(wrapping_add(x,1));if r.get(in kept)==x {r.get(in fresh)} else {x}}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_live_arena_bounds_allocations_across_the_whole_loop() -> bool {
+        let source = "fn f(n:u64,x:u64)->u64 requires n<=2 ensures result==x {let mut i=n;region r(24){let kept=r.box(x);while i>0 invariant i==i decreases i {let temporary=r.box(i);i=wrapping_sub(i,1);};r.get(in kept)}}";
+        let short_capacity = "fn f(n:u64,x:u64)->u64 requires n==2 ensures result==x {let mut i=n;region r(16){let kept=r.box(x);while i>0 invariant i==i decreases i {let temporary=r.box(i);i=wrapping_sub(i,1);};r.get(in kept)}}";
+        file_report(in source, BUDGET).status == VERIFIED
+            && file_report(in short_capacity, BUDGET).status == UNKNOWN
+    }
+
+    fn test_exact_countdown_reports_cumulative_occupancy() -> bool {
+        let source = "fn f(n:u64)->u64 requires n<=2 ensures result==8+%(n*%8) {let mut i=n;region r(24){let kept=r.box(n);while i>0 invariant i==i decreases i {let temporary=r.box(i);i=wrapping_sub(i,1);};r.used()}}";
+        let mutant = "fn f()->u64 ensures result==8 {let mut i=2u64;region r(24){let kept=r.box(0u64);while i>0 invariant i==i decreases i {let temporary=r.box(i);i=wrapping_sub(i,1);};r.used()}}";
+        file_report(in source, BUDGET).status == VERIFIED
+            && file_report(in mutant, BUDGET).status == REFUTED
+    }
+
+    fn test_nonuniform_growth_keeps_occupancy_abstract() -> bool {
+        let source = "fn f(n:u64)->u64 requires n<=2 ensures result==16 {let mut i=n;region r(16){while i>0 invariant i==i decreases i {if i>1 {let temporary=r.box(i);};i=wrapping_sub(i,1);};r.used()}}";
+        file_report(in source, BUDGET).status == INVALID
+    }
+
+    fn test_exact_growth_allows_further_allocations_and_rewind() -> bool {
+        let source = "fn f(n:u64)->u64 requires n<=2 ensures result==16+%(n*%8) {let mut i=n;region r(32){let kept=r.box(n);while i>0 invariant i==i decreases i {let temporary=r.box(i);i=wrapping_sub(i,1);};let mark=r.checkpoint();let scratch=r.box(0u64);r.rewind(sink mark);let extra=r.box(0u64);r.used()}}";
+        let over_capacity = "fn f()->u64 ensures result==32 {let mut i=2u64;region r(24){let kept=r.box(0u64);while i>0 invariant i==i decreases i {let temporary=r.box(i);i=wrapping_sub(i,1);};let extra=r.box(0u64);r.used()}}";
+        file_report(in source, BUDGET).status == VERIFIED
+            && file_report(in over_capacity, BUDGET).status == UNKNOWN
+    }
+
+    fn test_post_growth_rewind_keeps_discarded_boxes_revoked() -> bool {
+        let source = "fn f(n:u64)->u64 requires n<=2 ensures result==0 {let mut i=n;region r(32){let kept=r.box(n);while i>0 invariant i==i decreases i {let temporary=r.box(i);i=wrapping_sub(i,1);};let mark=r.checkpoint();let stale=r.box(0u64);r.rewind(sink mark);let extra=r.box(0u64);r.get(in stale)}}";
+        file_report(in source, BUDGET).status == INVALID
+    }
+
+    fn test_early_return_unwinds_an_arena_carried_through_a_loop() -> bool {
+        let source = "fn f(n:u64,x:u64)->u64 requires n>0 ensures result==x {let mut i=n;region r(16){let kept=r.box(x);while i>0 invariant i==i decreases i {let mark=r.checkpoint();let temporary=r.box(i);r.rewind(sink mark);if i==1 {return r.get(in kept);};i=wrapping_sub(i,1);};r.get(in kept)}}";
+        file_report(in source, BUDGET).status == VERIFIED
+    }
+
+    fn test_early_return_cannot_leave_a_live_checkpoint() -> bool {
+        let source = "fn f(x:u64)->u64 ensures result==x {region r(8){let mark=r.checkpoint();let temporary=r.box(x);return r.get(in temporary);}}";
+        file_report(in source, BUDGET).status == INVALID
     }
 
     fn test_commit_keeps_its_box() -> bool {

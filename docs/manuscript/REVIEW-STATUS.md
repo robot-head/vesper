@@ -12,6 +12,29 @@ The revised introduction identifies the audience, prerequisites, and reading pat
 
 ## Owner review requested for generators and streaming
 
+The December 3 revision adds the following implementation results for owner review.
+
+- Standalone Stage 2 preserves previously evaluated copy operands across suspension in tuple construction, negation, field reads and specialized calls. It can infer the capture type of a nested tuple returned by a generic function when the arguments determine the specialization.
+- A generator can iterate over a fixed array or a `ChunkSeq` of copy elements in a nested field of a frame-owned record, including generic records. The iteration loan rejects overlapping writes and moves of the owner and permits updates to disjoint fields.
+- Generic parents can delegate to named or temporary cursors produced by generic constructors. Linear delegation consumes the specialized child's exhaustion witness.
+- A linear generator may retain an owner while calling helpers with closed rows of linear effects. Nested stateless handlers must cover the row and resume on every path. Tests exercise opposite handler orders for polling and draining and reject a clause that consumes an enclosing owner.
+- The Rust and Vesper Wasm emitters and standalone Stage 2 exercise borrowed and boxed dynamic streams with two concrete implementations, early exit, resumption and writeback. A standalone probe imports the stream prelude and passes compiler-generated cursors through both representations. Lean extraction exercises an effectful generator that is polled under different handlers. The scalar correspondence tests compare the parsed source and emitted poll graph, including a periodic generator and a mutable countdown. The proofs trust the projections into Lean.
+
+Submitted for owner review after `951a8cc0d`.
+
+- Native and standalone generators can suspend in borrowed loops over a named, frame-owned `ChunkSeq` of Copy items. Tests cover the lifetime of the loan and use of the source after iteration.
+- Standalone lowering preserves initialized affine and linear locals on the continuation edges where they are needed. Tests reject repeated consumption and exits with live linear locals. Owned delegation covers fresh and named cursors from known nongeneric generator functions, including empty children and children yielding linear items.
+- Tests exercise linear captures at two concrete Copy type arguments, closed failure after discharge, and a live capture across directly handled linear effect operations. Stage 2 checks each handler path for exactly one resumption and rejects calls that can abandon a pending resumption.
+- Standalone adapter specialization infers the remainder of an effect row, preserves an open tail, and checks that repeated uses of the same row parameter agree.
+
+Submitted for owner review after `3db12332e`:
+
+- Native field projection transfers the selected field out of a temporary and releases the other owned fields. A generator can resume evaluation of an affine temporary before projecting its field. The ownership check rejects a projection that would abandon a linear obligation. Native tests check allocation counts across repeated calls.
+- Standalone Stage 2 can resume arithmetic, comparisons, short-circuit conditions and arguments to known functions when it can establish the saved operand types. Match arms can retain copy bindings from tuples, `Option` and `Result`. Range bounds are evaluated once, and an inclusive range ending at the largest integer of its type terminates without wrapping. Tests also cover loops over a fresh affine generator and freshly produced `ChunkSeq` values, and inline copy captures inferred from literals and lexical aliases.
+- A pure linear generator can transfer statically known linear records and tuples through polling and owned iteration. Tests consume nested owners and sequence fields, carry multiple sink-owned captures across suspension, and reject leaks, repeated consumption, and exits with live obligations. The private exhaustion operation closes the cursor after its last item.
+- Standalone owned iteration resolves multiple stream bounds and propagates the caller's effect row through nested adapters and generic helpers. Tests cover heterogeneous `zip`, `chain`, two effect-row specializations of the same receiver, and a pure adapter that handles its child's effect locally. An adapter that lets the effect escape must declare it.
+- Lean checks the projected countdown generator for every signed `i64` start and every finite number of polls. A positive start yields each integer down to one and then stays exhausted. A nonpositive start stays exhausted from its first poll. The certificate trusts the translation from PlaceIR to the Lean graph.
+
 Submitted for owner review after `3b54b1e88`:
 
 - A generator can resume evaluation of a temporary `Copy` record before reading its field. Chained reads preserve the declared field types and evaluate the selected receiver once. The compiler checks each field recursively and rejects affine and linear temporaries on this path.
