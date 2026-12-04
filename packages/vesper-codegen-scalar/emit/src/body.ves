@@ -7728,7 +7728,7 @@ impl Body {
                     return false;
                 }
             }
-            if self.join == invalid() && !self.preheader_views(inout b, bi) {
+            if !self.preheader_views(inout b, bi) {
                 return false;
             }
             if !self.terminator(inout b, inout m, inout w) {
@@ -7953,6 +7953,10 @@ impl Body {
         let mut hslot_values: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut hslots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut placed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // The locals a loop's preheader reads once are its own as well.
+        let mut pre_views: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut local_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        swap(inout pre_views, inout self.pre_views);
         swap(inout entry_reads, inout self.entry_reads);
         swap(inout header_words, inout self.header_words);
         swap(inout blocks, inout self.blocks);
@@ -8021,6 +8025,7 @@ impl Body {
         let nl = w.next();
         for k in 0..nl {
             let name = w.next();
+            local_names.push(name);
             let lane = w.next();
             let kind_word = w.next();
             // A drop slot's storage size and tree follow its kind.
@@ -8070,6 +8075,10 @@ impl Body {
                 }
             }
         }
+        if !read_nested_views(inout w, inout self.pre_views) {
+            return false;
+        }
+        name_pre_views(inout self.pre_views, in local_names);
         let ok = self.graph_rest(inout b, inout m, inout w, nb);
         self.drops.truncate(saved_drops);
         self.fn_locals.truncate(saved_locals);
@@ -8092,6 +8101,7 @@ impl Body {
         swap(inout hslot_values, inout self.hslot_values);
         swap(inout hslots, inout self.hslots);
         swap(inout placed, inout self.placed);
+        swap(inout pre_views, inout self.pre_views);
         self.refresh_all = refresh_all;
         self.join = outer_join;
         if self.locations {
@@ -9126,6 +9136,35 @@ fn emit_body_words_why_divs(
         wide_divs.push(at64(in s.wide_divs, k));
     }
     HANDLED
+}
+
+// A nested graph's `pre_views` rows (`graph_views` of the planner with its
+// loops only): the row count, then per row the `PREHEADER_VIEW` word, its
+// read count, reads, fields' offsets and preheader block.
+fn read_nested_views(inout w: Words, inout pre_views: ChunkSeq[u64]) -> bool {
+    let n = w.next();
+    for _ in 0..n {
+        let word = w.next();
+        let nr = w.next();
+        let steps = (word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK;
+        if (word & PREHEADER_VIEW) == 0 {
+            return false;
+        }
+        let mut rest: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..wrapping_add(nr, steps) {
+            rest.push(w.next());
+        }
+        // In `PRE_VIEW_*` order.
+        pre_views.push((word & VIEW_PARAM_MASK) | (word & PREHEADER_NAMED));
+        pre_views.push(if (word & PREHEADER_SLICE) != 0 { 1 } else { 0 });
+        pre_views.push(w.next());
+        pre_views.push(nr);
+        pre_views.push(steps);
+        for j in 0..rest.len() {
+            pre_views.push(at64(in rest, j));
+        }
+    }
+    true
 }
 
 // The locals of the `pre_views` rows that name their root (`PREHEADER_NAMED`)
