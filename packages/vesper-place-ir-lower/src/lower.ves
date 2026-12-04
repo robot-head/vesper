@@ -1654,6 +1654,11 @@ fn lower_conditional(
 fn lower_early_try(inout l: L, ex: Ex, value: u32, result: u32) -> u32 {
     let option = intern(inout l.ctx, "Option");
     let has_error = l.ctx.types.name(result) != option;
+    // Only `Option` is rewritten by the checker to a match; a `Result` `?` has
+    // the tighter shape of `lower_try`, as Rust lowers it.
+    if has_error {
+        return lower_try(inout l, ex, value, result, true);
+    }
     let ok = if has_error {
         intern(inout l.ctx, RESULT_OK_CTOR)
     } else {
@@ -1921,10 +1926,15 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let mut path = ChunkSeq::new[u32]();
     let root = place(inout l, ex.a, inout path, false);
     let param = permission(in l, root);
-    let borrowed = (param != NONE64 && l.ast.param(param).pass != TyPass::Sink)
-        || guarded_element_view(inout l, source);
+    let view = guarded_element_view(inout l, source);
     let value = expr(inout l, ex.a);
     let value_ty = val_ty(in l, value);
+    // `Checker::borrowed_scrutinee`: a place of a borrowed binding borrows
+    // only when its type is not copy; a copy scrutinee is bound to a slot.
+    let borrowed = (param != NONE64
+        && l.ast.param(param).pass != TyPass::Sink
+        && !copy_type(inout l, value_ty))
+        || view;
     let slot = if borrowed {
         NONE32
     } else {
@@ -2945,12 +2955,25 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
         jump(inout l, l.cur_block, latch, NONE32);
         l.cur_block = latch;
     } else if source == ForSource::Array {
+        // The range loop the Rust checker rewrites an array loop to
+        // (`for $i in 0..N { let pat = a[$i]; body; }`): the index is bound
+        // to the loop variable and read again by the element read, the body
+        // block ends in the block's unit, and the step follows in a latch.
+        let loop_id = fresh(inout l);
+        let loop_index = slot_name(inout l, "$slot", loop_id, NONE32, "_$for_i");
+        set_local(inout l, loop_index, index_ty);
+        bind_slot(inout l, loop_index, at, pos, pos, unit_ty);
         let base = read_slot(inout l, seq_slot, pos, iter_ty);
+        let at_again = read_slot(inout l, loop_index, pos, index_ty);
         let ops_start = l.operands.len();
         put(inout l, w(base), Tag::Value);
-        put(inout l, w(at), Tag::Value);
+        put(inout l, w(at_again), Tag::Value);
         let element = emit_at(inout l, Op::Index, ops_start, pos, pos, elem_ty);
         for_body(inout l, ex, element, elem_ty, exit);
+        let _tail = unit(inout l, ex.s0, ex.s1);
+        let latch = new_block(inout l);
+        jump(inout l, l.cur_block, latch, NONE32);
+        l.cur_block = latch;
     } else {
         // In bounds: the index is under the length read before the loop,
         // and the body cannot change the sequence (E0301).
@@ -2977,6 +3000,14 @@ fn lower_for_elements(inout l: L, ex: Ex, iter: Ex) -> u32 {
     let write_inst = emit_at(inout l, Op::Write, write_start, pos, pos, unit_ty);
     jump(inout l, l.cur_block, header, NONE32);
     l.cur_block = exit;
+    if source == ForSource::Array {
+        // A temporary array is bound by `{ let $for0 = [..]; for .. {} }`,
+        // whose last statement leaves the block's unit.
+        let mut temp_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        if place(inout l, ex.b, inout temp_path, false) == NONE32 {
+            let _wrapper = unit(inout l, ex.s0, ex.s1);
+        }
+    }
     unit(inout l, ex.s0, ex.s1)
 }
 
