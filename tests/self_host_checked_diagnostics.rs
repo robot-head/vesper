@@ -1259,6 +1259,19 @@ const GENERATOR_YIELD: &str = "yield ";
 /// Limits the generator test to the files whose path contains this text.
 const GENERATOR_ONLY: &str = "GENERATOR_SOURCES_ONLY";
 
+/// The generator fixtures the chain certifies (a clean answer up to the
+/// post-checks) rather than declines; a fixture that stops certifying fails
+/// the test.
+const CERTIFIED_GENERATORS: &[&str] = &[
+    "failing_generator",
+    "generator_division",
+    "generator_integer_casts",
+    "generator_narrowing",
+    "generator_negation",
+    "generator_overflow",
+    "generator_saturating_casts",
+];
+
 /// Programs that declare generators, clean or failing: the Vesper chain
 /// types the deferred shells, lowers them and checks the lowered module
 /// (#5756), or declines the program.
@@ -1280,6 +1293,16 @@ fn generator_sources_match_or_decline() {
         }
         let answer = std::panic::catch_unwind(|| vesper(&source));
         eprintln!("{name}: {answer:?}");
+        if CERTIFIED_GENERATORS
+            .iter()
+            .any(|fixture| name.ends_with(&format!("{fixture}.ves")))
+        {
+            assert_eq!(
+                answer.ok(),
+                Some(Answer::Declined(CERTIFIED.into())),
+                "{name} must stay certified"
+            );
+        }
         tally.compare(&name, &source);
         // Erroneous functions appended, and a wrong item type yielded.
         for mutant in MUTANTS {
@@ -1300,6 +1323,77 @@ fn generator_sources_match_or_decline() {
     mutants.report("generator sources with an erroneous function");
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(mutants.differ.is_empty(), "{:#?}", mutants.differ);
+}
+
+/// Calls whose callee row has an effect with arguments the caller's row
+/// declares differently, each with whether Rust accepts it. A request with
+/// function-typed arguments resolves to the innermost capability of its
+/// effect, whose arguments must be compatible with the request's (a `copy`
+/// function where a `linear` one is declared, not the reverse); a request
+/// with closed arguments prefers the innermost capability with exactly them.
+/// The accepted ones the chain must certify, and the rejected ones (E0400)
+/// it must not.
+const EFFECT_ARGUMENT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn effectful() eff [Fail[fn @copy()]] {} fn main() eff [Fail[fn @linear()]] { effectful(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[fn @copy()]] {} fn main() eff [Fail[fn @copy()], Fail[fn @linear()]] { effectful(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[fn @linear()]] {} fn main() eff [Fail[fn @copy()]] { effectful(); }",
+        false,
+    ),
+    (
+        "fn effectful() eff [Fail[fn @linear()]] {} fn main() eff [Fail[fn @linear()], Fail[fn @copy()]] { effectful(); }",
+        false,
+    ),
+    (
+        "fn effectful() eff [Fail[fn @linear()]] {} fn main() eff [Fail[fn @linear()], Fail[i64]] { effectful(); }",
+        false,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { callee(); }",
+        false,
+    ),
+    (
+        "fn callee() eff [Fail[i64]] {} fn main() eff [Fail[u64], Fail[i64]] { callee(); }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[i64]] {} fn main() eff [Fail[i64], Fail[u64]] { callee(); }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[fn() -> i64]] {} fn main() eff [Fail[fn() -> i64], Fail[i64]] { callee(); }",
+        false,
+    ),
+    (
+        "fn callee() eff [Fail[fn() -> i64]] {} fn main() eff [Fail[i64], Fail[fn() -> i64]] { callee(); }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[fn() -> i64]] {} fn main() eff [Fail[fn() -> u64]] { callee(); }",
+        false,
+    ),
+];
+
+#[test]
+fn effect_argument_resolution_certifies_or_declines() {
+    let mut tally = Tally::default();
+    for (i, (source, accepted)) in EFFECT_ARGUMENT_SOURCES.iter().enumerate() {
+        let name = format!("effect argument {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
+        let certified = vesper(source) == Answer::Declined(CERTIFIED.into());
+        assert_eq!(certified, *accepted, "{name}: {source}");
+    }
+    tally.report("effect argument sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
 /// The sources of [`UNUSED_TRAIT_SOURCES`] that name no trait and have no error
