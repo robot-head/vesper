@@ -1664,6 +1664,21 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
         true,
         false,
     ),
+    (
+        "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn good() -> i64 eff [Read[i64]] { read_value[i64]() } fn inferred() -> i64 eff [Read[i64]] { let x: i64 = read_value(); x }",
+        true,
+        true,
+    ),
+    (
+        "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn bad() -> i64 { read_value[i64]() }",
+        false,
+        false,
+    ),
+    (
+        "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn bad() -> i64 eff [Read[u64]] { read_value[i64]() }",
+        false,
+        false,
+    ),
 ];
 
 #[test]
