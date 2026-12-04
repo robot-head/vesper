@@ -13,31 +13,31 @@ use vesper_span::DiagnosticData;
 /// trait for this crate's own types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Res {
-    Source,
-    Lines,
-    Metadata,
-    Work,
-    Edits,
-    Output,
-    Diagnostics,
-    Labels,
-    Fixes,
-    Text,
+    ResSource,
+    ResLines,
+    ResMetadata,
+    ResWork,
+    ResEdits,
+    ResOutput,
+    ResDiagnostics,
+    ResLabels,
+    ResFixes,
+    ResText,
 }
 
 /// The errors the port raises; `error` maps them to `Error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     SpanLimits,
-    Budget(Res),
-    ReversedRange,
-    ByteOutOfBounds,
-    Utf8Boundary,
-    LineEndingInterior,
-    InvalidDiagnostic,
-    InvalidLimits,
+    FailBudget(Res),
+    FailReversedRange,
+    FailByteOutOfBounds,
+    FailUtf8Boundary,
+    FailLineEndingInterior,
+    FailInvalidDiagnostic,
+    FailInvalidLimits,
     Name,
-    Output,
+    FailOutput,
     UnsupportedLineEnding,
 }
 
