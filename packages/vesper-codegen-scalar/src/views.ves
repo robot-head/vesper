@@ -11,7 +11,10 @@ use @vesper/check-data::names::{Names};
 use @vesper/check-layout::{L_PRODUCT, layout_of, layouts_new};
 use @vesper/place-ir::{Program};
 use @vesper/place-ir::codes::{Op};
-use super::{SET, at64};
+use @vesper/check-data::util::{u64_at};
+
+// The first word of `entry_views`' rows when the graph's hoists are views.
+const SET: u64 = 1;
 
 // A header parameter's words before its paths: name, pass, path count,
 // type, span start and end.
@@ -72,10 +75,16 @@ fn has_sequence(in p: Program, fi: u64) -> bool {
 // whole graph (a compiler-sized program's views held 6 GiB of dead decodings
 // at the object step's peak, #5462). Nothing it did survives but the rows,
 // unless it added a type: the table's records then sit above the mark.
-fn entry_views_kept(in p: Program, inout t: Types, in names: Names, fi: u64) -> ChunkSeq[u64] {
+fn entry_views_kept(
+    in p: Program,
+    inout t: Types,
+    in names: Names,
+    fi: u64,
+    loops_only: bool
+) -> ChunkSeq[u64] {
     let from = stage2_heap_mark();
     let before = t.growth_mark();
-    let rows = entry_views(in p, inout t, in names, fi);
+    let rows = entry_views(in p, inout t, in names, fi, loops_only);
     if t.growth_mark() != before {
         return rows;
     }
@@ -98,7 +107,8 @@ fn copy_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
 // `stage2_heap_mark` where Stage 2's heap is not in use.
 const NO_HEAP_MARK: u64 = 0;
 
-// `entry_views` of graph `fi` (@vesper/bounds-hoist) appended to `out`
+// `entry_views` of graph `fi` (@vesper/bounds-hoist; with `loops_only`, a
+// nested graph's, which has no entry views) appended to `out`
 // as the request words that `NativeCodegen::entry_views` makes: the view
 // count, then per view its parameter word (the index, with the field count
 // above `VIEW_STEPS_SHIFT`), read count, the reads' value indexes and its
@@ -106,14 +116,20 @@ const NO_HEAP_MARK: u64 = 0;
 // its flags with its root's name symbol, then the same
 // words and its preheader block. `HOIST_NONE`, or why a header hoist is not such a
 // view (a bounds-hoist `HOIST_*` reason or `VIEW_UNMAPPED`).
-pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout r#out: ChunkSeq[u64]) -> u64 {
+pub fn graph_views(
+    inout c: Ctx,
+    in p: Program,
+    fi: u64,
+    loops_only: bool,
+    inout r#out: ChunkSeq[u64]
+) -> u64 {
     if !has_sequence(in p, fi) {
         r#out.push(0);
         return HOIST_NONE;
     }
-    let rows = entry_views_kept(in p, inout c.types, in c.names, fi);
-    if at64(in rows, 0) != SET {
-        return at64(in rows, VIEWS_WHY_AT);
+    let rows = entry_views_kept(in p, inout c.types, in c.names, fi, loops_only);
+    if u64_at(in rows, 0) != SET {
+        return u64_at(in rows, VIEWS_WHY_AT);
     }
     let ids = value_ids(in p, fi);
     let count_at = r#out.len();
@@ -124,15 +140,15 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout r#out: ChunkSeq[u
         if k >= rows.len() {
             break;
         }
-        let word = at64(in rows, k);
+        let word = u64_at(in rows, k);
         let steps = (word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK;
         let word_at = r#out.len();
         r#out.push(word);
-        let nr = at64(in rows, wrapping_add(k, 1));
+        let nr = u64_at(in rows, wrapping_add(k, 1));
         r#out.push(nr);
         k = wrapping_add(k, VIEW_ROW_HEADER_WORDS);
         for _ in 0..nr {
-            let index = position(in ids, at64(in rows, k));
+            let index = position(in ids, u64_at(in rows, k));
             if index == NONE64 {
                 return VIEW_UNMAPPED;
             }
@@ -171,7 +187,7 @@ pub fn graph_views(inout c: Ctx, in p: Program, fi: u64, inout r#out: ChunkSeq[u
         }
         // A preheader view's block.
         if (word & PREHEADER_VIEW) != 0 {
-            r#out.push(at64(in rows, k));
+            r#out.push(u64_at(in rows, k));
             k = wrapping_add(k, 1);
         }
         nviews = wrapping_add(nviews, 1);
@@ -278,11 +294,11 @@ fn local_of(in p: Program, fi: u64, sym: u32) -> (u64, u32) {
 // A name in a view row at `k`, its byte count then its bytes; `k` moves
 // past it.
 fn row_name(in rows: ChunkSeq[u64], inout k: u64) -> ChunkSeq[u8] {
-    let n = at64(in rows, k);
+    let n = u64_at(in rows, k);
     k = wrapping_add(k, 1);
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for _ in 0..n {
-        name.push(wrapping_u8(at64(in rows, k)));
+        name.push(wrapping_u8(u64_at(in rows, k)));
         k = wrapping_add(k, 1);
     }
     name
@@ -291,7 +307,7 @@ fn row_name(in rows: ChunkSeq[u64], inout k: u64) -> ChunkSeq[u8] {
 // The index of `x` in `ids`, or NONE64.
 fn position(in ids: ChunkSeq[u64], x: u64) -> u64 {
     for k in 0..ids.len() {
-        if at64(in ids, k) == x {
+        if u64_at(in ids, k) == x {
             return k;
         }
     }
