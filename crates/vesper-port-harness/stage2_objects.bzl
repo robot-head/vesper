@@ -92,4 +92,6 @@ STAGE2_OBJECTS = [
     "simpulse",
     "hybrid_bounds_hoist",
     "hybrid_tensor_types",
+    "widen",
+    "hybrid_wasm_backend",
 ]
