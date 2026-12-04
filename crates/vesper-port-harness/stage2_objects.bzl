@@ -24,6 +24,7 @@ STAGE2_OBJECTS = [
     "bbr",
     "bench",
     "diagnostics",
+    "ebpf",
     "crucible",
     "flux",
     "fmt",
