@@ -11,6 +11,9 @@ use vesper_span::DiagnosticData;
 
 /// `vesper_span::Resource`, mirrored: the binding can only implement its
 /// trait for this crate's own types.
+// The `Res` prefix keeps the variants distinct from `@vesper/span`'s in the
+// driver closure (#3867), which the binding and the Vesper port share.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Res {
     ResSource,
