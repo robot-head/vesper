@@ -1498,6 +1498,31 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
         false,
         false,
     ),
+    (
+        "fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn pure() -> i64 { relay[eff []](1) } fn open[r: eff](value: i64) -> i64 eff [r] { relay[eff [r]](value) }",
+        true,
+        true,
+    ),
+    (
+        "effect Offset { fn offset() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn good() -> i64 eff [Offset] { relay[eff [Offset]](1) }",
+        true,
+        true,
+    ),
+    (
+        "effect Offset { fn offset() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn bad() -> i64 { relay[eff [Offset]](1) }",
+        false,
+        false,
+    ),
+    (
+        "linear effect Read { fn read() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } gen fn readings[r: eff]() -> i64 eff [Read | r] { yield relay[eff [r]](Read::read()); yield Read::read(); } gen fn single[r: eff](value: i64) -> i64 eff [r] { yield relay[eff [r]](value); } fn main() -> i64 { let mut source = readings[eff []](); let mut plain = single[eff []](2); let initial = plain.next(); let base = initial.unwrap_or(0); let observed = handle Read in { let a = source.next(); let b = source.next(); wrapping_add(a.unwrap_or(0), b.unwrap_or(0)) } with { return value => value, read(k) => k(20), }; wrapping_add(base, observed) }",
+        true,
+        true,
+    ),
+    (
+        "linear effect Read { fn adjust(value: i64) -> i64; } linear effect Offset { fn offset() -> i64; } fn supplied() -> i64 eff [Offset] { Offset::offset() } gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [Read | r] { yield Read::adjust(source()); } fn main() -> i64 { let mut cursor = readings[eff [Offset]](supplied); let first = handle Read in { handle Offset in { cursor.next() } with { return value => value, offset(k) => k(10), } } with { return value => value, adjust(value, k) => k(value), }; first.unwrap_or(0) }",
+        true,
+        false,
+    ),
 ];
 
 #[test]
