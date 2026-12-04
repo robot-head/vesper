@@ -4496,18 +4496,22 @@ impl<M: Module> Codegen<'_, '_, M> {
             PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
         }
     }
-    /// The word of a call to a callee with an [`inline_fail_row`]: the
-    /// Rust walk expands it in the caller (`call_function_into`'s
+    /// The word of a call to a callee with an [`inline_fail_row`]: the Rust
+    /// walk expands it in the caller (`call_function_into`'s
     /// `specialized_function` branch), so the word is only
     /// [`crate::codegen_swap::body::INLINE_CALL`], and the callee is found by
-    /// its name in the call instruction. Only the first shape has one: a
-    /// generic-free callee of scalar `in` parameters and a scalar result.
+    /// its name in the call instruction. Only these shapes have one: a
+    /// generic-free callee of a scalar result whose parameters are scalars
+    /// taken `in` or slices lent `inout`, from a whole local or a view with no
+    /// place (`call_function_into` passes the address of the slice's value).
     /// `None` for any other call, which leaves the body to the Rust walk.
     fn inline_call_word(
         &self,
         callee: &str,
         source: &Function,
+        args: &[crate::ir::Argument],
         span: &crate::ast::Span,
+        locals: &BTreeMap<String, Type>,
     ) -> Option<u64> {
         if self.world.dyn_objects.stubs.contains_key(callee)
             || self.world.dyn_objects.params.contains_key(callee)
@@ -4529,11 +4533,21 @@ impl<M: Module> Codegen<'_, '_, M> {
                 && Layout::of(self.world, t).is_ok_and(|l| !l.aggregate())
                 && scalar(t, &[]).is_ok()
         };
+        let lent_slice = |a: &crate::ir::Argument, p: &Param| {
+            p.pass == Pass::Inout
+                && a.pass == Pass::Inout
+                && crate::seq::is_slice_type(&p.ty)
+                && match &a.place {
+                    None => true,
+                    Some(place) => place.path.is_empty() && locals.contains_key(&place.root),
+                }
+        };
         (specialized_function(self.world, &f)
             && scalar_type(&f.result)
-            && f.params
-                .iter()
-                .all(|p| p.pass == Pass::In && scalar_type(&p.ty)))
+            && args.len() == f.params.len()
+            && f.params.iter().zip(args).all(|(p, a)| {
+                (p.pass == Pass::In && a.pass == Pass::In && scalar_type(&p.ty)) || lent_slice(a, p)
+            }))
         .then_some(crate::codegen_swap::body::INLINE_CALL)
     }
     /// The callee of an `Op::Call` that `call_function_into` lowers to one
@@ -4578,7 +4592,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             return None;
         }
         if inline_row {
-            return self.inline_call_word(callee, source, span);
+            return self.inline_call_word(callee, source, args, span, locals);
         }
         // The callee may borrow scalar locals `inout` (#2563): each such
         // argument is a whole local, passed by its address (a scratch word

@@ -494,6 +494,52 @@ fn vesper_call_words_inline_isa() {
     });
 }
 
+/// `INLINE_ISA`'s callees taking a slice `inout` (#5108): both sides answer
+/// the `INLINE_CALL` word for them too.
+const INLINE_ISA_SLICE: &str = "
+enum Oops {
+    Big,
+}
+fn fold(inout xs: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    if k > 100 {
+        Fail::raise(Oops::Big);
+    }
+    let ok = xs.try_set(0, wrapping_add(xs.len(), k));
+    if ok { 1 } else { 2 }
+}
+fn relay(inout xs: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    wrapping_add(fold(inout xs, k), fold(inout xs, wrapping_add(k, 1)))
+}
+fn main() -> u64 {
+    let mut v = ChunkSeq::new[u64]();
+    v.push(5);
+    handle Fail[Oops] in {
+        if Isa::supported[Avx2]() {
+            wrapping_add(relay(inout v.as_slice_mut(), 3), relay(inout v.as_slice_mut(), 200))
+        } else {
+            0
+        }
+    } with {
+        return value => value,
+        raise(error, resume) => 1000,
+    }
+}
+";
+
+/// The package's callee words match the Rust walk's for `INLINE_ISA_SLICE`.
+#[test]
+fn vesper_call_words_inline_isa_slice() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INLINE_ISA_SLICE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let t = entry("inline_isa_slice", &checked.world);
+        eprintln!("inline isa slice: {}", t.summary());
+        assert!(t.diffs.is_empty(), "{}", t.diffs.join("\n"));
+    });
+}
+
 /// The native-walk body differential, whose test sources call plain,
 /// `fail_only`, struct-result and small-enum functions.
 const BODY_TESTS: &[&str] =

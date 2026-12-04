@@ -630,10 +630,10 @@ pub const INST_ATOMIC: u64 = 136;
 pub const INST_BIND_VIEW: u64 = 137;
 // A call the Rust walk expands in its caller (#5717, #5108): a generic-free
 // callee whose row is `Fail[E]` beside `Isa[P]` (`native::inline_fail_row`),
-// of scalar `in` parameters and a scalar result. The words are the call's
-// slot, its argument count, each argument's read kind, each parameter's name,
-// then the callee's graph as a nested graph (`ir_graph` with a join block) in
-// a scope of the parameters alone.
+// of scalar `in` or slice `inout` parameters and a scalar result. The words
+// are the call's slot, its arguments as `INST_INOUT_CALL` lends them, each
+// parameter's name, then the callee's graph as a nested graph (`ir_graph`
+// with a join block) in a scope of the parameters alone.
 pub const INST_INLINE_CALL: u64 = 138;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
@@ -1871,11 +1871,10 @@ impl Gen {
     }
 
     // The words of `INST_INLINE_CALL` after its header (#5717): the call's
-    // slot, the argument count, each argument's read kind, each parameter's
+    // slot, the arguments as `INST_INOUT_CALL` lends them, each parameter's
     // name, then the callee `fi`'s graph with its calls the request's from
-    // this call's base (`handle_base`). False (the walk's) for any shape the
-    // walk's `inline_call_word` has no word for: the arguments are scalars
-    // passed `in`, and so is each parameter.
+    // this call's base (`handle_base`). False (the walk's) for any other shape:
+    // each parameter is a scalar taken `in` or a slice lent `inout`.
     fn body_inline_call(
         inout self,
         in h: Header,
@@ -1896,25 +1895,29 @@ impl Gen {
         if !self.body_scalar_type(ch.result) {
             return false;
         }
-        extra.push(call);
-        extra.push(n);
-        builtin_calls.push(call | INLINE_CALL_SLOT);
+        // Each parameter is a scalar taken `in` or a slice lent `inout`, and
+        // its argument is passed alike.
         for k in 0..n {
             let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
-            if self.program.op(at) != PASS_IN
-                || u64_at(in ch.ppass, k) != PASS_IN
-                || !self.body_scalar_type(n32(u64_at(in ch.pty, k)))
-            {
+            let pass = self.program.op(at);
+            let param_pass = u64_at(in ch.ppass, k);
+            let param_ty = n32(u64_at(in ch.pty, k));
+            let scalar_in =
+                pass == PASS_IN && param_pass == PASS_IN && self.body_scalar_type(param_ty);
+            let param_def = default_type(inout self.ctx.types, param_ty);
+            let slice_inout = pass == PASS_INOUT
+                && param_pass == PASS_INOUT
+                && self.body_is_slice(param_def);
+            if !scalar_in && !slice_inout {
                 return false;
             }
-            if !self.body_operand(in h, inc(at), inout ops) {
-                return false;
-            }
-            let read = self.body_kind(n32(u64_at(in h.vty, u64_at(in ops, k))));
-            if read == NONE64 {
-                return false;
-            }
-            extra.push(read);
+        }
+        extra.push(call);
+        builtin_calls.push(call | INLINE_CALL_SLOT);
+        // The arguments as `INST_INOUT_CALL` lends them: a count, then each
+        // one's tag and words.
+        if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
+            return false;
         }
         for k in 0..n {
             extra.push(u64_at(in ch.params, k));
@@ -5342,6 +5345,7 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
+                && kind != INST_INLINE_CALL
                 && kind != INST_ATOMIC
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE

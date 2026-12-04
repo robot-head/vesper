@@ -244,7 +244,7 @@ const INST_SEQ: u64 = 80;
 const INST_BIND_FUSED: u64 = 81;
 const INST_BIND_VIEW: u64 = 137;
 // `INST_INLINE_CALL` (#5717): a call the walk expands in its caller. Its
-// words are the call's slot, the argument count, each argument's read kind,
+// words are the call's slot, its arguments as `INST_INOUT_CALL` lends them,
 // each parameter's name, then the callee's graph as a nested graph.
 const INST_INLINE_CALL: u64 = 138;
 // The mark a plan puts on a call slot in its builtin list when the slot is an
@@ -6223,35 +6223,45 @@ impl Body {
             // in a scope of those alone, then the callee's graph with a join
             // block of its result (`nested`).
             let call_idx = w.next();
-            let nargs = w.next();
-            if call_idx >= self.callees.len() || nargs != n {
+            if call_idx >= self.callees.len() {
                 return false;
             }
             let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
             for k in 0..n {
-                if k != 0 && wrapping_add(self.early_temps.len(), 1) == n {
-                    temps.push(at32(in self.early_temps, wrapping_sub(k, 1)));
-                } else {
-                    temps.push(temp(inout b, self.value(at64(in ops, k))).id);
-                }
+                temps.push(temp(inout b, self.value(at64(in ops, k))).id);
             }
             self.early_temps = ChunkSeq::new[u32]();
             let home = self.home_pointer(inout b, in m, dest);
+            let nargs = w.next();
             let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            for k in 0..n {
-                let read = w.next();
-                let tv = Var { id: at32(in temps, k) };
-                args.push(body_operand(inout b, tv, read, self.optimize).id);
+            let mut ti: u64 = 0;
+            for k in 0..nargs {
+                let tag = w.next();
+                if !self.lend_arg(
+                    inout b,
+                    inout m,
+                    inout w,
+                    tag,
+                    in temps,
+                    n,
+                    inout ti,
+                    inout args
+                ) {
+                    return false;
+                }
+            }
+            if ti != n || nargs != args.len() {
+                return false;
             }
             let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            for k in 0..n {
+            for k in 0..nargs {
                 names.push(w.next());
             }
             let mut outer_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut outer_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
             swap(inout outer_names, inout self.snames);
             swap(inout outer_slots, inout self.sslots);
-            for k in 0..n {
+            for k in 0..nargs {
                 self.bind_param(inout b, at64(in names, k), Value { id: at32(in args, k) });
             }
             let result = self.nested(inout b, inout m, inout w);
@@ -6331,15 +6341,7 @@ impl Body {
             let mut ti: u64 = 0;
             for k in 0..nargs {
                 let tag = w.next();
-                if tag == ARG_IN {
-                    let read = w.next();
-                    if ti >= n {
-                        return false;
-                    }
-                    let tv = Var { id: at32(in temps, ti) };
-                    ti = wrapping_add(ti, 1);
-                    args.push(body_operand(inout b, tv, read, self.optimize).id);
-                } else if tag == ARG_INOUT {
+                if tag == ARG_INOUT {
                     let l = w.next();
                     let lane = w.next();
                     if l >= self.locals.len() {
@@ -6366,36 +6368,16 @@ impl Body {
                     lent_ptrs.push(ptr.id);
                     lent_lanes.push(lane);
                     args.push(ptr.id);
-                } else if tag == ARG_COPY {
-                    let copied = w.next();
-                    if ti >= n {
-                        return false;
-                    }
-                    let tv = Var { id: at32(in temps, ti) };
-                    ti = wrapping_add(ti, 1);
-                    let from = use_var(inout b, tv);
-                    let to = self.storage(inout b, in m, copied);
-                    copy_words(inout b, from, to, copied);
-                    args.push(to.id);
-                } else if tag == ARG_PLACE {
-                    // A struct or slice place lent `inout` (#2829): its
-                    // address (`Codegen::address`), nothing restored.
-                    // A slice's header is copied into fresh storage first
-                    // (`expr` of the local).
-                    let l = w.next();
-                    let copied = w.next();
-                    if l >= self.locals.len() {
-                        return false;
-                    }
-                    let address = self.place(inout b, inout w, l);
-                    if copied == 0 {
-                        args.push(address.id);
-                    } else {
-                        let to = self.storage(inout b, in m, copied);
-                        copy_words(inout b, address, to, copied);
-                        args.push(to.id);
-                    }
-                } else {
+                } else if !self.lend_arg(
+                    inout b,
+                    inout m,
+                    inout w,
+                    tag,
+                    in temps,
+                    n,
+                    inout ti,
+                    inout args
+                ) {
                     return false;
                 }
             }
@@ -7952,6 +7934,64 @@ impl Body {
         let slot = self.new_slot(var.id, 0, invalid(), false);
         self.snames.push(name);
         self.sslots.push(slot);
+    }
+
+    // One argument of a call that lends its places (`call_function_into`'s
+    // argument loop), other than a scalar local lent `inout`: an `in` one read
+    // back from its temporary, a copy of a slice header (a view with no place),
+    // or a struct or slice place's address (#2829), a slice's header copied
+    // into fresh storage first (`expr` of the local). False for any other tag.
+    fn lend_arg(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        tag: u64,
+        in temps: ChunkSeq[u32],
+        n: u64,
+        inout ti: u64,
+        inout args: ChunkSeq[u32]
+    ) -> bool eff [Ffi[Cranelift]] {
+        if tag == ARG_IN {
+            let read = w.next();
+            if ti >= n {
+                return false;
+            }
+            let tv = Var { id: at32(in temps, ti) };
+            ti = wrapping_add(ti, 1);
+            args.push(body_operand(inout b, tv, read, self.optimize).id);
+            return true;
+        }
+        if tag == ARG_COPY {
+            let copied = w.next();
+            if ti >= n {
+                return false;
+            }
+            let tv = Var { id: at32(in temps, ti) };
+            ti = wrapping_add(ti, 1);
+            let from = use_var(inout b, tv);
+            let to = self.storage(inout b, in m, copied);
+            copy_words(inout b, from, to, copied);
+            args.push(to.id);
+            return true;
+        }
+        if tag == ARG_PLACE {
+            let l = w.next();
+            let copied = w.next();
+            if l >= self.locals.len() {
+                return false;
+            }
+            let address = self.place(inout b, inout w, l);
+            if copied == 0 {
+                args.push(address.id);
+            } else {
+                let to = self.storage(inout b, in m, copied);
+                copy_words(inout b, address, to, copied);
+                args.push(to.id);
+            }
+            return true;
+        }
+        false
     }
 
     // `call_function_into`'s binding of an inlined callee's parameter (#5717):

@@ -4383,6 +4383,69 @@ fn vesper_inline_isa_callees_match() {
 /// optimizer settings, once per comparison (#5108, #5717).
 const MIN_INLINE_ISA_EMITTED: u64 = 4;
 
+/// `INLINE_ISA_SOURCE`'s callees with a slice lent `inout` (resonance's
+/// `v_ramp8(inout r: Slice[u32], ..)`, #5108, #5717): the walk binds the
+/// parameter to the address of the slice's value, from a whole local or a
+/// view with no place.
+const INLINE_SLICE_SOURCE: &str = "
+enum Oops {
+    Big,
+}
+fn fold(inout xs: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    if k > 100 {
+        Fail::raise(Oops::Big);
+    }
+    let ok = xs.try_set(0, wrapping_add(xs.len(), k));
+    if ok { 1 } else { 2 }
+}
+fn relay(inout xs: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    wrapping_add(fold(inout xs, k), fold(inout xs, wrapping_add(k, 1)))
+}
+fn main() -> u64 {
+    let mut v = ChunkSeq::new[u64]();
+    v.push(5);
+    v.push(6);
+    handle Fail[Oops] in {
+        if Isa::supported[Avx2]() {
+            wrapping_add(relay(inout v.as_slice_mut(), 3), relay(inout v.as_slice_mut(), 200))
+        } else {
+            0
+        }
+    } with {
+        return value => value,
+        raise(error, resume) => 1000,
+    }
+}
+";
+
+#[test]
+fn vesper_inline_slice_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INLINE_SLICE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("inline_slice", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "inline_slice: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_INLINE_SLICE_EMITTED,
+            "only {emitted} inline_slice functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `main` at both optimizer settings in the object world, once per
+/// comparison (the JIT world keeps the shared empty header with the walk, #5717).
+const MIN_INLINE_SLICE_EMITTED: u64 = 2;
+
 /// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
 /// passive for the frame, and a foreign operation is a direct call of its
 /// import symbol.
