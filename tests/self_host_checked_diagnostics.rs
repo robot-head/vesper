@@ -1436,7 +1436,7 @@ fn unused_trait_declarations_match_rust_or_decline() {
 
 /// Row-generic functions (`fn apply[e: eff]`): the source, whether Rust
 /// accepts it, and whether the Vesper chain certifies it. A valid program may
-/// still decline (a row bound to an effect), a failing one must not certify.
+/// still decline, a failing one must not certify.
 const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn main() -> u64 { apply(|x: u64| x, 1) }",
@@ -1451,6 +1451,36 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
         true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64]] { let f = |x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }; apply(f, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[i64]] { Fail::raise(1) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64], Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[i64], Fail[u64]] { apply(|x: u64| -> u64 eff [Fail[i64]] { Fail::raise(1) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
+        false,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 eff [Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
         false,
     ),
     (
