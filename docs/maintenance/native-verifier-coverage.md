@@ -4,17 +4,17 @@ Run `aspect ci measure-verifier-coverage` with Lean 4.35.0 and the pinned Wasmti
 
 ## Measured results
 
-In the standard library, compiler and CLIF samples, ordinary verification certified **8 of 27 annotated functions (29.6%)**. Those functions account for **9 of 49 written postconditions (18.4%)** and 18 independently checked model or refutation queries. The remaining 576 functions in these samples have no postcondition. These figures leave the plan's greater-than-90% VC goal unestablished. [Versioned results](native-verifier-coverage-v1.json)
+In the standard library, compiler and CLIF samples, ordinary verification certified **17 of 27 annotated functions (63.0%)**. Those functions account for **24 of 49 written postconditions (49.0%)** and 90 independently checked model or refutation queries. The remaining 576 functions in these samples have no postcondition. These figures leave the plan's greater-than-90% VC goal unestablished. [Versioned results](native-verifier-coverage-v1.json)
 
 | Population | Functions | With postconditions | Verified | Postconditions in verified functions / written | Checked queries |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Standard library | 125 | 17 | 5 | 6 / 34 | 12 |
-| Compiler | 377 | 9 | 2 | 2 / 14 | 4 |
+| Standard library | 125 | 17 | 11 | 18 / 34 | 32 |
+| Compiler | 377 | 9 | 5 | 5 / 14 | 56 |
 | CLIF | 101 | 1 | 1 | 1 / 1 | 2 |
-| Certificate package | 152 | 9 | 9 | 11 / 11 | 25 |
-| **All** | **755** | **36** | **17** | **20 / 60** | **43** |
+| Certificate package | 155 | 9 | 9 | 11 / 11 | 25 |
+| **All** | **758** | **36** | **26** | **35 / 60** | **115** |
 
-On the original 18 functions, the ordinary CLI returned 6 verified, 5 uncertified and 7 invalid. BTree's out-of-bounds fallback read now has a checked model and goal. FlatTable's total read has a checked model and goal for each arm and rejects a changed in-bounds result. All six newly specified graph and lexer helpers returned `invalid`. Across all 755 functions the report records 17 verified, 6 uncertified, 13 invalid and 719 missing contracts.
+On the original 18 functions, the ordinary CLI returned 8 verified, 3 uncertified and 7 invalid. BTree's out-of-bounds fallback read now has a checked model and goal. FlatTable's total read has a checked model and goal for each arm and rejects a changed in-bounds result. The graph fill helpers `filled32` and `filled_bool` and the stable sort's `write_next` now record a checked goal for each postcondition, so they verify instead of returning `uncertified`. FlatTable's `mix` still verifies only on the uncertified retry: the certified word path leaves its products by 64-bit constants unsettled, although it settles a product by a constant with seven or fewer set bits. All six newly specified graph and lexer helpers verify. Across all 758 functions the report records 26 verified, 3 uncertified, 7 invalid and 722 missing contracts.
 
 ## Sampling frame
 
