@@ -4379,11 +4379,9 @@ fn vesper_inline_isa_callees_match() {
     });
 }
 
-/// Nothing is emitted from Vesper yet: `plain_call` has no word for the
-/// `[Isa[Avx2], Fail[Oops]]` callee, so the body hook declines `relay` (emit
-/// check 9). Raise this to 2 (`relay` at both optimizer settings, once per
-/// comparison) when the inline arm lands (#5108).
-const MIN_INLINE_ISA_EMITTED: u64 = 0;
+/// `main` and the functions it inlines are emitted from Vesper at both
+/// optimizer settings, once per comparison (#5108, #5717).
+const MIN_INLINE_ISA_EMITTED: u64 = 4;
 
 /// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
 /// passive for the frame, and a foreign operation is a direct call of its

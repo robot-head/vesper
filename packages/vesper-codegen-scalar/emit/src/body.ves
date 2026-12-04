@@ -243,6 +243,13 @@ const INST_SEQ: u64 = 80;
 // An arm's `Bind` of a fused `try_get` (`seq_fused_bind`).
 const INST_BIND_FUSED: u64 = 81;
 const INST_BIND_VIEW: u64 = 137;
+// `INST_INLINE_CALL` (#5717): a call the walk expands in its caller. Its
+// words are the call's slot, the argument count, each argument's read kind,
+// each parameter's name, then the callee's graph as a nested graph.
+const INST_INLINE_CALL: u64 = 138;
+// The mark a plan puts on a call slot in its builtin list when the slot is an
+// `INST_INLINE_CALL`.
+const INLINE_CALL_SLOT: u64 = 4611686018427387904;
 // A constant table read and an array element (#2789, tables.ves): a table
 // every use only reads is its read-only data itself; a bounds check that
 // does not raise traps with `index_check`'s code.
@@ -1611,6 +1618,9 @@ pub struct Body {
     scapture_size: ChunkSeq[u64],
     saddr: ChunkSeq[u32],
     sreg: ChunkSeq[u64],
+    // Whether the slot is a parameter an inlined call bound (#5717): the
+    // walk keeps it a register under the nested graph's `NESTED_REGISTER`.
+    sbound: ChunkSeq[u64],
     snames: ChunkSeq[u64],
     sslots: ChunkSeq[u64],
     // The handlers in scope, outermost first: exit, dispatch and selector,
@@ -6207,6 +6217,50 @@ impl Body {
                 }
                 result
             }
+        } else if kind == INST_INLINE_CALL {
+            // `call_function_into`'s `specialized_function` branch (#5717):
+            // the arguments as for a call, bound to the callee's parameters
+            // in a scope of those alone, then the callee's graph with a join
+            // block of its result (`nested`).
+            let call_idx = w.next();
+            let nargs = w.next();
+            if call_idx >= self.callees.len() || nargs != n {
+                return false;
+            }
+            let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..n {
+                if k != 0 && wrapping_add(self.early_temps.len(), 1) == n {
+                    temps.push(at32(in self.early_temps, wrapping_sub(k, 1)));
+                } else {
+                    temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+                }
+            }
+            self.early_temps = ChunkSeq::new[u32]();
+            let home = self.home_pointer(inout b, in m, dest);
+            let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..n {
+                let read = w.next();
+                let tv = Var { id: at32(in temps, k) };
+                args.push(body_operand(inout b, tv, read, self.optimize).id);
+            }
+            let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..n {
+                names.push(w.next());
+            }
+            let mut outer_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut outer_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            swap(inout outer_names, inout self.snames);
+            swap(inout outer_slots, inout self.sslots);
+            for k in 0..n {
+                self.bind_param(inout b, at64(in names, k), Value { id: at32(in args, k) });
+            }
+            let result = self.nested(inout b, inout m, inout w);
+            swap(inout outer_names, inout self.snames);
+            swap(inout outer_slots, inout self.sslots);
+            if is_invalid(result) {
+                return false;
+            }
+            result
         } else if kind == INST_RAISE {
             // `Codegen::perform` of `Fail::raise` (#2657): the error's
             // `ir_temp` read back, then the handler clause in scope (the
@@ -7825,6 +7879,7 @@ impl Body {
         self.scapture_size.push(capture_size);
         self.saddr.push(address);
         self.sreg.push(if register { 1 } else { 0 });
+        self.sbound.push(0);
         slot
     }
 
@@ -7895,6 +7950,18 @@ impl Body {
         let var = declare_var(inout b, ty);
         def_var(inout b, var, v);
         let slot = self.new_slot(var.id, 0, invalid(), false);
+        self.snames.push(name);
+        self.sslots.push(slot);
+    }
+
+    // `call_function_into`'s binding of an inlined callee's parameter (#5717):
+    // `bind_name` of `v` under `name`, the slot marked as a bound parameter.
+    fn bind_param(inout self, inout b: Builder, name: u64, v: Value) eff [Ffi[Cranelift]] {
+        let ty = value_type(inout b, v);
+        let var = declare_var(inout b, ty);
+        def_var(inout b, var, v);
+        let slot = self.new_slot(var.id, 0, invalid(), false);
+        let _ = self.sbound.try_set(slot, 1);
         self.snames.push(name);
         self.sslots.push(slot);
     }
@@ -8041,6 +8108,14 @@ impl Body {
                 slot = self.new_slot(var, 0, invalid(), register);
                 self.snames.push(name);
                 self.sslots.push(slot);
+            } else if at64(in self.sbound, slot) != 0
+                && self.optimize
+                && (kind_word & NESTED_REGISTER) != 0
+                && at32(in self.saddr, slot) == invalid()
+            {
+                // A parameter the call bound for this graph stays a register
+                // when the graph's `register_locals` keep it one (#1278).
+                let _ = self.sreg.try_set(slot, 1);
             }
             self.locals.push(at32(in self.svar, slot));
             self.kinds.push(kind_word & KIND_MASK);
@@ -8952,8 +9027,11 @@ fn emit_body_words_why_divs(
             why = DECLINE_NO_CALLEE;
             return DECLINED;
         }
+        // A call the walk expands is a call the plan expands too, and the
+        // other way round (#5717).
         let word = at64(in callees, k);
-        if word != NO_CALLEE && (word & INLINE_CALL) != 0 {
+        let expands = word != NO_CALLEE && (word & INLINE_CALL) != 0;
+        if expands != has_call(in builtin_calls, k | INLINE_CALL_SLOT) {
             why = DECLINE_INLINE_CALL;
             return DECLINED;
         }
@@ -9012,6 +9090,7 @@ fn emit_body_words_why_divs(
         scapture_size: ChunkSeq::new[u64](),
         saddr: ChunkSeq::new[u32](),
         sreg: ChunkSeq::new[u64](),
+        sbound: ChunkSeq::new[u64](),
         snames: ChunkSeq::new[u64](),
         sslots: ChunkSeq::new[u64](),
         hexit: ChunkSeq::new[u32](),

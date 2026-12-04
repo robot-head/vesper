@@ -33,6 +33,9 @@ pub const HANDLER_FACTS: u64 = 6003937447104102728;
 pub const POOL_HANDLER_FACTS: u64 = 5498700876204622152;
 // A graph the program does not hold.
 const NO_GRAPH: u64 = 18446744073709551615;
+// How many graphs deep a call inlines its callee's graph: the walk's
+// `inline_depth` limit (`call_function_into`).
+const INLINE_DEPTH: u64 = 64;
 const NONE64: u64 = 18446744073709551615;
 const NONE32: u32 = 4294967295;
 
@@ -422,9 +425,14 @@ impl Gen {
         }
     }
 
-    // The number of calls the request lists for graph `fi`: its own, and
-    // at each handler those of its nested graphs.
+    // The number of calls the request lists for graph `fi`: its own, after
+    // an inlined one the calls of the graph it inlines (#5717), and at each
+    // handler those of its nested graphs.
     pub fn graph_call_count(in self, fi: u64) -> u64 {
+        self.graph_call_count_at(fi, 0)
+    }
+
+    fn graph_call_count_at(in self, fi: u64, depth: u64) -> u64 {
         if fi == NO_GRAPH || fi >= self.program.fn_count() {
             return 0;
         }
@@ -434,20 +442,25 @@ impl Gen {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
-                let op = self.program.inst(add(row.i0, ii)).op;
+                let x = add(row.i0, ii);
+                let op = self.program.inst(x).op;
                 if op == Op::Call {
                     n = inc(n);
+                    n = add(n, self.inline_call_count(x, depth));
                 } else if op == Op::Handle {
                     let r = self.handler_row(fi, hk);
                     hk = inc(hk);
                     if r != NONE64 {
                         let h = self.handler(r);
-                        n = add(n, self.graph_call_count(h.body));
-                        n = add(n, self.graph_call_count(h.ret_graph));
+                        n = add(n, self.graph_call_count_at(h.body, depth));
+                        n = add(n, self.graph_call_count_at(h.ret_graph, depth));
                         for j in 0..h.op_n {
                             n = add(
                                 n,
-                                self.graph_call_count(self.handler_op(add(h.op_a, j)).graph)
+                                self.graph_call_count_at(
+                                    self.handler_op(add(h.op_a, j)).graph,
+                                    depth
+                                )
                             );
                         }
                     }
@@ -457,10 +470,22 @@ impl Gen {
         n
     }
 
+    // The calls of the graph the call `x` inlines (0 for any other call):
+    // the request lists them after the call, `INLINE_DEPTH` levels deep as
+    // the walk inlines them.
+    fn inline_call_count(in self, x: u64, depth: u64) -> u64 {
+        let callee = self.inline_site(x);
+        if callee == NONE64 || depth >= INLINE_DEPTH {
+            return 0;
+        }
+        self.graph_call_count_at(callee, inc(depth))
+    }
+
     // The program instructions of nested graph `fi`'s calls, in the
-    // request's order (`native::graph_calls`): each `Op::Call`, and at each
-    // handler its nested graphs' calls, in instruction order.
-    fn graph_call_insts(in self, fi: u64, inout r#out: ChunkSeq[u64]) {
+    // request's order (`native::graph_calls`): each `Op::Call` followed by
+    // the calls of the graph it inlines, and at each handler its nested
+    // graphs' calls, in instruction order.
+    fn graph_call_insts(in self, fi: u64, depth: u64, inout r#out: ChunkSeq[u64]) {
         if fi == NO_GRAPH || fi >= self.program.fn_count() {
             return;
         }
@@ -473,32 +498,43 @@ impl Gen {
                 let op = self.program.inst(x).op;
                 if op == Op::Call {
                     r#out.push(x);
+                    self.inline_call_insts(x, depth, inout r#out);
                 } else if op == Op::Handle {
                     let r = self.handler_row(fi, hk);
                     hk = inc(hk);
-                    self.handle_call_insts(r, inout r#out);
+                    self.handle_call_insts(r, depth, inout r#out);
                 }
             }
         }
     }
 
+    // The calls of the graph the call `x` inlines (`native::inline_calls`).
+    fn inline_call_insts(in self, x: u64, depth: u64, inout r#out: ChunkSeq[u64]) {
+        let callee = self.inline_site(x);
+        if callee == NONE64 || depth >= INLINE_DEPTH {
+            return;
+        }
+        self.graph_call_insts(callee, inc(depth), inout r#out);
+    }
+
     // `native::handle_calls`: the calls of handler row `r`'s handled body,
     // `return` clause and operation clauses, in that order.
-    fn handle_call_insts(in self, r: u64, inout r#out: ChunkSeq[u64]) {
+    fn handle_call_insts(in self, r: u64, depth: u64, inout r#out: ChunkSeq[u64]) {
         if r == NONE64 {
             return;
         }
         let h = self.handler(r);
-        self.graph_call_insts(h.body, inout r#out);
-        self.graph_call_insts(h.ret_graph, inout r#out);
+        self.graph_call_insts(h.body, depth, inout r#out);
+        self.graph_call_insts(h.ret_graph, depth, inout r#out);
         for j in 0..h.op_n {
-            self.graph_call_insts(self.handler_op(add(h.op_a, j)).graph, inout r#out);
+            self.graph_call_insts(self.handler_op(add(h.op_a, j)).graph, depth, inout r#out);
         }
     }
 
     // The program instructions of function body `fi`'s nested calls
     // (`native::nested_calls`, which the request lists after the body's
-    // own calls): its handlers' nested graphs' calls, handler by handler.
+    // own calls): its handlers' nested graphs' calls and its inlined calls'
+    // graphs' calls, in instruction order.
     pub fn nested_call_insts(in self, fi: u64) -> ChunkSeq[u64] {
         let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let f = self.program.function(fi);
@@ -506,10 +542,14 @@ impl Gen {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
             for ii in 0..row.ic {
-                if self.program.inst(add(row.i0, ii)).op == Op::Handle {
+                let x = add(row.i0, ii);
+                let op = self.program.inst(x).op;
+                if op == Op::Handle {
                     let r = self.handler_row(fi, hk);
                     hk = inc(hk);
-                    self.handle_call_insts(r, inout r#out);
+                    self.handle_call_insts(r, 0, inout r#out);
+                } else if op == Op::Call {
+                    self.inline_call_insts(x, 0, inout r#out);
                 }
             }
         }
@@ -567,9 +607,15 @@ impl Gen {
                 if op == Op::Call && split {
                     grow_set(inout s.calls, off, c);
                     c = inc(c);
+                    // The graph an inlined call expands has its calls
+                    // listed after the handlers' so far (#5717).
+                    grow_set(inout s.bases, off, n);
+                    n = add(n, self.inline_call_count(x, 0));
                 } else if op == Op::Call {
                     grow_set(inout s.calls, off, n);
                     n = inc(n);
+                    grow_set(inout s.bases, off, n);
+                    n = add(n, self.inline_call_count(x, 0));
                 } else if op == Op::Handle {
                     let r = self.handler_row(fi, hk);
                     hk = inc(hk);
