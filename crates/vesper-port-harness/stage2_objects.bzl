@@ -59,6 +59,7 @@ STAGE2_OBJECTS = [
     "hybrid_place_ir",
     "hybrid_stack_bound",
     "highlight",
+    "ignis",
     "silicon",
     "kinetic",
     "kit",
@@ -93,4 +94,6 @@ STAGE2_OBJECTS = [
     "simpulse",
     "hybrid_bounds_hoist",
     "hybrid_tensor_types",
+    "widen",
+    "hybrid_wasm_backend",
 ]

@@ -22,11 +22,13 @@
 
 use @vesper/ast::{
     Ast, AdtNode, EffectDeclNode, EffectNode, EffectsNode, FieldNode, FnNode, GenericNode, ImplNode,
-    ItemNode, ParamNode, TypeNode, VariantNode, EX_BLOCK, EX_LITERAL, EX_NAME, LIT_INT,
-    ast_clone_in_heap, expr_at, list_at, list_len, lit_at, none, type_at, type_name
+    ConfNode, ItemNode, ParamNode, TraitNode, TraitRefNode, TypeNode, VariantNode, EX_BLOCK,
+    EX_FIELD, EX_LITERAL, EX_NAME, LIT_INT, ast_clone_in_heap, expr_at, list_at, list_len, lit_at,
+    none, type_at, type_name
 };
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::{pack_text};
+use @vesper/check-data::names::{GENERATOR_STREAM_PACKAGE};
 use @vesper/preludes::{
     atomics_source, option_source, regions_source, strings_source, trace_source, workers_source
 };
@@ -44,10 +46,10 @@ use self::trace::{asks_telemetrable, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
 use self::codes::{
     APOSTROPHE, CLOSE_BRACE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, DECIMAL, DIGIT_NINE,
-    DIGIT_ZERO, DOT, I_ADT, I_CONFORMANCE, I_EFFECT, I_FN, I_IMPL, I_TRAIT, MINUS, MODE_AFFINE,
-    MODE_COPY, MODE_LINEAR, MODE_NONE, NEWLINE, NO_MODALITY, OPEN_BRACE, OPEN_BRACKET, OPEN_PAREN,
-    PAIR, PIPE, SPACE, T_FN, T_INFER, T_NAMED, T_ROW, T_TUPLE, U32_BITS, U64_BITS, U8_BITS,
-    UNDERSCORE
+    DIGIT_ZERO, DOT, EX_STRUCT, I_ADT, I_CONFORMANCE, I_EFFECT, I_FN, I_IMPL, I_TRAIT, MINUS,
+    MODE_AFFINE, MODE_COPY, MODE_LINEAR, MODE_NONE, NEWLINE, NO_MODALITY, OPEN_BRACE, OPEN_BRACKET,
+    OPEN_PAREN, PAIR, PIPE, SPACE, T_FN, T_INFER, T_NAMED, T_ROW, T_TUPLE, U32_BITS, U64_BITS,
+    U8_BITS, UNDERSCORE
 };
 
 // The builtin declarations every world starts from (`World::collect`'s
@@ -2010,7 +2012,13 @@ fn gated_name(in a: Ast, sym: u32) -> bool {
         || path_head(in a, sym, "Ord")
         || path_head(in a, sym, "Hash")
         || head_is(in a, sym, "Ordering")
-        || head_is(in a, sym, "Tensor")
+}
+
+// A name that makes `tensor_types::active` true: the tensor and KV-cache names
+// and the wire field types. It elaborates the module only while the module
+// does not declare the prelude's names itself (`declares_tensor_prelude`).
+fn tensor_gated_name(in a: Ast, sym: u32) -> bool {
+    head_is(in a, sym, "Tensor")
         || head_is(in a, sym, "KvCachePool")
         || head_is(in a, sym, "KvPageLease")
         || head_is(in a, sym, "ActiveKvSeq")
@@ -2090,23 +2098,563 @@ fn has_text(in hay: Slice[u8], in needle: Str) -> bool {
 // it, so that its world is not `World::collect`'s. Conservative: any name,
 // type or item that could start an elaboration declines.
 pub fn declined(in source: Str, in a: Ast) -> bool {
-    a.m_bounds.len() > 0 || needs_frontend_without_bounds(in source, in a)
+    a.m_bounds.len() > 0 || frontend_syntax(in source, in a, false, false)
+}
+
+// `declined` for the core typing input only: unused trait declarations do not
+// stop it. The checked world's own tables (`decls_words`) still carry the
+// elaboration's trait metadata that this chain does not write.
+pub fn typing_declined(in source: Str, in a: Ast) -> bool {
+    a.m_bounds.len() > 0 || frontend_syntax(in source, in a, true, false)
+}
+
+// `typing_declined` for a module whose generators were lowered (#5756): the
+// stream conformances that lowering generates do not make it need the
+// frontend. Only the diagnostics read such a module; the world, declaration and
+// lowering inputs keep declining it, since Rust lowers generator frames
+// differently.
+pub fn typing_declined_with_lowered_generators(in source: Str, in a: Ast) -> bool {
+    a.m_bounds.len() > 0 || frontend_syntax(in source, in a, true, true)
 }
 
 // The diagnostic pass can report a failed Pact bound lookup before core
 // typing once it has ruled out the other elaborating frontends.
 pub fn needs_frontend_without_bounds(in source: Str, in a: Ast) -> bool {
+    frontend_syntax(in source, in a, false, false)
+}
+
+// `unused_traits_ok`: a module whose only frontend syntax is trait
+// declarations nothing names is the module `check::check` checks with those
+// declarations removed (`pact_frontend::base_module`): its Pact session has
+// no conformance to resolve and no call to rewrite, so the rest is plain core
+// typing. Its declaration diagnostics are the caller's (`declaration_diagnostics`).
+fn frontend_syntax(
+    in source: Str,
+    in a: Ast,
+    unused_traits_ok: bool,
+    lowered_generators: bool
+) -> bool {
     if a.m_model_uses.len() > 0 {
         return true;
     }
+    let mut traits = false;
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
-        // Traits and conformances.
-        if it.kind == I_TRAIT || it.kind == I_CONFORMANCE {
+        // Conformances, but for the stream conformances that lowering a
+        // generator generates when `lowered_generators`.
+        if it.kind == I_CONFORMANCE
+            && !(lowered_generators && generator_stream_conformance(in a, it.node))
+        {
+            return true;
+        }
+        if it.kind == I_TRAIT {
+            traits = true;
+        }
+    }
+    if traits && !(unused_traits_ok && traits_unused(in a)) {
+        return true;
+    }
+    needs_other_frontend(in source, in a)
+}
+
+// Whether a name is `head` or a path under it (`head::...`).
+fn names_path_under(in a: Ast, sym: u32, head: u32) -> bool {
+    if sym == none() || head == none() {
+        return false;
+    }
+    let text = name_text(in a, sym);
+    let prefix = name_text(in a, head);
+    let t = text.as_bytes();
+    let p = prefix.as_bytes();
+    if t.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if t.try_get(i) != p.try_get(i) {
+            return false;
+        }
+    }
+    t.len() == p.len()
+        || (t.len() > wrapping_add(p.len(), 1)
+            && t.try_get(p.len()) == Option::Some(COLON)
+            && t.try_get(wrapping_add(p.len(), 1)) == Option::Some(COLON))
+}
+
+// Whether every trait declaration of `a` is a bare set of method signatures
+// that no expression or type of the module names: no associated types, no
+// default bodies, no trait reference anywhere (bounds, supertraits,
+// conformances), and no use of the trait's name or of its method names.
+fn traits_unused(in a: Ast) -> bool {
+    if a.trait_refs.len() != 0 {
+        return false;
+    }
+    let mut heads = ChunkSeq::new[u32]();
+    let mut methods = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_TRAIT {
+            continue;
+        }
+        let t = match a.traits.get(idx_from_raw[TraitNode](it.node)) {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        if list_len(in a, t.assoc) != 0 {
+            return false;
+        }
+        heads.push(t.name);
+        for j in 0..list_len(in a, t.methods) {
+            let f = fn_node(in a, list_at(in a, t.methods, j));
+            if f.body != none() {
+                return false;
+            }
+            methods.push(f.name);
+        }
+    }
+    for k in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(k));
+        if e.kind == EX_NAME || e.kind == EX_STRUCT {
+            if sym_listed(in methods, e.a) {
+                return false;
+            }
+            for h in 0..heads.len() {
+                if names_path_under(in a, e.a, word32(in heads, h)) {
+                    return false;
+                }
+            }
+        } else if e.kind == EX_FIELD && sym_listed(in methods, e.b) {
+            return false;
+        }
+    }
+    for k in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(k));
+        if n.kind == T_NAMED {
+            for h in 0..heads.len() {
+                if names_path_under(in a, n.a, word32(in heads, h)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn sym_listed(in syms: ChunkSeq[u32], sym: u32) -> bool {
+    for i in 0..syms.len() {
+        if word32(in syms, i) == sym {
             return true;
         }
     }
-    needs_other_frontend(in source, in a)
+    false
+}
+
+// Whether conformance `id` is one that lowering a generator generated: its
+// state type implements a trait of the `$generator_stream` package with a
+// forwarder to `next`. Core typing checks nothing in it that the state's own
+// `next` does not already pass, and the diagnostics never mention it.
+fn generator_stream_conformance(in a: Ast, id: u32) -> bool {
+    let conf = conf_node(in a, id);
+    let package = match a.trait_refs.get(idx_from_raw[TraitRefNode](conf.trait_ref)) {
+        Option::Some(node) => node.package,
+        Option::None => return false,
+    };
+    package != none() && name_is(in a, package, GENERATOR_STREAM_PACKAGE)
+}
+
+fn conf_node(in a: Ast, id: u32) -> ConfNode {
+    a.confs.get_or(
+        idx_from_raw[ConfNode](id),
+        ConfNode {
+            model: none(),
+            public: false,
+            generics: 0,
+            trait_ref: none(),
+            self_ty: none(),
+            wheres: 0,
+            assoc: 0,
+            methods: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn trait_node(in a: Ast, id: u32) -> TraitNode {
+    a.traits.get_or(
+        idx_from_raw[TraitNode](id),
+        TraitNode {
+            name: none(),
+            public: false,
+            generics: 0,
+            assoc: 0,
+            methods: 0,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+const SELF_PARAM: Str = "self";
+const SELF_TYPE: Str = "Self";
+const SELF_PATH: Str = "Self::";
+
+// The only trait declaration named `name`, if there is exactly one.
+fn trait_named(in a: Ast, name: u32) -> Option[TraitNode] {
+    let mut count: u64 = 0;
+    let mut found = trait_node(in a, none());
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_TRAIT {
+            continue;
+        }
+        let t = trait_node(in a, it.node);
+        if t.name == name {
+            count = wrapping_add(count, 1);
+            found = t;
+        }
+    }
+    if count == 1 {
+        Option::Some(found)
+    } else {
+        Option::None
+    }
+}
+
+// A trait of bare method signatures: no associated types, no default bodies.
+fn plain_trait(in a: Ast, t: TraitNode) -> bool {
+    if list_len(in a, t.assoc) != 0 {
+        return false;
+    }
+    for j in 0..list_len(in a, t.methods) {
+        if fn_node(in a, list_at(in a, t.methods, j)).body != none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn declares_method(in a: Ast, t: TraitNode, name: u32) -> bool {
+    for j in 0..list_len(in a, t.methods) {
+        if fn_node(in a, list_at(in a, t.methods, j)).name == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether method lists `xs` and `ys` share a name.
+fn lists_share_name(in a: Ast, xs: u32, ys: u32) -> bool {
+    for i in 0..list_len(in a, xs) {
+        let n = fn_node(in a, list_at(in a, xs, i)).name;
+        for j in 0..list_len(in a, ys) {
+            if fn_node(in a, list_at(in a, ys, j)).name == n {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether `name` is the only ADT of the module of that name, without type
+// parameters, and no type alias takes the name.
+fn plain_adt_named(in a: Ast, name: u32) -> bool {
+    let mut count: u64 = 0;
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_ADT {
+            continue;
+        }
+        let x = adt_node(in a, it.node);
+        if x.name == name {
+            if list_len(in a, x.generics) != 0 {
+                return false;
+            }
+            count = wrapping_add(count, 1);
+        }
+    }
+    for k in 0..a.type_aliases.len() {
+        match a.type_aliases.at(k) {
+            Option::Some(t) => {
+                if t.name == name {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    count == 1
+}
+
+// Whether conformance `id` is `impl Trait for T` of a module's own trait of
+// bare signatures and ADT `T`, neither generic, with exactly the trait's
+// methods, each a method (a `self` first parameter) with a body and no type
+// parameters of its own.
+fn plain_conformance(in a: Ast, id: u32) -> bool {
+    let c = conf_node(in a, id);
+    if c.model != none()
+        || list_len(in a, c.generics) != 0
+        || list_len(in a, c.wheres) != 0
+        || list_len(in a, c.assoc) != 0
+    {
+        return false;
+    }
+    let r = match a.trait_refs.get(idx_from_raw[TraitRefNode](c.trait_ref)) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    if r.package != none() || list_len(in a, r.args) != 0 {
+        return false;
+    }
+    let t = match trait_named(in a, r.name) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    if list_len(in a, t.generics) != 0 || !plain_trait(in a, t) {
+        return false;
+    }
+    let ty = type_at(in a, c.self_ty);
+    if ty.kind != T_NAMED || list_len(in a, ty.b) != 0 || !plain_adt_named(in a, ty.a) {
+        return false;
+    }
+    if list_len(in a, c.methods) != list_len(in a, t.methods) {
+        return false;
+    }
+    for i in 0..list_len(in a, c.methods) {
+        let f = fn_node(in a, list_at(in a, c.methods, i));
+        if f.body == none() || list_len(in a, f.generics) != 0 || list_len(in a, f.params) == 0 {
+            return false;
+        }
+        if !name_is(in a, param_node(in a, list_at(in a, f.params, 0)).name, SELF_PARAM)
+            || !declares_method(in a, t, f.name)
+        {
+            return false;
+        }
+        for j in 0..i {
+            if fn_node(in a, list_at(in a, c.methods, j)).name == f.name {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether `sym` is `Self` or a path under it.
+fn self_path(in a: Ast, sym: u32) -> bool {
+    if sym == none() {
+        return false;
+    }
+    if name_is(in a, sym, SELF_TYPE) {
+        return true;
+    }
+    let text = name_text(in a, sym);
+    text_at(in text.as_bytes(), 0, in SELF_PATH)
+}
+
+// Whether `sym` is a path (`Head::tail`) whose last segment is `tail`.
+fn names_path_ending(in a: Ast, sym: u32, tail: u32) -> bool {
+    if sym == none() || tail == none() {
+        return false;
+    }
+    let text = name_text(in a, sym);
+    let last = name_text(in a, tail);
+    let t = text.as_bytes();
+    let p = last.as_bytes();
+    let cut = MEMBER_SEPARATOR.len();
+    if t.len() <= wrapping_add(p.len(), cut) {
+        return false;
+    }
+    let at = wrapping_sub(t.len(), p.len());
+    for i in 0..p.len() {
+        if t.try_get(wrapping_add(at, i)) != p.try_get(i) {
+            return false;
+        }
+    }
+    text_at(in t, wrapping_sub(at, cut), in MEMBER_SEPARATOR)
+}
+
+// Whether no expression or type of the module names a trait (`heads`), `Self`
+// or a path ending in a conformance method (`Circle::area`): the module's
+// trait calls are all receiver calls `x.m()`, which an inherent method of the
+// receiver's type answers once the conformances are `impl` blocks.
+fn conformance_names_plain(
+    in a: Ast,
+    in heads: ChunkSeq[u32],
+    in conformed: ChunkSeq[u32],
+    in methods: ChunkSeq[u32]
+) -> bool {
+    for k in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(k));
+        if e.kind != EX_NAME && e.kind != EX_STRUCT {
+            continue;
+        }
+        if self_path(in a, e.a) {
+            return false;
+        }
+        for h in 0..heads.len() {
+            if names_path_under(in a, e.a, word32(in heads, h)) {
+                return false;
+            }
+        }
+        for m in 0..methods.len() {
+            if names_path_ending(in a, e.a, word32(in methods, m)) {
+                return false;
+            }
+        }
+    }
+    // Parsing `impl Trait for T` leaves the type node of `Trait` behind: one
+    // per conformance of the trait, and no other.
+    let mut spare = ChunkSeq::new[u32]();
+    for i in 0..conformed.len() {
+        spare.push(word32(in conformed, i));
+    }
+    for k in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(k));
+        if n.kind != T_NAMED {
+            continue;
+        }
+        if self_path(in a, n.a) {
+            return false;
+        }
+        for h in 0..heads.len() {
+            let head = word32(in heads, h);
+            if n.a == head {
+                let mut left = false;
+                for s in 0..spare.len() {
+                    if word32(in spare, s) == head {
+                        let _ = spare.try_set(s, none());
+                        left = true;
+                        break;
+                    }
+                }
+                if !left {
+                    return false;
+                }
+            } else if names_path_under(in a, n.a, head) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// The module `a` with its conformances written as inherent `impl` blocks,
+// when its only frontend syntax is traits of bare signatures and `impl Trait
+// for T` conformances of them to ADTs of the module (`plain_conformance`),
+// each method of a type named once. Pact then resolves every trait call to
+// the one conformance method of its receiver's type, as the inherent lookup
+// does: the first pass of `pact_frontend::check_lowered_package` is core
+// typing of the base module plus one generated function per method, and a
+// call it cannot resolve this way (a receiver without the method, a generic
+// receiver) stays one core typing already declines (`trait_methods`). The
+// declaration diagnostics are the caller's (`declaration_diagnostics`), from
+// the module as written.
+pub fn plain_conformance_module(in source: Str, in a: Ast) -> Option[Ast] {
+    if a.m_bounds.len() > 0 || a.m_model_uses.len() > 0 || needs_other_frontend(in source, in a) {
+        return Option::None;
+    }
+    let mut confs = ChunkSeq::new[u32]();
+    let mut heads = ChunkSeq::new[u32]();
+    let mut methods = ChunkSeq::new[u32]();
+    let mut conformed = ChunkSeq::new[u32]();
+    let mut conformances: u64 = 0;
+    for i in 0..a.m_items.len() {
+        let id = word32(in a.m_items, i);
+        let it = item_node(in a, id);
+        if it.kind == I_CONFORMANCE {
+            conformances = wrapping_add(conformances, 1);
+            if !generator_stream_conformance(in a, it.node) {
+                confs.push(id);
+            }
+        } else if it.kind == I_TRAIT {
+            let t = trait_node(in a, it.node);
+            if !plain_trait(in a, t) {
+                return Option::None;
+            }
+            heads.push(t.name);
+        }
+    }
+    // Every trait reference is a conformance's: none in a bound, `where` or
+    // `dyn`.
+    if confs.len() == 0 || a.trait_refs.len() != conformances {
+        return Option::None;
+    }
+    for i in 0..confs.len() {
+        let x = conf_node(in a, item_node(in a, word32(in confs, i)).node);
+        if !plain_conformance(in a, item_node(in a, word32(in confs, i)).node) {
+            return Option::None;
+        }
+        let self_x = type_at(in a, x.self_ty).a;
+        match a.trait_refs.get(idx_from_raw[TraitRefNode](x.trait_ref)) {
+            Option::Some(r) => conformed.push(r.name),
+            Option::None => return Option::None,
+        }
+        for j in 0..i {
+            let y = conf_node(in a, item_node(in a, word32(in confs, j)).node);
+            if type_at(in a, y.self_ty).a == self_x
+                && lists_share_name(in a, x.methods, y.methods)
+            {
+                return Option::None;
+            }
+        }
+        for k in 0..list_len(in a, x.methods) {
+            methods.push(fn_node(in a, list_at(in a, x.methods, k)).name);
+        }
+        // An inherent method of that name would answer the call first.
+        for m in 0..a.m_items.len() {
+            let it = item_node(in a, word32(in a.m_items, m));
+            if it.kind != I_IMPL {
+                continue;
+            }
+            let b = impl_node(in a, it.node);
+            if type_name(in a, b.ty) == self_x && lists_share_name(in a, x.methods, b.methods) {
+                return Option::None;
+            }
+        }
+    }
+    if !conformance_names_plain(in a, in heads, in conformed, in methods) {
+        return Option::None;
+    }
+    let mut scratch = String::new();
+    let mut b = ast_clone_in_heap(in a, inout scratch);
+    for i in 0..confs.len() {
+        let id = word32(in confs, i);
+        let c = conf_node(in a, item_node(in a, id).node);
+        let im = b.impls
+            .alloc(ImplNode { ty: c.self_ty, generics: c.generics, methods: c.methods })
+            .raw();
+        let _ = b.items.set(idx_from_raw[ItemNode](id), ItemNode { kind: I_IMPL, node: im });
+    }
+    Option::Some(b)
+}
+
+// Whether `a` declares a type or effect named like one of
+// `tensor_types::RESERVED`.
+fn declares_tensor_prelude(in a: Ast) -> bool {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        let mut declared = none();
+        if it.kind == I_ADT {
+            declared = adt_node(in a, it.node).name;
+        } else if it.kind == I_EFFECT {
+            declared = effect_decl_node(in a, it.node).name;
+        }
+        if declared != none() && reserved_tensor_name(in a, declared) {
+            return true;
+        }
+    }
+    false
+}
+
+// `tensor_types::RESERVED`.
+fn reserved_tensor_name(in a: Ast, sym: u32) -> bool {
+    name_is(in a, sym, "Tensor")
+        || name_is(in a, sym, "KvCachePool")
+        || name_is(in a, sym, "KvPageLease")
+        || name_is(in a, sym, "ActiveKvSeq")
+        || name_is(in a, sym, "KvOomError")
+        || name_is(in a, sym, "Dims")
+        || name_is(in a, sym, "F32")
+        || name_is(in a, sym, "Bf16")
 }
 
 // Elaborations a declaration-only Pact check cannot do from the supplied AST.
@@ -2128,8 +2676,12 @@ pub fn needs_other_frontend(in source: Str, in a: Ast) -> bool {
             return true;
         }
     }
+    // A module that declares one of the tensor prelude's names is not one
+    // `tensor_types::active` elaborates (the lowered tensor modules are such).
+    let tensor_declared = declares_tensor_prelude(in a);
     for i in 0..a.names.len() {
-        if gated_name(in a, wrapping_u32(i)) {
+        let sym = wrapping_u32(i);
+        if gated_name(in a, sym) || (!tensor_declared && tensor_gated_name(in a, sym)) {
             return true;
         }
     }

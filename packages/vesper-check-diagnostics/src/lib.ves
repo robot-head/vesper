@@ -22,6 +22,11 @@
 // that run even after an error (atomics and workers, `Str` and `Slice`
 // placement, constants).
 //
+// A module with deferred generator shells (generators.ves) is lowered
+// first: core typing types the shells in place, `lower_deferred_generators`
+// lowers them, and the lowered module is what the chain checks. A shell the
+// lowering refuses is declined.
+//
 // Each diagnostic carries Rust's message, related labels and help: core
 // typing writes them (report.ves there), check-collect writes its own, and
 // an input with a core typing diagnostic whose message is not ported yet
@@ -33,8 +38,7 @@
 // `check::check(...).diagnostics` (every field, in order).
 
 use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
-use @vesper/ast::lower::{lower_source};
-use @vesper/check-collect::{collected_of, name_text, word32};
+use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-core-typing::exprs::{
@@ -46,13 +50,17 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
 use @vesper/check-pact::{declaration_diagnostics};
+use @vesper/check-tensor-types::{TensorStage, elaborate_module};
+use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
-    pact_declaration_input_words_of, typing_input_words_of, STANDALONE_PACT_IDENTITY
+    checked_typing_input_words_of, pact_declaration_input_words_of,
+    plain_conformance_input_words_of, STANDALONE_PACT_IDENTITY
 };
 use @vesper-std/arena::{idx_from_raw};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::declarations::{maybe_declaration_error};
-use self::effects::{effectful_fn_types, isa_profile_nodes, maybe_invalid_rows};
+use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
+use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use self::linear::{
     FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
@@ -141,6 +149,9 @@ const UNKNOWN_BOUND_PARAMETER_CODE: Str = "E0607";
 // Why an input is declined: the first that applies.
 const REASON_FRONTEND: Str = "frontend";
 const REASON_SKIPPED: Str = "skipped-function";
+// A receiver written with a pass that the checker cannot vouch for
+// (`generators.ves`).
+const REASON_RECEIVER: Str = "receiver-pass";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
 // A `ChunkSeq` place passed to a shared `Slice` operand: Rust checks the
@@ -733,7 +744,11 @@ fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
             // `generic_bounds` (E0205) of a bounded or row generic.
             for j in 0..widen_u64(decl.gn) {
                 let g = ck.ctx.world.generic(wrapping_add(widen_u64(decl.ga), j));
-                if g.row || g.bound < TyMode::Linear {
+                // A row generic takes a row (an effect-row argument of a
+                // different kind is E0205); a type generic takes no row.
+                let arg = u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), j));
+                let is_row = ck.ctx.types.node(arg).kind == TyKind::Row;
+                if g.row != is_row || (!g.row && g.bound < TyMode::Linear) {
                     return true;
                 }
             }
@@ -1074,8 +1089,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 // `check::check(source).diagnostics` into `d`, or the reason the chain
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
-    let a = lower_source(in source).ast;
-    checked_of(in source, in a, true, inout d)
+    match lowered_standalone(in source) {
+        ShellLowering::Lowered(a) => checked_of(in source, in a, true, inout d),
+        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+    }
 }
 
 // Pact reports declaration failures before resolving calls and checking any
@@ -1150,14 +1167,71 @@ fn report_function_bound(in a: Ast, failure: FunctionBoundFailure, inout d: Diag
     d.rows.push(row);
 }
 
+// A module that uses tensor types is checked as Rust checks it: lowered to core
+// syntax by `tensor_types` (@vesper/check-tensor-types), then typed like any
+// module, its diagnostics pointed back at the source. A module the lowering does
+// not carry through (it has tensor diagnostics, or items it leaves to Rust) is
+// checked as it is, which declines it with the elaborating frontends' reason.
+fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+    if standalone {
+        match elaborate_module(in a) {
+            TensorStage::TensorLowered(lowered) => {
+                let reason = checked_core(in source, in lowered.ast, true, inout d);
+                remap_rows(inout d, in lowered);
+                return reason;
+            },
+            TensorStage::NoTensors => {},
+            TensorStage::TensorRefused => {},
+        }
+    }
+    checked_core(in source, in a, standalone, inout d)
+}
+
+// `Elaborated::remap` of each diagnostic and each related label.
+fn remap_rows(inout d: Diags, in lowered: Elaborated) {
+    for i in 0..d.rows.len() {
+        let mut row = diag_at(in d.rows, i);
+        let start = lowered.remap_start(row.start, row.end);
+        row.end = lowered.remap_end(row.start, row.end);
+        row.start = start;
+        let ok = d.rows.try_set(i, row);
+    }
+    for i in 0..d.rels.len() {
+        let mut rel = rel_at(in d, i);
+        let start = lowered.remap_start(rel.start, rel.end);
+        rel.end = lowered.remap_end(rel.start, rel.end);
+        rel.start = start;
+        let ok = d.rels.try_set(i, rel);
+    }
+}
+
 // `checked` over the module `a` the caller lowered, `source` being the
 // text its spans index (a package graph's joined sources).
-fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
-    let words = typing_input_words_of(in source, in a);
-    if u64_at(in words, 0) != STREAM_BUILT {
-        if standalone && rejected_pact_declarations(in source, in a, inout d) {
-            return ChunkSeq::new[u8]();
+fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+    // Pact reports declaration failures first, whether or not the rest of the
+    // module is one core typing can take (unused trait declarations are).
+    if standalone && rejected_pact_declarations(in source, in a, inout d) {
+        return ChunkSeq::new[u8]();
+    }
+    // Plain conformances are `impl` blocks of their types for core typing.
+    if standalone {
+        match plain_conformance_module(in source, in a) {
+            Option::Some(plain) => return checked_typed(in source, in plain, true, inout d),
+            Option::None => (),
         }
+    }
+    checked_typed(in source, in a, false, inout d)
+}
+
+// `checked_of` once the Pact declarations passed. `plain`: `a` is a
+// `plain_conformance_module`, whose frontend syntax is already accounted for.
+fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> ChunkSeq[u8] {
+    let words = if plain {
+        plain_conformance_input_words_of(in source, in a)
+    } else {
+        checked_typing_input_words_of(in source, in a)
+    };
+    if u64_at(in words, 0) != STREAM_BUILT {
         match function_bound_failures(in source, in a) {
             Option::Some(failures) => {
                 for failure in failures.as_slice() {
@@ -1175,6 +1249,9 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
     let input_types = ctx.types.nodes.len();
     let mut ck = ck_new(sink ctx);
     check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    if !marked_receivers_supported(in a, inout ck) {
+        return reason_text(in REASON_RECEIVER);
+    }
     // `World::collect`'s diagnostics come first: they seed the checker's.
     let world = collected_of(in a);
     collect_rows(in world.c.diags.as_slice(), inout d);
@@ -1208,9 +1285,6 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
         return reason_text(in REASON_FROZEN);
     }
     if clean {
-        if effectful_fn_types(inout ck, ck.ctx.types.nodes.len()) {
-            return reason_text(in REASON_EFFECTS);
-        }
         if maybe_declaration_error(in a) {
             return reason_text(in REASON_DECLARATION);
         }
@@ -1347,8 +1421,11 @@ fn put_len_bytes(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) 
 // `check::check(source).diagnostics` in `push_diag_fields`' layout, for
 // the Rust-free front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
-    let a = lower_source(in source).ast;
-    checked_fields_in(in source, in a, true)
+    match lowered_standalone(in source) {
+        ShellLowering::Lowered(a) => checked_fields_in(in source, in a, true),
+        ShellLowering::Refused(refusal) =>
+            CheckedFields::Declined(reason_text(in refusal.reason())),
+    }
 }
 
 // `checked_fields` over the module `a` the caller lowered (a package

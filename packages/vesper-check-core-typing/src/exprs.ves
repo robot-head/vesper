@@ -256,6 +256,8 @@ const U_NOT: u32 = 1;
 const U_NEG: u32 = 2;
 const U_COMPLEMENT: u32 = 3;
 const U_CONVERT: u32 = 4;
+// A generator suspension of a deferred shell (the generator probe).
+const U_SUSPEND: u32 = 5;
 
 // Binary operator codes.
 const B_ADD: u32 = 1;
@@ -452,7 +454,8 @@ pub copy struct LoopF {
 pub copy struct CheckedFunction {
     start: u64,
     end: u64,
-    signature: u32
+    signature: u32,
+    body: u32
 }
 
 pub struct Ck {
@@ -827,7 +830,7 @@ impl Ck {
         }
     }
 
-    fn gen(in self, i: u64) -> Generic {
+    pub fn gen(in self, i: u64) -> Generic {
         match self.generics.try_get(i) {
             Option::Some(x) => x,
             Option::None => Generic { name: 0, bound: 0, row: false },
@@ -1429,8 +1432,22 @@ pub fn static_str_results(in ck: Ck) -> bool {
 fn foreign(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
     if node.kind == TyKind::Row {
-        // Only a region argument (`eff [label: Region]`) is typed here.
-        return row_label(in ck, ty) == 0;
+        // A region argument (`eff [label: Region]`) is typed here, and so is
+        // a row of effects whose arguments are (a written row argument of a
+        // row generic).
+        if row_label(in ck, ty) != 0 {
+            return false;
+        }
+        let row = ck.ctx.types.row(node.r2);
+        for i in 0..w(row.n) {
+            let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+            for j in 0..w(eff.n) {
+                if foreign(in ck, item(in ck.ctx.types, add(w(eff.a), j))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     if node.kind == TyKind::Fn {
         if foreign(in ck, node.r) {
@@ -2019,7 +2036,7 @@ fn same_args(inout ck: Ck, a: Inst, in a_args: ChunkSeq[u32], b: Inst) -> bool {
 }
 
 // `numeric::open`: a type holding an inference hole, a row or a function.
-fn open_type(in ck: Ck, ty: u32) -> bool {
+pub fn open_type(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
     if node.kind == TyKind::Infer || node.kind == TyKind::Row || node.kind == TyKind::Fn {
         return true;
@@ -2084,7 +2101,7 @@ pub fn lookup_alias(in ck: Ck, label: u32) -> u32 {
 // The capability label a labeled request names: its own `$` label, or
 // the label its source label is an alias of; 0 (and a skip) for a latent
 // label or a source label without an alias.
-fn request_label(inout ck: Ck, label: u32) -> u32 {
+pub fn request_label(inout ck: Ck, label: u32) -> u32 {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(wrapping_sub(label, 1), inout text);
     if starts_with(in text, LATENT_PREFIX) {
@@ -3239,6 +3256,13 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
 }
 
 fn unary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+    if ex.y == U_SUSPEND {
+        // The operand is typed with no expectation, so its span records the
+        // item type; the suspension resumes with `()`.
+        let hole = ck.ctx.types.infer;
+        let _item = expr_expected(inout ck, ex.x, hole);
+        return ck.ctx.types.unit;
+    }
     if ex.y == REGION_DEREF_WORD {
         return region_deref(inout ck, ex);
     }
@@ -3928,17 +3952,37 @@ fn require_named(inout ck: Ck, in name: Str, in args: ChunkSeq[u32]) {
     require_effect(inout ck, request);
 }
 
+// The row a call binds the callee's row variable to, when it has no tail:
+// `Checker::apply` requires its instances of the caller after the callee's
+// own. NONE32 when the call binds none (the handler's effects stay unknown).
+fn plain_bound_row(in ck: Ck, sig: FnSig, in vars: Vars) -> u32 {
+    let bound = vars.get(wrapping_sub(sig.row_tail, 1));
+    if bound == NONE32 || ck.ctx.types.node(bound).kind != TyKind::Row {
+        return NONE32;
+    }
+    let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+    if row.tail != 0 {
+        return NONE32;
+    }
+    bound
+}
+
 // `apply`'s requirement of the callee's row, its arguments substituted.
 fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
+    let mut bound = NONE32;
     if sig.row_tail != 0 {
-        // A row variable's instances (`vars[row]`): not ported; outside a
-        // closure they only leave the handler's effects unknown.
+        // A row variable's instances (`vars[row]`): followed only for a
+        // plain bound row; otherwise outside a closure they only leave the
+        // handler's effects unknown.
         if ck.frames.len() != 0 {
             ck.skip = true;
             return;
         }
-        mark_unknown(inout ck);
-        open_row(inout ck, sig);
+        bound = plain_bound_row(in ck, sig, in vars);
+        if bound == NONE32 {
+            mark_unknown(inout ck);
+            open_row(inout ck, sig);
+        }
     }
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
@@ -3956,11 +4000,30 @@ fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
         };
         require_effect(inout ck, request);
     }
+    if bound != NONE32 {
+        let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+        for i in 0..w(row.n) {
+            let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+            let start = n32(ck.inst_args.len());
+            for j in 0..w(eff.n) {
+                ck.inst_args.push(u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
+            }
+            let mut label = 0;
+            if eff.label != 0 {
+                label = request_label(inout ck, eff.label);
+                if ck.skip {
+                    return;
+                }
+            }
+            let request = Inst { name: eff.name, label: label, arg_start: start, arg_count: eff.n };
+            require_effect(inout ck, request);
+        }
+    }
 }
 
 // `capability_effects::is_capability_effect`: `ConstTime`, `Realtime`,
 // `DetFloat`, `ConstDenorm` and `Isa`.
-fn is_capability_effect(in ck: Ck, name: u32) -> bool {
+pub fn is_capability_effect(in ck: Ck, name: u32) -> bool {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout text);
     text_is(in text, CONST_TIME_EFFECT)
@@ -5067,6 +5130,12 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         if !followed && has_effectful_fn(in ck, node.r) {
             unported_argument(inout ck);
         }
+        // The row variable of a function value outside a closure and a
+        // handler: Rust accepts it where it is the checked function's own
+        // row's tail (`allowed.tail`), and reports E0406 elsewhere.
+        if !followed && row.tail != 0 && row.tail != ck.fsig(ck.current).row_tail {
+            unported_argument(inout ck);
+        }
         for i in 0..w(row.n) {
             let eff = ck.ctx.types.effect_at(add(w(row.a), i));
             let start = n32(ck.inst_args.len());
@@ -5731,7 +5800,7 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
                 }
             );
         }
-        callee_rows_unported(inout ck, sig, in capability);
+        callee_rows_unported(inout ck, sig, in capability, in vars);
     }
     let substituted = substitute(inout ck.ctx.types, sig.inferred, in vars);
     if sig.inst_count == 0 || !has_row_type(in ck, substituted) {
@@ -5972,12 +6041,13 @@ fn apply_args(
             break;
         }
         let generic = ck.gen(add(w(sig.generic_start), i));
-        if generic.row {
+        let targ = u32_at(in types, explicit);
+        explicit = inc(explicit);
+        if generic.row && ck.ctx.types.node(targ).kind != TyKind::Row {
+            // A row generic's written argument that is no row: not ported.
             ck.skip = true;
             return hole;
         }
-        let targ = u32_at(in types, explicit);
-        explicit = inc(explicit);
         note(inout ck, targ);
         vars.set(generic.name, targ);
     }
@@ -6396,7 +6466,8 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         ck.r#out.push(10);
         return;
     }
-    ck.checked_functions.push(CheckedFunction { start: start, end: end, signature: sig_index });
+    ck.checked_functions
+        .push(CheckedFunction { start: start, end: end, signature: sig_index, body: body });
     if ck.fn_actual != NONE32 {
         put(inout ck.r#out, "R ");
         debug_type(in ck.ctx.types, in ck.ctx.names, ck.fn_actual, inout ck.r#out);
