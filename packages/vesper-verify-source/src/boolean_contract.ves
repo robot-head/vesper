@@ -64,6 +64,7 @@ pub copy struct TrustedLemma {
 }
 
 pub struct Parser {
+    induction_query: bool,
     tokens: Tokens,
     pos: u64,
     last_end: u64,
@@ -72,7 +73,8 @@ pub struct Parser {
     mutable_params: u64,
     option_result: bool,
     pact_receiver: bool,
-    law_methods: ChunkSeq[Logic],
+    law_methods: ChunkSeq[self::pact_law::Interpretation],
+    law_self_params: u64,
     unit_result: bool,
     sequence_params: ChunkSeq[bool],
     chunk_sequence_params: u64,
@@ -232,38 +234,7 @@ pub fn expression(
         let old = spells(in p, in src, in PRE_STATE);
         advance(inout p);
         if take(inout p, @vesper/front::kinds::k_dot()) {
-            let method = match self::pact_contract::symbol(inout p, k_lower()) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            let mut index = p.params.len();
-            for i in 0..p.params.len() {
-                if p.params.try_get(i) == Option::Some(sym) {
-                    index = i;
-                    break;
-                }
-            }
-            if index >= p.params.len() || !take(inout p, k_l_paren()) {
-                return Option::None;
-            }
-            let mut bits = 0u64;
-            for row in 0..wrapping_mul(p.rows, 2) {
-                if (row & shl(1, index)) != 0 {
-                    bits = bits | shl(1, row);
-                }
-            }
-            let mut target: Option[Logic] = Option::None;
-            for d in p.law_methods {
-                if d.symbol == method {
-                    target = Option::Some(d);
-                    break;
-                }
-            }
-            let def = match target {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            match apply_with_receiver(inout p, in src, post, next, def, Option::Some(bits)) {
+            match self::pact_law::call(inout p, in src, post, next, sym) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             }
@@ -309,6 +280,9 @@ pub fn expression(
             let mut bits: u64 = 0;
             for i in 0..p.params.len() {
                 if p.params.try_get(i).unwrap_or(0) == sym {
+                    if (p.law_self_params & shl(1, i)) != 0 {
+                        break;
+                    }
                     found = true;
                     let index = if post && (p.mutable_params & shl(1, i)) != 0 {
                         self::state_contract::post_index(p.params.len(), p.mutable_params, i)
@@ -512,17 +486,7 @@ pub fn apply_table(
     depth: u64,
     def: Logic
 ) -> Option[u64] {
-    apply_with_receiver(inout p, in src, post, depth, def, Option::None)
-}
-fn apply_with_receiver(
-    inout p: Parser,
-    in src: Slice[u8],
-    post: bool,
-    depth: u64,
-    def: Logic,
-    receiver: Option[u64]
-) -> Option[u64] {
-    let args = match read_argument_tables(inout p, in src, post, depth, def.arity, receiver) {
+    let args = match read_argument_tables(inout p, in src, post, depth, def.arity, Option::None) {
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
@@ -1409,6 +1373,7 @@ fn check_file_collect(
         match self::ghost_linear::split(in bytes, in name, all) {
             self::ghost_linear::Module::InvalidGhostModule => return unlocated(INVALID),
             self::ghost_linear::Module::Erased(projected, selected) => {
+                @vesper/coma::receipt_stream::uncovered(inout receipts);
                 let text = match String::from_utf8(in projected.as_slice()) {
                     Option::Some(v) => v,
                     Option::None => return unlocated(INVALID),
@@ -1482,6 +1447,7 @@ fn check_executable_file(
         return unlocated(INVALID);
     }
     let mut p = Parser {
+        induction_query: batch.induction_query,
         tokens: tokens,
         pos: 0,
         last_end: 0,
@@ -1490,7 +1456,8 @@ fn check_executable_file(
         mutable_params: 0,
         option_result: false,
         pact_receiver: false,
-        law_methods: ChunkSeq::new[Logic](),
+        law_methods: ChunkSeq::new[self::pact_law::Interpretation](),
+        law_self_params: 0,
         unit_result: false,
         sequence_params: ChunkSeq::new[bool](),
         chunk_sequence_params: 0,
@@ -1533,6 +1500,7 @@ fn check_executable_file(
             emit,
             inout output
         ) {
+            @vesper/coma::receipt_stream::uncovered(inout receipts);
             return report;
         }
         p.pos = saved;
@@ -1551,6 +1519,7 @@ fn check_executable_file(
             emit,
             inout output
         ) {
+            @vesper/coma::receipt_stream::uncovered(inout receipts);
             return report;
         }
         p.pos = saved;
@@ -1569,6 +1538,7 @@ fn check_executable_file(
             emit,
             inout output
         ) {
+            @vesper/coma::receipt_stream::uncovered(inout receipts);
             return report;
         }
         p.pos = saved;
@@ -1587,12 +1557,34 @@ fn check_executable_file(
             emit,
             inout output
         ) {
+            @vesper/coma::receipt_stream::uncovered(inout receipts);
             return report;
         }
         p.pos = saved;
         p.last_end = end;
     }
-    if find(in src, in self::generic_slice_write::UPDATED.as_bytes()) != Option::None
+    if find(in src, in self::slice_word::CHUNK_SEQ.as_bytes()) != Option::None
+        && find(in src, in "view".as_bytes()) != Option::None
+        && find(in src, in ENSURES.as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::owned_sequence::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output
+        ) {
+            @vesper/coma::receipt_stream::uncovered(inout receipts);
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if (find(in src, in self::generic_slice_write::UPDATED.as_bytes()) != Option::None
+        || find(in src, in self::generic_slice_read::TRY_GET.as_bytes()) != Option::None)
         && find(in src, in ENSURES.as_bytes()) != Option::None
     {
         let saved = p.pos;
@@ -1603,7 +1595,9 @@ fn check_executable_file(
             in name,
             all,
             emit,
-            inout output
+            inout output,
+            budget,
+            inout receipts
         ) {
             return report;
         }
@@ -1636,8 +1630,9 @@ fn check_executable_file(
             inout receipts
         );
     }
-    if self::enum_proof::detected(in p, in src) {
-        if self::datatype_source::detected(in p, in src) {
+    let generic_proof = self::datatype_source::generic_proof(in p, in src);
+    if generic_proof || self::enum_proof::detected(in p, in src) {
+        if generic_proof || self::datatype_source::detected(in p, in src) {
             return self::datatype_source::check(
                 inout p,
                 in src,
@@ -1660,17 +1655,54 @@ fn check_executable_file(
             inout receipts
         );
     }
+    if self::datatype_layout::ordinary_context(in p, in src) {
+        let saved = p.pos;
+        let end = p.last_end;
+        let declared = p.declared.len();
+        let tape = @vesper/coma::receipt_stream::checkpoint(in receipts);
+        let report = self::datatype_source::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            budget,
+            emit,
+            inout output,
+            inout receipts
+        );
+        if report.status != INVALID {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+        p.declared.truncate(declared);
+        @vesper/coma::receipt_stream::rewind(inout receipts, tape);
+    }
     let mut shapes = ChunkSeq::new[self::record_layout::Shape]();
     let mut cancel_decl: Option[self::record_layout::CancelDecl] = Option::None;
-    let mut scalar_effects = ChunkSeq::new[u8]();
+    let mut errdefer: Option[self::record_layout::Name] = Option::None;
+    let mut scalar_projection = if find(in src, in self::word_effects::LINEAR_EFFECT.as_bytes())
+        != Option::None
+    {
+        match self::word_effects::discover_projection(inout p, in src) {
+            Option::Some(value) => value,
+            Option::None => return unlocated(INVALID),
+        }
+    } else {
+        self::word_effects::empty_projection()
+    };
     let mut pact = self::pact_contract::items();
     let mut contracts = ChunkSeq::new[Contract]();
     let mut bodies = ChunkSeq::new[ExecutableBody]();
     let mut erased = ChunkSeq::new[u8]();
     erased.extend(in src);
     let mut proved = false;
+    let mut after_imports = false;
     while kind(in p) != k_eof() {
         let start = w32(in p.tokens.start, p.pos);
+        if !spells(in p, in src, in "use") {
+            after_imports = true;
+        }
         if self::pact_contract::starts(inout p, in src) {
             let report = self::pact_contract::read(
                 inout p,
@@ -1708,8 +1740,19 @@ fn check_executable_file(
             continue;
         }
         if take_word(inout p, in src, in "use") {
-            if !self::standard_import::read(inout p, in src) {
-                return unlocated(INVALID);
+            let pos = p.pos;
+            let end = p.last_end;
+            if let Option::Some(imported) = self::errdefer_source::read(inout p, in src) {
+                if emit || after_imports || errdefer != Option::None {
+                    return unlocated(INVALID);
+                }
+                errdefer = Option::Some(imported);
+            } else {
+                p.pos = pos;
+                p.last_end = end;
+                if !self::standard_import::read(inout p, in src) {
+                    return unlocated(INVALID);
+                }
             }
             erase_span(inout erased, start, p.last_end);
             continue;
@@ -1754,6 +1797,7 @@ fn check_executable_file(
                     proved = true;
                 }
             } else if take_word(inout p, in src, in "proof") {
+                let before = receipts.audit_proofs;
                 let width = self::word_contract::signature_width(in p, in src);
                 let lemma_name = if self::boolean_set::detected(in p, in src) {
                     let (name, outcome) = self::boolean_set::check(
@@ -1767,14 +1811,25 @@ fn check_executable_file(
                     }
                     name
                 } else if width != 0 {
-                    let (name, outcome) = self::word_contract::check_with_evidence(
-                        inout p,
-                        in src,
-                        width,
-                        budget,
-                        receipts.seed,
-                        inout evidence
-                    );
+                    let (name, outcome) = if receipts.coverage_required {
+                        self::word_contract::check_with_receipts(
+                            inout p,
+                            in src,
+                            width,
+                            budget,
+                            inout receipts,
+                            inout evidence
+                        )
+                    } else {
+                        self::word_contract::check_with_evidence(
+                            inout p,
+                            in src,
+                            width,
+                            budget,
+                            receipts.seed,
+                            inout evidence
+                        )
+                    };
                     if outcome.status != VERIFIED {
                         return outcome;
                     }
@@ -1846,6 +1901,7 @@ fn check_executable_file(
                 };
                 p.ghost_names
                     .push(p.declared.try_get(wrapping_sub(p.declared.len(), 1)).unwrap_or(0));
+                @vesper/coma::receipt_stream::require_proofs_since(inout receipts, before, 1);
                 if all || same_name(in lemma_name.as_str(), in name) {
                     proved = true;
                 }
@@ -1861,15 +1917,10 @@ fn check_executable_file(
             }
             continue;
         }
-        if take_word(inout p, in src, in "linear") {
-            if !self::word_effects::linear_scalar_declaration(
-                inout p,
-                in src,
-                start,
-                inout scalar_effects
-            ) {
-                return unlocated(INVALID);
-            }
+        if errdefer != Option::None && self::errdefer_source::shadows_fail(inout p, in src) {
+            return unlocated(INVALID);
+        }
+        if self::word_effects::consume_linear_declaration(inout p, in src) {
             continue;
         }
         if take_word(inout p, in src, in "effect") {
@@ -1885,16 +1936,18 @@ fn check_executable_file(
             );
             continue;
         }
-        if self::record_layout::has_contract(inout p, in src, in shapes) {
+        if self::record_layout::has_contract(inout p, in src, in shapes, errdefer) {
             let mut fn_name = ChunkSeq::new[u8]();
-            let result = self::record_contract::verify(
+            let result = self::record_contract::verify_with_receipts(
                 inout p,
                 in src,
                 in shapes,
                 cancel_decl,
+                errdefer != Option::None,
                 budget,
                 inout erased,
-                inout fn_name
+                inout fn_name,
+                inout receipts
             );
             if result.status != VERIFIED {
                 return result;
@@ -1918,12 +1971,16 @@ fn check_executable_file(
             in src,
             inout erased
         ) {
+            @vesper/coma::receipt_stream::uncovered(inout receipts);
             if report.status != VERIFIED {
                 return report;
             }
             if all || same_name(in function_name.as_str(), in name) {
                 proved = true;
             }
+            continue;
+        }
+        if self::word_effects::consume_forwarder(inout p, inout scalar_projection) {
             continue;
         }
         let width = self::word_contract::signature_width(in p, in src);
@@ -1940,7 +1997,7 @@ fn check_executable_file(
                 width,
                 budget,
                 false,
-                in scalar_effects.as_slice(),
+                in scalar_projection.declarations.as_slice(),
                 inout erased,
                 inout receipts,
                 inout capture,
@@ -1950,6 +2007,7 @@ fn check_executable_file(
                 return report;
             }
             if let Option::Some(grade) = attached_stack {
+                @vesper/coma::receipt_stream::uncovered(inout receipts);
                 let bytes = erased.as_slice();
                 let entry = function_name.as_str();
                 let stack = self::stack_contract::check_attached(
@@ -1988,6 +2046,7 @@ fn check_executable_file(
             erase_span(inout erased, c.start, c.end);
         }
         if let Option::Some(grade) = attached_stack {
+            @vesper/coma::receipt_stream::uncovered(inout receipts);
             let bytes = erased.as_slice();
             let entry = contract.name.as_str();
             let stack = self::stack_contract::check_attached(grade, in bytes, p.last_end, in entry);
@@ -1997,6 +2056,9 @@ fn check_executable_file(
         }
         bodies.push(ExecutableBody { start: contract.body_start, end: contract.body_end });
         contracts.push(sink contract);
+    }
+    if !self::word_effects::projection_consumed(in scalar_projection) {
+        return unlocated(INVALID);
     }
     if bodies.len() == 0 {
         if pact.owners.len() > 0 {
@@ -2009,6 +2071,9 @@ fn check_executable_file(
         }
         if emit {
             output.extend(in erased.as_slice());
+        }
+        if receipts.coverage_required && receipts.complete && all && has_logic(in p) && !proved {
+            return unlocated(@vesper/coma::contract::DEFINITIONS_ONLY);
         }
         return unlocated(
             if proved || (all && has_logic(in p)) {
@@ -2079,11 +2144,95 @@ fn check_executable_file(
         }
     }
     let marked = self::transparent_call::affected(in lowered, in required);
-    let mut found = proved || (all && has_logic(in p));
+    let mut selected = ChunkSeq::new[u64]();
     for i in 0..contracts.len() {
-        match contracts.try_get(i) {
+        if let Option::Some(c) = contracts.try_get(i) {
+            if all || same_name(in c.name.as_str(), in name) {
+                selected.push(i);
+            }
+        }
+    }
+    let found = selected.len() != 0 || proved || (all && has_logic(in p));
+    if !found {
+        return unlocated(INVALID);
+    }
+    if receipts.coverage_required
+        && receipts.complete
+        && all
+        && has_logic(in p)
+        && !proved
+        && selected.len() == 0
+    {
+        return unlocated(@vesper/coma::contract::DEFINITIONS_ONLY);
+    }
+    let mut checks = PendingPosts {
+        lowered: lowered,
+        contracts: contracts,
+        selected: selected,
+        marked: marked,
+        required: required,
+        function: 0,
+        clause: 0,
+        entered: false
+    };
+    // The CLI drives the same checked module one obligation at a time, so a
+    // missed prepass resumes at the solver without reparsing or relowering.
+    if batch.replay.prepass_ms != 0 && !emit && !collect && checks.selected.len() != 0 {
+        batch.pending = Option::Some(sink checks);
+        return unlocated(UNKNOWN);
+    }
+    loop {
+        match next_post(inout checks, budget, inout receipts, inout batch) {
+            PostStep::ChecksFinished(report) => {
+                if emit && report.status == VERIFIED {
+                    output.extend(in erased.as_slice());
+                }
+                return report;
+            },
+            PostStep::PostReady => {
+                let report = solve_post(
+                    inout checks,
+                    budget,
+                    inout receipts,
+                    inout capture,
+                    inout evidence,
+                    inout batch
+                );
+                if report.status != VERIFIED {
+                    return report;
+                }
+            },
+        }
+    }
+}
+
+pub struct PendingPosts {
+    lowered: L,
+    contracts: ChunkSeq[Contract],
+    selected: ChunkSeq[u64],
+    marked: ChunkSeq[bool],
+    required: ChunkSeq[self::transparent_call::Requirement],
+    function: u64,
+    clause: u64,
+    entered: bool
+}
+pub copy enum PostStep {
+    PostReady,
+    ChecksFinished(Report)
+}
+
+pub fn next_post(
+    inout checks: PendingPosts,
+    budget: u64,
+    inout receipts: Receipts,
+    inout batch: self::component_cache::Batch
+) -> PostStep {
+    while checks.function < checks.selected.len() {
+        let i = checks.selected.try_get(checks.function).unwrap_or(checks.contracts.len());
+        match checks.contracts.try_get(i) {
+            Option::None => return PostStep::ChecksFinished(unlocated(INVALID)),
             Option::Some(contract) => {
-                if all || same_name(in contract.name.as_str(), in name) {
+                if !checks.entered {
                     self::component_cache::exchange(
                         inout batch,
                         contract.name_start,
@@ -2091,12 +2240,12 @@ fn check_executable_file(
                         inout receipts
                     );
                     let calls = self::transparent_call::check_requirements(
-                        in lowered,
+                        in checks.lowered,
                         in contract.name.as_str(),
                         contract.arity,
                         contract.pre,
-                        in marked,
-                        in required,
+                        in checks.marked,
+                        in checks.required,
                         budget,
                         inout receipts
                     );
@@ -2107,116 +2256,193 @@ fn check_executable_file(
                             false,
                             inout receipts
                         );
-                        return calls;
+                        return PostStep::ChecksFinished(calls);
                     }
-                    let report = check_posts(
-                        in lowered,
-                        in contract,
-                        budget,
-                        inout receipts,
-                        inout capture,
-                        inout evidence,
-                        inout batch.replay
-                    );
-                    self::component_cache::exchange(
-                        inout batch,
-                        contract.name_start,
-                        false,
-                        inout receipts
-                    );
-                    if report.status != VERIFIED {
-                        return report;
-                    }
-                    found = true;
+                    checks.entered = true;
                 }
+                if checks.clause < contract.posts.len() {
+                    return PostStep::PostReady;
+                }
+                self::component_cache::exchange(
+                    inout batch,
+                    contract.name_start,
+                    false,
+                    inout receipts
+                );
             },
-            Option::None => return unlocated(INVALID),
         }
+        checks.entered = false;
+        checks.function = wrapping_add(checks.function, 1);
+        checks.clause = 0;
     }
-    if found && emit {
-        output.extend(in erased.as_slice());
-    }
-    unlocated(if found { VERIFIED } else { INVALID })
+    PostStep::ChecksFinished(unlocated(VERIFIED))
 }
 
-fn check_posts(
+fn plan_for(
     in lowered: L,
     in contract: Contract,
+    post: Postcondition,
+    budget: u64
+) -> Option[self::replay::ReplayPlan] {
+    self::replay::prepare_contract(
+        in lowered,
+        in contract.name.as_str(),
+        contract.name_start,
+        contract.arity,
+        contract.mutable_params,
+        contract.unit_result,
+        contract.pre,
+        post.table,
+        budget
+    )
+}
+
+pub fn prepass_plan(in checks: PendingPosts, budget: u64) -> Option[self::replay::ReplayPlan] {
+    replay_post_plan(in checks, budget, Option::None)
+}
+
+// Annotated loops go to the checker first. Replay a refuted return after the
+// checker has discharged the loop obligations and identified this exact post.
+pub fn replay_post_plan(
+    in checks: PendingPosts,
+    budget: u64,
+    checked: Option[Report]
+) -> Option[self::replay::ReplayPlan] {
+    let i = checks.selected.try_get(checks.function)?;
+    match checks.contracts.try_get(i) {
+        Option::Some(c) => {
+            if c.pre == 0 {
+                return Option::None;
+            }
+            let mut clause = checks.clause;
+            match checked {
+                Option::None => {
+                    if c.loops.len() != 0 {
+                        return Option::None;
+                    }
+                },
+                Option::Some(r) => {
+                    if c.loops.len() == 0 || clause == 0 || r.status != REFUTED {
+                        return Option::None;
+                    }
+                    clause = wrapping_sub(clause, 1);
+                },
+            }
+            let p = c.posts.try_get(clause)?;
+            if let Option::Some(r) = checked {
+                if r.start != p.start || r.end != p.end {
+                    return Option::None;
+                }
+            }
+            plan_for(in checks.lowered, in c, p, budget)
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn concrete_failure(
+    in checks: PendingPosts,
+    inout receipts: Receipts,
+    inout batch: self::component_cache::Batch
+) -> Report {
+    let i = checks.selected.try_get(checks.function).unwrap_or(checks.contracts.len());
+    if let Option::Some(c) = checks.contracts.try_get(i) {
+        self::component_cache::exchange(inout batch, c.name_start, false, inout receipts);
+        if let Option::Some(p) = c.posts.try_get(checks.clause) {
+            return Report { status: REFUTED, start: p.start, end: p.end };
+        }
+    }
+    unlocated(INVALID)
+}
+
+pub fn solve_post(
+    inout checks: PendingPosts,
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises,
+    inout batch: self::component_cache::Batch
+) -> Report {
+    let i = checks.selected.try_get(checks.function).unwrap_or(checks.contracts.len());
+    if let Option::Some(c) = checks.contracts.try_get(i) {
+        if let Option::Some(post) = c.posts.try_get(checks.clause) {
+            let report = check_post(
+                in checks.lowered,
+                in c,
+                post,
+                budget,
+                inout receipts,
+                inout capture,
+                inout evidence,
+                inout batch.replay
+            );
+            if report.status != VERIFIED {
+                self::component_cache::exchange(inout batch, c.name_start, false, inout receipts);
+            }
+            checks.clause = wrapping_add(checks.clause, 1);
+            return report;
+        }
+    }
+    unlocated(INVALID)
+}
+
+fn check_post(
+    in lowered: L,
+    in contract: Contract,
+    post: Postcondition,
     budget: u64,
     inout receipts: Receipts,
     inout capture: Capture,
     inout evidence: self::premise_core::Premises,
     inout deferred: self::replay::DeferredReplay
 ) -> Report {
-    for j in 0..contract.posts.len() {
-        match contract.posts.try_get(j) {
-            Option::Some(post) => {
-                let mut failure: Option[Failure] = Option::None;
-                let status = verify(
+    let mut failure: Option[Failure] = Option::None;
+    let before = receipts.audit_proofs;
+    let status = verify(
+        in lowered,
+        in contract,
+        contract.pre,
+        post.table,
+        budget,
+        inout failure,
+        inout receipts
+    );
+    if status != VERIFIED {
+        if status == REFUTED && capture == Capture::Requested {
+            if deferred.enabled {
+                deferred.plan = plan_for(in lowered, in contract, post, budget);
+            } else if deferred.prepass_ms == 0 {
+                if let Option::Some(w) = self::replay::find_contract(
                     in lowered,
-                    in contract,
+                    in contract.name.as_str(),
+                    contract.name_start,
+                    contract.arity,
+                    contract.mutable_params,
+                    contract.unit_result,
                     contract.pre,
                     post.table,
-                    budget,
-                    inout failure,
-                    inout receipts
-                );
-                if status != VERIFIED {
-                    if status == REFUTED && capture == Capture::Requested {
-                        if deferred.enabled {
-                            deferred
-                                .plan = self::replay::prepare(
-                                    in lowered,
-                                    in contract.name.as_str(),
-                                    contract.name_start,
-                                    contract.arity,
-                                    contract.pre,
-                                    post.table,
-                                    budget
-                                );
-                        } else {
-                            match self::replay::find(
-                                in lowered,
-                                in contract.name.as_str(),
-                                contract.arity,
-                                contract.pre,
-                                post.table,
-                                budget
-                            ) {
-                                Option::Some(w) => {
-                                    let mut witness = w;
-                                    witness.name_start = contract.name_start;
-                                    witness
-                                        .name_end = wrapping_add(
-                                            contract.name_start,
-                                            contract.name.len()
-                                        );
-                                    capture = Capture::Recorded(witness);
-                                },
-                                Option::None => {},
-                            }
-                        }
-                    }
-                    match failure {
-                        Option::Some(v) =>
-                            return Report { status: v.status, start: v.start, end: v.end },
-                        Option::None => {},
-                    }
-                    if status == VACUOUS {
-                        self::premise_core::explain(
-                            in contract.requirements,
-                            contract.rows,
-                            budget,
-                            inout evidence
-                        );
-                    }
-                    return Report { status: status, start: post.start, end: post.end };
+                    budget
+                ) {
+                    capture = Capture::Recorded(w);
                 }
-                explain_executable(in lowered, in contract, post.table, budget, inout evidence);
-            },
-            Option::None => return unlocated(INVALID),
+            }
         }
+        match failure {
+            Option::Some(v) => return Report { status: v.status, start: v.start, end: v.end },
+            Option::None => {},
+        }
+        if status == VACUOUS {
+            self::premise_core::explain(
+                in contract.requirements,
+                contract.rows,
+                budget,
+                inout evidence
+            );
+        }
+        return Report { status: status, start: post.start, end: post.end };
     }
+    @vesper/coma::receipt_stream::require_proofs_since(inout receipts, before, 1);
+    explain_executable(in lowered, in contract, post.table, budget, inout evidence);
     unlocated(VERIFIED)
 }
 pub fn check(in source: Str, in name: Str, budget: u64) -> u64 {
@@ -2288,6 +2514,7 @@ pub fn file_report_with_batch(
     batch.trust_policy.admitted.clear();
     batch.trust_policy.denied = Option::None;
     batch.replay.plan = Option::None;
+    batch.pending = Option::None;
     match capture {
         Capture::Recorded(_) => capture = Capture::Requested,
         Capture::RecordedWord(_) => capture = Capture::Requested,

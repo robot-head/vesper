@@ -8,6 +8,8 @@ use self::cdcl::{SAT, UNSAT, UNKNOWN, Result as SearchResult, search_seeded};
 use @vesper/cert::{check_model, check_refutation, check_rup};
 use self::dpll::LITERAL_RADIX;
 
+const MAX_LITERAL_SUM_GATES: u64 = 4096;
+
 pub copy enum Operator {
     WordAdd,
     WordSub,
@@ -28,6 +30,58 @@ fn complement(in bits: ChunkSeq[u64]) -> ChunkSeq[u64] {
         result.push(opposite(wire));
     }
     result
+}
+
+fn literal_word(in bits: ChunkSeq[u64], zero: u64) -> bool {
+    for wire in bits {
+        if wire != zero && wire != opposite(zero) {
+            return false;
+        }
+    }
+    true
+}
+
+// Keep certified ground sums as literal operands of later circuits. This
+// prevents a guarded choice between two literals from retaining their adders.
+fn literal_sum(
+    in g: Builder,
+    in a: ChunkSeq[u64],
+    in b: ChunkSeq[u64],
+    in sum: ChunkSeq[u64]
+) -> Option[ChunkSeq[u64]] {
+    if g.left.len() > MAX_LITERAL_SUM_GATES {
+        return Option::None;
+    }
+    let zero = @vesper/cert::bitvec::false_wire(g.inputs, in g.left, in g.right)?;
+    if !literal_word(in a, zero) || !literal_word(in b, zero) {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[u64]();
+    for i in 0..sum.len() {
+        let wire = sum.try_get(i)?;
+        let mut literal: Option[u64] = Option::None;
+        for prior in 0..i {
+            if sum.try_get(prior) == Option::Some(wire) {
+                literal = result.try_get(prior);
+                break;
+            }
+        }
+        let canonical = match literal {
+            Option::Some(v) => v,
+            Option::None => {
+                let set = @vesper/cert::bitvec::ground_constant(
+                    g.inputs,
+                    in g.left,
+                    in g.right,
+                    wire,
+                    MAX_LITERAL_SUM_GATES
+                )?;
+                if set { opposite(zero) } else { zero }
+            },
+        };
+        result.push(canonical);
+    }
+    Option::Some(result)
 }
 pub fn combine(
     inout g: Builder,
@@ -248,6 +302,29 @@ fn build_word(
     in b: ChunkSeq[u64],
     op: Operator
 ) -> Option[ChunkSeq[u64]] {
+    if op == Operator::WordMultiply || op == Operator::WordAdd {
+        if let Option::Some(bits) = @vesper/cert::bitvec::literal_arithmetic(
+            g.inputs,
+            in g.left,
+            in g.right,
+            in a,
+            in b,
+            op == Operator::WordMultiply
+        ) {
+            return Option::Some(bits);
+        }
+    }
+    if op == Operator::WordAdd {
+        if let Option::Some(bits) = @vesper/cert::bitvec::simple_sum(
+            g.inputs,
+            in g.left,
+            in g.right,
+            in a,
+            in b
+        ) {
+            return Option::Some(bits);
+        }
+    }
     if op == Operator::WordMultiply {
         let product = match self::bitvec::wrapping_product(inout g, in a, in b) {
             Option::Some(v) => v,
@@ -299,11 +376,14 @@ fn build_word(
         } else {
             lhs.extend(in a.as_slice());
         }
-        let v = match add_wrapping(inout g, in lhs, in b) {
+        let mut v = match add_wrapping(inout g, in lhs, in b) {
             Option::Some(v) => v,
             Option::None => return Option::None,
         };
         if check_add(g.inputs, in g.left, in g.right, in lhs, in b, in v) {
+            if let Option::Some(literal) = literal_sum(in g, in lhs, in b, in v) {
+                v = literal;
+            }
             if op == Operator::WordSub {
                 return Option::Some(complement(in v));
             }
@@ -400,6 +480,16 @@ fn reduced_predicate(
     in b: ChunkSeq[u64],
     less: bool
 ) -> Option[u64] {
+    if let Option::Some(wire) = @vesper/cert::bitvec::literal_predicate(
+        g.inputs,
+        in g.left,
+        in g.right,
+        in a,
+        in b,
+        less
+    ) {
+        return Option::Some(wire);
+    }
     if less {
         match @vesper/cert::bitvec::order_boundary(g.inputs, in g.left, in g.right, in a, in b) {
             Option::Some(test) => {
@@ -524,6 +614,7 @@ pub fn constant_status(in g: Builder, lit: u64, budget: u64) -> u64 {
 pub struct WordQuery {
     inputs: u64,
     cone: self::aig::Cone,
+    pub reduced_root: u64,
     pub cnf: self::aig::Cnf,
 }
 
@@ -561,7 +652,7 @@ pub fn checked_query(in g: Builder, lit: u64, budget: u64) -> Option[WordQuery] 
         cnf.literals.extend(in unit.as_slice());
         cnf.offsets.push(cnf.literals.len());
     }
-    Option::Some(WordQuery { inputs: g.inputs, cone: cone, cnf: cnf })
+    Option::Some(WordQuery { inputs: g.inputs, cone: cone, reduced_root: root, cnf: cnf })
 }
 
 pub fn solve_query(in query: WordQuery, budget: u64, seed: u64) -> SearchResult {

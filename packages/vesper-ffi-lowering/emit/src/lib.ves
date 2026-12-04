@@ -106,6 +106,9 @@ const SIGNED_BIT: u64 = 256;
 const BITS_MASK: u64 = 255;
 const WORD_BITS: u64 = 64;
 const BYTE_BITS: u64 = 8;
+const U32_BITS: u64 = 32;
+const U32_BYTES: u64 = U32_BITS / BYTE_BITS;
+const WORD_BYTES: u64 = WORD_BITS / BYTE_BITS;
 
 // ---------------------------------------------------------------------------
 // Request words.
@@ -340,17 +343,21 @@ fn cstr(
     r#out.push(value_word(nul_at));
 }
 
-fn cwstr(
+pub const CWSTR_UNIT_BYTES: u64 = 2;
+const CWSTR_UNIT_SHIFT: i64 = 1;
+
+// Copy UTF-16 units, append a terminator, and return the first interior NUL's
+// unit index, or -1 if every source unit is nonzero.
+pub fn foreign_cwstr(
     inout builder: Builder,
     inout module: Module,
     data: Value,
-    len: Value,
-    inout r#out: ChunkSeq[u64]
-) eff [Ffi[Cranelift]] {
+    len: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
     let malloc = libc(inout builder, inout module, MALLOC, 1, true);
     let memcpy = libc(inout builder, inout module, MEMCPY, 3, true);
-    let bytes = ins_ishl_imm(inout builder, len, 1);
-    let size = ins_iadd_imm(inout builder, bytes, 2);
+    let bytes = ins_ishl_imm(inout builder, len, CWSTR_UNIT_SHIFT);
+    let size = ins_iadd_imm(inout builder, bytes, wrapping_i64(CWSTR_UNIT_BYTES));
     call1(inout builder, malloc, size);
     let buffer = inst_result(inout builder, 0);
     ins_trapz(inout builder, buffer, trap_user(CSTR_ALLOC_TRAP));
@@ -388,7 +395,7 @@ fn cwstr(
 
     switch_to_block(inout builder, check_blk);
     seal_block(inout builder, check_blk);
-    let byte_off = ins_ishl_imm(inout builder, index, 1);
+    let byte_off = ins_ishl_imm(inout builder, index, CWSTR_UNIT_SHIFT);
     let ptr = ins_iadd(inout builder, buffer, byte_off);
     let unit = ins_load(inout builder, ty_i16(), PLAIN, ptr, 0);
     let is_nul = ins_icmp_imm(inout builder, cc_eq(), unit, 0);
@@ -413,8 +420,7 @@ fn cwstr(
     switch_to_block(inout builder, done_blk);
     seal_block(inout builder, loop_blk);
     seal_block(inout builder, done_blk);
-    r#out.push(value_word(buffer));
-    r#out.push(value_word(block_param(inout builder, done_blk, 0)));
+    (buffer, block_param(inout builder, done_blk, 0))
 }
 
 fn cstr_list_walk(
@@ -476,13 +482,12 @@ fn cstr_list_walk(
     block_param(inout builder, done, 0)
 }
 
-fn cstr_list(
+pub fn foreign_cstr_list(
     inout builder: Builder,
     inout module: Module,
     data: Value,
-    len: Value,
-    inout reply: Answer
-) eff [Ffi[Cranelift]] {
+    len: Value
+) -> (Value, Value) eff [Ffi[Cranelift]] {
     let malloc = libc(inout builder, inout module, MALLOC, 1, true);
     let memcpy = libc(inout builder, inout module, MEMCPY, 3, true);
     let size = ins_iadd_imm(inout builder, len, 1);
@@ -504,9 +509,7 @@ fn cstr_list(
     let slot = ins_iadd(inout builder, array, slot);
     let zero = ins_iconst(inout builder, ty_i64(), 0);
     ins_store(inout builder, PLAIN, zero, slot, 0);
-    reply.c.push(value_word(array));
-    reply.text.push(value_word(buffer));
-    reply.text.push(value_word(array));
+    (buffer, array)
 }
 
 fn foreign_mapping(
@@ -827,6 +830,45 @@ fn read_struct(
     }
 }
 
+fn packed_u32_layout(bytes: u64) -> R {
+    let fields = bytes / U32_BYTES;
+    let mut words = ChunkSeq::new[u64]();
+    words.push(bytes);
+    words.push(fields);
+    for field in 0..fields {
+        words.push(F_INTEGER);
+        words.push(wrapping_mul(field, U32_BYTES));
+        words.push(U32_BITS);
+        words.push(ENDIAN_NATIVE);
+        words.push(wrapping_mul(field, WORD_BYTES));
+    }
+    R { words: words, pos: 0 }
+}
+
+// The body-call plan has checked every field and both record sizes.
+pub fn pack_u32_wire(
+    inout b: Builder,
+    in m: Module,
+    native: Value,
+    bytes: u64
+) -> Value eff [Ffi[Cranelift]] {
+    let layout = packed_u32_layout(bytes);
+    // The field stores initialize exactly the C record, including its last DWORD.
+    let buffer = alloc(inout b, in m, wrapping_u32(bytes), false);
+    write_struct(inout b, in layout, 0, native, buffer, 0, true);
+    buffer
+}
+
+pub fn restore_u32_wire(
+    inout b: Builder,
+    native: Value,
+    buffer: Value,
+    bytes: u64
+) eff [Ffi[Cranelift]] {
+    let layout = packed_u32_layout(bytes);
+    read_struct(inout b, in layout, 0, buffer, 0, native, true);
+}
+
 // The C size of pointee `P` at `start`.
 fn pointee_size(in cursor: R, start: u64) -> u64 {
     if at(in cursor, start) == P_SCALAR {
@@ -1065,15 +1107,16 @@ fn arg(call: u64, inout builder: Builder, inout module: Module) -> u64 eff [Ffi[
         reply.c.push(word_at(in reply.text, 0));
     } else if kind == KIND_CWSTR {
         let mut lent: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        view(inout builder, in module, source, 2, inout lent);
-        cwstr(
+        view(inout builder, in module, source, CWSTR_UNIT_BYTES, inout lent);
+        let (buffer, nul_at) = foreign_cwstr(
             inout builder,
             inout module,
             val(word_at(in lent, 0)),
-            val(word_at(in lent, 1)),
-            inout reply.text
+            val(word_at(in lent, 1))
         );
-        reply.c.push(word_at(in reply.text, 0));
+        reply.c.push(value_word(buffer));
+        reply.text.push(value_word(buffer));
+        reply.text.push(value_word(nul_at));
     } else if kind == KIND_LENT {
         let stride = next(inout cursor);
         view(inout builder, in module, source, stride, inout reply.c);
@@ -1090,13 +1133,15 @@ fn arg(call: u64, inout builder: Builder, inout module: Module) -> u64 eff [Ffi[
     } else if kind == KIND_CSTRLIST {
         let mut lent: ChunkSeq[u64] = ChunkSeq::new[u64]();
         view(inout builder, in module, source, 1, inout lent);
-        cstr_list(
+        let (buffer, array) = foreign_cstr_list(
             inout builder,
             inout module,
             val(word_at(in lent, 0)),
-            val(word_at(in lent, 1)),
-            inout reply
+            val(word_at(in lent, 1))
         );
+        reply.c.push(value_word(array));
+        reply.text.push(value_word(buffer));
+        reply.text.push(value_word(array));
     } else if kind == KIND_VALUE {
         let value = value_arg(inout builder, inout cursor, source_kind, source);
         reply.c.push(value_word(value));

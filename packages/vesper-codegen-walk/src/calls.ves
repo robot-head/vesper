@@ -32,7 +32,8 @@ use @vesper/place-ir::codes::{Op};
 use @vesper/codegen-calls::data::{Calls, FnInfo, ParamInfo, VarsRow, read_calls};
 use @vesper/codegen-calls::instances::{
     Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete,
-    contains_function, discover_roots, fail_only, function_value_instance, instance_key, is_root,
+    contains_function, discover_roots, fail_only, function_value_instance, inline_fail_row,
+    instance_key, is_root,
     ivars_new, program_facts, specialized, syms_new
 };
 use @vesper/codegen-calls::abi::{
@@ -51,6 +52,9 @@ pub const FAIL_CALL: u64 = 4294967296;
 pub const STATUS_CALL: u64 = 8589934592;
 pub const WORDS_CALL: u64 = 17179869184;
 pub const SRET_CALL: u64 = 34359738368;
+// `codegen_swap::body::INLINE_CALL` (#5108): a callee the Rust walk expands
+// in its caller, named by its call instruction.
+pub const INLINE_CALL: u64 = 17592186044416;
 // `codegen_swap::body::ZEROED_CALL`: with `SRET_CALL`, a result that is not
 // plain data, whose fresh storage is zeroed (#2962).
 pub const ZEROED_CALL: u64 = 68719476736;
@@ -496,6 +500,37 @@ fn lent_type(
     l.ok && l.aggregate
 }
 
+// `Codegen::inline_call_word`: the word of a call to a callee with an
+// `inline_fail_row`. Only a generic-free callee of scalar `in` parameters
+// and a scalar result has one.
+fn inline_call_word(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    b: Builtins,
+    in f: Conc,
+    info: FnInfo
+) -> u64 {
+    if w(info.generic_count) != 0 || !specialized(inout t, in names, in wd, k, in f) {
+        return NO_CALLEE;
+    }
+    if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result) {
+        return NO_CALLEE;
+    }
+    for j in 0..f.params.len() {
+        let param = f.param(j);
+        if widen_u64(param.pass) != PASS_IN
+            || !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
+        {
+            return NO_CALLEE;
+        }
+    }
+    INLINE_CALL
+}
+
 // `plain_call` of the call at instruction operands `a`: the callee's word,
 // or NO_CALLEE.
 fn plain_call(
@@ -562,14 +597,19 @@ fn plain_call(
             callee
         );
     }
+    let inline_row = inline_fail_row(inout t, in names, in wd, k, in f);
     if capability != 0
-        || (!capability_only(in t, in names, k, info.row) && !fails)
+        || (!capability_only(in t, in names, k, info.row) && !fails && !inline_row)
         || row.tail != 0
         || intercepted(in names, k, b, callee)
         || d.is_stub(callee)
         || nargs != w(info.param_count)
     {
         return NO_CALLEE;
+    }
+    // A callee the Rust walk expands in its caller (`inline_call_word`).
+    if inline_row {
+        return inline_call_word(inout ls, inout t, inout names, in wd, in d, k, b, in f, info);
     }
     // The callee may borrow scalar locals `inout` (#2563): each such
     // argument is a whole local, passed by its address and loaded back
@@ -639,12 +679,10 @@ fn plain_call(
     let abi = task.abi(i);
     let result_type = default_type(inout t, f.result);
     let shape_words = enum_words(inout ls, inout t, inout names, in wd, f.result);
-    // A struct result the callee returns in registers (#2893), plain data or
-    // not (an `Arena[T]` holds a sequence handle): the caller stores the
-    // words to storage that needs no zeroing, as `call_function_into` does
-    // for `result_words`.
+    // `call_function_into` stores packed aggregate results in a buffer.
+    // This includes enums whose variants share payload storage: a
+    // Result[u64,u32] uses two ABI words for its three scalar enum words.
     let buffer_result = !fails
-        && shape_words == NONE64
         && abi.result_words != 0
         && !contains_function(inout t, in wd, result_type)
         && aggregate_type(inout ls, inout t, inout names, in wd, result_type);
@@ -660,10 +698,7 @@ fn plain_call(
     // (`ZEROED_CALL`), as `call_function_into` allocates it.
     let sret_result = abi.result_words == 0
         && !contains_function(inout t, in wd, result_type)
-        && aggregate_type(inout ls, inout t, inout names, in wd, result_type)
-        // A `String` result stays with the walk, which frees it as a
-    // string temporary.
-    && !string_type(in t, b, result_type);
+        && aggregate_type(inout ls, inout t, inout names, in wd, result_type);
     let zeroed = if sret_result
         && !plain_aggregate(inout ls, inout t, inout names, in wd, result_type)
     {
@@ -695,6 +730,7 @@ fn plain_call(
                 && lent_type(inout ls, inout t, inout names, in wd, k, b, param.ty))
             && !(widen_u64(param.pass) == PASS_INOUT && handle_type(inout t, k, param.ty))
             && !(widen_u64(param.pass) == PASS_SINK && handle_type(inout t, k, param.ty))
+            && !(widen_u64(param.pass) == PASS_SINK && string_type(in t, b, param.ty))
         {
             return NO_CALLEE;
         }
@@ -827,13 +863,15 @@ fn by_value_aggregate(
     pass: u64
 ) -> bool {
     let node = t.node(param.ty);
+    // A consumed String passes a copy of its header, like a consumed struct.
+    let owned_string = pass == PASS_SINK && string_type(in t, b, param.ty);
     if widen_u64(param.pass) != pass
         || (node.kind == TyKind::Named
             && node.n == 1
             && (node.name == k.chunk_seq || node.name == b.slice))
         || node.kind == TyKind::Fn
         || contains_function(inout t, in wd, param.ty)
-        || view_type(in t, b, param.ty)
+        || (view_type(in t, b, param.ty) && !owned_string)
     {
         return false;
     }

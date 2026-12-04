@@ -732,6 +732,28 @@ fn fail_only(world: &World, f: &Function) -> bool {
         && !contains_function(world, &f.result)
         && !f.params.iter().any(|p| contains_function(world, &p.ty))
 }
+/// Whether `f`'s row is `Fail` beside capability effects that take
+/// arguments (`Isa[Avx2]`): [`fail_only`] refuses it (its capability
+/// instances must have none), so the Rust walk inlines the callee
+/// ([`specialized_function`], `call_function_into`) and the body hook has a
+/// callee word of its own for it
+/// ([`crate::codegen_swap::body::INLINE_CALL`], #5108).
+fn inline_fail_row(world: &World, f: &Function) -> bool {
+    f.effects.tail.is_none()
+        && f.effects.instances.iter().any(|e| e.name == "Fail")
+        && f.effects
+            .instances
+            .iter()
+            .any(|e| crate::capability_effects::is_capability_effect(&e.name) && !e.args.is_empty())
+        && f.effects.instances.iter().all(|e| {
+            (e.name == "Fail" && e.label.is_none() && e.args.len() == 1)
+                || ((crate::capability_effects::is_capability_effect(&e.name)
+                    || crate::ffi_lowering::is_foreign_effect(&e.name))
+                    && e.label.is_none())
+        })
+        && !contains_function(world, &f.result)
+        && !f.params.iter().any(|p| contains_function(world, &p.ty))
+}
 /// The `Fail` instances of a `fail_only` row, in row order: failure-record
 /// tag `k + 1` is the `k`-th of them.
 fn fail_instances(f: &Function) -> impl Iterator<Item = &Effect> {
@@ -4423,6 +4445,46 @@ impl<M: Module> Codegen<'_, '_, M> {
             PatternKind::Literal(_) | PatternKind::Range { .. } => Ok(()),
         }
     }
+    /// The word of a call to a callee with an [`inline_fail_row`]: the
+    /// Rust walk expands it in the caller (`call_function_into`'s
+    /// `specialized_function` branch), so the word is only
+    /// [`crate::codegen_swap::body::INLINE_CALL`], and the callee is found by
+    /// its name in the call instruction. Only the first shape has one: a
+    /// generic-free callee of scalar `in` parameters and a scalar result.
+    /// `None` for any other call, which leaves the body to the Rust walk.
+    fn inline_call_word(
+        &self,
+        callee: &str,
+        source: &Function,
+        span: &crate::ast::Span,
+    ) -> Option<u64> {
+        if self.world.dyn_objects.stubs.contains_key(callee)
+            || self.world.dyn_objects.params.contains_key(callee)
+            || !source.generics.is_empty()
+        {
+            return None;
+        }
+        let site = Expr {
+            kind: ExprKind::Tuple(vec![]),
+            span: span.clone(),
+        };
+        let vars = call_vars(self.world, &site, &self.generic_vars);
+        let f = concrete(self.world, callee, &vars).ok()?;
+        let scalar_type = |t: &Type| {
+            !crate::seq::is_seq_type(t)
+                && !crate::seq::is_slice_type(t)
+                && !matches!(t, Type::Function { .. })
+                && !contains_function(self.world, t)
+                && Layout::of(self.world, t).is_ok_and(|l| !l.aggregate())
+                && scalar(t, &[]).is_ok()
+        };
+        (specialized_function(self.world, &f)
+            && scalar_type(&f.result)
+            && f.params
+                .iter()
+                .all(|p| p.pass == Pass::In && scalar_type(&p.ty)))
+        .then_some(crate::codegen_swap::body::INLINE_CALL)
+    }
     /// The callee of an `Op::Call` that `call_function_into` lowers to one
     /// `call` of an imported function and nothing else (part 6b of the
     /// body hook, #2094): a compiled-once function (a generic one at its
@@ -4449,8 +4511,9 @@ impl<M: Module> Codegen<'_, '_, M> {
             return self.dyn_call_word(callee, *slot, args, capability, span);
         }
         let fails = fail_only(self.world, source);
+        let inline_row = inline_fail_row(self.world, source);
         if capability.is_some()
-            || (!capability_only(source) && !fails)
+            || (!capability_only(source) && !fails && !inline_row)
             || source.effects.tail.is_some()
             || callee == crate::ffi_lowering::types::PINNED_ADDRESS
             || callee == crate::integer_widths::MUL_WIDE
@@ -4462,6 +4525,9 @@ impl<M: Module> Codegen<'_, '_, M> {
             || args.len() != source.params.len()
         {
             return None;
+        }
+        if inline_row {
+            return self.inline_call_word(callee, source, span);
         }
         // The callee may borrow scalar locals `inout` (#2563): each such
         // argument is a whole local, passed by its address (a scratch word
@@ -4557,11 +4623,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         let key = instance_key(callee, &vars);
         let result_type = crate::numeric::default_type(&f.result);
         let shape = aggregates::enum_shape(self.world, &result_type);
-        // A struct result the callee returns in registers (#2893): the
-        // caller stores the words to storage that needs no zeroing, as
-        // `call_function_into` does for `result_words`.
+        // `call_function_into` stores packed aggregate results in a buffer.
+        // This includes enums whose variants share payload storage: a
+        // Result[u64,u32] uses two ABI words for its three scalar enum words.
         let buffer_result = !fails
-            && shape.is_none()
             && self.abi.of(&key).result_words.is_some()
             && !contains_function(self.world, &result_type)
             && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate());
@@ -4578,10 +4643,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         // (`ZEROED_CALL`), as `call_function_into` allocates it.
         let sret_result = self.abi.of(&key).result_words.is_none()
             && !contains_function(self.world, &result_type)
-            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate())
-            // A `String` result stays with the walk, which frees it as a
-            // string temporary.
-            && !crate::strings::is_string_type(&result_type);
+            && Layout::of(self.world, &result_type).is_ok_and(|l| l.aggregate());
         let zeroed = if sret_result && !aggregates::plain_data(self.world, &result_type) {
             crate::codegen_swap::body::ZEROED_CALL
         } else {
@@ -4609,7 +4671,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 && !crate::seq::is_seq_type(&p.ty)
                 && !crate::seq::is_slice_type(&p.ty)
                 && !contains_function(self.world, &p.ty)
-                && !crate::strings::is_text(&p.ty)
+                && !crate::strings::is_str_type(&p.ty)
                 && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
         };
         if specialized_function(self.world, &f)
@@ -4629,6 +4691,10 @@ impl<M: Module> Codegen<'_, '_, M> {
                     // A `ChunkSeq` handed on `sink` is its handle word, as
                     // `call_function_into`'s `expr` of the argument gives it.
                     || (p.pass == Pass::Sink && handle_type(&p.ty))
+                    // A `String` handed on `sink` (`lower_core_bytes`) is
+                    // its header's address, as `call_function_into`'s
+                    // `expr` of the argument gives it; the callee owns it.
+                    || (p.pass == Pass::Sink && crate::strings::is_string_type(&p.ty))
             })
         {
             return None;
@@ -4983,15 +5049,20 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         Ok(handled)
     }
-    /// Whether the walk lowers graph `body`'s sequence and string
-    /// operations with no drops, element view matches or hoisted header
-    /// reads (#2653): true for a graph with none. A `try_get` fused with
-    /// its `match` is planned by the body hook; where the world has element
-    /// views, only on the optimize path, whose facts name the views' spans
-    /// (the hook binds an eight-byte integer view in place and declines any
-    /// other).
+    /// Whether the body hook can account for this graph's sequence drops, slots
+    /// and entry views. Both variants of its plan carry checked element-view spans.
     fn seq_body_plain(&self, body: &crate::ir::FunctionIr) -> bool {
         use crate::ir::Op;
+        if self.drops_enabled()
+            && body.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+                matches!(&i.op, Op::Project(base, field)
+                    if self.needs_drop(&i.ty)
+                        || !self.projection_drop_fields(&body.values[base], field)
+                            .is_ok_and(|fields| fields.is_empty()))
+            })
+        {
+            return false;
+        }
         let has_seq = body
             .blocks
             .iter()
@@ -5019,10 +5090,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             && (!self.replace_drops_plain(graph)
                 || !self.seq_temporaries_plain(graph)
                 || !crate::fip::fail_exit_drops(self.world, graph).is_empty());
-        !drops
-            && self.seq_slots_plain(graph)
-            && (self.operands_only || !self.fused_element_view(graph))
-            && self.entry_views(body).is_some()
+        !drops && self.seq_slots_plain(graph) && self.entry_views(body).is_some()
     }
     /// Whether every write of graph `f` that frees what it replaces
     /// (`fip::replace_drops`) assigns a field, which the body hook frees
@@ -5037,22 +5105,6 @@ impl<M: Module> Codegen<'_, '_, M> {
                     Some(crate::ir::Op::Write { place, .. }) if place.contains('.')
                 )
             })
-    }
-    /// Whether graph `f` fuses a `try_get` that is an element view (§13),
-    /// whose bind names the element in place and stays with the walk. A
-    /// fused read that is no view lowers the same planned or not.
-    fn fused_element_view(&self, f: &crate::ir::FunctionIr) -> bool {
-        if self.world.element_views.is_empty() {
-            return false;
-        }
-        let fused = seq_native::fused_reads(f);
-        f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
-            fused.contains_key(&i.dest)
-                && self
-                    .world
-                    .element_views
-                    .contains_key(&(i.span.start, i.span.end))
-        })
     }
     /// Whether the body hook drops the temporaries of graph `f`
     /// (`fip::temporary_drops`, #2653): on the optimize path, whose plan
@@ -5079,6 +5131,26 @@ impl<M: Module> Codegen<'_, '_, M> {
             .values()
             .flatten()
             .any(|v| self.needs_drop(&f.values.get(v).cloned().unwrap_or(Type::Infer)))
+    }
+    /// A by-value projection transfers the selected field out of its
+    /// temporary and releases the other fields. Box drops have their own
+    /// plan, so this lists only fields handled by sequence/string drop glue.
+    fn projection_drop_fields(
+        &self,
+        ty: &Type,
+        selected: &str,
+    ) -> Result<Vec<LayoutField>, String> {
+        if !self.needs_drop(ty) {
+            return Ok(vec![]);
+        }
+        let ty = crate::numeric::default_type(&substitute(ty, &self.generic_vars));
+        let LayoutKind::Product(fields) = Layout::of(self.world, &ty)?.kind else {
+            return Ok(vec![]);
+        };
+        Ok(fields
+            .into_iter()
+            .filter(|field| field.name != selected && self.needs_drop(&field.ty))
+            .collect())
     }
     /// A `ChunkSeq` whose elements free nothing.
     fn seq_of_scalars(&self, ty: &Type) -> bool {
@@ -5111,30 +5183,18 @@ impl<M: Module> Codegen<'_, '_, M> {
                         .any(|p| &p.name == *name && p.pass != Pass::Sink)
             })
             .collect::<Vec<_>>();
-        // A struct or `sink` aggregate slot (`Fields`, `Owned`) is the
-        // hook's when its drop tree is one it plans, and the walk's when it
-        // is not. A `String` the body owns is a slot of its own header
-        // (`SeqDrop::Str`); a `sink` parameter has no storage and stays
-        // with the walk.
-        let string_param = f
-            .params
-            .iter()
-            .any(|p| plan.get(&p.name) == Some(&crate::fip::SeqDrop::Str));
-        if string_param {
+        // A `String` slot stays with the walk: the hook's owned-String slot
+        // plan does not yet lower to the walk's CLIF (#4991). A struct or
+        // `sink` aggregate slot (`Fields`, `Owned`) is the hook's when its
+        // drop tree is one it plans, and the walk's when it is not.
+        if plan.values().any(|k| *k == crate::fip::SeqDrop::Str) {
             return false;
         }
         let planned = plan
             .values()
-            .filter(|k| matches!(**k, crate::fip::SeqDrop::Seq | crate::fip::SeqDrop::Str))
+            .filter(|k| **k == crate::fip::SeqDrop::Seq)
             .count();
-        let strings = f
-            .locals
-            .iter()
-            .filter(|(name, ty)| {
-                crate::strings::is_string_type(ty) && plan.contains_key(*name)
-            })
-            .count();
-        planned == seqs.len() + strings
+        planned == seqs.len()
             && seqs.iter().all(|(name, ty)| {
                 // A sequence of elements that own memory is the hook's when its
                 // drop tree is one it plans (`body_seq_slot_tree`), and the
@@ -6428,6 +6488,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                     self.b.switch_to_block(dead);
                 }
                 if inst.ty.name() != "Never" {
+                    if self.drops_enabled()
+                        && let Op::Project(base, field) = &inst.op
+                    {
+                        for field in self.projection_drop_fields(&f.values[base], field)? {
+                            let address = self.offset(values[base], field.offset);
+                            self.drop_in_place(address, &field.ty)?;
+                        }
+                    }
                     self.drop_temporaries(&temporaries, f, i, inst_idx, &values)?;
                 }
                 if !self.in_fip_fn
@@ -10243,6 +10311,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                     }
                     incoming_caps.insert(format!("$static:$fncap:{name}:{index}"), id.clone());
                     if let Some(label) = &effect.label {
+                        incoming_caps.insert(format!("$label:{label}"), id.clone());
+                    }
+                    if let Some(label) = self
+                        .world
+                        .formal_slot_labels
+                        .get(name)
+                        .and_then(|s| s.get(&index))
+                    {
                         incoming_caps.insert(format!("$label:{label}"), id.clone());
                     }
                 }

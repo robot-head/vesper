@@ -21,6 +21,121 @@ const OPTION_SOME: &str = "Option::Some";
 pub(super) const INLINE_PREFIX: &str = "_generator_inline_";
 const FRAME_PREFIX: &str = "_generator_";
 
+#[derive(Default)]
+pub(super) struct FunctionResults {
+    pub(super) known: BTreeMap<String, Type>,
+    constructors: BTreeMap<String, ConstructorSignature>,
+    frame_parameters: BTreeMap<String, Vec<String>>,
+}
+
+struct ConstructorSignature {
+    variables: Vec<String>,
+    parameters: Vec<Type>,
+    result: Type,
+}
+
+impl FunctionResults {
+    fn method(&self, receiver: &Type, method: &str) -> Option<Type> {
+        let Type::Named(name, arguments) = receiver else {
+            return None;
+        };
+        let result = self.known.get(&format!("{name}::{method}"))?;
+        let Some(parameters) = self.frame_parameters.get(name) else {
+            return Some(result.clone());
+        };
+        (parameters.len() == arguments.len()).then(|| {
+            let bindings = parameters
+                .iter()
+                .cloned()
+                .zip(arguments.iter().cloned())
+                .collect();
+            substitute(result, &bindings)
+        })
+    }
+
+    fn call(
+        &self,
+        name: &str,
+        explicit: &[Type],
+        args: &[Arg],
+        estimate: impl Fn(&Expr) -> Type,
+    ) -> Option<Type> {
+        let Some(ConstructorSignature {
+            variables,
+            parameters,
+            result,
+        }) = self.constructors.get(name)
+        else {
+            return self.known.get(name).cloned();
+        };
+        if args.len() != parameters.len() {
+            return None;
+        }
+        let bindings = if explicit.is_empty() {
+            let mut bindings = BTreeMap::new();
+            let mut defaults = BTreeMap::new();
+            for (parameter, argument) in parameters.iter().zip(args) {
+                match argument.expr.kind {
+                    ExprKind::Literal(Literal::Int(n)) => bind_constructor_type(
+                        parameter,
+                        &vesper_core::numeric::default_type(&Type::IntLiteral(n)),
+                        variables,
+                        &mut defaults,
+                    ),
+                    _ => bind_constructor_type(
+                        parameter,
+                        &estimate(&argument.expr),
+                        variables,
+                        &mut bindings,
+                    ),
+                }
+            }
+            for (parameter, default) in defaults {
+                bindings.entry(parameter).or_insert(default);
+            }
+            if bindings.len() != variables.len() {
+                return None;
+            }
+            bindings
+        } else {
+            if explicit.len() != variables.len() {
+                return None;
+            }
+            variables
+                .iter()
+                .cloned()
+                .zip(explicit.iter().cloned())
+                .collect()
+        };
+        Some(substitute(result, &bindings))
+    }
+}
+
+fn bind_constructor_type(
+    formal: &Type,
+    actual: &Type,
+    variables: &[String],
+    bindings: &mut BTreeMap<String, Type>,
+) {
+    let (formals, actuals) = match (formal, actual) {
+        (_, Type::Infer) => return,
+        (Type::Named(name, args), _) if args.is_empty() && variables.contains(name) => {
+            bindings
+                .entry(name.clone())
+                .or_insert_with(|| actual.clone());
+            return;
+        }
+        (Type::Named(f, fs), Type::Named(a, args)) if f == a => (fs, args),
+        (Type::Tuple(fs), Type::Tuple(args)) => (fs, args),
+        _ => return,
+    };
+    if formals.len() == actuals.len() {
+        for (formal, actual) in formals.iter().zip(actuals) {
+            bind_constructor_type(formal, actual, variables, bindings);
+        }
+    }
+}
+
 pub(super) fn is_generated_adt(adt: &Adt) -> bool {
     flow::is_hidden_state(adt)
         || adt.variants.iter().any(|variant| {
@@ -242,8 +357,10 @@ impl Parser<'_> {
             },
             generator,
             None,
+            &[],
         );
         self.function_results
+            .known
             .insert(constructor_name.clone(), constructor.result.clone());
         self.extra_items.push(Item::Function(Box::new(constructor)));
         let callee = name(&constructor_name, &self.generator_span(&span));
@@ -341,7 +458,9 @@ impl Parser<'_> {
         self.generator_keyword();
         let old_rows = self.row_names.clone();
         let old_values = self.bound_values.mark();
+        let bound_start = self.trait_bounds.len();
         let mut header = self.function_header_with_default(Type::Infer);
+        let bounds = self.trait_bounds[bound_start..].to_vec();
         if let Some((owner, _)) = owner
             && let Some(receiver) = header.params.first_mut()
             && receiver.name == "self"
@@ -365,7 +484,7 @@ impl Parser<'_> {
             body: None,
             span: span.clone(),
         };
-        self.lower_generator(constructor, generator, owner)
+        self.lower_generator(constructor, generator, owner, &bounds)
     }
 
     fn lower_generator(
@@ -373,6 +492,7 @@ impl Parser<'_> {
         mut constructor: Function,
         generator: GeneratorBody,
         owner: Option<(&Type, &[Generic])>,
+        bounds: &[TraitBoundSyntax],
     ) -> Function {
         let GeneratorBody {
             mode,
@@ -533,9 +653,28 @@ impl Parser<'_> {
         };
         let (mut adt, mut initial) = state(&state_name, mode, frame_params, &slots, entry, &span);
         adt.generics = constructor.generics.clone();
-        if constructor.generics.is_empty() {
+        self.function_results
+            .known
+            .insert(format!("{state_name}::{}", next.name), next.result.clone());
+        if !constructor.generics.is_empty() {
+            let variables: Vec<_> = constructor
+                .generics
+                .iter()
+                .map(|g| g.name.clone())
+                .collect();
             self.function_results
-                .insert(format!("{state_name}::{}", next.name), next.result.clone());
+                .frame_parameters
+                .insert(state_name.clone(), variables.clone());
+            if owner.is_none() {
+                self.function_results.constructors.insert(
+                    constructor.name.clone(),
+                    ConstructorSignature {
+                        variables,
+                        parameters: constructor.params.iter().map(|p| p.ty.clone()).collect(),
+                        result: state_type.clone(),
+                    },
+                );
+            }
         }
         let mut methods = vec![next];
         let mut conformances = Vec::new();
@@ -560,6 +699,22 @@ impl Parser<'_> {
             conformances =
                 stream_conformances(&state_type, &constructor.generics, &methods[0], &span);
         }
+        // The user body executes inside next. Each generated entry point
+        // must carry the evidence originally available on the constructor.
+        for bound in bounds {
+            self.trait_bounds
+                .extend(methods.iter().map(|method| TraitBoundSyntax {
+                    owner: format!("{state_name}::{}", method.name),
+                    ..bound.clone()
+                }));
+            for conformance in &mut conformances {
+                conformance.where_clauses.push(WhereClause {
+                    ty: Type::named(&bound.param),
+                    trait_ref: bound.trait_ref.clone(),
+                    span: bound.span.clone(),
+                });
+            }
+        }
         // Checked types, calls and moves use expression spans as keys. Keep
         // user expression locations and give each generated expression its
         // own key, anchored to this declaration after package assembly.
@@ -579,8 +734,8 @@ impl Parser<'_> {
         }
         constructor.result = state_type.clone();
         constructor.body = Some(initial);
-        if constructor.generics.is_empty() && mode == Mode::Linear {
-            self.function_results.insert(
+        if mode == Mode::Linear {
+            self.function_results.known.insert(
                 format!("{state_name}::{GENERATOR_EXHAUST_METHOD}"),
                 Type::unit(),
             );
@@ -622,17 +777,6 @@ fn is_copy_scalar_or_tuple(ty: &Type) -> bool {
     match ty {
         Type::Named(name, args) => args.is_empty() && vesper_core::numeric::is_scalar_name(name),
         Type::Tuple(types) => types.iter().all(is_copy_scalar_or_tuple),
-        _ => false,
-    }
-}
-
-pub(super) fn is_known_copy_type(ty: &Type, record_fields: &RecordFields) -> bool {
-    match ty {
-        Type::Named(name, args) => {
-            args.is_empty()
-                && (vesper_core::numeric::is_scalar_name(name) || record_fields.contains_key(name))
-        }
-        Type::Tuple(types) => types.iter().all(|ty| is_known_copy_type(ty, record_fields)),
         _ => false,
     }
 }

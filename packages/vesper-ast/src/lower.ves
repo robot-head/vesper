@@ -40,8 +40,9 @@ use self::{
 use self::text::{parse_float, parse_f32, decode_string};
 use self::effect_aliases::{expand_effect_aliases};
 use self::generators::{
-    generator_function, generator_method, generator_yield, inline_generator, single_payload_pattern,
-    GeneratorSource, GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE
+    generator_call_result, generator_inferred_call_result, generator_function, generator_method,
+    generator_yield, inline_generator, single_payload_pattern, GeneratorSource,
+    GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
@@ -121,7 +122,8 @@ copy struct ConditionalBinding {
 pub copy struct ValueBinding {
     name: u32,
     ty: u32,
-    mutable: bool
+    mutable: bool,
+    initializer: u32
 }
 
 pub copy struct GeneratorChild {
@@ -159,6 +161,11 @@ pub struct L {
     capture_scope: Option[u64],
     captures: ChunkSeq[ValueBinding],
     generator_children: ChunkSeq[GeneratorChild],
+    // Per pattern id, the surface type of a binding found by the probe pass
+    // (`none()` otherwise): what lets a suspending match bind names.
+    generator_pattern_types: ChunkSeq[u32],
+    generator_expr_types: ChunkSeq[u32],
+    generator_sequence_sources: ChunkSeq[u32],
     generator_sources: ChunkSeq[GeneratorSource],
     // Scratch stack the lists are built on.
     stk: ChunkSeq[u32],
@@ -180,6 +187,8 @@ pub struct L {
     // Test blocks are parsed (`include_tests`), as in the template-scopes
     // profile.
     tests: bool,
+    // The first position past the source: synthetic nodes number from here.
+    span_base: u64,
     constant_lowering: ConstantLowering
 }
 
@@ -378,7 +387,7 @@ fn push_tok(inout l: L, i: u64) {
 }
 
 // `a` + `sep` + `b` as one symbol.
-fn join_names(inout l: L, a: u32, in sep: Str, b: u32) -> u32 {
+pub fn join_names(inout l: L, a: u32, in sep: Str, b: u32) -> u32 {
     l.buf.clear();
     push_name(inout l, a);
     l.buf.push_str(in sep);
@@ -410,10 +419,10 @@ fn bound(in l: L, sym: u32) -> bool {
 }
 
 fn val_insert(inout l: L, sym: u32) {
-    val_declare(inout l, sym, none(), false);
+    val_declare(inout l, sym, none(), false, none());
 }
 
-fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool) {
+fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool, initializer: u32) {
     if sym == none() {
         return;
     }
@@ -423,7 +432,7 @@ fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool) {
     }
     let c = u32_at(in l.vals, i);
     l.vals.try_set(i, wrapping_add(c, 1));
-    l.vals_trail.push(ValueBinding { name: sym, ty, mutable });
+    l.vals_trail.push(ValueBinding { name: sym, ty, mutable, initializer });
 }
 
 fn vals_mark(in l: L) -> u64 {
@@ -450,6 +459,139 @@ pub fn begin_inline_captures(inout l: L) {
     l.capture_scope = Option::Some(vals_mark(in l));
 }
 
+fn value_binding_before(in l: L, sym: u32, before: u64) -> Option[(u64, ValueBinding)] {
+    let mut i = before;
+    while i != 0 {
+        i = i -% 1;
+        if let Option::Some(binding) = l.vals_trail.try_get(i) {
+            if binding.name == sym {
+                return Option::Some((i, binding));
+            }
+        }
+    }
+    Option::None
+}
+
+const LIT_FLOAT: u8 = 2;
+
+pub fn capture_literal_type(inout l: L, id: u32, node: ExprNode) -> u32 {
+    let name = if node.kind == EX_LITERAL {
+        let literal = lit_at(in l.ast, node.a);
+        if literal.kind == LIT_BOOL {
+            "bool"
+        } else if literal.kind == LIT_FLOAT {
+            "f64"
+        } else if literal.kind == LIT_INT {
+            let signed = match integer_fold_bounds(in "i64") {
+                Option::Some(bounds) => bounds,
+                Option::None => return none(),
+            };
+            let min_magnitude = wrapping_add(signed.maximum, 1);
+            if literal.hi != 0 || (literal.neg && literal.bits > min_magnitude) {
+                "i128"
+            } else if !literal.neg && literal.bits > signed.maximum {
+                "u64"
+            } else {
+                "i64"
+            }
+        } else {
+            return none();
+        }
+    } else if node.kind == EX_UNARY {
+        if let Option::Some(suffix) = fold_integer_suffix_kind(in l.ast, id) {
+            return named(inout l, suffix, 0);
+        }
+        let operand = ex(in l, node.b);
+        let operator = symbol_from_id(node.a);
+        if operand.kind != EX_LITERAL
+            || operand.start != operand.end
+            || lit_at(in l.ast, operand.a).kind != LIT_FLOAT
+        {
+            return none();
+        }
+        if l.ast.names.symbol_eq(operator, in "nearest_f32") {
+            "f32"
+        } else if l.ast.names.symbol_eq(operator, in "nearest_f64") {
+            "f64"
+        } else {
+            return none();
+        }
+    } else {
+        return none();
+    };
+    let symbol = l.ast.names.intern(in name).id();
+    named(inout l, symbol, 0)
+}
+
+// Follow initializer names in their declaration scopes. An alias keeps its
+// type when a later binding shadows the name used by its initializer.
+fn inline_capture_type(inout l: L, index: u64, binding: ValueBinding) -> u32 {
+    let mut before = index;
+    let mut current = binding;
+    loop {
+        if current.ty == none() || type_at(in l.ast, current.ty).kind != INFERRED_TYPE {
+            return current.ty;
+        }
+        if current.initializer == none() {
+            return none();
+        }
+        let node = ex(in l, current.initializer);
+        if node.kind != EX_NAME {
+            return inline_capture_expr_type(inout l, before, current.initializer);
+        }
+        match value_binding_before(in l, node.a, before) {
+            Option::Some((prior, source)) => {
+                before = prior;
+                current = source;
+            },
+            Option::None => return none(),
+        };
+    }
+}
+
+fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
+    let node = ex(in l, id);
+    if node.kind == EX_NAME {
+        if let Option::Some((index, binding)) = value_binding_before(in l, node.a, before) {
+            return inline_capture_type(inout l, index, binding);
+        }
+    } else if node.kind == EX_CALL {
+        let callee = ex(in l, node.a);
+        if callee.kind == EX_NAME {
+            if let Option::Some(_) = value_binding_before(in l, callee.a, before) {
+                return none();
+            }
+            let result = generator_call_result(inout l, node);
+            if result != none() || node.b != 0 {
+                return result;
+            }
+            let mut actuals = ChunkSeq::new[u32]();
+            for i in 0..list_len(in l.ast, node.c) {
+                let id = list_at(in l.ast, node.c, i);
+                if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](id)) {
+                    let ty = inline_capture_expr_type(inout l, before, arg.expr);
+                    actuals.push(ty);
+                }
+            }
+            return generator_inferred_call_result(inout l, node, in actuals);
+        }
+    } else if node.kind == EX_TUPLE {
+        let elements = mark(in l);
+        for i in 0..list_len(in l.ast, node.a) {
+            let child = list_at(in l.ast, node.a, i);
+            let ty = inline_capture_expr_type(inout l, before, child);
+            if ty == none() {
+                l.stk.truncate(elements);
+                return none();
+            }
+            push(inout l, ty);
+        }
+        let types = list_from(inout l, elements);
+        return mkt(inout l, TYPE_TUPLE, types, 0, 0, 0);
+    }
+    capture_literal_type(inout l, id, node)
+}
+
 fn note_inline_reference(inout l: L, sym: u32) {
     let scope = match l.capture_scope {
         Option::Some(scope) => scope,
@@ -458,26 +600,22 @@ fn note_inline_reference(inout l: L, sym: u32) {
     if !bound(in l, sym) {
         return;
     }
-    let mut i = vals_mark(in l);
-    while i != 0 {
-        i = i -% 1;
-        let binding = l.vals_trail.try_get(i);
-        if let Option::Some(binding) = binding {
-            if binding.name == sym {
-                if i < scope {
-                    for j in 0..l.captures.len() {
-                        if let Option::Some(other) = l.captures.try_get(j) {
-                            if other.name == sym {
-                                return;
-                            }
-                        }
-                    }
-                    l.captures.push(binding);
-                }
+    let (i, binding) = match value_binding_before(in l, sym, vals_mark(in l)) {
+        Option::Some(found) => found,
+        Option::None => return,
+    };
+    if i >= scope {
+        return;
+    }
+    for j in 0..l.captures.len() {
+        if let Option::Some(other) = l.captures.try_get(j) {
+            if other.name == sym {
                 return;
             }
         }
     }
+    let ty = inline_capture_type(inout l, i, binding);
+    l.captures.push(ValueBinding { ty, ..binding });
 }
 
 // `pattern_bindings`.
@@ -563,7 +701,17 @@ pub fn mk(inout l: L, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) ->
     i.raw()
 }
 
-fn mk5(inout l: L, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32, d: u32, e: u32) -> u32 {
+pub fn mk5(
+    inout l: L,
+    kind: u8,
+    start: u64,
+    end: u64,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32
+) -> u32 {
     let i = l.ast.exprs.alloc(ExprNode {
         kind: kind,
         start: n32(start),
@@ -584,7 +732,7 @@ pub fn mkp(inout l: L, kind: u8, start: u64, end: u64, a: u32, b: u32, c: u32) -
     i.raw()
 }
 
-fn mkt(inout l: L, kind: u8, a: u32, b: u32, c: u32, d: u32) -> u32 {
+pub fn mkt(inout l: L, kind: u8, a: u32, b: u32, c: u32, d: u32) -> u32 {
     let i = l.ast.types.alloc(TypeNode { kind: kind, a: a, b: b, c: c, d: d });
     i.raw()
 }
@@ -623,7 +771,7 @@ fn espan_end(in l: L, e: u32) -> u64 {
     w(ex(in l, e).end)
 }
 
-fn bound_at(in l: L, b: u32) -> BoundNode {
+pub fn bound_at(in l: L, b: u32) -> BoundNode {
     l.ast.bounds.get_or(
         idx_from_raw[BoundNode](b),
         BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
@@ -636,7 +784,7 @@ fn set_owner(inout l: L, b: u32, owner: u32) {
     l.ast.bounds.set(idx_from_raw[BoundNode](b), v);
 }
 
-fn push_bound(inout l: L, param: u32, tr: u32, start: u64, end: u64, owner: u32) {
+pub fn push_bound(inout l: L, param: u32, tr: u32, start: u64, end: u64, owner: u32) {
     let i = l.ast.bounds.alloc(BoundNode {
         param: param,
         trait_ref: tr,
@@ -1645,8 +1793,14 @@ fn impl_decl(inout l: L, start: u64) -> u32 {
     for i in bmark..l.ast.m_bounds.len() {
         let b = u32_at(in l.ast.m_bounds, i);
         let o = bound_at(in l, b).owner;
-        let joined = join_names(inout l, owner_name, in "::", o);
-        set_owner(inout l, b, joined);
+        // A lowered generator frame already has fully qualified method bounds.
+        for j in 0..list_len(in l.ast, methods) {
+            if fn_at(in l, list_at(in l.ast, methods, j)).name == o {
+                let joined = join_names(inout l, owner_name, in "::", o);
+                set_owner(inout l, b, joined);
+                break;
+            }
+        }
     }
     for i in 0..list_len(in l.ast, bounds) {
         let b = bound_at(in l, list_at(in l.ast, bounds, i));
@@ -1768,7 +1922,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
             } else {
                 p.ty
             };
-            val_declare(inout l, p.name, ty, false);
+            val_declare(inout l, p.name, ty, false, none());
         }
     }
     expect(inout l, k_r_paren());
@@ -3943,7 +4097,7 @@ pub fn block(inout l: L) -> u32 {
             expect(inout l, k_semi());
             let binder = pat_at(in l.ast, pat);
             if binder.kind == PAT_BIND {
-                val_declare(inout l, binder.a, t, mutable);
+                val_declare(inout l, binder.a, t, mutable, value);
             } else {
                 bind_pattern(inout l, pat);
             }
@@ -6168,6 +6322,9 @@ fn lower_permanent(
         capture_scope: Option::None,
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
+        generator_pattern_types: ChunkSeq::new[u32](),
+        generator_expr_types: ChunkSeq::new[u32](),
+        generator_sequence_sources: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
@@ -6181,6 +6338,7 @@ fn lower_permanent(
         buf: String::new(),
         s: out_s,
         tests: false,
+        span_base: raw.span_base,
         constant_lowering: constant_lowering
     };
     let ast_after = stage2_heap_mark();
@@ -6279,6 +6437,7 @@ fn lower_core_bytes(
     };
     let mut a = ast_for_parse(in p);
     let s = syms_new(inout a);
+    let span_base = p.src.len();
     let mut l = L {
         p: p,
         text: retained,
@@ -6295,6 +6454,9 @@ fn lower_core_bytes(
         capture_scope: Option::None,
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
+        generator_pattern_types: ChunkSeq::new[u32](),
+        generator_expr_types: ChunkSeq::new[u32](),
+        generator_sequence_sources: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
@@ -6308,6 +6470,7 @@ fn lower_core_bytes(
         buf: String::new(),
         s: s,
         tests: include_tests,
+        span_base: span_base,
         constant_lowering: constant_lowering
     };
     if oversized || l.p.halted || l.p.t.limited {
@@ -6382,6 +6545,7 @@ fn ast_for_parse(in p: P) -> Ast {
 fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
     let mut a = ast_for_parse(in p);
     let s = syms_new(inout a);
+    let span_base = p.src.len();
     let mut text = String::new();
     let oversized = p.t.rejected;
     if !oversized {
@@ -6403,6 +6567,9 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         capture_scope: Option::None,
         captures: ChunkSeq::new[ValueBinding](),
         generator_children: ChunkSeq::new[GeneratorChild](),
+        generator_pattern_types: ChunkSeq::new[u32](),
+        generator_expr_types: ChunkSeq::new[u32](),
+        generator_sequence_sources: ChunkSeq::new[u32](),
         generator_sources: ChunkSeq::new[GeneratorSource](),
         stk: ChunkSeq::new[u32](),
         pending: ChunkSeq::new[u32](),
@@ -6416,6 +6583,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         buf: String::new(),
         s: s,
         tests: include_tests,
+        span_base: span_base,
         constant_lowering: ConstantLowering::Standalone
     };
     if oversized || l.p.halted || l.p.t.limited {
@@ -6423,6 +6591,62 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
     }
     run(inout l);
     l
+}
+
+// A lowering state around an already assembled `ast`, with an empty parse:
+// the generator lowering of a deferred shell reads and writes only the AST,
+// so it runs without tokens. Synthetic nodes number past the AST's last span.
+pub fn l_for_assembled(sink ast: Ast) -> L {
+    let mut a = ast;
+    let mut span_base: u64 = 0;
+    for i in 0..a.exprs.len() {
+        let x = a.exprs.get_or(
+            idx_from_raw[ExprNode](n32(i)),
+            ExprNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, e: 0 }
+        );
+        if w(x.end) > span_base {
+            span_base = w(x.end);
+        }
+    }
+    let mut ed = diags_new();
+    let et = lex(in "".as_bytes(), inout ed);
+    let p = parse_tokens(in "".as_bytes(), sink et, sink ed, max_diagnostics(), hard_depth());
+    let s = syms_new(inout a);
+    L {
+        p: p,
+        text: String::new(),
+        ast: a,
+        symmap: ChunkSeq::new[u32](),
+        pos: 0,
+        last: 0,
+        no_struct: false,
+        inline_blocked: false,
+        conditional_pattern: false,
+        conditional_bindings: ChunkSeq::new[ConditionalBinding](),
+        vals: ChunkSeq::new[u32](),
+        vals_trail: ChunkSeq::new[ValueBinding](),
+        capture_scope: Option::None,
+        captures: ChunkSeq::new[ValueBinding](),
+        generator_children: ChunkSeq::new[GeneratorChild](),
+        generator_pattern_types: ChunkSeq::new[u32](),
+        generator_expr_types: ChunkSeq::new[u32](),
+        generator_sequence_sources: ChunkSeq::new[u32](),
+        generator_sources: ChunkSeq::new[GeneratorSource](),
+        stk: ChunkSeq::new[u32](),
+        pending: ChunkSeq::new[u32](),
+        aliases: ChunkSeq::new[EffectAlias](),
+        extra: ChunkSeq::new[u32](),
+        evpos: ChunkSeq::new[u32](),
+        evc: 0,
+        desync: 0,
+        allow_or_pattern: false,
+        decl_public: false,
+        buf: String::new(),
+        s: s,
+        tests: false,
+        span_base: span_base,
+        constant_lowering: ConstantLowering::Standalone
+    }
 }
 
 fn run(inout l: L) {

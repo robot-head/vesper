@@ -17,8 +17,15 @@ use vesper_lean_syntax::{
 
 type Statements = Vec<DS>;
 
+#[path = "lean_callbacks.rs"]
+mod callbacks;
 #[path = "seq/lean.rs"]
 mod seq_lean;
+
+/// First-order callback model used by both extractors. Most worlds need no copy.
+pub fn generator_callback_world(world: &World) -> Result<Option<World>, String> {
+    callbacks::prepare(world)
+}
 /// Generated fuel binder of total companions; `$` keeps it out of source names.
 const FUEL: &str = "$fuel";
 /// The keep-writes capability of a function that may abort across `inout`.
@@ -180,10 +187,10 @@ fn fixed_name(parts: &[&str]) -> Name {
 fn effect_name(effect: &str) -> Result<Name, String> {
     source_name(&format!("Effect_{effect}"))
 }
-fn effect_ref(effect: &str) -> Result<Term, String> {
+pub(crate) fn effect_ref(effect: &str) -> Result<Term, String> {
     Ok(Term::Ref(effect_name(effect)?))
 }
-fn effect_operation(effect: &str, op: &str) -> Result<Term, String> {
+pub(crate) fn effect_operation(effect: &str, op: &str) -> Result<Term, String> {
     Ok(Term::Ref(
         Name::qualified([ident(&format!("Effect_{effect}"))?, ident(op)?])
             .map_err(|e| e.to_string())?,
@@ -658,6 +665,8 @@ pub fn extract_module(world: &World) -> Result<Module, String> {
 /// The module plus, per source function, whether the kernel sees a total
 /// definition, and which functions received contract propositions.
 pub fn extract_report(world: &World) -> Result<Extraction, ExtractError> {
+    let prepared = generator_callback_world(world)?;
+    let world = prepared.as_ref().unwrap_or(world);
     let mut declarations = prelude()?;
     let fip_active = crate::fip::active(world);
     let rec_structs = recursive_structs(world);
@@ -1830,7 +1839,7 @@ fn effectful_function(f: &Function) -> bool {
 }
 /// Whether a row may abort (`res(epsilon) = affine`): it has a non-linear
 /// effect, or an open tail that may stand for one.
-fn abortable_row(world: &World, effects: &Effects) -> bool {
+pub(crate) fn abortable_row(world: &World, effects: &Effects) -> bool {
     effects.tail.is_some()
         || effects
             .instances
@@ -1845,7 +1854,7 @@ fn abortable_row(world: &World, effects: &Effects) -> bool {
 /// such as `ExceptT E (StateM Σ_io)` with `$sync := set`) sees the last
 /// write. The default ignores the values, so contracts over successful
 /// returns and function values are unchanged.
-fn takes_sync(world: &World, f: &Function) -> bool {
+pub(crate) fn takes_sync(world: &World, f: &Function) -> bool {
     effectful_function(f)
         && f.params.iter().any(|p| p.pass == Pass::Inout)
         && abortable_row(world, &f.effects)
@@ -2055,10 +2064,21 @@ fn written_names(world: &World, e: &Expr, out: &mut BTreeSet<String>) {
 /// Whether a clause touches a borrowed parameter after it may have resumed.
 /// Source order conservatively approximates evaluation order.
 fn post_resume_access(body: &Expr, resume: &str, aliases: &BTreeSet<String>) -> bool {
+    // Operands of a direct continuation call are evaluated before it resumes.
+    // A continuation passed elsewhere can resume as soon as that name escapes.
+    let mut direct_calls = BTreeMap::new();
     let mut first = None::<usize>;
     visit_expr(body, &mut |e| {
-        if matches!(&e.kind, ExprKind::Name(n) if n == resume) {
-            first = Some(first.map_or(e.span.end, |f| f.min(e.span.end)));
+        if let ExprKind::Call { callee, .. } = &e.kind
+            && matches!(&callee.kind, ExprKind::Name(n) if n == resume)
+        {
+            direct_calls.insert((callee.span.start, callee.span.end), e.span.end);
+        } else if matches!(&e.kind, ExprKind::Name(n) if n == resume) {
+            let boundary = direct_calls
+                .get(&(e.span.start, e.span.end))
+                .copied()
+                .unwrap_or(e.span.end);
+            first = Some(first.map_or(boundary, |f| f.min(boundary)));
         }
     });
     let Some(first) = first else {
@@ -2247,6 +2267,86 @@ impl Generator<'_> {
             );
         }
         Ok(term)
+    }
+    fn lexical_evidence(&self, effect: &Effect) -> Result<Option<Term>, String> {
+        self.layers
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, layer)| layer.effect == *effect)
+            .map(|(index, layer)| {
+                self.evidence(&CapBinding {
+                    effect: effect.clone(),
+                    term: reference(&layer.dictionary),
+                    depth: index + 1,
+                })
+            })
+            .transpose()
+    }
+    fn callback_evidence(&self, effect: &Effect) -> Result<Option<Term>, String> {
+        let [code] = effect.args.as_slice() else {
+            return Ok(None);
+        };
+        if !code.name().starts_with(callbacks::CODE) {
+            return Ok(None);
+        }
+        let Some(adt) = self.world.adts.get(code.name()) else {
+            return Ok(None);
+        };
+        let mut arms = Vec::new();
+        for variant in &adt.variants {
+            let target = variant
+                .name
+                .strip_prefix(callbacks::NAMED)
+                .ok_or("invalid constructor of a generator callback carrier")?;
+            let callback = self
+                .world
+                .functions
+                .get(target)
+                .ok_or("unknown named generator callback")?;
+            let mut args = vec![];
+            for (index, required) in callback.effects.instances.iter().enumerate() {
+                if let Some(value) = self.lexical_evidence(required)? {
+                    args.push(Argument::Named {
+                        name: ident(&format!("$cap{index}"))?,
+                        value,
+                    });
+                }
+            }
+            let mut captures = vec![];
+            for (i, _) in variant.fields.iter().enumerate() {
+                let name = ident(&format!("$capture{i}"))?;
+                args.push(Argument::Positional(reference(&name)));
+                captures.push(LP::Bind(name));
+            }
+            let call = if args.is_empty() {
+                source_ref(target)?
+            } else {
+                Term::App {
+                    function: Box::new(source_ref(target)?),
+                    arguments: args,
+                }
+            };
+            arms.push(MatchArm {
+                pattern: ctor_pattern(fixed_name(&[&adt.name, &variant.name]), captures),
+                body: if effectful_function(callback) {
+                    call
+                } else {
+                    pure(call)
+                },
+            });
+        }
+        let binder = "$code";
+        let body = Term::Match {
+            scrutinee: Box::new(named(binder)),
+            arms,
+        };
+        Ok(Some(Term::Record {
+            fields: vec![(
+                fixed(callbacks::CALL),
+                lambda(vec![explicit(fixed(binder), self.ty(code)?)], body),
+            )],
+        }))
     }
     fn action(&mut self, action: Term, out: &mut Statements) -> Result<Term, String> {
         self.action_with(action, true, out)
@@ -2804,15 +2904,27 @@ impl Generator<'_> {
             binders.push(instance(None, app(global(&["Monad"]), [named("m")])));
             for (index, e) in function_requirements(f).iter().enumerate() {
                 let variable = ident(&format!("$cap{index}"))?;
+                let binding = CapBinding {
+                    effect: e.clone(),
+                    term: reference(&variable),
+                    depth: 0,
+                };
                 if let Some(label) = &e.label {
+                    self.caps.insert(label.clone(), binding.clone());
+                }
+                if index < f.effects.instances.len() {
                     self.caps.insert(
-                        label.clone(),
-                        CapBinding {
-                            effect: e.clone(),
-                            term: reference(&variable),
-                            depth: 0,
-                        },
+                        crate::check::function_capability(&f.name, index),
+                        binding.clone(),
                     );
+                }
+                if let Some(label) = self
+                    .world
+                    .formal_slot_labels
+                    .get(&f.name)
+                    .and_then(|s| s.get(&index))
+                {
+                    self.caps.insert(label.clone(), binding);
                 }
                 let args = e
                     .args
@@ -3239,6 +3351,14 @@ impl Generator<'_> {
                 reference(&t)
             }
             ExprKind::Match { value, arms } => {
+                if self
+                    .world
+                    .element_views
+                    .get(&(value.span.start, value.span.end))
+                    == Some(&Pass::Inout)
+                {
+                    return self.seq_replace_view(value, arms, out);
+                }
                 let scrutinee_type = self.type_of(value).unwrap_or(Type::Infer);
                 let v = self.expr(value, out)?;
                 let t = self.temp();
@@ -3507,10 +3627,12 @@ impl Generator<'_> {
             return Ok(term);
         }
         if let ExprKind::Field(base, method) = &callee.kind
-            && let ExprKind::Name(local) = &base.kind
-            && let Some(l) = self.scope.get(local)
+            && let Some(receiver) = match &base.kind {
+                ExprKind::Name(local) => self.scope.get(local).map(|l| l.ty.clone()),
+                _ => self.type_of(base),
+            }
         {
-            let method_name = format!("{}::{method}", l.ty.name());
+            let method_name = format!("{}::{method}", receiver.name());
             if let Some(f) = self.world.functions.get(&method_name) {
                 let mut actual = vec![Arg {
                     pass: f.params.first().map(|p| p.pass).unwrap_or(Pass::In),
@@ -3675,8 +3797,8 @@ impl Generator<'_> {
                     .get(label)
                     .map(|cap| self.evidence(cap))
                     .transpose()?
-            } else if req.name == FAIL_EFFECT
-                && crate::lean_ir::is_generator_next(self.world, n, &f.params)
+            } else if req.name.starts_with(callbacks::INVOKE)
+                || crate::lean_ir::is_generator_next(self.world, n, &f.params)
             {
                 let args = req
                     .args
@@ -3690,23 +3812,15 @@ impl Generator<'_> {
                 // Pass the lexical dictionary explicitly. Lean's local
                 // instance inference can reuse evidence from a preceding
                 // handler with the same CPS type.
-                self.layers
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, layer)| {
-                        layer.effect.label.is_none()
-                            && layer.effect.name == req.name
-                            && layer.effect.args == args
-                    })
-                    .map(|(layer_index, layer)| {
-                        self.evidence(&CapBinding {
-                            effect: layer.effect.clone(),
-                            term: reference(&layer.dictionary),
-                            depth: layer_index + 1,
-                        })
-                    })
-                    .transpose()?
+                let effect = Effect {
+                    args,
+                    ..req.clone()
+                };
+                if effect.name.starts_with(callbacks::INVOKE) {
+                    self.callback_evidence(&effect)?
+                } else {
+                    self.lexical_evidence(&effect)?
+                }
             } else {
                 None
             };
@@ -4576,15 +4690,15 @@ impl Generator<'_> {
         self.unlabeled.remove(&effect.name);
         self.clause_aliases.clear();
         self.alias_written = false;
+        let binding = CapBinding {
+            effect: effect.clone(),
+            term: reference(&dictionary),
+            depth: self.layers.len(),
+        };
+        self.caps
+            .insert(crate::check::handler_capability(&e.span), binding.clone());
         if let Some(label) = &effect.label {
-            self.caps.insert(
-                label.clone(),
-                CapBinding {
-                    effect: effect.clone(),
-                    term: reference(&dictionary),
-                    depth: self.layers.len(),
-                },
-            );
+            self.caps.insert(label.clone(), binding);
         }
         let mut body_statements = vec![];
         for &bid in &frame_ids {

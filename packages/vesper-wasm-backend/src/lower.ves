@@ -5,9 +5,9 @@
 // Aborting and tail-resumptive handlers use the same lowering in both
 // effect modes. Non-tail handlers in StackSwitching mode use WasmFX.
 
-use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Term};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u8_at, u32_at, u64_at, w};
-use @vesper/check-data::names::{function_region_name};
+use @vesper/check-data::names::{function_region_lookup};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{
     Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, function_bytes, uleb, vt
@@ -27,13 +27,14 @@ use self::atomics::{atomic_op};
 use self::fmod::{fmod_code};
 use self::floats::{f32_eq_code};
 use self::host::{
-    Host, declare_effects, host_new, host_fn, meta_param, op_index, returns_handle, takes_handle
+    Host, PROC_CLOCK_READ, declare_effects, host_new, host_fn, meta_param, op_index, returns_handle,
+    takes_handle, RECEIPT_CHECK, RECEIPT_INPUTS, COMMAND_STATUS, abi_call, abi_reset_code
 };
 use self::plan::{
     Cx, Handler, Inst, Plan, Shape, TVars, alias_of, captures, closure_operands, cmp_syms,
-    contains32, instance_key, instance_name, prefixed_key, tvars_new
+    contains32, formal_slot, instance_key, instance_name, prefixed_key, tvars_new
 };
-use self::tables::{alloc_code, stage2_heap_mark, stage2_heap_reset};
+use self::tables::{alloc_code, alloc_code_profiled, profile_table, stage2_heap_mark, stage2_heap_reset};
 use self::seq_runtime::{check_sequence_capacity};
 
 const VT_I32: u8 = 127;
@@ -252,6 +253,12 @@ const INVALID_RANGE_PATTERN: u64 = 642;
 // Callable block slots.
 // Cells and value aggregates use one i64 slot per value.
 const ABI_SLOT_BYTES: u64 = 8;
+// The payload of an exclusively borrowed erased stream follows its variant tag.
+pub const STREAM_UPDATE_PAYLOAD: Str = "$wasm_stream_update";
+const CALL_ARG_WORDS: u64 = 4;
+const STREAM_STORAGE_PREFIX: Str = "$WasmStream";
+const STREAM_UPDATE_ARITY: u64 = 2;
+const STREAM_UPDATE_ARITY_SITE: u64 = 643;
 // The globals after the heap's: the cell stack pointer and limit. Consts do
 // not cross modules: see `CELL_SP_AFTER_HEAP` in src/module.ves.
 const CELL_SP_AFTER_HEAP: u32 = 1;
@@ -427,6 +434,11 @@ pub copy struct Cell {
     orig: u32,
 }
 
+// `__alloc`'s locals past its size parameter: the old and new cursors, and
+// the heap profiler's log length and next boundary (`alloc_code_profiled`).
+const ALLOC_LOCALS: u64 = 2;
+const PROFILED_ALLOC_LOCALS: u64 = 4;
+
 pub struct L {
     ctx: Cx,
     plan: Plan,
@@ -434,6 +446,13 @@ pub struct L {
     // instance key -> function index + 1
     funcs: ChunkSeq[u32],
     heap: u32,
+    // The heap profiler's globals and tables (`tables::alloc_code_profiled`),
+    // `NONE32` and 0 when the module is built without it (#5694).
+    prof_site: u32,
+    prof_n: u32,
+    prof_peak_n: u32,
+    prof_log: u64,
+    prof_peak: u64,
     abort: u32,
     may_abort: bool,
     non_aborting: ChunkSeq[u8],
@@ -628,6 +647,19 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         env_keys.push(u32_at(in plan.keys, i));
         env_globals.push(builder.global(0));
     }
+    let mut prof_site = NONE32;
+    let mut prof_n = NONE32;
+    let mut prof_peak_n = NONE32;
+    let mut prof_log: u64 = 0;
+    let mut prof_peak: u64 = 0;
+    if ctx.facts.heap_profile {
+        prof_site = builder.global(0);
+        prof_n = builder.global(0);
+        prof_peak_n = builder.global(0);
+        let table = profile_table();
+        prof_log = builder.data(in table);
+        prof_peak = builder.data(in table);
+    }
     let alloc = builder.declare(in i64s(1), in i64s(1));
     let arity = plan.max_arity;
     let dispatch_ty = builder.func_type(in i64s(add(2, arity)), in i64s(1));
@@ -648,6 +680,11 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         builder: builder,
         funcs: ChunkSeq::new[u32](),
         heap: heap,
+        prof_site: prof_site,
+        prof_n: prof_n,
+        prof_peak_n: prof_peak_n,
+        prof_log: prof_log,
+        prof_peak: prof_peak,
         abort: abort,
         may_abort: may_abort,
         non_aborting: non_aborting,
@@ -785,6 +822,16 @@ impl L {
 
     pub fn func_of(in self, key: u32) -> u32 {
         wrapping_sub(get32(in self.funcs, key), 1)
+    }
+
+    // The heap profiler's current site: the wasm index of function `key`,
+    // set when it starts and again after each call returns to it.
+    fn set_site(inout self, key: u32) {
+        if self.prof_site == NONE32 {
+            return;
+        }
+        self.cur_fn.code.u64_const(widen_u64(self.func_of(key)));
+        self.cur_fn.code.global_set(self.prof_site);
     }
 
     fn has_func(in self, key: u32) -> bool {
@@ -934,8 +981,25 @@ impl L {
     }
 
     pub fn define_init(inout self) {
-        let alloc_body = alloc_code(self.heap, self.heap_wide());
-        self.builder.define(self.alloc, in body_n(2, in alloc_body));
+        let alloc_body = if self.prof_site == NONE32 {
+            alloc_code(self.heap, self.heap_wide())
+        } else {
+            alloc_code_profiled(
+                self.heap,
+                self.heap_wide(),
+                self.prof_site,
+                self.prof_n,
+                self.prof_peak_n,
+                self.prof_log,
+                self.prof_peak
+            )
+        };
+        let locals = if self.prof_site == NONE32 {
+            ALLOC_LOCALS
+        } else {
+            PROFILED_ALLOC_LOCALS
+        };
+        self.builder.define(self.alloc, in body_n(locals, in alloc_body));
     }
 
     pub fn define_finish(inout self) eff [Fail[WErr]] {
@@ -1650,6 +1714,7 @@ impl L {
             self.cur_fn.code.global_set(self.tail_mark);
             self.cur_fn.heap_mark = mark;
         }
+        self.set_site(inst.key);
         for i in 0..info.local_count {
             let name = self.ctx.ir.local(add(info.local_start, i)).name;
             if self.slot_index(name) == NONE64 && name != self.cur_fn.resume {
@@ -2301,7 +2366,10 @@ impl L {
         }
         for k in 0..sig.eff_count {
             let effect = self.ctx.facts.eff(add(sig.eff_start, k));
-            if effect.label != NONE32 && self.ctx.names.byte(effect.label, 0) != 36 {
+            if self.plan.slots.binds_label(in self.ctx.names, effect.label)
+                || (self.plan.slots.ids.len() > 0
+                    && self.plan.slots.uses(function_region_lookup(in self.ctx.names, callee, k)))
+            {
                 return false;
             }
         }
@@ -2408,6 +2476,13 @@ impl L {
 
     fn evacuable_in(inout self, raw_ty: u32, inout seen: ChunkSeq[u32]) -> bool {
         let ty = self.ctx.default_ty(raw_ty);
+        // The ordinary copier skips old aggregate subtrees. A mutable
+        // stream wrapper can hold a payload allocated after the heap mark.
+        if self.ctx.types.kind(ty) == TyKind::Named
+            && self.has_prefix(self.ctx.types.name(ty), in STREAM_STORAGE_PREFIX)
+        {
+            return false;
+        }
         let key = self.type_key(ty);
         if contains32(in seen, key) {
             return true;
@@ -3935,6 +4010,38 @@ impl L {
         let operands = instr.a;
         let dest_val = widen_u64(instr.dest);
         let callee = n32(self.ctx.ir.word(operands));
+        if self.is_op(callee, in STREAM_END_BORROW) {
+            if self.ctx.ir.word(inc(operands)) != 0 {
+                Fail::raise(werr_syms(
+                    K_INVALID,
+                    0,
+                    STREAM_UPDATE_ARITY_SITE,
+                    self.cur_fn.inst.base,
+                    callee
+                ));
+            }
+            self.abort_check();
+            let unit = self.const_local(0);
+            self.set_value(dest_val, unit);
+            return;
+        }
+        if self.is_op(callee, in STREAM_UPDATE_PAYLOAD) {
+            if self.ctx.ir.word(inc(operands)) != STREAM_UPDATE_ARITY {
+                Fail::raise(werr_syms(
+                    K_INVALID,
+                    0,
+                    STREAM_UPDATE_ARITY_SITE,
+                    self.cur_fn.inst.base,
+                    callee
+                ));
+            }
+            let object = self.seq_val(operands, 0);
+            let payload = self.seq_val(operands, 1);
+            self.store(object, ABI_SLOT_BYTES, payload);
+            let unit = self.const_local(0);
+            self.set_value(dest_val, unit);
+            return;
+        }
         if self.seqs && self.atomic_call(dest_val, callee, operands) {
             return;
         }
@@ -3950,6 +4057,72 @@ impl L {
                 Fail::raise(werr_syms(K_INVALID, 0, 220, self.cur_fn.inst.base, callee));
             }
             self.direct_call(dest_val, key, inc(operands));
+            return;
+        }
+        if self.host.i_clock != NONE32
+            && self.host_effect(self.ctx.syms.ffi_proc)
+            && self.ctx.names.spells(callee, in PROC_CLOCK_READ.as_bytes())
+            && self.ctx.ir.word(inc(operands)) == 0
+            && self.ctx.types.name(instr.ty) == self.ctx.known.u64_
+        {
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.call(self.host.i_clock);
+            self.cur_fn.code.set(dest);
+            return;
+        }
+        if self.host.command_status_global != NONE32
+            && self.host_effect(self.ctx.syms.ffi_proc)
+            && self.ctx.names.spells(callee, in COMMAND_STATUS.as_bytes())
+            && self.ctx.ir.word(inc(operands)) == 1
+        {
+            let mut cells = ChunkSeq::new[Cell]();
+            let values = self.call_args(
+                inc(operands),
+                in ChunkSeq::new[u8](),
+                in ChunkSeq::new[u32](),
+                inout cells
+            );
+            let status = u32_at(in values, 0);
+            self.cur_fn.code.get(status);
+            self.cur_fn.code.global_set(self.host.command_status_global);
+            self.set_value(dest_val, status);
+            return;
+        }
+        if self.host.i_receipt != NONE32
+            && self.host_effect(self.ctx.syms.ffi_proc)
+            && self.ctx.names.spells(callee, in RECEIPT_CHECK.as_bytes())
+            && self.ctx.ir.word(inc(operands)) == RECEIPT_INPUTS
+            && self.ctx.types.name(instr.ty) == self.ctx.known.u64_
+        {
+            let mut cells = ChunkSeq::new[Cell]();
+            let views = self.call_args(
+                inc(operands),
+                in ChunkSeq::new[u8](),
+                in ChunkSeq::new[u32](),
+                inout cells
+            );
+            let wide = self.cur_fn.code.is_wide();
+            if wide {
+                abi_reset_code(inout self.cur_fn.code, in self.host);
+            }
+            for view in views {
+                let base = if wide { self.stage_view(view, 1) } else { view };
+                self.cur_fn.code.get(base);
+                self.cur_fn.code.op(OP_I32_WRAP_I64);
+                self.cur_fn.code.get(view);
+                self.cur_fn.code.i64_const(self.cur_fn.code.view_shift());
+                self.cur_fn.code.op(OP_I64_SHR_U);
+                self.cur_fn.code.op(OP_I32_WRAP_I64);
+            }
+            if wide {
+                let saved = self.local();
+                abi_call(inout self.cur_fn.code, in self.host, self.host.i_receipt, saved);
+            } else {
+                self.cur_fn.code.call(self.host.i_receipt);
+            }
+            self.cur_fn.code.op(OP_I64_EXTEND_I32_U);
+            let dest = self.dest(dest_val);
+            self.cur_fn.code.set(dest);
             return;
         }
         let (ename, opname) = self.split_op(callee);
@@ -4261,6 +4434,7 @@ impl L {
         let dest = self.dest(dest_val);
         self.cur_fn.code.call(self.func_of(callee));
         self.cur_fn.code.set(dest);
+        self.set_site(self.cur_fn.inst.key);
         // saved: (global, local) pairs
         let mut k: u64 = 0;
         loop {
@@ -4273,7 +4447,14 @@ impl L {
         }
         self.writeback(in cells);
         if self.may_abort && u8_at(in self.non_aborting, self.plan.find(callee)) == 0 {
-            self.abort_check();
+            let types_at = add(
+                inc(args_at),
+                wrapping_mul(self.ctx.ir.word(args_at), CALL_ARG_WORDS)
+            );
+            let evidence = self.ctx.ir.word(add(inc(types_at), self.ctx.ir.word(types_at)));
+            if evidence == 0 || !self.is_op(n32(wrapping_sub(evidence, 1)), in STREAM_END_BORROW) {
+                self.abort_check();
+            }
         }
     }
 
@@ -4298,11 +4479,11 @@ impl L {
         let sig = self.ctx.facts.sig(wrapping_sub(sig_ref, 1));
         for i in 0..sig.eff_count {
             let eff_row = self.ctx.facts.eff(add(sig.eff_start, i));
-            if eff_row.label == NONE32 || self.ctx.names.byte(eff_row.label, 0) == 36 {
+            let identity = formal_slot(inout self.ctx, in self.plan.slots, base, i, eff_row);
+            let labelled = self.plan.slots.binds_label(in self.ctx.names, eff_row.label);
+            if !labelled && (eff_row.label != NONE32 || identity == NONE32) {
                 continue;
             }
-            let label_key = prefixed_key(inout self.ctx, true, eff_row.label);
-            let source = self.env_global(label_key);
             let mut args = ChunkSeq::new[u32]();
             for k in 0..eff_row.arg_count {
                 let raw_arg = self.ctx
@@ -4316,27 +4497,53 @@ impl L {
             }
             let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
             let inst_key = instance_key(inout self.ctx, eff_row.name, in args);
-            r#out.labels.push(eff_row.label);
-            r#out.sources.push(source);
-            r#out.t0.push(r#out.targets.len());
+            let label_global = if labelled {
+                let key = prefixed_key(inout self.ctx, true, eff_row.label);
+                self.env_global(key)
+            } else {
+                NONE32
+            };
+            let inst_global = self.env_global(inst_key);
             let eff_global = self.env_global(eff_key);
+            // An unlabelled host effect such as Ffi[StdFs] can have a
+            // formal slot even though its operations lower to WASI imports.
+            // There is no dynamic frame to forward for that effect.
+            if !labelled && inst_global == NONE32 && eff_global == NONE32 {
+                continue;
+            }
+            r#out.labels.push(if labelled { eff_row.label } else { NONE32 });
+            r#out.sources.push(
+                if labelled {
+                    label_global
+                } else if inst_global != NONE32 {
+                    inst_global
+                } else {
+                    eff_global
+                }
+            );
+            r#out.t0.push(r#out.targets.len());
             if eff_global != NONE32 {
                 r#out.targets.push(eff_global);
             }
-            let label_global = self.env_global(label_key);
             if label_global != NONE32 {
                 r#out.targets.push(label_global);
             }
-            let inst_global = self.env_global(inst_key);
             if inst_global != NONE32 {
                 r#out.targets.push(inst_global);
             }
-            if self.ctx.facts.builtin_region && eff_row.name == self.ctx.known.region {
-                let identity = function_region_name(inout self.ctx.names, base, i);
+            if identity != NONE32 {
                 let key = prefixed_key(inout self.ctx, true, identity);
                 let region_global = self.env_global(key);
                 if region_global != NONE32 {
                     r#out.targets.push(region_global);
+                }
+            }
+            let alias = self.plan.slots.alias(in self.ctx, sig, i);
+            if alias != NONE32 {
+                let key = prefixed_key(inout self.ctx, true, alias);
+                let global = self.env_global(key);
+                if global != NONE32 {
+                    r#out.targets.push(global);
                 }
             }
             r#out.tn.push(wrapping_sub(
@@ -4354,12 +4561,13 @@ impl L {
         let bindings = self.row_label_bindings(callee, true);
         let mut sets = ChunkSeq::new[u32]();
         for i in 0..bindings.labels.len() {
-            if !self.plan.has_label(self.cur_fn.inst, u32_at(in bindings.labels, i)) {
+            let label = u32_at(in bindings.labels, i);
+            if label != NONE32 && !self.plan.has_label(self.cur_fn.inst, label) {
                 Fail::raise(werr(K_UNSUPPORTED, U_LABELLED_EFFECT_ROW, 230));
             }
             let source = u32_at(in bindings.sources, i);
             if source == NONE32 {
-                Fail::raise(werr(K_INVALID, 0, 231));
+                Fail::raise(werr_syms(K_INVALID, 0, 231, callee, label));
             }
             let val_local = self.local();
             self.cur_fn.code.global_get(source);
@@ -4538,6 +4746,7 @@ impl L {
         }
         self.cur_fn.code.call(self.func_of(handler_row.body));
         self.cur_fn.code.set(body_result);
+        self.set_site(self.cur_fn.inst.key);
         if handler_row.region_identity != NONE32 {
             self.close_region(frame);
         }
@@ -4629,6 +4838,7 @@ impl L {
             self.cur_fn.code.get(resumed);
             self.cur_fn.code.call(self.hfn(handler_id).run);
             self.cur_fn.code.set(dest);
+            self.set_site(self.cur_fn.inst.key);
             self.abort_check();
         }
     }

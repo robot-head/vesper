@@ -27,7 +27,7 @@
 // Tables are dense and indexed by value id, block, local or symbol; a
 // Rust map of the decision functions is one of these tables here.
 
-use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/check-data::pack_text;
 use @vesper/check-data::util::{add, inc, n32, push_decimal, push_signed, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{Names};
@@ -2840,8 +2840,7 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
     for k in 0..g.ni {
         let inst = p.inst(add(g.i0, k));
         if inst.op == Op::Seq {
-            let label = p.pool_row(p.op(inst.a)).label;
-            if label == e.s_try_get || label == e.s_hoisted_try_get {
+            if is_try_get_row(in p, in e, p.op(inst.a)) {
                 set8(inout elements, w(inst.dest), 1);
             }
         }
@@ -2950,6 +2949,21 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
         }
     }
     reads
+}
+
+// A `bounds_hoist` pool row (`PoolKind::Hoisted`) labels its access with a
+// code, not a name: `try_get` is access 2 (codegen-scalar
+// `HOISTED_ACCESS_TRY_GET`). Any other row's label is a name.
+const HOISTED_ACCESS_TRY_GET: u64 = 2;
+
+// Whether pool row `pool` is a checked `try_get` (`TryGet` or the hoisted
+// access), as the Rust `SeqOp::TryGet | SeqOp::Hoisted(Access::TryGet)`.
+fn is_try_get_row(in p: Program, in e: Env, pool: u64) -> bool {
+    let row = p.pool_row(pool);
+    if row.kind == PoolKind::Hoisted {
+        return widen_u64(row.label) == HOISTED_ACCESS_TRY_GET;
+    }
+    row.label == e.s_try_get || row.label == e.s_hoisted_try_get
 }
 
 // ----- the decisions as text ---------------------------------------------------
@@ -3138,11 +3152,10 @@ fn borrowed_scrutinees(in e: Env, in p: Program, in g: G, in syms: Syms) -> Chun
                     grew = true;
                 }
             } else if inst.op == Op::Seq {
-                let label = p.pool_row(p.op(operands)).label;
                 if dest < g.nv
                     && u8_at(in matched, dest) != 0
                     && u8_at(in r#out, dest) == 0
-                    && (label == e.s_try_get || label == e.s_hoisted_try_get)
+                    && is_try_get_row(in p, in e, p.op(operands))
                 {
                     set8(inout r#out, dest, 1);
                     grew = true;
@@ -3308,18 +3321,6 @@ pub fn seq_drop_plan(
             let mt = add(inc(at), wrapping_mul(capture_count, 2));
             for j in 0..p.op(mt) {
                 mark_sym(in syms, inout refused, n32(p.op(add(inc(mt), wrapping_mul(j, 2)))));
-            }
-        }
-    }
-    // A match arm binds through its pattern, not a `let`.
-    for b in 0..g.nb {
-        let blk = p.block(add(g.b0, b));
-        if blk.term == Term::Match {
-            let n = p.op(inc(blk.ta));
-            let mut at = add(blk.ta, 2);
-            for i in 0..n {
-                mark_bound(in p, in syms, inout refused, at);
-                at = inc(pattern_end(in p, at));
             }
         }
     }
@@ -3743,6 +3744,10 @@ pub fn temporary_drops(
             } else if inst.op == Op::Seq {
                 let label = p.pool_row(p.op(operands)).label;
                 owned = label == e.s_new || label == e.s_with_capacity;
+            } else if inst.op == Op::Project {
+                // A by-value field projection transfers the selected field
+                // out of its temporary.
+                owned = may_need_drop(inout c, inst.ty);
             } else if inst.op == Op::Read && read_pass(in p, operands) == TyPass::Sink {
                 let root = n32(p.op(operands));
                 let root_plan = plan_kind(in plan, in syms, root);
@@ -4254,10 +4259,32 @@ fn label_has(in p: Program, in names: Names, pool: u64, in text: Str) -> bool {
     false
 }
 
+// The first access code of a `bounds_hoist` row's label that is a
+// `Hoisted(Wide(w))` (bounds-hoist `seq_class`; the earlier codes are the
+// element accesses), and `Wide::code`'s strides: `total * 12 + write * 6 +
+// width * 2 + big`.
+const HOISTED_WIDE_ACCESS: u64 = 32;
+const WIDE_TOTAL_STEP: u64 = 12;
+const WIDE_WRITE_STEP: u64 = 6;
+
+// Whether a hoisted row's access code is a read `Wide` that is total
+// (`SeqOp::Hoisted(Access::Wide(w))` with `!w.write && w.total`).
+fn hoisted_wide_total_read(access: u64) -> bool {
+    if access < HOISTED_WIDE_ACCESS {
+        return false;
+    }
+    let code = wrapping_sub(access, HOISTED_WIDE_ACCESS);
+    code / WIDE_TOTAL_STEP != 0 && (code % WIDE_TOTAL_STEP) / WIDE_WRITE_STEP == 0
+}
+
 // `seq_option_op`: a `Seq` operation that returns a two-word scalar
 // `Option[T]` (`Pop`, `Last`, a total wide read, a byte scan).
 fn seq_option_op(in p: Program, in names: Names, in sh: Shapes, shape: u64, pool: u64) -> bool {
-    let kind = p.pool_row(pool).kind;
+    let row = p.pool_row(pool);
+    let kind = row.kind;
+    if sh.words(shape) == 2 && kind == PoolKind::Hoisted {
+        return hoisted_wide_total_read(widen_u64(row.label));
+    }
     if sh.words(shape) != 2 || (kind != 0 && kind != 7) {
         return false;
     }
@@ -5652,9 +5679,7 @@ fn rewrite_scalar_enums(
 }
 
 // The harness entry of the rewrite (tests/self_host_codegen_aggregates.rs):
-// the indices of the graphs left to Rust (wide integers), then the program
-// with every other graph rewritten by `rewrite_scalar_enums`, written by
-// `put_program`.
+// the skipped graph count (zero), then the rewritten program.
 pub fn scalar_enum_rewrite(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let mut reader = Reader { pos: 0 };
@@ -5663,26 +5688,18 @@ pub fn scalar_enum_rewrite(in input: Str) -> ChunkSeq[u64] {
     let mut e = read_env(inout reader, in bytes, inout c.names, p.fn_count());
     let mut syms = syms_new();
     let mut sh = shapes_new();
-    let mut wide: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for fi in 0..p.fn_count() {
         let name = p.function(fi).name;
         if (e.fn_bits(name) & FN_FIP) != 0 {
             continue;
         }
         let g = graph_of(in p, inout c, inout syms, fi);
-        if graph_wide(inout e, in c, in g) {
-            wide.push(fi);
-        } else {
-            let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
-            rewrite_scalar_enums(inout c, inout p, in g, in syms, in sh, in plan);
-        }
+        let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
+        rewrite_scalar_enums(inout c, inout p, in g, in syms, in sh, in plan);
         syms.reset();
     }
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    o.push(wide.len());
-    for i in 0..wide.len() {
-        o.push(u64_at(in wide, i));
-    }
+    o.push(0);
     put_program(in p, in c.types, in c.names, inout o);
     o
 }
@@ -5751,7 +5768,7 @@ impl EnumWords {
 // `scalar_enum_rewrite` in place (`Codegen::ir_graph_at`'s top-level
 // `scalar_enums` on the optimize path): reads the facts that follow the
 // program in `bytes` at `reader`, rewrites every graph that keeps small
-// enums as words (all but `fip` functions and graphs with wide integers)
+// enums as words outside `fip` functions
 // and answers which values it kept and as which words.
 pub fn scalar_enum_words(
     inout c: Ctx,
@@ -5817,12 +5834,8 @@ fn enum_words_of(
         return;
     }
     let g = graph_of(in p, inout c, inout syms, fi);
-    if graph_wide(inout e, in c, in g) {
-        r#out.nv.push(0);
-        r#out.ret.push(0);
-        syms.reset();
-        return;
-    }
+    // enum_shape checks each enum's payload types. Wide values in this
+    // graph may coexist with other enums whose fields each fit in a word.
     let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
     if !plan.ok {
         r#out.nv.push(0);

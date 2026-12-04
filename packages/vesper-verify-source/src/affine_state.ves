@@ -2,6 +2,10 @@
 // refer to entry-state scalar fields. Writes replace a field's term.
 use @vesper-std/verify::{Int, zero, from_u64, from_i64, copy_int, add, subtract, multiply, compare};
 use @vesper/coma::contract::{VERIFIED, REFUTED, UNKNOWN};
+use @vesper/coma::receipt_stream::{
+    Receipts, disabled, record_integer_model, resolve_integer, require_proofs_since
+};
+use @vesper/coma::discharge::PROVED;
 use @vesper/sundance::big_lia::{find_linear_conflict, MAX_ROWS, MAX_COLUMNS};
 pub const WORD_MAX: u64 = 18446744073709551615;
 const MAX_TERMS: u64 = 1024;
@@ -90,6 +94,92 @@ pub fn combine(inout a: Arena, x: u64, y: u64, minus: bool) -> Option[u64] {
         Option::None => Option::None,
     }
 }
+pub fn substitute(inout a: Arena, term: u64, in arguments: ChunkSeq[u64]) -> Option[u64] {
+    let id = a.terms.len();
+    if id >= MAX_TERMS {
+        return Option::None;
+    }
+    // Matching lends the stored form; `?` would move it out of `a`.
+    let form = match a.terms.try_get(term) {
+        Option::Some(source) => instantiated(in a, in source, in arguments)?,
+        Option::None => return Option::None,
+    };
+    a.terms.push(sink form);
+    Option::Some(id)
+}
+pub fn instantiate(
+    in template: Arena,
+    term: u64,
+    inout a: Arena,
+    in arguments: ChunkSeq[u64]
+) -> Option[u64] {
+    let id = a.terms.len();
+    if id >= MAX_TERMS {
+        return Option::None;
+    }
+    let form = match template.terms.try_get(term) {
+        Option::Some(source) => instantiated(in a, in source, in arguments)?,
+        Option::None => return Option::None,
+    };
+    a.terms.push(sink form);
+    Option::Some(id)
+}
+fn instantiated(in a: Arena, in source: Form, in arguments: ChunkSeq[u64]) -> Option[Form] {
+    if arguments.len() > source.weights.len() {
+        return Option::None;
+    }
+    let mut weights = ChunkSeq::new[Int]();
+    for _ in 0..a.columns {
+        weights.push(zero());
+    }
+    let mut constant = copy_int(in source.constant);
+    let none = zero();
+    for i in 0..source.weights.len() {
+        let skip = match source.weights.try_get(i) {
+            Option::Some(coefficient) => compare(in coefficient, in none) == 0,
+            Option::None => return Option::None,
+        };
+        if skip {
+            continue;
+        }
+        let index = arguments.try_get(i)?;
+        match source.weights.try_get(i) {
+            Option::Some(coefficient) => match a.terms.try_get(index) {
+                Option::Some(argument) => {
+                    constant = add(in constant, in multiply(in coefficient, in argument.constant));
+                    for j in 0..a.columns {
+                        let contribution = match argument.weights.try_get(j) {
+                            Option::Some(term_weight) => multiply(in coefficient, in term_weight),
+                            Option::None => return Option::None,
+                        };
+                        let updated = match weights.try_get(j) {
+                            Option::Some(current) => add(in current, in contribution),
+                            Option::None => return Option::None,
+                        };
+                        let stored = weights.try_set(j, sink updated);
+                    }
+                },
+                Option::None => return Option::None,
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(Form { weights: weights, constant: constant })
+}
+pub fn fresh(inout a: Arena) -> Option[u64] {
+    let column = a.columns;
+    if column >= MAX_COLUMNS || a.terms.len() >= MAX_TERMS {
+        return Option::None;
+    }
+    for i in 0..a.terms.len() {
+        match a.terms.try_get_mut(i) {
+            Option::Some(term) => term.weights.push(zero()),
+            Option::None => return Option::None,
+        }
+    }
+    a.columns = wrapping_add(column, 1);
+    variable(inout a, column)
+}
 pub fn negate(q: Inequality) -> Inequality {
     Inequality { lhs: q.rhs, rhs: q.lhs, strict: !q.strict }
 }
@@ -132,28 +222,28 @@ fn model(in s: System, in values: ChunkSeq[u64]) -> bool {
     }
     true
 }
-fn witnessed(in s: System, n: u64) -> bool {
+fn witness(in s: System, n: u64) -> Option[ChunkSeq[u64]] {
     let mut values = ChunkSeq::new[u64]();
     for base in 0..2 {
         values.truncate(0);
         values.resize(n, base);
         if model(in s, in values) {
-            return true;
+            return Option::Some(sink values);
         }
         for i in 0..n {
             let alternate = if base == 0 { 1 } else { 0 };
             let set = values.try_set(i, alternate);
             if model(in s, in values) {
-                return true;
+                return Option::Some(sink values);
             }
             let high = values.try_set(i, WORD_MAX);
             if model(in s, in values) {
-                return true;
+                return Option::Some(sink values);
             }
             let reset = values.try_set(i, base);
         }
     }
-    false
+    Option::None
 }
 // VERIFIED denotes an infeasible conjunction, REFUTED a checked witness.
 pub fn contradiction(
@@ -162,6 +252,19 @@ pub fn contradiction(
     in path: ChunkSeq[Inequality],
     extra: Option[Inequality],
     budget: u64
+) -> u64 {
+    let mut tape = disabled();
+    contradiction_with_receipts(in a, in pre, in path, extra, in "".as_bytes(), budget, inout tape)
+}
+
+pub fn contradiction_with_receipts(
+    in a: Arena,
+    in pre: ChunkSeq[Inequality],
+    in path: ChunkSeq[Inequality],
+    extra: Option[Inequality],
+    in vc: Slice[u8],
+    budget: u64,
+    inout tape: Receipts
 ) -> u64 {
     if budget == 0
         || a.columns == 0
@@ -187,8 +290,31 @@ pub fn contradiction(
         },
         Option::None => {},
     }
-    if witnessed(in s, a.columns) {
+    if let Option::Some(point) = witness(in s, a.columns) {
+        if tape.coverage_required {
+            let mut values = ChunkSeq::new[Int]();
+            for value in point {
+                values.push(from_u64(value));
+            }
+            record_integer_model(
+                a.columns,
+                in s.rows,
+                in s.bounds,
+                in values,
+                in vc,
+                budget,
+                inout tape
+            );
+        }
         return REFUTED;
+    }
+    if tape.coverage_required {
+        let before = tape.audit_proofs;
+        if resolve_integer(a.columns, in s.rows, in s.bounds, in vc, budget, inout tape) != PROVED {
+            return UNKNOWN;
+        }
+        require_proofs_since(inout tape, before, 1);
+        return VERIFIED;
     }
     match find_linear_conflict(a.columns, in s.rows, in s.bounds, budget, budget) {
         Option::Some(proof) => VERIFIED,

@@ -52,6 +52,9 @@ STAGE2_OBJECTS = [
     "hybrid_ir_inline",
     "hybrid_ir_opt",
     "hybrid_layout",
+    "hybrid_native_backend",
+    "hybrid_optimize",
+    "hybrid_pact",
     "hybrid_place_ir",
     "hybrid_stack_bound",
     "highlight",
@@ -79,4 +82,7 @@ STAGE2_OBJECTS = [
     "stddriver",
     "tensor",
     "hybrid_freestanding",
+    "hybrid_parse",
+    "hybrid_test_runner",
+    "hybrid_lean_extract",
 ]

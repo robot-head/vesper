@@ -15,9 +15,7 @@ use syntax::{
 };
 use vesper_lean_syntax as syntax;
 
-const FAIL_RAISE: &str = "Fail::raise";
-const FAIL_CLASS: &str = "Effect_Fail";
-const GENERATOR_NEXT: &str = "next";
+pub(crate) const GENERATOR_NEXT: &str = "next";
 const RESULT_TYPE: &str = "Result";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -281,33 +279,102 @@ fn reachable_blocks(f: &FunctionIr) -> Vec<bool> {
     reached
 }
 
-// A generator step with one unlabeled Fail operation can use the same
-// keep-writes callback as structured Lean extraction. We still defer
-// closures, handled effects, and calls that may abort through their own
-// inout arguments to the structured extractor.
-fn generator_failure<'a>(world: &World, f: &'a FunctionIr) -> Option<&'a Type> {
-    if is_generator_next(world, &f.name, &f.params) {
-        fail_error(&f.effects)
-    } else {
-        None
+fn failure_payload<'a>(world: &World, f: &'a FunctionIr, i: &Instruction) -> Option<&'a Type> {
+    if f.effects.instances.is_empty() {
+        return None;
     }
+    let key = (i.span.start, i.span.end);
+    let expected = if let Op::Try(value) = i.op {
+        let Type::Named(name, args) = f.values.get(&value)? else {
+            return None;
+        };
+        let [_, error] = args.as_slice() else {
+            return None;
+        };
+        (name == RESULT_TYPE).then_some(error.clone())?
+    } else if world.partial_ops.contains(&key) {
+        Type::named(crate::lean::RUNTIME_ERROR_TYPE)
+    } else if world.overflow_ops.contains(&key) {
+        Type::named(crate::numeric::OVERFLOW_TYPE)
+    } else {
+        return None;
+    };
+    f.effects
+        .instances
+        .iter()
+        .rev()
+        .find_map(|effect| match effect.args.as_slice() {
+            [error] if effect.name == crate::lean::FAIL_EFFECT && *error == expected => Some(error),
+            _ => None,
+        })
 }
 
-fn fail_error(effects: &Effects) -> Option<&Type> {
-    let [effect] = effects.instances.as_slice() else {
-        return None;
-    };
-    let [error] = effect.args.as_slice() else {
-        return None;
-    };
-    (effect.name == crate::lean::FAIL_EFFECT && effect.label.is_none() && effects.tail.is_none())
-        .then_some(error)
+fn has_effects(row: &Effects) -> bool {
+    row.tail.is_some() || !row.instances.is_empty()
+}
+
+fn slot_matches(
+    world: &World,
+    f: &FunctionIr,
+    i: usize,
+    slot: &Effect,
+    label: Option<&str>,
+) -> bool {
+    label.is_none_or(|required| {
+        slot.label.as_deref() == Some(required)
+            || world
+                .formal_slot_labels
+                .get(&f.name)
+                .and_then(|slots| slots.get(&i))
+                .is_some_and(|alias| alias == required)
+    })
+}
+
+fn row_operation<'a>(
+    world: &World,
+    f: &FunctionIr,
+    callee: &'a str,
+    label: Option<&str>,
+) -> Option<(&'a str, &'a str, usize)> {
+    let (effect, op) = callee.rsplit_once("::")?;
+    f.effects
+        .instances
+        .iter()
+        .enumerate()
+        .rposition(|(i, e)| e.name == effect && slot_matches(world, f, i, e, label))
+        .map(|index| (effect, op, index))
+}
+
+fn evidence_index(world: &World, parent: &FunctionIr, required: &Effect) -> Option<usize> {
+    parent
+        .effects
+        .instances
+        .iter()
+        .enumerate()
+        .rposition(|(i, e)| {
+            e.name == required.name
+                && e.args == required.args
+                && slot_matches(world, parent, i, e, required.label.as_deref())
+        })
+}
+
+fn evidence_arg(index: usize, source: usize) -> Result<syntax::Argument, String> {
+    Ok(syntax::Argument::Named {
+        name: nodes::ident(&format!("$cap{index}"))?,
+        value: nodes::source_ref(&format!("$cap{source}"))?,
+    })
 }
 
 pub(crate) fn is_generator_next(world: &World, name: &str, params: &[Param]) -> bool {
     let [receiver] = params else {
         return false;
     };
+    // Pact records the original method on each concrete trait-bound instance.
+    let name = world
+        .elaboration
+        .generated
+        .get(name)
+        .map_or(name, |origin| origin.method.as_str());
     receiver.pass == Pass::Inout
         && name.rsplit_once("::").is_some_and(|(owner, method)| {
             receiver.ty.name() == owner
@@ -321,18 +388,13 @@ pub(crate) fn is_generator_next(world: &World, name: &str, params: &[Param]) -> 
         })
 }
 
-fn is_fail_raise(world: &World, op: &Op) -> bool {
-    matches!(op, Op::Call { callee, .. } if callee == FAIL_RAISE && !world.functions.contains_key(callee))
-}
-
 // An owned child has no observable inout write on its abort edge. The
 // enclosing generator must still publish its own current frame before
 // delegating so an outer handler observes the fused continuation.
-fn owned_fail_poll(
+fn owned_generator_poll(
     f: &FunctionIr,
     callee: &Function,
     args: &[Argument],
-    error: &Type,
     world: &World,
 ) -> bool {
     let [argument] = args else {
@@ -343,13 +405,37 @@ fn owned_fail_poll(
             .place
             .as_ref()
             .is_some_and(|place| place.root != f.params[0].name && place.path.is_empty())
-        && callee.generics.is_empty()
-        && fail_error(&callee.effects) == Some(error)
         && is_generator_next(world, &callee.name, &callee.params)
         && callee.params[0].projections.is_empty()
 }
 
-// A marked zero-divisor check can use the generator's single Fail row.
+fn supported_effect_call(
+    world: &World,
+    f: &FunctionIr,
+    callee: &Function,
+    args: &[Argument],
+    instruction: &Instruction,
+) -> bool {
+    if callee.params.iter().any(|p| p.pass == Pass::Inout)
+        && !owned_generator_poll(f, callee, args, world)
+    {
+        return false;
+    }
+    let solved = world
+        .calls
+        .get(&(instruction.span.start, instruction.span.end));
+    let effects = solved.map_or_else(
+        || callee.effects.clone(),
+        |vars| substitute_effects(&callee.effects, vars),
+    );
+    (effects.tail.is_none() || effects.tail == f.effects.tail)
+        && effects
+            .instances
+            .iter()
+            .all(|effect| evidence_index(world, f, effect).is_some())
+}
+
+// A marked zero-divisor check can use the generator's Fail instance.
 // Signed division with a separately reachable overflow uses a different
 // error type, so this path only admits a divisor check on its own.
 fn checked_zero_divisor(
@@ -464,10 +550,10 @@ pub(crate) fn extract_function_nodes(
     world: &World,
     f: &FunctionIr,
 ) -> Option<Result<Vec<Declaration>, String>> {
-    let failure = generator_failure(world, f);
     if f.values.values().any(nodes::effectful_arrow)
-        || (failure.is_none() && (!f.effects.instances.is_empty() || f.effects.tail.is_some()))
+        || (has_effects(&f.effects) && !is_generator_next(world, &f.name, &f.params))
         || f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+            let failure = failure_payload(world, f, i);
             if let Op::Try(operand) = &i.op {
                 return !matches!((failure, f.values.get(operand)),
                     (Some(error), Some(Type::Named(name, args)))
@@ -489,32 +575,32 @@ pub(crate) fn extract_function_nodes(
                 || source_failure
                 || match &i.op {
                     Op::Handle { .. } | Op::Index(..) => true,
-                    Op::Closure { .. } => failure.is_some(),
+                    Op::Closure { .. } => has_effects(&f.effects),
                     Op::Seq { op, .. } => *op != SeqOp::Replace,
-                    Op::Call {
-                        args, capability, ..
-                    } if failure.is_some() && is_fail_raise(world, &i.op) => {
-                        args.len() != 1 || capability.is_some() || i.ty.name() != "Never"
-                    }
                     Op::Call {
                         callee,
                         args,
                         capability,
                         ..
-                    } => world.functions.get(callee).is_none_or(|callee| {
-                        (!callee.effects.instances.is_empty() || callee.effects.tail.is_some())
-                            && !(capability.is_none()
-                                && failure.is_some_and(|error| {
-                                    owned_fail_poll(f, callee, args, error, world)
-                                }))
-                    }),
+                    } => world.functions.get(callee).map_or_else(
+                        || {
+                            args.iter().any(|arg| arg.pass == Pass::Inout)
+                                || row_operation(world, f, callee, capability.as_deref()).is_none()
+                        },
+                        |callee| {
+                            has_effects(&callee.effects)
+                                && !(capability.is_none()
+                                    && has_effects(&f.effects)
+                                    && supported_effect_call(world, f, callee, args, i))
+                        },
+                    ),
                     _ => false,
                 }
         })
     {
         return None;
     }
-    extract_closures(world, f, failure).transpose()
+    extract_closures(world, f).transpose()
 }
 
 struct Lifted {
@@ -522,11 +608,7 @@ struct Lifted {
     captures: Vec<String>,
     params: Vec<(Pass, Type)>,
 }
-fn extract_closures(
-    world: &World,
-    f: &FunctionIr,
-    failure: Option<&Type>,
-) -> Result<Option<Vec<Declaration>>, String> {
+fn extract_closures(world: &World, f: &FunctionIr) -> Result<Option<Vec<Declaration>>, String> {
     let mut definitions = vec![];
     let mut closures = BTreeMap::new();
     let reachable = reachable_blocks(f);
@@ -604,7 +686,7 @@ fn extract_closures(
         }
     }
     let mut live = liveness(world, f);
-    if failure.is_some() {
+    if has_effects(&f.effects) {
         // Lean uses the incoming frame to inhabit a recursive block's result.
         // It also gives the failure operation the current frame to publish.
         let receiver = Local::Slot(f.params[0].name.clone());
@@ -620,7 +702,6 @@ fn extract_closures(
             closures,
             fip_active: crate::fip::active(world),
             rec_structs: nodes::recursive_structs(world),
-            failure,
         }
         .emit(&reachable)?,
     );
@@ -673,9 +754,17 @@ struct Emitter<'a> {
     closures: BTreeMap<ValueId, Lifted>,
     fip_active: bool,
     rec_structs: BTreeSet<String>,
-    failure: Option<&'a Type>,
 }
 impl Emitter<'_> {
+    fn monadic(&self) -> bool {
+        has_effects(&self.f.effects)
+    }
+    fn labelled_row(&self) -> bool {
+        self.f.effects.instances.iter().any(|e| e.label.is_some())
+    }
+    fn needs_sync(&self) -> bool {
+        crate::lean::takes_sync(self.world, &self.world.functions[&self.f.name])
+    }
     fn ty(&self, t: &Type) -> Result<Term, String> {
         nodes::ty_with_fip(t, self.fip_active)
     }
@@ -695,7 +784,7 @@ impl Emitter<'_> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if let Some(error) = self.failure {
+        if self.monadic() {
             let sort = || Term::Sort(syntax::Sort::Type(0));
             let monad = nodes::source_ref("m")?;
             binders.extend([
@@ -709,15 +798,20 @@ impl Emitter<'_> {
                     ty: Box::new(Term::app(nodes::global(&["Monad"]), [monad.clone()])),
                     kind: BinderKind::Instance,
                 },
-                Binder {
-                    name: Some(nodes::ident("$cap0")?),
-                    ty: Box::new(Term::app(
-                        nodes::source_ref(FAIL_CLASS)?,
-                        [self.ty(error)?, monad],
-                    )),
-                    kind: BinderKind::Instance,
-                },
             ]);
+            for (index, effect) in self.f.effects.instances.iter().enumerate() {
+                let mut args = effect
+                    .args
+                    .iter()
+                    .map(|t| self.ty(t))
+                    .collect::<Result<Vec<_>, _>>()?;
+                args.push(monad.clone());
+                binders.push(Binder {
+                    name: Some(nodes::ident(&format!("$cap{index}"))?),
+                    ty: Box::new(Term::app(crate::lean::effect_ref(&effect.name)?, args)),
+                    kind: BinderKind::Instance,
+                });
+            }
         }
         Ok(binders)
     }
@@ -733,11 +827,16 @@ impl Emitter<'_> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if self.failure.is_some() {
+        if self.monadic() {
             args.push(syntax::Argument::Named {
                 name: nodes::ident("m")?,
                 value: nodes::source_ref("m")?,
             });
+            if self.labelled_row() {
+                for index in 0..self.f.effects.instances.len() {
+                    args.push(evidence_arg(index, index)?);
+                }
+            }
         }
         Ok(args)
     }
@@ -756,7 +855,7 @@ impl Emitter<'_> {
         } else {
             Term::ProductType(types)
         };
-        Ok(if self.failure.is_some() {
+        Ok(if self.monadic() {
             Term::app(nodes::source_ref("m")?, [result])
         } else {
             result
@@ -804,7 +903,7 @@ impl Emitter<'_> {
             };
             args.push(syntax::Argument::Positional(term));
         }
-        if self.failure.is_some() {
+        if self.needs_sync() {
             args.push(syntax::Argument::Positional(nodes::source_ref(
                 crate::lean::SYNC,
             )?));
@@ -818,7 +917,7 @@ impl Emitter<'_> {
         replacements: &BTreeMap<ValueId, ValueId>,
     ) -> Result<Term, String> {
         let call = self.call_block(b, replacements)?;
-        Ok(if self.failure.is_some() {
+        Ok(if self.monadic() {
             call
         } else {
             Term::app(nodes::global(&["Pure", "pure"]), [call])
@@ -836,23 +935,6 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn raise(
-        &self,
-        argument: ValueId,
-        dest: ValueId,
-        out: &mut Vec<DoStatement>,
-    ) -> Result<Term, String> {
-        self.sync_frame(out)?;
-        out.push(DoStatement::Bind {
-            pattern: syntax::Pattern::Bind(nodes::ident(&Local::Value(dest).raw_name())?),
-            action: Term::app(
-                Term::Ref(named_path(&[FAIL_CLASS, "raise"], false)?),
-                [value(argument)?],
-            ),
-        });
-        Ok(Term::app(nodes::global(&["Empty", "elim"]), [value(dest)?]))
-    }
-
     fn emit(&self, reachable: &[bool]) -> Result<Vec<Declaration>, String> {
         let mut out = vec![];
         let arms = arm_bindings(self.f);
@@ -867,7 +949,7 @@ impl Emitter<'_> {
                     self.ty(local.ty(self.f))?,
                 ));
             }
-            if self.failure.is_some() {
+            if self.needs_sync() {
                 binders.push(self.sync_binder(false)?);
             }
             let mut statements = vec![];
@@ -881,16 +963,15 @@ impl Emitter<'_> {
                         Some(nodes::global(&["Unit"])),
                         Term::Tuple(vec![]),
                     ));
-                } else if self.failure.is_some() && is_fail_raise(self.world, &i.op) {
-                    let Op::Call { args, .. } = &i.op else {
-                        unreachable!()
-                    };
-                    abort = Some(self.raise(args[0].value, i.dest, &mut statements)?);
-                    // Fail.raise returns Empty. Its IR continuation carries
-                    // placeholders that no source handler can reach.
-                    break;
                 } else {
                     self.instruction(i, &mut statements)?;
+                    if self.monadic() && matches!(i.op, Op::Call { .. }) && i.ty.name() == "Never" {
+                        abort = Some(Term::app(
+                            nodes::global(&["Empty", "elim"]),
+                            [value(i.dest)?],
+                        ));
+                        break;
+                    }
                 }
             }
             let result = match (abort, exit.as_ref().unwrap_or(&block.terminator)) {
@@ -973,7 +1054,7 @@ impl Emitter<'_> {
                 statements,
                 result: Box::new(result),
             };
-            let body = if self.failure.is_some() {
+            let body = if self.monadic() {
                 body
             } else {
                 Term::app(nodes::global(&["Id", "run"]), [body])
@@ -990,7 +1071,7 @@ impl Emitter<'_> {
         for p in &self.f.params {
             binders.push(Binder::explicit(nodes::ident(&p.name)?, self.ty(&p.ty)?));
         }
-        if self.failure.is_some() {
+        if self.needs_sync() {
             binders.push(self.sync_binder(true)?);
         }
         out.push(Declaration::Definition(Definition {
@@ -1074,10 +1155,11 @@ impl Emitter<'_> {
     }
     fn instruction(&self, i: &Instruction, out: &mut Vec<DoStatement>) -> Result<(), String> {
         let mut narrowed = None;
-        if let Some(divisor) = checked_zero_divisor(self.world, i, self.failure) {
+        let failure = failure_payload(self.world, self.f, i);
+        if let Some(divisor) = checked_zero_divisor(self.world, i, failure) {
             self.sync_frame(out)?;
             out.push(crate::lean::zero_divisor_check(value(divisor)?));
-        } else if let Some(kind) = checked_arithmetic_overflow(self.world, i, self.failure) {
+        } else if let Some(kind) = checked_arithmetic_overflow(self.world, i, failure) {
             let in_range = match &i.op {
                 Op::Unary(_, operand) => {
                     nodes::in_range("neg", kind, value(*operand)?, Term::Tuple(vec![]))
@@ -1089,7 +1171,7 @@ impl Emitter<'_> {
             self.sync_frame(out)?;
             out.push(crate::lean::overflow_check(in_range));
         } else if let Some((source, target, operand)) =
-            checked_narrowing(self.world, self.f, i, self.failure)
+            checked_narrowing(self.world, self.f, i, failure)
         {
             let (fits, converted) = nodes::narrow_machine_integer(source, target, value(operand)?)?;
             self.sync_frame(out)?;
@@ -1342,14 +1424,46 @@ impl Emitter<'_> {
                 ));
                 Term::Tuple(vec![])
             }
-            Op::Call { callee, args, .. } => {
+            Op::Call {
+                callee,
+                args,
+                capability,
+                ..
+            } => {
                 if let Some(refusal) = crate::float_math::lean_refusal(callee)
                     && !self.world.functions.contains_key(callee)
                 {
                     return Err(refusal);
                 }
-                let function = &self.world.functions[callee];
-                let delegate = self.failure.is_some() && !function.effects.instances.is_empty();
+                let Some(function) = self.world.functions.get(callee) else {
+                    let (effect, op, index) =
+                        row_operation(self.world, self.f, callee, capability.as_deref())
+                            .ok_or("unknown effect operation")?;
+                    if self.needs_sync() && self.world.effects.get(effect).is_none_or(|e| !e.linear)
+                    {
+                        self.sync_frame(out)?;
+                    }
+                    let mut arguments = Vec::new();
+                    if capability.is_some() {
+                        arguments.push(syntax::Argument::Named {
+                            name: nodes::ident("self")?,
+                            value: nodes::source_ref(&format!("$cap{index}"))?,
+                        });
+                    }
+                    arguments.extend(
+                        args.iter()
+                            .map(|arg| value(arg.value).map(syntax::Argument::Positional))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    );
+                    out.push(DoStatement::Bind {
+                        pattern: syntax::Pattern::Bind(nodes::ident(
+                            &Local::Value(i.dest).raw_name(),
+                        )?),
+                        action: apply(crate::lean::effect_operation(effect, op)?, arguments),
+                    });
+                    return Ok(());
+                };
+                let delegate = has_effects(&function.effects);
                 let vars = self.world.calls.get(&(i.span.start, i.span.end));
                 let mut arguments = function
                     .generics
@@ -1365,11 +1479,26 @@ impl Emitter<'_> {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 if delegate {
-                    self.sync_frame(out)?;
+                    if self.needs_sync()
+                        && crate::lean::abortable_row(self.world, &function.effects)
+                    {
+                        self.sync_frame(out)?;
+                    }
                     arguments.push(syntax::Argument::Named {
                         name: nodes::ident("m")?,
                         value: nodes::source_ref("m")?,
                     });
+                    if self.labelled_row() {
+                        for (index, requirement) in function.effects.instances.iter().enumerate() {
+                            let mut req = requirement.clone();
+                            if let Some(vars) = vars {
+                                req.args = req.args.iter().map(|ty| substitute(ty, vars)).collect();
+                            }
+                            let source = evidence_index(self.world, self.f, &req)
+                                .ok_or("effect requirement has no matching generator capability")?;
+                            arguments.push(evidence_arg(index, source)?);
+                        }
+                    }
                 }
                 arguments.extend(
                     args.iter()
@@ -1379,6 +1508,15 @@ impl Emitter<'_> {
                 let call = apply(nodes::source_ref(callee)?, arguments);
                 let states = call_states(self.world, callee, args);
                 if states.is_empty() {
+                    if delegate {
+                        out.push(DoStatement::Bind {
+                            pattern: syntax::Pattern::Bind(nodes::ident(
+                                &Local::Value(i.dest).raw_name(),
+                            )?),
+                            action: call,
+                        });
+                        return Ok(());
+                    }
                     call
                 } else {
                     let names = (0..states.len())

@@ -193,6 +193,13 @@ fn compare_sequence_runs(
     if ours == theirs && (ours.starts_with('[') || (ours == "trap" && evaluate(world) == "trap")) {
         return Ok(());
     }
+    // The evaluator is the reference: when the port agrees with it and the
+    // legacy Rust emitter does not, the defect is Rust's (it never learned
+    // scoped workers or `replace` through float slots), and the port is what
+    // ships.
+    if ours.starts_with('[') && same_run(&ours, &evaluate(world)) {
+        return Ok(());
+    }
     Err(format!("sequence execution: port {ours}, Rust {theirs}"))
 }
 
@@ -215,6 +222,10 @@ fn same_run(wasm: &str, evaluator: &str) -> bool {
     if wasm == "[]" {
         return evaluator == "()";
     }
+    if let Some(wide) = wide_words(wasm) {
+        return evaluator.parse::<i128>().is_ok_and(|v| v as u128 == wide)
+            || evaluator.parse::<u128>().is_ok_and(|v| v == wide);
+    }
     let inner = wasm.strip_prefix('[').and_then(|w| w.strip_suffix(']'));
     match inner.and_then(val_display) {
         Some(v) => v == evaluator || (v.contains('{') && v == strip_record_names(evaluator)),
@@ -222,6 +233,17 @@ fn same_run(wasm: &str, evaluator: &str) -> bool {
         // as equal here.
         None => false,
     }
+}
+
+/// Bits in each word of a 128-bit value the component ABI returns as a
+/// (low, high) pair of `u64`.
+const WIDE_WORD_BITS: u32 = 64;
+
+/// A `run_main` result `[Tuple([U64(low), U64(high)])]` as the 128-bit value.
+fn wide_words(wasm: &str) -> Option<u128> {
+    let inner = wasm.strip_prefix("[Tuple([U64(")?.strip_suffix(")])]")?;
+    let (low, high) = inner.split_once("), U64(")?;
+    Some(low.parse::<u128>().ok()? | (high.parse::<u128>().ok()? << WIDE_WORD_BITS))
 }
 
 fn strip_record_names(s: &str) -> String {
@@ -1229,6 +1251,121 @@ fn main() -> u64 {
 }
 
 #[test]
+fn dynamic_streams_dispatch_and_write_back_in_both_backends() {
+    let source = r#"
+affine struct Count { left: i64 }
+affine struct Twice { left: i64 }
+trait Stream[T] { fn next(inout self) -> Option[T]; }
+impl Stream[i64] for Count {
+    fn next(inout self) -> Option[i64] {
+        if self.left == 0 { return Option::None; }
+        self.left = wrapping_sub(self.left, 1);
+        Option::Some(self.left)
+    }
+}
+impl Stream[i64] for Twice {
+    fn next(inout self) -> Option[i64] {
+        if self.left == 0 { return Option::None; }
+        self.left = wrapping_sub(self.left, 1);
+        Option::Some(wrapping_mul(2, self.left))
+    }
+}
+fn drain(inout stream: dyn Stream[i64]) -> i64 {
+    let mut sum: i64 = 0;
+    for n in inout stream { sum = wrapping_add(sum, n); }
+    sum
+}
+fn make(twice: bool) -> Box[dyn Stream[i64]] {
+    if twice { Box::new(Twice { left: 4 }) } else { Box::new(Count { left: 4 }) }
+}
+fn partial(inout stream: dyn Stream[i64]) -> i64 eff [Fail[i64]] {
+    for n in inout stream { Fail::raise(n); }
+    0
+}
+fn main() -> i64 {
+    let mut plain = Count { left: 4 };
+    let a = drain(inout plain);
+    let mut first = make(false);
+    let mut first_item: i64 = 0;
+    for n in inout first { first_item = n; break; }
+    let b = wrapping_add(first_item, drain(inout first));
+    let mut second = make(true);
+    let mut c: i64 = 0;
+    for n in inout second { c = wrapping_add(c, n); }
+    for n in make(true) { c = wrapping_add(c, n); }
+    let mut last = Count { left: 4 };
+    let stopped = handle Fail[i64] in { partial(inout last) } with {
+        return value => value, raise(e, k) => e,
+    };
+    wrapping_add(wrapping_add(a, b), wrapping_add(c, wrapping_add(plain.left, wrapping_add(stopped, last.left))))
+}
+"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let expected = "42";
+    assert_eq!(evaluate(&checked.world), expected);
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper Wasm");
+        let rust_result = run_main(&rust.component, rust.stack_switching);
+        assert!(same_run(&rust_result, expected), "Rust Wasm: {rust_result}");
+        assert_eq!(
+            run_main(&vesper.component, vesper.stack_switching),
+            rust_result
+        );
+    }
+}
+
+#[test]
+fn dynamic_stream_item_types_follow_generic_calls() {
+    let source = r#"
+trait Stream[T] { fn next(inout self) -> Option[T]; }
+struct Number { value: i64 }
+struct Flag { value: bool }
+impl Stream[i64] for Number {
+    fn next(inout self) -> Option[i64] { Option::Some(self.value) }
+}
+impl Stream[bool] for Flag {
+    fn next(inout self) -> Option[bool] { Option::Some(self.value) }
+}
+fn first[T: mod copy](otherwise: T, inout stream: dyn Stream[T]) -> T {
+    for item in inout stream { return item; }
+    otherwise
+}
+fn forward[U: mod copy](otherwise: U, inout stream: dyn Stream[U]) -> U {
+    first[U](otherwise, inout stream)
+}
+fn main() -> i64 {
+    let mut n = Number { value: 42 };
+    let mut flag = Flag { value: true };
+    if forward[bool](false, inout flag) { forward[i64](0, inout n) } else { 0 }
+}
+"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let port = package().entry("wasm_backend_compile", true);
+    for options in configs() {
+        let rust = wasm_backend::compile(&checked.world, "main", &options).expect("Rust Wasm");
+        let vesper = compile_with(&checked.world, "main", &options, |input| port.words(input))
+            .expect("Vesper Wasm");
+        assert!(same_run(
+            &run_main(&rust.component, rust.stack_switching),
+            "42"
+        ));
+        assert!(same_run(
+            &run_main(&vesper.component, vesper.stack_switching),
+            "42"
+        ));
+    }
+}
+
+#[test]
 fn generator_conversion_paths_run_in_both_backends() {
     let source = r#"
 gen fn items(start: i64, base: u32) -> u64 {
@@ -1392,6 +1529,16 @@ fn main() -> bool {
 }
 "#;
     assert_generator_backend_parity(source, "true");
+}
+
+#[test]
+fn scoped_generator_rows_preserve_handler_identity() {
+    for source in [
+        include_str!("fixtures/bounded_generics/generator_scoped_rows.ves"),
+        include_str!("fixtures/bounded_generics/generator_scoped_shadow.ves"),
+    ] {
+        assert_generator_backend_parity(source, "42");
+    }
 }
 
 fn assert_generator_backend_parity(source: &str, expected: &str) {

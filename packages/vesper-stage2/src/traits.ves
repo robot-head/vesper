@@ -28,20 +28,22 @@
 // Concrete associated-type bindings participate in signature and local
 // annotation lowering. Coherence is checked by the Rust frontend.
 
+use self::facts::{children};
 use @vesper/ast::{
     PROJECTION_TYPE_NAME, PROJECTION_ARITY, PROJECTION_SUBJECT, PROJECTION_TRAIT, PROJECTION_MEMBER
 };
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, function_region_name, region_identity};
 use @vesper/check-data::types::{
-    TyKind, TyMode, TyPass, Types, Vars, fits_type_budget, MAX_MONO_DEPTH, MAX_MONO_INSTANCES,
-    MAX_MONO_TYPE_SIZE, bind_type_parameters, substitute, substitute_row, vars_new
+    EffNode, TyKind, TyMode, TyPass, Types, Vars, fits_type_budget, MAX_MONO_DEPTH,
+    MAX_MONO_INSTANCES, MAX_MONO_TYPE_SIZE, bind_type_parameters, substitute, substitute_row,
+    vars_new
 };
 use @vesper/check-data::util::{copy_seq, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Bounds, Generic, World, bounds_new, mode_of, set_by_symbol};
-use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR};
+use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR, X_CALL};
 use @vesper/place-ir-lower::ops::{
-    INTO_STREAM, STREAM_NEXT, StreamTarget, stream_effects_available, stream_item, stream_method,
-    stream_receiver_vars, stream_target
+    BOX_OBJECT_TYPE, OBJECT_TYPE, is_stream_trait, INTO_STREAM, STREAM_NEXT, StreamTarget,
+    stream_effects_available, stream_item, stream_method, stream_receiver_vars, stream_target
 };
 use @vesper/wasm-backend::ir::{Pair};
 
@@ -51,16 +53,14 @@ const NONE64: u64 = 18446744073709551615;
 const LOW32: u64 = 4294967295;
 // Width of each symbol in a stream evidence cycle key.
 const SYMBOL_WORD_BITS: u32 = 32;
+const ROW_TYPE_KEY: Str = "6-0-";
 // The byte `Mono::instance` joins instance key segments with.
 const KEY_JOIN: u8 = 46;
 // `$`, which joins the parts of generated names.
 const DOLLAR: u8 = 36;
 const COLON: u8 = 58;
 const PATH_SEPARATOR_BYTES: u64 = 2;
-// src/fip.rs `BOX_TYPE`, crates/vesper-core/src/ast.rs `DYN_TYPE` and
 // src/dyn_trait.rs `VTABLE_STUB`.
-const BOX_TYPE: Str = "Box";
-const DYN_TYPE: Str = "dyn";
 const VTABLE_STUB: Str = "vtable$";
 const ANY_TRAIT: Str = "$any";
 const PROJECTION_DEPTH: u64 = 64;
@@ -122,8 +122,282 @@ pub copy struct BoundRow {
     trait_type: u32,
 }
 
+pub copy struct ScopedArgument {
+    owner: u32,
+    start: u64,
+    end: u64,
+    raw: u32,
+    resolved: u32,
+}
+
+const HANDLE_EXPRESSION: u8 = 22;
+
+fn same_effect_arguments(in types: Types, a: EffNode, b: EffNode) -> bool {
+    if a.name != b.name || a.n != b.n || (a.label != 0 && a.label != b.label) {
+        return false;
+    }
+    for i in 0..w(a.n) {
+        if u32_at(in types.items, wrapping_add(w(a.a), i))
+            != u32_at(in types.items, wrapping_add(w(b.a), i))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn capture_slot(
+    in a: IrAst,
+    in types: Types,
+    inout names: Names,
+    in handlers: ChunkSeq[u64],
+    f: FnR,
+    effect: EffNode
+) -> Option[Pair] {
+    for i in 0..handlers.len() {
+        let index = u64_at(in handlers, wrapping_sub(wrapping_sub(handlers.len(), 1), i));
+        let site = a.ex(index);
+        let h = a.handler(site.a);
+        if h.eff_name != effect.name
+            || h.arg_ty_count != w(effect.n)
+            || (effect.label != 0 && h.label != effect.label)
+        {
+            continue;
+        }
+        let mut matches = true;
+        for j in 0..h.arg_ty_count {
+            if n32(a.x(wrapping_add(h.arg_ty_start, j)))
+                != u32_at(in types.items, wrapping_add(w(effect.a), j))
+            {
+                matches = false;
+            }
+        }
+        if matches {
+            return Option::Some(Pair {
+                name: wrapping_add(region_identity(inout names, site.s0), 1),
+                ty: h.label,
+            });
+        }
+    }
+    let formals = types.row(f.effects);
+    for i in 0..w(formals.n) {
+        let formal = types.effect_at(wrapping_add(w(formals.a), i));
+        if same_effect_arguments(in types, effect, formal) {
+            return Option::Some(Pair {
+                name: wrapping_add(function_region_name(inout names, f.name, i), 1),
+                ty: formal.label,
+            });
+        }
+    }
+    Option::None
+}
+
+// Resolve explicit row arguments in their source scopes before specialization.
+// The generated signature retains the identity, while Pact compares the
+// source capability's slot spelling when choosing the dictionary.
+pub fn prepare_row_captures(
+    inout tr: TraitInfo,
+    in a: IrAst,
+    inout names: Names,
+    inout types: Types
+) {
+    if tr.bounds.len() == 0 {
+        return;
+    }
+    let mut needed = false;
+    for i in 0..a.exs.len() {
+        let e = a.ex(i);
+        if e.kind == X_CALL {
+            for j in 0..e.m {
+                let ty = types.node(n32(a.x(wrapping_add(e.c, j))));
+                if ty.kind == TyKind::Row && types.row(ty.r2).n != 0 {
+                    needed = true;
+                    break;
+                }
+            }
+        }
+        if needed {
+            break;
+        }
+    }
+    if !needed {
+        return;
+    }
+    let mut handlers = ChunkSeq::new[u64]();
+    for fi in 0..a.fns.len() {
+        let f = a.function(fi);
+        if f.has_body && f.body != NONE64 {
+            capture_in_expression(
+                inout tr,
+                in a,
+                inout names,
+                inout types,
+                f,
+                f.body,
+                inout handlers
+            );
+        }
+    }
+}
+
+fn capture_in_expression(
+    inout tr: TraitInfo,
+    in a: IrAst,
+    inout names: Names,
+    inout types: Types,
+    f: FnR,
+    id: u64,
+    inout handlers: ChunkSeq[u64]
+) {
+    let e = a.ex(id);
+    if e.kind == X_CALL && e.m != 0 {
+        capture_arguments(inout tr, in a, inout names, inout types, f, e, in handlers);
+    }
+    let handler_body = if e.kind == HANDLE_EXPRESSION {
+        a.handler(e.a).body
+    } else {
+        NONE64
+    };
+    let mut kids = ChunkSeq::new[u64]();
+    children(in a, e, inout kids);
+    for i in 0..kids.len() {
+        let child = u64_at(in kids, i);
+        let depth = handlers.len();
+        if child == handler_body {
+            handlers.push(id);
+        }
+        capture_in_expression(inout tr, in a, inout names, inout types, f, child, inout handlers);
+        handlers.truncate(depth);
+    }
+}
+
+fn capture_arguments(
+    inout tr: TraitInfo,
+    in a: IrAst,
+    inout names: Names,
+    inout types: Types,
+    f: FnR,
+    call: Ex,
+    in handlers: ChunkSeq[u64]
+) {
+    for j in 0..call.m {
+        let raw = n32(a.x(wrapping_add(call.c, j)));
+        let node = types.node(raw);
+        if node.kind != TyKind::Row {
+            continue;
+        }
+        let row = types.row(node.r2);
+        let mut effects = ChunkSeq::new[EffNode]();
+        let mut args = ChunkSeq::new[u32]();
+        let mut changed = false;
+        for k in 0..w(row.n) {
+            let mut effect = types.effect_at(wrapping_add(w(row.a), k));
+            if let Option::Some(slot) = capture_slot(
+                in a,
+                in types,
+                inout names,
+                in handlers,
+                f,
+                effect
+            ) {
+                effect.label = slot.name;
+                changed = true;
+                tr.capability_sources.push(slot);
+            }
+            let first = n32(args.len());
+            for m in 0..w(effect.n) {
+                args.push(u32_at(in types.items, wrapping_add(w(effect.a), m)));
+            }
+            effect.a = first;
+            effects.push(effect);
+        }
+        if changed {
+            let id = types.mk_row(in effects, in args, row.tail);
+            let resolved = types.row_type(id);
+            tr.scoped_arguments.push(ScopedArgument {
+                owner: f.name,
+                start: call.s0,
+                end: call.s1,
+                raw,
+                resolved
+            });
+        }
+    }
+}
+
+pub fn captured_argument(in tr: TraitInfo, owner: u32, call: Ex, raw: u32) -> u32 {
+    for i in 0..tr.scoped_arguments.len() {
+        if let Option::Some(arg) = tr.scoped_arguments.try_get(i) {
+            if arg.owner == owner && arg.start == call.s0 && arg.end == call.s1 && arg.raw == raw {
+                return arg.resolved;
+            }
+        }
+    }
+    raw
+}
+
+fn evidence_matches(in tr: TraitInfo, in types: Types, formal: u32, actual: u32) -> bool {
+    if formal == actual {
+        return true;
+    }
+    let left = types.node(formal);
+    let right = types.node(actual);
+    if left.kind != right.kind || left.name != right.name || left.n != right.n {
+        return false;
+    }
+    if left.kind == TyKind::Named || left.kind == TyKind::Tuple {
+        for i in 0..w(left.n) {
+            if !evidence_matches(in tr, in types, types.arg(formal, i), types.arg(actual, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if left.kind != TyKind::Row {
+        return false;
+    }
+    let expected = types.row(left.r2);
+    let supplied = types.row(right.r2);
+    if expected.tail != supplied.tail || expected.n != supplied.n {
+        return false;
+    }
+    // Replacing lexical identities with their source labels may change row
+    // order. Consume one matching occurrence for each required instance.
+    let mut matched = ChunkSeq::new[bool]();
+    matched.resize(w(supplied.n), false);
+    for i in 0..w(expected.n) {
+        let ef = types.effect_at(wrapping_add(w(expected.a), i));
+        let mut found = false;
+        for k in 0..w(supplied.n) {
+            if matched.try_get(k).unwrap_or(false) {
+                continue;
+            }
+            let mut given = types.effect_at(wrapping_add(w(supplied.a), k));
+            for j in 0..tr.capability_sources.len() {
+                if let Option::Some(slot) = tr.capability_sources.try_get(j) {
+                    if slot.name == given.label {
+                        given.label = slot.ty;
+                        break;
+                    }
+                }
+            }
+            if ef.label == given.label && same_effect_arguments(in types, ef, given) {
+                let _ = matched.try_set(k, true);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct TraitInfo {
     active: bool,
+    scoped_arguments: ChunkSeq[ScopedArgument],
+    capability_sources: ChunkSeq[Pair],
     traits: ChunkSeq[TraitRow],
     methods: ChunkSeq[u32],
     stubs: ChunkSeq[u32],
@@ -145,6 +419,8 @@ pub struct TraitInfo {
 pub fn trait_info_new(active: bool) -> TraitInfo {
     TraitInfo {
         active: active,
+        scoped_arguments: ChunkSeq::new[ScopedArgument](),
+        capability_sources: ChunkSeq::new[Pair](),
         traits: ChunkSeq::new[TraitRow](),
         methods: ChunkSeq::new[u32](),
         stubs: ChunkSeq::new[u32](),
@@ -247,12 +523,16 @@ pub fn bound_method(
     in tr: TraitInfo,
     owner: u32,
     param: u32,
+    trait_name: u32,
     method: u32
 ) -> Option[(u32, BoundRow)] {
     for i in 0..tr.bounds.len() {
         match tr.bounds.try_get(i) {
             Option::Some(b) => {
-                if b.owner == owner && b.param == param {
+                if b.owner == owner
+                    && b.param == param
+                    && (trait_name == NONE32 || b.trait_name == trait_name)
+                {
                     let s = stub_of(in tr, b.trait_name, method);
                     if s != NONE32 {
                         return Option::Some((s, b));
@@ -263,13 +543,6 @@ pub fn bound_method(
         }
     }
     Option::None
-}
-
-pub fn bound_stub(in tr: TraitInfo, owner: u32, param: u32, method: u32) -> u32 {
-    match bound_method(in tr, owner, param, method) {
-        Option::Some((stub, _)) => stub,
-        Option::None => NONE32,
-    }
 }
 
 // Instantiate the trait's parameters in the bound stub; its synthetic
@@ -310,12 +583,17 @@ pub fn bound_stream_signature(
             Option::None => return stream_target(NONE32),
         };
         let argument = types.arg(application, i);
-        if parameter.row
-            || types.kind(argument) == TyKind::Row
-            || types.kind(argument) == TyKind::Infer
-            || mode_of(inout types, in names, in world, argument, in bounds) > parameter.bound
-        {
-            return stream_target(NONE32);
+        if parameter.row {
+            if types.kind(argument) != TyKind::Row {
+                return stream_target(NONE32);
+            }
+        } else {
+            if types.kind(argument) == TyKind::Row
+                || types.kind(argument) == TyKind::Infer
+                || mode_of(inout types, in names, in world, argument, in bounds) > parameter.bound
+            {
+                return stream_target(NONE32);
+            }
         }
         vars.set(parameter.name, argument);
     }
@@ -358,11 +636,13 @@ fn conf_covers(
         return false;
     }
     if c.gn == 0 {
-        return c.self_ty == recv && (trait_type == NONE32 || c.trait_type == trait_type);
+        return evidence_matches(in tr, in types, c.self_ty, recv)
+            && (trait_type == NONE32
+                || evidence_matches(in tr, in types, c.trait_type, trait_type));
     }
     let mut vars = vars_new();
     if !bind_type_parameters(
-        in types,
+        inout types,
         c.self_ty,
         recv,
         in tr.conf_gens,
@@ -372,7 +652,11 @@ fn conf_covers(
     ) {
         return false;
     }
-    trait_type == NONE32 || substitute(inout types, c.trait_type, in vars) == trait_type
+    if trait_type == NONE32 {
+        return true;
+    }
+    let applied = substitute(inout types, c.trait_type, in vars);
+    evidence_matches(in tr, in types, applied, trait_type)
 }
 
 // The conformance whose generated function implements `method` for
@@ -416,7 +700,7 @@ pub fn select_conf(
     select_conf_application(in tr, inout types, trait_name, NONE32, method, recv, span)
 }
 
-fn select_conf_application(
+pub fn select_conf_application(
     in tr: TraitInfo,
     inout types: Types,
     trait_name: u32,
@@ -700,6 +984,30 @@ pub fn key_segment(in types: Types, in names: Names, ty: u32, inout r#out: Chunk
         r#out.extend(in "-2".as_bytes());
         return;
     }
+    if k == TyKind::Row {
+        let row = types.row(types.node(ty).r2);
+        r#out.extend(in ROW_TYPE_KEY.as_bytes());
+        if row.tail != 0 {
+            names.write(wrapping_sub(row.tail, 1), inout r#out);
+        }
+        for i in 0..w(row.n) {
+            let effect = types.effect_at(wrapping_add(w(row.a), i));
+            r#out.extend(in "-1-".as_bytes());
+            if effect.label != 0 {
+                names.write(wrapping_sub(effect.label, 1), inout r#out);
+            }
+            r#out.extend(in "-0-".as_bytes());
+            names.write(effect.name, inout r#out);
+            for j in 0..w(effect.n) {
+                r#out.extend(in "-1-".as_bytes());
+                let arg = u32_at(in types.items, wrapping_add(w(effect.a), j));
+                key_segment(in types, in names, arg, inout r#out);
+            }
+            r#out.extend(in "-2".as_bytes());
+        }
+        r#out.extend(in "-2".as_bytes());
+        return;
+    }
     r#out.extend(in "5".as_bytes());
 }
 
@@ -759,12 +1067,13 @@ pub copy struct TraitCall {
     method: u32,
 }
 
-// A boxed-object coercion (§7.3) in function `caller`: a `Box::new` call
-// typed `Box[object]` whose value has the concrete type `self_ty`.
+// An object coercion in `caller`: boxing a value or lending it to an
+// erased stream parameter selects a conformance at the coercion site.
 pub copy struct BoxCo {
     caller: u32,
     self_ty: u32,
     object: u32,
+    site: u64,
 }
 
 // A call at `s0..s1` in function `caller` of generic function `callee`,
@@ -880,14 +1189,14 @@ pub fn boxed_object(inout names: Names, in types: Types, ty: u32) -> u32 {
     if types.kind(ty) != TyKind::Named || types.arity(ty) != 1 {
         return NONE32;
     }
-    if types.name(ty) != names.intern(in BOX_TYPE.as_bytes()) {
+    if types.name(ty) != names.intern(in BOX_OBJECT_TYPE.as_bytes()) {
         return NONE32;
     }
     let object = types.arg(ty, 0);
     if types.kind(object) != TyKind::Named || types.arity(object) != 1 {
         return NONE32;
     }
-    if types.name(object) != names.intern(in DYN_TYPE.as_bytes()) {
+    if types.name(object) != names.intern(in OBJECT_TYPE.as_bytes()) {
         return NONE32;
     }
     object
@@ -897,7 +1206,7 @@ pub fn boxed_object(inout names: Names, in types: Types, ty: u32) -> u32 {
 pub fn is_object(inout names: Names, in types: Types, ty: u32) -> bool {
     types.kind(ty) == TyKind::Named
         && types.arity(ty) == 1
-        && types.name(ty) == names.intern(in DYN_TYPE.as_bytes())
+        && types.name(ty) == names.intern(in OBJECT_TYPE.as_bytes())
 }
 
 // The vtable stub of a trait method, `vtable$<Trait>$<method>`
@@ -959,6 +1268,7 @@ pub copy struct Thunk {
     trait_name: u32,
     method: u32,
     self_ty: u32,
+    application: u32,
     target: u32,
 }
 
@@ -1089,6 +1399,7 @@ fn copy_thunks(in seq: ChunkSeq[Thunk]) -> ChunkSeq[Thunk] {
                     trait_name: v.trait_name,
                     method: v.method,
                     self_ty: v.self_ty,
+                    application: v.application,
                     target: v.target
                 }),
             Option::None => {},
@@ -1118,6 +1429,7 @@ pub fn thunk_at(in plan: MonoPlan, i: u64) -> Thunk {
                 trait_name: NONE32,
                 method: NONE32,
                 self_ty: NONE32,
+                application: NONE32,
                 target: NONE32
             },
     }
@@ -1583,8 +1895,14 @@ fn evidence(
     selected_evidence(in tr, conf, span)
 }
 
-// `Mono::callee_evidence`: the evidence of each bound of `callee` (in
-// `bounds` order) at `cvars`, stopping at the first undischarged one.
+pub copy struct MissingEvidence {
+    callee: u32,
+    trait_name: u32,
+    receiver: u32,
+}
+
+// `Mono::callee_evidence`: the evidence of every bound of `callee` (in
+// `bounds` order) at `cvars`. A partial list cannot justify an instance.
 fn callee_evidence(
     in p: Planner,
     in tr: TraitInfo,
@@ -1593,7 +1911,7 @@ fn callee_evidence(
     callee: u32,
     in cvars: Vars,
     span: u64
-) -> ChunkSeq[Evidence] {
+) -> Result[ChunkSeq[Evidence], MissingEvidence] {
     let mut r#out = ChunkSeq::new[Evidence]();
     for i in 0..tr.bounds.len() {
         let b = match tr.bounds.try_get(i) {
@@ -1634,11 +1952,15 @@ fn callee_evidence(
             }
         };
         if ev.conf == NONE64 {
-            break;
+            return Result::Err(MissingEvidence {
+                callee: callee,
+                trait_name: b.trait_name,
+                receiver: receiver
+            });
         }
         r#out.push(ev);
     }
-    r#out
+    Result::Ok(sink r#out)
 }
 
 fn bound_stream_evidence(
@@ -1783,9 +2105,15 @@ fn matching_stream_method(
     Option::Some(actual)
 }
 
-// Verify the single extra Pact used by an adapter before recording its
-// specialization. Keep the selected, verified poll symbol in its evidence
-// so forwarding the bound cannot select a different nested model.
+struct StreamSearch {
+    active: ChunkSeq[u64],
+    // Branching prerequisites can revisit the same specialization. Bound
+    // proof work independently of the number of instances it allocates.
+    remaining: u64,
+}
+
+// Verify each required poll Pact in declaration order before recording
+// the adapter specialization.
 fn stream_callee_evidence(
     inout p: Planner,
     in a: IrAst,
@@ -1797,37 +2125,64 @@ fn stream_callee_evidence(
     callee: u32,
     in vars: Vars,
     span: u64,
-    inout active: ChunkSeq[u64]
+    inout search: StreamSearch
 ) -> Option[ChunkSeq[Evidence]] {
-    let mut requirement: Option[BoundRow] = Option::None;
+    let evidence = match callee_evidence(in p, in tr, inout types, ctx, callee, in vars, span) {
+        Result::Ok(evs) => evs,
+        Result::Err(_) => return Option::None,
+    };
+    let mut selected = ChunkSeq::with_capacity[Evidence](evidence.len());
     for i in 0..tr.bounds.len() {
         if let Option::Some(bound) = tr.bounds.try_get(i) {
             if bound.owner == callee {
-                if requirement.is_some() {
+                let carried = evidence_at(in evidence, selected.len());
+                let verified = stream_poll_evidence(
+                    inout p,
+                    in a,
+                    in tr,
+                    inout names,
+                    inout types,
+                    in world,
+                    ctx,
+                    bound,
+                    in vars,
+                    carried,
+                    span,
+                    inout search
+                );
+                if verified.poll == NONE32 {
                     return Option::None;
                 }
-                requirement = Option::Some(bound);
+                selected.push(verified);
             }
         }
     }
-    let bound = match requirement {
-        Option::Some(bound) => bound,
-        Option::None => return Option::Some(ChunkSeq::new[Evidence]()),
-    };
+    Option::Some(selected)
+}
+
+fn stream_poll_evidence(
+    inout p: Planner,
+    in a: IrAst,
+    in tr: TraitInfo,
+    inout names: Names,
+    inout types: Types,
+    in world: World,
+    ctx: u32,
+    bound: BoundRow,
+    in vars: Vars,
+    carried: Evidence,
+    span: u64,
+    inout search: StreamSearch
+) -> Evidence {
     let decl = trait_at(in tr, trait_index(in tr, bound.trait_name));
     let method = names.lookup(in STREAM_NEXT.as_bytes());
     let stub = stub_of(in tr, bound.trait_name, method);
     if decl.mn != 1 || stub == NONE32 {
-        return Option::None;
+        return no_evidence();
     }
-    let evidence = callee_evidence(in p, in tr, inout types, ctx, callee, in vars, span);
-    let carried = match evidence.try_get(0) {
-        Option::Some(carried) => carried,
-        Option::None => return Option::None,
-    };
     let target = conf_fn(in tr, carried.conf, method);
     if target == NONE32 {
-        return Option::None;
+        return no_evidence();
     }
     let receiver = vars.get(bound.param);
     let application = if bound.trait_type == NONE32 {
@@ -1851,7 +2206,7 @@ fn stream_callee_evidence(
         || receiver == NONE32
         || mode_of(inout types, in names, in world, receiver, in bounds) == TyMode::Linear
     {
-        return Option::None;
+        return no_evidence();
     }
     let actual = match matching_stream_method(
         in a,
@@ -1866,17 +2221,16 @@ fn stream_callee_evidence(
         in bounds
     ) {
         Option::Some(method) => method,
-        Option::None => return Option::None,
+        Option::None => return no_evidence(),
     };
     let item = stream_item(in names, in types, actual.result);
-    if actual.effects != types.empty_row
-        || item == NONE32
+    if item == NONE32
         || mode_of(inout types, in names, in world, item, in bounds) == TyMode::Linear
     {
-        return Option::None;
+        return no_evidence();
     }
     if carried.poll != NONE32 {
-        return Option::Some(evidence);
+        return carried;
     }
     let poll = stream_instance(
         inout p,
@@ -1889,14 +2243,10 @@ fn stream_callee_evidence(
         target,
         receiver,
         evidence_scope(carried, span),
-        inout active
+        inout search
     );
-    if poll == NONE32 {
-        return Option::None;
-    }
-    let mut selected = ChunkSeq::new[Evidence]();
-    selected.push(Evidence { conf: carried.conf, poll, scope: NONE64 });
-    Option::Some(selected)
+    // Forward the exact verified poll rather than revisiting a nested model.
+    Evidence { conf: carried.conf, poll, scope: NONE64 }
 }
 
 fn stream_instance(
@@ -1910,8 +2260,12 @@ fn stream_instance(
     target: u32,
     receiver: u32,
     span: u64,
-    inout active: ChunkSeq[u64]
+    inout search: StreamSearch
 ) -> u32 {
+    if search.remaining == 0 {
+        return NONE32;
+    }
+    search.remaining = wrapping_sub(search.remaining, 1);
     let method = match fn_of(in a, target) {
         Option::Some(method) => method,
         Option::None => return NONE32,
@@ -1919,20 +2273,20 @@ fn stream_instance(
     if method.generic_count == 0 {
         return target;
     }
-    if wrapping_add(p.depth, active.len()) >= MAX_MONO_DEPTH {
+    if wrapping_add(p.depth, search.active.len()) >= MAX_MONO_DEPTH {
         return NONE32;
     }
     let key = wrapping_shl_u64(w(target), SYMBOL_WORD_BITS) | w(receiver);
-    for i in 0..active.len() {
-        if active.try_get(i) == Option::Some(key) {
+    for i in 0..search.active.len() {
+        if search.active.try_get(i) == Option::Some(key) {
             return NONE32;
         }
     }
-    let vars = match stream_receiver_vars(in a, in types, method, receiver) {
+    let vars = match stream_receiver_vars(in a, inout types, method, receiver) {
         Option::Some(vars) => vars,
         Option::None => return NONE32,
     };
-    active.push(key);
+    search.active.push(key);
     let proof = stream_callee_evidence(
         inout p,
         in a,
@@ -1944,9 +2298,9 @@ fn stream_instance(
         target,
         in vars,
         span,
-        inout active
+        inout search
     );
-    let _ = active.pop();
+    let _ = search.active.pop();
     match proof {
         Option::Some(evidence) =>
             instance(inout p, in a, in tr, inout names, in types, target, in vars, in evidence),
@@ -1991,7 +2345,10 @@ fn visit_stream_pact(
     } else if mentions_generic(in a, in types, in caller, receiver) {
         NONE32
     } else {
-        let mut active = ChunkSeq::new[u64]();
+        let mut search = StreamSearch {
+            active: ChunkSeq::new[u64](),
+            remaining: MAX_MONO_INSTANCES
+        };
         stream_instance(
             inout p,
             in a,
@@ -2003,7 +2360,7 @@ fn visit_stream_pact(
             target,
             receiver,
             evidence_scope(carried, call.s0),
-            inout active
+            inout search
         )
     };
     push_rename(
@@ -2023,27 +2380,17 @@ fn carried_stream_evidence(
     in tr: TraitInfo,
     inout types: Types,
     ctx: u32,
-    caller: u32,
     call: TraitCall,
     receiver: u32,
     in vars: Vars
 ) -> Evidence {
     let param = types.name(call.recv);
-    let bound = match bound_method(in tr, caller, param, call.method) {
-        Option::Some((stub, bound)) => {
-            if stub != call.target {
-                return no_evidence();
-            }
-            bound
-        },
-        Option::None => return no_evidence(),
-    };
-    let application = if bound.trait_type == NONE32 {
+    let application = if call.stream_bound == NONE32 {
         NONE32
     } else {
-        substitute(inout types, bound.trait_type, in vars)
+        substitute(inout types, call.stream_bound, in vars)
     };
-    instance_evidence(in p, in tr, inout types, ctx, bound.trait_name, application, param, receiver)
+    instance_evidence(in p, in tr, inout types, ctx, call.trait_name, application, param, receiver)
 }
 
 // Visits the calls of function `fsym` in instance context `ctx` under
@@ -2059,10 +2406,10 @@ fn visit(
     ctx: u32,
     fsym: u32,
     in vars: Vars
-) {
+) -> Result[Unit, MissingEvidence] {
     let f = match fn_of(in a, fsym) {
         Option::Some(v) => v,
-        Option::None => return,
+        Option::None => return Result::Ok(()),
     };
     let mut cur = u32_at(in p.tc_head, w(fsym));
     loop {
@@ -2103,7 +2450,6 @@ fn visit(
                     in tr,
                     inout types,
                     ctx,
-                    f.name,
                     c,
                     recv,
                     in vars
@@ -2133,7 +2479,7 @@ fn visit(
             if cr.gn > 0 && needs_instance(in tr, target) {
                 let mut hv = vars_new();
                 let _ok = bind_type_parameters(
-                    in types,
+                    inout types,
                     cr.self_ty,
                     recv,
                     in tr.conf_gens,
@@ -2141,7 +2487,7 @@ fn visit(
                     w(cr.gn),
                     inout hv
                 );
-                let evs = callee_evidence(
+                let evs = match callee_evidence(
                     in p,
                     in tr,
                     inout types,
@@ -2149,7 +2495,10 @@ fn visit(
                     target,
                     in hv,
                     evidence_scope(selected, c.s0)
-                );
+                ) {
+                    Result::Ok(evs) => evs,
+                    Result::Err(missing) => return Result::Err(missing),
+                };
                 let name = instance(
                     inout p,
                     in a,
@@ -2225,7 +2574,10 @@ fn visit(
         if !closed {
             continue;
         }
-        let evs = callee_evidence(in p, in tr, inout types, ctx, g.callee, in args, g.s0);
+        let evs = match callee_evidence(in p, in tr, inout types, ctx, g.callee, in args, g.s0) {
+            Result::Ok(evs) => evs,
+            Result::Err(missing) => return Result::Err(missing),
+        };
         let name = instance(inout p, in a, in tr, inout names, in types, g.callee, in args, in evs);
         push_rename(
             inout p,
@@ -2256,8 +2608,12 @@ fn visit(
         {
             continue;
         }
-        dyn_vtable(inout p, in a, in tr, inout names, inout types, object, ty);
+        let built = dyn_vtable(inout p, in a, in tr, inout names, inout types, object, ty, co.site);
+        if let Result::Err(missing) = built {
+            return Result::Err(missing);
+        }
     }
+    Result::Ok(())
 }
 
 // `Mono::dyn_vtable`: the vtable of `ty` as `object`, with a slot
@@ -2270,13 +2626,14 @@ fn dyn_vtable(
     inout names: Names,
     inout types: Types,
     object: u32,
-    ty: u32
-) {
+    ty: u32,
+    site: u64
+) -> Result[Unit, MissingEvidence] {
     for vi in 0..p.plan.vtabs.len() {
         match p.plan.vtabs.try_get(vi) {
             Option::Some(v) => {
                 if v.object == object && v.self_ty == ty {
-                    return;
+                    return Result::Ok(());
                 }
             },
             Option::None => {},
@@ -2286,22 +2643,27 @@ fn dyn_vtable(
     let trait_name = types.name(inner);
     let ti = trait_index(in tr, trait_name);
     if ti == NONE64 {
-        return;
+        return Result::Ok(());
     }
     mark_boxed(inout p.plan, trait_name);
     let t = trait_at(in tr, ti);
     let t0 = p.plan.thunks.len();
     for k in 0..w(t.mn) {
         let m = u32_at(in tr.methods, wrapping_add(w(t.m0), k));
-        let (generated, conf) = resolve_conf(in tr, inout types, trait_name, m, ty);
+        let (generated, conf) = if is_stream_trait(in names, trait_name) {
+            let conf = select_conf_application(in tr, inout types, trait_name, inner, m, ty, site);
+            (conf_fn(in tr, conf, m), conf)
+        } else {
+            resolve_conf(in tr, inout types, trait_name, m, ty)
+        };
         if generated == NONE32 {
-            return;
+            return Result::Ok(());
         }
         let cr = conf_at(in tr, conf);
         let target = if cr.gn > 0 && needs_instance(in tr, generated) {
             let mut hv = vars_new();
             let _ok = bind_type_parameters(
-                in types,
+                inout types,
                 cr.self_ty,
                 ty,
                 in tr.conf_gens,
@@ -2309,7 +2671,10 @@ fn dyn_vtable(
                 w(cr.gn),
                 inout hv
             );
-            let evs = callee_evidence(in p, in tr, inout types, 0, generated, in hv, 0);
+            let evs = match callee_evidence(in p, in tr, inout types, 0, generated, in hv, 0) {
+                Result::Ok(evs) => evs,
+                Result::Err(missing) => return Result::Err(missing),
+            };
             instance(inout p, in a, in tr, inout names, in types, generated, in hv, in evs)
         } else {
             generated
@@ -2332,11 +2697,13 @@ fn dyn_vtable(
             trait_name: trait_name,
             method: m,
             self_ty: ty,
+            application: inner,
             target: target
         });
     }
     let tn = wrapping_sub(p.plan.thunks.len(), t0);
     p.plan.vtabs.push(VTab { object: object, self_ty: ty, t0: t0, tn: tn });
+    Result::Ok(())
 }
 
 fn sort_renames(inout rs: ChunkSeq[Rename]) {
@@ -2366,6 +2733,11 @@ fn sort_renames(inout rs: ChunkSeq[Rename]) {
     }
 }
 
+pub copy enum MonoFailure {
+    InstanceLimit,
+    MissingBound(MissingEvidence),
+}
+
 // `Elaborator::monomorphize`'s instances and the calls the second pass
 // rewrites, from the first check of `a`.
 pub fn mono_plan(
@@ -2375,7 +2747,7 @@ pub fn mono_plan(
     inout names: Names,
     inout types: Types,
     in world: World
-) -> Option[MonoPlan] {
+) -> Result[MonoPlan, MonoFailure] {
     let mut plan = mono_plan_new();
     plan.active = true;
     let mut p = Planner {
@@ -2437,7 +2809,7 @@ pub fn mono_plan(
         if !f.has_body {
             continue;
         }
-        visit(
+        let visited = visit(
             inout p,
             in a,
             in tr,
@@ -2449,11 +2821,14 @@ pub fn mono_plan(
             f.name,
             in empty
         );
+        if let Result::Err(missing) = visited {
+            return Result::Err(MonoFailure::MissingBound(missing));
+        }
     }
     let mut wi: u64 = 0;
     loop {
         if p.limit_hit {
-            return Option::None;
+            return Result::Err(MonoFailure::InstanceLimit);
         }
         if wi >= p.work.len() {
             break;
@@ -2463,7 +2838,7 @@ pub fn mono_plan(
         wi = wrapping_add(wi, 1);
         let inst = inst_at(in p.plan, wrapping_sub(w(ctx), 1));
         let vars = inst_vars(in p.plan, ctx);
-        visit(
+        let visited = visit(
             inout p,
             in a,
             in tr,
@@ -2475,6 +2850,9 @@ pub fn mono_plan(
             inst.origin,
             in vars
         );
+        if let Result::Err(missing) = visited {
+            return Result::Err(MonoFailure::MissingBound(missing));
+        }
     }
     let Planner {
         plan: done,
@@ -2491,5 +2869,5 @@ pub fn mono_plan(
     } = p;
     let mut result = done;
     sort_renames(inout result.renames);
-    Option::Some(sink result)
+    Result::Ok(sink result)
 }
