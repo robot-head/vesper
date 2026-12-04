@@ -97,4 +97,5 @@ STAGE2_OBJECTS = [
     "hybrid_tensor_types",
     "widen",
     "hybrid_wasm_backend",
+    "hybrid_verified_codegen",
 ]
