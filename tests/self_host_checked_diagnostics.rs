@@ -1368,12 +1368,18 @@ fn ves_files(dir: &str) -> Vec<(String, String)> {
 #[test]
 fn tensor_programs_match_rust_or_decline() {
     let _quiet = quiet_panics();
-    let mut valid = Tally::default();
+    let mut valid = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
     for (name, source) in ves_files(TENSOR_FIXTURES) {
         valid.compare(&name, &source);
     }
     valid.report("tensor fixtures");
-    let mut rejected = Tally::default();
+    let mut rejected = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
     for (name, source) in ves_files(&format!("{TENSOR_FIXTURES}/reject")) {
         rejected.compare(&name, &source);
     }
@@ -1382,7 +1388,11 @@ fn tensor_programs_match_rust_or_decline() {
     assert!(valid.differ.is_empty(), "{:#?}", valid.differ);
     assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
     let computed = valid.matched + valid.declined.get(CERTIFIED).copied().unwrap_or(0);
-    assert!(computed >= MIN_TENSOR_COMPUTED, "{computed} computed: {:?}", valid.declined);
+    assert!(
+        computed >= MIN_TENSOR_COMPUTED,
+        "{computed} computed: {:?}",
+        valid.declined
+    );
 }
 
 /// Tensor programs with an error the core checker finds in the lowered module
@@ -1404,7 +1414,10 @@ const TENSOR_SOURCES: &[&str] = &[
 #[test]
 fn tensor_sources_with_core_errors_match_rust_or_decline() {
     let _quiet = quiet_panics();
-    let mut tally = Tally::default();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
     for (i, source) in TENSOR_SOURCES.iter().enumerate() {
         tally.compare(&format!("tensor source {i}"), source);
     }
