@@ -731,7 +731,8 @@ pub fn rebuild(words: &[u64]) -> Result<Function, String> {
     aliases.sort_by_key(|&v| std::cmp::Reverse(alias_depth(v)));
     for v in aliases {
         func.dfg.remove_block_param(value(v as u32));
-        func.dfg.change_to_alias(value(v as u32), value(vals[v].1 as u32));
+        func.dfg
+            .change_to_alias(value(v as u32), value(vals[v].1 as u32));
     }
     let nlayout = r.n()?;
     for _ in 0..nlayout {
