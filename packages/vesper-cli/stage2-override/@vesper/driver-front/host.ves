@@ -8,7 +8,10 @@
 use @vesper/driver::{parse, parsed_ok, slot_entry, slot_input};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
-use @vesper/check-diagnostics::{CheckedFields, checked_fields, checked_fields_of, is_clean_decline};
+use @vesper/check-diagnostics::{
+    CheckedFields, checked_fields, checked_fields_of, elaborate_closed_pact, is_clean_decline,
+    local_pact_declaration_fields
+};
 use @vesper/check-lower-input::{
     emit_ir_input_words_of, optimizer_types, post_checks_from_source, post_checks_of,
     run_lower_input_words_of
@@ -30,6 +33,7 @@ use @vesper/ast::merge::{ast_merge};
 use super::{read_args, step_run, value};
 use self::check::{CH_LF, report_text};
 use self::front::{report_of};
+use self::package_identity::{PackageIdentities, package_identities_new};
 
 // A pass the Rust-free vesper does not run yet.
 const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
@@ -77,6 +81,7 @@ pub struct HostSession {
     text: ChunkSeq[u8],
     source: ChunkSeq[u8],
     graph: ChunkSeq[u8],
+    package_identities: PackageIdentities,
     packaged: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
@@ -101,6 +106,7 @@ pub fn host_session_new() -> HostSession {
         text: ChunkSeq::new[u8](),
         source: ChunkSeq::new[u8](),
         graph: ChunkSeq::new[u8](),
+        package_identities: package_identities_new(),
         packaged: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
@@ -145,6 +151,7 @@ pub fn dh_commands_answered() {}
 // Opens the session: the options the driver parsed, read again from the
 // arguments (the record is the hybrid's encoding).
 pub fn dh_open(inout s: HostSession, in record: Slice[u8]) -> bool eff [Ffi[StdEnv]] {
+    s.package_identities = package_identities_new();
     let args = match read_args() {
         Option::Some(a) => a,
         Option::None => return false,
@@ -165,6 +172,14 @@ pub fn dh_open(inout s: HostSession, in record: Slice[u8]) -> bool eff [Ffi[StdE
 }
 
 pub fn dh_close(inout s: HostSession) {}
+
+pub fn dh_needs_package_identities() -> bool {
+    true
+}
+
+pub fn dh_package_identities(inout s: HostSession, sink identities: PackageIdentities) {
+    s.package_identities = identities;
+}
 
 // `NOT_YET` as the failed pass's message.
 fn not_yet(inout s: HostSession) -> i64 {
@@ -1028,7 +1043,17 @@ fn check_package(inout s: HostSession) -> i64 {
         Option::None => return not_yet(inout s),
     };
     let fields = match s.merged.try_get(0) {
-        Option::Some(merged) => checked_package_fields(in text.as_str(), in merged),
+        Option::Some(merged) => {
+            match checked_package_fields(in text.as_str(), in merged) {
+                Option::Some(checked) => Option::Some(checked),
+                Option::None =>
+                    checked_closed_pact_package(
+                        in s.package_identities,
+                        in text.as_str(),
+                        in merged
+                    ),
+            }
+        },
         Option::None => return not_yet(inout s),
     };
     match fields {
@@ -1038,6 +1063,26 @@ fn check_package(inout s: HostSession) -> i64 {
             PASS_DONE
         },
         Option::None => not_yet(inout s),
+    }
+}
+
+fn checked_closed_pact_package(
+    in identities: PackageIdentities,
+    in text: Str,
+    in merged: Ast
+) -> Option[(u64, ChunkSeq[u8])] {
+    if identities.packages.len() != 1 {
+        return Option::None;
+    }
+    let identity = identities.packages.try_get(0)?;
+    let name = String::from_utf8(in identity.name.as_slice())?;
+    let version = String::from_utf8(in identity.version.as_slice())?;
+    if name.len() == 0 || version.len() == 0 {
+        return Option::None;
+    }
+    match elaborate_closed_pact(in text, in merged, in name.as_str(), in version.as_str()) {
+        Option::Some(elaborated) => checked_package_fields(in text, in elaborated),
+        Option::None => local_pact_declaration_fields(in text, in merged),
     }
 }
 

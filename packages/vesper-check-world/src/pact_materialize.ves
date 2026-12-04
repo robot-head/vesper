@@ -1,0 +1,241 @@
+use @vesper/ast::{
+    ArgNode, Ast, ConfNode, ExprNode, FnNode, ItemNode, ListRef, ParamNode, TraitRefNode, EX_CALL,
+    EX_FIELD, EX_NAME, EX_UNARY, EXPLICIT_PASS_BASE, TYPE_NAMED, expr_at, list_at, list_len, none,
+    type_at, IMPLICIT_FIELD_RECEIVER
+};
+use @vesper/ast::lower::{receiver_marker};
+use @vesper/check-collect::{name_is};
+use @vesper/check-collect::codes::{I_FN};
+use @vesper-std/arena::{idx_from_raw};
+
+const INFERRED_TYPE: u8 = 5;
+const PASS_SINK: u8 = 2;
+const SELF_TYPE: Str = "Self";
+const NO_PROJECTIONS: u32 = 0;
+
+fn same_span(start: u32, end: u32, want_start: u64, want_end: u64) -> bool {
+    widen_u64(start) == want_start && widen_u64(end) == want_end
+}
+
+fn conformance_at(in a: Ast, start: u64, end: u64) -> Option[ConfNode] {
+    let mut found: Option[ConfNode] = Option::None;
+    for i in 0..a.confs.len() {
+        if let Option::Some(conf) = a.confs.at(i) {
+            if same_span(conf.start, conf.end, start, end) {
+                if found.is_some() {
+                    return Option::None;
+                }
+                found = Option::Some(conf);
+            }
+        }
+    }
+    found
+}
+
+fn explicit_method(in a: Ast, conf: ConfNode, start: u64, end: u64) -> Option[FnNode] {
+    let mut found: Option[FnNode] = Option::None;
+    for i in 0..list_len(in a, conf.methods) {
+        let id = list_at(in a, conf.methods, i);
+        if let Option::Some(method) = a.fns.get(idx_from_raw[FnNode](id)) {
+            if same_span(method.start, method.end, start, end) {
+                if found.is_some() {
+                    return Option::None;
+                }
+                found = Option::Some(method);
+            }
+        }
+    }
+    found
+}
+
+// This materializer substitutes the implicit receiver. Explicit Self in
+// other type positions needs the full elaborator, including in the body.
+fn explicit_self(in source: Str, start: u64, end: u64) -> bool {
+    if start >= end || end > source.len() {
+        return true;
+    }
+    for i in start..end {
+        if wrapping_add(i, SELF_TYPE.len()) > end {
+            return false;
+        }
+        let mut matches = true;
+        for j in 0..SELF_TYPE.len() {
+            if source.try_byte_at(wrapping_add(i, j)) != SELF_TYPE.try_byte_at(j) {
+                matches = false;
+                break;
+            }
+        }
+        if matches {
+            return true;
+        }
+    }
+    false
+}
+
+fn prepend(inout a: Ast, head: u32, tail: u32, skip: u64) -> u32 {
+    let first = wrapping_u32(a.pool.len());
+    let n = list_len(in a, tail);
+    a.pool.push(head);
+    for i in skip..n {
+        let id = list_at(in a, tail, i);
+        a.pool.push(id);
+    }
+    a.lists
+        .alloc(ListRef { first: first, len: wrapping_u32(wrapping_add(1, wrapping_sub(n, skip))) })
+        .raw()
+}
+
+// Add the ordinary function for a single explicit method from a closed
+// conformance. The caller has opened Pact on the source module.
+// The function's body and source locations continue to index the same AST.
+pub fn materialize_pact_method(
+    inout a: Ast,
+    in source: Str,
+    conf_start: u64,
+    conf_end: u64,
+    method_start: u64,
+    method_end: u64,
+    in target: Str,
+    receiver_mode: u8
+) -> bool {
+    let conf = match conformance_at(in a, conf_start, conf_end) {
+        Option::Some(conf) => conf,
+        Option::None => return false,
+    };
+    let tref = match a.trait_refs.get(idx_from_raw[TraitRefNode](conf.trait_ref)) {
+        Option::Some(tref) => tref,
+        Option::None => return false,
+    };
+    let self_ty = type_at(in a, conf.self_ty);
+    if list_len(in a, conf.generics) != 0
+        || list_len(in a, conf.wheres) != 0
+        || list_len(in a, conf.assoc) != 0
+        || tref.package != none()
+        || list_len(in a, tref.args) != 0
+        || self_ty.kind != TYPE_NAMED
+        || list_len(in a, self_ty.b) != 0
+        || receiver_mode > PASS_SINK
+        || target.len() == 0
+    {
+        return false;
+    }
+    let mut method = match explicit_method(in a, conf, method_start, method_end) {
+        Option::Some(method) => method,
+        Option::None => return false,
+    };
+    if method.body == none()
+        || list_len(in a, method.generics) != 0
+        || list_len(in a, method.params) == 0
+        || explicit_self(in source, method_start, method_end)
+    {
+        return false;
+    }
+    let receiver_id = list_at(in a, method.params, 0);
+    let mut receiver = match a.params.get(idx_from_raw[ParamNode](receiver_id)) {
+        Option::Some(param) => param,
+        Option::None => return false,
+    };
+    if !name_is(in a, receiver.name, "self")
+        || receiver.pass != receiver_mode
+        || list_len(in a, receiver.projections) != 0
+        || (receiver.ty != none() && type_at(in a, receiver.ty).kind != INFERRED_TYPE)
+    {
+        return false;
+    }
+    if a.names.lookup(in target).is_some() {
+        return false;
+    }
+    receiver.ty = conf.self_ty;
+    let param = a.params.alloc(receiver).raw();
+    method.params = prepend(inout a, param, method.params, 1);
+    method.name = a.names.intern(in target).id();
+    let function = a.fns.alloc(method).raw();
+    let item = a.items.alloc(ItemNode { kind: I_FN, node: function }).raw();
+    a.m_items.push(item);
+    true
+}
+
+fn call_at(in a: Ast, start: u64, end: u64) -> u32 {
+    let mut found = none();
+    for i in 0..a.exprs.len() {
+        if let Option::Some(node) = a.exprs.at(i) {
+            if node.kind == EX_CALL && same_span(node.start, node.end, start, end) {
+                if found != none() {
+                    return none();
+                }
+                found = wrapping_u32(i);
+            }
+        }
+    }
+    found
+}
+
+fn receiver_marker_mode(in a: Ast, expr: ExprNode) -> Option[u8] {
+    if expr.kind == EX_UNARY {
+        for i in 0..widen_u64(wrapping_add(PASS_SINK, 1)) {
+            let pass = wrapping_u8(i);
+            if name_is(in a, expr.a, in receiver_marker(EXPLICIT_PASS_BASE +% pass)) {
+                return Option::Some(pass);
+            }
+        }
+    }
+    Option::None
+}
+
+// Reproduce the ordinary-call input for the selected dot call. Replacing
+// the callee node by ID would edit other expressions that share it.
+pub fn rewrite_pact_method(
+    inout a: Ast,
+    start: u64,
+    end: u64,
+    in method: Slice[u8],
+    in target: Str,
+    receiver_mode: u8
+) -> bool {
+    let call_id = call_at(in a, start, end);
+    let mut call = expr_at(in a, call_id);
+    let mut callee = expr_at(in a, call.a);
+    let method_symbol = match a.names.lookup_view(in method) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => return false,
+    };
+    let target_symbol = match a.names.lookup(in target) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => return false,
+    };
+    if call_id == none()
+        || callee.kind != EX_FIELD
+        || callee.b != method_symbol
+        || (callee.c != none() && callee.c != IMPLICIT_FIELD_RECEIVER)
+        || list_len(in a, call.b) != 0
+        || receiver_mode > PASS_SINK
+    {
+        return false;
+    }
+    let receiver = expr_at(in a, callee.a);
+    let (explicit, operand) = match receiver_marker_mode(in a, receiver) {
+        Option::Some(pass) => {
+            if pass != receiver_mode {
+                return false;
+            }
+            (true, receiver.b)
+        },
+        Option::None => (false, callee.a),
+    };
+    let receiver_arg = a.args
+        .alloc(ArgNode {
+            pass: receiver_mode,
+            explicit: explicit,
+            expr: operand,
+            projections: NO_PROJECTIONS,
+        })
+        .raw();
+    call.c = prepend(inout a, receiver_arg, call.c, 0);
+    callee.kind = EX_NAME;
+    callee.a = target_symbol;
+    callee.b = none();
+    callee.c = none();
+    call.a = a.exprs.alloc(callee).raw();
+    a.exprs.set(idx_from_raw[ExprNode](call_id), call);
+    true
+}

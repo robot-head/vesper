@@ -46,7 +46,8 @@ use @vesper/driver::triple::{driver_target_os, is_wasi_target, vsys_target_abi};
 use @vesper/vsys::{parse_library};
 use @vesper/vsys::lexer::{VsysError};
 // `include_str` calls, expanded as the loader reads a module.
-use self::host::{HostSession, dh_step, dh_text};
+use self::host::{HostSession, dh_needs_package_identities, dh_package_identities, dh_step, dh_text};
+use self::package_identity::{PackageIdentities, PackageIdentity};
 use self::includes::{IncludeText, IoEnd, NOT_UTF8, expand_includes, push_decimal};
 use self::lossy::lossy;
 // The parse errors of a graph with manifest errors, and the sugar regions
@@ -1788,6 +1789,31 @@ fn object_extension(in path: Slice[u8]) -> bool {
 
 // ---------------------------------------------------------- the input
 
+fn graph_package_identities(
+    in text: Slice[u8],
+    in packages: Slice[u64],
+    in modules: Slice[u64]
+) -> PackageIdentities {
+    let mut identities = ChunkSeq::with_capacity[PackageIdentity](packages.len() / PKG);
+    for p in 0..packages.len() / PKG {
+        let at = wrapping_mul(p, PKG);
+        let name_start = w(in packages, at);
+        let name_end = w(in packages, wrapping_add(at, PKG_NAME_END));
+        let version_start = w(in packages, wrapping_add(at, PKG_VERSION));
+        let version_end = w(in packages, wrapping_add(at, PKG_VERSION_END));
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in text[name_start..name_end]);
+        let mut version = ChunkSeq::new[u8]();
+        version.extend(in text[version_start..version_end]);
+        identities.push(sink PackageIdentity { name: name, version: version });
+    }
+    let mut owners = ChunkSeq::with_capacity[u64](modules.len() / MODULE);
+    for m in 0..modules.len() / MODULE {
+        owners.push(w(in modules, wrapping_mul(m, MODULE)));
+    }
+    PackageIdentities { packages: identities, module_owners: owners }
+}
+
 // The assembler's input (`Loading::assembly_input`) of the graph read.
 fn assembly_input(in l: Ld) -> ChunkSeq[u8] {
     let mut o = assembly_envelope(in l, in ChunkSeq::new[u64]());
@@ -3169,6 +3195,14 @@ pub fn read_graph(
     let arg = graph_arg(in l, in input.as_slice());
     if dh_step(inout s, step_graph(), in arg.as_slice()) != 0 {
         return GraphRead::GraphHandedBack;
+    }
+    if dh_needs_package_identities() {
+        let identities = graph_package_identities(
+            in l.t.as_slice(),
+            in l.pkgs.as_slice(),
+            in l.mods.as_slice()
+        );
+        dh_package_identities(inout s, sink identities);
     }
     GraphRead::GraphReadDone(input, assembly, origins)
 }
