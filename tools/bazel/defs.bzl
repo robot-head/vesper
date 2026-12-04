@@ -77,11 +77,17 @@ _SELF_HOST_CODEGEN = (
 # BuildBuddy runs as "Self-host differentials 2" (tag `self_host_part2`): on
 # one runner, three at a time, all of them neared the one-hour limit (#1882).
 # The rest stay in "Self-host differentials". To rebalance, move prefixes
-# here using the per-target times the two checks print.
+# here using the per-target times the two checks print. On 2026-12-04 the
+# targets summed to 4756 s in "Self-host differentials" and 2946 s in "Self-host
+# differentials 2", so `stage2_` (stage2_calls_input, 687 s), `proof_lens`
+# and `verify_format` moved here: about 3800 s and 3900 s.
 _SELF_HOST_PART2 = (
     "backend_checks",
     "check",
     "ir_",
+    "proof_lens",
+    "stage2_",
+    "verify_format",
 )
 
 # Bazel's memory reservation for each "Self-host differentials" test.
