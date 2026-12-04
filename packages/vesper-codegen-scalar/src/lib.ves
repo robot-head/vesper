@@ -37,9 +37,9 @@ use @vesper/codegen-aggregates::{
 use @vesper/codegen-aggregates::homes::{
     FIELD_HOME_WORDS, PLACE_HOME_WORDS, SPLIT_LEAF_WORDS, SPLIT_LOCAL_WORDS, split_plan_words
 };
-use self::handlers::{HandlerFacts, read_handler_facts, read_pool_handler_facts};
+use self::handlers::{HandlerFacts, nested_call_insts, read_handler_facts, read_pool_handler_facts};
 use self::foreign::{ForeignFacts, read_foreign_facts};
-use self::body::{NO_LOCAL};
+use self::body::{NO_LOCAL, inline_rows};
 use self::refusals::{WHY_NONE};
 use self::splits::{Splits, splits_new};
 use self::heap::{RESPINE_HALF_BYTES, respine};
@@ -351,7 +351,7 @@ struct Tables {
     atomic_ops: ChunkSeq[u32],
 }
 
-copy struct Ops {
+pub copy struct Ops {
     tilde: u32,
     bang: u32,
     minus: u32,
@@ -714,6 +714,9 @@ pub struct Gen {
     // is planned, innermost last; and the facts row + 1 and first nested
     // call of the handler `body_inst` plans.
     handlers: HandlerFacts,
+    // Each handler's nested calls (`nested_entries`), listed over the program
+    // as read, before `scalar_enum_words` rewrites its graphs.
+    nested: ChunkSeq[u64],
     hstack: ChunkSeq[u64],
     // The foreign operations the program calls (#2751), from the facts
     // after the handler facts.
@@ -729,6 +732,9 @@ pub struct Gen {
     exit_returned: u64,
     handle_row: u64,
     handle_base: u64,
+    // Set while a vtable call's receiver element is read again: a hoisted
+    // `Get` is then planned as the checked one the walk makes.
+    replay_checked: bool,
     // The 128-bit divisions the function `body` plans holds so far: the
     // walk fuses repeats (`fuse_wide_divisions`), so a plan takes one.
     wide_divisions: u64,
@@ -1750,6 +1756,20 @@ fn read_gen_with_homes(
         BodyFacts::Plan => !views_only && reader.pos < bytes.len(),
         _ => false,
     };
+    let mut tables = Tables {
+        kinds: ChunkSeq::new[u32](),
+        conversions: ChunkSeq::new[u32](),
+        bit_builtins: ChunkSeq::new[u32](),
+        float_flags: ChunkSeq::new[u32](),
+        float_ops: ChunkSeq::new[u32](),
+        bit_intrinsics: ChunkSeq::new[u32](),
+        rotations: ChunkSeq::new[u32](),
+        atomic_ops: ChunkSeq::new[u32]()
+    };
+    let ops = ops_new(inout ctx.names, inout tables);
+    // The calls an inlined callee lists follow its call (#5717).
+    let inline_by_name = inline_rows(in program, in ctx, ops);
+    let nested = nested_entries_of(in program, in handlers, in inline_by_name);
     let enums = if has_facts {
         scalar_enum_words(inout ctx, inout program, inout reader, in bytes)
     } else {
@@ -1774,55 +1794,47 @@ fn read_gen_with_homes(
         homes = result_homes;
         split_at = split_entries(in splits, program.fn_count());
     }
-    let mut tables = Tables {
-        kinds: ChunkSeq::new[u32](),
-        conversions: ChunkSeq::new[u32](),
-        bit_builtins: ChunkSeq::new[u32](),
-        float_flags: ChunkSeq::new[u32](),
-        float_ops: ChunkSeq::new[u32](),
-        bit_intrinsics: ChunkSeq::new[u32](),
-        rotations: ChunkSeq::new[u32](),
-        atomic_ops: ChunkSeq::new[u32]()
-    };
-    let ops = ops_new(inout ctx.names, inout tables);
-    let mut codegen = Gen {
-        ctx: ctx,
-        tables: tables,
-        ops: ops,
-        layouts: layouts_new(),
-        program: program,
-        value_types: ChunkSeq::new[u32](),
-        r#out: ChunkSeq::new[u8](),
-        plan: ChunkSeq::new[u64](),
-        enums: enums,
-        fi: 0,
-        handlers: handlers,
-        hstack: ChunkSeq::new[u64](),
-        foreign: foreign,
-        bound_cont: NO_LOCAL,
-        nested_depth: 0,
-        exit_owner: NONE32,
-        exit_result: NONE32,
-        exit_returned: 0,
-        handle_row: 0,
-        handle_base: 0,
-        wide_divisions: 0,
-        drops: ChunkSeq::new[u64](),
-        temps: ChunkSeq::new[u64](),
-        drop_depth: 0,
-        why: WHY_NONE,
-        fused: ChunkSeq::new[u64](),
-        view_spans: view_spans,
-        view_locals: ChunkSeq::new[u64](),
-        inline_by_name: ChunkSeq::new[u64](),
-        plan_from: ChunkSeq::new[u64](),
-        plan_to: ChunkSeq::new[u64](),
-        splits: splits,
-        split_at: split_at,
-        sp: splits_new()
-    };
-    codegen.mark_inline_rows();
-    (codegen, homes)
+    (
+        Gen {
+            ctx: ctx,
+            tables: tables,
+            ops: ops,
+            layouts: layouts_new(),
+            program: program,
+            value_types: ChunkSeq::new[u32](),
+            r#out: ChunkSeq::new[u8](),
+            plan: ChunkSeq::new[u64](),
+            enums: enums,
+            fi: 0,
+            handlers: handlers,
+            nested: nested,
+            inline_by_name: inline_by_name,
+            hstack: ChunkSeq::new[u64](),
+            foreign: foreign,
+            bound_cont: NO_LOCAL,
+            nested_depth: 0,
+            exit_owner: NONE32,
+            exit_result: NONE32,
+            exit_returned: 0,
+            handle_row: 0,
+            handle_base: 0,
+            replay_checked: false,
+            wide_divisions: 0,
+            drops: ChunkSeq::new[u64](),
+            temps: ChunkSeq::new[u64](),
+            drop_depth: 0,
+            why: WHY_NONE,
+            fused: ChunkSeq::new[u64](),
+            view_spans: view_spans,
+            view_locals: ChunkSeq::new[u64](),
+            plan_from: ChunkSeq::new[u64](),
+            plan_to: ChunkSeq::new[u64](),
+            splits: splits,
+            split_at: split_at,
+            sp: splits_new()
+        },
+        homes
+    )
 }
 
 // The decisions of the input's program, packed by `pack_text`.
@@ -1900,8 +1912,19 @@ pub fn codegen_scalar_body_plan_prefix_with(
 // instructions]`, for each function that has any.
 fn nested_entries(in codegen: Gen) -> ChunkSeq[u64] {
     let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for fi in 0..codegen.program.fn_count() {
-        let insts = codegen.nested_call_insts(fi);
+    nested.extend(in codegen.nested.as_slice());
+    nested
+}
+
+// The entries over `program`, which the facts' rewrite has not changed yet.
+fn nested_entries_of(
+    in program: Program,
+    in handlers: HandlerFacts,
+    in inline: ChunkSeq[u64]
+) -> ChunkSeq[u64] {
+    let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..program.fn_count() {
+        let insts = nested_call_insts(in program, in handlers, in inline, fi);
         if insts.len() == 0 {
             continue;
         }

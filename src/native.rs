@@ -4542,11 +4542,17 @@ impl<M: Module> Codegen<'_, '_, M> {
                     Some(place) => place.path.is_empty() && locals.contains_key(&place.root),
                 }
         };
+        // A slice taken `in` is the address of its value, as `plain_call` passes it.
+        let viewed_slice = |a: &crate::ir::Argument, p: &Param| {
+            p.pass == Pass::In && a.pass == Pass::In && crate::seq::is_slice_type(&p.ty)
+        };
         (specialized_function(self.world, &f)
             && scalar_type(&f.result)
             && args.len() == f.params.len()
             && f.params.iter().zip(args).all(|(p, a)| {
-                (p.pass == Pass::In && a.pass == Pass::In && scalar_type(&p.ty)) || lent_slice(a, p)
+                (p.pass == Pass::In && a.pass == Pass::In && scalar_type(&p.ty))
+                    || lent_slice(a, p)
+                    || viewed_slice(a, p)
             }))
         .then_some(crate::codegen_swap::body::INLINE_CALL)
     }

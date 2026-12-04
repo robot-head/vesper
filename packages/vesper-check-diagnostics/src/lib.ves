@@ -38,7 +38,7 @@
 // `check::check(...).diagnostics` (every field, in order).
 
 use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
-use @vesper/check-collect::{collected_of, name_text, word32};
+use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-core-typing::exprs::{
@@ -50,14 +50,17 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
 use @vesper/check-pact::{declaration_diagnostics};
+use @vesper/check-tensor-types::{TensorStage, elaborate_module};
+use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
-    checked_typing_input_words_of, pact_declaration_input_words_of, STANDALONE_PACT_IDENTITY
+    checked_typing_input_words_of, pact_declaration_input_words_of,
+    plain_conformance_input_words_of, STANDALONE_PACT_IDENTITY
 };
 use @vesper-std/arena::{idx_from_raw};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::declarations::{maybe_declaration_error};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
-use self::effects::{effectful_fn_types, isa_profile_nodes, maybe_invalid_rows};
+use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use self::linear::{
     FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
@@ -1160,15 +1163,70 @@ fn report_function_bound(in a: Ast, failure: FunctionBoundFailure, inout d: Diag
     d.rows.push(row);
 }
 
+// A module that uses tensor types is checked as Rust checks it: lowered to core
+// syntax by `tensor_types` (@vesper/check-tensor-types), then typed like any
+// module, its diagnostics pointed back at the source. A module the lowering does
+// not carry through (it has tensor diagnostics, or items it leaves to Rust) is
+// checked as it is, which declines it with the elaborating frontends' reason.
+fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+    if standalone {
+        match elaborate_module(in a) {
+            TensorStage::TensorLowered(lowered) => {
+                let reason = checked_core(in source, in lowered.ast, true, inout d);
+                remap_rows(inout d, in lowered);
+                return reason;
+            },
+            TensorStage::NoTensors => {},
+            TensorStage::TensorRefused => {},
+        }
+    }
+    checked_core(in source, in a, standalone, inout d)
+}
+
+// `Elaborated::remap` of each diagnostic and each related label.
+fn remap_rows(inout d: Diags, in lowered: Elaborated) {
+    for i in 0..d.rows.len() {
+        let mut row = diag_at(in d.rows, i);
+        let start = lowered.remap_start(row.start, row.end);
+        row.end = lowered.remap_end(row.start, row.end);
+        row.start = start;
+        let ok = d.rows.try_set(i, row);
+    }
+    for i in 0..d.rels.len() {
+        let mut rel = rel_at(in d, i);
+        let start = lowered.remap_start(rel.start, rel.end);
+        rel.end = lowered.remap_end(rel.start, rel.end);
+        rel.start = start;
+        let ok = d.rels.try_set(i, rel);
+    }
+}
+
 // `checked` over the module `a` the caller lowered, `source` being the
 // text its spans index (a package graph's joined sources).
-fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
     // Pact reports declaration failures first, whether or not the rest of the
     // module is one core typing can take (unused trait declarations are).
     if standalone && rejected_pact_declarations(in source, in a, inout d) {
         return ChunkSeq::new[u8]();
     }
-    let words = checked_typing_input_words_of(in source, in a);
+    // Plain conformances are `impl` blocks of their types for core typing.
+    if standalone {
+        match plain_conformance_module(in source, in a) {
+            Option::Some(plain) => return checked_typed(in source, in plain, true, inout d),
+            Option::None => (),
+        }
+    }
+    checked_typed(in source, in a, false, inout d)
+}
+
+// `checked_of` once the Pact declarations passed. `plain`: `a` is a
+// `plain_conformance_module`, whose frontend syntax is already accounted for.
+fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> ChunkSeq[u8] {
+    let words = if plain {
+        plain_conformance_input_words_of(in source, in a)
+    } else {
+        checked_typing_input_words_of(in source, in a)
+    };
     if u64_at(in words, 0) != STREAM_BUILT {
         match function_bound_failures(in source, in a) {
             Option::Some(failures) => {
@@ -1223,9 +1281,6 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
         return reason_text(in REASON_FROZEN);
     }
     if clean {
-        if effectful_fn_types(inout ck, ck.ctx.types.nodes.len()) {
-            return reason_text(in REASON_EFFECTS);
-        }
         if maybe_declaration_error(in a) {
             return reason_text(in REASON_DECLARATION);
         }

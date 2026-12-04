@@ -500,22 +500,27 @@ const INLINE_ISA_SLICE: &str = "
 enum Oops {
     Big,
 }
-fn fold(inout xs: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+fn fold(inout xs: Slice[u64], in pan: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
     if k > 100 {
         Fail::raise(Oops::Big);
     }
-    let ok = xs.try_set(0, wrapping_add(xs.len(), k));
+    let ok = xs.try_set(0, wrapping_add(wrapping_add(xs.len(), pan.len()), k));
     if ok { 1 } else { 2 }
 }
-fn relay(inout xs: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
-    wrapping_add(fold(inout xs, k), fold(inout xs, wrapping_add(k, 1)))
+fn relay(inout xs: Slice[u64], in pan: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    wrapping_add(fold(inout xs, in pan, k), fold(inout xs, in pan, wrapping_add(k, 1)))
 }
 fn main() -> u64 {
     let mut v = ChunkSeq::new[u64]();
     v.push(5);
+    let mut q = ChunkSeq::new[u64]();
+    q.push(7);
+    q.push(8);
+    q.push(9);
     handle Fail[Oops] in {
         if Isa::supported[Avx2]() {
-            wrapping_add(relay(inout v.as_slice_mut(), 3), relay(inout v.as_slice_mut(), 200))
+            wrapping_add(relay(inout v.as_slice_mut(), in q.as_slice(), 3),
+                relay(inout v.as_slice_mut(), in q.as_slice(), 200))
         } else {
             0
         }

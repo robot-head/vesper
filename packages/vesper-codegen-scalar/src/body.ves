@@ -52,8 +52,9 @@ use super::{
     FOP_FROM_BITS_F64,
     FOP_MAX, FOP_MIN, FOP_NEAREST_F32, FOP_NEAREST_F64, FOP_ROUND, FOP_SAT_BASE, FOP_SQRT,
     FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get, kind_bits,
-    kind_unsigned, ATOMIC_CAS, ATOMIC_LOAD
+    kind_unsigned, Ops, ATOMIC_CAS, ATOMIC_LOAD
 };
+use @vesper/check-data::input::{Ctx};
 use super::blocks::{layout};
 use super::fields::{NODE_STR};
 use super::refusals::{
@@ -165,6 +166,9 @@ const RECORD_OPERANDS: u64 = 4;
 const RECORD_OPERANDS_AT: u64 = 5;
 // The emitter's `REPLAYED`: set on every instruction planned again.
 const REPLAYED: u64 = 4398046511104;
+// The emitter's `ABORT_DROP`: set on a replayed checked `Get` of a
+// `Box[dyn]` element, which the walk still owns where the `Get` raises.
+const ABORT_DROP: u64 = 35184372088832;
 // An explicit `Fail::raise` of a value (#2657): through the failure record,
 // or to the handler in scope.
 pub const INST_RAISE: u64 = 44;
@@ -634,7 +638,7 @@ pub const INST_BIND_VIEW: u64 = 137;
 // are the call's slot, its arguments as `INST_INOUT_CALL` lends them, each
 // parameter's name, then the callee's graph as a nested graph (`ir_graph`
 // with a join block) in a scope of the parameters alone.
-pub const INST_INLINE_CALL: u64 = 138;
+pub const INST_INLINE_CALL: u64 = 139;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
@@ -1908,7 +1912,8 @@ impl Gen {
             let slice_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_slice(param_def);
-            if !scalar_in && !slice_inout {
+            let slice_in = pass == PASS_IN && param_pass == PASS_IN && self.body_is_slice(param_def);
+            if !scalar_in && !slice_inout && !slice_in {
                 return false;
             }
         }
@@ -1925,70 +1930,17 @@ impl Gen {
         self.body_nested(fi, base, in h, inout builtin_calls, inout extra)
     }
 
-    // Whether function `f`'s row is `native::inline_fail_row`'s: an unlabeled
-    // `Fail[E]` beside a capability effect that takes an argument. Read from
-    // the row alone, so that marking every function interns no type.
-    fn inline_fail_row(in self, f: FnRow) -> bool {
-        let mut i = f.ha;
-        let np = self.program.op(i);
-        i = inc(i);
-        for k in 0..np {
-            let nproj = self.program.op(add(i, 2));
-            i = add(add(i, 3), nproj);
-            // type, span start, span end
-            i = add(i, 3);
-        }
-        let effects = n32(self.program.op(inc(i)));
-        let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
-        if row.tail != 0 {
-            return false;
-        }
-        let ops_s = self.ops;
-        let mut fails = false;
-        let mut cap_args = false;
-        for k in 0..widen_u64(row.n) {
-            let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
-            if eff.name == ops_s.fail_ && eff.label == 0 && eff.n == 1 {
-                fails = true;
-            } else if (eff.name == ops_s.isa
-                || eff.name == ops_s.const_time
-                || eff.name == ops_s.realtime
-                || eff.name == ops_s.det_float)
-                && eff.n != 0
-            {
-                cap_args = true;
-            }
-        }
-        fails && cap_args
-    }
-
-    // `inline_by_name`: each function whose row `native::inline_fail_row`
-    // names, by the name it is called by (#5717).
-    pub fn mark_inline_rows(inout self) {
-        for fi in 0..self.program.fn_count() {
-            let f = self.program.function(fi);
-            if self.inline_fail_row(f) {
-                grow_set(inout self.inline_by_name, widen_u64(f.name), inc(fi));
-            }
-        }
-    }
-
     // The function index of the graph a call to `name` inlines (#5717), or
     // NONE64: the Rust walk expands a callee with an `inline_fail_row` in its
     // caller (`call_function_into`'s `specialized_function` branch).
     pub fn inline_callee(in self, name: u32) -> u64 {
-        let found = at(in self.inline_by_name, widen_u64(name));
-        if found == 0 { NONE64 } else { wrapping_sub(found, 1) }
+        inline_callee_in(in self.inline_by_name, name)
     }
 
     // The graph the instruction `x` inlines, or NONE64: a call (not through
     // a capability) to a function `inline_callee` names.
     pub fn inline_site(in self, x: u64) -> u64 {
-        let i = self.program.inst(x);
-        if i.op != Op::Call {
-            return NONE64;
-        }
-        self.inline_callee(n32(self.program.op(i.a)))
+        inline_site_in(in self.program, in self.inline_by_name, x)
     }
 
     fn body_header(inout self, f: FnRow) -> Header {
@@ -5629,7 +5581,9 @@ impl Gen {
         } else {
             ops_s.seq_slice_get
         };
-        let unchecked = if hoisted { SEQ_HOISTED } else { 0 };
+        // The walk reads a vtable receiver's element again as the checked
+        // `Index` of its place, which `bounds_hoist` has no facts for.
+        let unchecked = if hoisted && !self.replay_checked { SEQ_HOISTED } else { 0 };
         let store = label == ops_s.seq_try_set
             || label == ops_s.seq_set
             || label == ops_s.seq_slice_set;
@@ -6295,7 +6249,7 @@ impl Gen {
             extra.push(add(unchecked, if chunk { SEQ_CHUNK_GET } else { SEQ_GET }));
             extra.push(stride);
             extra.push(lane);
-            if hoisted {
+            if unchecked != 0 {
                 return true;
             }
             return self.body_raise(
@@ -7267,7 +7221,7 @@ impl Gen {
             // freeing one frees no elements.
             let seq = default_type(inout self.ctx.types, t);
             let elem = self.ctx.types.arg(seq, 0);
-            if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
+            if self.body_seq_owns_elements(t) {
                 // Its elements are freed by the slot's drop tree
                 // (`body_seq_slot_tree`); one that tree cannot name stays
                 // with the walk.
@@ -8841,6 +8795,7 @@ impl Gen {
                 }
                 for r in 0..replay.len() {
                     let record_at = block_words.len();
+                    self.replay_checked = r == 1;
                     if !self.body_emit(
                         in h,
                         f,
@@ -8853,9 +8808,15 @@ impl Gen {
                     ) {
                         return false;
                     }
+                    self.replay_checked = false;
                     let word = at(in block_words, record_at);
                     let marked = if r == 1 { word | NO_READ } else { word };
-                    set(inout block_words, record_at, marked | REPLAYED);
+                    let owned = if r == 1 && self.body_replay_owns_box(u64_at(in replay, r)) {
+                        ABORT_DROP
+                    } else {
+                        0
+                    };
+                    set(inout block_words, record_at, marked | REPLAYED | owned);
                     replayed = inc(replayed);
                 }
                 for k in 0..call_words.len() {
@@ -8972,6 +8933,17 @@ impl Gen {
         n
     }
 
+    // Whether the replayed `Get` `x` reads a `Box[dyn]` the walk owns: a
+    // plain element read is lent (`fip::block_drops`), but a hoisted one
+    // (`seq_hoisted_get`) is counted owned at the instruction, so a failure
+    // there drops it (`ABORT_DROP`).
+    fn body_replay_owns_box(inout self, x: u64) -> bool {
+        let get = self.program.inst(x);
+        let row = self.program.pool_row(self.program.op(get.a));
+        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
+        label == self.ops.seq_hoisted_get && self.body_box_dyn(get.ty)
+    }
+
     // The instructions to plan again before instruction `x`: for a vtable
     // call whose `inout` receiver is `place[index]` read by a checked `Get`
     // (no place of its own), the call lends the element in place, so the
@@ -9016,7 +8988,7 @@ impl Gen {
         }
         declined.push(NONE64);
         let base = add(get.a, CALL_ARGS);
-        if label != ops_s.seq_get
+        if (label != ops_s.seq_get && label != ops_s.seq_hoisted_get)
             || self.program.op(inc(get.a)) != 2
             || self.program.op(add(base, CALL_ARG_ROOT_OFFSET)) == 0
             || self.body_use_count(f, value) != 1
@@ -9379,4 +9351,71 @@ fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
         }
     }
     false
+}
+
+// Whether function `f`'s row is `native::inline_fail_row`'s: an unlabeled
+// `Fail[E]` beside a capability effect that takes an argument. Read from
+// the row alone, so that marking every function interns no type.
+fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool {
+    let mut i = f.ha;
+    let np = program.op(i);
+    i = inc(i);
+    for k in 0..np {
+        let nproj = program.op(add(i, 2));
+        i = add(add(i, 3), nproj);
+        // type, span start, span end
+        i = add(i, 3);
+    }
+    let effects = n32(program.op(inc(i)));
+    let row = ctx.types.row(ctx.types.node(effects).r2);
+    if row.tail != 0 {
+        return false;
+    }
+    let mut fails = false;
+    let mut cap_args = false;
+    for k in 0..widen_u64(row.n) {
+        let eff = ctx.types.effect_at(add(widen_u64(row.a), k));
+        if eff.name == ops.fail_ && eff.label == 0 && eff.n == 1 {
+            fails = true;
+        } else if (eff.name == ops.isa
+            || eff.name == ops.const_time
+            || eff.name == ops.realtime
+            || eff.name == ops.det_float)
+            && eff.n != 0
+        {
+            cap_args = true;
+        }
+    }
+    fails && cap_args
+}
+
+// `Gen::inline_by_name`: each function whose row `native::inline_fail_row`
+// names, by the name it is called by (#5717). Listed over the program as
+// read, with the nested calls (`nested_entries_of`).
+pub fn inline_rows(in program: Program, in ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..program.fn_count() {
+        let f = program.function(fi);
+        if inline_fail_row(in program, in ctx, ops, f) {
+            grow_set(inout rows, widen_u64(f.name), inc(fi));
+        }
+    }
+    rows
+}
+
+// The function index of the graph a call to `name` inlines (#5717), or
+// NONE64, by an `inline_rows` table.
+pub fn inline_callee_in(in rows: ChunkSeq[u64], name: u32) -> u64 {
+    let found = at(in rows, widen_u64(name));
+    if found == 0 { NONE64 } else { wrapping_sub(found, 1) }
+}
+
+// The graph the instruction `x` inlines, or NONE64: a call (not through a
+// capability) to a function `inline_callee_in` names.
+pub fn inline_site_in(in program: Program, in rows: ChunkSeq[u64], x: u64) -> u64 {
+    let i = program.inst(x);
+    if i.op != Op::Call {
+        return NONE64;
+    }
+    inline_callee_in(in rows, n32(program.op(i.a)))
 }

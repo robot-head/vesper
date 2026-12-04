@@ -888,6 +888,79 @@ fn vesper_wide_checked_arithmetic_matches() {
     });
 }
 
+/// Checked `narrow_k`, saturating `as|` casts and `replace(inout field, value)`
+/// of a struct field, the operations the generator frames' slots use: the
+/// bounds tests and the argument copy the Rust walk emits (#5782).
+const SCALARS_RANGE_CASTS: &str = "
+copy enum Mode {
+    A,
+    B,
+}
+
+struct Holder {
+    count: u64,
+    slot: Option[Mode],
+}
+
+fn take_slot(inout holder: Holder) -> Option[Mode] {
+    replace(inout holder.slot, Option::None)
+}
+
+fn shrink(signed: i64) -> i8 eff [Fail[ArithOverflow]] {
+    narrow_i8(signed)
+}
+
+fn shrink_unsigned(unsigned: u64) -> i64 eff [Fail[ArithOverflow]] {
+    narrow_i64(unsigned)
+}
+
+fn clamp(signed: i64, unsigned: u64) -> u64 {
+    let low = signed as| i8;
+    let high = unsigned as| u8;
+    wrapping_add(widen_u64(high), wrapping_u64(widen_i64(low)))
+}
+
+fn main() -> u64 {
+    let mut holder = Holder { count: 1, slot: Option::Some(Mode::B) };
+    let old = take_slot(inout holder);
+    let first = handle Fail[ArithOverflow] in { shrink(5) } with {
+        return item => Option::Some(item),
+        raise(_, _) => Option::None,
+    };
+    let second = handle Fail[ArithOverflow] in { shrink_unsigned(7) } with {
+        return item => Option::Some(item),
+        raise(_, _) => Option::None,
+    };
+    let kept = match (old, first, second) {
+        (Option::Some(Mode::B), Option::Some(5), Option::Some(7)) => 1,
+        _ => 0,
+    };
+    wrapping_add(clamp(300, 70000), kept)
+}
+";
+
+#[test]
+fn vesper_range_casts_and_struct_replace_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SCALARS_RANGE_CASTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the range cast program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("range_casts", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "range_casts: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(emitted > 0, "the body hook never emitted");
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The evaluator's wide pattern table: `ChunkSeq[u128]` push, `try_get` and
 /// 128-bit rotations by a 128-bit count (hybrid_run `wide_val`/`wide_pattern`).
 const SCALARS_WIDE_TABLE: &str = "
@@ -4391,23 +4464,28 @@ const INLINE_SLICE_SOURCE: &str = "
 enum Oops {
     Big,
 }
-fn fold(inout xs: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+fn fold(inout xs: Slice[u64], in pan: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
     if k > 100 {
         Fail::raise(Oops::Big);
     }
-    let ok = xs.try_set(0, wrapping_add(xs.len(), k));
+    let ok = xs.try_set(0, wrapping_add(wrapping_add(xs.len(), pan.len()), k));
     if ok { 1 } else { 2 }
 }
-fn relay(inout xs: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
-    wrapping_add(fold(inout xs, k), fold(inout xs, wrapping_add(k, 1)))
+fn relay(inout xs: Slice[u64], in pan: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    wrapping_add(fold(inout xs, in pan, k), fold(inout xs, in pan, wrapping_add(k, 1)))
 }
 fn main() -> u64 {
     let mut v = ChunkSeq::new[u64]();
     v.push(5);
     v.push(6);
+    let mut q = ChunkSeq::new[u64]();
+    q.push(7);
+    q.push(8);
+    q.push(9);
     handle Fail[Oops] in {
         if Isa::supported[Avx2]() {
-            wrapping_add(relay(inout v.as_slice_mut(), 3), relay(inout v.as_slice_mut(), 200))
+            wrapping_add(relay(inout v.as_slice_mut(), in q.as_slice(), 3),
+                relay(inout v.as_slice_mut(), in q.as_slice(), 200))
         } else {
             0
         }
