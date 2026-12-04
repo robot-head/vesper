@@ -1222,6 +1222,36 @@ fn function_value_requirements_certify_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+/// Programs that keep a handler clause's continuation in a binding or a
+/// tuple and call it from there, as Rust accepts them: the chain follows the
+/// function value to a clean answer (`post-checks`).
+const CONTINUATION_ALIASES: &[&str] = &[
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => { let j = r; -2 }, } } with { return v => v, raise(e, r) => -1, } }",
+    "fn main() -> i64 { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { let a = -9223372036854775807 - 1; let b = -1; a / b } with { return v => v, raise(e, r) => { let t = (r, 1); -2 }, } } with { return v => v, raise(e, r) => -1, } }",
+    "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let j = k; j(7) }, } }",
+    "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let j = k; let m = j; m(7) }, } }",
+    "linear effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return x => x, ask(k) => { let t = (k, 1); let (a, b) = t; a(7) }, } }",
+];
+
+#[test]
+fn continuation_aliases_certify() {
+    let mut tally = Tally::default();
+    for (i, source) in CONTINUATION_ALIASES.iter().enumerate() {
+        let name = format!("continuation alias {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert!(rows.is_empty(), "{name}: {rows:?}");
+        assert_eq!(
+            vesper(source),
+            Answer::Declined(CERTIFIED.into()),
+            "{name}: {source}"
+        );
+    }
+    tally.report("continuation alias sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
 /// The marker of a source that declares a generator.
 const GENERATOR_KEYWORD: &str = "gen fn";
 /// A suspension, whose item the mutant replaces.
@@ -1270,4 +1300,42 @@ fn generator_sources_match_or_decline() {
     mutants.report("generator sources with an erroneous function");
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(mutants.differ.is_empty(), "{:#?}", mutants.differ);
+}
+
+/// The sources of [`UNUSED_TRAIT_SOURCES`] that name no trait and have no error
+/// of their own to skip: the chain computes them.
+const MIN_UNUSED_TRAIT_COMPUTED: usize = 4;
+
+/// Trait declarations nothing names: `check::check` checks the module
+/// without them, so the chain certifies it. Every use of a trait, and a
+/// declaration the pass rejects, matches Rust or declines.
+const UNUSED_TRAIT_SOURCES: &[&str] = &[
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { 42 }",
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { true }",
+    "trait Score { fn score(in self) -> i64; } trait Other[T] { fn other(in self, x: T) -> T; } fn main() -> i64 { let a = 1; a }",
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { let a = 1; a.score() }",
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { Score::score(1) }",
+    "trait Score { fn score(in self) -> i64; } fn score(x: i64) -> i64 { x } fn main() -> i64 { score(1) }",
+    "trait Score { fn score(in self) -> i64; } fn f[T: Score](x: T) -> i64 { 0 } fn main() -> i64 { 0 }",
+    "trait Score { fn score(in self) -> i64; } impl Score for i64 { fn score(in self) -> i64 { self } } fn main() -> i64 { 0 }",
+    "trait Pair[A, B] { fn first(in self) -> A; fn second(in self) -> B; } fn main() -> i64 { let a = 1; a }",
+    "trait Score { fn score(in self) -> Missing; } fn main() -> i64 { 0 }",
+    "trait Score { fn score(in self) -> i64; } trait Score { fn score(in self) -> i64; } fn main() -> i64 { 0 }",
+    "trait Score { type Out; fn score(in self) -> i64; } fn main() -> i64 { 0 }",
+    "trait Score { fn score(in self) -> i64; } fn main() -> i64 { let x: Score = 1; 0 }",
+];
+
+#[test]
+fn unused_trait_declarations_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in UNUSED_TRAIT_SOURCES.iter().enumerate() {
+        tally.compare(&format!("unused trait {i}"), source);
+    }
+    tally.report("unused trait sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    // The first three and the generic trait have no use of a trait: the chain
+    // computes them (the clean ones decline only at the post-checks).
+    let computed = tally.matched + tally.declined.get("post-checks").copied().unwrap_or(0);
+    assert!(computed >= MIN_UNUSED_TRAIT_COMPUTED, "{computed} computed");
 }
