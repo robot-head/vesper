@@ -1189,6 +1189,7 @@ unsafe extern "C" {
     fn vesper_ebpf_core_patch(present: i64, code: i64, imm: i64, off: i64, has_next: i64, next_imm: i64, expected: i64, value: i64) -> i64;
     fn vesper_ebpf_core_target_value(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, ids: *mut u64, value: *mut u64, bad: *mut u64) -> i64;
     fn vesper_ebpf_core_values(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, cands: *mut u64) -> i64;
+    fn vesper_ebpf_elf_apply_reloc(insns: *mut u64, off: i64, kind: i64, map_idx: i64) -> i64;
     fn vesper_ebpf_elf_map_fields(kind_type: i64, is_ringbuf: i64, key_size: i64, value_size: i64, max_entries: i64, flags: i64, dst: *mut u64) -> i64;
     fn vesper_ebpf_elf_maps_btf(maps: *mut u64, names: *mut u64) -> i64;
     fn vesper_ebpf_elf_needs_ext(kfuncs_len: i64, core_relos_len: i64, lines_len: i64, subprog_count: i64) -> i64;
@@ -1228,6 +1229,7 @@ unsafe extern "C" {
     fn vesper_ebpf_interp_skb_test_run_class(packet: *mut u64) -> i64;
     fn vesper_ebpf_interp_skb_to_ctx(fields: *mut u64, ctx: *mut u64) -> i64;
     fn vesper_ebpf_interp_task_comm(comm: *mut u64, out: *mut u64) -> i64;
+    fn vesper_ebpf_mitigator_build(pps_threshold: i64, max_sources: i64, ring_bytes: i64, relocs_out: *mut u64, err_code: *mut u64) -> i64;
     fn vesper_ebpf_mitigator_reference_decision(result: *mut u64, packet: *mut u64, prior_count: *mut u64, threshold: i64) -> i64;
     fn vesper_ebpf_program_has_packet(p: *mut u64) -> i64;
     fn vesper_ebpf_program_is_tracing(p: *mut u64) -> i64;
@@ -1631,6 +1633,15 @@ pub fn core_values(kind: u64, lt: &[u64], ltext: &[u8], access: &[u64], tab: &[u
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(lt, |view_lt| vesper_port_abi::with_slice(ltext, |view_ltext| vesper_port_abi::with_slice(access, |view_access| vesper_port_abi::with_slice(tab, |view_tab| vesper_port_abi::with_slice(idx, |view_idx| vesper_port_abi::with_slice(strs, |view_strs| vesper_port_abi::with_slice(cands, |view_cands| unsafe { vesper_ebpf_core_values(kind as i64, view_lt, view_ltext, view_access, view_tab, view_idx, view_strs, view_cands) })))))));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `elf_apply_reloc` of the Vesper library `ebpf` (`vesper_ebpf_elf_apply_reloc`).
+pub fn elf_apply_reloc(insns: &mut [crate::port::vesper__ebpf__insn__RawInsn], off: u64, kind: u64, map_idx: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_elf_apply_reloc` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(insns, |view_insns| unsafe { vesper_ebpf_elf_apply_reloc(view_insns, off as i64, kind as i64, map_idx as i64) });
+    raw as u64
 }
 
 /// Calls `elf_map_fields` of the Vesper library `ebpf` (`vesper_ebpf_elf_map_fields`).
@@ -2043,6 +2054,18 @@ pub fn interp_task_comm(comm: &[u8], out: &mut [u8]) -> () {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(comm, |view_comm| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_ebpf_interp_task_comm(view_comm, view_out) }));
     { let _ = raw; }
+}
+
+/// Calls `mitigator_build` of the Vesper library `ebpf` (`vesper_ebpf_mitigator_build`).
+pub fn mitigator_build(pps_threshold: u64, max_sources: u32, ring_bytes: u32, relocs_out: &mut [u64], err_code: &mut u64) -> Vec<crate::port::vesper__ebpf__insn__RawInsn> {
+    let mut arg_err_code = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*err_code, &mut arg_err_code);
+    // SAFETY: `vesper_ebpf_mitigator_build` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(relocs_out, |view_relocs_out| unsafe { vesper_ebpf_mitigator_build(pps_threshold as i64, max_sources as i64, ring_bytes as i64, view_relocs_out, arg_err_code.as_mut_ptr()) });
+    *err_code = <u64 as Abi>::get(&arg_err_code);
+    unsafe { vesper_port_abi::seq_take::<crate::port::vesper__ebpf__insn__RawInsn>(RUNTIME, raw as u64) }
 }
 
 /// Calls `mitigator_reference_decision` of the Vesper library `ebpf` (`vesper_ebpf_mitigator_reference_decision`).

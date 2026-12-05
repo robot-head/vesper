@@ -66,12 +66,27 @@ const LINK_PARAMS_PROBABILITY: u8 = 1;
 
 /// Salt (`"WARP"` in ASCII) mixed into the scenario seed for flow generators.
 const FLOW_SEED_SALT: u64 = 0x5741_5250;
-/// First byte of an emitted short header: fixed bit set, 4-byte packet number.
-const SHORT_HEADER_FIRST_BYTE: u8 = 0x43;
-/// [`SHORT_HEADER_FIRST_BYTE`] with the long-header form bit set.
-const LONG_HEADER_FIRST_BYTE: u8 = 0xc3;
-/// Bytes kept of a deliberately truncated datagram, short of a full header.
-const TRUNCATED_DATAGRAM_BYTES: u32 = 7;
+/// Packet kind codes returned by `sim_warp_burst_packet`.
+const PACKET_KIND_VALID: u8 = 0;
+const PACKET_KIND_UNKNOWN_CID: u8 = 1;
+const PACKET_KIND_TRUNCATED: u8 = 2;
+const PACKET_KIND_LONG_HEADER: u8 = 3;
+/// Action codes returned by `warp_peer_on_recv`.
+const PEER_ACTION_NONE: u8 = 0;
+const PEER_ACTION_SEND_ACK: u8 = 1;
+const PEER_ACTION_ARM_DELAY: u8 = 2;
+const PEER_ACTION_DELAY_OVERFLOW: u8 = 3;
+/// Codes returned by `sim_validate_warp_ack_path`.
+const ACK_PATH_OK: u8 = 0;
+const ACK_PATH_BOUNDS: u8 = 1;
+const ACK_PATH_TOO_LARGE: u8 = 2;
+/// Codes returned by `sim_validate_warp_flow`.
+const FLOW_OK: u8 = 0;
+const FLOW_ERR_PPM: u8 = 1;
+const FLOW_ERR_FRAME_OR_BURSTS: u8 = 2;
+const FLOW_ERR_COUNT_OVERFLOW: u8 = 3;
+const FLOW_ERR_LAST_BURST: u8 = 4;
+const FLOW_ERR_PN_RANGE: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -438,17 +453,19 @@ pub(crate) struct NicState {
     pub waiters: VecDeque<u64>,
 }
 /// A flow's peer on the datagram ACK path.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PeerState {
-    /// Received reply packet numbers as inclusive ranges, largest first.
-    pub ranges: Vec<(u64, u64)>,
-    /// Ack-eliciting packets since the last ACK.
-    pub unacked: u32,
-    /// When the oldest unacknowledged one arrived.
-    pub first_unacked_ns: u64,
-    /// The `max_ack_delay` timer generation, when armed.
-    pub armed: Option<u64>,
-    pub generation: u64,
+#[derive(Debug)]
+pub(crate) struct PeerState(crate::port::WarpPeerState);
+
+impl Default for PeerState {
+    fn default() -> Self {
+        Self(crate::port::warp_peer_new())
+    }
+}
+
+impl Clone for PeerState {
+    fn clone(&self) -> Self {
+        Self(crate::port::warp_peer_clone(&self.0))
+    }
 }
 #[derive(Debug, Clone)]
 pub(crate) struct FlowState {
@@ -618,22 +635,27 @@ pub(crate) fn validate(
                     nic.name, ack.link
                 ));
             }
-            if ack.ack_every == 0
-                || ack.ack_every > MAX_ACK_EVERY
-                || ack.max_ack_delay_ns == 0
-                || ack.max_ranges == 0
-                || ack.max_ranges > MAX_ACK_RANGES
-            {
-                return fail(format!(
-                    "NIC {}: ack_every 1..={MAX_ACK_EVERY}, max_ack_delay_ns > 0, max_ranges 1..={MAX_ACK_RANGES}",
-                    nic.name
-                ));
-            }
-            if ack_datagram_len(ack.max_ranges) > nic.frame_bytes - nic.headroom {
-                return fail(format!(
-                    "NIC {}: an ACK datagram with {} ranges must fit a frame after the headroom",
-                    nic.name, ack.max_ranges
-                ));
+            match crate::port::sim_validate_warp_ack_path(
+                ack.ack_every,
+                ack.max_ack_delay_ns,
+                ack.max_ranges,
+                nic.frame_bytes,
+                nic.headroom,
+            ) {
+                ACK_PATH_OK => {}
+                ACK_PATH_BOUNDS => {
+                    return fail(format!(
+                        "NIC {}: ack_every 1..={MAX_ACK_EVERY}, max_ack_delay_ns > 0, max_ranges 1..={MAX_ACK_RANGES}",
+                        nic.name
+                    ));
+                }
+                ACK_PATH_TOO_LARGE => {
+                    return fail(format!(
+                        "NIC {}: an ACK datagram with {} ranges must fit a frame after the headroom",
+                        nic.name, ack.max_ranges
+                    ));
+                }
+                other => panic!("unexpected ack_path validation code {other}"),
             }
         }
     }
@@ -657,44 +679,45 @@ pub(crate) fn validate(
         let nic = nics
             .get(flow.nic.as_str())
             .ok_or_else(|| format!("flow {} names unknown NIC {}", flow.name, flow.nic))?;
-        if flow.malformed_ppm > super::link::PPM || flow.unknown_cid_ppm > super::link::PPM {
-            return fail(format!("flow {}: probabilities are ppm <= 10^6", flow.name));
-        }
-        let len = flow
-            .payload_bytes
-            .checked_add(umem::SHORT_HEADER_BYTES)
-            .filter(|len| *len <= nic.frame_bytes - nic.headroom);
-        if len.is_none() || flow.bursts == 0 || flow.burst_packets == 0 {
-            return fail(format!(
-                "flow {}: needs bursts and packets, and datagrams must fit a frame after the headroom",
-                flow.name
-            ));
-        }
-        let count = flow
-            .bursts
-            .checked_mul(u64::from(flow.burst_packets))
-            .ok_or("flow packet count overflows")?;
-        packets = packets
-            .checked_add(count)
-            .ok_or("flow packet count overflows")?;
-        let last = (flow.bursts - 1)
-            .checked_mul(flow.burst_interval_ns)
-            .and_then(|t| t.checked_add(flow.start_ns));
-        if last.is_none_or(|t| t > max_virtual_ns) {
-            return fail(format!(
-                "flow {}: its last burst exceeds max_virtual_ns",
-                flow.name
-            ));
-        }
-        if flow
-            .first_pn
-            .checked_add(count)
-            .is_none_or(|end| end > umem::MAX_PACKET_NUMBER)
-        {
-            return fail(format!(
-                "flow {}: packet numbers must stay below 2^62",
-                flow.name
-            ));
+        let (flow_code, next_packets) = crate::port::sim_validate_warp_flow(
+            flow.malformed_ppm,
+            flow.unknown_cid_ppm,
+            flow.payload_bytes,
+            nic.frame_bytes,
+            nic.headroom,
+            flow.bursts,
+            flow.burst_packets,
+            flow.burst_interval_ns,
+            flow.start_ns,
+            flow.first_pn,
+            max_virtual_ns,
+            packets,
+        );
+        match flow_code {
+            FLOW_OK => packets = next_packets,
+            FLOW_ERR_PPM => {
+                return fail(format!("flow {}: probabilities are ppm <= 10^6", flow.name));
+            }
+            FLOW_ERR_FRAME_OR_BURSTS => {
+                return fail(format!(
+                    "flow {}: needs bursts and packets, and datagrams must fit a frame after the headroom",
+                    flow.name
+                ));
+            }
+            FLOW_ERR_COUNT_OVERFLOW => return fail("flow packet count overflows"),
+            FLOW_ERR_LAST_BURST => {
+                return fail(format!(
+                    "flow {}: its last burst exceeds max_virtual_ns",
+                    flow.name
+                ));
+            }
+            FLOW_ERR_PN_RANGE => {
+                return fail(format!(
+                    "flow {}: packet numbers must stay below 2^62",
+                    flow.name
+                ));
+            }
+            other => panic!("unexpected flow validation code {other}"),
         }
     }
     if packets > MAX_FLOW_PACKETS {
@@ -730,18 +753,6 @@ fn params(nic: &NicSpec, max_leases: u64) -> UmemParams {
 /// Bytes of an ACK datagram carrying `ranges` ranges.
 pub fn ack_datagram_len(ranges: u32) -> u32 {
     crate::port::ack_datagram_len(ranges)
-}
-
-/// Add `pn` to inclusive ranges kept largest first, merging neighbours, and
-/// keep at most `max` ranges (the oldest are forgotten).
-fn record_pn(ranges: &mut Vec<(u64, u64)>, pn: u64, max: usize) {
-    let words: Vec<u64> = ranges.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
-    *ranges = crate::port::record_pn(&words, pn, max as u64)
-        .as_chunks::<{ super::PAIR_WORDS }>()
-        .0
-        .iter()
-        .map(|&[lo, hi]| (lo, hi))
-        .collect();
 }
 
 impl WarpState {
@@ -981,11 +992,6 @@ impl WarpState {
             .expect("ACKs imply an ACK path")
             .link
             .clone();
-        let peer = &mut self.peers[flow];
-        peer.unacked = 0;
-        peer.armed = None;
-        let ranges = peer.ranges.clone();
-        let delay = now_ns.saturating_sub(peer.first_unacked_ns);
         let state = &mut self.flows[flow];
         let pkt_num = state.next_pn;
         if pkt_num > umem::MAX_PACKET_NUMBER {
@@ -996,8 +1002,15 @@ impl WarpState {
         }
         state.next_pn += 1;
         let src = state.src;
-        let mut head = umem::short_header(SHORT_HEADER_FIRST_BYTE, f.cid, pkt_num);
-        head.extend(umem::ack_frame_bytes(&ranges, delay));
+        let peer = &mut self.peers[flow];
+        let (range_words, head) =
+            crate::port::warp_peer_begin_ack(&mut peer.0, f.cid, pkt_num, now_ns);
+        let ranges = range_words
+            .as_chunks::<{ super::PAIR_WORDS }>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| (lo, hi))
+            .collect();
         let len = head.len() as u32;
         let packet = self.next_packet;
         self.next_packet += 1;
@@ -1037,30 +1050,20 @@ impl WarpState {
                     let state = &mut self.flows[*flow];
                     let pkt_num = state.next_pn;
                     state.next_pn += 1;
-                    let malformed = state.rng.chance(f.malformed_ppm);
-                    let which = state.rng.next_u64();
-                    let unknown = state.rng.chance(f.unknown_cid_ppm);
-                    let (kind, first, dcid) = if malformed {
-                        if which.is_multiple_of(2) {
-                            (PacketKind::Truncated, SHORT_HEADER_FIRST_BYTE, f.cid)
-                        } else {
-                            (PacketKind::LongHeader, LONG_HEADER_FIRST_BYTE, f.cid)
-                        }
-                    } else if unknown {
-                        let mut other = which;
-                        if other == f.cid {
-                            other ^= 1;
-                        }
-                        (PacketKind::UnknownCid, SHORT_HEADER_FIRST_BYTE, other)
-                    } else {
-                        (PacketKind::Valid, SHORT_HEADER_FIRST_BYTE, f.cid)
-                    };
-                    let mut head = umem::short_header(first, dcid, pkt_num);
-                    let len = if kind == PacketKind::Truncated {
-                        head.truncate(TRUNCATED_DATAGRAM_BYTES as usize);
-                        TRUNCATED_DATAGRAM_BYTES
-                    } else {
-                        f.payload_bytes + umem::SHORT_HEADER_BYTES
+                    let (kind_code, len, head) = crate::port::sim_warp_burst_packet(
+                        state.rng.state_mut(),
+                        f.cid,
+                        pkt_num,
+                        f.malformed_ppm,
+                        f.unknown_cid_ppm,
+                        f.payload_bytes,
+                    );
+                    let kind = match kind_code {
+                        PACKET_KIND_VALID => PacketKind::Valid,
+                        PACKET_KIND_UNKNOWN_CID => PacketKind::UnknownCid,
+                        PACKET_KIND_TRUNCATED => PacketKind::Truncated,
+                        PACKET_KIND_LONG_HEADER => PacketKind::LongHeader,
+                        other => panic!("unexpected packet kind code {other}"),
                     };
                     let packet = self.next_packet;
                     self.next_packet += 1;
@@ -1238,36 +1241,45 @@ impl WarpState {
                     .clone()
                     .expect("peer timers imply an ACK path");
                 let peer = &mut self.peers[*flow];
-                record_pn(&mut peer.ranges, *pkt_num, ack.max_ranges as usize);
-                if peer.unacked == 0 {
-                    peer.first_unacked_ns = now_ns;
-                }
-                peer.unacked += 1;
+                let (action, generation, at) = crate::port::warp_peer_on_recv(
+                    &mut peer.0,
+                    *pkt_num,
+                    now_ns,
+                    u64::from(ack.max_ranges),
+                    ack.ack_every,
+                    ack.max_ack_delay_ns,
+                );
                 events.push(WarpEvent::PeerReceived {
                     flow: f.name.clone(),
                     pkt_num: *pkt_num,
                     at_ns: now_ns,
                 });
-                if peer.unacked >= ack.ack_every {
-                    self.send_ack(spec, *flow, now_ns, &mut events, &mut effects)?;
-                } else if peer.armed.is_none() {
-                    peer.generation += 1;
-                    peer.armed = Some(peer.generation);
-                    let at = now_ns.checked_add(ack.max_ack_delay_ns).ok_or_else(|| {
-                        WarpError::Budget(format!("{}: ACK delay overflows", f.name))
-                    })?;
-                    effects.push(WarpEffect::Spawn(
-                        WarpTimer::AckDelay {
-                            flow: *flow,
-                            generation: peer.generation,
-                        },
-                        at,
-                    ));
+                match action {
+                    PEER_ACTION_SEND_ACK => {
+                        self.send_ack(spec, *flow, now_ns, &mut events, &mut effects)?;
+                    }
+                    PEER_ACTION_ARM_DELAY => {
+                        effects.push(WarpEffect::Spawn(
+                            WarpTimer::AckDelay {
+                                flow: *flow,
+                                generation,
+                            },
+                            at,
+                        ));
+                    }
+                    PEER_ACTION_DELAY_OVERFLOW => {
+                        return Err(WarpError::Budget(format!(
+                            "{}: ACK delay overflows",
+                            f.name
+                        )));
+                    }
+                    PEER_ACTION_NONE => {}
+                    other => panic!("unexpected peer recv action {other}"),
                 }
             }
             WarpTimer::AckDelay { flow, generation } => {
                 let peer = &self.peers[*flow];
-                if peer.armed == Some(*generation) && peer.unacked > 0 {
+                if crate::port::warp_peer_delay_due(&peer.0, *generation) {
                     self.send_ack(spec, *flow, now_ns, &mut events, &mut effects)?;
                 }
             }
@@ -1564,5 +1576,597 @@ impl WarpState {
             response,
             park,
         })
+    }
+}
+
+#[cfg(test)]
+mod port_differential {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const DIFF_CASES: usize = 5_000;
+    const SHORT_HEADER_FIRST_BYTE: u8 = 0x43;
+    const LONG_HEADER_FIRST_BYTE: u8 = 0xc3;
+    const TRUNCATED_DATAGRAM_BYTES: u32 = 7;
+
+    #[derive(Default, Clone)]
+    struct RustPeerState {
+        ranges: Vec<(u64, u64)>,
+        unacked: u32,
+        first_unacked_ns: u64,
+        armed: Option<u64>,
+        generation: u64,
+    }
+
+    fn rust_peer_on_recv(
+        peer: &mut RustPeerState,
+        pkt_num: u64,
+        now_ns: u64,
+        max_ranges: u64,
+        ack_every: u32,
+        max_ack_delay_ns: u64,
+    ) -> (u8, u64, u64) {
+        let words: Vec<u64> = peer.ranges.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
+        peer.ranges = crate::port::record_pn(&words, pkt_num, max_ranges)
+            .as_chunks::<{ super::super::PAIR_WORDS }>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| (lo, hi))
+            .collect();
+        if peer.unacked == 0 {
+            peer.first_unacked_ns = now_ns;
+        }
+        peer.unacked += 1;
+        if peer.unacked >= ack_every {
+            (PEER_ACTION_SEND_ACK, 0, 0)
+        } else if peer.armed.is_none() {
+            peer.generation += 1;
+            peer.armed = Some(peer.generation);
+            match now_ns.checked_add(max_ack_delay_ns) {
+                Some(at) => (PEER_ACTION_ARM_DELAY, peer.generation, at),
+                None => (PEER_ACTION_DELAY_OVERFLOW, 0, 0),
+            }
+        } else {
+            (PEER_ACTION_NONE, 0, 0)
+        }
+    }
+
+    fn rust_peer_begin_ack(
+        peer: &mut RustPeerState,
+        cid: u64,
+        pkt_num: u64,
+        now_ns: u64,
+    ) -> (Vec<u64>, Vec<u8>) {
+        peer.unacked = 0;
+        peer.armed = None;
+        let ranges = peer.ranges.clone();
+        let delay = now_ns.saturating_sub(peer.first_unacked_ns);
+        let mut head = umem::short_header(SHORT_HEADER_FIRST_BYTE, cid, pkt_num);
+        head.extend(umem::ack_frame_bytes(&ranges, delay));
+        let words = ranges.into_iter().flat_map(|(lo, hi)| [lo, hi]).collect();
+        (words, head)
+    }
+
+    #[test]
+    fn peer_state_matches_rust_reference() {
+        let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
+        let mut rust_peer = RustPeerState::default();
+        let mut port_peer = crate::port::warp_peer_new();
+        let mut now_ns = 1_000_u64;
+        for i in 0..DIFF_CASES {
+            now_ns = now_ns.saturating_add((rng.next_u64() % 500) + 1);
+            let pn = rng.next_u64() % 64;
+            let ack_every = ((i % 5) + 1) as u32;
+            let max_ranges = 8_u64;
+            let max_ack_delay_ns = 2_000_u64;
+
+            let r_act = rust_peer_on_recv(
+                &mut rust_peer,
+                pn,
+                now_ns,
+                max_ranges,
+                ack_every,
+                max_ack_delay_ns,
+            );
+            let p_act = crate::port::warp_peer_on_recv(
+                &mut port_peer,
+                pn,
+                now_ns,
+                max_ranges,
+                ack_every,
+                max_ack_delay_ns,
+            );
+            assert_eq!(p_act, r_act, "step {i} action");
+
+            let check_gen = (i as u64 % 5) + 1;
+            assert_eq!(
+                crate::port::warp_peer_delay_due(&port_peer, check_gen),
+                rust_peer.armed == Some(check_gen) && rust_peer.unacked > 0,
+                "step {i} delay_due"
+            );
+
+            if p_act.0 == PEER_ACTION_SEND_ACK || i % 7 == 0 {
+                let r_ack = rust_peer_begin_ack(&mut rust_peer, 0x1234_5678, i as u64, now_ns + 50);
+                let p_ack = crate::port::warp_peer_begin_ack(
+                    &mut port_peer,
+                    0x1234_5678,
+                    i as u64,
+                    now_ns + 50,
+                );
+                assert_eq!(p_ack, r_ack, "step {i} begin_ack");
+            }
+        }
+        // Check overflow case explicitly.
+        let mut r_ov = RustPeerState::default();
+        let mut p_ov = crate::port::warp_peer_new();
+        assert_eq!(
+            crate::port::warp_peer_on_recv(&mut p_ov, 1, u64::MAX - 5, 4, 4, 10),
+            rust_peer_on_recv(&mut r_ov, 1, u64::MAX - 5, 4, 4, 10)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_warp_peer_state() {
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 1_000;
+        let (med, lo, hi) = measure_abba(
+            ROUNDS,
+            || {
+                let mut peer = crate::port::warp_peer_new();
+                for i in 0..ITERS {
+                    let act = crate::port::warp_peer_on_recv(
+                        &mut peer,
+                        (i as u64) * 2,
+                        (i as u64) * 100,
+                        8,
+                        4,
+                        2_000,
+                    );
+                    if act.0 == PEER_ACTION_SEND_ACK {
+                        black_box(crate::port::warp_peer_begin_ack(
+                            &mut peer,
+                            0x1234,
+                            i as u64,
+                            (i as u64) * 100 + 10,
+                        ));
+                    }
+                }
+            },
+            || {
+                let mut peer = RustPeerState::default();
+                for i in 0..ITERS {
+                    let act =
+                        rust_peer_on_recv(&mut peer, (i as u64) * 2, (i as u64) * 100, 8, 4, 2_000);
+                    if act.0 == PEER_ACTION_SEND_ACK {
+                        black_box(rust_peer_begin_ack(
+                            &mut peer,
+                            0x1234,
+                            i as u64,
+                            (i as u64) * 100 + 10,
+                        ));
+                    }
+                }
+            },
+        );
+        eprintln!("warp_peer_state port/rust median {med:.3}x [{lo:.3}, {hi:.3}]");
+    }
+
+    fn rust_validate_warp_ack_path(
+        ack_every: u32,
+        max_ack_delay_ns: u64,
+        max_ranges: u32,
+        frame_bytes: u32,
+        headroom: u32,
+    ) -> u8 {
+        if ack_every == 0
+            || ack_every > MAX_ACK_EVERY
+            || max_ack_delay_ns == 0
+            || max_ranges == 0
+            || max_ranges > MAX_ACK_RANGES
+        {
+            ACK_PATH_BOUNDS
+        } else if ack_datagram_len(max_ranges) > frame_bytes - headroom {
+            ACK_PATH_TOO_LARGE
+        } else {
+            ACK_PATH_OK
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rust_validate_warp_flow(
+        malformed_ppm: u32,
+        unknown_cid_ppm: u32,
+        payload_bytes: u32,
+        frame_bytes: u32,
+        headroom: u32,
+        bursts: u64,
+        burst_packets: u32,
+        burst_interval_ns: u64,
+        start_ns: u64,
+        first_pn: u64,
+        max_virtual_ns: u64,
+        acc_packets: u64,
+    ) -> (u8, u64) {
+        if malformed_ppm > super::super::link::PPM || unknown_cid_ppm > super::super::link::PPM {
+            return (FLOW_ERR_PPM, acc_packets);
+        }
+        let len = payload_bytes
+            .checked_add(umem::SHORT_HEADER_BYTES)
+            .filter(|len| *len <= frame_bytes - headroom);
+        if len.is_none() || bursts == 0 || burst_packets == 0 {
+            return (FLOW_ERR_FRAME_OR_BURSTS, acc_packets);
+        }
+        let Some(count) = bursts.checked_mul(u64::from(burst_packets)) else {
+            return (FLOW_ERR_COUNT_OVERFLOW, acc_packets);
+        };
+        let Some(next_acc) = acc_packets.checked_add(count) else {
+            return (FLOW_ERR_COUNT_OVERFLOW, acc_packets);
+        };
+        let last = (bursts - 1)
+            .checked_mul(burst_interval_ns)
+            .and_then(|t| t.checked_add(start_ns));
+        if last.is_none_or(|t| t > max_virtual_ns) {
+            return (FLOW_ERR_LAST_BURST, acc_packets);
+        }
+        if first_pn
+            .checked_add(count)
+            .is_none_or(|end| end > umem::MAX_PACKET_NUMBER)
+        {
+            return (FLOW_ERR_PN_RANGE, acc_packets);
+        }
+        (FLOW_OK, next_acc)
+    }
+
+    #[test]
+    fn validate_ack_path_and_flow_match_rust_reference() {
+        let mut rng = SplitMix64::new(0x1357_9bdf_2468_ace0);
+        for i in 0..DIFF_CASES {
+            let ack_every = if i % 7 == 0 {
+                0
+            } else if i % 11 == 0 {
+                MAX_ACK_EVERY + 1
+            } else {
+                ((rng.next_u64() % u64::from(MAX_ACK_EVERY)) + 1) as u32
+            };
+            let max_ack_delay_ns = if i % 13 == 0 {
+                0
+            } else {
+                (rng.next_u64() % 10_000) + 1
+            };
+            let max_ranges = if i % 5 == 0 {
+                0
+            } else if i % 17 == 0 {
+                MAX_ACK_RANGES + 1
+            } else {
+                ((rng.next_u64() % u64::from(MAX_ACK_RANGES)) + 1) as u32
+            };
+            let frame_bytes = 256 + ((rng.next_u64() % 1024) as u32);
+            let headroom = (rng.next_u64() % 128) as u32;
+            assert_eq!(
+                crate::port::sim_validate_warp_ack_path(
+                    ack_every,
+                    max_ack_delay_ns,
+                    max_ranges,
+                    frame_bytes,
+                    headroom,
+                ),
+                rust_validate_warp_ack_path(
+                    ack_every,
+                    max_ack_delay_ns,
+                    max_ranges,
+                    frame_bytes,
+                    headroom,
+                ),
+                "ack_path case {i}"
+            );
+
+            let malformed_ppm = if i % 19 == 0 {
+                super::super::link::PPM + 1
+            } else {
+                (rng.next_u64() % u64::from(super::super::link::PPM + 1)) as u32
+            };
+            let unknown_cid_ppm = if i % 23 == 0 {
+                super::super::link::PPM + 1
+            } else {
+                (rng.next_u64() % u64::from(super::super::link::PPM + 1)) as u32
+            };
+            let payload_bytes = if i % 29 == 0 {
+                u32::MAX - 2
+            } else {
+                (rng.next_u64() % 1500) as u32
+            };
+            let bursts = if i % 31 == 0 {
+                0
+            } else if i % 37 == 0 {
+                u64::MAX / 2
+            } else {
+                (rng.next_u64() % 100) + 1
+            };
+            let burst_packets = if i % 41 == 0 {
+                0
+            } else {
+                ((rng.next_u64() % 32) + 1) as u32
+            };
+            let burst_interval_ns = if i % 43 == 0 {
+                u64::MAX / 2
+            } else {
+                rng.next_u64() % 10_000
+            };
+            let start_ns = rng.next_u64() % 1_000_000;
+            let first_pn = if i % 47 == 0 {
+                umem::MAX_PACKET_NUMBER - 5
+            } else {
+                rng.next_u64() % 10_000
+            };
+            let max_virtual_ns = 2_000_000;
+            let acc_packets = if i % 53 == 0 { u64::MAX - 5 } else { i as u64 };
+            assert_eq!(
+                crate::port::sim_validate_warp_flow(
+                    malformed_ppm,
+                    unknown_cid_ppm,
+                    payload_bytes,
+                    frame_bytes,
+                    headroom,
+                    bursts,
+                    burst_packets,
+                    burst_interval_ns,
+                    start_ns,
+                    first_pn,
+                    max_virtual_ns,
+                    acc_packets,
+                ),
+                rust_validate_warp_flow(
+                    malformed_ppm,
+                    unknown_cid_ppm,
+                    payload_bytes,
+                    frame_bytes,
+                    headroom,
+                    bursts,
+                    burst_packets,
+                    burst_interval_ns,
+                    start_ns,
+                    first_pn,
+                    max_virtual_ns,
+                    acc_packets,
+                ),
+                "flow case {i}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_validate_warp_ack_path_and_flow() {
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 2_000;
+        let (ack_med, ack_lo, ack_hi) = measure_abba(
+            ROUNDS,
+            || {
+                for i in 0..ITERS {
+                    black_box(crate::port::sim_validate_warp_ack_path(
+                        4,
+                        1_000,
+                        8,
+                        2048,
+                        64 + (i as u32 & 15),
+                    ));
+                }
+            },
+            || {
+                for i in 0..ITERS {
+                    black_box(rust_validate_warp_ack_path(
+                        4,
+                        1_000,
+                        8,
+                        2048,
+                        64 + (i as u32 & 15),
+                    ));
+                }
+            },
+        );
+        eprintln!(
+            "warp_ack_path_validate port/rust median {ack_med:.3}x [{ack_lo:.3}, {ack_hi:.3}]"
+        );
+
+        let (flow_med, flow_lo, flow_hi) = measure_abba(
+            ROUNDS,
+            || {
+                for i in 0..ITERS {
+                    black_box(crate::port::sim_validate_warp_flow(
+                        10_000, 20_000, 1200, 2048, 64, 10, 8, 1000, 100, i as u64, 100_000, 0,
+                    ));
+                }
+            },
+            || {
+                for i in 0..ITERS {
+                    black_box(rust_validate_warp_flow(
+                        10_000, 20_000, 1200, 2048, 64, 10, 8, 1000, 100, i as u64, 100_000, 0,
+                    ));
+                }
+            },
+        );
+        eprintln!(
+            "warp_flow_validate port/rust median {flow_med:.3}x [{flow_lo:.3}, {flow_hi:.3}]"
+        );
+    }
+
+    fn rust_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn rust_burst_packet(
+        rng: &mut SplitMix64,
+        cid: u64,
+        pkt_num: u64,
+        malformed_ppm: u32,
+        unknown_cid_ppm: u32,
+        payload_bytes: u32,
+    ) -> (PacketKind, u32, Vec<u8>) {
+        let malformed = rng.chance(malformed_ppm);
+        let which = rng.next_u64();
+        let unknown = rng.chance(unknown_cid_ppm);
+        let (kind, first, dcid) = if malformed {
+            if which.is_multiple_of(2) {
+                (PacketKind::Truncated, SHORT_HEADER_FIRST_BYTE, cid)
+            } else {
+                (PacketKind::LongHeader, LONG_HEADER_FIRST_BYTE, cid)
+            }
+        } else if unknown {
+            let mut other = which;
+            if other == cid {
+                other ^= 1;
+            }
+            (PacketKind::UnknownCid, SHORT_HEADER_FIRST_BYTE, other)
+        } else {
+            (PacketKind::Valid, SHORT_HEADER_FIRST_BYTE, cid)
+        };
+        let mut head = umem::short_header(first, dcid, pkt_num);
+        let len = if kind == PacketKind::Truncated {
+            head.truncate(TRUNCATED_DATAGRAM_BYTES as usize);
+            TRUNCATED_DATAGRAM_BYTES
+        } else {
+            payload_bytes + umem::SHORT_HEADER_BYTES
+        };
+        (kind, len, head)
+    }
+
+    #[test]
+    fn burst_packet_and_hex_match_rust_reference() {
+        let mut driver = SplitMix64::new(0x5eed_cafe_1234_5678);
+        let ppm_choices = [0_u32, 100_000, 500_000, 1_000_000];
+        for i in 0..DIFF_CASES {
+            let seed = driver.next_u64();
+            let cid = driver.next_u64();
+            let pkt_num = driver.next_u64() & umem::MAX_PACKET_NUMBER;
+            let malformed_ppm = ppm_choices[i % ppm_choices.len()];
+            let unknown_cid_ppm = ppm_choices[(i / ppm_choices.len()) % ppm_choices.len()];
+            let payload_bytes = ((driver.next_u64() % 1200) + 16) as u32;
+
+            let mut rust_rng = SplitMix64::new(seed);
+            let (r_kind, r_len, r_head) = rust_burst_packet(
+                &mut rust_rng,
+                cid,
+                pkt_num,
+                malformed_ppm,
+                unknown_cid_ppm,
+                payload_bytes,
+            );
+
+            let mut port_state = seed;
+            let (p_kind_code, p_len, p_head) = crate::port::sim_warp_burst_packet(
+                &mut port_state,
+                cid,
+                pkt_num,
+                malformed_ppm,
+                unknown_cid_ppm,
+                payload_bytes,
+            );
+            let p_kind = match p_kind_code {
+                PACKET_KIND_VALID => PacketKind::Valid,
+                PACKET_KIND_UNKNOWN_CID => PacketKind::UnknownCid,
+                PACKET_KIND_TRUNCATED => PacketKind::Truncated,
+                PACKET_KIND_LONG_HEADER => PacketKind::LongHeader,
+                other => panic!("unexpected packet kind code {other}"),
+            };
+
+            assert_eq!(p_kind, r_kind, "case {i} kind");
+            assert_eq!(p_len, r_len, "case {i} len");
+            assert_eq!(p_head, r_head, "case {i} head");
+            assert_eq!(port_state, *rust_rng.state_mut(), "case {i} rng state");
+            assert_eq!(umem::hex(&p_head), rust_hex(&r_head), "case {i} hex");
+        }
+        assert_eq!(umem::hex(&[]), rust_hex(&[]));
+        assert_eq!(umem::hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+    }
+
+    fn measure_abba(
+        rounds: usize,
+        mut port_fn: impl FnMut(),
+        mut rust_fn: impl FnMut(),
+    ) -> (f64, f64, f64) {
+        let mut ratios = Vec::with_capacity(rounds * 2);
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            port_fn();
+            let a1 = t0.elapsed().as_nanos().max(1) as f64;
+            let t1 = Instant::now();
+            rust_fn();
+            let b1 = t1.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a1 / b1);
+
+            let t2 = Instant::now();
+            rust_fn();
+            let b2 = t2.elapsed().as_nanos().max(1) as f64;
+            let t3 = Instant::now();
+            port_fn();
+            let a2 = t3.elapsed().as_nanos().max(1) as f64;
+            ratios.push(a2 / b2);
+        }
+        ratios.sort_by(f64::total_cmp);
+        let n = ratios.len();
+        let med = ratios[n / 2];
+        let lo = ratios[(n * 25) / 1000];
+        let hi = ratios[(n * 975) / 1000];
+        (med, lo, hi)
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_burst_packet_and_hex() {
+        const ROUNDS: usize = 40;
+        const ITERS: usize = 2000;
+        let sample = [
+            0x43u8, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 1, 2, 3, 4,
+        ];
+
+        let (hex_med, hex_lo, hex_hi) = measure_abba(
+            ROUNDS,
+            || {
+                for _ in 0..ITERS {
+                    black_box(umem::hex(black_box(&sample)));
+                }
+            },
+            || {
+                for _ in 0..ITERS {
+                    black_box(rust_hex(black_box(&sample)));
+                }
+            },
+        );
+        eprintln!("umem_hex port/rust median {hex_med:.3}x [{hex_lo:.3}, {hex_hi:.3}]");
+
+        let (burst_med, burst_lo, burst_hi) = measure_abba(
+            ROUNDS,
+            || {
+                let mut state = 0x1234_5678_9abc_def0_u64;
+                for i in 0..ITERS {
+                    black_box(crate::port::sim_warp_burst_packet(
+                        &mut state,
+                        0xfeed_face_cafe_babe,
+                        i as u64,
+                        100_000,
+                        100_000,
+                        1200,
+                    ));
+                }
+            },
+            || {
+                let mut rng = SplitMix64::new(0x1234_5678_9abc_def0_u64);
+                for i in 0..ITERS {
+                    black_box(rust_burst_packet(
+                        &mut rng,
+                        0xfeed_face_cafe_babe,
+                        i as u64,
+                        100_000,
+                        100_000,
+                        1200,
+                    ));
+                }
+            },
+        );
+        eprintln!(
+            "warp_burst_packet port/rust median {burst_med:.3}x [{burst_lo:.3}, {burst_hi:.3}]"
+        );
     }
 }

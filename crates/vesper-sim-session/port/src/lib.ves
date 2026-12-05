@@ -1647,3 +1647,283 @@ pub fn sim_validate_warp_link_params(
 pub fn sim_warp_admit_allows(in_flight: u64, egress_in_flight: u64, max_in_flight: u64) -> bool {
     warp_admit_allows(in_flight, egress_in_flight, max_in_flight)
 }
+
+// ---------------------------------------------------------------------------
+// Part 7: UMEM lowercase hex encoding and Warp burst packet synthesis.
+
+const SHORT_HEADER_FIRST_BYTE: u8 = 0x43;
+const LONG_HEADER_FIRST_BYTE: u8 = 0xc3;
+const TRUNCATED_DATAGRAM_BYTES: u64 = 7;
+
+const PACKET_KIND_VALID: u8 = 0;
+const PACKET_KIND_UNKNOWN_CID: u8 = 1;
+const PACKET_KIND_TRUNCATED: u8 = 2;
+const PACKET_KIND_LONG_HEADER: u8 = 3;
+
+const HEX_RADIX_MASK: u8 = 0x0f;
+const HEX_NIBBLE_SHIFT: u8 = 4;
+const HEX_DECIMAL_LIMIT: u8 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_LOWER_A_MINUS_10: u8 = 87;
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < HEX_DECIMAL_LIMIT {
+        wrapping_add(ASCII_ZERO, n)
+    } else {
+        wrapping_add(ASCII_LOWER_A_MINUS_10, n)
+    }
+}
+
+pub fn sim_umem_hex(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let n = bytes.len();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](wrapping_mul(n, 2));
+    for i in 0..n {
+        let b = match bytes.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        r#out.push(hex_nibble((b >> HEX_NIBBLE_SHIFT) & HEX_RADIX_MASK));
+        r#out.push(hex_nibble(b & HEX_RADIX_MASK));
+    }
+    r#out
+}
+
+pub fn sim_warp_burst_packet(
+    inout rng: u64,
+    cid: u64,
+    pkt_num: u64,
+    malformed_ppm: u32,
+    unknown_cid_ppm: u32,
+    payload_bytes: u32
+) -> (u8, u32, ChunkSeq[u8]) {
+    let malformed = splitmix_chance(inout rng, malformed_ppm);
+    let which = splitmix_next(inout rng);
+    let unknown = splitmix_chance(inout rng, unknown_cid_ppm);
+    let mut kind = PACKET_KIND_VALID;
+    let mut first = SHORT_HEADER_FIRST_BYTE;
+    let mut dcid = cid;
+    if malformed {
+        if which % 2 == 0 {
+            kind = PACKET_KIND_TRUNCATED;
+        } else {
+            kind = PACKET_KIND_LONG_HEADER;
+            first = LONG_HEADER_FIRST_BYTE;
+        }
+    } else if unknown {
+        kind = PACKET_KIND_UNKNOWN_CID;
+        dcid = if which == cid { which ^ 1 } else { which };
+    }
+    let mut head = short_header(first, dcid, pkt_num);
+    let len = if kind == PACKET_KIND_TRUNCATED {
+        head.resize(TRUNCATED_DATAGRAM_BYTES, 0);
+        wrapping_u32(TRUNCATED_DATAGRAM_BYTES)
+    } else {
+        wrapping_add(payload_bytes, wrapping_u32(SHORT_HEADER_BYTES))
+    };
+    (kind, len, head)
+}
+
+// ---------------------------------------------------------------------------
+// Part 8: Warp peer ACK range and delay-timer state machine.
+
+const PEER_ACTION_NONE: u8 = 0;
+const PEER_ACTION_SEND_ACK: u8 = 1;
+const PEER_ACTION_ARM_DELAY: u8 = 2;
+const PEER_ACTION_DELAY_OVERFLOW: u8 = 3;
+
+struct WarpPeerState {
+    ranges: ChunkSeq[u64],
+    unacked: u32,
+    first_unacked_ns: u64,
+    has_armed: bool,
+    armed: u64,
+    generation: u64
+}
+
+pub fn warp_peer_new() -> WarpPeerState {
+    WarpPeerState {
+        ranges: ChunkSeq::new[u64](),
+        unacked: 0,
+        first_unacked_ns: 0,
+        has_armed: false,
+        armed: 0,
+        generation: 0
+    }
+}
+
+pub fn warp_peer_clone(in p: WarpPeerState) -> WarpPeerState {
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](p.ranges.len());
+    ranges.extend(in p.ranges.as_slice());
+    WarpPeerState {
+        ranges: ranges,
+        unacked: p.unacked,
+        first_unacked_ns: p.first_unacked_ns,
+        has_armed: p.has_armed,
+        armed: p.armed,
+        generation: p.generation
+    }
+}
+
+pub fn warp_peer_on_recv(
+    inout p: WarpPeerState,
+    pkt_num: u64,
+    now_ns: u64,
+    max_ranges: u64,
+    ack_every: u32,
+    max_ack_delay_ns: u64
+) -> (u8, u64, u64) {
+    p.ranges = record_pn(in p.ranges.as_slice(), pkt_num, max_ranges);
+    if p.unacked == 0 {
+        p.first_unacked_ns = now_ns;
+    }
+    p.unacked = wrapping_add(p.unacked, 1);
+    if p.unacked >= ack_every {
+        (PEER_ACTION_SEND_ACK, 0, 0)
+    } else if !p.has_armed {
+        p.generation = wrapping_add(p.generation, 1);
+        p.has_armed = true;
+        p.armed = p.generation;
+        match add(now_ns, max_ack_delay_ns) {
+            Option::Some(at) => (PEER_ACTION_ARM_DELAY, p.generation, at),
+            Option::None => (PEER_ACTION_DELAY_OVERFLOW, 0, 0),
+        }
+    } else {
+        (PEER_ACTION_NONE, 0, 0)
+    }
+}
+
+pub fn warp_peer_delay_due(in p: WarpPeerState, generation: u64) -> bool {
+    p.has_armed && p.armed == generation && p.unacked > 0
+}
+
+pub fn warp_peer_begin_ack(
+    inout p: WarpPeerState,
+    cid: u64,
+    pkt_num: u64,
+    now_ns: u64
+) -> (ChunkSeq[u64], ChunkSeq[u8]) {
+    p.unacked = 0;
+    p.has_armed = false;
+    p.armed = 0;
+    let delay = if now_ns >= p.first_unacked_ns {
+        wrapping_sub(now_ns, p.first_unacked_ns)
+    } else {
+        0
+    };
+    let mut ranges: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](p.ranges.len());
+    ranges.extend(in p.ranges.as_slice());
+    let mut head = short_header(SHORT_HEADER_FIRST_BYTE, cid, pkt_num);
+    let ack = ack_frame_bytes(in p.ranges.as_slice(), delay);
+    head.extend(in ack.as_slice());
+    (ranges, head)
+}
+
+// ---------------------------------------------------------------------------
+// Part 9: Warp NIC ack_path and FlowSpec numeric/bounds validation.
+
+const PPM_U32: u32 = 1000000;
+const MAX_ACK_EVERY: u32 = 1024;
+const MAX_ACK_RANGES: u32 = 64;
+
+const ACK_PATH_OK: u8 = 0;
+const ACK_PATH_BOUNDS: u8 = 1;
+const ACK_PATH_TOO_LARGE: u8 = 2;
+
+const FLOW_OK: u8 = 0;
+const FLOW_ERR_PPM: u8 = 1;
+const FLOW_ERR_FRAME_OR_BURSTS: u8 = 2;
+const FLOW_ERR_COUNT_OVERFLOW: u8 = 3;
+const FLOW_ERR_LAST_BURST: u8 = 4;
+const FLOW_ERR_PN_RANGE: u8 = 5;
+
+fn add_u32(a: u32, b: u32) -> Option[u32] {
+    if a > wrapping_sub(wrapping_u32(U32_MAX), b) {
+        Option::None
+    } else {
+        Option::Some(wrapping_add(a, b))
+    }
+}
+
+fn mul_u64(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        Option::Some(0)
+    } else if a > U64_MAX / b {
+        Option::None
+    } else {
+        Option::Some(wrapping_mul(a, b))
+    }
+}
+
+pub fn sim_validate_warp_ack_path(
+    ack_every: u32,
+    max_ack_delay_ns: u64,
+    max_ranges: u32,
+    frame_bytes: u32,
+    headroom: u32
+) -> u8 {
+    if ack_every == 0
+        || ack_every > MAX_ACK_EVERY
+        || max_ack_delay_ns == 0
+        || max_ranges == 0
+        || max_ranges > MAX_ACK_RANGES
+    {
+        ACK_PATH_BOUNDS
+    } else if ack_datagram_len(max_ranges) > wrapping_sub(frame_bytes, headroom) {
+        ACK_PATH_TOO_LARGE
+    } else {
+        ACK_PATH_OK
+    }
+}
+
+pub fn sim_validate_warp_flow(
+    malformed_ppm: u32,
+    unknown_cid_ppm: u32,
+    payload_bytes: u32,
+    frame_bytes: u32,
+    headroom: u32,
+    bursts: u64,
+    burst_packets: u32,
+    burst_interval_ns: u64,
+    start_ns: u64,
+    first_pn: u64,
+    max_virtual_ns: u64,
+    acc_packets: u64
+) -> (u8, u64) {
+    if malformed_ppm > PPM_U32 || unknown_cid_ppm > PPM_U32 {
+        return (FLOW_ERR_PPM, acc_packets);
+    }
+    let payload_limit = wrapping_sub(frame_bytes, headroom);
+    let fit = match add_u32(payload_bytes, wrapping_u32(SHORT_HEADER_BYTES)) {
+        Option::Some(len) => len <= payload_limit,
+        Option::None => false,
+    };
+    if !fit || bursts == 0 || burst_packets == 0 {
+        return (FLOW_ERR_FRAME_OR_BURSTS, acc_packets);
+    }
+    let count = match mul_u64(bursts, widen_u64(burst_packets)) {
+        Option::Some(c) => c,
+        Option::None => return (FLOW_ERR_COUNT_OVERFLOW, acc_packets),
+    };
+    let next_acc = match add(acc_packets, count) {
+        Option::Some(n) => n,
+        Option::None => return (FLOW_ERR_COUNT_OVERFLOW, acc_packets),
+    };
+    let last_ok = match mul_u64(wrapping_sub(bursts, 1), burst_interval_ns) {
+        Option::Some(span) => match add(span, start_ns) {
+            Option::Some(t) => t <= max_virtual_ns,
+            Option::None => false,
+        },
+        Option::None => false,
+    };
+    if !last_ok {
+        return (FLOW_ERR_LAST_BURST, acc_packets);
+    }
+    let pn_ok = match add(first_pn, count) {
+        Option::Some(end_pn) => end_pn <= MAX_PACKET_NUMBER,
+        Option::None => false,
+    };
+    if !pn_ok {
+        return (FLOW_ERR_PN_RANGE, acc_packets);
+    }
+    (FLOW_OK, next_acc)
+}

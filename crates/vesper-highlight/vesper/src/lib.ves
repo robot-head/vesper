@@ -1127,3 +1127,256 @@ pub fn tier0(in source: Str) -> ChunkSeq[u64] eff [Fail[Refused]] {
     }
     classify(in src, in p.t, in in_type, in generator_flag, false)
 }
+
+// ---------------------------------------------------------------------------
+// color.rs: RGB <-> 0xRRGGBB packing.
+
+pub fn color_channels_hex(r: u8, g: u8, b: u8) -> u32 {
+    (widen_u32(r) << 16) | (widen_u32(g) << 8) | widen_u32(b)
+}
+
+// ---------------------------------------------------------------------------
+// wire.rs `ChromaTokenSpanWire`: 16-byte little-endian codec.
+
+const WIRE_RECORD_BYTES: u64 = 16;
+
+fn wire_g8(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn wire_write_le(inout dst: Slice[u8], off: u64, val: u32, count: u64) {
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let shift = wrapping_u32(wrapping_mul(i, 8));
+        let b = wrapping_u8(widen_u64(wrapping_shr_u32(val, shift)));
+        dst.try_set(wrapping_add(off, i), b);
+        i = wrapping_add(i, 1);
+    }
+}
+
+fn wire_read_le(in src: Slice[u8], off: u64, count: u64) -> u32 {
+    let mut acc: u32 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let b = widen_u32(wire_g8(in src, wrapping_add(off, i)));
+        let shift = wrapping_u32(wrapping_mul(i, 8));
+        acc = acc | wrapping_shl_u32(b, shift);
+        i = wrapping_add(i, 1);
+    }
+    acc
+}
+
+pub fn wire_encode(
+    byte_start: u32,
+    byte_len: u32,
+    token_class: u16,
+    semantic_flags: u16,
+    hover_sym_id: u32,
+    inout dst: Slice[u8],
+) -> bool {
+    if dst.len() != WIRE_RECORD_BYTES {
+        return false;
+    }
+    wire_write_le(inout dst, 0, byte_start, 4);
+    wire_write_le(inout dst, 4, byte_len, 4);
+    wire_write_le(inout dst, 8, widen_u32(token_class), 2);
+    wire_write_le(inout dst, 10, widen_u32(semantic_flags), 2);
+    wire_write_le(inout dst, 12, hover_sym_id, 4);
+    true
+}
+
+pub fn wire_decode(in src: Slice[u8], inout out_u32: Slice[u32]) -> bool {
+    if src.len() != WIRE_RECORD_BYTES || out_u32.len() < 5 {
+        return false;
+    }
+    out_u32.try_set(0, wire_read_le(in src, 0, 4));
+    out_u32.try_set(1, wire_read_le(in src, 4, 4));
+    out_u32.try_set(2, wire_read_le(in src, 8, 2));
+    out_u32.try_set(3, wire_read_le(in src, 10, 2));
+    out_u32.try_set(4, wire_read_le(in src, 12, 4));
+    true
+}
+
+// ---------------------------------------------------------------------------
+// html.rs: line counting (CR, LF, CRLF).
+
+pub fn html_count_lines(in src: Slice[u8]) -> u64 {
+    let n = src.len();
+    let mut lines: u64 = 1;
+    let mut prev_cr = false;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let b = wire_g8(in src, i);
+        if b == 13 || (b == 10 && !prev_cr) {
+            lines = wrapping_add(lines, 1);
+        }
+        prev_cr = b == 13;
+        i = wrapping_add(i, 1);
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// css.rs: 6-digit lowercase hex formatter.
+
+fn hex_nibble(n: u32) -> u8 {
+    let d = n & 0xf;
+    if d < 10 {
+        wrapping_u8(widen_u64(wrapping_add(widen_u64(d), 48)))
+    } else {
+        wrapping_u8(widen_u64(wrapping_add(widen_u64(d), 87)))
+    }
+}
+
+pub fn css_hex6(hex: u32, inout dst: Slice[u8]) -> bool {
+    if dst.len() < 6 {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= 6 {
+            break;
+        }
+        let shift = wrapping_u32(wrapping_mul(wrapping_sub(5, i), 4));
+        dst.try_set(i, hex_nibble(wrapping_shr_u32(hex, shift)));
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// wire.rs: overflow-checked u32 span end (`start + len`), or `u64::MAX`.
+
+const U32_MAX_U64: u64 = 4294967295;
+const WIRE_OVERFLOW: u64 = 0xffffffffffffffff;
+
+pub fn wire_checked_add_u32(a: u32, b: u32) -> u64 {
+    let sum = wrapping_add(widen_u64(a), widen_u64(b));
+    if sum > U32_MAX_U64 {
+        return WIRE_OVERFLOW;
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// palette.rs: `ThemeSwatch::fallback_step_error`.
+
+fn abs_diff_u8(a: u32, b: u32) -> u8 {
+    let diff = if a >= b {
+        wrapping_sub(widen_u64(a), widen_u64(b))
+    } else {
+        wrapping_sub(widen_u64(b), widen_u64(a))
+    };
+    wrapping_u8(diff)
+}
+
+pub fn palette_max_channel_diff(a: u32, b: u32) -> u8 {
+    let d0 = abs_diff_u8((a >> 16) & 0xff, (b >> 16) & 0xff);
+    let d1 = abs_diff_u8((a >> 8) & 0xff, (b >> 8) & 0xff);
+    let d2 = abs_diff_u8(a & 0xff, b & 0xff);
+    let m01 = if d0 >= d1 { d0 } else { d1 };
+    if m01 >= d2 { m01 } else { d2 }
+}
+
+// ---------------------------------------------------------------------------
+// facts.rs: Tier 1 fact range validation and span binary-search helpers.
+
+const FACTS_NONE: u64 = 0xffffffffffffffff;
+
+pub fn facts_check_range(
+    start: u64,
+    end: u64,
+    src_len: u64,
+    start_boundary: bool,
+    end_boundary: bool,
+) -> bool {
+    start <= end && end <= src_len && start_boundary && end_boundary
+}
+
+fn facts_g32(in s: Slice[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+fn lower_bound_lt(in vals: Slice[u32], target: u32) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = vals.len();
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        if facts_g32(in vals, mid) < target {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn lower_bound_le(in vals: Slice[u32], target: u32) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = vals.len();
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        if facts_g32(in vals, mid) <= target {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub fn facts_exact_span(
+    in starts: Slice[u32],
+    in ends: Slice[u32],
+    r_start: u32,
+    r_end: u32,
+) -> u64 {
+    let n = starts.len();
+    if ends.len() != n {
+        return FACTS_NONE;
+    }
+    let i = lower_bound_lt(in starts, r_start);
+    if i < n && facts_g32(in starts, i) == r_start && facts_g32(in ends, i) == r_end {
+        return i;
+    }
+    FACTS_NONE
+}
+
+pub fn facts_inside_range(
+    in starts: Slice[u32],
+    in ends: Slice[u32],
+    r_start: u32,
+    r_end: u32,
+    inout out_bounds: Slice[u64],
+) -> bool {
+    if starts.len() != ends.len() || out_bounds.len() < 2 {
+        return false;
+    }
+    let a = lower_bound_lt(in starts, r_start);
+    let b = lower_bound_le(in ends, r_end);
+    let end_idx = if b > a { b } else { a };
+    out_bounds.try_set(0, a);
+    out_bounds.try_set(1, end_idx);
+    true
+}
