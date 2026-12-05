@@ -21,6 +21,7 @@ use super::{Registry, Swap, check_words, ir_words, on, pass};
 /// Programs the Vesper wasm backend compiled, and left to Rust.
 static WASM_CALLS: AtomicU64 = AtomicU64::new(0);
 static WASM_DECLINED: AtomicU64 = AtomicU64::new(0);
+static WASM_BYTES_DIFFER: AtomicU64 = AtomicU64::new(0);
 /// Components `@vesper/wit-component` wrapped, and left to wit-component.
 static WRAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static WRAP_DECLINED: AtomicU64 = AtomicU64::new(0);
@@ -252,7 +253,11 @@ fn rust_agrees(
     COMPARING_WITH_RUST.set(true);
     let rust = vesper::wasm_backend::compile(w, entry, o);
     COMPARING_WITH_RUST.set(false);
-    rust.map_or(true, |artifact| artifact.core == core)
+    let agrees = rust.map_or(true, |artifact| artifact.core == core);
+    if !agrees {
+        WASM_BYTES_DIFFER.fetch_add(1, Relaxed);
+    }
+    agrees
 }
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
@@ -279,6 +284,10 @@ pub(super) fn report() {
         "vesper-hybrid: wasm backend compiled {} programs from Vesper ({} declined)",
         WASM_CALLS.load(Relaxed),
         WASM_DECLINED.load(Relaxed),
+    );
+    eprintln!(
+        "vesper-hybrid: wasm backend left {} programs whose bytes differ from Rust's to Rust",
+        WASM_BYTES_DIFFER.load(Relaxed),
     );
     eprintln!(
         "vesper-hybrid: driver built {} wasm components in Vesper ({} fell back to Rust)",

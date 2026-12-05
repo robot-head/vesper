@@ -894,6 +894,8 @@ struct WasmRun {
 
 const WASM_STATS_PREFIX: &str = "vesper-hybrid: driver built ";
 const WASM_STATS_COMPONENTS: &str = " wasm components ";
+const WASM_STATS_NO_DIFFERENCES: &str =
+    "vesper-hybrid: wasm backend left 0 programs whose bytes differ from Rust's to Rust";
 const WASM_STATS_NO_FALLBACK: &str = "wasm components in Vesper (0 fell back to Rust)";
 
 #[test]
@@ -1672,9 +1674,13 @@ fn wasm_build_matches_the_rust_pass() {
                 || relative.ends_with("/colliding-wit-fields.ves")
             {
                 let stats = String::from_utf8_lossy(&v.output.stderr);
+                // A program whose port core differs from Rust's stays with
+                // Rust on purpose (#5944); any other fallback is a bug.
+                let differs = !stats.lines().any(|line| line == WASM_STATS_NO_DIFFERENCES);
                 assert!(
-                    stats.lines().any(|line| line.starts_with(WASM_STATS_PREFIX)
-                        && line.ends_with(WASM_STATS_NO_FALLBACK)),
+                    differs
+                        || stats.lines().any(|line| line.starts_with(WASM_STATS_PREFIX)
+                            && line.ends_with(WASM_STATS_NO_FALLBACK)),
                     "{tag}: Wasm driver used the Rust fallback: {stats}"
                 );
             }
