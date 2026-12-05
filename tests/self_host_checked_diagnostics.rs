@@ -1433,3 +1433,409 @@ fn unused_trait_declarations_match_rust_or_decline() {
     let computed = tally.matched + tally.declined.get("post-checks").copied().unwrap_or(0);
     assert!(computed >= MIN_UNUSED_TRAIT_COMPUTED, "{computed} computed");
 }
+
+/// The fixtures a tensor module must check clean, and the rejected ones: the
+/// chain lowers a tensor module like `tensor_types` does and types the result.
+const TENSOR_FIXTURES: &str = "tests/fixtures/tensor_types";
+
+/// The tensor programs the chain computes (the clean ones decline only at the
+/// post-checks): every valid fixture.
+const MIN_TENSOR_COMPUTED: usize = 7;
+
+fn ves_files(dir: &str) -> Vec<(String, String)> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(repo().join(dir))
+        .expect("fixture directory")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ves"))
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|p| {
+            let name = p.strip_prefix(repo()).unwrap_or(&p).display().to_string();
+            (name, std::fs::read_to_string(&p).expect("fixture"))
+        })
+        .collect()
+}
+
+#[test]
+fn tensor_programs_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut valid = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (name, source) in ves_files(TENSOR_FIXTURES) {
+        valid.compare(&name, &source);
+    }
+    valid.report("tensor fixtures");
+    let mut rejected = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (name, source) in ves_files(&format!("{TENSOR_FIXTURES}/reject")) {
+        rejected.compare(&name, &source);
+    }
+    rejected.report("rejected tensor fixtures");
+    assert_eq!(valid.unparsed + rejected.unparsed, 0);
+    assert!(valid.differ.is_empty(), "{:#?}", valid.differ);
+    assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
+    let computed = valid.matched + valid.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_TENSOR_COMPUTED,
+        "{computed} computed: {:?}",
+        valid.declined
+    );
+}
+
+/// Tensor programs with an error the core checker finds in the lowered module
+/// (the shape pass has none): its diagnostics match Rust's or the chain declines.
+const TENSOR_SOURCES: &[&str] = &[
+    "fn id[M: dim](x: Tensor[F32, [M]]) -> Tensor[F32, [M]] { x }",
+    "fn wrong(x: Tensor[F32, [2]]) -> u64 { true }",
+    "fn wrong[M: dim](x: Tensor[F32, [M]]) -> u64 { true }",
+    "fn wrong[M: dim](x: Tensor[F32, [M]]) -> u64 { missing }",
+    "fn g[M: dim](x: Tensor[F32, [M]]) -> u64 { 0 } fn h(x: Tensor[F32, [3]]) -> u64 { g(x) }",
+    "fn g[M: dim](x: Tensor[F32, [M]]) -> u64 { 0 } fn h(x: Tensor[F32, [3]]) -> u64 { g(x, x) }",
+    "fn g[M: dim](x: Tensor[F32, [M]]) -> u64 { 0 } fn h(x: Tensor[F32, [3]]) -> bool { g(x) }",
+    "fn r(x: Tensor[F32, [2, 3]]) -> Tensor[F32, [3, 2]] eff [Tensor] { Tensor::transpose(x) } fn s() -> u64 { false }",
+    "fn r(x: Tensor[F32, [6]]) -> Tensor[F32, [2, 3]] eff [Tensor] { Tensor::reshape(x) }",
+    "struct Pair[T, N: dim] { a: T, b: u64 } fn first[N: dim](p: Pair[u64, N]) -> bool { p.a }",
+    "fn twice[M: dim](x: Tensor[F32, [M]]) -> (Tensor[F32, [M]], Tensor[F32, [M]]) { (x, x) } fn bad() -> u64 { twice }",
+];
+
+#[test]
+fn tensor_sources_with_core_errors_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in TENSOR_SOURCES.iter().enumerate() {
+        tally.compare(&format!("tensor source {i}"), source);
+    }
+    tally.report("tensor sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// The sources of [`PLAIN_CONFORMANCE_SOURCES`] the chain computes: no error
+/// of their own to skip, and every trait call resolved to one conformance.
+const MIN_PLAIN_CONFORMANCE_COMPUTED: usize = 6;
+
+/// `impl Trait for T` of a trait of bare signatures to an ADT, both without
+/// type parameters: the chain checks the conformances as `impl` blocks. Every
+/// way a call or declaration could stop meaning that matches Rust or declines.
+const PLAIN_CONFORMANCE_SOURCES: &[&str] = &[
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; let a = c.area(); c.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { true } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; let a: bool = c.area(); 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; fn scaled(in self, k: i64) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } fn scaled(in self, k: i64) -> i64 { self.area() } } fn main() -> i64 { let c = Circle { r: 3 }; c.scaled(2) }",
+    "struct Circle { r: i64 } struct Square { s: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } impl Shape for Square { fn area(in self) -> i64 { self.s } } fn main() -> i64 { let c = Circle { r: 3 }; let s = Square { s: 4 }; let a = c.area(); s.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Named { fn id(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } impl Named for Circle { fn id(in self) -> i64 { 7 } } fn main() -> i64 { let c = Circle { r: 3 }; let a = c.area(); c.id() }",
+    "enum Color { Red, Green } trait Code { fn code(in self) -> i64; } impl Code for Color { fn code(in self) -> i64 { match self { Color::Red => 1, Color::Green => 2 } } } fn main() -> i64 { let c = Color::Green; c.code() }",
+    "struct Counter { n: i64 } trait Bump { fn bump(inout self) -> i64; } impl Bump for Counter { fn bump(inout self) -> i64 { self.n = 5; self.n } } fn main() -> i64 { let mut c = Counter { n: 0 }; c.bump(); c.bump() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; c.perimeter() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let x = 5; x.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; Shape::area(c) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; Circle::area(c) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } fn extra(in self) -> i64 { 0 } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> bool { true } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Missing { fn area(in self) -> i64 { 0 } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } impl Shape for Circle { fn area(in self) -> i64 { 0 } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Circle { fn area(in self) -> i64 { 1 } } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Sized2 { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { 1 } } impl Sized2 for Circle { fn area(in self) -> i64 { 2 } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "struct Pair[A] { a: A } trait Show { fn show(in self) -> i64; } impl Show for Pair[i64] { fn show(in self) -> i64 { self.a } } fn main() -> i64 { let p = Pair { a: 1 }; p.show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x = 5; x.show() }",
+    "struct Circle { r: i64 } trait Shape { fn make() -> Self; } impl Shape for Circle { fn make() -> Circle { Circle { r: 1 } } } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T](x: T) -> i64 { x.area() } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn make() -> Circle { Circle { r: 2 } } fn main() -> i64 { make().area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; let moved = c; c.area() }",
+];
+
+#[test]
+fn plain_conformances_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in PLAIN_CONFORMANCE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("plain conformance {i}"), source);
+    }
+    tally.report("plain conformance sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get("post-checks").copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_PLAIN_CONFORMANCE_COMPUTED,
+        "{computed} computed"
+    );
+}
+
+/// Row-generic functions (`fn apply[e: eff]`): the source, whether Rust
+/// accepts it, and whether the Vesper chain certifies it. A valid program may
+/// still decline, a failing one must not certify.
+const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn main() -> u64 { apply(|x: u64| x, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn pure(x: u64) -> u64 { x } fn good() -> u64 { apply(pure, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64]] { let f = |x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }; apply(f, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[i64]] { Fail::raise(1) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64], Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[i64], Fail[u64]] { apply(|x: u64| -> u64 eff [Fail[i64]] { Fail::raise(1) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
+        false,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 eff [Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
+        false,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
+        false,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn eff1(x: u64) -> u64 eff [Fail[u64]] { x } fn bad() -> u64 { apply(eff1, 1) }",
+        false,
+        false,
+    ),
+    (
+        "fn bad[a: eff, b: eff](sink f: fn(u64) -> u64 eff [a], sink g: fn(u64) -> u64 eff [b], x: u64) -> u64 eff [a] { g(x) }",
+        false,
+        false,
+    ),
+    (
+        "fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn pure() -> i64 { relay[eff []](1) } fn open[r: eff](value: i64) -> i64 eff [r] { relay[eff [r]](value) }",
+        true,
+        true,
+    ),
+    (
+        "effect Offset { fn offset() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn good() -> i64 eff [Offset] { relay[eff [Offset]](1) }",
+        true,
+        true,
+    ),
+    (
+        "effect Offset { fn offset() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn bad() -> i64 { relay[eff [Offset]](1) }",
+        false,
+        false,
+    ),
+    (
+        "linear effect Read { fn read() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } gen fn readings[r: eff]() -> i64 eff [Read | r] { yield relay[eff [r]](Read::read()); yield Read::read(); } gen fn single[r: eff](value: i64) -> i64 eff [r] { yield relay[eff [r]](value); } fn main() -> i64 { let mut source = readings[eff []](); let mut plain = single[eff []](2); let initial = plain.next(); let base = initial.unwrap_or(0); let observed = handle Read in { let a = source.next(); let b = source.next(); wrapping_add(a.unwrap_or(0), b.unwrap_or(0)) } with { return value => value, read(k) => k(20), }; wrapping_add(base, observed) }",
+        true,
+        true,
+    ),
+    (
+        "linear effect Read { fn adjust(value: i64) -> i64; } linear effect Offset { fn offset() -> i64; } fn supplied() -> i64 eff [Offset] { Offset::offset() } gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [Read | r] { yield Read::adjust(source()); } fn main() -> i64 { let mut cursor = readings[eff [Offset]](supplied); let first = handle Read in { handle Offset in { cursor.next() } with { return value => value, offset(k) => k(10), } } with { return value => value, adjust(value, k) => k(value), }; first.unwrap_or(0) }",
+        true,
+        false,
+    ),
+];
+
+#[test]
+fn row_generic_calls_certify_or_decline() {
+    let mut tally = Tally::default();
+    for (i, (source, accepted, certified)) in ROW_GENERIC_SOURCES.iter().enumerate() {
+        let name = format!("row generic {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
+        let answer = vesper(source);
+        assert_eq!(
+            answer == Answer::Declined(CERTIFIED.into()),
+            *certified,
+            "{name}: {source}: {answer:?}"
+        );
+    }
+    tally.report("row generic sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Sources that spell bounded ADT instances, region handles and lane counts
+/// in types: the `type-validity` guards of `checked_of`. `true` is a source
+/// the chain must certify; `false` one it may certify or decline, as long as
+/// it never calls clean a source Rust rejects.
+const TYPE_VALIDITY_SOURCES: &[(&str, bool)] = &[
+    // A bounded ADT with closed arguments, with a variable of the same bound,
+    // inside another type, and in a field.
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(p: Pair[i64]) -> i64 { p.a }",
+        true,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn first[T: mod copy](p: Pair[T]) -> T { p.a }",
+        true,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn nest(p: Pair[Pair[u8]]) -> u8 { p.a.a }",
+        true,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\ncopy struct Wrap[T: mod copy] { p: Pair[T] }\nfn f(w: Wrap[bool]) -> bool { w.p.a }",
+        true,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn id[T](sink x: T) -> T { x }\nfn first[T: mod copy](p: Pair[T]) -> T { p.a }",
+        true,
+    ),
+    // The same, with an argument above the bound: a parameter, a result, a
+    // `let` annotation, a field, an unbounded variable and a nested instance.
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(p: Pair[String]) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(sink s: String) -> Pair[String] { Pair { a: s, b: s } }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(sink s: String) -> u64 { let p: Pair[String] = Pair { a: s, b: s }; 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nstruct W { p: Pair[String] }\nfn f(w: W) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f[T](p: Pair[T]) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(p: Pair[Pair[String]]) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nstruct W[T] { p: Pair[T] }\nfn f(w: W[u64]) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(p: Pair) -> u64 { 0 }",
+        false,
+    ),
+    // Region handles: a label in scope, and handles with the wrong arity, an
+    // unknown label, a label outside its block or a non-label argument.
+    (
+        "fn put(x: i64) -> RegionBox[r, i64] eff [r: Region] { r.box(x) }\nfn main() -> i64 { region r(64) { let b = put(1); r.get(b) } }",
+        false,
+    ),
+    ("fn f(b: RegionBox[r]) -> u64 eff [r: Region] { 0 }", false),
+    (
+        "fn f(b: RegionBox[r, i64, i64]) -> u64 eff [r: Region] { 0 }",
+        false,
+    ),
+    ("fn f(b: RegionBox[i64, i64]) -> u64 { 0 }", false),
+    (
+        "fn f(b: RegionBox[q, i64]) -> u64 eff [r: Region] { 0 }",
+        false,
+    ),
+    ("fn f(w: Watermark[q]) -> u64 eff [r: Region] { 0 }", false),
+    ("fn f(w: Watermark) -> u64 eff [r: Region] { 0 }", false),
+    ("fn f(b: RegionBox[r, i64]) -> u64 { 0 }", false),
+    (
+        "struct S { b: RegionBox[r, i64] }\nfn f(s: S) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let x = region r(64) { 1 }; let y: Option[RegionBox[r, i64]] = Option::None; 0 }",
+        false,
+    ),
+    (
+        "fn f(t: TiledSeq[u64, r]) -> u64 eff [r: Region] { 0 }",
+        false,
+    ),
+    // Lane counts: the shapes of vector spellings and intrinsic calls, and
+    // numbers written as types anywhere else.
+    (
+        "fn k(s: String, o: u64) -> u64 eff [Isa[Baseline128]] { let b = Vec::load_masked[u8, 16](s, o); Mask::count(Mask::in_bounds[u8, 16](s, o)) }",
+        false,
+    ),
+    (
+        "fn k(s: String, o: u64) -> u64 eff [Isa[Baseline128]] { Mask::count(Mask::in_bounds[u8, 3](s, o)) }",
+        false,
+    ),
+    (
+        "fn k(s: String, o: u64) -> u64 eff [Isa[Baseline128]] { Mask::count(Mask::in_bounds[u8, 99999](s, o)) }",
+        false,
+    ),
+    ("fn f(a: Option[8]) -> u64 { 0 }", false),
+    (
+        "fn g[T, U](a: T, b: U) -> u64 { 0 }\nfn h() -> u64 { g[u8, 16](1, 2) }",
+        false,
+    ),
+];
+
+#[test]
+fn bounded_instances_region_handles_and_lane_counts_certify_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (source, certified)) in TYPE_VALIDITY_SOURCES.iter().enumerate() {
+        let name = format!("type validity {i}");
+        tally.compare(&name, source);
+        let answer = vesper(source);
+        if *certified {
+            assert!(
+                rust(source).expect(source).is_empty(),
+                "{name}: Rust rejects {source}"
+            );
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("type validity sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// The corpus programs whose types the guards used to decline.
+#[test]
+fn bounded_generic_programs_certify() {
+    let _quiet = quiet_panics();
+    for source in [
+        include_str!("fixtures/scoped_workers/parallel_sum.ves"),
+        include_str!("fixtures/verified_codegen/generics.ves"),
+    ] {
+        assert!(rust(source).expect(source).is_empty());
+        assert_eq!(vesper(source), Answer::Declined(CERTIFIED.into()));
+    }
+}
