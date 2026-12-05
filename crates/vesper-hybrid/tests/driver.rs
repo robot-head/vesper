@@ -1400,7 +1400,7 @@ fn wasm_driver_reports_function_block_limit() {
 }
 
 // The default Wasm backend emits trapping components for these lexical-region
-// programs. Use the Rust evaluator as the runtime reference for this set.
+// programs (and lowers the scoped-worker one differently). Use the Rust evaluator as the runtime reference for this set.
 const WASM_REGION_EVALUATOR_CASES: &[(&str, Option<&str>)] = &[
     ("tests/fixtures/regions/accounting.ves", None),
     ("tests/fixtures/regions/aggregates.ves", None),
@@ -1423,6 +1423,7 @@ const WASM_REGION_EVALUATOR_CASES: &[(&str, Option<&str>)] = &[
     ("tests/fixtures/verified_codegen/region_fail.ves", None),
     ("tests/fixtures/verified_codegen/regions.ves", None),
     ("tests/fixtures/verified_codegen/syntax_pages.ves", None),
+    ("tests/fixtures/scoped_workers/parallel_sum.ves", None),
 ];
 
 fn check_wasm_execution(

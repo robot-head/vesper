@@ -124,7 +124,7 @@ const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &[
 
 /// Programs both wasm backends compile but lower differently on purpose.
 /// Rust's backend emits trapping components for the lexical-region programs
-/// and a different encoding for two capability-effect programs; the port's
+/// and a different encoding for two more programs (scoped workers, continue drops); the port's
 /// components run to the evaluator's results, which tests/driver.rs
 /// (`wasm_build_matches_the_rust_pass`) checks by running them and
 /// tests/self_host_wasm_backend.rs checks for the port alone. Only the
@@ -142,8 +142,8 @@ const WASM_PORT_LOWERING: &[&str] = &[
     "tests/fixtures/verified_codegen/region_fail.ves",
     "tests/fixtures/verified_codegen/regions.ves",
     "tests/fixtures/verified_codegen/syntax_pages.ves",
-    "tests/fixtures/capability_effects/more/accept/bit_intrinsics.ves",
-    "tests/fixtures/capability_effects/more/accept/secret_ops.ves",
+    "tests/fixtures/scoped_workers/parallel_sum.ves",
+    "tests/vesper/continue/drops.ves",
 ];
 
 /// The commands run on each file. `{out}` is an output file.
