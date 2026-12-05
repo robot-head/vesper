@@ -71,7 +71,11 @@ use self::linear::{
     FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error};
-use self::pact_ast::{pact_mono_text, pact_pass1_ast, pact_pass1_text};
+use @vesper/ast::lower::{lower_source};
+use self::pact_ast::{
+    stage_text, mono_text_of, pact_mono_text, pact_pass1_ast, pact_pass1_text, declined_text
+};
+use self::pact_mono::{STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_traced};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::trace::{TRACE_BEACON_ONLY, trace_rules_may_fire};
@@ -1706,6 +1710,44 @@ pub fn pact_pass1_dump(in source: Str) -> ChunkSeq[u64] {
 // `pact_mono_text` (pact_ast.ves), as an entry of the package.
 pub fn pact_mono_dump(in source: Str) -> ChunkSeq[u64] {
     pact_mono_text(in source)
+}
+
+// The dump of the pass 2 module under the plan this package computes from
+// the typed first pass (`mono_plan_for`), for the differential against Rust's
+// module; the declined dump outside the subset.
+pub fn pact_mono_computed_dump(in source: Str) -> ChunkSeq[u64] {
+    let a = lower_source(in source).ast;
+    let b = match pact_pass1_ast(in source, in a) {
+        Option::Some(b) => b,
+        Option::None => return stage_text(STAGE_PASS1),
+    };
+    let mut b = b;
+    let words = plain_conformance_input_words_of(in source, in b);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return stage_text(STAGE_TYPING);
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let mut answers = ChunkSeq::new[u64]();
+    let mut texts = ChunkSeq::new[u8]();
+    let (first, _) = typed_run(in bytes, in answers, in texts);
+    let mut ck = first;
+    for _ in 0..MAX_RESOLVE_RUNS {
+        if ck.queries.len() == 0 || !answer_queries(in ck, in a, inout answers, inout texts) {
+            break;
+        }
+        let (next, _) = typed_run(in bytes, in answers, in texts);
+        ck = next;
+    }
+    let (found, stage) = mono_plan_traced(in ck, in a, inout b);
+    match found {
+        Option::Some(plan) => {
+            if !plan.ok {
+                return stage_text(STAGE_NOT_OK);
+            }
+            mono_text_of(sink b, in plan)
+        },
+        Option::None => stage_text(stage),
+    }
 }
 
 // `checked_fields` for the differential: `pack_text` of a tag byte
