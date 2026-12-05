@@ -152,6 +152,20 @@ fn numeric_requests(stderr: &str) -> u64 {
         .unwrap_or_else(|| panic!("no numeric report in {stderr:?}"))
 }
 
+/// The count of the hybrid's `driver built N native objects with
+/// @vesper/native-lib` line: whole programs the Vesper driver compiled itself
+/// (vector lane operations since INST_VECTOR, #5799), so the numeric swap was
+/// not asked.
+fn driver_native_objects(stderr: &str) -> u64 {
+    stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("vesper-hybrid: driver built "))
+        .find(|l| l.contains(" native objects with @vesper/native-lib"))
+        .and_then(|l| l.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no native driver report in {stderr:?}"))
+}
+
 #[test]
 fn numeric_programs_match_the_default_compiler() {
     let scratch =
@@ -179,12 +193,13 @@ fn numeric_programs_match_the_default_compiler() {
                 "{name} (optimize {optimize}): the hybrid object differs from the default compiler's"
             );
             let n = numeric_requests(&stderr);
+            let driver = driver_native_objects(&stderr);
             assert!(
-                n > 0,
-                "{name} (optimize {optimize}): no numeric request answered from Vesper"
+                n + driver > 0,
+                "{name} (optimize {optimize}): no numeric request or driver object answered from Vesper"
             );
             eprintln!(
-                "{name} (optimize {optimize}): {n} numeric requests from Vesper, objects equal"
+                "{name} (optimize {optimize}): {n} numeric requests and {driver} driver objects from Vesper, objects equal"
             );
         }
     }
