@@ -1577,7 +1577,7 @@ fn plain_conformances_match_rust_or_decline() {
 
 /// Row-generic functions (`fn apply[e: eff]`): the source, whether Rust
 /// accepts it, and whether the Vesper chain certifies it. A valid program may
-/// still decline (a row bound to an effect), a failing one must not certify.
+/// still decline, a failing one must not certify.
 const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn main() -> u64 { apply(|x: u64| x, 1) }",
@@ -1592,6 +1592,36 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
         true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64]] { let f = |x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }; apply(f, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[i64]] { Fail::raise(1) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[u64], Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn good() -> u64 eff [Fail[i64], Fail[u64]] { apply(|x: u64| -> u64 eff [Fail[i64]] { Fail::raise(1) }, 1) }",
+        true,
+        true,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
+        false,
+    ),
+    (
+        "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn bad() -> u64 eff [Fail[i64]] { apply(|x: u64| -> u64 eff [Fail[u64]] { Fail::raise(x) }, 1) }",
+        false,
         false,
     ),
     (
@@ -1607,6 +1637,31 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "fn bad[a: eff, b: eff](sink f: fn(u64) -> u64 eff [a], sink g: fn(u64) -> u64 eff [b], x: u64) -> u64 eff [a] { g(x) }",
         false,
+        false,
+    ),
+    (
+        "fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn pure() -> i64 { relay[eff []](1) } fn open[r: eff](value: i64) -> i64 eff [r] { relay[eff [r]](value) }",
+        true,
+        true,
+    ),
+    (
+        "effect Offset { fn offset() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn good() -> i64 eff [Offset] { relay[eff [Offset]](1) }",
+        true,
+        true,
+    ),
+    (
+        "effect Offset { fn offset() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } fn bad() -> i64 { relay[eff [Offset]](1) }",
+        false,
+        false,
+    ),
+    (
+        "linear effect Read { fn read() -> i64; } fn relay[r: eff](value: i64) -> i64 eff [r] { value } gen fn readings[r: eff]() -> i64 eff [Read | r] { yield relay[eff [r]](Read::read()); yield Read::read(); } gen fn single[r: eff](value: i64) -> i64 eff [r] { yield relay[eff [r]](value); } fn main() -> i64 { let mut source = readings[eff []](); let mut plain = single[eff []](2); let initial = plain.next(); let base = initial.unwrap_or(0); let observed = handle Read in { let a = source.next(); let b = source.next(); wrapping_add(a.unwrap_or(0), b.unwrap_or(0)) } with { return value => value, read(k) => k(20), }; wrapping_add(base, observed) }",
+        true,
+        true,
+    ),
+    (
+        "linear effect Read { fn adjust(value: i64) -> i64; } linear effect Offset { fn offset() -> i64; } fn supplied() -> i64 eff [Offset] { Offset::offset() } gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [Read | r] { yield Read::adjust(source()); } fn main() -> i64 { let mut cursor = readings[eff [Offset]](supplied); let first = handle Read in { handle Offset in { cursor.next() } with { return value => value, offset(k) => k(10), } } with { return value => value, adjust(value, k) => k(value), }; first.unwrap_or(0) }",
+        true,
         false,
     ),
 ];
@@ -1629,4 +1684,158 @@ fn row_generic_calls_certify_or_decline() {
     tally.report("row generic sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Sources that spell bounded ADT instances, region handles and lane counts
+/// in types: the `type-validity` guards of `checked_of`. `true` is a source
+/// the chain must certify; `false` one it may certify or decline, as long as
+/// it never calls clean a source Rust rejects.
+const TYPE_VALIDITY_SOURCES: &[(&str, bool)] = &[
+    // A bounded ADT with closed arguments, with a variable of the same bound,
+    // inside another type, and in a field.
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(p: Pair[i64]) -> i64 { p.a }",
+        true,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn first[T: mod copy](p: Pair[T]) -> T { p.a }",
+        true,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn nest(p: Pair[Pair[u8]]) -> u8 { p.a.a }",
+        true,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\ncopy struct Wrap[T: mod copy] { p: Pair[T] }\nfn f(w: Wrap[bool]) -> bool { w.p.a }",
+        true,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn id[T](sink x: T) -> T { x }\nfn first[T: mod copy](p: Pair[T]) -> T { p.a }",
+        true,
+    ),
+    // The same, with an argument above the bound: a parameter, a result, a
+    // `let` annotation, a field, an unbounded variable and a nested instance.
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(p: Pair[String]) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(sink s: String) -> Pair[String] { Pair { a: s, b: s } }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(sink s: String) -> u64 { let p: Pair[String] = Pair { a: s, b: s }; 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nstruct W { p: Pair[String] }\nfn f(w: W) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f[T](p: Pair[T]) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(p: Pair[Pair[String]]) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nstruct W[T] { p: Pair[T] }\nfn f(w: W[u64]) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "copy struct Pair[T: mod copy] { a: T, b: T }\nfn f(p: Pair) -> u64 { 0 }",
+        false,
+    ),
+    // Region handles: a label in scope, and handles with the wrong arity, an
+    // unknown label, a label outside its block or a non-label argument.
+    (
+        "fn put(x: i64) -> RegionBox[r, i64] eff [r: Region] { r.box(x) }\nfn main() -> i64 { region r(64) { let b = put(1); r.get(b) } }",
+        false,
+    ),
+    ("fn f(b: RegionBox[r]) -> u64 eff [r: Region] { 0 }", false),
+    (
+        "fn f(b: RegionBox[r, i64, i64]) -> u64 eff [r: Region] { 0 }",
+        false,
+    ),
+    ("fn f(b: RegionBox[i64, i64]) -> u64 { 0 }", false),
+    (
+        "fn f(b: RegionBox[q, i64]) -> u64 eff [r: Region] { 0 }",
+        false,
+    ),
+    ("fn f(w: Watermark[q]) -> u64 eff [r: Region] { 0 }", false),
+    ("fn f(w: Watermark) -> u64 eff [r: Region] { 0 }", false),
+    ("fn f(b: RegionBox[r, i64]) -> u64 { 0 }", false),
+    (
+        "struct S { b: RegionBox[r, i64] }\nfn f(s: S) -> u64 { 0 }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let x = region r(64) { 1 }; let y: Option[RegionBox[r, i64]] = Option::None; 0 }",
+        false,
+    ),
+    (
+        "fn f(t: TiledSeq[u64, r]) -> u64 eff [r: Region] { 0 }",
+        false,
+    ),
+    // Lane counts: the shapes of vector spellings and intrinsic calls, and
+    // numbers written as types anywhere else.
+    (
+        "fn k(s: String, o: u64) -> u64 eff [Isa[Baseline128]] { let b = Vec::load_masked[u8, 16](s, o); Mask::count(Mask::in_bounds[u8, 16](s, o)) }",
+        false,
+    ),
+    (
+        "fn k(s: String, o: u64) -> u64 eff [Isa[Baseline128]] { Mask::count(Mask::in_bounds[u8, 3](s, o)) }",
+        false,
+    ),
+    (
+        "fn k(s: String, o: u64) -> u64 eff [Isa[Baseline128]] { Mask::count(Mask::in_bounds[u8, 99999](s, o)) }",
+        false,
+    ),
+    ("fn f(a: Option[8]) -> u64 { 0 }", false),
+    (
+        "fn g[T, U](a: T, b: U) -> u64 { 0 }\nfn h() -> u64 { g[u8, 16](1, 2) }",
+        false,
+    ),
+];
+
+#[test]
+fn bounded_instances_region_handles_and_lane_counts_certify_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (source, certified)) in TYPE_VALIDITY_SOURCES.iter().enumerate() {
+        let name = format!("type validity {i}");
+        tally.compare(&name, source);
+        let answer = vesper(source);
+        if *certified {
+            assert!(
+                rust(source).expect(source).is_empty(),
+                "{name}: Rust rejects {source}"
+            );
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("type validity sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// The corpus programs whose types the guards used to decline.
+#[test]
+fn bounded_generic_programs_certify() {
+    let _quiet = quiet_panics();
+    for source in [
+        include_str!("fixtures/scoped_workers/parallel_sum.ves"),
+        include_str!("fixtures/verified_codegen/generics.ves"),
+    ] {
+        assert!(rust(source).expect(source).is_empty());
+        assert_eq!(vesper(source), Answer::Declined(CERTIFIED.into()));
+    }
 }
