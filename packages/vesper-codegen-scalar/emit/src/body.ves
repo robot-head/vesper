@@ -68,6 +68,7 @@ use @vesper/cranelift::{
     linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
+use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/ffi-emit::{
@@ -86,11 +87,12 @@ use @vesper/codegen-seq-emit::common::{
     zero
 };
 use @vesper/codegen-seq-emit::drops::{
-    emit_drop_elements_tree_words, emit_drop_tree_words, skip_drop_tree_words
+    NODE_BOX, emit_drop_elements_tree_words, emit_drop_tree_words, skip_drop_tree_words
 };
 use super::wide::{
-    emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded,
-    emit_wide_unary, integer_range_cast, wide_checked_test, wide_negation_overflow, wide_shift_by
+    emit_wide_binary, emit_wide_shift_by, emit_wide_surface_recorded, emit_wide_unary,
+    integer_range_cast, narrow_result_kind, wide_checked_test, wide_negation_overflow,
+    wide_shift_by
 };
 use super::{
     BODY_ERROR, DECLINED, HANDLED, coerce, emit_overflow_test, kind_max_imm, kind_min_imm,
@@ -165,6 +167,10 @@ const LOCAL_PARAM: u64 = 16;
 const LOCAL_PARAM_PRODUCT: u64 = 65536;
 const STORE_AGGREGATE: u64 = 65536;
 const LOCAL_HOME: u64 = 4294967296;
+// A `Never` local's zero-sized storage, reserved at entry (`LOCAL_ZERO_SLOT`).
+const LOCAL_ZERO_SLOT: u64 = 8589934592;
+// The size of that storage.
+const ZERO_SLOT_BYTES: u32 = 0;
 
 // Instruction kinds (`body.ves`).
 const INST_PLANNED: u64 = 1;
@@ -231,6 +237,10 @@ const REFRESH_ONLY: u64 = 8796093022208;
 // The planner's `REPLAYED`: an instruction planned again at a vtable call
 // builds its value for the call only; its register keeps the first value.
 const REPLAYED: u64 = 4398046511104;
+// The planner's `ABORT_DROP`: the `Box[dyn]` an instruction reads is still
+// owned where the instruction raises (`fip::Elaboration::at_abort`), so a
+// failure exit drops it before the function's drop slots.
+const ABORT_DROP: u64 = 35184372088832;
 const STATUS_CALL: u64 = 8589934592;
 // `codegen_swap::body::WORDS_CALL` (#2581): the callee returns its small
 // enum result as words in registers.
@@ -243,6 +253,27 @@ const INST_SEQ: u64 = 80;
 // An arm's `Bind` of a fused `try_get` (`seq_fused_bind`).
 const INST_BIND_FUSED: u64 = 81;
 const INST_BIND_VIEW: u64 = 137;
+// `INST_INLINE_CALL` (#5717): a call the walk expands in its caller. Its
+// words are the call's slot, its arguments as `INST_INOUT_CALL` lends them,
+// each parameter's name, then the callee's graph as a nested graph.
+const INST_INLINE_CALL: u64 = 139;
+// A read of a function's name, its tag (`function_tag`): `iconst.i64` of the
+// next closure id. An indirect call of a known function (`invoke_tag` with
+// one target): a join block, a jump to the call's block, the call, a jump to
+// the join and, in the block that jump skips, a trap (#5717).
+const INST_FN_TAG: u64 = 140;
+const INST_INDIRECT: u64 = 141;
+// `dispatch_trap`'s code at the end of `invoke_tag`'s chain.
+const INDIRECT_TRAP: u32 = 3;
+// The mark a plan puts on a call slot in its builtin list when the slot is an
+// `INST_INLINE_CALL`.
+const INLINE_CALL_SLOT: u64 = 4611686018427387904;
+// `Codegen::vector_op` of a lanes operation (#5108), as `numeric::VECTOR`.
+const INST_VECTOR: u64 = 138;
+// The request words the plan holds before the constants: the intrinsic, the
+// element, the lane count and the constant count.
+const VECTOR_HEADER_WORDS: u64 = 4;
+const VECTOR_CONSTANT_COUNT: u64 = 3;
 // A constant table read and an array element (#2789, tables.ves): a table
 // every use only reads is its read-only data itself; a bounds check that
 // does not raise traps with `index_check`'s code.
@@ -383,6 +414,8 @@ const SEQ_SUM_BE16: u64 = 71;
 // `fill(lo, hi, v)` of a slice or sequence of plain elements: `seq_fill_elems`
 // over `lo..hi`; the value is the fourth operand.
 const SEQ_FILL_RANGE: u64 = 72;
+// `Vec::load`, `Vec::store` and their masked forms (`SeqOp::Vector`, #5108).
+const SEQ_VECTOR: u64 = 73;
 const FILL_RANGE_VALUE: u64 = 3;
 // A `String`'s `push_str` of a `Str` (#2653): `str_append` of its bytes.
 const SEQ_STR_PUSH_STR: u64 = 53;
@@ -828,12 +861,12 @@ const NO_LOCATION: u64 = 18446744073709551615;
 
 // Numeric constants.
 pub const WORD_BITS: u64 = 64;
-const KIND_U8: u64 = 1;
-const KIND_U16: u64 = 2;
-const KIND_U32: u64 = 3;
-const KIND_I8: u64 = 6;
-const KIND_I16: u64 = 7;
-const KIND_I32: u64 = 8;
+pub const KIND_U8: u64 = 1;
+pub const KIND_U16: u64 = 2;
+pub const KIND_U32: u64 = 3;
+pub const KIND_I8: u64 = 6;
+pub const KIND_I16: u64 = 7;
+pub const KIND_I32: u64 = 8;
 const F32_HALF_BITS: u32 = 1056964608;
 const F32_ONE_BITS: u32 = 1065353216;
 const F64_HALF_BITS: u64 = 4602678819172646912;
@@ -1544,6 +1577,9 @@ pub struct Body {
     // returns (#2425)
     record: Value,
     fail_lane: u64,
+    // The `Box[dyn]` a failure exit inside the current instruction drops
+    // (`ABORT_DROP`), an invalid value otherwise.
+    abort_drop: Value,
     // The result pointer (invalid when the result is a scalar), the values
     // built in it, and the words returned from it when it is a register
     // result's buffer (0 for a caller's result pointer).
@@ -1580,6 +1616,8 @@ pub struct Body {
     // repeated read, for the call that follows (its arguments after the
     // receiver).
     early_temps: ChunkSeq[u32],
+    // The function tags made so far in the body: the next closure's id less one.
+    tags: u64,
     field_trees: ChunkSeq[u64],
     // The sequence runtime's argument words, empty when the request gave
     // none (`emit_body_words`).
@@ -1595,6 +1633,10 @@ pub struct Body {
     // preheader block, its read and field counts, its reads and its
     // fields' offsets.
     pre_views: ChunkSeq[u64],
+    // The rows of the nested graph about to be emitted, in `pre_views`'
+    // layout (its own views, `nested`); `graph` takes them for the graph's
+    // duration.
+    pending_pre: ChunkSeq[u64],
     // The header words those preheaders read (`Codegen::header_words`),
     // `HEADER_WORD_WORDS` each: what `seq_word` reuses instead of a load.
     header_words: ChunkSeq[u64],
@@ -1611,6 +1653,9 @@ pub struct Body {
     scapture_size: ChunkSeq[u64],
     saddr: ChunkSeq[u32],
     sreg: ChunkSeq[u64],
+    // Whether the slot is a parameter an inlined call bound (#5717): the
+    // walk keeps it a register under the nested graph's `NESTED_REGISTER`.
+    sbound: ChunkSeq[u64],
     snames: ChunkSeq[u64],
     sslots: ChunkSeq[u64],
     // The handlers in scope, outermost first: exit, dispatch and selector,
@@ -2634,11 +2679,14 @@ impl Body {
                 // (`Codegen::address`: its own, or a scratch word holding
                 // the register's value), restored after the call.
                 let l = w.next();
-                let _lane = w.next();
+                let read_kind = w.next();
                 if l >= self.locals.len() {
                     return Value { id: invalid() };
                 }
-                let _read = self.use_local(inout b, l);
+                // `expr` coerces the read to the local's kind; the value is
+                // unused, but its operations number later values.
+                let read = self.use_local(inout b, l);
+                let _coerced = body_coerce(inout b, read, read_kind, self.optimize);
                 let address = at32(in self.addresses, l);
                 let ptr = if address != invalid() {
                     use_var(inout b, Var { id: address })
@@ -3303,6 +3351,7 @@ impl Body {
             ins_store(inout b, PLAIN, word, payload, wrapping_i32(offset));
             offset = wrapping_add(offset, widen_u64(WORD_BYTES));
         }
+        self.abort_drops(inout b, inout m);
         self.drop_all(inout b, inout m);
         self.fail_return(inout b, tag)
     }
@@ -3321,8 +3370,21 @@ impl Body {
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
         let value = coerce(inout b, error, kind, self.optimize);
         ins_store(inout b, PLAIN, value, payload, 0);
+        self.abort_drops(inout b, inout m);
         self.drop_all(inout b, inout m);
         self.fail_return(inout b, tag)
+    }
+
+    // `Codegen::box_drop_abort`: the `Box[dyn]` the raising instruction
+    // reads, dropped through its vtable and freed (`emit_drop_boxed`).
+    fn abort_drops(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
+        if is_invalid(self.abort_drop) {
+            return;
+        }
+        let mut tree: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        tree.push(NODE_BOX);
+        let mut pos: u64 = 0;
+        emit_drop_tree_words(in tree.as_slice(), inout pos, inout b, inout m, self.abort_drop);
     }
 
     // The tag of instance `index`, stored in the record unless the status
@@ -3538,7 +3600,7 @@ impl Body {
             };
             (emit_float_unary(inout b, FUN_SAT_TO_INT, to, src), overflow)
         } else {
-            integer_range_cast(inout b, src, from, to, checked)
+            integer_range_cast(inout b, src, from, to, checked, self.optimize)
         };
         if checked {
             let index = w.next();
@@ -3547,6 +3609,13 @@ impl Body {
             if !self.raising(inout b, inout m, inout w, overflow, true, index, size, tag) {
                 return Value { id: invalid() };
             }
+        }
+        // The call's result type canonicalizes an integer conversion's
+        // value once more, after the bounds test has passed (a one-word
+        // `narrow_k` returns its operand as it is, so this is its only
+        // canonicalization).
+        if from != 0 && !is_wide_kind(to) {
+            return coerce(inout b, result, narrow_result_kind(to), self.optimize);
         }
         result
     }
@@ -4179,6 +4248,47 @@ impl Body {
         }
         if form == SEQ_BOUNDS_GUARD {
             return self.seq_bounds_guard(inout b, inout w, in ops, x, y, z);
+        }
+        if form == SEQ_VECTOR {
+            // `vector_slice_io` of the view: its first element, the lanes
+            // available from the index, and for an unmasked access the
+            // raise of `IndexOutOfBounds` unless all of them are.
+            let chunk = w.next() != 0;
+            let elem = wrapping_u32(w.next());
+            let lanes = wrapping_u32(w.next());
+            let store = w.next() != 0;
+            let masked = w.next() != 0;
+            let stride = w.next();
+            let (handle, start, len) = if chunk {
+                self.chunk_view(inout b, x)
+            } else {
+                self.seq_view(inout b, x)
+            };
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            let base = self.seq_elem_addr(inout b, handle, start, zero, stride);
+            let (available, full) = vector_slice_full(inout b, y, len, lanes);
+            if !masked {
+                let index = w.next();
+                let size = w.next();
+                let tag = w.next();
+                if !self.raising(inout b, inout m, inout w, full, false, index, size, tag) {
+                    return Value { id: invalid() };
+                }
+            }
+            return vector_slice_io(
+                inout b,
+                in m,
+                elem,
+                lanes,
+                store,
+                masked,
+                base,
+                y,
+                z,
+                stride,
+                available,
+                full
+            );
         }
         if form == SEQ_SUB_SLICE {
             let chunk = w.next() != 0;
@@ -4883,6 +4993,15 @@ impl Body {
         let l = w.next();
         if tag == SWAP_VIEW {
             return self.narrow_replace(inout b, in m, l, w.next(), value);
+        }
+        // A struct replacement is the argument's own read: a copy in storage
+        // of its own, made before the place is addressed (the walk reads
+        // the argument's name, which copies an aggregate).
+        let mut value = value;
+        if size != 0 {
+            let copy = self.storage(inout b, in m, size);
+            self.copy_words(inout b, value, copy, size);
+            value = copy;
         }
         let mut local = NO_SWAP_LOCAL;
         let pa = if tag == SWAP_LOCAL {
@@ -5729,6 +5848,9 @@ impl Body {
             self.cur_loc = location;
         }
         let none = Value { id: invalid() };
+        if (kind_word & ABORT_DROP) != 0 && self.join == invalid() {
+            self.abort_drop = self.value(dest);
+        }
         let x = if n >= 1 {
             self.value(at64(in ops, 0))
         } else {
@@ -5830,6 +5952,25 @@ impl Body {
                 }
             }
             ins_iconst(inout b, ty_i64(), 0)
+        } else if kind == INST_VECTOR {
+            // `numeric::VECTOR`'s request: the intrinsic, element, lane count
+            // and constants from the plan, then the operands' values.
+            let mut request: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for _ in 0..VECTOR_HEADER_WORDS {
+                request.push(w.next());
+            }
+            let nconstants = at64(in request, VECTOR_CONSTANT_COUNT);
+            for _ in 0..nconstants {
+                request.push(w.next());
+            }
+            for k in 0..n {
+                request.push(widen_u64(self.value(at64(in ops, k)).id));
+            }
+            let lanes_op = vector_lane_op(in request.as_slice(), inout b, in m);
+            if is_invalid(lanes_op) {
+                return false;
+            }
+            lanes_op
         } else if kind == INST_BIND_VIEW {
             // `seq_bind_view` of an eight-byte element (`bind_alias`): the
             // element loaded into `x`, whose home is then the element's
@@ -6207,6 +6348,100 @@ impl Body {
                 }
                 result
             }
+        } else if kind == INST_INLINE_CALL {
+            // `call_function_into`'s `specialized_function` branch (#5717):
+            // the arguments as for a call, bound to the callee's parameters
+            // in a scope of those alone, then the callee's graph with a join
+            // block of its result (`nested`).
+            let call_idx = w.next();
+            if call_idx >= self.callees.len() {
+                return false;
+            }
+            let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..n {
+                temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+            }
+            self.early_temps = ChunkSeq::new[u32]();
+            let home = self.home_pointer(inout b, in m, dest);
+            let nargs = w.next();
+            let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut ti: u64 = 0;
+            for k in 0..nargs {
+                let tag = w.next();
+                if !self.lend_arg(
+                    inout b,
+                    inout m,
+                    inout w,
+                    tag,
+                    in temps,
+                    n,
+                    inout ti,
+                    inout args
+                ) {
+                    return false;
+                }
+            }
+            if ti != n || nargs != args.len() {
+                return false;
+            }
+            let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..nargs {
+                names.push(w.next());
+            }
+            let mut outer_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut outer_slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            swap(inout outer_names, inout self.snames);
+            swap(inout outer_slots, inout self.sslots);
+            for k in 0..nargs {
+                self.bind_param(inout b, at64(in names, k), Value { id: at32(in args, k) });
+            }
+            let result = self.nested(inout b, inout m, inout w);
+            swap(inout outer_names, inout self.snames);
+            swap(inout outer_slots, inout self.sslots);
+            if is_invalid(result) {
+                return false;
+            }
+            result
+        } else if kind == INST_FN_TAG {
+            self.tags = wrapping_add(self.tags, 1);
+            ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags))
+        } else if kind == INST_INDIRECT {
+            let lane = w.next();
+            // Each argument is kept in a variable (`$closure_arg`) the call
+            // reads again in its own block.
+            let mut kept: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..ops.len() {
+                let arg = self.value(at64(in ops, k));
+                let ty = value_type(inout b, arg);
+                let var = declare_var(inout b, ty);
+                def_var(inout b, var, arg);
+                kept.push(var.id);
+            }
+            let join = create_block(inout b);
+            let joined = append_block_param(inout b, join, lane_type(lane));
+            let yes = create_block(inout b);
+            let no = create_block(inout b);
+            ins_jump0(inout b, yes);
+            switch_to_block(inout b, yes);
+            let mut originals: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..ops.len() {
+                originals.push(at32(in self.values, at64(in ops, k)));
+                let again = use_var(inout b, Var { id: at32(in kept, k) });
+                let ok = self.values.try_set(at64(in ops, k), again.id);
+            }
+            if !self.inst(inout b, inout m, inout w) {
+                return false;
+            }
+            for k in 0..ops.len() {
+                let ok = self.values.try_set(at64(in ops, k), at32(in originals, k));
+            }
+            let mut called: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            called.push(self.value(dest).id);
+            ins_jump(inout b, join, in called.as_slice());
+            switch_to_block(inout b, no);
+            ins_trap(inout b, trap_user(INDIRECT_TRAP));
+            switch_to_block(inout b, join);
+            joined
         } else if kind == INST_RAISE {
             // `Codegen::perform` of `Fail::raise` (#2657): the error's
             // `ir_temp` read back, then the handler clause in scope (the
@@ -6277,15 +6512,7 @@ impl Body {
             let mut ti: u64 = 0;
             for k in 0..nargs {
                 let tag = w.next();
-                if tag == ARG_IN {
-                    let read = w.next();
-                    if ti >= n {
-                        return false;
-                    }
-                    let tv = Var { id: at32(in temps, ti) };
-                    ti = wrapping_add(ti, 1);
-                    args.push(body_operand(inout b, tv, read, self.optimize).id);
-                } else if tag == ARG_INOUT {
+                if tag == ARG_INOUT {
                     let l = w.next();
                     let lane = w.next();
                     if l >= self.locals.len() {
@@ -6312,36 +6539,16 @@ impl Body {
                     lent_ptrs.push(ptr.id);
                     lent_lanes.push(lane);
                     args.push(ptr.id);
-                } else if tag == ARG_COPY {
-                    let copied = w.next();
-                    if ti >= n {
-                        return false;
-                    }
-                    let tv = Var { id: at32(in temps, ti) };
-                    ti = wrapping_add(ti, 1);
-                    let from = use_var(inout b, tv);
-                    let to = self.storage(inout b, in m, copied);
-                    copy_words(inout b, from, to, copied);
-                    args.push(to.id);
-                } else if tag == ARG_PLACE {
-                    // A struct or slice place lent `inout` (#2829): its
-                    // address (`Codegen::address`), nothing restored.
-                    // A slice's header is copied into fresh storage first
-                    // (`expr` of the local).
-                    let l = w.next();
-                    let copied = w.next();
-                    if l >= self.locals.len() {
-                        return false;
-                    }
-                    let address = self.place(inout b, inout w, l);
-                    if copied == 0 {
-                        args.push(address.id);
-                    } else {
-                        let to = self.storage(inout b, in m, copied);
-                        copy_words(inout b, address, to, copied);
-                        args.push(to.id);
-                    }
-                } else {
+                } else if !self.lend_arg(
+                    inout b,
+                    inout m,
+                    inout w,
+                    tag,
+                    in temps,
+                    n,
+                    inout ti,
+                    inout args
+                ) {
                     return false;
                 }
             }
@@ -7627,8 +7834,9 @@ impl Body {
                 let storage = alloc(inout b, in m, wrapping_u32(size));
                 // `DROP_SLOTS_STR` zeroes a string's header word by word.
                 if self.field_slot_is_string(at) {
+                    // One zero for the three words (`Codegen::zero`).
+                    let z = ins_iconst(inout b, ty_i64(), 0);
                     for word in 0..STRING_HEADER_WORDS {
-                        let z = ins_iconst(inout b, ty_i64(), 0);
                         ins_store(
                             inout b,
                             PLAIN,
@@ -7727,8 +7935,9 @@ impl Body {
                 if !self.inst(inout b, inout m, inout w) {
                     return false;
                 }
+                self.abort_drop = Value { id: invalid() };
             }
-            if self.join == invalid() && !self.preheader_views(inout b, bi) {
+            if !self.preheader_views(inout b, bi) {
                 return false;
             }
             if !self.terminator(inout b, inout m, inout w) {
@@ -7825,6 +8034,7 @@ impl Body {
         self.scapture_size.push(capture_size);
         self.saddr.push(address);
         self.sreg.push(if register { 1 } else { 0 });
+        self.sbound.push(0);
         slot
     }
 
@@ -7899,6 +8109,76 @@ impl Body {
         self.sslots.push(slot);
     }
 
+    // One argument of a call that lends its places (`call_function_into`'s
+    // argument loop), other than a scalar local lent `inout`: an `in` one read
+    // back from its temporary, a copy of a slice header (a view with no place),
+    // or a struct or slice place's address (#2829), a slice's header copied
+    // into fresh storage first (`expr` of the local). False for any other tag.
+    fn lend_arg(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        tag: u64,
+        in temps: ChunkSeq[u32],
+        n: u64,
+        inout ti: u64,
+        inout args: ChunkSeq[u32]
+    ) -> bool eff [Ffi[Cranelift]] {
+        if tag == ARG_IN {
+            let read = w.next();
+            if ti >= n {
+                return false;
+            }
+            let tv = Var { id: at32(in temps, ti) };
+            ti = wrapping_add(ti, 1);
+            args.push(body_operand(inout b, tv, read, self.optimize).id);
+            return true;
+        }
+        if tag == ARG_COPY {
+            let copied = w.next();
+            if ti >= n {
+                return false;
+            }
+            let tv = Var { id: at32(in temps, ti) };
+            ti = wrapping_add(ti, 1);
+            let from = use_var(inout b, tv);
+            let to = self.storage(inout b, in m, copied);
+            copy_words(inout b, from, to, copied);
+            args.push(to.id);
+            return true;
+        }
+        if tag == ARG_PLACE {
+            let l = w.next();
+            let copied = w.next();
+            if l >= self.locals.len() {
+                return false;
+            }
+            let address = self.place(inout b, inout w, l);
+            if copied == 0 {
+                args.push(address.id);
+            } else {
+                let to = self.storage(inout b, in m, copied);
+                copy_words(inout b, address, to, copied);
+                args.push(to.id);
+            }
+            return true;
+        }
+        false
+    }
+
+    // `call_function_into`'s binding of an inlined callee's parameter (#5717):
+    // `bind_name` of `v` under `name`, the slot marked as a bound parameter.
+    fn bind_param(inout self, inout b: Builder, name: u64, v: Value) eff [Ffi[Cranelift]] {
+        let ty = value_type(inout b, v);
+        let var = declare_var(inout b, ty);
+        def_var(inout b, var, v);
+        let slot = self.new_slot(var.id, 0, invalid(), false);
+        let _ = self.sbound.try_set(slot, 1);
+        self.snames.push(name);
+        self.sslots.push(slot);
+    }
+
     // A nested graph (`shared_control`, #2657) whose words start at `w`:
     // its join block of the result's lane, the graph (`ir_graph_at` with a
     // join), then the join's parameter.
@@ -7911,6 +8191,7 @@ impl Body {
         let len = w.next();
         let end = wrapping_add(w.at, len);
         let lane = w.next();
+        self.pending_pre = read_nested_pre_views(inout w);
         let join = create_block(inout b);
         let p = append_block_param(inout b, join, lane_type(lane));
         if !self.graph(inout b, inout m, inout w, join) || w.at != end {
@@ -7934,6 +8215,12 @@ impl Body {
         join: Block
     ) -> bool eff [Ffi[Cranelift]] {
         let saved_loc = self.cur_loc;
+        // The nested graph's own preheader views stand for the function's
+        // while it is emitted.
+        let mut pre_views: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        swap(inout pre_views, inout self.pending_pre);
+        swap(inout pre_views, inout self.pre_views);
+        let mut local_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut blocks: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut locals: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -7953,6 +8240,8 @@ impl Body {
         let mut hslot_values: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut hslots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut placed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // Its fused reads are its own: a value index names a read in its graph only.
+        let mut fused: ChunkSeq[u64] = ChunkSeq::new[u64]();
         swap(inout entry_reads, inout self.entry_reads);
         swap(inout header_words, inout self.header_words);
         swap(inout blocks, inout self.blocks);
@@ -7969,6 +8258,7 @@ impl Body {
         swap(inout hslot_values, inout self.hslot_values);
         swap(inout hslots, inout self.hslots);
         swap(inout placed, inout self.placed);
+        swap(inout fused, inout self.fused);
         let refresh_all = self.refresh_all;
         let outer_join = self.join;
         if outer_join == invalid() {
@@ -8021,6 +8311,7 @@ impl Body {
         let nl = w.next();
         for k in 0..nl {
             let name = w.next();
+            local_names.push(name);
             let lane = w.next();
             let kind_word = w.next();
             // A drop slot's storage size and tree follow its kind.
@@ -8041,6 +8332,14 @@ impl Body {
                 slot = self.new_slot(var, 0, invalid(), register);
                 self.snames.push(name);
                 self.sslots.push(slot);
+            } else if at64(in self.sbound, slot) != 0
+                && self.optimize
+                && (kind_word & NESTED_REGISTER) != 0
+                && at32(in self.saddr, slot) == invalid()
+            {
+                // A parameter the call bound for this graph stays a register
+                // when the graph's `register_locals` keep it one (#1278).
+                let _ = self.sreg.try_set(slot, 1);
             }
             self.locals.push(at32(in self.svar, slot));
             self.kinds.push(kind_word & KIND_MASK);
@@ -8070,7 +8369,9 @@ impl Body {
                 }
             }
         }
+        name_pre_views(inout self.pre_views, in local_names);
         let ok = self.graph_rest(inout b, inout m, inout w, nb);
+        swap(inout pre_views, inout self.pre_views);
         self.drops.truncate(saved_drops);
         self.fn_locals.truncate(saved_locals);
         self.fn_addresses.truncate(saved_locals);
@@ -8092,6 +8393,7 @@ impl Body {
         swap(inout hslot_values, inout self.hslot_values);
         swap(inout hslots, inout self.hslots);
         swap(inout placed, inout self.placed);
+        swap(inout fused, inout self.fused);
         self.refresh_all = refresh_all;
         self.join = outer_join;
         if self.locations {
@@ -8952,8 +9254,11 @@ fn emit_body_words_why_divs(
             why = DECLINE_NO_CALLEE;
             return DECLINED;
         }
+        // A call the walk expands is a call the plan expands too, and the
+        // other way round (#5717).
         let word = at64(in callees, k);
-        if word != NO_CALLEE && (word & INLINE_CALL) != 0 {
+        let expands = word != NO_CALLEE && (word & INLINE_CALL) != 0;
+        if expands != has_call(in builtin_calls, k | INLINE_CALL_SLOT) {
             why = DECLINE_INLINE_CALL;
             return DECLINED;
         }
@@ -8984,6 +9289,7 @@ fn emit_body_words_why_divs(
         vtables: vtable_words,
         record: record,
         fail_lane: fail_lane,
+        abort_drop: Value { id: invalid() },
         sret: sret,
         homes: homes,
         result_words: result_words,
@@ -8999,12 +9305,14 @@ fn emit_body_words_why_divs(
         drop_base: 0,
         field_slots: ChunkSeq::new[u64](),
         early_temps: ChunkSeq::new[u32](),
+        tags: 0,
         field_trees: ChunkSeq::new[u64](),
         runtime: ChunkSeq::new[u64](),
         fused: ChunkSeq::new[u64](),
         views: ChunkSeq::new[u64](),
         nviews: 0,
         pre_views: ChunkSeq::new[u64](),
+        pending_pre: ChunkSeq::new[u64](),
         header_words: ChunkSeq::new[u64](),
         join: invalid(),
         cur_loc: NO_LOCATION,
@@ -9012,6 +9320,7 @@ fn emit_body_words_why_divs(
         scapture_size: ChunkSeq::new[u64](),
         saddr: ChunkSeq::new[u32](),
         sreg: ChunkSeq::new[u64](),
+        sbound: ChunkSeq::new[u64](),
         snames: ChunkSeq::new[u64](),
         sslots: ChunkSeq::new[u64](),
         hexit: ChunkSeq::new[u32](),
@@ -9080,6 +9389,10 @@ fn emit_body_words_why_divs(
         let mut spilled = !optimize || (kind_word & HANDLER_HOME) != 0;
         // A local lent to a call that may fail keeps its slot on the
         // optimize path too (#2614).
+        let zero_slot = entry >= LOCAL_ZERO_SLOT;
+        if zero_slot {
+            entry = wrapping_sub(entry, LOCAL_ZERO_SLOT);
+        }
         if entry >= LOCAL_HOME {
             entry = wrapping_sub(entry, LOCAL_HOME);
             spilled = true;
@@ -9110,6 +9423,14 @@ fn emit_body_words_why_divs(
             s.locals.push(zeroed(inout b, entry));
         }
         s.addresses.push(address);
+        // The optimize path keeps the zero-sized storage (`alloc_zeroed`'s
+        // slot and its address, named once more as the local's home); the
+        // unoptimized one spills the word like any local.
+        if zero_slot && optimize {
+            let slot = create_stack_slot(inout b, ZERO_SLOT_BYTES, SLOT_ALIGN_SHIFT);
+            let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+            let again = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+        }
         // A parameter with an address has no slot or register of its own.
         if spilled && address == invalid() {
             s.spill(inout b, in m, k);
@@ -9126,6 +9447,31 @@ fn emit_body_words_why_divs(
         wide_divs.push(at64(in s.wide_divs, k));
     }
     HANDLED
+}
+
+// A nested graph's preheader views at `w`: their count, then each one's
+// word, read count, reads, field offsets and block, as `PRE_VIEW_*` rows
+// (the layout of the function's own, whose root is named, not numbered).
+fn read_nested_pre_views(inout w: Words) -> ChunkSeq[u64] {
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..w.next() {
+        let word = w.next();
+        let nr = w.next();
+        let steps = (word >> VIEW_STEPS_SHIFT) & VIEW_STEPS_MASK;
+        let mut rest: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..wrapping_add(nr, steps) {
+            rest.push(w.next());
+        }
+        rows.push((word & VIEW_PARAM_MASK) | (word & PREHEADER_NAMED));
+        rows.push(if (word & PREHEADER_SLICE) != 0 { 1 } else { 0 });
+        rows.push(w.next());
+        rows.push(nr);
+        rows.push(steps);
+        for j in 0..rest.len() {
+            rows.push(at64(in rest, j));
+        }
+    }
+    rows
 }
 
 // The locals of the `pre_views` rows that name their root (`PREHEADER_NAMED`)

@@ -24,6 +24,7 @@ STAGE2_OBJECTS = [
     "bbr",
     "bench",
     "diagnostics",
+    "ebpf",
     "crucible",
     "flux",
     "fmt",
@@ -94,4 +95,9 @@ STAGE2_OBJECTS = [
     "simpulse",
     "hybrid_bounds_hoist",
     "hybrid_tensor_types",
+    "widen",
+    "hybrid_wasm_backend",
+    "hybrid_verified_codegen",
+    "hybrid_sugar",
+    "resonance",
 ]
