@@ -42,22 +42,27 @@ use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, w
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-collect::trace::{trace_prelude};
+use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
-    Arg, Ck, Ex, check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE,
+    ANSWER_WIDTH, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD, QUERY_RECEIVER,
+    QUERY_START, QUERY_WIDTH, check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE,
     FROZEN_OWNED_CALLEE
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
-use @vesper/check-pact::{declaration_diagnostics};
+use @vesper/check-data::util::{add, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-pact::{
+    ST_OK, declaration_diagnostics, resolve_trait_call, session_is_ok, session_open
+};
 use @vesper/check-tensor-types::{TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
-    checked_typing_input_words_of, pact_declaration_input_words_of,
+    checked_typing_input_words_of, pact_declaration_input_words_of, pact_session_input_words_of,
     plain_conformance_input_words_of, STANDALONE_PACT_IDENTITY
 };
 use @vesper-std/arena::{idx_from_raw};
+use self::adt_bounds::{maybe_exceeds_bounds};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::declarations::{maybe_declaration_error};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
@@ -66,10 +71,15 @@ use self::linear::{
     FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error};
-use self::scopes::{unscoped_generic};
+use self::pact_ast::{pact_pass1_ast, pact_pass1_text};
+use self::projections::{projections_of};
+use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::trace::{TRACE_BEACON_ONLY, trace_rules_may_fire};
 
 const NONE32: u32 = 4294967295;
+// The type arguments of the region handles (`regions::validate_type`).
+const REGION_BOX_ARGS: u32 = 2;
+const WATERMARK_ARGS: u32 = 1;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
 const WORD_BYTES: u64 = 8;
@@ -707,7 +717,46 @@ fn vector_shape_valid(in ck: Ck, ty: u32, lane: u32) -> bool {
     total == VECTOR_BITS_128 || total == VECTOR_BITS_256 || total == VECTOR_BITS_512
 }
 
-fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
+// Whether the type name `name` is a decimal number (a lane count).
+fn numeric_name(in ck: Ck, name: u32) -> bool {
+    let digits = ck.ctx.names.size(name);
+    if digits == 0 {
+        return false;
+    }
+    for i in 0..digits {
+        if !is_digit(ck.ctx.names.byte(name, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// A `RegionBox[r, T]` (two arguments) or `Watermark[r]` (one) whose first
+// argument is a bare label, which the source spells as a row variable.
+fn valid_region_handle(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    let arity = if node.name == ck.ctx.world.k.region_box {
+        REGION_BOX_ARGS
+    } else {
+        WATERMARK_ARGS
+    };
+    if node.n != arity {
+        return false;
+    }
+    let arg = ck.ctx.types.arg(ty, 0);
+    // A capability row (`regions::row_label`), or the source's row variable.
+    if row_label(in ck, arg) != 0 {
+        return true;
+    }
+    let first = ck.ctx.types.node(arg);
+    if first.kind != TyKind::Row {
+        return false;
+    }
+    let row = ck.ctx.types.row(first.r2);
+    row.n == 0 && row.tail != 0
+}
+
+fn maybe_invalid_type(inout ck: Ck, input_types: u64, numeric_ok: bool) -> bool {
     let k = ck.ctx.world.k;
     let generics = generic_names(in ck);
     // The profile of an `Isa[P]` row entry is not read as a type either.
@@ -729,6 +778,10 @@ fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
         if contains32(in lanes, wrapping_u32(t)) || contains32(in profiles, wrapping_u32(t)) {
             continue;
         }
+        // A lane count the source writes only where its shape is checked.
+        if numeric_ok && node.n == 0 && numeric_name(in ck, node.name) {
+            continue;
+        }
         let lane = vector_lane(in ck, wrapping_u32(t));
         if lane != NONE32 {
             if !vector_shape_valid(in ck, wrapping_u32(t), lane) {
@@ -742,17 +795,6 @@ fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
             let decl = ck.ctx.world.adt(adt);
             if widen_u64(decl.gn) != widen_u64(node.n) {
                 return true;
-            }
-            // `generic_bounds` (E0205) of a bounded or row generic.
-            for j in 0..widen_u64(decl.gn) {
-                let g = ck.ctx.world.generic(wrapping_add(widen_u64(decl.ga), j));
-                // A row generic takes a row (an effect-row argument of a
-                // different kind is E0205); a type generic takes no row.
-                let arg = u32_at(in ck.ctx.types.items, wrapping_add(widen_u64(node.a), j));
-                let is_row = ck.ctx.types.node(arg).kind == TyKind::Row;
-                if g.row != is_row || (!g.row && g.bound < TyMode::Linear) {
-                    return true;
-                }
             }
             continue;
         }
@@ -776,6 +818,18 @@ fn maybe_invalid_type(inout ck: Ck, input_types: u64) -> bool {
                 return true;
             }
             continue;
+        }
+        // `regions::validate_type` (E0797): the arity of a region handle, a
+        // capability named by a bare label, and no second region argument
+        // of `TiledSeq`.
+        if name == k.region_box || name == k.watermark {
+            if !valid_region_handle(in ck, wrapping_u32(t)) {
+                return true;
+            }
+            continue;
+        }
+        if name == k.tiled_seq && node.n != 1 {
+            return true;
         }
         let builtin = name == k.dyn_
             || name == k.region_box
@@ -1218,16 +1272,102 @@ fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> 
     // Plain conformances are `impl` blocks of their types for core typing.
     if standalone {
         match plain_conformance_module(in source, in a) {
-            Option::Some(plain) => return checked_typed(in source, in plain, true, inout d),
+            Option::Some(plain) =>
+                return checked_typed(in source, in plain, true, in a, false, inout d),
             Option::None => (),
         }
     }
-    checked_typed(in source, in a, false, inout d)
+    // The first pass over the trait frontend's module, its trait calls
+    // resolved by Pact (the resolver hook, #5785). Bounds stay with Rust.
+    if standalone && a.m_bounds.len() == 0 {
+        match pact_pass1_ast(in source, in a) {
+            Option::Some(first) =>
+                return checked_typed(in source, in first, true, in a, true, inout d),
+            Option::None => (),
+        }
+    }
+    checked_typed(in source, in a, false, in a, false, inout d)
+}
+
+// The most core typing runs the resolver loop makes: a chained trait call's
+// receiver type needs the answers of the calls before it, one run each.
+const MAX_RESOLVE_RUNS: u64 = 8;
+
+// One run of core typing over the stream `bytes`, with `answers` for its
+// trait calls, and the number of types the input held.
+fn typed_run(in bytes: ChunkSeq[u8], in answers: ChunkSeq[u64]) -> (Ck, u64) {
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let input_types = ctx.types.nodes.len();
+    let mut ck = ck_new(sink ctx);
+    ck.answers.extend(in answers.as_slice());
+    check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    (ck, input_types)
+}
+
+// Answers the trait calls `ck` queried that Pact resolves (`resolve_call_one`
+// over a session of the module `original`), appending them to `answers`.
+// Calls in generic functions and calls Pact reports on stay queried, which
+// declines the function. Whether any call was answered.
+fn answer_queries(in ck: Ck, in original: Ast, inout answers: ChunkSeq[u64]) -> bool {
+    let words = match pact_session_input_words_of(in original) {
+        Option::Some(words) => words,
+        Option::None => return false,
+    };
+    let session_bytes = stream_bytes(in words, 0);
+    let mut session = session_open(in session_bytes.as_slice());
+    if !session_is_ok(in session) {
+        return false;
+    }
+    let mut grown = false;
+    for q in 0..ck.queries.len() / QUERY_WIDTH {
+        let row = wrapping_mul(q, QUERY_WIDTH);
+        let start = u64_at(in ck.queries, add(row, QUERY_START));
+        let end = u64_at(in ck.queries, add(row, QUERY_END));
+        let method = n32(u64_at(in ck.queries, add(row, QUERY_METHOD)));
+        let receiver = n32(u64_at(in ck.queries, add(row, QUERY_RECEIVER)));
+        let enclosing = ck.fsig(n32(u64_at(in ck.queries, add(row, QUERY_ENCLOSING))));
+        if enclosing.generic_count != 0 {
+            continue;
+        }
+        let outcome = resolve_trait_call(
+            inout session,
+            in ck.ctx.types,
+            in ck.ctx.names,
+            enclosing.name,
+            method,
+            false,
+            receiver,
+            start,
+            end
+        );
+        if outcome.status != ST_OK {
+            continue;
+        }
+        let function = ck.ctx.names.lookup(in outcome.text.as_slice());
+        if function == NONE32 || fn_index(in ck, function) == NONE32 {
+            continue;
+        }
+        answers.push(start);
+        answers.push(end);
+        answers.push(w(function));
+        grown = true;
+    }
+    grown
 }
 
 // `checked_of` once the Pact declarations passed. `plain`: `a` is a
 // `plain_conformance_module`, whose frontend syntax is already accounted for.
-fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> ChunkSeq[u8] {
+// `original`, with `resolving`, is the module whose declarations the Pact
+// session answers the trait calls of `a` from.
+fn checked_typed(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    inout d: Diags
+) -> ChunkSeq[u8] {
     let words = if plain {
         plain_conformance_input_words_of(in source, in a)
     } else {
@@ -1246,11 +1386,18 @@ fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> Chun
         return reason_text(in REASON_FRONTEND);
     }
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
-    let mut reader = Reader { pos: 0 };
-    let ctx = read_ctx(inout reader, in bytes.as_slice());
-    let input_types = ctx.types.nodes.len();
-    let mut ck = ck_new(sink ctx);
-    check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    let mut answers = ChunkSeq::new[u64]();
+    let (first, input_types) = typed_run(in bytes, in answers);
+    let mut ck = first;
+    if resolving {
+        for _ in 0..MAX_RESOLVE_RUNS {
+            if ck.queries.len() == 0 || !answer_queries(in ck, in original, inout answers) {
+                break;
+            }
+            let (next, _) = typed_run(in bytes, in answers);
+            ck = next;
+        }
+    }
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
@@ -1267,7 +1414,10 @@ fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> Chun
     // A world with no diagnostics yet is clean only once the guards below
     // pass too: the checks after them are `post_checks_from_source`'s.
     let clean = d.rows.len() == 0;
-    if maybe_invalid_type(inout ck, input_types) {
+    if maybe_invalid_type(inout ck, input_types, !stray_numeric_type(in a)) {
+        return reason_text(in REASON_UNKNOWN_TYPE);
+    }
+    if maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck)) {
         return reason_text(in REASON_UNKNOWN_TYPE);
     }
     if unscoped_generic(inout ck, in source, in a) {
@@ -1278,7 +1428,8 @@ fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> Chun
     }
     let user = source_params(in ck, in a);
     let mut unwinds = ChunkSeq::new[FailUnwind]();
-    let ownership = maybe_ownership_error(inout ck, in user, inout unwinds);
+    let proj = projections_of(inout ck, in a);
+    let ownership = maybe_ownership_error(inout ck, in user, inout unwinds, in proj);
     if ownership.len() != 0 {
         return reason_text(in ownership);
     }
@@ -1471,6 +1622,11 @@ fn checked_fields_in(in source: Str, in a: Ast, standalone: bool) -> CheckedFiel
         }
     }
     CheckedFields::Fields(count, r#out)
+}
+
+// `pact_pass1_text` (pact_ast.ves), as an entry of the package.
+pub fn pact_pass1_dump(in source: Str) -> ChunkSeq[u64] {
+    pact_pass1_text(in source)
 }
 
 // `checked_fields` for the differential: `pack_text` of a tag byte

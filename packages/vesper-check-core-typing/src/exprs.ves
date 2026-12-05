@@ -242,6 +242,20 @@ const EXTRA_ROW_START: u64 = 0;
 const EXTRA_ROW_END: u64 = 1;
 const EXTRA_ROW_TYPE: u64 = 2;
 const EXTRA_ROW_WIDTH: u64 = 3;
+// `Ck::answers` rows: the trait call's span and the symbol of the world
+// function (generated conformance, bound or vtable stub) that answers it.
+pub const ANSWER_START: u64 = 0;
+pub const ANSWER_END: u64 = 1;
+pub const ANSWER_FN: u64 = 2;
+pub const ANSWER_WIDTH: u64 = 3;
+// `Ck::queries` rows: the trait call's span, the method symbol, the
+// receiver type and the enclosing function's index.
+pub const QUERY_START: u64 = 0;
+pub const QUERY_END: u64 = 1;
+pub const QUERY_METHOD: u64 = 2;
+pub const QUERY_RECEIVER: u64 = 3;
+pub const QUERY_ENCLOSING: u64 = 4;
+pub const QUERY_WIDTH: u64 = 5;
 // A call row (`Ck::calls`): start, end, variable count.
 const CALL_ROW_COUNT: u64 = 2;
 const CALL_ROW_WIDTH: u64 = 3;
@@ -432,7 +446,10 @@ pub copy struct Bind {
     bound_bytes_view: bool,
     mutable: bool,
     // The binding's pattern (NONE32 for a parameter or a continuation).
-    pat: u32
+    pat: u32,
+    // Where the binder starts in the source: with the name, it names the
+    // binding for the diagnostics' scope-aware ownership checks.
+    site: u64
 }
 
 copy struct BoundBytesView {
@@ -522,6 +539,9 @@ pub struct Ck {
     field_base_types: ChunkSeq[u32],
     // Mutable places and calls that do not borrow, tracked separately.
     frozen_facts: ChunkSeq[u8],
+    // expression id -> the binder start of the binding a name or place root
+    // resolves to (`NONE64`: unresolved)
+    ex_sites: ChunkSeq[u64],
     // A resolved shared operand or the initializer of a bounded shared
     // byte view.
     shared_view_args: ChunkSeq[bool],
@@ -594,6 +614,12 @@ pub struct Ck {
     // Every method name a trait in scope declares (`traits.resolve` finds
     // no trait for any other name).
     pub trait_methods: ChunkSeq[u32],
+    // The resolver hook (`TraitCalls::resolve`) as a table: the driver puts
+    // the answered trait calls here before `check_exprs`, `ANSWER_*` rows
+    // keyed by call span, and reads the unanswered ones from `queries`
+    // (`QUERY_*` rows) afterwards.
+    pub answers: ChunkSeq[u64],
+    pub queries: ChunkSeq[u64],
     // The failing operations' facts (opfacts.ves).
     facts: OpFacts,
 }
@@ -671,6 +697,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_types: ChunkSeq::new[u32](),
         field_base_types: ChunkSeq::new[u32](),
         frozen_facts: ChunkSeq::new[u8](),
+        ex_sites: ChunkSeq::new[u64](),
         shared_view_args: ChunkSeq::new[bool](),
         skip: false,
         lent_element: NONE64,
@@ -707,6 +734,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         extra_rows: ChunkSeq::new[u64](),
         range_sym: 0,
         trait_methods: ChunkSeq::new[u32](),
+        answers: ChunkSeq::new[u64](),
+        queries: ChunkSeq::new[u64](),
         facts: facts_new(),
     };
     let pats = pats_new(inout ck.ctx.names);
@@ -848,6 +877,7 @@ fn push_ex(inout ck: Ck, ex: Ex) -> u32 {
     ck.ex_types.push(NONE32);
     ck.field_base_types.push(NONE32);
     ck.frozen_facts.push(FROZEN_UNKNOWN);
+    ck.ex_sites.push(NONE64);
     ck.shared_view_args.push(false);
     id
 }
@@ -1559,11 +1589,19 @@ pub fn binding(in ck: Ck, i: u32) -> Bind {
     match ck.env.try_get(w(i)) {
         Option::Some(x) => x,
         Option::None =>
-            Bind { name: 0, ty: 0, pass: 0, pat: NONE32, bound_bytes_view: false, mutable: false },
+            Bind {
+                name: 0,
+                ty: 0,
+                pass: 0,
+                pat: NONE32,
+                bound_bytes_view: false,
+                mutable: false,
+                site: NONE64
+            },
     }
 }
 
-fn bind_name(inout ck: Ck, name: u32, ty: u32, pass: u8, pat: u32) {
+fn bind_name(inout ck: Ck, name: u32, ty: u32, pass: u8, pat: u32, site: u64) {
     note(inout ck, ty);
     note_pattern(inout ck.facts, pat, ty);
     ck.env.push(Bind {
@@ -1572,7 +1610,8 @@ fn bind_name(inout ck: Ck, name: u32, ty: u32, pass: u8, pat: u32) {
         pass: pass,
         pat: pat,
         bound_bytes_view: false,
-        mutable: false
+        mutable: false,
+        site: site
     });
 }
 
@@ -1691,6 +1730,35 @@ pub fn expr(inout ck: Ck, e: u32) -> u32 {
     expr_expected(inout ck, e, hole)
 }
 
+// The binder start of the binding the name or place root `e` resolves to in
+// the current scope, recorded for `ex_site`.
+fn record_site(inout ck: Ck, e: u32) {
+    let mut at = e;
+    for guard in 0..ck.exs.len() {
+        let ex = ck.ex(at);
+        if ex.kind == E_NAME {
+            if ex.y == 0 {
+                let bind = lookup(in ck, ex.x);
+                if bind != NONE32 {
+                    let site = binding(in ck, bind).site;
+                    let set = ck.ex_sites.try_set(w(at), site);
+                }
+            }
+            return;
+        }
+        if ex.kind != E_FIELD && ex.kind != E_INDEX {
+            return;
+        }
+        at = ex.x;
+    }
+}
+
+// The binder start of the binding the name or place root `e` resolves to,
+// or `NONE64` when core typing did not resolve it.
+pub fn ex_site(in ck: Ck, e: u32) -> u64 {
+    ck.ex_sites.try_get(w(e)).unwrap_or(NONE64)
+}
+
 // `Checker::expr_expected`.
 pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
@@ -1698,6 +1766,12 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
         return hole;
     }
     let ex = ck.ex(e);
+    if ck.skip == false {
+        record_site(inout ck, e);
+        if ex.kind == E_CALL {
+            record_site(inout ck, ex.x);
+        }
+    }
     let ty = if ex.kind == E_INT {
         int_literal(inout ck, ex, expected)
     } else if ex.kind == E_FLOAT {
@@ -3114,7 +3188,7 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
         return;
     }
     if pat.kind == P_BIND {
-        bind_name(inout ck, extra.name, ty, pass, pat_id);
+        bind_name(inout ck, extra.name, ty, pass, pat_id, extra.start);
         return;
     }
     if pat.kind == P_RANGE {
@@ -3853,7 +3927,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let env_mark = ck.env.len();
     for i in 0..w(sig.param_count) {
         let param = ck.param(add(w(sig.param_start), i));
-        bind_name(inout ck, param.name, u32_at(in params, i), param.pass, NONE32);
+        bind_name(inout ck, param.name, u32_at(in params, i), param.pass, NONE32, param.start);
     }
     let body_actual = expr_expected(inout ck, ex.x, result);
     let body_ex = ck.ex(ex.x);
@@ -5682,13 +5756,51 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
     } else {
         inherent
     };
+    let method_index = if method_index == NONE32 {
+        trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end)
+    } else {
+        method_index
+    };
     if method_index == NONE32 {
-        // Another trait method (`trait_call`): not ported yet.
+        // An unanswered trait method (`trait_call`): queried, not typed.
         ck.skip = true;
         return hole;
     }
     let sig = ck.fsig(method_index);
     apply(inout ck, sig, ex, callee.x, expected)
+}
+
+// The world function the driver answered the trait call at `start..end`
+// with, or NONE32. With no answer the call is queried (once per span) when
+// some trait declares `method`, and the caller skips the function.
+pub fn trait_call_index(inout ck: Ck, receiver_ty: u32, method: u32, start: u64, end: u64) -> u32 {
+    let answers = ck.answers.len() / ANSWER_WIDTH;
+    for a in 0..answers {
+        let row = wrapping_mul(a, ANSWER_WIDTH);
+        if u64_at(in ck.answers, add(row, ANSWER_START)) == start
+            && u64_at(in ck.answers, add(row, ANSWER_END)) == end
+        {
+            return fn_index(in ck, n32(u64_at(in ck.answers, add(row, ANSWER_FN))));
+        }
+    }
+    if !trait_method(in ck, method) {
+        return NONE32;
+    }
+    let queried = ck.queries.len() / QUERY_WIDTH;
+    for q in 0..queried {
+        let row = wrapping_mul(q, QUERY_WIDTH);
+        if u64_at(in ck.queries, add(row, QUERY_START)) == start
+            && u64_at(in ck.queries, add(row, QUERY_END)) == end
+        {
+            return NONE32;
+        }
+    }
+    ck.queries.push(start);
+    ck.queries.push(end);
+    ck.queries.push(w(method));
+    ck.queries.push(w(receiver_ty));
+    ck.queries.push(w(ck.current));
+    NONE32
 }
 
 // Whether `callee` is `len` on an array (`arrays::element`: a non-empty
@@ -6093,6 +6205,11 @@ fn apply_args(
         }
         let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut place = place_of(in ck, arg.expr, inout path);
+        if place != NONE32 {
+            // A place argument reads its root binding even where the
+            // argument is only peeked at (a projected parameter).
+            record_site(inout ck, arg.expr);
+        }
         if place != NONE32 && param.pass == P_INOUT {
             let bind = lookup(in ck, place);
             mark_mutable_place(inout ck, arg.expr, bind);
@@ -6342,7 +6459,7 @@ fn run_body(
     for i in 0..w(sig.param_count) {
         let param = ck.param(add(w(sig.param_start), i));
         let ty = bind_capabilities(inout ck, param.ty, sig);
-        bind_name(inout ck, param.name, ty, param.pass, NONE32);
+        bind_name(inout ck, param.name, ty, param.pass, NONE32, param.start);
         if param.pass == P_INOUT || param.pass == P_SINK {
             let index = wrapping_sub(ck.env.len(), 1);
             let mut local = binding(in ck, n32(index));
