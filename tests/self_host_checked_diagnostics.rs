@@ -1556,6 +1556,89 @@ const PLAIN_CONFORMANCE_SOURCES: &[&str] = &[
     "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; let moved = c; c.area() }",
 ];
 
+/// Conformances the plain rewrite declines (to a primitive type, or beside an
+/// inherent method of the same name) whose trait calls Pact resolves through
+/// the answer loop (#5785): single calls, chains that need one run per link,
+/// and calls Pact reports on, which stay with Rust.
+const RESOLVED_CONFORMANCE_SOURCES: &[&str] = &[
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x = 5; x.show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; x.show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { true } } fn main() -> i64 { 0 }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; let y: bool = x.show(); 0 }",
+    "trait Double { fn double(in self) -> i64; } trait Show { fn show(in self) -> i64; } impl Double for i64 { fn double(in self) -> i64 { self } } impl Show for i64 { fn show(in self) -> i64 { self.double() } } fn main() -> i64 { let x: i64 = 5; x.double().show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for bool { fn show(in self) -> i64 { 1 } } fn main() -> i64 { let b = true; b.show() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Circle { fn area(in self) -> i64 { 1 } } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Sized2 { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { 1 } } impl Sized2 for Circle { fn area(in self) -> i64 { 2 } } fn main() -> i64 { let c = Circle { r: 3 }; c.area() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let b = true; b.show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn total[T](x: T) -> i64 { x.show() } fn main() -> i64 { 0 }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn make() -> i64 { 2 } fn main() -> i64 { make().show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; Show::show(x) }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; let y: bool = Show::show(x); 0 }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; Show::missing(x) }",
+    "trait Show { fn show(in self) -> i64; } impl Show for bool { fn show(in self) -> i64 { 1 } } fn main() -> i64 { let x: i64 = 5; Show::show(x) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Sized2 { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { 1 } } impl Sized2 for Circle { fn area(in self) -> i64 { 2 } } fn main() -> i64 { let c = Circle { r: 3 }; Shape::area(c) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Circle { fn area(in self) -> i64 { 1 } } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; Shape::area(c) }",
+];
+
+/// Bounded and generic functions whose trait calls Pact resolves in their
+/// scope (#5785): a bound stub answers a call on a bounded parameter, an
+/// unbounded one is E0607. Pass 2 (monomorphization) is Rust's yet, so a
+/// module whose first pass is clean stays declined; the first pass's
+/// diagnostics are certified.
+const BOUNDED_SOURCES: &[&str] = &[
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.area() } fn main() -> i64 { let c = Circle { r: 3 }; total(c) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { true } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { let a: bool = x.area(); 0 } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T](x: T) -> i64 { x.area() } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { Shape::area(x) } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.area() } fn main() -> i64 { true }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { Shape::missing(x) } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Named { fn id(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.id() } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.area() } fn main() -> i64 { let c = Circle { r: 3 }; total(5) }",
+];
+
+#[test]
+fn bounded_functions_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in BOUNDED_SOURCES.iter().enumerate() {
+        tally.compare(&format!("bounded {i}"), source);
+    }
+    tally.report("bounded sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_BOUNDED_MATCHED,
+        "{} matched",
+        tally.matched
+    );
+}
+
+const MIN_BOUNDED_MATCHED: usize = 1;
+
+#[test]
+fn resolved_conformances_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in RESOLVED_CONFORMANCE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("resolved conformance {i}"), source);
+    }
+    tally.report("resolved conformance sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get("post-checks").copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_RESOLVED_CONFORMANCE_COMPUTED,
+        "{computed} computed"
+    );
+}
+
+const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 14;
+
 #[test]
 fn plain_conformances_match_rust_or_decline() {
     let mut tally = Tally {
@@ -1837,5 +1920,482 @@ fn bounded_generic_programs_certify() {
     ] {
         assert!(rust(source).expect(source).is_empty());
         assert_eq!(vesper(source), Answer::Declined(CERTIFIED.into()));
+    }
+}
+
+/// Programs for the scope-aware and builtin-aware ownership rules, each with
+/// whether Rust accepts it: the accepted ones the chain must certify, the
+/// rejected ones it must not (it answers Rust's diagnostics or declines).
+const OWNERSHIP_RULE_SOURCES: &[(&str, bool)] = &[
+    // Handler clauses of one function bind separate continuations that share
+    // a name: a later clause's `k` is not a use after the move of this one.
+    (
+        "linear effect Ask { fn ask() -> i64; }
+         linear effect Tell { fn tell(sink v: i64) -> i64; }
+         fn main() -> i64 {
+             handle Ask in {
+                 handle Tell in { Tell::tell(Ask::ask()) } with {
+                     return v => v,
+                     tell(v, k) => k(v),
+                 }
+             } with {
+                 return v => v,
+                 ask(k) => k(1),
+             }
+         }",
+        true,
+    ),
+    // Branches of one `if` resume once each.
+    (
+        "linear effect Ask { fn ask() -> i64; }
+         fn main() -> i64 {
+             handle Ask in { Ask::ask() } with {
+                 return v => v,
+                 ask(k) => if true { k(1) } else { k(2) },
+             }
+         }",
+        true,
+    ),
+    // Two resumes in sequence move the continuation twice.
+    (
+        "linear effect Ask { fn ask() -> i64; }
+         fn main() -> i64 {
+             handle Ask in { Ask::ask() } with {
+                 return v => v,
+                 ask(k) => { let a = k(1); k(2) },
+             }
+         }",
+        false,
+    ),
+    // A nested clause's own `k` is not the outer `k` used after it.
+    (
+        "linear effect Ask { fn ask() -> i64; }
+         linear effect Tell { fn tell(sink v: i64) -> i64; }
+         fn main() -> i64 {
+             handle Tell in {
+                 handle Ask in { Ask::ask() } with {
+                     return v => v,
+                     ask(k) => {
+                         let a = handle Tell in { Tell::tell(1) } with {
+                             return v => v,
+                             tell(v, k) => k(v),
+                         };
+                         k(a)
+                     },
+                 }
+             } with {
+                 return v => v,
+                 tell(v, k) => k(v),
+             }
+         }",
+        true,
+    ),
+    // The outer `k` moved before the nested clause is used again after it.
+    (
+        "linear effect Ask { fn ask() -> i64; }
+         linear effect Tell { fn tell(sink v: i64) -> i64; }
+         fn main() -> i64 {
+             handle Tell in {
+                 handle Ask in { Ask::ask() } with {
+                     return v => v,
+                     ask(k) => {
+                         let b = k(1);
+                         let a = handle Tell in { Tell::tell(1) } with {
+                             return v => v,
+                             tell(v, k) => k(v),
+                         };
+                         k(a)
+                     },
+                 }
+             } with {
+                 return v => v,
+                 tell(v, k) => k(v),
+             }
+         }",
+        false,
+    ),
+    // Disjoint views of one sequence split at a shared bound.
+    (
+        "fn split(inout low: Slice[u64], inout high: Slice[u64]) {}
+         fn run() {
+             let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+             let mid: u64 = 1;
+             let n = s.len();
+             split(inout s[0..mid], inout s[mid..n]);
+         }",
+        true,
+    ),
+    // Overlapping intervals.
+    (
+        "fn split(inout low: Slice[u64], inout high: Slice[u64]) {}
+         fn run() {
+             let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+             let mid: u64 = 1;
+             let n = s.len();
+             split(inout s[0..mid], inout s[0..n]);
+         }",
+        false,
+    ),
+    // The shared bound is itself lent `inout` by the call.
+    (
+        "fn three(inout low: Slice[u64], inout high: Slice[u64], inout bound: u64) {}
+         fn run() {
+             let mut s: ChunkSeq[u64] = ChunkSeq::new[u64]();
+             let mut mid: u64 = 1;
+             let n = s.len();
+             three(inout s[0..mid], inout s[mid..n], inout mid);
+         }",
+        false,
+    ),
+    // Byte reads of a text or a byte slice read the receiver.
+    (
+        "fn last(in s: Str) -> u64 {
+             match s.try_byte_at(s.len()) {
+                 Option::Some(b) => 1,
+                 Option::None => 2,
+             }
+         }",
+        true,
+    ),
+    (
+        "fn word(in s: Slice[u8], at: u64) -> u64 {
+             match s.try_read_u32_be(at) {
+                 Option::Some(v) => 1,
+                 Option::None => 2,
+             }
+         }",
+        true,
+    ),
+    // A write through a shared slice parameter.
+    (
+        "fn poke(in s: Slice[u8], at: u64) -> bool { s.try_write_u32_be(at, 1) }",
+        false,
+    ),
+    // A comparison with a text operand borrows both operands.
+    (
+        "fn same(sink a: String, in b: Str) -> u64 {
+             let x: u64 = if a == b { 1 } else { 2 };
+             let y: u64 = if a == b { 3 } else { 4 };
+             wrapping_add(x, y)
+         }",
+        true,
+    ),
+    // Region operations take their operands as values.
+    (
+        "fn main() -> i64 { region r(40) { let x = r.box(5); r.get(x) } }",
+        true,
+    ),
+    (
+        "fn main() -> i64 { region r(40) { let x = r.box(5); r.set(inout x, 6); 0 } }",
+        false,
+    ),
+    // A projected parameter lends only its declared paths: `config` is free.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn append(inout broker.{index, metrics}: Broker, in config: u64) {
+             broker.index = wrapping_add(broker.index, config);
+             broker.metrics = wrapping_add(broker.metrics, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             append(inout broker, in broker.config);
+             broker.index
+         }",
+        true,
+    ),
+    // E0300: a projection that is not a field of the parameter.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn append(inout broker.{index, nope}: Broker) {
+             broker.index = wrapping_add(broker.index, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             append(inout broker);
+             broker.index
+         }",
+        false,
+    ),
+    // E0301: overlapping projections.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn append(inout broker.{index, index}: Broker) {
+             broker.index = wrapping_add(broker.index, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             append(inout broker);
+             broker.index
+         }",
+        false,
+    ),
+    // E0304: a use of the parameter outside its declared paths.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn append(inout broker.{index}: Broker) {
+             broker.index = wrapping_add(broker.index, broker.config);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             append(inout broker);
+             broker.index
+         }",
+        false,
+    ),
+    // Two arguments lend one place through the same projected path.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn bump(inout a.{index}: Broker, inout b.{index}: Broker) {
+             a.index = wrapping_add(a.index, 1);
+             b.index = wrapping_add(b.index, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             bump(inout broker, inout broker);
+             broker.index
+         }",
+        false,
+    ),
+    // Two arguments lend one place through disjoint projected paths.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn bump(inout a.{index}: Broker, inout b.{metrics}: Broker) {
+             a.index = wrapping_add(a.index, 1);
+             b.metrics = wrapping_add(b.metrics, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             bump(inout broker, inout broker);
+             broker.index
+         }",
+        true,
+    ),
+    // A watermark is consumed by rewind.
+    (
+        "         fn main() -> i64 {
+             region r(64) {
+                 let m = r.checkpoint();
+                 let b = r.box(2);
+                 r.rewind(sink m);
+                 7
+             }
+         }",
+        true,
+    ),
+    // A linear payload moved into a box and taken back out.
+    (
+        "linear struct Cell {
+             v: i64
+         }
+         fn main() -> i64 {
+             region r(64) {
+                 let b = r.box(Cell { v: 4 });
+                 let Cell { v } = r.take(sink b);
+                 v
+             }
+         }",
+        true,
+    ),
+    // A watermark that is never consumed.
+    (
+        "         fn main() -> i64 {
+             region r(64) {
+                 let m = r.checkpoint();
+                 7
+             }
+         }",
+        false,
+    ),
+    // A watermark consumed twice.
+    (
+        "         fn main() -> i64 {
+             region r(64) {
+                 let m = r.checkpoint();
+                 r.rewind(sink m);
+                 r.commit(sink m);
+                 7
+             }
+         }",
+        false,
+    ),
+    // A linear payload moved into two boxes.
+    (
+        "linear struct Cell {
+             v: i64
+         }
+         fn main() -> i64 {
+             region r(64) {
+                 let c = Cell { v: 4 };
+                 let a = r.box(c);
+                 let b = r.box(c);
+                 let Cell { v } = r.take(sink a);
+                 let Cell { v: w } = r.take(sink b);
+                 wrapping_add(v, w)
+             }
+         }",
+        false,
+    ),
+    // A taken linear payload that is dropped.
+    (
+        "linear struct Cell {
+             v: i64
+         }
+         fn main() -> i64 {
+             region r(64) {
+                 let a = r.box(Cell { v: 4 });
+                 r.take(sink a);
+                 7
+             }
+         }",
+        false,
+    ),
+    // A sequence of linear elements, drained.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn redeem(sink t: Ticket) -> u64 {
+             let Ticket { id } = t;
+             id
+         }
+         fn run() -> u64 eff [Fail[RuntimeError]] {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             s.push(Ticket { id: 3 });
+             let mut spare: ChunkSeq[u64] = ChunkSeq::new[u64]();
+             spare.push(1);
+             let n = match s.pop() {
+                 Option::Some(t) => redeem(sink t),
+                 Option::None => 0,
+             };
+             ChunkSeq::finish(sink s);
+             wrapping_add(n, spare.len())
+         }
+         fn main() -> u64 {
+             handle Fail[RuntimeError] in {
+                 run()
+             } with {
+                 return x => x,
+                 raise(e, k) => 0,
+             }
+         }",
+        true,
+    ),
+    // A sequence of linear elements that is dropped.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn main() -> u64 {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             s.push(Ticket { id: 3 });
+             0
+         }",
+        false,
+    ),
+    // A popped linear element that is dropped.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn main() -> u64 {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             s.push(Ticket { id: 3 });
+             let n = match s.pop() {
+                 Option::Some(t) => 1,
+                 Option::None => 0,
+             };
+             ChunkSeq::finish(sink s);
+             n
+         }",
+        false,
+    ),
+    // A linear element pushed twice.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn main() -> u64 {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             let t = Ticket { id: 3 };
+             s.push(t);
+             s.push(t);
+             ChunkSeq::finish(sink s);
+             0
+         }",
+        false,
+    ),
+];
+
+#[test]
+fn ownership_rules_certify_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (source, accepted)) in OWNERSHIP_RULE_SOURCES.iter().enumerate() {
+        let name = format!("ownership rule {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
+        let answer = vesper(source);
+        let certified = answer == Answer::Declined(CERTIFIED.into());
+        assert_eq!(certified, *accepted, "{name}: {source}: {answer:?}");
+    }
+    tally.report("ownership rule sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Corpus programs with `inout` projections, linear region handles or linear
+/// sequence elements that Rust accepts certify.
+const OWNERSHIP_PROGRAMS: &[&str] = &[
+    "tests/fixtures/regions/commit_reclaim.ves",
+    "tests/fixtures/regions/fault_stale.ves",
+    "tests/fixtures/regions/linear_take.ves",
+    "tests/fixtures/seq/linear_elements.ves",
+    "examples/projections.ves",
+    "tests/fixtures/highlight/abort_across_inout.ves",
+    "tests/fixtures/highlight/wal_txn.ves",
+    "tests/fixtures/verified_codegen/projections.ves",
+];
+
+#[test]
+fn ownership_programs_certify() {
+    let files = single_files();
+    for wanted in OWNERSHIP_PROGRAMS {
+        let (_, source) = files
+            .iter()
+            .find(|(name, _)| name.ends_with(wanted))
+            .unwrap_or_else(|| panic!("{wanted} is not in the corpus"));
+        assert_eq!(rust(source).expect(wanted), vec![], "{wanted}");
+        assert_eq!(
+            vesper(source),
+            Answer::Declined(CERTIFIED.into()),
+            "{wanted}"
+        );
     }
 }
