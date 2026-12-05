@@ -373,10 +373,11 @@ fn missing_traits_on_function_bounds_match_rust() {
         let source = format!("fn f[T: {name}](x: T) -> u64 {{ 0 }}");
         assert_eq!(vesper_fields(&source), Err("frontend".to_owned()), "{name}");
     }
-    // A clean bounded module needs pass 2 (monomorphization) to certify.
+    // A clean bounded module certifies once pass 2 (monomorphization, under
+    // the plan encoded from core typing) is clean too.
     assert_eq!(
         vesper_fields("trait Present {} fn f[T: Present](x: T) -> u64 { 0 }"),
-        Err("pact-monomorphization".to_owned())
+        Err(CERTIFIED.to_owned())
     );
     for source in [
         "fn f[T](x: T) -> u64 where X: Missing { 0 } fn g[T: Eq](x: T) -> u64 { 0 }",
@@ -406,10 +407,7 @@ fn explicit_local_trait_declarations_match_rust_rejections() {
          impl Show for i64 { fn show(in self) -> i64 { self } }
          fn show_value[T: Show](in x: T) -> i64 { x.show() }";
     assert!(rust(valid).unwrap().is_empty());
-    assert_eq!(
-        vesper_fields(valid),
-        Err("pact-monomorphization".to_owned())
-    );
+    assert_eq!(vesper_fields(valid), Err(CERTIFIED.to_owned()));
     assert_eq!(
         vesper_fields("trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }"),
         Err("frontend".to_owned())
@@ -594,6 +592,21 @@ fn scalar_handler_state_preserves_linear_obligations() {
     assert_eq!(vesper_fields(linear_state), Err("ownership-linear".into()));
 }
 
+/// A Rust-rejected source: Vesper declines with `reason` or answers with
+/// Rust's diagnostics exactly (never `post-checks`).
+fn assert_rejected_exactly_or_declined(source: &str, reason: &str) {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    tally.compare("rejected source", source);
+    assert_eq!(tally.unparsed, 0, "{source}");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    if let Err(declined) = vesper_fields(source) {
+        assert_eq!(declined, reason, "{source}");
+    }
+}
+
 #[test]
 fn ownership_respects_each_checked_functions_mode_bounds() {
     let option_methods = "fn read(values: Option[u8]) -> u8 {
@@ -623,7 +636,7 @@ fn ownership_respects_each_checked_functions_mode_bounds() {
             rust(&source).unwrap().iter().any(|d| d.code == code),
             "{source}"
         );
-        assert_eq!(vesper_fields(&source), Err(reason.into()), "{source}");
+        assert_rejected_exactly_or_declined(&source, reason);
     }
 }
 
@@ -925,7 +938,7 @@ fn ownership_follows_disjoint_sink_arguments_in_returned_calls() {
 
     let prior_move = source.replace("for i", "consume(sink value);\n            for i");
     assert!(rust(&prior_move).unwrap().iter().any(|d| d.code == "E0303"));
-    assert_eq!(vesper_fields(&prior_move), Err("ownership-move".into()));
+    assert_rejected_exactly_or_declined(&prior_move, "ownership-move");
 
     for (params, args) in [
         ("sink first: Args, in second: Args", "sink value, in value"),
@@ -937,7 +950,7 @@ fn ownership_follows_disjoint_sink_arguments_in_returned_calls() {
              fn choose(sink value: Args) {{ return consume({args}); }}"
         );
         assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0301"));
-        assert_eq!(vesper_fields(&bad), Err("ownership-move".into()), "{bad}");
+        assert_rejected_exactly_or_declined(&bad, "ownership-move");
     }
 }
 
@@ -967,7 +980,7 @@ fn ownership_follows_unique_affine_fields_in_returned_records() {
         (&incomplete, "E0204"),
     ] {
         assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
-        assert_eq!(vesper_fields(bad), Err("ownership-move".into()), "{bad}");
+        assert_rejected_exactly_or_declined(bad, "ownership-move");
     }
 }
 
@@ -1639,9 +1652,19 @@ fn bounded_functions_match_rust_or_decline() {
         "{} matched",
         tally.matched
     );
+    // The valid sources certify: pass 2 runs under the plan encoded from
+    // core typing (#5807), so they no longer decline `pact-monomorphization`.
+    let certified = tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        certified >= MIN_BOUNDED_CERTIFIED,
+        "{certified} bounded sources certified clean"
+    );
 }
 
 const MIN_BOUNDED_MATCHED: usize = 5;
+
+/// The valid bounded sources (`total(c)` and its generic-call variants).
+const MIN_BOUNDED_CERTIFIED: usize = 2;
 
 #[test]
 fn resolved_conformances_match_rust_or_decline() {
@@ -2564,42 +2587,54 @@ const OWNERSHIP_PROGRAMS: &[&str] = &[
 
 #[test]
 fn ownership_programs_certify() {
-    let files = single_files();
+    // Read the named files directly: `single_files` thins the corpus by
+    // CHECK_HARNESS_STRIDE (4 under Bazel), which can drop any of them.
     for wanted in OWNERSHIP_PROGRAMS {
-        let (_, source) = files
-            .iter()
-            .find(|(name, _)| name.ends_with(wanted))
-            .unwrap_or_else(|| panic!("{wanted} is not in the corpus"));
-        assert_eq!(rust(source).expect(wanted), vec![], "{wanted}");
+        let source = std::fs::read_to_string(repo().join(wanted))
+            .unwrap_or_else(|e| panic!("{wanted} is not readable: {e}"));
+        assert_eq!(rust(&source).expect(wanted), vec![], "{wanted}");
         assert_eq!(
-            vesper(source),
+            vesper(&source),
             Answer::Declined(CERTIFIED.into()),
             "{wanted}"
         );
     }
 }
 
-/// `Trace` programs: the source and whether the Vesper chain certifies it. The
-/// chain answers a module that names `Trace` only when none of the trace rules
-/// (E0750-E0754) can fire; the rest stay declined, so a failing program never
-/// certifies.
+/// `Trace` programs: the source and whether the front end follows it. The
+/// chain answers a module that names `Trace` with `post-checks` when the walk
+/// of the Beacon rules (E0750-E0754) follows every construct: the rules'
+/// diagnostics then join the world's in `post_checks_from_source`
+/// (tests/self_host_check_post_checks.rs compares those with Rust). A module
+/// the walk cannot follow stays declined as `trace`.
 const TRACE_SOURCES: &[(&str, bool)] = &[
     (
         "fn finish(sink s: ActiveSpan) -> u64 eff [Trace] { Trace::emit_ok(sink s, 1); 1 } fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); finish(sink s) }",
         true,
     ),
+    // The wrapped span is never finished: the ownership walk declines first.
     (
         "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let w = Option::Some(s); 0 }",
         false,
     ),
     (
         "fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+        true,
+    ),
+    // A span stored in an ADT is E0750 at the item's span: not followed.
+    (
+        "linear struct Hold { s: ActiveSpan } fn main() -> u64 eff [Trace] { 0 }",
+        false,
+    ),
+    // A closure beside a span: its captures and result are not followed.
+    (
+        "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let f = |x: u64| x; Trace::emit_ok(sink s, f(1)); 0 }",
         false,
     ),
 ];
 
 #[test]
-fn trace_programs_certify_only_when_no_rule_can_fire() {
+fn trace_programs_reach_post_checks_only_when_the_rules_are_followed() {
     let mut tally = Tally::default();
     for (i, (source, certified)) in TRACE_SOURCES.iter().enumerate() {
         let name = format!("trace {i}");
@@ -2620,13 +2655,10 @@ fn trace_programs_certify_only_when_no_rule_can_fire() {
             let source = std::fs::read_to_string(&path).unwrap();
             let answer = vesper(&source);
             let certified = answer == Answer::Declined(CERTIFIED.into());
-            // Only the rejecting fixtures are failing programs.
-            assert!(
-                dir == "accept" || !certified,
-                "{}: certified a failing program",
-                path.display()
-            );
-            if path.file_name().is_some_and(|n| n == "nested_calls.ves") {
+            if path
+                .file_name()
+                .is_some_and(|n| n == "nested_calls.ves" || n == "with_parent.ves")
+            {
                 assert!(certified, "{}: {answer:?}", path.display());
             }
         }
@@ -2756,6 +2788,219 @@ fn ownership_findings_match_rust_or_decline() {
         }
     }
     tally.report("ownership finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+const TOKEN_PRELUDE: &str = "struct Token { id: i64 }
+         fn take(sink token: Token) {}
+         fn peek(in token: Token) {}
+         fn make() -> Token {
+             Token { id: 1 }
+         }
+         fn call(sink f: fn() -> i64) -> i64 {
+             f()
+         }
+         fn main() {}
+         ";
+
+/// Rust-rejected affine programs: the flag says whether Vesper must answer
+/// with Rust's diagnostics (E0303 with labels) instead of declining.
+const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
+    // A binding moved twice.
+    (
+        "fn twice(sink token: Token) {
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // A local moved twice.
+    (
+        "fn local_twice() {
+             let token = make();
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // Moved, then borrowed.
+    (
+        "fn moved_then_peeked(sink token: Token) {
+             take(sink token);
+             peek(in token);
+         }",
+        true,
+    ),
+    // Borrowed, then moved twice.
+    (
+        "fn peeked_then_twice(sink token: Token) {
+             peek(in token);
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // Moved three times: both later uses name the first move.
+    (
+        "fn thrice(sink token: Token) {
+             take(sink token);
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // Two bindings, reports interleaved in source order.
+    (
+        "fn pair(sink a: Token, sink b: Token) {
+             take(sink a);
+             take(sink b);
+             take(sink b);
+             take(sink a);
+         }",
+        true,
+    ),
+    // A function value called twice.
+    (
+        "fn bad(sink f: fn() -> i64) {
+             let first = f();
+             let second = f();
+         }",
+        true,
+    ),
+    // A moved binding read through a field.
+    (
+        "fn field(sink token: Token) -> i64 {
+             take(sink token);
+             token.id
+         }",
+        false,
+    ),
+    // Moved in one branch, used after the branches.
+    (
+        "fn branch(sink token: Token, flag: bool) {
+             if flag {
+                 take(sink token);
+             }
+             peek(in token);
+         }",
+        false,
+    ),
+    // Moved inside a loop.
+    (
+        "fn looped(sink token: Token) {
+             for i in 0..2 {
+                 take(sink token);
+             }
+         }",
+        false,
+    ),
+    // The same binding as two arguments of one call (E0301 first).
+    (
+        "fn both(sink first: Token, sink second: Token) {}
+         fn overlap(sink token: Token) {
+             both(sink token, sink token);
+         }",
+        false,
+    ),
+    // A move and a borrow in one call.
+    (
+        "fn mixed(sink first: Token, in second: Token) {}
+         fn overlap(sink token: Token) {
+             mixed(sink token, in token);
+         }",
+        false,
+    ),
+    // Moved twice in one function and again in another.
+    (
+        "fn first(sink token: Token) {
+             take(sink token);
+             take(sink token);
+         }
+         fn second(sink token: Token) {
+             take(sink token);
+             peek(in token);
+         }",
+        true,
+    ),
+];
+
+#[test]
+fn affine_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in AFFINE_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{TOKEN_PRELUDE}{body}");
+        let name = format!("affine finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        }
+    }
+    tally.report("affine finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+const LOAN_PRELUDE: &str = "struct Pair { a: u64 }
+fn pair(inout a: u64, inout b: u64) {}
+fn pair_struct(inout a: Pair, inout b: Pair) {}
+fn bump(inout a: u64) -> u64 { a }
+";
+
+const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
+    ("fn run(sink a: u64) { pair(inout a, inout a); }", true),
+    ("fn run(inout a: u64) { pair(inout a, inout a); }", true),
+    (
+        "fn run(sink a: Pair) { pair_struct(inout a, inout a); }",
+        true,
+    ),
+    (
+        "fn run(sink a: u64, sink b: u64) { pair(inout a, inout b); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { pair(inout a, bump(inout a)); }",
+        false,
+    ),
+];
+
+#[test]
+fn loan_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in LOAN_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{LOAN_PRELUDE}{body}");
+        let name = format!("loan finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *answered {
+            assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else if rows.is_empty() {
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    tally.report("loan finding sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }

@@ -112,7 +112,7 @@ fn put(in name: Str, mode: u32, in data: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
         Option::Some(f) => {
             let mut f = f;
             let s = StdFs::vstd_fs_write(inout f, in data, inout err);
-            StdFs::vstd_fs_close(f);
+            StdFs::vstd_fs_close(sink f);
             mix(widen_u64(s), err)
         },
         Option::None => mix(77, err),
@@ -129,7 +129,7 @@ fn get(in name: Str, cap: u64) -> u64 eff [Ffi[StdFs]] {
             let mut buf = zeros(cap);
             let n = StdFs::vstd_fs_read(inout f, inout buf.as_slice_mut(), inout err);
             let again = StdFs::vstd_fs_read(inout f, inout buf.as_slice_mut(), inout err);
-            StdFs::vstd_fs_close(f);
+            StdFs::vstd_fs_close(sink f);
             mix(mix(mix(mix(len, n), sum(buf.as_slice(), n)), again), err)
         },
         Option::None => mix(99, err),
@@ -202,7 +202,7 @@ fn list(in name: Str, cap: u64) -> u64 eff [Ffi[StdFs]] {
                 // Back to the asked size, so `short` does not depend on entry order.
                 buf = zeros(cap);
             }
-            StdFs::vstd_fs_dir_close(d);
+            StdFs::vstd_fs_dir_close(sink d);
             mix(mix(mix(mix(count, total), short), err), 5)
         },
         Option::None => mix(66, err),
@@ -300,12 +300,12 @@ fn relative_paths_use_the_dot_preopen() {
         acc = mix(acc, get("rel.txt", 64));
         let mut err: u64 = 0;
         match StdFs::vstd_fs_open(in "/outside/x".as_bytes(), 0, inout err) {
-            Option::Some(f) => { StdFs::vstd_fs_close(f); },
+            Option::Some(f) => { StdFs::vstd_fs_close(sink f); },
             Option::None => {},
         }
         acc = mix(acc, err);
         match StdFs::vstd_fs_open(in "".as_bytes(), 0, inout err) {
-            Option::Some(f) => { StdFs::vstd_fs_close(f); },
+            Option::Some(f) => { StdFs::vstd_fs_close(sink f); },
             Option::None => {},
         }
         mix(acc, err)
@@ -347,7 +347,7 @@ fn too_many_preopens_fail_every_path() {
             r#"pub fn main() -> u64 eff [Ffi[StdFs]] {
         let mut err: u64 = 0;
         match StdFs::vstd_fs_open(in "/p16/x.txt".as_bytes(), 1, inout err) {
-            Option::Some(f) => { StdFs::vstd_fs_close(f); },
+            Option::Some(f) => { StdFs::vstd_fs_close(sink f); },
             Option::None => {},
         }
         err
@@ -386,7 +386,7 @@ fn preopen_name_overflow_fails_every_path() {
     pub fn main() -> u64 eff [Ffi[StdFs]] {{
         let mut err: u64 = 0;
         match StdFs::vstd_fs_open(in {target_guest:?}.as_bytes(), 1, inout err) {{
-            Option::Some(f) => {{ StdFs::vstd_fs_close(f); }},
+            Option::Some(f) => {{ StdFs::vstd_fs_close(sink f); }},
             Option::None => {{}},
         }}
         err
@@ -1219,23 +1219,23 @@ fn total(in l: List) -> u64 { match l { List::Nil => 0, List::Cons(x, rest) => m
 fn main() -> u64 { let l = build(10); total(l) }"#,
     r#"enum Tree { Leaf(u64), Node(Box[Tree], Box[Tree]) }
 fn mk(d: u64) -> Tree { if d == 0 { Tree::Leaf(1) } else { Tree::Node(Box::new(mk(wrapping_sub(d, 1))), Box::new(mk(wrapping_sub(d, 1)))) } }
-fn count(sink t: Tree) -> u64 { match t { Tree::Leaf(x) => x, Tree::Node(a, b) => { let Box(l) = a; let Box(r) = b; wrapping_add(count(l), count(r)) } } }
+fn count(sink t: Tree) -> u64 { match t { Tree::Leaf(x) => x, Tree::Node(a, b) => { let Box(l) = a; let Box(r) = b; wrapping_add(count(sink l), count(sink r)) } } }
 fn main() -> u64 { count(mk(6)) }"#,
     // A tail-recursive loop whose accumulator is a boxed list: each
     // iteration's garbage is reclaimed while the list stays live.
     r#"enum List { Nil, Cons(u64, Box[List]) }
-fn push_n(n: u64, sink acc: List) -> List { if n == 0 { acc } else { push_n(wrapping_sub(n, 1), List::Cons(n, Box::new(acc))) } }
+fn push_n(n: u64, sink acc: List) -> List { if n == 0 { acc } else { push_n(wrapping_sub(n, 1), List::Cons(n, Box::new(sink acc))) } }
 fn len(in l: List) -> u64 { match l { List::Nil => 0, List::Cons(_x, rest) => match rest { Box(r) => wrapping_add(1, len(r)) } } }
 fn sum(in l: List) -> u64 { match l { List::Nil => 0, List::Cons(x, rest) => match rest { Box(r) => wrapping_add(x, sum(r)) } } }
 fn main() -> u64 { let l = push_n(300, List::Nil); wrapping_add(wrapping_mul(len(l), 1000000), sum(l)) }"#,
     // A struct with a boxed owned field, moved out and replaced.
     r#"struct Node { value: u64, next: Option[Box[Node]] }
 fn chain(n: u64) -> Node { if n == 0 { Node { value: 0, next: Option::None } } else { Node { value: n, next: Option::Some(Box::new(chain(wrapping_sub(n, 1)))) } } }
-fn walk(sink n: Node) -> u64 { let Node { value, next } = n; match next { Option::None => value, Option::Some(b) => { let Box(m) = b; wrapping_add(wrapping_mul(value, 3), walk(m)) } } }
+fn walk(sink n: Node) -> u64 { let Node { value, next } = n; match next { Option::None => value, Option::Some(b) => { let Box(m) = b; wrapping_add(wrapping_mul(value, 3), walk(sink m)) } } }
 fn main() -> u64 { walk(chain(20)) }"#,
     // `@fip` in-place reuse of an unpacked box.
     r#"enum List { Nil, Cons(u64, Box[List]) }
-@fip fn inc_all(sink l: List) -> List { match l { List::Nil => List::Nil, List::Cons(x, rest) => { let Box(r) = rest; List::Cons(wrapping_add(x, 1), Box::new(inc_all(r))) } } }
+@fip fn inc_all(sink l: List) -> List { match l { List::Nil => List::Nil, List::Cons(x, rest) => { let Box(r) = rest; List::Cons(wrapping_add(x, 1), Box::new(inc_all(sink r))) } } }
 fn build(n: u64) -> List { if n == 0 { List::Nil } else { List::Cons(n, Box::new(build(wrapping_sub(n, 1)))) } }
 fn sum(in l: List) -> u64 { match l { List::Nil => 0, List::Cons(x, rest) => match rest { Box(r) => wrapping_add(x, sum(r)) } } }
 fn main() -> u64 { sum(inc_all(build(30))) }"#,
@@ -4894,6 +4894,99 @@ pub fn main() -> u64 {
     });
 }
 
+// An impl's receiver lists its explicit effects before the bound remainder,
+// while a loop source keeps the row order it was written in. A row-valued type
+// argument is a set, so a loop directly over a concrete adapter whose row is
+// written in another order still lowers its poll (#5895).
+#[test]
+fn stage2_lowers_owned_loops_over_rows_in_any_order() {
+    const PRELUDE: &str = r#"
+effect Audit[T] { fn track(value: T) -> (); }
+effect Pulse { fn tick() -> (); }
+affine struct One[row: eff, T: mod copy, S: mod affine] { source: S }
+affine struct Pulsed[row: eff, S: mod affine] { source: S }
+affine struct Cursor { pending: Option[u64] }
+
+impl EffStream[u64, eff [Emit[u64]]] for Cursor {
+    fn next(inout self) -> Option[u64] eff [Emit[u64]] {
+        let item = replace(inout self.pending, sink Option::None);
+        if item.is_some() { Emit::emit(4); }
+        item
+    }
+}
+
+impl [r: eff, T: mod copy, S: mod affine + EffStream[T, eff r]]
+    EffStream[T, eff [Audit[T] | r]] for One[eff [Audit[T] | r], T, S] {
+    fn next(inout self) -> Option[T] eff [Audit[T] | r] {
+        let item = self.source.next();
+        match item {
+            Option::Some(value) => { Audit::track(value); Option::Some(value) },
+            Option::None => Option::None,
+        }
+    }
+}
+
+impl [r: eff, S: mod affine + EffStream[u64, eff r]]
+    EffStream[u64, eff [Pulse | r]] for Pulsed[eff [Pulse | r], S] {
+    fn next(inout self) -> Option[u64] eff [Pulse | r] {
+        let item = self.source.next();
+        if item.is_some() { Pulse::tick(); }
+        item
+    }
+}
+
+pub fn main() -> u64 {
+    handle Pulse state pulses = 0u64 in {
+        handle Audit[u64] state audit = 0u64 in {
+            handle Emit[u64] state emits = 0u64 in {
+                BODY
+            } with {
+                return (value, tally) => wrapping_add(value, tally),
+                emit(item, tally, resume) => resume((), wrapping_add(tally, item)),
+            }
+        } with {
+            return (value, tally) => wrapping_add(value, tally),
+            track(item, tally, resume) => resume((), wrapping_add(tally, item)),
+        }
+    } with {
+        return (value, tally) => wrapping_add(value, tally),
+        tick(tally, resume) => resume((), wrapping_add(tally, 14)),
+    }
+}
+"#;
+    const SOURCE_ROWS: &[(&str, &str, u64)] = &[
+        (
+            "generator-row-order-explicit-last",
+            "let s: One[eff [Emit[u64], Audit[u64]], u64, Cursor] = One { source: Cursor { pending: Option::Some(12) } };",
+            28,
+        ),
+        (
+            "generator-row-order-pulse-last",
+            "let s: Pulsed[eff [Emit[u64], Pulse], Cursor] = Pulsed { source: Cursor { pending: Option::Some(12) } };",
+            30,
+        ),
+        (
+            "generator-row-order-nested",
+            "let inner: One[eff [Emit[u64], Audit[u64]], u64, Cursor] = One { source: Cursor { pending: Option::Some(12) } }; \
+             let s: Pulsed[eff [Emit[u64], Audit[u64], Pulse], One[eff [Emit[u64], Audit[u64]], u64, Cursor]] = Pulsed { source: inner };",
+            PROBE_OK,
+        ),
+    ];
+    with_large_stack(|| {
+        for (stem, binding, expected) in SOURCE_ROWS {
+            let body = format!(
+                "{binding} let mut sum: u64 = 0; for item in s {{ sum = wrapping_add(sum, item); }} sum"
+            );
+            let component = build_std(stem, &[], &PRELUDE.replace("BODY", &body));
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                *expected,
+                "{stem}"
+            );
+        }
+    });
+}
+
 #[test]
 fn stage2_preserves_open_tails_when_inferring_effect_row_remainders() {
     const SOURCE: &str = r#"
@@ -5593,7 +5686,7 @@ const GRANTS_MAIN: &str = r#"
 fn opens(in name: Str, mode: u32) -> u64 eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
     match StdFs::vstd_fs_open(in name.as_bytes(), mode, inout err) {
-        Option::Some(f) => { StdFs::vstd_fs_close(f); 1 },
+        Option::Some(f) => { StdFs::vstd_fs_close(sink f); 1 },
         Option::None => 0,
     }
 }
@@ -5681,8 +5774,7 @@ fn stage2_collects_package_under_wasi() {
         let sample = dir.join("sample");
         write_sample(
             &sample,
-            "mod sub;\n\
-             use self::sub::helper;\n\
+            "use self::sub::helper;\n\
              struct Pair { a: u64, b: u64 }\n\
              enum Flag { Off, On(u64) }\n\
              effect Ping { fn ping(x: u64) -> u64; }\n\
@@ -5722,8 +5814,7 @@ fn stage2_compiles_package_to_runnable_wasm() {
         let sample = dir.join("sample");
         write_sample(
             &sample,
-            "mod sub;\n\
-             use self::sub::helper;\n\
+            "use self::sub::helper;\n\
              struct Pair { a: u64, b: u64 }\n\
              enum Flag { Off, On(u64) }\n\
              pub fn main() -> u64 {\n\
