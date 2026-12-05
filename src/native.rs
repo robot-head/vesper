@@ -4932,9 +4932,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         let scalar = |t: &Type| self.scalar_word_type(&substitute(t, &self.generic_vars));
         (scalar(&g.result)
             && g.params[..captured].iter().all(|p| scalar(&p.ty))
-            && g.params[captured..].iter().zip(args).all(|(p, a)| {
-                p.pass == Pass::In && a.pass == Pass::In && scalar(&p.ty)
-            }))
+            && g.params[captured..]
+                .iter()
+                .zip(args)
+                .all(|(p, a)| p.pass == Pass::In && a.pass == Pass::In && scalar(&p.ty)))
         .then_some(crate::codegen_swap::body::INLINE_CALL)
     }
     /// Whether `t` is a scalar word the body hook passes by value: not a
