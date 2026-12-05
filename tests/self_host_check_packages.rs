@@ -30,7 +30,7 @@ const DECLINED_TAG: u8 = b'X';
 /// post-checks to Rust.
 const CERTIFIED: &str = "post-checks";
 /// The fewest packages the chain computes (rows or a clean front end).
-const MIN_CERTIFIED: usize = 19;
+const MIN_CERTIFIED: usize = 21;
 /// The corpus roots.
 const ROOTS: [&str; 2] = ["tests/fixtures", "examples"];
 
