@@ -6,7 +6,7 @@
 //! clean, the Rust loader reads the graph, the Vesper assembler
 //! (`@vesper/check-names-packages`) merges its modules and the checker
 //! answers over the joined sources, as the driver's package check does
-//! (tests/fixtures/check_package_harness). The answer either declines with
+//! (tests/harness/check_package_harness). The answer either declines with
 //! a reason or gives the diagnostics, whose every field must equal Rust's.
 //! `MIN_CERTIFIED` packages must be computed, counting a package the chain
 //! finds clean up to the post-checks Rust also runs.
@@ -19,7 +19,7 @@ use vesper::packages;
 mod check_harness;
 use check_harness::*;
 
-const HARNESS: &str = "tests/fixtures/check_package_harness";
+const HARNESS: &str = "tests/harness/check_package_harness";
 const ENTRY: &str = "package_fields_packed";
 /// Set to print each package's answer beside Rust's rows.
 const HARNESS_VERBOSE: &str = "CHECK_HARNESS_VERBOSE";
@@ -31,8 +31,13 @@ const DECLINED_TAG: u8 = b'X';
 const CERTIFIED: &str = "post-checks";
 /// The fewest packages the chain computes (rows or a clean front end).
 const MIN_CERTIFIED: usize = 21;
-/// The corpus roots.
-const ROOTS: [&str; 2] = ["tests/fixtures", "examples"];
+/// The corpus roots, and the packages of this test alone (outside the
+/// fixtures, so the other differentials' corpora do not hold them).
+const ROOTS: [&str; 3] = [
+    "tests/fixtures",
+    "examples",
+    "tests/harness/check_package_cases",
+];
 
 fn entry() -> &'static Entry {
     static ENTRY_CELL: OnceLock<Entry> = OnceLock::new();
@@ -40,7 +45,7 @@ fn entry() -> &'static Entry {
 }
 
 /// Every package directory (a `Loom.toml`) under the corpus roots, in path
-/// order, but for the harness itself.
+/// order.
 fn package_dirs() -> Vec<PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -61,7 +66,6 @@ fn package_dirs() -> Vec<PathBuf> {
     for root in ROOTS {
         walk(&repo().join(root), &mut dirs);
     }
-    dirs.retain(|d| !d.ends_with(HARNESS));
     dirs
 }
 
