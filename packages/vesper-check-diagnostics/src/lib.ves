@@ -38,7 +38,9 @@
 // `check::check(...).diagnostics` (every field, in order).
 
 use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, ast_clone_in_heap, none};
-use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, word32};
+use @vesper/check-collect::{
+    collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
+};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-collect::trace::{trace_prelude};
@@ -71,9 +73,9 @@ use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
-    FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN, FINDING_MOVED,
-    FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index, push_span, span_count,
-    span_end, span_start, wrapping_intrinsic
+    FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN,
+    FINDING_MOVED, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index,
+    push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -84,7 +86,8 @@ use self::pact_ast::{
 use self::pact_mono::{STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_for, mono_plan_traced};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
-use self::trace::{TRACE_BEACON_ONLY, trace_rows};
+use self::telemetry::{telemetry_clean};
+use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, trait_scope};
 
 const NONE32: u32 = 4294967295;
@@ -143,6 +146,8 @@ const USE_HELP: Str = "a package is a directory with a Loom.toml and src/**/*.ve
 
 const ABORT_CODE: Str = "E0402";
 const FAIL_UNWIND_MESSAGE: Str = "potentially abortable effect 'Fail' may discard live linear value '";
+const ABORT_EFFECT_START: Str = "potentially abortable effect '";
+const ABORT_EFFECT_END: Str = "' may discard live linear value '";
 const NAME_QUOTE: Str = "'";
 const LIVE_BINDING: Str = "live linear binding introduced here";
 const ABORT_HELP: Str = "An abortable checkpoint may discard a continuation that still owns this linear binding.";
@@ -243,6 +248,8 @@ const REASON_BUILTIN_SPAN: Str = "builtin-span";
 // The code of a derive request that fails (`builtin_traits::derivable`).
 const DERIVE_ERROR_CODE: Str = "E0616";
 const TRACE_EFFECT: Str = "Trace";
+const ACTIVE_SPAN_TYPE: Str = "ActiveSpan";
+const SPAN_CONTEXT_TYPE: Str = "SpanContext";
 
 // The text answer's first line, and its related and help lines.
 const ANSWER_OK: Str = "ok\n";
@@ -1034,6 +1041,7 @@ fn frozen_finding(
         if span_start(in binders, k) == site {
             return Option::Some(FailUnwind {
                 kind: FINDING_FROZEN,
+                effect: NONE32,
                 start: start,
                 end: end,
                 name: ck.ex(root).x,
@@ -1506,7 +1514,14 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         NAME_QUOTE
     };
     let mut message = ChunkSeq::new[u8]();
-    message.extend(in text.as_bytes());
+    if kind == FINDING_ABORT && unwind.effect != NONE32 {
+        // An abortable effect other than the `Fail` of `?` and failing operations.
+        message.extend(in ABORT_EFFECT_START.as_bytes());
+        ck.ctx.names.write(unwind.effect, inout message);
+        message.extend(in ABORT_EFFECT_END.as_bytes());
+    } else {
+        message.extend(in text.as_bytes());
+    }
     ck.ctx.names.write(unwind.name, inout message);
     message.extend(in ending.as_bytes());
     let mut row = new_diag(
@@ -1605,6 +1620,15 @@ fn builtin_rows(in d: Diags, user_len: u64) -> bool {
         }
     }
     false
+}
+
+// Whether the text names a type or the effect of the Beacon prelude other than
+// `TelemetryAttr` and `Telemetrable`.
+fn names_beacon_types(in source: Str) -> bool {
+    let text = source.as_bytes();
+    has_word(in text, TRACE_EFFECT)
+        || has_word(in text, ACTIVE_SPAN_TYPE)
+        || has_word(in text, SPAN_CONTEXT_TYPE)
 }
 
 // `checked` of a module the builtin `Eq`/`Ord`/`Hash` prelude was appended to
@@ -2140,12 +2164,32 @@ fn checked_typed(
         // `post_checks_of`): the walk must follow the module until then.
         let beacon = trace_prelude(in a);
         if beacon != 0 || has_word(in source.as_bytes(), TRACE_EFFECT) {
-            if beacon != TRACE_BEACON_ONLY {
+            // A module the builtin or `Telemetrable` items were appended to
+            // does not reach the post-checks that add the rules' rows, so a
+            // row of theirs declines it.
+            let injected = scan_len < source.len();
+            let telemetrable = injected
+                && beacon == TRACE_BEACON_TELEMETRABLE
+                && telemetrable_injected(in source, in a);
+            if beacon != TRACE_BEACON_ONLY && !telemetrable {
                 return reason_text(in REASON_TRACE);
             }
             match trace_rows(in ck, in user) {
-                Option::Some(rows) => {},
-                Option::None => return reason_text(in REASON_TRACE),
+                Option::Some(rows) => {
+                    if injected && rows.rows.len() != 0 {
+                        return reason_text(in REASON_TRACE);
+                    }
+                },
+                // The walk needs the `Trace` operations in the module; one that
+                // never names a Beacon type has no span for the rules to follow.
+                Option::None => {
+                    if !telemetrable || names_beacon_types(in source) {
+                        return reason_text(in REASON_TRACE);
+                    }
+                },
+            }
+            if telemetrable && !telemetry_clean(in ck, in original) {
+                return reason_text(in REASON_TRACE);
             }
         }
         if a.m_uses.len() != 0 {
