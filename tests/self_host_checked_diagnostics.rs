@@ -373,8 +373,12 @@ fn missing_traits_on_function_bounds_match_rust() {
         let source = format!("fn f[T: {name}](x: T) -> u64 {{ 0 }}");
         assert_eq!(vesper_fields(&source), Err("frontend".to_owned()), "{name}");
     }
+    // A clean bounded module needs pass 2 (monomorphization) to certify.
+    assert_eq!(
+        vesper_fields("trait Present {} fn f[T: Present](x: T) -> u64 { 0 }"),
+        Err("pact-monomorphization".to_owned())
+    );
     for source in [
-        "trait Present {} fn f[T: Present](x: T) -> u64 { 0 }",
         "fn f[T](x: T) -> u64 where X: Missing { 0 } fn g[T: Eq](x: T) -> u64 { 0 }",
         "use model Ghost; fn f[T: Missing](x: T) -> u64 { 0 }",
     ] {
@@ -402,13 +406,20 @@ fn explicit_local_trait_declarations_match_rust_rejections() {
          impl Show for i64 { fn show(in self) -> i64 { self } }
          fn show_value[T: Show](in x: T) -> i64 { x.show() }";
     assert!(rust(valid).unwrap().is_empty());
-    assert_eq!(vesper_fields(valid), Err("frontend".to_owned()));
-    for needs_preparation in [
-        "trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }",
-        "trait Show { fn show(in self) -> i64; } type Alias = i64; fn f[T: Show](x: T) -> Alias { 0 }",
-    ] {
-        assert_eq!(vesper_fields(needs_preparation), Err("frontend".to_owned()));
-    }
+    assert_eq!(
+        vesper_fields(valid),
+        Err("pact-monomorphization".to_owned())
+    );
+    assert_eq!(
+        vesper_fields("trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }"),
+        Err("frontend".to_owned())
+    );
+    assert_eq!(
+        vesper_fields(
+            "trait Show { fn show(in self) -> i64; } type Alias = i64; fn f[T: Show](x: T) -> Alias { 0 }"
+        ),
+        Err("type-validity".to_owned())
+    );
 }
 
 #[test]
@@ -525,6 +536,10 @@ fn scalar_handler_state_preserves_linear_obligations() {
         assert!(rust(source).unwrap().is_empty(), "{source}");
         assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
     }
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
     for (source, code) in [
         (initialized.replace("resume(count, 1)", "count"), "E0302"),
         (
@@ -559,12 +574,16 @@ fn scalar_handler_state_preserves_linear_obligations() {
             rust(&source).unwrap().iter().any(|d| d.code == code),
             "{source}"
         );
-        assert_eq!(
+        // Either declined, or the diagnostics are Rust's exactly.
+        tally.compare("scalar handler state", &source);
+        assert_ne!(
             vesper_fields(&source),
-            Err("ownership-linear".into()),
+            Err("post-checks".into()),
             "{source}"
         );
     }
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     let linear_state = "linear struct Ticket { id: i64 }
         linear effect Read { fn next() -> i64; }
         fn count(sink seed: Ticket) -> i64 { handle c: Read state t = seed in { c.next() } with {
@@ -573,6 +592,21 @@ fn scalar_handler_state_preserves_linear_obligations() {
         } }";
     assert!(rust(linear_state).unwrap().is_empty());
     assert_eq!(vesper_fields(linear_state), Err("ownership-linear".into()));
+}
+
+/// A Rust-rejected source: Vesper declines with `reason` or answers with
+/// Rust's diagnostics exactly (never `post-checks`).
+fn assert_rejected_exactly_or_declined(source: &str, reason: &str) {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    tally.compare("rejected source", source);
+    assert_eq!(tally.unparsed, 0, "{source}");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    if let Err(declined) = vesper_fields(source) {
+        assert_eq!(declined, reason, "{source}");
+    }
 }
 
 #[test]
@@ -604,7 +638,7 @@ fn ownership_respects_each_checked_functions_mode_bounds() {
             rust(&source).unwrap().iter().any(|d| d.code == code),
             "{source}"
         );
-        assert_eq!(vesper_fields(&source), Err(reason.into()), "{source}");
+        assert_rejected_exactly_or_declined(&source, reason);
     }
 }
 
@@ -906,7 +940,7 @@ fn ownership_follows_disjoint_sink_arguments_in_returned_calls() {
 
     let prior_move = source.replace("for i", "consume(sink value);\n            for i");
     assert!(rust(&prior_move).unwrap().iter().any(|d| d.code == "E0303"));
-    assert_eq!(vesper_fields(&prior_move), Err("ownership-move".into()));
+    assert_rejected_exactly_or_declined(&prior_move, "ownership-move");
 
     for (params, args) in [
         ("sink first: Args, in second: Args", "sink value, in value"),
@@ -918,7 +952,7 @@ fn ownership_follows_disjoint_sink_arguments_in_returned_calls() {
              fn choose(sink value: Args) {{ return consume({args}); }}"
         );
         assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0301"));
-        assert_eq!(vesper_fields(&bad), Err("ownership-move".into()), "{bad}");
+        assert_rejected_exactly_or_declined(&bad, "ownership-move");
     }
 }
 
@@ -948,7 +982,7 @@ fn ownership_follows_unique_affine_fields_in_returned_records() {
         (&incomplete, "E0204"),
     ] {
         assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
-        assert_eq!(vesper_fields(bad), Err("ownership-move".into()), "{bad}");
+        assert_rejected_exactly_or_declined(bad, "ownership-move");
     }
 }
 
@@ -1751,7 +1785,7 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "linear effect Read { fn adjust(value: i64) -> i64; } linear effect Offset { fn offset() -> i64; } fn supplied() -> i64 eff [Offset] { Offset::offset() } gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [Read | r] { yield Read::adjust(source()); } fn main() -> i64 { let mut cursor = readings[eff [Offset]](supplied); let first = handle Read in { handle Offset in { cursor.next() } with { return value => value, offset(k) => k(10), } } with { return value => value, adjust(value, k) => k(value), }; first.unwrap_or(0) }",
         true,
-        false,
+        true,
     ),
     (
         "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn good() -> i64 eff [Read[i64]] { read_value[i64]() } fn inferred() -> i64 eff [Read[i64]] { let x: i64 = read_value(); x }",
@@ -2369,6 +2403,142 @@ const OWNERSHIP_RULE_SOURCES: &[(&str, bool)] = &[
          }",
         false,
     ),
+    // Vector intrinsics borrow their text operand: it can be read again.
+    (
+        "         fn count(s: String, offset: u64) -> u64 eff [Isa[Baseline128]] {
+             let bytes = Vec::load_masked[u8, 16](s, offset);
+             let live = Mask::in_bounds[u8, 16](s, offset);
+             wrapping_add(Mask::count(live), Mask::count(Vec::lt(bytes, Vec::splat[u8, 16](32))))
+         }
+         fn main() -> u64 {
+             0
+         }",
+        true,
+    ),
+    // A text operand moved before the intrinsic that borrows it.
+    (
+        "         fn count(sink s: String, offset: u64) -> u64 eff [Isa[Baseline128]] {
+             let kept = s;
+             let live = Mask::in_bounds[u8, 16](s, offset);
+             Mask::count(live)
+         }
+         fn main() -> u64 {
+             0
+         }",
+        false,
+    ),
+    // A vector store lends a `mut` sequence.
+    (
+        "         fn fill(offset: u64) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {
+             let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+             Vec::store(inout buffer, offset, Vec::splat[u8, 16](1));
+             0
+         }
+         fn main() -> u64 {
+             0
+         }",
+        true,
+    ),
+    // A vector store into a sequence bound without `mut`.
+    (
+        "         fn fill(offset: u64) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {
+             let buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+             Vec::store(inout buffer, offset, Vec::splat[u8, 16](1));
+             0
+         }
+         fn main() -> u64 {
+             0
+         }",
+        false,
+    ),
+    // A linear continuation resumed twice.
+    (
+        "linear effect Ask {
+             fn ask() -> i64;
+         }
+         fn main() -> i64 {
+             handle Ask in {
+                 Ask::ask()
+             } with {
+                 return v => v,
+                 ask(k) => wrapping_add(k(1), k(2)),
+             }
+         }",
+        false,
+    ),
+    // A linear continuation never resumed.
+    (
+        "linear effect Ask {
+             fn ask() -> i64;
+         }
+         fn main() -> i64 {
+             handle Ask in {
+                 Ask::ask()
+             } with {
+                 return v => v,
+                 ask(k) => 5,
+             }
+         }",
+        false,
+    ),
+    // The outer continuation resumed twice around an inner handler.
+    (
+        "linear effect Ask {
+             fn ask() -> i64;
+         }
+         linear effect Tell {
+             fn tell(sink v: i64) -> i64;
+         }
+         fn main() -> i64 {
+             handle Ask in {
+                 handle Tell in {
+                     Tell::tell(Ask::ask())
+                 } with {
+                     return v => v,
+                     tell(v, k) => k(v),
+                 }
+             } with {
+                 return v => v,
+                 ask(k) => wrapping_add(k(1), k(2)),
+             }
+         }",
+        false,
+    ),
+    // A binding shadowed inside the argument that moves it (E0302, E0301).
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn lend(in t: Ticket, sink u: Ticket) -> u64 {
+             let Ticket { id } = u;
+             id
+         }
+         fn main() -> u64 {
+             let t = Ticket { id: 1 };
+             let n = lend(t, {
+                 let t = Ticket { id: 2 };
+                 t
+             });
+             let Ticket { id } = t;
+             wrapping_add(n, id)
+         }",
+        false,
+    ),
+    // The same binding lent and moved by one call.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn lend(in t: Ticket, sink u: Ticket) -> u64 {
+             let Ticket { id } = u;
+             id
+         }
+         fn main() -> u64 {
+             let t = Ticket { id: 1 };
+             lend(t, t)
+         }",
+        false,
+    ),
 ];
 
 #[test]
@@ -2394,6 +2564,9 @@ fn ownership_rules_certify_or_decline() {
 /// Corpus programs with `inout` projections, linear region handles or linear
 /// sequence elements that Rust accepts certify.
 const OWNERSHIP_PROGRAMS: &[&str] = &[
+    "tests/fixtures/lean_extract/generator_captured_callback.ves",
+    "tests/fixtures/lean_extract/generator_residual_callback.ves",
+    "tests/fixtures/vector/json_escape.ves",
     "tests/fixtures/regions/commit_reclaim.ves",
     "tests/fixtures/regions/fault_stale.ves",
     "tests/fixtures/regions/linear_take.ves",
@@ -2483,6 +2656,288 @@ fn trace_programs_reach_post_checks_only_when_the_rules_are_followed() {
             }
         }
     }
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+const TICKET_PRELUDE: &str = "linear struct Ticket {}
+         fn consume(sink ticket: Ticket) {
+             let Ticket {} = ticket;
+         }
+         fn peek(in ticket: Ticket) {}
+         fn make() -> Ticket {
+             Ticket {}
+         }
+         fn main() -> u64 {
+             0
+         }
+         ";
+
+/// Rust-rejected linear programs: the flag says whether Vesper must answer
+/// with Rust's diagnostics (E0302 and E0303 with labels) instead of declining.
+const OWNERSHIP_FINDING_SOURCES: &[(&str, bool)] = &[
+    // A linear parameter dropped at the end of the function (E0302).
+    ("fn drop_it(sink ticket: Ticket) {}", true),
+    // Two dropped parameters report in name order, not declaration order.
+    (
+        "fn drop_both(sink zed: Ticket, sink alpha: Ticket) {}",
+        true,
+    ),
+    // One of two parameters consumed.
+    (
+        "fn drop_one(sink zed: Ticket, sink alpha: Ticket) {
+             consume(sink zed);
+         }",
+        true,
+    ),
+    // A linear local dropped at the end of its function body.
+    (
+        "fn drop_local() {
+             let t = make();
+         }",
+        true,
+    ),
+    // A linear local dropped at the end of an inner block, with the outer
+    // parameter consumed.
+    (
+        "fn drop_inner(sink ticket: Ticket) {
+             {
+                 let inner = make();
+             };
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // A linear binding moved twice (E0303).
+    (
+        "fn twice(sink ticket: Ticket) {
+             consume(sink ticket);
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // Moved, then borrowed.
+    (
+        "fn moved_then_peeked(sink ticket: Ticket) {
+             consume(sink ticket);
+             peek(in ticket);
+         }",
+        true,
+    ),
+    // Moved three times: two reports, both labelled with the first move.
+    (
+        "fn thrice(sink ticket: Ticket) {
+             consume(sink ticket);
+             consume(sink ticket);
+             consume(sink ticket);
+         }",
+        true,
+    ),
+    // A linear local moved twice.
+    (
+        "fn local_twice() {
+             let t = make();
+             consume(sink t);
+             consume(sink t);
+         }",
+        true,
+    ),
+    // Consumed on one branch only (E0309, not modelled: declines).
+    (
+        "fn one_branch(sink ticket: Ticket, flag: bool) {
+             if flag {
+                 consume(sink ticket);
+             }
+         }",
+        false,
+    ),
+    // A correct program next to a dropped one.
+    (
+        "fn fine(sink ticket: Ticket) {
+             consume(sink ticket);
+         }
+         fn dropped(sink ticket: Ticket) {}",
+        true,
+    ),
+];
+
+#[test]
+fn ownership_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in OWNERSHIP_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{TICKET_PRELUDE}{body}");
+        let name = format!("ownership finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        }
+    }
+    tally.report("ownership finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+const TOKEN_PRELUDE: &str = "struct Token { id: i64 }
+         fn take(sink token: Token) {}
+         fn peek(in token: Token) {}
+         fn make() -> Token {
+             Token { id: 1 }
+         }
+         fn call(sink f: fn() -> i64) -> i64 {
+             f()
+         }
+         fn main() {}
+         ";
+
+/// Rust-rejected affine programs: the flag says whether Vesper must answer
+/// with Rust's diagnostics (E0303 with labels) instead of declining.
+const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
+    // A binding moved twice.
+    (
+        "fn twice(sink token: Token) {
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // A local moved twice.
+    (
+        "fn local_twice() {
+             let token = make();
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // Moved, then borrowed.
+    (
+        "fn moved_then_peeked(sink token: Token) {
+             take(sink token);
+             peek(in token);
+         }",
+        true,
+    ),
+    // Borrowed, then moved twice.
+    (
+        "fn peeked_then_twice(sink token: Token) {
+             peek(in token);
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // Moved three times: both later uses name the first move.
+    (
+        "fn thrice(sink token: Token) {
+             take(sink token);
+             take(sink token);
+             take(sink token);
+         }",
+        true,
+    ),
+    // Two bindings, reports interleaved in source order.
+    (
+        "fn pair(sink a: Token, sink b: Token) {
+             take(sink a);
+             take(sink b);
+             take(sink b);
+             take(sink a);
+         }",
+        true,
+    ),
+    // A function value called twice.
+    (
+        "fn bad(sink f: fn() -> i64) {
+             let first = f();
+             let second = f();
+         }",
+        true,
+    ),
+    // A moved binding read through a field.
+    (
+        "fn field(sink token: Token) -> i64 {
+             take(sink token);
+             token.id
+         }",
+        false,
+    ),
+    // Moved in one branch, used after the branches.
+    (
+        "fn branch(sink token: Token, flag: bool) {
+             if flag {
+                 take(sink token);
+             }
+             peek(in token);
+         }",
+        false,
+    ),
+    // Moved inside a loop.
+    (
+        "fn looped(sink token: Token) {
+             for i in 0..2 {
+                 take(sink token);
+             }
+         }",
+        false,
+    ),
+    // The same binding as two arguments of one call (E0301 first).
+    (
+        "fn both(sink first: Token, sink second: Token) {}
+         fn overlap(sink token: Token) {
+             both(sink token, sink token);
+         }",
+        false,
+    ),
+    // A move and a borrow in one call.
+    (
+        "fn mixed(sink first: Token, in second: Token) {}
+         fn overlap(sink token: Token) {
+             mixed(sink token, in token);
+         }",
+        false,
+    ),
+    // Moved twice in one function and again in another.
+    (
+        "fn first(sink token: Token) {
+             take(sink token);
+             take(sink token);
+         }
+         fn second(sink token: Token) {
+             take(sink token);
+             peek(in token);
+         }",
+        true,
+    ),
+];
+
+#[test]
+fn affine_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in AFFINE_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{TOKEN_PRELUDE}{body}");
+        let name = format!("affine finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        }
+    }
+    tally.report("affine finding sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
