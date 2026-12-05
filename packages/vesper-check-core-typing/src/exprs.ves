@@ -242,6 +242,20 @@ const EXTRA_ROW_START: u64 = 0;
 const EXTRA_ROW_END: u64 = 1;
 const EXTRA_ROW_TYPE: u64 = 2;
 const EXTRA_ROW_WIDTH: u64 = 3;
+// `Ck::answers` rows: the trait call's span and the symbol of the world
+// function (generated conformance, bound or vtable stub) that answers it.
+pub const ANSWER_START: u64 = 0;
+pub const ANSWER_END: u64 = 1;
+pub const ANSWER_FN: u64 = 2;
+pub const ANSWER_WIDTH: u64 = 3;
+// `Ck::queries` rows: the trait call's span, the method symbol, the
+// receiver type and the enclosing function's index.
+pub const QUERY_START: u64 = 0;
+pub const QUERY_END: u64 = 1;
+pub const QUERY_METHOD: u64 = 2;
+pub const QUERY_RECEIVER: u64 = 3;
+pub const QUERY_ENCLOSING: u64 = 4;
+pub const QUERY_WIDTH: u64 = 5;
 // A call row (`Ck::calls`): start, end, variable count.
 const CALL_ROW_COUNT: u64 = 2;
 const CALL_ROW_WIDTH: u64 = 3;
@@ -594,6 +608,12 @@ pub struct Ck {
     // Every method name a trait in scope declares (`traits.resolve` finds
     // no trait for any other name).
     pub trait_methods: ChunkSeq[u32],
+    // The resolver hook (`TraitCalls::resolve`) as a table: the driver puts
+    // the answered trait calls here before `check_exprs`, `ANSWER_*` rows
+    // keyed by call span, and reads the unanswered ones from `queries`
+    // (`QUERY_*` rows) afterwards.
+    pub answers: ChunkSeq[u64],
+    pub queries: ChunkSeq[u64],
     // The failing operations' facts (opfacts.ves).
     facts: OpFacts,
 }
@@ -707,6 +727,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         extra_rows: ChunkSeq::new[u64](),
         range_sym: 0,
         trait_methods: ChunkSeq::new[u32](),
+        answers: ChunkSeq::new[u64](),
+        queries: ChunkSeq::new[u64](),
         facts: facts_new(),
     };
     let pats = pats_new(inout ck.ctx.names);
@@ -1432,8 +1454,22 @@ pub fn static_str_results(in ck: Ck) -> bool {
 fn foreign(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
     if node.kind == TyKind::Row {
-        // Only a region argument (`eff [label: Region]`) is typed here.
-        return row_label(in ck, ty) == 0;
+        // A region argument (`eff [label: Region]`) is typed here, and so is
+        // a row of effects whose arguments are (a written row argument of a
+        // row generic).
+        if row_label(in ck, ty) != 0 {
+            return false;
+        }
+        let row = ck.ctx.types.row(node.r2);
+        for i in 0..w(row.n) {
+            let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+            for j in 0..w(eff.n) {
+                if foreign(in ck, item(in ck.ctx.types, add(w(eff.a), j))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     if node.kind == TyKind::Fn {
         if foreign(in ck, node.r) {
@@ -2087,7 +2123,7 @@ pub fn lookup_alias(in ck: Ck, label: u32) -> u32 {
 // The capability label a labeled request names: its own `$` label, or
 // the label its source label is an alias of; 0 (and a skip) for a latent
 // label or a source label without an alias.
-fn request_label(inout ck: Ck, label: u32) -> u32 {
+pub fn request_label(inout ck: Ck, label: u32) -> u32 {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(wrapping_sub(label, 1), inout text);
     if starts_with(in text, LATENT_PREFIX) {
@@ -3966,17 +4002,37 @@ fn require_named(inout ck: Ck, in name: Str, in args: ChunkSeq[u32]) {
     require_effect(inout ck, request);
 }
 
+// The row a call binds the callee's row variable to, when it has no tail:
+// `Checker::apply` requires its instances of the caller after the callee's
+// own. NONE32 when the call binds none (the handler's effects stay unknown).
+fn plain_bound_row(in ck: Ck, sig: FnSig, in vars: Vars) -> u32 {
+    let bound = vars.get(wrapping_sub(sig.row_tail, 1));
+    if bound == NONE32 || ck.ctx.types.node(bound).kind != TyKind::Row {
+        return NONE32;
+    }
+    let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+    if row.tail != 0 {
+        return NONE32;
+    }
+    bound
+}
+
 // `apply`'s requirement of the callee's row, its arguments substituted.
 fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
+    let mut bound = NONE32;
     if sig.row_tail != 0 {
-        // A row variable's instances (`vars[row]`): not ported; outside a
-        // closure they only leave the handler's effects unknown.
+        // A row variable's instances (`vars[row]`): followed only for a
+        // plain bound row; otherwise outside a closure they only leave the
+        // handler's effects unknown.
         if ck.frames.len() != 0 {
             ck.skip = true;
             return;
         }
-        mark_unknown(inout ck);
-        open_row(inout ck, sig);
+        bound = plain_bound_row(in ck, sig, in vars);
+        if bound == NONE32 {
+            mark_unknown(inout ck);
+            open_row(inout ck, sig);
+        }
     }
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
@@ -3994,11 +4050,30 @@ fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
         };
         require_effect(inout ck, request);
     }
+    if bound != NONE32 {
+        let row = ck.ctx.types.row(ck.ctx.types.node(bound).r2);
+        for i in 0..w(row.n) {
+            let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+            let start = n32(ck.inst_args.len());
+            for j in 0..w(eff.n) {
+                ck.inst_args.push(u32_at(in ck.ctx.types.items, add(w(eff.a), j)));
+            }
+            let mut label = 0;
+            if eff.label != 0 {
+                label = request_label(inout ck, eff.label);
+                if ck.skip {
+                    return;
+                }
+            }
+            let request = Inst { name: eff.name, label: label, arg_start: start, arg_count: eff.n };
+            require_effect(inout ck, request);
+        }
+    }
 }
 
 // `capability_effects::is_capability_effect`: `ConstTime`, `Realtime`,
 // `DetFloat`, `ConstDenorm` and `Isa`.
-fn is_capability_effect(in ck: Ck, name: u32) -> bool {
+pub fn is_capability_effect(in ck: Ck, name: u32) -> bool {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout text);
     text_is(in text, CONST_TIME_EFFECT)
@@ -5105,6 +5180,12 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         if !followed && has_effectful_fn(in ck, node.r) {
             unported_argument(inout ck);
         }
+        // The row variable of a function value outside a closure and a
+        // handler: Rust accepts it where it is the checked function's own
+        // row's tail (`allowed.tail`), and reports E0406 elsewhere.
+        if !followed && row.tail != 0 && row.tail != ck.fsig(ck.current).row_tail {
+            unported_argument(inout ck);
+        }
         for i in 0..w(row.n) {
             let eff = ck.ctx.types.effect_at(add(w(row.a), i));
             let start = n32(ck.inst_args.len());
@@ -5651,13 +5732,51 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
     } else {
         inherent
     };
+    let method_index = if method_index == NONE32 {
+        trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end)
+    } else {
+        method_index
+    };
     if method_index == NONE32 {
-        // Another trait method (`trait_call`): not ported yet.
+        // An unanswered trait method (`trait_call`): queried, not typed.
         ck.skip = true;
         return hole;
     }
     let sig = ck.fsig(method_index);
     apply(inout ck, sig, ex, callee.x, expected)
+}
+
+// The world function the driver answered the trait call at `start..end`
+// with, or NONE32. With no answer the call is queried (once per span) when
+// some trait declares `method`, and the caller skips the function.
+pub fn trait_call_index(inout ck: Ck, receiver_ty: u32, method: u32, start: u64, end: u64) -> u32 {
+    let answers = ck.answers.len() / ANSWER_WIDTH;
+    for a in 0..answers {
+        let row = wrapping_mul(a, ANSWER_WIDTH);
+        if u64_at(in ck.answers, add(row, ANSWER_START)) == start
+            && u64_at(in ck.answers, add(row, ANSWER_END)) == end
+        {
+            return fn_index(in ck, n32(u64_at(in ck.answers, add(row, ANSWER_FN))));
+        }
+    }
+    if !trait_method(in ck, method) {
+        return NONE32;
+    }
+    let queried = ck.queries.len() / QUERY_WIDTH;
+    for q in 0..queried {
+        let row = wrapping_mul(q, QUERY_WIDTH);
+        if u64_at(in ck.queries, add(row, QUERY_START)) == start
+            && u64_at(in ck.queries, add(row, QUERY_END)) == end
+        {
+            return NONE32;
+        }
+    }
+    ck.queries.push(start);
+    ck.queries.push(end);
+    ck.queries.push(w(method));
+    ck.queries.push(w(receiver_ty));
+    ck.queries.push(w(ck.current));
+    NONE32
 }
 
 // Whether `callee` is `len` on an array (`arrays::element`: a non-empty
@@ -5769,7 +5888,7 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
                 }
             );
         }
-        callee_rows_unported(inout ck, sig, in capability);
+        callee_rows_unported(inout ck, sig, in capability, in vars);
     }
     let substituted = substitute(inout ck.ctx.types, sig.inferred, in vars);
     if sig.inst_count == 0 || !has_row_type(in ck, substituted) {
@@ -6010,12 +6129,13 @@ fn apply_args(
             break;
         }
         let generic = ck.gen(add(w(sig.generic_start), i));
-        if generic.row {
+        let targ = u32_at(in types, explicit);
+        explicit = inc(explicit);
+        if generic.row && ck.ctx.types.node(targ).kind != TyKind::Row {
+            // A row generic's written argument that is no row: not ported.
             ck.skip = true;
             return hole;
         }
-        let targ = u32_at(in types, explicit);
-        explicit = inc(explicit);
         note(inout ck, targ);
         vars.set(generic.name, targ);
     }
