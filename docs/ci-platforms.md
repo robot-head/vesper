@@ -233,9 +233,16 @@ bootstrap that queued for up to 15 minutes) took this check past the hour on
 `#5718` (#5809). Both status checks
 remain required for merge and release.
 
+The BuildBuddy checks run on pull requests and on a schedule (`17 */2 * * *`
+UTC, against the newest main commit), not on every push to main. Main takes
+about 8 merges an hour and each merge started seven workflows of up to an hour,
+so main runs queued every other check behind them on the shared executors
+(#5809). A main commit has a BuildBuddy result only when a scheduled run lands
+on it.
+
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
-`crates/vesper-oracles`), `resource_model42` and `replay42_kernel`. They run on every push to `main` and on pull requests
+`crates/vesper-oracles`), `resource_model42` and `replay42_kernel`. They run on every scheduled `main` run and on pull requests
 that touch paths in `.aspect/lean-replay-scope.axl`. Put `[ci full]` in a
 PR commit message to force a replay. The replay step queries the tagged
 test labels and builds only those targets and their dependencies.
