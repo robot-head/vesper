@@ -41,20 +41,24 @@ use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
 use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
+use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
-    Arg, Ck, Ex, check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE,
-    FROZEN_OWNED_CALLEE
+    ANSWER_DIAGNOSTIC, ANSWER_FUNCTION, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD,
+    QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, answered_diagnostic, answered_function,
+    check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{push_decimal, u32_at, u64_at};
-use @vesper/check-pact::{declaration_diagnostics};
+use @vesper/check-data::util::{add, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-pact::{
+    ST_ERR, ST_OK, declaration_diagnostics, resolve_trait_call, session_is_ok, session_open
+};
 use @vesper/check-tensor-types::{TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
-    checked_typing_input_words_of, pact_declaration_input_words_of,
+    checked_typing_input_words_of, pact_declaration_input_words_of, pact_session_input_words_of,
     plain_conformance_input_words_of, STANDALONE_PACT_IDENTITY
 };
 use @vesper-std/arena::{idx_from_raw};
@@ -68,7 +72,10 @@ use self::linear::{
 };
 use self::ownership::{maybe_ownership_error};
 use self::pact_ast::{pact_pass1_ast, pact_pass1_text};
+use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
+use self::trace::{TRACE_BEACON_ONLY, trace_rules_may_fire};
+use self::trait_scope::{trait_scope};
 
 const NONE32: u32 = 4294967295;
 // The type arguments of the region handles (`regions::validate_type`).
@@ -173,16 +180,20 @@ const REASON_ATOMICS: Str = "atomics";
 const REASON_STR_SLICE: Str = "str-slice";
 const REASON_CONSTANTS: Str = "constants";
 const REASON_MESSAGE: Str = "message";
+const NONE64: u64 = 18446744073709551615;
 const REASON_EFFECTS: Str = "effects";
+// A module with bounds is monomorphized and checked again after the first
+// pass (`check_lowered_package`'s pass 2), which only Rust runs yet.
+const REASON_MONOMORPHIZE: Str = "pact-monomorphization";
 // A clean world with `use` imports: `check::check` adds their E0110 after
 // the post-checks, which this chain leaves to its caller.
 const REASON_USE: Str = "use-outside-package";
 // A clean world with a declaration rule core typing does not write
 // (declarations.ves).
 const REASON_DECLARATION: Str = "declarations";
-// A clean world naming `Trace`: the trace rules (E0750-E0754, src/
-// trace_effects) run inside the checker, and core typing does not write
-// them.
+// A clean world naming `Trace` whose rules (E0750-E0754, src/
+// trace_effects) may fire: core typing does not write them (trace.ves
+// decides).
 const REASON_TRACE: Str = "trace";
 const TRACE_EFFECT: Str = "Trace";
 
@@ -976,6 +987,10 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     if frozen_fact(in ck, ex.x) == FROZEN_OWNED_CALLEE {
         return false;
     }
+    if answered_diagnostic(in ck, ex.start, ex.end) {
+        // Core typing never checked the operands of a reported trait call.
+        return false;
+    }
     let callee = ck.ex(ex.x);
     let method = callee.kind == E_FIELD;
     let mut f = if callee.kind == E_NAME {
@@ -983,6 +998,11 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     } else {
         NONE32
     };
+    if f == NONE32 && callee.kind == E_NAME {
+        // A path call of a trait (`Trait::method(x)`): the function that
+        // answers it.
+        f = answered_function(in ck, ex.start, ex.end);
+    }
     // A function value's parameters, when the callee has a function type.
     let mut fn_ty = NONE32;
     if callee.kind == E_NAME && f == NONE32 {
@@ -1266,16 +1286,141 @@ fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> 
     // Plain conformances are `impl` blocks of their types for core typing.
     if standalone {
         match plain_conformance_module(in source, in a) {
-            Option::Some(plain) => return checked_typed(in source, in plain, true, inout d),
+            Option::Some(plain) =>
+                return checked_typed(in source, in plain, true, in a, false, inout d),
             Option::None => (),
         }
     }
-    checked_typed(in source, in a, false, inout d)
+    // The first pass over the trait frontend's module, its trait calls
+    // resolved by Pact (the resolver hook, #5785).
+    if standalone {
+        match pact_pass1_ast(in source, in a) {
+            Option::Some(first) =>
+                return checked_typed(in source, in first, true, in a, true, inout d),
+            Option::None => (),
+        }
+    }
+    checked_typed(in source, in a, false, in a, false, inout d)
+}
+
+// Whether a diagnostic is past the end of the source: in a bound stub, whose
+// errors Rust drops, or another generated function.
+fn diagnostic_past_source(in d: Diags, length: u64) -> bool {
+    for i in 0..d.rows.len() {
+        if diag_at(in d.rows, i).end > length {
+            return true;
+        }
+    }
+    false
+}
+
+// The most core typing runs the resolver loop makes: a chained trait call's
+// receiver type needs the answers of the calls before it, one run each.
+const MAX_RESOLVE_RUNS: u64 = 8;
+
+// One run of core typing over the stream `bytes`, with `answers` for its
+// trait calls, and the number of types the input held.
+fn typed_run(
+    in bytes: ChunkSeq[u8],
+    in answers: ChunkSeq[u64],
+    in texts: ChunkSeq[u8]
+) -> (Ck, u64) {
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let input_types = ctx.types.nodes.len();
+    let mut ck = ck_new(sink ctx);
+    ck.answers.extend(in answers.as_slice());
+    ck.answer_text.extend(in texts.as_slice());
+    check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    (ck, input_types)
+}
+
+// Answers the trait calls `ck` queried that Pact resolves (`resolve_call_one`
+// over a session of the module `original`), appending them to `answers`.
+// Calls in generic functions and calls Pact reports on stay queried, which
+// declines the function. Whether any call was answered.
+fn answer_queries(
+    in ck: Ck,
+    in original: Ast,
+    inout answers: ChunkSeq[u64],
+    inout texts: ChunkSeq[u8]
+) -> bool {
+    let words = match pact_session_input_words_of(in original) {
+        Option::Some(words) => words,
+        Option::None => return false,
+    };
+    let session_bytes = stream_bytes(in words, 0);
+    let mut session = session_open(in session_bytes.as_slice());
+    if !session_is_ok(in session) {
+        return false;
+    }
+    let mut grown = false;
+    for q in 0..ck.queries.len() / QUERY_WIDTH {
+        let row = wrapping_mul(q, QUERY_WIDTH);
+        let start = u64_at(in ck.queries, add(row, QUERY_START));
+        let end = u64_at(in ck.queries, add(row, QUERY_END));
+        let method = n32(u64_at(in ck.queries, add(row, QUERY_METHOD)));
+        let receiver = n32(u64_at(in ck.queries, add(row, QUERY_RECEIVER)));
+        let enclosing = ck.fsig(n32(u64_at(in ck.queries, add(row, QUERY_ENCLOSING))));
+        let mut function = ChunkSeq::new[u8]();
+        ck.ctx.names.write(enclosing.name, inout function);
+        let env = trait_scope(in original, in function);
+        if enclosing.generic_count != 0 && env.generics.len() == 0 {
+            // A generic function the module does not declare (an instance
+            // or a stub): its scope is not the source's.
+            continue;
+        }
+        let outcome = resolve_trait_call(
+            inout session,
+            in ck.ctx.types,
+            in ck.ctx.names,
+            in env,
+            enclosing.name,
+            method,
+            u64_at(in ck.queries, add(row, QUERY_PATH)) != 0,
+            receiver,
+            start,
+            end
+        );
+        if outcome.status == ST_ERR {
+            answers.push(start);
+            answers.push(end);
+            answers.push(ANSWER_DIAGNOSTIC);
+            answers.push(texts.len());
+            answers.push(outcome.text.len());
+            texts.extend(in outcome.text.as_slice());
+            grown = true;
+            continue;
+        }
+        if outcome.status != ST_OK {
+            continue;
+        }
+        let function = ck.ctx.names.lookup(in outcome.text.as_slice());
+        if function == NONE32 || fn_index(in ck, function) == NONE32 {
+            continue;
+        }
+        answers.push(start);
+        answers.push(end);
+        answers.push(ANSWER_FUNCTION);
+        answers.push(w(function));
+        answers.push(0);
+        grown = true;
+    }
+    grown
 }
 
 // `checked_of` once the Pact declarations passed. `plain`: `a` is a
 // `plain_conformance_module`, whose frontend syntax is already accounted for.
-fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> ChunkSeq[u8] {
+// `original`, with `resolving`, is the module whose declarations the Pact
+// session answers the trait calls of `a` from.
+fn checked_typed(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    inout d: Diags
+) -> ChunkSeq[u8] {
     let words = if plain {
         plain_conformance_input_words_of(in source, in a)
     } else {
@@ -1294,11 +1439,21 @@ fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> Chun
         return reason_text(in REASON_FRONTEND);
     }
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
-    let mut reader = Reader { pos: 0 };
-    let ctx = read_ctx(inout reader, in bytes.as_slice());
-    let input_types = ctx.types.nodes.len();
-    let mut ck = ck_new(sink ctx);
-    check_exprs(inout reader, in bytes.as_slice(), inout ck);
+    let mut answers = ChunkSeq::new[u64]();
+    let mut texts = ChunkSeq::new[u8]();
+    let (first, input_types) = typed_run(in bytes, in answers, in texts);
+    let mut ck = first;
+    if resolving {
+        for _ in 0..MAX_RESOLVE_RUNS {
+            if ck.queries.len() == 0
+                || !answer_queries(in ck, in original, inout answers, inout texts)
+            {
+                break;
+            }
+            let (next, _) = typed_run(in bytes, in answers, in texts);
+            ck = next;
+        }
+    }
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
@@ -1307,6 +1462,13 @@ fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> Chun
     collect_rows(in world.c.diags.as_slice(), inout d);
     if typing_rows(in ck.r#out.as_slice(), inout d) {
         return reason_text(in REASON_SKIPPED);
+    }
+    if resolving && original.m_bounds.len() != 0 {
+        // The first pass's diagnostics are the module's (`fail` before pass
+        // 2) when they are at the source; a clean first pass leaves pass 2.
+        if d.rows.len() == 0 || diagnostic_past_source(in d, source.len()) {
+            return reason_text(in REASON_MONOMORPHIZE);
+        }
     }
     let rewrite = rewrite_reason(inout ck);
     if rewrite.len() != 0 {
@@ -1328,8 +1490,20 @@ fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> Chun
         return reason_text(in REASON_EFFECTS);
     }
     let user = source_params(in ck, in a);
+    let generated_from = if resolving {
+        widen_u64(source.len())
+    } else {
+        NONE64
+    };
     let mut unwinds = ChunkSeq::new[FailUnwind]();
-    let ownership = maybe_ownership_error(inout ck, in user, inout unwinds);
+    let proj = projections_of(inout ck, in a);
+    let ownership = maybe_ownership_error(
+        inout ck,
+        in user,
+        inout unwinds,
+        in proj,
+        generated_from
+    );
     if ownership.len() != 0 {
         return reason_text(in ownership);
     }
@@ -1341,7 +1515,11 @@ fn checked_typed(in source: Str, in a: Ast, plain: bool, inout d: Diags) -> Chun
         if maybe_declaration_error(in a) {
             return reason_text(in REASON_DECLARATION);
         }
-        if has_word(in source.as_bytes(), TRACE_EFFECT) {
+        // The trace rules run only under the built-in Beacon prelude; a
+        // module that declares its own `Trace` stays declined.
+        if has_word(in source.as_bytes(), TRACE_EFFECT)
+            && (trace_prelude(in a) != TRACE_BEACON_ONLY || trace_rules_may_fire(in ck, in user))
+        {
             return reason_text(in REASON_TRACE);
         }
         if a.m_uses.len() != 0 {
