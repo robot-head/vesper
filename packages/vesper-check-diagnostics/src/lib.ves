@@ -38,7 +38,9 @@
 // `check::check(...).diagnostics` (every field, in order).
 
 use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, ast_clone_in_heap, none};
-use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, word32};
+use @vesper/check-collect::{
+    collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
+};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-collect::trace::{trace_prelude};
@@ -71,8 +73,9 @@ use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
-    FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN, FINDING_MOVED, FINDING_UNCONSUMED, FailUnwind,
-    ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN, FINDING_MOVED,
+    FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index, push_span, span_count,
+    span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -83,7 +86,8 @@ use self::pact_ast::{
 use self::pact_mono::{STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_for, mono_plan_traced};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
-use self::trace::{TRACE_BEACON_ONLY, trace_rows};
+use self::telemetry::{telemetry_clean};
+use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, trait_scope};
 
 const NONE32: u32 = 4294967295;
@@ -242,6 +246,8 @@ const REASON_BUILTIN_SPAN: Str = "builtin-span";
 // The code of a derive request that fails (`builtin_traits::derivable`).
 const DERIVE_ERROR_CODE: Str = "E0616";
 const TRACE_EFFECT: Str = "Trace";
+const ACTIVE_SPAN_TYPE: Str = "ActiveSpan";
+const SPAN_CONTEXT_TYPE: Str = "SpanContext";
 
 // The text answer's first line, and its related and help lines.
 const ANSWER_OK: Str = "ok\n";
@@ -1359,6 +1365,58 @@ fn reason_text(in reason: Str) -> ChunkSeq[u8] {
     r#out
 }
 
+const BORROWED_MOVE_CODE: Str = "E0305";
+const BORROWED_MOVE_START: Str = "cannot move '";
+const BORROWED_MOVE_END: Str = "' through a borrowed parameter";
+const BORROWED_MOVE_BINDING: Str = "borrowed parameter declared here";
+const BORROWED_MOVE_HELP: Str = "Borrowed parameters do not transfer ownership of non-copy values; exchange the value in place with swap(inout a, inout b) or replace(inout a, v).";
+const SHARED_WRITE_CODE: Str = "E0307";
+const SHARED_WRITE_START: Str = "cannot mutate shared parameter '";
+const SHARED_WRITE_BINDING: Str = "shared parameter declared here";
+
+// A move out of a borrowed parameter (E0305) or an assignment to a shared
+// one (E0307): the row at the use with the parameter as its related label.
+fn report_param(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let moved = unwind.kind == FINDING_BORROWED_MOVE;
+    let code = if moved {
+        BORROWED_MOVE_CODE
+    } else {
+        SHARED_WRITE_CODE
+    };
+    let start = if moved {
+        BORROWED_MOVE_START
+    } else {
+        SHARED_WRITE_START
+    };
+    let end = if moved { BORROWED_MOVE_END } else { NAME_QUOTE };
+    let label = if moved {
+        BORROWED_MOVE_BINDING
+    } else {
+        SHARED_WRITE_BINDING
+    };
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in start.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    message.extend(in end.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in code.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (a, b) = add_text(inout d, in label.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
+    row.rel_n = 1;
+    if moved {
+        let (help_a, help_b) = add_text(inout d, in BORROWED_MOVE_HELP.as_bytes());
+        row.has_help = true;
+        row.help_a = help_a;
+        row.help_b = help_b;
+    }
+    d.rows.push(row);
+}
+
 // Two `inout` arguments of one binding: Rust's overlap row, then the row
 // for the access conflicting with the first argument's active loan.
 fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
@@ -1416,6 +1474,10 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     if unwind.kind == FINDING_LOAN {
         report_loan(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_BORROWED_MOVE || unwind.kind == FINDING_SHARED_WRITE {
+        report_param(inout d, in ck, unwind);
         return;
     }
     let kind = unwind.kind;
@@ -1548,6 +1610,15 @@ fn builtin_rows(in d: Diags, user_len: u64) -> bool {
         }
     }
     false
+}
+
+// Whether the text names a type or the effect of the Beacon prelude other than
+// `TelemetryAttr` and `Telemetrable`.
+fn names_beacon_types(in source: Str) -> bool {
+    let text = source.as_bytes();
+    has_word(in text, TRACE_EFFECT)
+        || has_word(in text, ACTIVE_SPAN_TYPE)
+        || has_word(in text, SPAN_CONTEXT_TYPE)
 }
 
 // `checked` of a module the builtin `Eq`/`Ord`/`Hash` prelude was appended to
@@ -2083,12 +2154,32 @@ fn checked_typed(
         // `post_checks_of`): the walk must follow the module until then.
         let beacon = trace_prelude(in a);
         if beacon != 0 || has_word(in source.as_bytes(), TRACE_EFFECT) {
-            if beacon != TRACE_BEACON_ONLY {
+            // A module the builtin or `Telemetrable` items were appended to
+            // does not reach the post-checks that add the rules' rows, so a
+            // row of theirs declines it.
+            let injected = scan_len < source.len();
+            let telemetrable = injected
+                && beacon == TRACE_BEACON_TELEMETRABLE
+                && telemetrable_injected(in source, in a);
+            if beacon != TRACE_BEACON_ONLY && !telemetrable {
                 return reason_text(in REASON_TRACE);
             }
             match trace_rows(in ck, in user) {
-                Option::Some(rows) => {},
-                Option::None => return reason_text(in REASON_TRACE),
+                Option::Some(rows) => {
+                    if injected && rows.rows.len() != 0 {
+                        return reason_text(in REASON_TRACE);
+                    }
+                },
+                // The walk needs the `Trace` operations in the module; one that
+                // never names a Beacon type has no span for the rules to follow.
+                Option::None => {
+                    if !telemetrable || names_beacon_types(in source) {
+                        return reason_text(in REASON_TRACE);
+                    }
+                },
+            }
+            if telemetrable && !telemetry_clean(in ck, in original) {
+                return reason_text(in REASON_TRACE);
             }
         }
         if a.m_uses.len() != 0 {
