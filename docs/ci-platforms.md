@@ -213,7 +213,13 @@ differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
 wait for the `hybrid_driver` compile and were the tail that took `Test all
 targets` past the hour (#5809). The self-host checks print every
 target's time (`--test_summary=short`); rebalance the two non-codegen checks
-by moving prefixes in `_SELF_HOST_PART2`. It downloads remote outputs as local actions need
+by moving prefixes in `_SELF_HOST_PART2`. The Stage 2 port builder
+differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
+minutes, so its six shards run as `Stage 2 builder differentials` and
+`Test all targets` leaves them out (#5809). The one Rust compile that outgrows
+a BuildBuddy executor, `hybrid_driver` (about 11 GB resident), is built in each
+check's own VM (`heavy` in `vesper_port_object`), where it used to be killed
+on the executors. `Test all targets` downloads remote outputs as local actions need
 them and excludes the Bazel test targets tagged `lean_replay` from its
 build and test selection. `Native and acceptance
 scripts` runs the acceptance scripts, the Lean model audit and, when
