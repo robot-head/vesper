@@ -136,6 +136,7 @@ const _: () = assert!(<crate::port::GjkError as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port::LbvhError as Abi>::WORDS == 3);
 const _: () = assert!(<crate::port::SapError as Abi>::WORDS == 3);
 const _: () = assert!(<f64 as Abi>::WORDS == 1);
+const _: () = assert!(<u16 as Abi>::WORDS == 1);
 const _: () = assert!(<u32 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 const _: () = assert!(<u8 as Abi>::WORDS == 1);
@@ -198,13 +199,27 @@ unsafe extern "C" {
     fn vesper_kinetic_sap_pair_total(smin: *mut u64, smax: *mut u64, axis: i64, counts: *mut u64) -> i64;
     fn vesper_kinetic_sap_sortable(bits: i64) -> i64;
     fn vesper_kinetic_sap_write_pairs(order: *mut u64, smin: *mut u64, smax: *mut u64, axis: i64, counts: *mut u64, out: *mut u64, tk: *mut u64, novals: *mut u64, tv: *mut u64, hist: *mut u64) -> i64;
+    fn vesper_kinetic_simd_ground_portable(py: *mut u64, radius: *mut u64, wa: *mut u64, alpha: *mut u64, ground: i64, inv_h2: i64, out_y: *mut u64, out_corr: *mut u64) -> i64;
+    fn vesper_kinetic_simd_pair_portable(pa: *mut u64, pb: *mut u64, wa: *mut u64, wb: *mut u64, target: *mut u64, alpha: *mut u64, inequality: i64, inv_h2: i64, out_na: *mut u64, out_nb: *mut u64, out_normal: *mut u64, out_sa: *mut u64, out_sb: *mut u64, out_w: *mut u64) -> i64;
     fn vesper_kinetic_snapshot_body_record_encode(words: *mut u64, dst: *mut u64) -> i64;
     fn vesper_kinetic_snapshot_header_decode(bytes: *mut u64, meta: *mut u64, hash: *mut u64) -> i64;
     fn vesper_kinetic_snapshot_header_encode(tick: i64, active_bodies: i64, manifolds: i64, hash: *mut u64, dst: *mut u64) -> i64;
     fn vesper_kinetic_soft_substeps(substeps: i64, particles: *mut u64, prev: *mut u64, constraints: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64) -> i64;
     fn vesper_kinetic_tile_count_for_bodies(len: i64) -> i64;
     fn vesper_kinetic_tile_in_bounds(index: i64, len: i64) -> i64;
+    fn vesper_kinetic_world_apply_velocity_change(body: i64, body_count: i64, inv_mass: i64, vx: i64, vy: i64, vz: i64, dvx: i64, dvy: i64, dvz: i64, out_vel: *mut u64) -> i64;
+    fn vesper_kinetic_world_body_check(pv: *mut u64, inv_mass: i64, compliance_alpha: i64, collider_id: i64, collider_count: i64) -> i64;
+    fn vesper_kinetic_world_config_check(dt: i64, substeps: i64, gravity: *mut u64, grid_origin: *mut u64, has_ground_y: i64, ground_y: i64, cell_size: i64, contact_margin: i64, body_count: i64, radii: *mut u64) -> i64;
+    fn vesper_kinetic_world_contact_material_check(static_f: i64, dynamic_f: i64, restitution: i64) -> i64;
+    fn vesper_kinetic_world_ground_in_reach(wi: i64, py: i64, radius: i64, ground_y: i64, margin: i64, sweep: i64) -> i64;
+    fn vesper_kinetic_world_joint_check(a: i64, b: i64, rest_length: i64, compliance: i64, body_count: i64) -> i64;
+    fn vesper_kinetic_world_max_candidate_pairs(max_contacts: i64, body_count: i64) -> i64;
+    fn vesper_kinetic_world_pair_can_collide(wi: i64, wj: i64, mask_i: i64, mask_j: i64) -> i64;
+    fn vesper_kinetic_world_pair_dist_in_reach(pix: i64, piy: i64, piz: i64, pjx: i64, pjy: i64, pjz: i64, ri: i64, rj: i64, margin: i64, si: i64, sj: i64) -> i64;
+    fn vesper_kinetic_world_scratch_bytes(bodies: i64, contacts: i64) -> i64;
+    fn vesper_kinetic_world_solver_threads_ok(threads: i64) -> i64;
     fn vesper_kinetic_world_substeps(substeps: i64, bodies: *mut u64, jf: *mut u64, ju: *mut u64, contacts: *mut u64, layer_off: *mut u64, layer_idx: *mut u64, params: *mut u64, state: *mut u64, prev: *mut u64) -> i64;
+    fn vesper_kinetic_world_sweep_of(inv_mass: i64, vx: i64, vy: i64, vz: i64, gx: i64, gy: i64, gz: i64, dt: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `kinetic`.
@@ -730,6 +745,24 @@ pub fn sap_write_pairs(order: &[u32], smin: &[u32], smax: &[u32], axis: u64, cou
     { let _ = raw; }
 }
 
+/// Calls `simd_ground_portable` of the Vesper library `kinetic` (`vesper_kinetic_simd_ground_portable`).
+pub fn simd_ground_portable(py: &[u32], radius: &[u32], wa: &[u32], alpha: &[u32], ground: u32, inv_h2: u32, out_y: &mut [u32], out_corr: &mut [u32]) -> u16 {
+    // SAFETY: `vesper_kinetic_simd_ground_portable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(py, |view_py| vesper_port_abi::with_slice(radius, |view_radius| vesper_port_abi::with_slice(wa, |view_wa| vesper_port_abi::with_slice(alpha, |view_alpha| vesper_port_abi::with_slice_mut(out_y, |view_out_y| vesper_port_abi::with_slice_mut(out_corr, |view_out_corr| unsafe { vesper_kinetic_simd_ground_portable(view_py, view_radius, view_wa, view_alpha, ground as i64, inv_h2 as i64, view_out_y, view_out_corr) }))))));
+    raw as u16
+}
+
+/// Calls `simd_pair_portable` of the Vesper library `kinetic` (`vesper_kinetic_simd_pair_portable`).
+pub fn simd_pair_portable(pa: &[u32], pb: &[u32], wa: &[u32], wb: &[u32], target: &[u32], alpha: &[u32], inequality: u16, inv_h2: u32, out_na: &mut [u32], out_nb: &mut [u32], out_normal: &mut [u32], out_sa: &mut [u32], out_sb: &mut [u32], out_w: &mut [u32]) -> u16 {
+    // SAFETY: `vesper_kinetic_simd_pair_portable` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pa, |view_pa| vesper_port_abi::with_slice(pb, |view_pb| vesper_port_abi::with_slice(wa, |view_wa| vesper_port_abi::with_slice(wb, |view_wb| vesper_port_abi::with_slice(target, |view_target| vesper_port_abi::with_slice(alpha, |view_alpha| vesper_port_abi::with_slice_mut(out_na, |view_out_na| vesper_port_abi::with_slice_mut(out_nb, |view_out_nb| vesper_port_abi::with_slice_mut(out_normal, |view_out_normal| vesper_port_abi::with_slice_mut(out_sa, |view_out_sa| vesper_port_abi::with_slice_mut(out_sb, |view_out_sb| vesper_port_abi::with_slice_mut(out_w, |view_out_w| unsafe { vesper_kinetic_simd_pair_portable(view_pa, view_pb, view_wa, view_wb, view_target, view_alpha, inequality as i64, inv_h2 as i64, view_out_na, view_out_nb, view_out_normal, view_out_sa, view_out_sb, view_out_w) }))))))))))));
+    raw as u16
+}
+
 /// Calls `snapshot_body_record_encode` of the Vesper library `kinetic` (`vesper_kinetic_snapshot_body_record_encode`).
 pub fn snapshot_body_record_encode(words: &[u32], dst: &mut [u8]) -> bool {
     // SAFETY: `vesper_kinetic_snapshot_body_record_encode` has exactly this signature in the export ABI; every
@@ -784,6 +817,105 @@ pub fn tile_in_bounds(index: u64, len: u64) -> bool {
     raw != 0
 }
 
+/// Calls `world_apply_velocity_change` of the Vesper library `kinetic` (`vesper_kinetic_world_apply_velocity_change`).
+pub fn world_apply_velocity_change(body: u64, body_count: u64, inv_mass: u32, vx: u32, vy: u32, vz: u32, dvx: u32, dvy: u32, dvz: u32, out_vel: &mut [u32]) -> u8 {
+    // SAFETY: `vesper_kinetic_world_apply_velocity_change` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_vel, |view_out_vel| unsafe { vesper_kinetic_world_apply_velocity_change(body as i64, body_count as i64, inv_mass as i64, vx as i64, vy as i64, vz as i64, dvx as i64, dvy as i64, dvz as i64, view_out_vel) });
+    raw as u8
+}
+
+/// Calls `world_body_check` of the Vesper library `kinetic` (`vesper_kinetic_world_body_check`).
+pub fn world_body_check(pv: &[u32], inv_mass: u32, compliance_alpha: u32, collider_id: u32, collider_count: u64) -> u8 {
+    // SAFETY: `vesper_kinetic_world_body_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pv, |view_pv| unsafe { vesper_kinetic_world_body_check(view_pv, inv_mass as i64, compliance_alpha as i64, collider_id as i64, collider_count as i64) });
+    raw as u8
+}
+
+/// Calls `world_config_check` of the Vesper library `kinetic` (`vesper_kinetic_world_config_check`).
+pub fn world_config_check(dt: u32, substeps: u32, gravity: &[u32], grid_origin: &[u32], has_ground_y: bool, ground_y: u32, cell_size: u32, contact_margin: u32, body_count: u64, radii: &[u32]) -> u8 {
+    // SAFETY: `vesper_kinetic_world_config_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(gravity, |view_gravity| vesper_port_abi::with_slice(grid_origin, |view_grid_origin| vesper_port_abi::with_slice(radii, |view_radii| unsafe { vesper_kinetic_world_config_check(dt as i64, substeps as i64, view_gravity, view_grid_origin, has_ground_y as i64, ground_y as i64, cell_size as i64, contact_margin as i64, body_count as i64, view_radii) })));
+    raw as u8
+}
+
+/// Calls `world_contact_material_check` of the Vesper library `kinetic` (`vesper_kinetic_world_contact_material_check`).
+pub fn world_contact_material_check(static_f: u32, dynamic_f: u32, restitution: u32) -> u8 {
+    // SAFETY: `vesper_kinetic_world_contact_material_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_contact_material_check(static_f as i64, dynamic_f as i64, restitution as i64) };
+    raw as u8
+}
+
+/// Calls `world_ground_in_reach` of the Vesper library `kinetic` (`vesper_kinetic_world_ground_in_reach`).
+pub fn world_ground_in_reach(wi: u32, py: u32, radius: u32, ground_y: u32, margin: u32, sweep: u32) -> bool {
+    // SAFETY: `vesper_kinetic_world_ground_in_reach` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_ground_in_reach(wi as i64, py as i64, radius as i64, ground_y as i64, margin as i64, sweep as i64) };
+    raw != 0
+}
+
+/// Calls `world_joint_check` of the Vesper library `kinetic` (`vesper_kinetic_world_joint_check`).
+pub fn world_joint_check(a: u32, b: u32, rest_length: u32, compliance: u32, body_count: u64) -> u8 {
+    // SAFETY: `vesper_kinetic_world_joint_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_joint_check(a as i64, b as i64, rest_length as i64, compliance as i64, body_count as i64) };
+    raw as u8
+}
+
+/// Calls `world_max_candidate_pairs` of the Vesper library `kinetic` (`vesper_kinetic_world_max_candidate_pairs`).
+pub fn world_max_candidate_pairs(max_contacts: u64, body_count: u64) -> u64 {
+    // SAFETY: `vesper_kinetic_world_max_candidate_pairs` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_max_candidate_pairs(max_contacts as i64, body_count as i64) };
+    raw as u64
+}
+
+/// Calls `world_pair_can_collide` of the Vesper library `kinetic` (`vesper_kinetic_world_pair_can_collide`).
+pub fn world_pair_can_collide(wi: u32, wj: u32, mask_i: u32, mask_j: u32) -> bool {
+    // SAFETY: `vesper_kinetic_world_pair_can_collide` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_pair_can_collide(wi as i64, wj as i64, mask_i as i64, mask_j as i64) };
+    raw != 0
+}
+
+/// Calls `world_pair_dist_in_reach` of the Vesper library `kinetic` (`vesper_kinetic_world_pair_dist_in_reach`).
+pub fn world_pair_dist_in_reach(pix: u32, piy: u32, piz: u32, pjx: u32, pjy: u32, pjz: u32, ri: u32, rj: u32, margin: u32, si: u32, sj: u32) -> bool {
+    // SAFETY: `vesper_kinetic_world_pair_dist_in_reach` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_pair_dist_in_reach(pix as i64, piy as i64, piz as i64, pjx as i64, pjy as i64, pjz as i64, ri as i64, rj as i64, margin as i64, si as i64, sj as i64) };
+    raw != 0
+}
+
+/// Calls `world_scratch_bytes` of the Vesper library `kinetic` (`vesper_kinetic_world_scratch_bytes`).
+pub fn world_scratch_bytes(bodies: u64, contacts: u64) -> u64 {
+    // SAFETY: `vesper_kinetic_world_scratch_bytes` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_scratch_bytes(bodies as i64, contacts as i64) };
+    raw as u64
+}
+
+/// Calls `world_solver_threads_ok` of the Vesper library `kinetic` (`vesper_kinetic_world_solver_threads_ok`).
+pub fn world_solver_threads_ok(threads: u64) -> bool {
+    // SAFETY: `vesper_kinetic_world_solver_threads_ok` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_solver_threads_ok(threads as i64) };
+    raw != 0
+}
+
 /// Calls `world_substeps` of the Vesper library `kinetic` (`vesper_kinetic_world_substeps`).
 pub fn world_substeps(substeps: u32, bodies: &mut [u64], jf: &[u64], ju: &[u64], contacts: &[u64], layer_off: &[u32], layer_idx: &[u32], params: &[u32], state: &mut [u64], prev: &mut [u64]) -> () {
     // SAFETY: `vesper_kinetic_world_substeps` has exactly this signature in the export ABI; every
@@ -791,4 +923,13 @@ pub fn world_substeps(substeps: u32, bodies: &mut [u64], jf: &[u64], ju: &[u64],
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(bodies, |view_bodies| vesper_port_abi::with_slice(jf, |view_jf| vesper_port_abi::with_slice(ju, |view_ju| vesper_port_abi::with_slice(contacts, |view_contacts| vesper_port_abi::with_slice(layer_off, |view_layer_off| vesper_port_abi::with_slice(layer_idx, |view_layer_idx| vesper_port_abi::with_slice(params, |view_params| vesper_port_abi::with_slice_mut(state, |view_state| vesper_port_abi::with_slice_mut(prev, |view_prev| unsafe { vesper_kinetic_world_substeps(substeps as i64, view_bodies, view_jf, view_ju, view_contacts, view_layer_off, view_layer_idx, view_params, view_state, view_prev) })))))))));
     { let _ = raw; }
+}
+
+/// Calls `world_sweep_of` of the Vesper library `kinetic` (`vesper_kinetic_world_sweep_of`).
+pub fn world_sweep_of(inv_mass: u32, vx: u32, vy: u32, vz: u32, gx: u32, gy: u32, gz: u32, dt: u32) -> u32 {
+    // SAFETY: `vesper_kinetic_world_sweep_of` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_kinetic_world_sweep_of(inv_mass as i64, vx as i64, vy as i64, vz as i64, gx as i64, gy as i64, gz as i64, dt as i64) };
+    raw as u32
 }

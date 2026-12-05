@@ -11,13 +11,22 @@
 //! the RP2040 SVD marks FIFO pops, latching timer reads and hardware
 //! spinlocks this way); `set` and `modifyExternal` are rejected.
 
+#[cfg(any(not(vesper_port), test))]
 use std::collections::BTreeSet;
 
+#[cfg(any(not(vesper_port), test))]
 use svd_parser::svd::{
     self, Access, ModifiedWriteValues, ReadAction, RegisterCluster, RegisterProperties,
 };
 
+// The port-backed build decides access kinds and register classes in Vesper
+// (vesper/src/svd.ves); the Rust functions below are the reference and the
+// default build.
+#[cfg(vesper_port)]
+mod port;
+
 /// Register widths in bits the model supports.
+#[cfg(any(not(vesper_port), test))]
 const REGISTER_SIZES: [u32; 4] = [8, 16, 32, 64];
 
 /// Access kind of one bitfield.
@@ -153,6 +162,18 @@ impl RegisterModel {
     }
 
     pub fn class(&self) -> RegisterClass {
+        #[cfg(vesper_port)]
+        {
+            port::class(&self.fields)
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.class_rust()
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn class_rust(&self) -> RegisterClass {
         if self
             .fields
             .iter()
@@ -235,7 +256,18 @@ impl std::error::Error for SvdError {}
 
 impl DeviceModel {
     /// Parses CMSIS-SVD XML and builds the register model.
+    #[cfg(vesper_port)]
     pub fn from_svd(xml: &str) -> Result<Self, SvdError> {
+        port::from_svd(xml)
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn from_svd(xml: &str) -> Result<Self, SvdError> {
+        Self::from_svd_rust(xml)
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    pub fn from_svd_rust(xml: &str) -> Result<Self, SvdError> {
         let config = svd_parser::Config::default()
             .expand(true)
             .expand_properties(true);
@@ -244,6 +276,7 @@ impl DeviceModel {
         Self::from_device(&device)
     }
 
+    #[cfg(any(not(vesper_port), test))]
     pub fn from_device(device: &svd::Device) -> Result<Self, SvdError> {
         let mut peripherals = Vec::new();
         let mut paths = BTreeSet::new();
@@ -296,6 +329,7 @@ impl DeviceModel {
     }
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn collect(
     prefix: &str,
     base: u64,
@@ -410,6 +444,7 @@ fn collect(
 }
 
 /// Inherit unset register properties from the enclosing scope.
+#[cfg(any(not(vesper_port), test))]
 fn inherit(own: &RegisterProperties, parent: &RegisterProperties) -> RegisterProperties {
     let mut p = *own;
     p.size = own.size.or(parent.size);
@@ -420,7 +455,26 @@ fn inherit(own: &RegisterProperties, parent: &RegisterProperties) -> RegisterPro
     p
 }
 
+#[cfg(any(not(vesper_port), test))]
 fn classify(
+    register: &str,
+    field: &str,
+    access: Option<Access>,
+    mwv: Option<ModifiedWriteValues>,
+    read_action: Option<ReadAction>,
+) -> Result<FieldAccess, SvdError> {
+    #[cfg(vesper_port)]
+    {
+        port::classify(register, field, access, mwv, read_action)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        classify_rust(register, field, access, mwv, read_action)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn classify_rust(
     register: &str,
     field: &str,
     access: Option<Access>,
@@ -491,4 +545,191 @@ fn classify(
         }
     };
     Ok(kind)
+}
+
+/// Differential test of the port-backed classification and register classes
+/// against the Rust reference, over every input combination.
+#[cfg(all(test, vesper_port))]
+mod port_differential {
+    use super::*;
+
+    const ACCESSES: [Option<Access>; 6] = [
+        None,
+        Some(Access::ReadOnly),
+        Some(Access::WriteOnly),
+        Some(Access::ReadWrite),
+        Some(Access::WriteOnce),
+        Some(Access::ReadWriteOnce),
+    ];
+    const MWVS: [Option<ModifiedWriteValues>; 10] = [
+        None,
+        Some(ModifiedWriteValues::OneToSet),
+        Some(ModifiedWriteValues::ZeroToSet),
+        Some(ModifiedWriteValues::OneToClear),
+        Some(ModifiedWriteValues::ZeroToClear),
+        Some(ModifiedWriteValues::OneToToggle),
+        Some(ModifiedWriteValues::ZeroToToggle),
+        Some(ModifiedWriteValues::Clear),
+        Some(ModifiedWriteValues::Set),
+        Some(ModifiedWriteValues::Modify),
+    ];
+    const READ_ACTIONS: [Option<ReadAction>; 5] = [
+        None,
+        Some(ReadAction::Clear),
+        Some(ReadAction::Set),
+        Some(ReadAction::Modify),
+        Some(ReadAction::ModifyExternal),
+    ];
+    /// Most fields of a register in the class enumeration.
+    const MAX_FIELDS: usize = 4;
+
+    #[test]
+    fn classify_matches_the_rust_reference() {
+        let mut cases = 0;
+        for access in ACCESSES {
+            for mwv in MWVS {
+                for read_action in READ_ACTIONS {
+                    assert_eq!(
+                        classify("P.R", "F", access, mwv, read_action),
+                        classify_rust("P.R", "F", access, mwv, read_action),
+                        "{access:?} {mwv:?} {read_action:?}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 300);
+    }
+
+    fn register(access: &[FieldAccess]) -> RegisterModel {
+        RegisterModel {
+            path: "P.R".into(),
+            name: "R".into(),
+            offset: 0,
+            address: 0,
+            size_bits: 32,
+            reset_value: 0,
+            fields: access
+                .iter()
+                .enumerate()
+                .map(|(i, a)| FieldModel {
+                    name: format!("F{i}"),
+                    offset: i as u32,
+                    width: 1,
+                    access: *a,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn register_class_matches_the_rust_reference() {
+        const KINDS: [FieldAccess; 10] = [
+            FieldAccess::ReadWrite,
+            FieldAccess::ReadOnly,
+            FieldAccess::WriteOnly,
+            FieldAccess::Write1ToClear,
+            FieldAccess::ReadToClear,
+            FieldAccess::Write1ToSet,
+            FieldAccess::Write1ToToggle,
+            FieldAccess::Write0ToClear,
+            FieldAccess::ReadSideEffect,
+            FieldAccess::ReadSideEffectWrite,
+        ];
+        let mut cases = 0;
+        let mut current: Vec<FieldAccess> = Vec::new();
+        fn walk(
+            current: &mut Vec<FieldAccess>,
+            cases: &mut usize,
+            kinds: &[FieldAccess],
+            depth: usize,
+        ) {
+            let r = register(current);
+            assert_eq!(r.class(), r.class_rust(), "{current:?}");
+            *cases += 1;
+            if depth == MAX_FIELDS {
+                return;
+            }
+            for k in kinds {
+                current.push(*k);
+                walk(current, cases, kinds, depth + 1);
+                current.pop();
+            }
+        }
+        walk(&mut current, &mut cases, &KINDS, 0);
+        // 1 + 10 + 100 + 1000 + 10000 field sequences.
+        assert_eq!(cases, 11_111);
+    }
+
+    #[test]
+    fn from_svd_matches_the_rust_reference() {
+        let vsim = include_str!("../fixtures/vsim32.svd");
+        assert_eq!(
+            DeviceModel::from_svd(vsim).unwrap(),
+            DeviceModel::from_svd_rust(vsim).unwrap()
+        );
+
+        let rp2040 = include_str!("../fixtures/rp2040/RP2040.svd");
+        assert_eq!(
+            DeviceModel::from_svd(rp2040).unwrap(),
+            DeviceModel::from_svd_rust(rp2040).unwrap()
+        );
+
+        let cluster_dim = r#"
+<device>
+  <name>CLUSTER_DIM</name>
+  <size>32</size>
+  <peripherals>
+    <peripheral>
+      <name>DMA</name>
+      <baseAddress>0x40000000</baseAddress>
+      <registers>
+        <cluster>
+          <name>CH%s</name>
+          <addressOffset>0x10</addressOffset>
+          <dim>2</dim>
+          <dimIncrement>0x20</dimIncrement>
+          <register>
+            <name>CTRL</name>
+            <addressOffset>0x0</addressOffset>
+            <fields>
+              <field>
+                <name>EN</name>
+                <bitRange>[0:0]</bitRange>
+              </field>
+              <field>
+                <name>ERR</name>
+                <bitOffset>1</bitOffset>
+                <bitWidth>1</bitWidth>
+                <modifiedWriteValues>oneToClear</modifiedWriteValues>
+              </field>
+            </fields>
+          </register>
+        </cluster>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
+"#;
+        assert_eq!(
+            DeviceModel::from_svd(cluster_dim).unwrap(),
+            DeviceModel::from_svd_rust(cluster_dim).unwrap()
+        );
+
+        // Error parity checks.
+        for bad in [
+            "",
+            "<device>",
+            "<device><name>X</name><peripherals><peripheral><name>P</name><baseAddress>0x0</baseAddress><registers><register><name>R</name><addressOffset>0x0</addressOffset><size>32</size><fields><field><name>F</name><bitRange>[0:0]</bitRange><readAction>set</readAction></field></fields></register></registers></peripheral></peripherals></device>",
+        ] {
+            assert!(
+                DeviceModel::from_svd(bad).is_err(),
+                "expected err for {bad}"
+            );
+            assert!(
+                DeviceModel::from_svd_rust(bad).is_err(),
+                "expected rust err for {bad}"
+            );
+        }
+    }
 }
