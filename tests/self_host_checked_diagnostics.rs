@@ -1572,7 +1572,51 @@ const RESOLVED_CONFORMANCE_SOURCES: &[&str] = &[
     "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let b = true; b.show() }",
     "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn total[T](x: T) -> i64 { x.show() } fn main() -> i64 { 0 }",
     "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn make() -> i64 { 2 } fn main() -> i64 { make().show() }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; Show::show(x) }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; let y: bool = Show::show(x); 0 }",
+    "trait Show { fn show(in self) -> i64; } impl Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; Show::missing(x) }",
+    "trait Show { fn show(in self) -> i64; } impl Show for bool { fn show(in self) -> i64 { 1 } } fn main() -> i64 { let x: i64 = 5; Show::show(x) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Sized2 { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { 1 } } impl Sized2 for Circle { fn area(in self) -> i64 { 2 } } fn main() -> i64 { let c = Circle { r: 3 }; Shape::area(c) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Circle { fn area(in self) -> i64 { 1 } } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn main() -> i64 { let c = Circle { r: 3 }; Shape::area(c) }",
 ];
+
+/// Bounded and generic functions whose trait calls Pact resolves in their
+/// scope (#5785): a bound stub answers a call on a bounded parameter, an
+/// unbounded one is E0607. Pass 2 (monomorphization) is Rust's yet, so a
+/// module whose first pass is clean stays declined; the first pass's
+/// diagnostics are certified.
+const BOUNDED_SOURCES: &[&str] = &[
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.area() } fn main() -> i64 { let c = Circle { r: 3 }; total(c) }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { true } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { let a: bool = x.area(); 0 } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T](x: T) -> i64 { x.area() } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { Shape::area(x) } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.area() } fn main() -> i64 { true }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { Shape::missing(x) } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } trait Named { fn id(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.id() } fn main() -> i64 { 0 }",
+    "struct Circle { r: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { self.r } } fn total[T: Shape](x: T) -> i64 { x.area() } fn main() -> i64 { let c = Circle { r: 3 }; total(5) }",
+];
+
+#[test]
+fn bounded_functions_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in BOUNDED_SOURCES.iter().enumerate() {
+        tally.compare(&format!("bounded {i}"), source);
+    }
+    tally.report("bounded sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_BOUNDED_MATCHED,
+        "{} matched",
+        tally.matched
+    );
+}
+
+const MIN_BOUNDED_MATCHED: usize = 1;
 
 #[test]
 fn resolved_conformances_match_rust_or_decline() {
@@ -1593,7 +1637,7 @@ fn resolved_conformances_match_rust_or_decline() {
     );
 }
 
-const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 10;
+const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 14;
 
 #[test]
 fn plain_conformances_match_rust_or_decline() {
@@ -2150,6 +2194,160 @@ const OWNERSHIP_RULE_SOURCES: &[(&str, bool)] = &[
          }",
         true,
     ),
+    // A watermark is consumed by rewind.
+    (
+        "         fn main() -> i64 {
+             region r(64) {
+                 let m = r.checkpoint();
+                 let b = r.box(2);
+                 r.rewind(sink m);
+                 7
+             }
+         }",
+        true,
+    ),
+    // A linear payload moved into a box and taken back out.
+    (
+        "linear struct Cell {
+             v: i64
+         }
+         fn main() -> i64 {
+             region r(64) {
+                 let b = r.box(Cell { v: 4 });
+                 let Cell { v } = r.take(sink b);
+                 v
+             }
+         }",
+        true,
+    ),
+    // A watermark that is never consumed.
+    (
+        "         fn main() -> i64 {
+             region r(64) {
+                 let m = r.checkpoint();
+                 7
+             }
+         }",
+        false,
+    ),
+    // A watermark consumed twice.
+    (
+        "         fn main() -> i64 {
+             region r(64) {
+                 let m = r.checkpoint();
+                 r.rewind(sink m);
+                 r.commit(sink m);
+                 7
+             }
+         }",
+        false,
+    ),
+    // A linear payload moved into two boxes.
+    (
+        "linear struct Cell {
+             v: i64
+         }
+         fn main() -> i64 {
+             region r(64) {
+                 let c = Cell { v: 4 };
+                 let a = r.box(c);
+                 let b = r.box(c);
+                 let Cell { v } = r.take(sink a);
+                 let Cell { v: w } = r.take(sink b);
+                 wrapping_add(v, w)
+             }
+         }",
+        false,
+    ),
+    // A taken linear payload that is dropped.
+    (
+        "linear struct Cell {
+             v: i64
+         }
+         fn main() -> i64 {
+             region r(64) {
+                 let a = r.box(Cell { v: 4 });
+                 r.take(sink a);
+                 7
+             }
+         }",
+        false,
+    ),
+    // A sequence of linear elements, drained.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn redeem(sink t: Ticket) -> u64 {
+             let Ticket { id } = t;
+             id
+         }
+         fn run() -> u64 eff [Fail[RuntimeError]] {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             s.push(Ticket { id: 3 });
+             let mut spare: ChunkSeq[u64] = ChunkSeq::new[u64]();
+             spare.push(1);
+             let n = match s.pop() {
+                 Option::Some(t) => redeem(sink t),
+                 Option::None => 0,
+             };
+             ChunkSeq::finish(sink s);
+             wrapping_add(n, spare.len())
+         }
+         fn main() -> u64 {
+             handle Fail[RuntimeError] in {
+                 run()
+             } with {
+                 return x => x,
+                 raise(e, k) => 0,
+             }
+         }",
+        true,
+    ),
+    // A sequence of linear elements that is dropped.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn main() -> u64 {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             s.push(Ticket { id: 3 });
+             0
+         }",
+        false,
+    ),
+    // A popped linear element that is dropped.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn main() -> u64 {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             s.push(Ticket { id: 3 });
+             let n = match s.pop() {
+                 Option::Some(t) => 1,
+                 Option::None => 0,
+             };
+             ChunkSeq::finish(sink s);
+             n
+         }",
+        false,
+    ),
+    // A linear element pushed twice.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn main() -> u64 {
+             let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();
+             let t = Ticket { id: 3 };
+             s.push(t);
+             s.push(t);
+             ChunkSeq::finish(sink s);
+             0
+         }",
+        false,
+    ),
 ];
 
 #[test]
@@ -2172,8 +2370,13 @@ fn ownership_rules_certify_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
-/// Corpus programs with `inout` projections that Rust accepts certify.
-const PROJECTION_PROGRAMS: &[&str] = &[
+/// Corpus programs with `inout` projections, linear region handles or linear
+/// sequence elements that Rust accepts certify.
+const OWNERSHIP_PROGRAMS: &[&str] = &[
+    "tests/fixtures/regions/commit_reclaim.ves",
+    "tests/fixtures/regions/fault_stale.ves",
+    "tests/fixtures/regions/linear_take.ves",
+    "tests/fixtures/seq/linear_elements.ves",
     "examples/projections.ves",
     "tests/fixtures/highlight/abort_across_inout.ves",
     "tests/fixtures/highlight/wal_txn.ves",
@@ -2181,9 +2384,9 @@ const PROJECTION_PROGRAMS: &[&str] = &[
 ];
 
 #[test]
-fn projection_programs_certify() {
+fn ownership_programs_certify() {
     let files = single_files();
-    for wanted in PROJECTION_PROGRAMS {
+    for wanted in OWNERSHIP_PROGRAMS {
         let (_, source) = files
             .iter()
             .find(|(name, _)| name.ends_with(wanted))
