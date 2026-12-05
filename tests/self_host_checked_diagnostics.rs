@@ -2579,15 +2579,14 @@ const OWNERSHIP_PROGRAMS: &[&str] = &[
 
 #[test]
 fn ownership_programs_certify() {
-    let files = single_files();
+    // Read the named files directly: `single_files` thins the corpus by
+    // CHECK_HARNESS_STRIDE (4 under Bazel), which can drop any of them.
     for wanted in OWNERSHIP_PROGRAMS {
-        let (_, source) = files
-            .iter()
-            .find(|(name, _)| name.ends_with(wanted))
-            .unwrap_or_else(|| panic!("{wanted} is not in the corpus"));
-        assert_eq!(rust(source).expect(wanted), vec![], "{wanted}");
+        let source = std::fs::read_to_string(repo().join(wanted))
+            .unwrap_or_else(|e| panic!("{wanted} is not readable: {e}"));
+        assert_eq!(rust(&source).expect(wanted), vec![], "{wanted}");
         assert_eq!(
-            vesper(source),
+            vesper(&source),
             Answer::Declined(CERTIFIED.into()),
             "{wanted}"
         );
