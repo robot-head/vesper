@@ -211,7 +211,10 @@ those tagged `self_host_part2` (by the prefixes in `_SELF_HOST_PART2`) as
 differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
 `crates/vesper-cli-tests` (tag `hybrid_tests`) run as `Hybrid driver tests`: they
 wait for the `hybrid_driver` compile and were the tail that took `Test all
-targets` past the hour (#5809). The self-host checks print every
+targets` past the hour (#5809). `crates/vesper-aura-gtk` runs as `Aura GTK
+tests`: Bazel builds GTK 4 from source for it, which was 25 minutes of tail
+after every other test of `Test all targets` had finished, so that check leaves
+the crate out. The self-host checks print every
 target's time (`--test_summary=short`); rebalance the two non-codegen checks
 by moving prefixes in `_SELF_HOST_PART2`. The Stage 2 port builder
 differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
@@ -240,6 +243,14 @@ workflows of up to an hour, so uncancelled main runs queued every other check
 behind them on the shared executors (#5809). A main commit that a later merge
 superseded keeps no BuildBuddy result; the newest main commit carries the
 signal.
+
+The serial Stage 2 chain (`Stage2Self`, `Stage2SelfB`, `WasmtimePrecompile`,
+`Stage2PortBuilder`, `WacPlug`) runs in the check's VM under `rbe_build`
+(`.bazelrc`), not on the executors: six remote hops in a row each queued for 400
+to 940 s on 2026-12-05 and took every check that builds a Stage 2 port object
+past the hour (#5847). The per-port `VesperLibStage2` actions stay remote.
+Draft pull requests don't start the BuildBuddy checks (`skip_drafts`); marking
+one ready does.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
