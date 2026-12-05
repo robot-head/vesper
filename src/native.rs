@@ -5254,14 +5254,10 @@ impl<M: Module> Codegen<'_, '_, M> {
         // The sequence runtime's argument words (#2653): the first free of
         // a drop slot in an object defines the runtime there, as
         // `seq_ensure_runtime_if_hosted` does.
-        let join = self.own_scalar_join(body);
-        let scalar_graph = self.scalar_graph(body, join.as_ref());
-        let graph = scalar_graph.as_ref().map_or(body, |s| &s.f);
-        if (!crate::fip::seq_drop_plan(self.world, graph).is_empty()
-            || (self.drops_enabled() && self.seq_drops_temporary(graph)))
-            && !self.seq_has_jit()
-            && self.m.target_config().pointer_type() == types::I64
-        {
+        // Any sequence operation in an object defines the runtime on its first
+        // use, not only a drop (`seq_empty_header`, a push), so the words ride
+        // with every body the hook may emit there.
+        if !self.seq_has_jit() && self.m.target_config().pointer_type() == types::I64 {
             let windows =
                 self.m.isa().triple().operating_system == target_lexicon::OperatingSystem::Windows;
             let runtime = crate::codegen_swap::seq::runtime_args(windows);
@@ -5385,13 +5381,6 @@ impl<M: Module> Codegen<'_, '_, M> {
                 })
             })
     }
-    /// Whether graph `f` drops a temporary that frees memory.
-    fn seq_drops_temporary(&self, f: &crate::ir::FunctionIr) -> bool {
-        crate::fip::temporary_drops(self.world, f)
-            .values()
-            .flatten()
-            .any(|v| self.needs_drop(&f.values.get(v).cloned().unwrap_or(Type::Infer)))
-    }
     /// A by-value projection transfers the selected field out of its
     /// temporary and releases the other fields. Box drops have their own
     /// plan, so this lists only fields handled by sequence/string drop glue.
@@ -5443,18 +5432,28 @@ impl<M: Module> Codegen<'_, '_, M> {
                         .any(|p| &p.name == *name && p.pass != Pass::Sink)
             })
             .collect::<Vec<_>>();
-        // A `String` slot stays with the walk: the hook's owned-String slot
-        // plan does not yet lower to the walk's CLIF (#4991). A struct or
-        // `sink` aggregate slot (`Fields`, `Owned`) is the hook's when its
-        // drop tree is one it plans, and the walk's when it is not.
-        if plan.values().any(|k| *k == crate::fip::SeqDrop::Str) {
+        // A struct or `sink` aggregate slot (`Fields`, `Owned`) is the
+        // hook's when its drop tree is one it plans, and the walk's when it
+        // is not. A `String` the body owns is a slot of its own header
+        // (`SeqDrop::Str`); a `sink` parameter has no storage and stays
+        // with the walk.
+        let string_param = f
+            .params
+            .iter()
+            .any(|p| plan.get(&p.name) == Some(&crate::fip::SeqDrop::Str));
+        if string_param {
             return false;
         }
         let planned = plan
             .values()
-            .filter(|k| **k == crate::fip::SeqDrop::Seq)
+            .filter(|k| matches!(**k, crate::fip::SeqDrop::Seq | crate::fip::SeqDrop::Str))
             .count();
-        planned == seqs.len()
+        let strings = f
+            .locals
+            .iter()
+            .filter(|(name, ty)| crate::strings::is_string_type(ty) && plan.contains_key(*name))
+            .count();
+        planned == seqs.len() + strings
             && seqs.iter().all(|(name, ty)| {
                 // A sequence of elements that own memory is the hook's when its
                 // drop tree is one it plans (`body_seq_slot_tree`), and the

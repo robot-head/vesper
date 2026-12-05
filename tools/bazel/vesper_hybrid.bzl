@@ -17,12 +17,32 @@ feature) are built here too so they keep compiling; the Hybrid compiler
 workflow runs the Cargo divergence check.
 """
 
+load("@bazel_skylib//rules:build_test.bzl", "build_test")
 load("//tools/bazel:defs.bzl", "vesper_crate")
-load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
+load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_exec_object", "vesper_port_object")
 
 # Modules whose Rust compile outgrows a remote executor (tools/bazel/
 # vesper_port.bzl, HEAVY_COMPILE_MEMORY_MIB).
 _HEAVY_LIBRARIES = ["hybrid_driver"]
+
+# Tag of the check that runs the hybrid tests ("Hybrid driver tests"); "Test all
+# targets" filters it out of what it builds and runs.
+_HYBRID_TESTS_TAG = "hybrid_tests"
+
+def _port_object(name, library, heavy, tags = [], **kwargs):
+    """One module's object; a heavy one is compiled once, in the exec configuration."""
+    compile_name = name + "_exec_build" if heavy else name
+    vesper_port_object(
+        name = compile_name,
+        heavy = heavy,
+        library = library,
+        package = ":" + library + "_package",
+        tags = ["manual"] if heavy else [],
+        target = VESPER_TARGET,
+        **kwargs
+    )
+    if heavy:
+        vesper_exec_object(name = name, src = ":" + compile_name, tags = tags)
 
 def vesper_hybrid(divergent = {}, **kwargs):
     """The hybrid compiler crate in this package.
@@ -39,6 +59,7 @@ def vesper_hybrid(divergent = {}, **kwargs):
     data = []
     env = {}
     modules = {}
+    heavy_divergent = []
     for manifest in native.glob(["modules/*/Loom.toml"]):
         package = manifest[:-len("/Loom.toml")]
         modules["hybrid_" + package[len("modules/"):]] = package
@@ -46,13 +67,7 @@ def vesper_hybrid(divergent = {}, **kwargs):
         if name not in modules:
             fail("%s names no directory of modules/ with a Loom.toml" % name)
     for library in modules:
-        vesper_port_object(
-            name = library + "_vesper",
-            heavy = library in _HEAVY_LIBRARIES,
-            library = library,
-            package = ":" + library + "_package",
-            target = VESPER_TARGET,
-        )
+        _port_object(library + "_vesper", library, library in _HEAVY_LIBRARIES)
         native.filegroup(
             name = library + "_vesper_binding",
             srcs = [":" + library + "_vesper"],
@@ -65,15 +80,25 @@ def vesper_hybrid(divergent = {}, **kwargs):
         env["VESPER_HYBRID_OBJECT_" + key] = "$(execpath :%s_vesper)" % library
         env["VESPER_HYBRID_BINDING_" + key] = "$(execpath :%s_vesper_binding)" % library
         if library in divergent:
-            vesper_port_object(
-                name = library + "_vesper_divergent",
+            _port_object(
+                library + "_vesper_divergent",
+                library,
+                library in _HEAVY_LIBRARIES,
+                # A heavy divergent object is a second 12 GiB compile that no
+                # test reads, so it builds in the hybrid check, not in "Test all
+                # targets", where it ran an extra ~1000 s (#5905).
+                tags = [_HYBRID_TESTS_TAG],
                 edit_src = divergent[library]["edit_src"],
                 edits = divergent[library]["edits"],
-                heavy = library in _HEAVY_LIBRARIES,
-                library = library,
-                package = ":" + library + "_package",
-                target = VESPER_TARGET,
             )
+            if library in _HEAVY_LIBRARIES:
+                heavy_divergent.append(":" + library + "_vesper_divergent")
+    if heavy_divergent:
+        build_test(
+            name = "divergent_objects_build",
+            tags = [_HYBRID_TESTS_TAG],
+            targets = heavy_divergent,
+        )
     vesper_crate(
         build_script_data = data + kwargs.pop("build_script_data", []),
         build_script_env = dict(env, **kwargs.pop("build_script_env", {})),
