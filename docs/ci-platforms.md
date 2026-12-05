@@ -211,7 +211,10 @@ those tagged `self_host_part2` (by the prefixes in `_SELF_HOST_PART2`) as
 differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
 `crates/vesper-cli-tests` (tag `hybrid_tests`) run as `Hybrid driver tests`: they
 wait for the `hybrid_driver` compile and were the tail that took `Test all
-targets` past the hour (#5809). The self-host checks print every
+targets` past the hour (#5809). `crates/vesper-aura-gtk` runs as `Aura GTK
+tests`: Bazel builds GTK 4 from source for it, which was 25 minutes of tail
+after every other test of `Test all targets` had finished, so that check leaves
+the crate out. The self-host checks print every
 target's time (`--test_summary=short`); rebalance the two non-codegen checks
 by moving prefixes in `_SELF_HOST_PART2`. The Stage 2 port builder
 differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
@@ -246,8 +249,19 @@ The serial Stage 2 chain (`Stage2Self`, `Stage2SelfB`, `WasmtimePrecompile`,
 (`.bazelrc`), not on the executors: six remote hops in a row each queued for 400
 to 940 s on 2026-12-05 and took every check that builds a Stage 2 port object
 past the hour (#5847). The per-port `VesperLibStage2` actions stay remote.
+Cargo build scripts (`CargoBuildScriptRun`) run there too: one build script sat
+unscheduled behind the executor queue for over 1000 s while nothing else was
+left, and the cap killed Native (#5893). They link and compare a prebuilt
+object, so they take seconds.
 Draft pull requests don't start the BuildBuddy checks (`skip_drafts`); marking
 one ready does.
+
+A `heavy` Vesper object (`hybrid_driver`, a 12 GiB compile of about 1000 s) is
+built once, in the exec configuration, and forwarded by `vesper_exec_object`
+(`tools/bazel/vesper_port.bzl`). The Cargo build script of `vesper-hybrid` needs
+it there, and the binary and tests need it in the target configuration, so
+before #5901 "Test all targets" compiled it twice, one after the other: the
+18 GiB local budget fits one 12 GiB action at a time.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in

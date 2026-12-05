@@ -373,10 +373,11 @@ fn missing_traits_on_function_bounds_match_rust() {
         let source = format!("fn f[T: {name}](x: T) -> u64 {{ 0 }}");
         assert_eq!(vesper_fields(&source), Err("frontend".to_owned()), "{name}");
     }
-    // A clean bounded module needs pass 2 (monomorphization) to certify.
+    // A clean bounded module certifies once pass 2 (monomorphization, under
+    // the plan encoded from core typing) is clean too.
     assert_eq!(
         vesper_fields("trait Present {} fn f[T: Present](x: T) -> u64 { 0 }"),
-        Err("pact-monomorphization".to_owned())
+        Err(CERTIFIED.to_owned())
     );
     for source in [
         "fn f[T](x: T) -> u64 where X: Missing { 0 } fn g[T: Eq](x: T) -> u64 { 0 }",
@@ -406,10 +407,7 @@ fn explicit_local_trait_declarations_match_rust_rejections() {
          impl Show for i64 { fn show(in self) -> i64 { self } }
          fn show_value[T: Show](in x: T) -> i64 { x.show() }";
     assert!(rust(valid).unwrap().is_empty());
-    assert_eq!(
-        vesper_fields(valid),
-        Err("pact-monomorphization".to_owned())
-    );
+    assert_eq!(vesper_fields(valid), Err(CERTIFIED.to_owned()));
     assert_eq!(
         vesper_fields("trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }"),
         Err("frontend".to_owned())
@@ -1654,9 +1652,19 @@ fn bounded_functions_match_rust_or_decline() {
         "{} matched",
         tally.matched
     );
+    // The valid sources certify: pass 2 runs under the plan encoded from
+    // core typing (#5807), so they no longer decline `pact-monomorphization`.
+    let certified = tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        certified >= MIN_BOUNDED_CERTIFIED,
+        "{certified} bounded sources certified clean"
+    );
 }
 
 const MIN_BOUNDED_MATCHED: usize = 5;
+
+/// The valid bounded sources (`total(c)` and its generic-call variants).
+const MIN_BOUNDED_CERTIFIED: usize = 2;
 
 #[test]
 fn resolved_conformances_match_rust_or_decline() {
@@ -2593,27 +2601,40 @@ fn ownership_programs_certify() {
     }
 }
 
-/// `Trace` programs: the source and whether the Vesper chain certifies it. The
-/// chain answers a module that names `Trace` only when none of the trace rules
-/// (E0750-E0754) can fire; the rest stay declined, so a failing program never
-/// certifies.
+/// `Trace` programs: the source and whether the front end follows it. The
+/// chain answers a module that names `Trace` with `post-checks` when the walk
+/// of the Beacon rules (E0750-E0754) follows every construct: the rules'
+/// diagnostics then join the world's in `post_checks_from_source`
+/// (tests/self_host_check_post_checks.rs compares those with Rust). A module
+/// the walk cannot follow stays declined as `trace`.
 const TRACE_SOURCES: &[(&str, bool)] = &[
     (
         "fn finish(sink s: ActiveSpan) -> u64 eff [Trace] { Trace::emit_ok(sink s, 1); 1 } fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); finish(sink s) }",
         true,
     ),
+    // The wrapped span is never finished: the ownership walk declines first.
     (
         "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let w = Option::Some(s); 0 }",
         false,
     ),
     (
         "fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+        true,
+    ),
+    // A span stored in an ADT is E0750 at the item's span: not followed.
+    (
+        "linear struct Hold { s: ActiveSpan } fn main() -> u64 eff [Trace] { 0 }",
+        false,
+    ),
+    // A closure beside a span: its captures and result are not followed.
+    (
+        "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let f = |x: u64| x; Trace::emit_ok(sink s, f(1)); 0 }",
         false,
     ),
 ];
 
 #[test]
-fn trace_programs_certify_only_when_no_rule_can_fire() {
+fn trace_programs_reach_post_checks_only_when_the_rules_are_followed() {
     let mut tally = Tally::default();
     for (i, (source, certified)) in TRACE_SOURCES.iter().enumerate() {
         let name = format!("trace {i}");
@@ -2634,13 +2655,10 @@ fn trace_programs_certify_only_when_no_rule_can_fire() {
             let source = std::fs::read_to_string(&path).unwrap();
             let answer = vesper(&source);
             let certified = answer == Answer::Declined(CERTIFIED.into());
-            // Only the rejecting fixtures are failing programs.
-            assert!(
-                dir == "accept" || !certified,
-                "{}: certified a failing program",
-                path.display()
-            );
-            if path.file_name().is_some_and(|n| n == "nested_calls.ves") {
+            if path
+                .file_name()
+                .is_some_and(|n| n == "nested_calls.ves" || n == "with_parent.ves")
+            {
                 assert!(certified, "{}: {answer:?}", path.display());
             }
         }
@@ -3044,6 +3062,62 @@ fn frozen_findings_match_rust_or_decline() {
         }
     }
     tally.report("frozen finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+const LOAN_PRELUDE: &str = "struct Pair { a: u64 }
+fn pair(inout a: u64, inout b: u64) {}
+fn pair_struct(inout a: Pair, inout b: Pair) {}
+fn bump(inout a: u64) -> u64 { a }
+";
+
+const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
+    ("fn run(sink a: u64) { pair(inout a, inout a); }", true),
+    ("fn run(inout a: u64) { pair(inout a, inout a); }", true),
+    (
+        "fn run(sink a: Pair) { pair_struct(inout a, inout a); }",
+        true,
+    ),
+    (
+        "fn run(sink a: u64, sink b: u64) { pair(inout a, inout b); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { pair(inout a, bump(inout a)); }",
+        false,
+    ),
+];
+
+#[test]
+fn loan_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in LOAN_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{LOAN_PRELUDE}{body}");
+        let name = format!("loan finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *answered {
+            assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else if rows.is_empty() {
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    tally.report("loan finding sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
