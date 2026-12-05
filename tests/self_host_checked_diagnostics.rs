@@ -1643,7 +1643,7 @@ fn resolved_conformances_match_rust_or_decline() {
     );
 }
 
-const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 15;
+const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 17;
 
 #[test]
 fn plain_conformances_match_rust_or_decline() {
