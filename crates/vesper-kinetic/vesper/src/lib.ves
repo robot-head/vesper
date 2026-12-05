@@ -1080,3 +1080,231 @@ pub fn detfloat_canonical_nan_bits(lane_bits: u32, in bits: Slice[u8]) -> bool {
     }
     false
 }
+
+// ---------------------------------------------------------------------------
+// world.rs: `set_solver_threads` range check and `scratch_bytes` overflow-checked sizing.
+
+const WORLD_MAX_SOLVER_THREADS: u64 = 64;
+const WORLD_SCRATCH_OVERFLOW: u64 = 0xffffffffffffffff;
+
+pub fn world_solver_threads_ok(threads: u64) -> bool {
+    threads != 0 && threads <= WORLD_MAX_SOLVER_THREADS
+}
+
+// `bodies * 8 + contacts * 8 + contacts * 16`, or `u64::MAX` when any step overflows.
+pub fn world_scratch_bytes(bodies: u64, contacts: u64) -> u64 {
+    if (bodies >> 61) != 0 || (contacts >> 61) != 0 {
+        return WORLD_SCRATCH_OVERFLOW;
+    }
+    let cells = bodies << 3;
+    let pairs = contacts << 3;
+    let state = contacts << 4;
+    let first = wrapping_add(state, pairs);
+    if first < state {
+        return WORLD_SCRATCH_OVERFLOW;
+    }
+    let total = wrapping_add(first, cells);
+    if total < first {
+        return WORLD_SCRATCH_OVERFLOW;
+    }
+    total
+}
+
+fn abs_f32_bits(bits: u32) -> f32 {
+    from_bits_f32(bits & 0x7fffffff)
+}
+
+pub fn world_sweep_of(
+    inv_mass: u32,
+    vx: u32,
+    vy: u32,
+    vz: u32,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    dt: u32,
+) -> u32 {
+    let zero = from_bits_f32(0);
+    if from_bits_f32(inv_mass) == zero {
+        return 0;
+    }
+    let dt_f = from_bits_f32(dt);
+    let speed = (abs_f32_bits(vx) + abs_f32_bits(vy)) + abs_f32_bits(vz);
+    let accel = (abs_f32_bits(gx) + abs_f32_bits(gy)) + abs_f32_bits(gz);
+    to_bits_f32((speed * dt_f) + ((accel * dt_f) * dt_f))
+}
+
+pub fn world_pair_can_collide(wi: u32, wj: u32, mask_i: u32, mask_j: u32) -> bool {
+    let zero = from_bits_f32(0);
+    !(from_bits_f32(wi) == zero && from_bits_f32(wj) == zero) && ((mask_i & mask_j) != 0)
+}
+
+pub fn world_ground_in_reach(
+    wi: u32,
+    py: u32,
+    radius: u32,
+    ground_y: u32,
+    margin: u32,
+    sweep: u32,
+) -> bool {
+    let zero = from_bits_f32(0);
+    from_bits_f32(wi) > zero
+        && ((from_bits_f32(py) - from_bits_f32(radius)) - from_bits_f32(ground_y))
+            < (from_bits_f32(margin) + from_bits_f32(sweep))
+}
+
+const U64_MAX_VAL: u64 = 0xffffffffffffffff;
+const F32_EXP_MASK_BITS: u32 = 0x7f800000;
+
+fn world_f32_finite(bits: u32) -> bool {
+    (bits & F32_EXP_MASK_BITS) != F32_EXP_MASK_BITS
+}
+
+pub fn world_max_candidate_pairs(max_contacts: u64, body_count: u64) -> u64 {
+    let mul4 = if (max_contacts >> 62) != 0 {
+        U64_MAX_VAL
+    } else {
+        max_contacts << 2
+    };
+    let sum = wrapping_add(mul4, body_count);
+    if sum < mul4 {
+        return U64_MAX_VAL;
+    }
+    sum
+}
+
+// 0 = ok, 1 = bad static_friction, 2 = bad dynamic_friction, 3 = bad restitution.
+pub fn world_contact_material_check(static_f: u32, dynamic_f: u32, restitution: u32) -> u8 {
+    let zero = from_bits_f32(0);
+    let one = from_bits_f32(0x3f800000);
+    let sf = from_bits_f32(static_f);
+    if !(world_f32_finite(static_f) && sf >= zero) {
+        return 1;
+    }
+    let df = from_bits_f32(dynamic_f);
+    if !(world_f32_finite(dynamic_f) && df >= zero) {
+        return 2;
+    }
+    let r = from_bits_f32(restitution);
+    if !(world_f32_finite(restitution) && r >= zero && r <= one) {
+        return 3;
+    }
+    0
+}
+
+pub fn world_pair_dist_in_reach(
+    pix: u32,
+    piy: u32,
+    piz: u32,
+    pjx: u32,
+    pjy: u32,
+    pjz: u32,
+    ri: u32,
+    rj: u32,
+    margin: u32,
+    si: u32,
+    sj: u32,
+) -> bool {
+    let dx = from_bits_f32(pix) - from_bits_f32(pjx);
+    let dy = from_bits_f32(piy) - from_bits_f32(pjy);
+    let dz = from_bits_f32(piz) - from_bits_f32(pjz);
+    let d2 = ((dx * dx) + (dy * dy)) + (dz * dz);
+    let reach = ((from_bits_f32(ri) + from_bits_f32(rj)) + from_bits_f32(margin))
+        + (from_bits_f32(si) + from_bits_f32(sj));
+    d2 < (reach * reach)
+}
+
+// 0 = ok, 1 = bad body/dv, 2 = static body, 3 = velocity overflow.
+pub fn world_apply_velocity_change(
+    body: u64,
+    body_count: u64,
+    inv_mass: u32,
+    vx: u32,
+    vy: u32,
+    vz: u32,
+    dvx: u32,
+    dvy: u32,
+    dvz: u32,
+    inout out_vel: Slice[u32],
+) -> u8 {
+    if body >= body_count
+        || !world_f32_finite(dvx)
+        || !world_f32_finite(dvy)
+        || !world_f32_finite(dvz)
+    {
+        return 1;
+    }
+    let zero = from_bits_f32(0);
+    if from_bits_f32(inv_mass) == zero {
+        return 2;
+    }
+    if out_vel.len() < 3 {
+        return 1;
+    }
+    let nx = to_bits_f32(from_bits_f32(vx) + from_bits_f32(dvx));
+    let ny = to_bits_f32(from_bits_f32(vy) + from_bits_f32(dvy));
+    let nz = to_bits_f32(from_bits_f32(vz) + from_bits_f32(dvz));
+    if !world_f32_finite(nx) || !world_f32_finite(ny) || !world_f32_finite(nz) {
+        return 3;
+    }
+    out_vel.try_set(0, nx);
+    out_vel.try_set(1, ny);
+    out_vel.try_set(2, nz);
+    0
+}
+
+// ---------------------------------------------------------------------------
+// simd.rs `ground_portable`: 16-lane XPBD ground contact batch kernel.
+
+const SIMD_EPS_BITS: u32 = 814313567;
+const SIMD_LANES: u64 = 16;
+
+fn simd_g32(in s: Slice[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+pub fn simd_ground_portable(
+    in py: Slice[u32],
+    in radius: Slice[u32],
+    in wa: Slice[u32],
+    in alpha: Slice[u32],
+    ground: u32,
+    inv_h2: u32,
+    inout out_y: Slice[u32],
+    inout out_corr: Slice[u32],
+) -> u16 {
+    let zero = from_bits_f32(0);
+    let eps = from_bits_f32(SIMD_EPS_BITS);
+    let ground_f = from_bits_f32(ground);
+    let inv_h2_f = from_bits_f32(inv_h2);
+    let mut active_mask: u16 = 0;
+    let mut bit: u16 = 1;
+    let mut l: u64 = 0;
+    loop {
+        if l >= SIMD_LANES {
+            break;
+        }
+        let py_f = from_bits_f32(simd_g32(in py, l));
+        let rad_f = from_bits_f32(simd_g32(in radius, l));
+        let wa_f = from_bits_f32(simd_g32(in wa, l));
+        let alpha_f = from_bits_f32(simd_g32(in alpha, l));
+        let c = (py_f - rad_f) - ground_f;
+        let active = !(c >= zero || wa_f == zero);
+        let alpha_tilde = alpha_f * inv_h2_f;
+        let sum = wa_f + alpha_tilde;
+        let denom = if sum > eps { sum } else { eps };
+        let d_lambda = (-c) / denom;
+        let corr = wa_f * d_lambda;
+        out_y.try_set(l, to_bits_f32(py_f + corr));
+        out_corr.try_set(l, to_bits_f32(corr));
+        if active {
+            active_mask = active_mask | bit;
+        }
+        bit = wrapping_u16(widen_u64(bit) << 1);
+        l = wrapping_add(l, 1);
+    }
+    active_mask
+}

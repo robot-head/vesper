@@ -370,6 +370,26 @@ pub const TASK_COMM_LEN: usize = 16;
 impl Task {
     /// A task named `comm` (truncated to 15 bytes).
     pub fn named(comm: &str, pid: u32, tgid: u32) -> Task {
+        #[cfg(vesper_port)]
+        {
+            let mut c = [0u8; TASK_COMM_LEN];
+            crate::port_binding::interp_task_comm(comm.as_bytes(), &mut c);
+            Task {
+                pid,
+                tgid,
+                uid: 0,
+                gid: 0,
+                comm: c,
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::named_reference(comm, pid, tgid)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn named_reference(comm: &str, pid: u32, tgid: u32) -> Task {
         let mut c = [0u8; TASK_COMM_LEN];
         for (d, s) in c.iter_mut().zip(comm.bytes().take(TASK_COMM_LEN - 1)) {
             *d = s;
@@ -446,6 +466,27 @@ impl SkbMeta {
     /// `ETH_P_802_3` or `ETH_P_802_2`), `ifindex` of lo, everything else
     /// zero. `ctx_in` fields (mark, priority, cb) are set by the caller.
     pub fn test_run(packet: &[u8]) -> SkbMeta {
+        #[cfg(vesper_port)]
+        {
+            const CLASS_PROTOCOL_SHIFT: u32 = 8;
+            const CLASS_PKT_TYPE_MASK: u64 = 0xff;
+            let mut m = SkbMeta {
+                ifindex: LOOPBACK_IFINDEX,
+                ..SkbMeta::default()
+            };
+            let class = crate::port_binding::interp_skb_test_run_class(packet);
+            m.pkt_type = (class & CLASS_PKT_TYPE_MASK) as u32;
+            m.protocol = (class >> CLASS_PROTOCOL_SHIFT) as u16;
+            m
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::test_run_reference(packet)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn test_run_reference(packet: &[u8]) -> SkbMeta {
         let mut m = SkbMeta {
             ifindex: LOOPBACK_IFINDEX,
             ..SkbMeta::default()
@@ -479,6 +520,40 @@ impl SkbMeta {
     /// The 192-byte `struct __sk_buff` for a packet of `len` bytes, with
     /// the pointer fields (`data`, `data_end`, ...) zero.
     pub fn to_ctx(&self, len: u32) -> Vec<u8> {
+        #[cfg(vesper_port)]
+        {
+            let mut c = vec![0u8; SK_BUFF_SIZE as usize];
+            let fields = [
+                u64::from(len),
+                u64::from(self.pkt_type),
+                u64::from(self.mark),
+                u64::from(self.queue_mapping),
+                u64::from(self.protocol),
+                u64::from(self.vlan_tci),
+                u64::from(self.vlan_proto),
+                u64::from(self.priority),
+                u64::from(self.ingress_ifindex),
+                u64::from(self.ifindex),
+                u64::from(self.tc_index),
+                u64::from(self.cb[0]),
+                u64::from(self.cb[1]),
+                u64::from(self.cb[2]),
+                u64::from(self.cb[3]),
+                u64::from(self.cb[4]),
+                u64::from(self.hash),
+                u64::from(self.tc_classid),
+            ];
+            crate::port_binding::interp_skb_to_ctx(&fields, &mut c);
+            c
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.to_ctx_reference(len)
+        }
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    pub fn to_ctx_reference(&self, len: u32) -> Vec<u8> {
         let mut c = vec![0u8; SK_BUFF_SIZE as usize];
         let mut put = |at: i32, v: u32| {
             let at = at as usize;
@@ -1760,6 +1835,245 @@ mod port {
             ctx: bytes[plen..plen + clen].to_vec(),
             tail_calls: w[run_word::TAIL_CALLS] as u32,
         })
+    }
+}
+
+#[cfg(test)]
+mod task_named_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_task_named_matches_reference() {
+        for comm in [
+            "",
+            "a",
+            "vesper",
+            "exactly_fifteen",
+            "sixteen_bytes_16",
+            "very_long_task_name_exceeding_limit",
+        ] {
+            assert_eq!(
+                Task::named(comm, 123, 456),
+                Task::named_reference(comm, 123, 456),
+                "comm={comm}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_task_named() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let comms = [
+            "",
+            "vesper",
+            "sixteen_bytes_16",
+            "very_long_task_name_exceeding_limit",
+        ];
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            for c in comms {
+                let _ = std::hint::black_box(Task::named(c, 1000, 1000));
+            }
+        };
+        let rust = || {
+            for c in comms {
+                let _ = std::hint::black_box(Task::named_reference(c, 1000, 1000));
+            }
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "interp::Task::named port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(test)]
+mod skb_to_ctx_differential {
+    use super::*;
+
+    fn sample_metas() -> Vec<SkbMeta> {
+        vec![
+            SkbMeta::default(),
+            SkbMeta::test_run(&[0u8; ETH_HLEN]),
+            SkbMeta {
+                pkt_type: PACKET_MULTICAST,
+                mark: 0x1234_5678,
+                queue_mapping: 3,
+                protocol: 0x0800,
+                vlan_tci: 0x002a,
+                vlan_proto: 0x8100,
+                priority: 7,
+                ingress_ifindex: 4,
+                ifindex: 9,
+                tc_index: 11,
+                cb: [1, 2, 3, 4, 5],
+                hash: 0xdead_beef,
+                tc_classid: 0x0001_0010,
+            },
+            SkbMeta {
+                pkt_type: PACKET_OTHERHOST,
+                mark: u32::MAX,
+                queue_mapping: u32::MAX,
+                protocol: 0x86dd,
+                vlan_tci: u32::MAX,
+                vlan_proto: u32::MAX,
+                priority: u32::MAX,
+                ingress_ifindex: u32::MAX,
+                ifindex: u32::MAX,
+                tc_index: u32::MAX,
+                cb: [u32::MAX; 5],
+                hash: u32::MAX,
+                tc_classid: u32::MAX,
+            },
+        ]
+    }
+
+    #[test]
+    fn vesper_skb_to_ctx_matches_reference() {
+        for m in sample_metas() {
+            for len in [0u32, 14, 64, 1500, u32::MAX] {
+                assert_eq!(m.to_ctx(len), m.to_ctx_reference(len));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_skb_to_ctx() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let metas = sample_metas();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            for m in &metas {
+                let _ = std::hint::black_box(m.to_ctx(64));
+            }
+        };
+        let rust = || {
+            for m in &metas {
+                let _ = std::hint::black_box(m.to_ctx_reference(64));
+            }
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "interp::SkbMeta::to_ctx port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(test)]
+mod skb_test_run_differential {
+    use super::*;
+
+    fn frame(dst0: u8, dst_rest: u8, ty: [u8; 2], payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![dst_rest; ETH_ALEN];
+        p[0] = dst0;
+        p.extend_from_slice(&[0u8; ETH_ALEN]);
+        p.extend_from_slice(&ty);
+        p.extend_from_slice(payload);
+        p
+    }
+
+    fn cases() -> Vec<Vec<u8>> {
+        vec![
+            vec![],
+            vec![0u8; ETH_HLEN - 1],
+            frame(0, 0, [0x08, 0x00], &[]),
+            frame(0, 1, [0x08, 0x00], &[]),
+            frame(1, 0, [0x86, 0xdd], &[]),
+            frame(0xff, 0xff, [0x08, 0x06], &[]),
+            frame(0, 0, [0x00, 0x2e], &RAW_802_3_MARK),
+            frame(0, 0, [0x00, 0x2e], &[0xaa, 0xaa]),
+            frame(0, 0, [0x05, 0xff], &[]),
+            frame(0, 0, [0x06, 0x00], &[]),
+            frame(2, 0, [0x00, 0x10], &[0xff]),
+        ]
+    }
+
+    #[test]
+    fn vesper_skb_test_run_matches_reference() {
+        for p in cases() {
+            assert_eq!(SkbMeta::test_run(&p), SkbMeta::test_run_reference(&p));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn abba_skb_test_run() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 20_000;
+        const EPOCHS: usize = 7;
+        let all = cases();
+        let time = |f: &dyn Fn()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            for p in &all {
+                let _ = std::hint::black_box(SkbMeta::test_run(p));
+            }
+        };
+        let rust = || {
+            for p in &all {
+                let _ = std::hint::black_box(SkbMeta::test_run_reference(p));
+            }
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "interp::SkbMeta::test_run port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
     }
 }
 
