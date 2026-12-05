@@ -1745,7 +1745,7 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "linear effect Read { fn adjust(value: i64) -> i64; } linear effect Offset { fn offset() -> i64; } fn supplied() -> i64 eff [Offset] { Offset::offset() } gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [Read | r] { yield Read::adjust(source()); } fn main() -> i64 { let mut cursor = readings[eff [Offset]](supplied); let first = handle Read in { handle Offset in { cursor.next() } with { return value => value, offset(k) => k(10), } } with { return value => value, adjust(value, k) => k(value), }; first.unwrap_or(0) }",
         true,
-        false,
+        true,
     ),
 ];
 
