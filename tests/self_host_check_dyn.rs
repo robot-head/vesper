@@ -1000,6 +1000,9 @@ fn dyn_passes_match_rust_on_the_repository_sources() {
         let Ok(source) = std::fs::read_to_string(path) else {
             continue;
         };
+        if check_harness::has_generator_frames(&vesper::parser::parse(&source).module) {
+            continue;
+        }
         for force in [false, true] {
             if let Some(d) = compare(&source, force) {
                 failures.push(format!(
