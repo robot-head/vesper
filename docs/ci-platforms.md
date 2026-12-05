@@ -208,13 +208,29 @@ differentials (also tagged `self_host_codegen`, by the name prefixes in
 `_SELF_HOST_CODEGEN`) run as the `Self-host codegen differentials` check,
 those tagged `self_host_part2` (by the prefixes in `_SELF_HOST_PART2`) as
 `Self-host differentials 2` (#1882), and the rest as `Self-host
-differentials`, each on its own runner. The self-host checks print every
+differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
+`crates/vesper-cli-tests` (tag `hybrid_tests`) run as `Hybrid driver tests`: they
+wait for the `hybrid_driver` compile and were the tail that took `Test all
+targets` past the hour (#5809). The self-host checks print every
 target's time (`--test_summary=short`); rebalance the two non-codegen checks
-by moving prefixes in `_SELF_HOST_PART2`. It downloads remote outputs as local actions need
+by moving prefixes in `_SELF_HOST_PART2`. The Stage 2 port builder
+differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
+minutes, so its six shards run as `Stage 2 builder differentials` and
+`Test all targets` leaves them out (#5809). The one Rust compile that outgrows
+a BuildBuddy executor, `hybrid_driver` (about 11 GB resident), is built in each
+check's own VM (`heavy` in `vesper_port_object`), where it used to be killed
+on the executors. `Test all targets` downloads remote outputs as local actions need
 them and excludes the Bazel test targets tagged `lean_replay` from its
 build and test selection. `Native and acceptance
 scripts` runs the acceptance scripts, the Lean model audit and, when
-selected, the tagged replay tests on its own runner. Both status checks
+selected, the tagged replay tests on its own runner.
+It builds `//:vesper_shipped` with
+`--//tools/bazel:stage2_default_objects=false`: the ports of
+`STAGE2_OBJECTS` come from `//:bin/vesper`, byte-identical to the Stage 2
+port builder's objects, which `Stage 2 builder differentials` checks. Built by
+the Stage 2 chain, the 77 or more objects (each 2 to 4 minutes, behind a
+bootstrap that queued for up to 15 minutes) took this check past the hour on
+`#5718` (#5809). Both status checks
 remain required for merge and release.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
