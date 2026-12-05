@@ -1204,3 +1204,168 @@ pub fn packet_short_plain(
         max_datagram
     )
 }
+
+// ---------------------------------------------------------------------------
+// handshake.rs: RFC 9000 §8.1 anti-amplification accounting.
+
+const WARP_U64_MAX: u64 = 0xffffffffffffffff;
+const WARP_AMP_FACTOR: u64 = 3;
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    let s = wrapping_add(a, b);
+    if s < a {
+        return WARP_U64_MAX;
+    }
+    s
+}
+
+fn sat_mul_3(a: u64) -> u64 {
+    if a > 6148914691236517205 {
+        return WARP_U64_MAX;
+    }
+    wrapping_mul(a, WARP_AMP_FACTOR)
+}
+
+pub fn handshake_amp_allows(validated: bool, sent: u64, received: u64, bytes: u64) -> bool {
+    validated || sat_add_u64(sent, bytes) <= sat_mul_3(received)
+}
+
+// ---------------------------------------------------------------------------
+// cc.rs: §35.3 `advance_bbrv3_edt` max-lead guard & clamping.
+
+pub fn cc_bbr_lead_exceeded(next_edt_ns: u64, now_ns: u64, max_lead_ns: u64) -> bool {
+    next_edt_ns > sat_add_u64(now_ns, max_lead_ns)
+}
+
+pub fn cc_bbr_clamp_edt(next: u64, now_ns: u64, max_lead_ns: u64) -> u64 {
+    let cap = sat_add_u64(now_ns, max_lead_ns);
+    if next < cap { next } else { cap }
+}
+
+// ---------------------------------------------------------------------------
+// handshake.rs & cc.rs: sorted packet-number lookup and handshake phase.
+
+const WARP_PN_NOT_FOUND: u64 = 0xffffffffffffffff;
+
+fn warp_g64(in s: Slice[u64], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+pub fn warp_find_pn(in pns: Slice[u64], pn: u64) -> u64 {
+    let n = pns.len();
+    let mut lo: u64 = 0;
+    let mut hi = n;
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        if warp_g64(in pns, mid) < pn {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < n && warp_g64(in pns, lo) == pn {
+        return lo;
+    }
+    WARP_PN_NOT_FOUND
+}
+
+// 0 = InProgress, 1 = Complete, 2 = Confirmed.
+pub fn handshake_phase_id(confirmed: bool, complete: bool) -> u8 {
+    if confirmed {
+        return 2;
+    }
+    if complete {
+        return 1;
+    }
+    0
+}
+
+pub fn cc_clock_advance(cur_ns: u64, now_ns: u64) -> u64 {
+    if cur_ns >= now_ns { cur_ns } else { now_ns }
+}
+
+// `out_step[0] = acked_bytes`, `out_step[1] = remaining_after`,
+// returns true when `remaining_after == 0` (snapshot should be removed).
+pub fn cc_tcp_ack_step(
+    packet_bytes: u32,
+    snap_remaining: u32,
+    inout out_step: Slice[u32],
+) -> bool {
+    if out_step.len() < 2 {
+        return false;
+    }
+    let bytes = if packet_bytes <= snap_remaining {
+        packet_bytes
+    } else {
+        snap_remaining
+    };
+    let rem = wrapping_u32(wrapping_sub(widen_u64(snap_remaining), widen_u64(bytes)));
+    out_step.try_set(0, bytes);
+    out_step.try_set(1, rem);
+    rem == 0
+}
+
+// ---------------------------------------------------------------------------
+// endpoint.rs: lease key packing and EndpointConfig validation.
+
+pub fn endpoint_lease_key(slot_index: u64, lease_pn_bits: u32, pn: u64) -> u64 {
+    wrapping_shl_u64(slot_index, lease_pn_bits) | pn
+}
+
+// 0 = ok, 1 = max_connections out of range, 2 = max_tracked == 0, 3 = max_datagram > frame_room.
+pub fn endpoint_config_check(
+    max_conns: u64,
+    max_conns_limit: u64,
+    max_tracked: u64,
+    max_datagram: u32,
+    frame_size: u32,
+    headroom: u32,
+) -> u8 {
+    if max_conns == 0 || max_conns > max_conns_limit {
+        return 1;
+    }
+    if max_tracked == 0 {
+        return 2;
+    }
+    if headroom > frame_size {
+        return 3;
+    }
+    let room = wrapping_u32(wrapping_sub(widen_u64(frame_size), widen_u64(headroom)));
+    if max_datagram > room {
+        return 3;
+    }
+    0
+}
+
+// 0 = ok, 1 = config, 2 = closed, 3 = handshaking, 4 = migration disabled, 5 = no spare cid.
+pub fn endpoint_migrate_check(
+    is_client: bool,
+    migration_enabled: bool,
+    has_conn_error: bool,
+    handshake_confirmed: bool,
+    peer_disables_migration: bool,
+    has_spare_peer_cid: bool,
+) -> u8 {
+    if !is_client || !migration_enabled {
+        return 1;
+    }
+    if has_conn_error {
+        return 2;
+    }
+    if !handshake_confirmed {
+        return 3;
+    }
+    if peer_disables_migration {
+        return 4;
+    }
+    if !has_spare_peer_cid {
+        return 5;
+    }
+    0
+}

@@ -69,3 +69,135 @@ pub fn store_limits_validate(
 pub fn pool_limits_validate(frames: u64, pins: u64) -> bool {
     in_range(frames, 1, POOL_MAX_FRAMES) && in_range(pins, 1, POOL_MAX_PINS)
 }
+
+const POOL_KEY_OK: u64 = 0;
+const POOL_KEY_WRONG_POOL: u64 = 1;
+const POOL_KEY_STALE_PIN: u64 = 2;
+
+const POOL_UNPIN_OK: u64 = 0;
+const POOL_UNPIN_INVALID_LSN: u64 = 1;
+const POOL_UNPIN_UNMODIFIED: u64 = 2;
+const POOL_UNPIN_OVERFLOW: u64 = 3;
+
+pub fn pool_validate_pin_key(
+    key_pool: u64,
+    pool_owner: u64,
+    key_slot: u64,
+    slot_count: u64,
+    key_gen: u64,
+    slot_gen: u64,
+    frame_present: bool,
+    key_page_id: u64,
+    frame_page_id: u64
+) -> u64 {
+    if key_pool != pool_owner {
+        return POOL_KEY_WRONG_POOL;
+    }
+    if key_slot >= slot_count
+        || key_gen != slot_gen
+        || !frame_present
+        || key_page_id != frame_page_id
+    {
+        return POOL_KEY_STALE_PIN;
+    }
+    POOL_KEY_OK
+}
+
+pub fn pool_unpin_dirty_check(
+    wal_lsn: u64,
+    page_lsn: u64,
+    is_modified: bool,
+    pins: u64,
+    has_dirty_lsn: bool,
+    dirty_lsn: u64,
+    inout first_lsn: Slice[u64]
+) -> u64 {
+    if wal_lsn == 0 || wal_lsn <= page_lsn {
+        return POOL_UNPIN_INVALID_LSN;
+    }
+    if !is_modified {
+        return POOL_UNPIN_UNMODIFIED;
+    }
+    if pins == 0 {
+        return POOL_UNPIN_OVERFLOW;
+    }
+    first_lsn.try_set(0, if has_dirty_lsn { dirty_lsn } else { wal_lsn });
+    POOL_UNPIN_OK
+}
+
+const POOL_FIX_OK: u64 = 0;
+const POOL_FIX_CONFLICT: u64 = 1;
+const POOL_FIX_LIMIT: u64 = 2;
+const POOL_FIX_OVERFLOW: u64 = 3;
+const U64_MAX: u64 = 18446744073709551615;
+
+pub fn pool_can_evict(shared_count: u64, has_exclusive: bool) -> bool {
+    shared_count == 0 && !has_exclusive
+}
+
+pub fn pool_fix_check(
+    is_exclusive: bool,
+    shared_count: u64,
+    has_exclusive: bool,
+    pins: u64,
+    max_pins: u64,
+    next_serial: u64,
+    inout next_out: Slice[u64]
+) -> u64 {
+    let conflict = if is_exclusive {
+        shared_count != 0 || has_exclusive
+    } else {
+        has_exclusive
+    };
+    if conflict {
+        return POOL_FIX_CONFLICT;
+    }
+    if pins >= max_pins {
+        return POOL_FIX_LIMIT;
+    }
+    if next_serial == U64_MAX || pins == U64_MAX {
+        return POOL_FIX_OVERFLOW;
+    }
+    next_out.try_set(0, wrapping_add(next_serial, 1));
+    next_out.try_set(1, wrapping_add(pins, 1));
+    POOL_FIX_OK
+}
+
+const POOL_INSTALL_OK: u64 = 0;
+const POOL_INSTALL_DUPLICATE: u64 = 1;
+const POOL_INSTALL_FULL: u64 = 2;
+const POOL_INSTALL_OVERFLOW: u64 = 3;
+
+const POOL_RELEASE_OK: u64 = 0;
+const POOL_RELEASE_STALE: u64 = 1;
+const POOL_RELEASE_OVERFLOW: u64 = 2;
+
+pub fn pool_install_check(
+    duplicate: bool,
+    free_slot_found: bool,
+    slot_gen: u64,
+    inout new_gen: Slice[u64]
+) -> u64 {
+    if duplicate {
+        return POOL_INSTALL_DUPLICATE;
+    }
+    if !free_slot_found {
+        return POOL_INSTALL_FULL;
+    }
+    if slot_gen == U64_MAX {
+        return POOL_INSTALL_OVERFLOW;
+    }
+    new_gen.try_set(0, wrapping_add(slot_gen, 1));
+    POOL_INSTALL_OK
+}
+
+pub fn pool_release_check(has_pin: bool, pins: u64, inout remaining: Slice[u64]) -> u64 {
+    if !has_pin {
+        return POOL_RELEASE_STALE;
+    }
+    if pins == 0 {
+        return POOL_RELEASE_OVERFLOW;
+    }
+    remaining.try_set(0, wrapping_sub(pins, 1));
+    POOL_RELEASE_OK
+}

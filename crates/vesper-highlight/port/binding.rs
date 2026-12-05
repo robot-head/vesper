@@ -25,7 +25,9 @@ unsafe extern "C" {
     fn vesper_highlight_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_highlight_seq_free(seq: i64) -> i64;
     fn vesper_highlight_live_allocations() -> i64;
+    fn vesper_highlight_ansi_strip(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_color_channels_hex(r: i64, g: i64, b: i64) -> i64;
+    fn vesper_highlight_color_contrast_ratio_from_lums(la_bits: i64, lb_bits: i64) -> i64;
     fn vesper_highlight_css_hex6(hex: i64, dst: *mut u64) -> i64;
     fn vesper_highlight_facts_check_range(start: i64, end: i64, src_len: i64, start_boundary: i64, end_boundary: i64) -> i64;
     fn vesper_highlight_facts_exact_span(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64) -> i64;
@@ -34,9 +36,11 @@ unsafe extern "C" {
     fn vesper_highlight_palette_max_channel_diff(a: i64, b: i64) -> i64;
     fn vesper_highlight_tier0(source: *mut u64, fail: *mut u64) -> i64;
     fn vesper_highlight_tier0_tokens(source: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_highlight_verify_lossless_spans(src_len: i64, starts: *mut u64, ends: *mut u64, out_err: *mut u64) -> i64;
     fn vesper_highlight_wire_checked_add_u32(a: i64, b: i64) -> i64;
     fn vesper_highlight_wire_decode(src: *mut u64, out_u32: *mut u64) -> i64;
     fn vesper_highlight_wire_encode(byte_start: i64, byte_len: i64, token_class: i64, semantic_flags: i64, hover_sym_id: i64, dst: *mut u64) -> i64;
+    fn vesper_highlight_wire_flags_valid(semantic_flags: i64, known_flags: i64) -> i64;
 }
 
 /// The sequence runtime of the Vesper library `highlight`.
@@ -51,6 +55,15 @@ pub fn live_allocations() -> i64 {
     unsafe { vesper_highlight_live_allocations() }
 }
 
+/// Calls `ansi_strip` of the Vesper library `highlight` (`vesper_highlight_ansi_strip`).
+pub fn ansi_strip(src: &[u8], dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_ansi_strip` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_ansi_strip(view_src, view_dst) }));
+    raw as u64
+}
+
 /// Calls `color_channels_hex` of the Vesper library `highlight` (`vesper_highlight_color_channels_hex`).
 pub fn color_channels_hex(r: u8, g: u8, b: u8) -> u32 {
     // SAFETY: `vesper_highlight_color_channels_hex` has exactly this signature in the export ABI; every
@@ -58,6 +71,15 @@ pub fn color_channels_hex(r: u8, g: u8, b: u8) -> u32 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_highlight_color_channels_hex(r as i64, g as i64, b as i64) };
     raw as u32
+}
+
+/// Calls `color_contrast_ratio_from_lums` of the Vesper library `highlight` (`vesper_highlight_color_contrast_ratio_from_lums`).
+pub fn color_contrast_ratio_from_lums(la_bits: u64, lb_bits: u64) -> u64 {
+    // SAFETY: `vesper_highlight_color_contrast_ratio_from_lums` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_color_contrast_ratio_from_lums(la_bits as i64, lb_bits as i64) };
+    raw as u64
 }
 
 /// Calls `css_hex6` of the Vesper library `highlight` (`vesper_highlight_css_hex6`).
@@ -142,6 +164,15 @@ pub fn tier0_tokens(source: &str) -> Result<Vec<u64>, crate::port::Refused> {
     }
 }
 
+/// Calls `verify_lossless_spans` of the Vesper library `highlight` (`vesper_highlight_verify_lossless_spans`).
+pub fn verify_lossless_spans(src_len: u64, starts: &[u64], ends: &[u64], out_err: &mut [u64]) -> u8 {
+    // SAFETY: `vesper_highlight_verify_lossless_spans` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(starts, |view_starts| vesper_port_abi::with_slice(ends, |view_ends| vesper_port_abi::with_slice_mut(out_err, |view_out_err| unsafe { vesper_highlight_verify_lossless_spans(src_len as i64, view_starts, view_ends, view_out_err) })));
+    raw as u8
+}
+
 /// Calls `wire_checked_add_u32` of the Vesper library `highlight` (`vesper_highlight_wire_checked_add_u32`).
 pub fn wire_checked_add_u32(a: u32, b: u32) -> u64 {
     // SAFETY: `vesper_highlight_wire_checked_add_u32` has exactly this signature in the export ABI; every
@@ -166,5 +197,14 @@ pub fn wire_encode(byte_start: u32, byte_len: u32, token_class: u16, semantic_fl
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_wire_encode(byte_start as i64, byte_len as i64, token_class as i64, semantic_flags as i64, hover_sym_id as i64, view_dst) });
+    raw != 0
+}
+
+/// Calls `wire_flags_valid` of the Vesper library `highlight` (`vesper_highlight_wire_flags_valid`).
+pub fn wire_flags_valid(semantic_flags: u16, known_flags: u16) -> bool {
+    // SAFETY: `vesper_highlight_wire_flags_valid` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_highlight_wire_flags_valid(semantic_flags as i64, known_flags as i64) };
     raw != 0
 }
