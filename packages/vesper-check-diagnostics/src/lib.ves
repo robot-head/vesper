@@ -46,7 +46,7 @@ use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
     ANSWER_DIAGNOSTIC, ANSWER_FUNCTION, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD,
     QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, answered_diagnostic, answered_function,
-    check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE
+    check_exprs, ck_new, ex_site, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -67,10 +67,11 @@ use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact
 use self::declarations::{maybe_declaration_error};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
 use self::effects::{isa_profile_nodes, maybe_invalid_rows};
+use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
-    FINDING_MOVED, FINDING_UNCONSUMED, FailUnwind, op_index, push_span, span_count, span_end,
-    span_start, wrapping_intrinsic
+    FINDING_FROZEN, FINDING_MOVED, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index, push_span,
+    span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error};
 use self::pact_ast::{
@@ -148,6 +149,11 @@ const UNCONSUMED_MESSAGE_START: Str = "linear value '";
 const UNCONSUMED_MESSAGE_END: Str = "' must be consumed exactly once; destructure it or pass it to a sink parameter";
 const UNCONSUMED_BINDING: Str = "linear binding introduced here";
 const UNCONSUMED_HELP: Str = "Every owned linear binding must be consumed exactly once on every returning path.";
+const FROZEN_CODE: Str = "E0313";
+const FROZEN_MESSAGE_START: Str = "cannot mutate '";
+const FROZEN_MESSAGE_END: Str = "': it is bound by 'let' without 'mut'";
+const FROZEN_BINDING: Str = "binding introduced here";
+const FROZEN_HELP: Str = "Declare the binding with 'let mut' to assign to it or pass it 'inout'.";
 const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 
 // Expression kinds of core typing (`E_*` in exprs.ves).
@@ -916,6 +922,115 @@ fn frozen_names(inout ck: Ck, in source: Str, in a: Ast) -> ChunkSeq[u32] {
     r#out
 }
 
+// The spans (start, end pairs) of every identifier a `let` without `mut`
+// spells in its pattern: a binding's site is the start of its pair.
+fn frozen_binders(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let b = source.as_bytes();
+    for i in 0..a.stmts.len() {
+        let st = match a.stmts.at(i) {
+            Option::Some(st) => st,
+            Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
+        };
+        if st.kind != STMT_LET || st.mutable {
+            continue;
+        }
+        let pat = a.pats.get_or(
+            idx_from_raw[PatNode](st.pat),
+            PatNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0 }
+        );
+        let end = widen_u64(pat.end);
+        let mut at = widen_u64(pat.start);
+        for guard in 0..wrapping_sub(end, at) {
+            if at >= end {
+                break;
+            }
+            if !ident_byte(byte_at(in b, at)) {
+                at = wrapping_add(at, 1);
+                continue;
+            }
+            let from = at;
+            for k in from..end {
+                if !ident_byte(byte_at(in b, k)) {
+                    break;
+                }
+                at = wrapping_add(k, 1);
+            }
+            push_span(inout r#out, from, at);
+        }
+    }
+    r#out
+}
+
+// The name expression a place starts from, or NONE32.
+fn root_expr(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    for guard in 0..ck.exs.len() {
+        if widen_u64(at) >= ck.exs.len() {
+            return NONE32;
+        }
+        let ex = ck.ex(at);
+        if ex.kind == E_NAME {
+            return at;
+        }
+        if ex.kind != E_FIELD && ex.kind != E_INDEX {
+            return NONE32;
+        }
+        at = ex.x;
+    }
+    NONE32
+}
+
+// The binder of a `let` without `mut` the place `e` is rooted at, as a
+// finding spanning `use_start..use_end`, or none: a place whose binding is
+// not known (no site) or is not such a binder keeps the name-based guard.
+fn frozen_finding(
+    in ck: Ck,
+    in binders: ChunkSeq[u64],
+    e: u32,
+    start: u64,
+    end: u64
+) -> Option[FailUnwind] {
+    let root = root_expr(in ck, e);
+    if root == NONE32 {
+        return Option::None;
+    }
+    let site = ex_site(in ck, root);
+    if site == NONE64 {
+        return Option::None;
+    }
+    for k in 0..span_count(in binders) {
+        if span_start(in binders, k) == site {
+            return Option::Some(FailUnwind {
+                kind: FINDING_FROZEN,
+                start: start,
+                end: end,
+                name: ck.ex(root).x,
+                binding_start: site,
+                binding_end: span_end(in binders, k),
+                use_start: 0,
+                use_end: 0
+            });
+        }
+    }
+    Option::None
+}
+
+// Whether parameter `i` of the function `f` is declared `inout`.
+fn param_declared_inout(in ck: Ck, f: u32, i: u64) -> bool {
+    if f == NONE32 {
+        return false;
+    }
+    let sig = ck.fsig(f);
+    if i >= widen_u64(sig.param_count) {
+        return false;
+    }
+    match ck.params.try_get(wrapping_add(widen_u64(sig.param_start), i)) {
+        Option::Some(p) => p.pass == PASS_INOUT,
+        Option::None => false,
+    }
+}
+
 // The binding a place expression starts from (`x` of `x.f[i]`), or NONE32.
 fn place_root(in ck: Ck, e: u32) -> u32 {
     let mut at = e;
@@ -996,6 +1111,22 @@ fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
     false
 }
 
+// Whether the method `callee` of a sequence or slice receiver may lend it
+// `inout`: every builtin method but the known readers.
+fn seq_method_may_lend(in ck: Ck, callee: Ex) -> bool {
+    let receiver = ex_type(in ck, callee.x);
+    if receiver == NONE32 || !is_seq_or_slice(in ck, receiver) {
+        return false;
+    }
+    !(
+        is_method(in ck, callee.y, "len")
+            || is_method(in ck, callee.y, "try_get")
+            || is_method(in ck, callee.y, "get")
+            || is_method(in ck, callee.y, "as_slice")
+            || is_method(in ck, callee.y, "last")
+    )
+}
+
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
@@ -1050,7 +1181,7 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
         }
     }
     if method && possibly_frozen(in ck, in frozen, callee.x) {
-        if method_param_inout(inout ck, callee.y, 0) {
+        if method_param_inout(inout ck, callee.y, 0) || seq_method_may_lend(in ck, callee) {
             return true;
         }
     }
@@ -1081,8 +1212,15 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
 
 // Whether a checked body may lend a `let` binding without `mut` `inout`
 // (E0313, which core typing does not write): an assignment or element
-// write to it, or a call that lends it.
-fn borrows_frozen(inout ck: Ck, in frozen: ChunkSeq[u32]) -> bool {
+// write to it, or a call that lends it. An assignment, or an explicit
+// `inout` argument of a user function, whose binding core typing resolved to
+// a `let` without `mut` is a finding (`found`) instead.
+fn borrows_frozen(
+    inout ck: Ck,
+    in frozen: ChunkSeq[u32],
+    in binders: ChunkSeq[u64],
+    inout found: ChunkSeq[FailUnwind]
+) -> bool {
     if frozen.len() == 0 {
         return false;
     }
@@ -1090,10 +1228,41 @@ fn borrows_frozen(inout ck: Ck, in frozen: ChunkSeq[u32]) -> bool {
         let ex = ex_at(in ck, i);
         if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             if possibly_frozen(in ck, in frozen, ex.x) {
+                let place = ck.ex(ex.x);
+                match frozen_finding(in ck, in binders, ex.x, place.start, place.end) {
+                    Option::Some(finding) => found.push(finding),
+                    Option::None => return true,
+                }
+            }
+        } else if ex.kind == E_CALL {
+            let callee = ck.ex(ex.x);
+            let mut f = NONE32;
+            if callee.kind == E_NAME {
+                f = fn_index(in ck, callee.x);
+            }
+            let mut direct: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+            let mut other = f == NONE32 || possibly_frozen(in ck, in frozen, ex.x);
+            for k in 0..widen_u64(ex.n) {
+                let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), k));
+                if !possibly_frozen(in ck, in frozen, arg.expr) {
+                    continue;
+                }
+                let span = ck.ex(arg.expr);
+                let candidate = if arg.pass == PASS_INOUT && param_declared_inout(in ck, f, k) {
+                    frozen_finding(in ck, in binders, arg.expr, span.start, span.end)
+                } else {
+                    Option::None
+                };
+                match candidate {
+                    Option::Some(finding) => direct.push(finding),
+                    Option::None => other = true,
+                }
+            }
+            if direct.len() != 0 && !other {
+                found.extend(in direct.as_slice());
+            } else if call_borrows_frozen(inout ck, ex, in frozen) {
                 return true;
             }
-        } else if ex.kind == E_CALL && call_borrows_frozen(inout ck, ex, in frozen) {
-            return true;
         }
     }
     false
@@ -1160,16 +1329,60 @@ fn reason_text(in reason: Str) -> ChunkSeq[u8] {
     r#out
 }
 
+// `found` ordered by the start of each finding.
+fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
+    let mut r#out: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    let mut taken: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..found.len() {
+        taken.push(0);
+    }
+    for _ in 0..found.len() {
+        let mut best = NONE64;
+        for k in 0..found.len() {
+            let done = match taken.try_get(k) {
+                Option::Some(v) => v == 1,
+                Option::None => false,
+            };
+            if done {
+                continue;
+            }
+            let candidate = match found.try_get(k) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            let better = match found.try_get(best) {
+                Option::Some(b) => candidate.start < b.start,
+                Option::None => true,
+            };
+            if better {
+                best = k;
+            }
+        }
+        match found.try_get(best) {
+            Option::Some(x) => {
+                r#out.push(x);
+                let ok = taken.try_set(best, 1);
+            },
+            Option::None => break,
+        }
+    }
+    r#out
+}
+
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut message = ChunkSeq::new[u8]();
-    let code = if unwind.kind == FINDING_MOVED {
+    let code = if unwind.kind == FINDING_FROZEN {
+        FROZEN_CODE
+    } else if unwind.kind == FINDING_MOVED {
         MOVED_CODE
     } else if unwind.kind == FINDING_UNCONSUMED {
         UNCONSUMED_CODE
     } else {
         ABORT_CODE
     };
-    let text = if unwind.kind == FINDING_MOVED {
+    let text = if unwind.kind == FINDING_FROZEN {
+        FROZEN_MESSAGE_START
+    } else if unwind.kind == FINDING_MOVED {
         MOVED_MESSAGE
     } else if unwind.kind == FINDING_UNCONSUMED {
         UNCONSUMED_MESSAGE_START
@@ -1178,7 +1391,9 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     };
     message.extend(in text.as_bytes());
     ck.ctx.names.write(unwind.name, inout message);
-    if unwind.kind == FINDING_UNCONSUMED {
+    if unwind.kind == FINDING_FROZEN {
+        message.extend(in FROZEN_MESSAGE_END.as_bytes());
+    } else if unwind.kind == FINDING_UNCONSUMED {
         message.extend(in UNCONSUMED_MESSAGE_END.as_bytes());
     } else {
         message.extend(in NAME_QUOTE.as_bytes());
@@ -1190,7 +1405,9 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         unwind.start,
         unwind.end
     );
-    let binding_label = if unwind.kind == FINDING_MOVED {
+    let binding_label = if unwind.kind == FINDING_FROZEN {
+        FROZEN_BINDING
+    } else if unwind.kind == FINDING_MOVED {
         MOVED_BINDING
     } else if unwind.kind == FINDING_UNCONSUMED {
         UNCONSUMED_BINDING
@@ -1205,7 +1422,9 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: cause_a, b: cause_b });
         row.rel_n = 2;
     }
-    let help = if unwind.kind == FINDING_MOVED {
+    let help = if unwind.kind == FINDING_FROZEN {
+        FROZEN_HELP
+    } else if unwind.kind == FINDING_MOVED {
         MOVED_HELP
     } else if unwind.kind == FINDING_UNCONSUMED {
         UNCONSUMED_HELP
@@ -1668,8 +1887,19 @@ fn checked_typed(
         return reason_text(in ownership);
     }
     let frozen = frozen_names(inout ck, in source, in a);
-    if borrows_frozen(inout ck, in frozen) {
+    let binders = frozen_binders(in source, in a);
+    let mut frozen_found = ChunkSeq::new[FailUnwind]();
+    if borrows_frozen(inout ck, in frozen, in binders, inout frozen_found) {
         return reason_text(in REASON_FROZEN);
+    }
+    if frozen_found.len() != 0 {
+        // The linear proof's findings come per function; one order for
+        // both kinds is not modelled.
+        if unwinds.len() != 0 {
+            return reason_text(in REASON_FROZEN);
+        }
+        let ordered = sorted_by_start(in frozen_found);
+        unwinds.extend(in ordered.as_slice());
     }
     if clean {
         if maybe_declaration_error(in a) {
