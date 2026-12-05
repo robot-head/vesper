@@ -888,6 +888,79 @@ fn vesper_wide_checked_arithmetic_matches() {
     });
 }
 
+/// Checked `narrow_k`, saturating `as|` casts and `replace(inout field, value)`
+/// of a struct field, the operations the generator frames' slots use: the
+/// bounds tests and the argument copy the Rust walk emits (#5782).
+const SCALARS_RANGE_CASTS: &str = "
+copy enum Mode {
+    A,
+    B,
+}
+
+struct Holder {
+    count: u64,
+    slot: Option[Mode],
+}
+
+fn take_slot(inout holder: Holder) -> Option[Mode] {
+    replace(inout holder.slot, Option::None)
+}
+
+fn shrink(signed: i64) -> i8 eff [Fail[ArithOverflow]] {
+    narrow_i8(signed)
+}
+
+fn shrink_unsigned(unsigned: u64) -> i64 eff [Fail[ArithOverflow]] {
+    narrow_i64(unsigned)
+}
+
+fn clamp(signed: i64, unsigned: u64) -> u64 {
+    let low = signed as| i8;
+    let high = unsigned as| u8;
+    wrapping_add(widen_u64(high), wrapping_u64(widen_i64(low)))
+}
+
+fn main() -> u64 {
+    let mut holder = Holder { count: 1, slot: Option::Some(Mode::B) };
+    let old = take_slot(inout holder);
+    let first = handle Fail[ArithOverflow] in { shrink(5) } with {
+        return item => Option::Some(item),
+        raise(_, _) => Option::None,
+    };
+    let second = handle Fail[ArithOverflow] in { shrink_unsigned(7) } with {
+        return item => Option::Some(item),
+        raise(_, _) => Option::None,
+    };
+    let kept = match (old, first, second) {
+        (Option::Some(Mode::B), Option::Some(5), Option::Some(7)) => 1,
+        _ => 0,
+    };
+    wrapping_add(clamp(300, 70000), kept)
+}
+";
+
+#[test]
+fn vesper_range_casts_and_struct_replace_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SCALARS_RANGE_CASTS);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the range cast program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("range_casts", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "range_casts: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(emitted > 0, "the body hook never emitted");
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// The evaluator's wide pattern table: `ChunkSeq[u128]` push, `try_get` and
 /// 128-bit rotations by a 128-bit count (hybrid_run `wide_val`/`wide_pattern`).
 const SCALARS_WIDE_TABLE: &str = "
@@ -4371,19 +4444,383 @@ fn vesper_inline_isa_callees_match() {
         );
         let ran = if cross() { 0 } else { 2 };
         assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        // The floor is 0 until the inline arm lands (#5108); the check
+        // stays so that raising the constant enforces it.
+        #[allow(clippy::absurd_extreme_comparisons)]
+        let enough = emitted >= MIN_INLINE_ISA_EMITTED;
         assert!(
-            emitted >= MIN_INLINE_ISA_EMITTED,
+            enough,
             "only {emitted} inline_isa functions came from Vesper"
         );
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
 
-/// Nothing is emitted from Vesper yet: `plain_call` has no word for the
-/// `[Isa[Avx2], Fail[Oops]]` callee, so the body hook declines `relay` (emit
-/// check 9). Raise this to 2 (`relay` at both optimizer settings, once per
-/// comparison) when the inline arm lands (#5108).
-const MIN_INLINE_ISA_EMITTED: u64 = 0;
+/// `main` and the functions it inlines are emitted from Vesper at both
+/// optimizer settings, once per comparison (#5108, #5717).
+const MIN_INLINE_ISA_EMITTED: u64 = 4;
+
+/// `INLINE_ISA_SOURCE`'s callees with a slice lent `inout` (resonance's
+/// `v_ramp8(inout r: Slice[u32], ..)`, #5108, #5717): the walk binds the
+/// parameter to the address of the slice's value, from a whole local or a
+/// view with no place.
+const INLINE_SLICE_SOURCE: &str = "
+enum Oops {
+    Big,
+}
+fn fold(inout xs: Slice[u64], in pan: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    if k > 100 {
+        Fail::raise(Oops::Big);
+    }
+    let ok = xs.try_set(0, wrapping_add(wrapping_add(xs.len(), pan.len()), k));
+    if ok { 1 } else { 2 }
+}
+fn relay(inout xs: Slice[u64], in pan: Slice[u64], k: u64) -> u64 eff [Isa[Avx2], Fail[Oops]] {
+    wrapping_add(fold(inout xs, in pan, k), fold(inout xs, in pan, wrapping_add(k, 1)))
+}
+fn main() -> u64 {
+    let mut v = ChunkSeq::new[u64]();
+    v.push(5);
+    v.push(6);
+    let mut q = ChunkSeq::new[u64]();
+    q.push(7);
+    q.push(8);
+    q.push(9);
+    handle Fail[Oops] in {
+        if Isa::supported[Avx2]() {
+            wrapping_add(relay(inout v.as_slice_mut(), in q.as_slice(), 3),
+                relay(inout v.as_slice_mut(), in q.as_slice(), 200))
+        } else {
+            0
+        }
+    } with {
+        return value => value,
+        raise(error, resume) => 1000,
+    }
+}
+";
+
+#[test]
+fn vesper_inline_slice_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INLINE_SLICE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("inline_slice", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "inline_slice: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let ran = if cross() { 0 } else { 2 };
+        assert_eq!((total.worlds, total.ran), (2, ran), "{}", total.summary());
+        assert!(
+            emitted >= MIN_INLINE_SLICE_EMITTED,
+            "only {emitted} inline_slice functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `main` at both optimizer settings in the object world, once per
+/// comparison (the JIT world keeps the shared empty header with the walk, #5717).
+const MIN_INLINE_SLICE_EMITTED: u64 = 2;
+
+/// Source vector lane operations (`Op::Vector`, §14.3) in plain bodies
+/// (#5108): functions whose row is only `Isa[P]` are compiled once, so the
+/// hook plans them whole. Each operation is `numeric::VECTOR`'s request;
+/// every shape (one, two and four 128-bit chunks) and every family of
+/// intrinsics appears.
+const VECTOR_LANES: &str = "
+fn lane_sum(a: u32, b: u32) -> u32 eff [Isa[Baseline128]] {
+    let x = Vec::splat[u32, 4](a);
+    let y = Vec::splat[u32, 4](b);
+    Vec::reduce_add(Vec::add(Vec::mul(x, y), x))
+}
+fn pick(a: u32, b: u32) -> u32 eff [Isa[Baseline128]] {
+    let x = Vec::splat[u32, 4](a);
+    let y = Vec::splat[u32, 4](b);
+    let m = Vec::lt(x, y);
+    Vec::reduce_add(Vec::select(m, x, y))
+}
+fn floats(a: f32, b: f32) -> f32 eff [Isa[Baseline128]] {
+    let x = Vec::splat[f32, 4](a);
+    let y = Vec::splat[f32, 4](b);
+    let z = Vec::sub(Vec::mul(x, y), Vec::from_bits(Vec::to_bits(x)));
+    Vec::reduce_add(z)
+}
+fn words(a: u64, b: u64) -> u64 eff [Isa[Baseline128]] {
+    let x = Vec::splat[u64, 2](a);
+    let y = Vec::from[u64, 2](b, wrapping_add(b, 1));
+    let lo = Vec::min(x, y);
+    let hi = Vec::max(x, y);
+    let mixed = Vec::xor(Vec::or(lo, hi), Vec::and(x, y));
+    let shifted = Vec::shr(Vec::shl(mixed, 3), 1);
+    wrapping_add(Vec::reduce_add(shifted), Vec::extract(Vec::not(shifted), 1))
+}
+fn bytes(a: u8) -> u64 eff [Isa[Baseline128]] {
+    let x = Vec::splat[u8, 16](a);
+    let y = Vec::saturating_add(x, Vec::splat[u8, 16](200));
+    let z = Vec::saturating_sub(y, Vec::splat[u8, 16](30));
+    let m = Mask::and(Vec::gt(z, x), Mask::not(Vec::eq(z, y)));
+    let n = Mask::or(m, Mask::active[u8, 16](2, 9));
+    let o = Mask::xor(n, Vec::ne(x, y));
+    wrapping_add(
+        wrapping_add(Mask::bitmask(o), Mask::count(n)),
+        wrapping_add(
+            if Mask::any(m) { 1 } else { 0 },
+            if Mask::all(Vec::le(x, y)) { 2 } else { 0 }
+        )
+    )
+}
+fn signed(a: i64) -> u64 eff [Isa[Baseline128]] {
+    let x = Vec::from[i64, 2](a, wrapping_sub(0, a));
+    let y = Vec::shr(x, 2);
+    wrapping_add(Mask::bitmask(Vec::ge(y, x)), wrapping_u64(Vec::extract(y, 1)))
+}
+fn lanes(a: f32) -> f32 eff [Isa[Baseline128]] {
+    let x = Vec::from[f32, 4](a, 2.0, 3.0, 4.0);
+    let y = Vec::mul_add(Vec::sqrt(x), Vec::abs(Vec::neg(x)), x);
+    let z = Vec::shuffle(Vec::replace(y, 2, a), 3, 2, 1, 0);
+    Vec::extract(z, 0) + Vec::reduce_add(Vec::div(z, x))
+}
+fn doubles(a: f64) -> f64 eff [Isa[Baseline128]] {
+    let x = Vec::splat[f64, 2](a);
+    let y = Vec::add(Vec::mul(x, x), Vec::splat[f64, 2](0.5));
+    Vec::reduce_add(Vec::max(y, x))
+}
+fn wide8(a: u32) -> u32 eff [Isa[Avx2]] {
+    let x = Vec::splat[u32, 8](a);
+    let y = Vec::add(x, Vec::from[u32, 8](1, 2, 3, 4, 5, 6, 7, 8));
+    Vec::reduce_add(Vec::select(Vec::gt(y, x), y, x))
+}
+fn wide16(a: f32) -> f32 eff [Isa[Avx512]] {
+    let x = Vec::splat[f32, 16](a);
+    Vec::reduce_add(Vec::mul(x, x))
+}
+fn bytes64(a: u8) -> u64 eff [Isa[Avx512]] {
+    Mask::count(Vec::eq(Vec::splat[u8, 64](a), Vec::splat[u8, 64](7)))
+}
+fn converted(a: f32) -> f32 eff [Isa[Avx2]] {
+    let x = Vec::from[f32, 4](a, 1.5, 2.5, 3.5);
+    let d = Vec::widen_f64(x);
+    Vec::reduce_add(Vec::nearest_f32(Vec::add(d, d)))
+}
+fn text(a: u64) -> u64 eff [Isa[Baseline128]] {
+    let v = Vec::load_masked[u8, 16](\"needle in a haystack\", a);
+    let n = Mask::count(Mask::in_bounds[u8, 16](\"abc\", a));
+    wrapping_add(n, widen_u64(Vec::extract(v, 1)))
+}
+fn main() -> u64 {
+    if Isa::supported[Baseline128]() {
+        let mut r: u64 = wrapping_add(
+            wrapping_add(widen_u64(lane_sum(3, 5)), widen_u64(pick(7, 2))),
+            widen_u64(to_bits_f32(floats(1.5, 2.5)))
+        );
+        r = wrapping_add(r, words(5, 9));
+        r = wrapping_add(r, bytes(40));
+        r = wrapping_add(r, signed(-12));
+        r = wrapping_add(r, widen_u64(to_bits_f32(lanes(3.0))));
+        r = wrapping_add(r, to_bits_f64(doubles(1.25)));
+        r = wrapping_add(r, text(2));
+        if Isa::supported[Avx2]() {
+            r = wrapping_add(r, widen_u64(to_bits_f32(converted(2.5))));
+            r = wrapping_add(r, widen_u64(wide8(4)));
+        }
+        if Isa::supported[Avx512]() {
+            r = wrapping_add(r, widen_u64(to_bits_f32(wide16(1.5))));
+            r = wrapping_add(r, bytes64(7));
+        }
+        r
+    } else {
+        0
+    }
+}
+";
+
+const VECTOR_SLICES: &str = "
+fn load_words(in s: Slice[u32], at: u64) -> u32 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[u32, 4](s, at))
+}
+fn load_bytes(in s: Slice[u8], at: u64) -> u64 eff [Isa[Baseline128]] {
+    widen_u64(Vec::extract(Vec::load_masked[u8, 16](s, at), 3))
+}
+fn load_longs(in s: Slice[u64], at: u64) -> u64 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[u64, 2](s, at))
+}
+fn load_floats(in s: Slice[f32], at: u64) -> f32 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[f32, 4](s, at))
+}
+fn load_doubles(in s: Slice[f64], at: u64) -> f64 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[f64, 2](s, at))
+}
+fn load_wide(in s: Slice[u32], at: u64) -> u32 eff [Isa[Avx2]] {
+    Vec::reduce_add(Vec::load_masked[u32, 8](s, at))
+}
+fn load_chunks(in s: ChunkSeq[u32], at: u64) -> u32 eff [Isa[Baseline128]] {
+    Vec::reduce_add(Vec::load_masked[u32, 4](s, at))
+}
+fn store_words(inout s: Slice[u32], at: u64, v: u32) eff [Isa[Baseline128]] {
+    Vec::store_masked(inout s, at, Vec::splat[u32, 4](v));
+}
+fn store_bytes(inout s: Slice[u8], at: u64, v: u8) eff [Isa[Baseline128]] {
+    Vec::store_masked(inout s, at, Vec::add(Vec::splat[u8, 16](v), Vec::from[u8, 16](1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)));
+}
+fn store_floats(inout s: Slice[f32], at: u64, v: f32) eff [Isa[Baseline128]] {
+    Vec::store_masked(inout s, at, Vec::splat[f32, 4](v));
+}
+fn store_chunks(inout s: ChunkSeq[u64], at: u64, v: u64) eff [Isa[Baseline128]] {
+    Vec::store_masked(inout s, at, Vec::splat[u64, 2](v));
+}
+fn checked_load(in s: Slice[u32], at: u64) -> u32 eff [Isa[Baseline128]] {
+    handle Fail[RuntimeError] in {
+        Vec::reduce_add(Vec::load[u32, 4](s, at))
+    } with {
+        return value => value,
+        raise(error, resume) => 77,
+    }
+}
+fn checked_store(inout s: Slice[u32], at: u64, v: u32) -> u32 eff [Isa[Baseline128]] {
+    handle Fail[RuntimeError] in {
+        Vec::store(inout s, at, Vec::splat[u32, 4](v));
+        1
+    } with {
+        return value => value,
+        raise(error, resume) => 88,
+    }
+}
+fn checked_floats(in s: Slice[f32], at: u64) -> f32 eff [Isa[Baseline128]] {
+    handle Fail[RuntimeError] in {
+        Vec::reduce_add(Vec::load[f32, 4](s, at))
+    } with {
+        return value => value,
+        raise(error, resume) => 0.5,
+    }
+}
+fn main() -> u64 {
+    if Isa::supported[Baseline128]() {
+        let mut w: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let mut b: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut l: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut f: ChunkSeq[f32] = ChunkSeq::new[f32]();
+        let mut d: ChunkSeq[f64] = ChunkSeq::new[f64]();
+        for i in 0..11 {
+            w.push(wrapping_add(widen_u32(wrapping_u8(i)), 100));
+            b.push(wrapping_u8(wrapping_add(i, 40)));
+            l.push(wrapping_add(i, 5000));
+            f.push(1.5);
+            d.push(2.5);
+        }
+        let mut r: u64 = 0;
+        for at in 0..13 {
+            r = wrapping_add(r, widen_u64(load_words(in w.as_slice(), at)));
+            r = wrapping_add(r, load_bytes(in b.as_slice(), at));
+            r = wrapping_add(r, load_longs(in l.as_slice(), at));
+            r = wrapping_add(r, widen_u64(to_bits_f32(load_floats(in f.as_slice(), at))));
+            r = wrapping_add(r, to_bits_f64(load_doubles(in d.as_slice(), at)));
+            r = wrapping_add(r, widen_u64(load_chunks(in w, at)));
+            r = wrapping_add(r, widen_u64(checked_load(in w.as_slice(), at)));
+            r = wrapping_add(r, widen_u64(to_bits_f32(checked_floats(in f.as_slice(), at))));
+        }
+        for at in 0..13 {
+            store_words(inout w.as_slice_mut(), at, 9);
+            store_bytes(inout b.as_slice_mut(), at, 3);
+            store_floats(inout f.as_slice_mut(), at, 7.5);
+            store_chunks(inout l, at, 6);
+            r = wrapping_add(r, widen_u64(checked_store(inout w.as_slice_mut(), at, 4)));
+        }
+        for at in 0..11 {
+            r = wrapping_add(r, widen_u64(load_words(in w.as_slice(), at)));
+            r = wrapping_add(r, load_bytes(in b.as_slice(), at));
+            r = wrapping_add(r, load_longs(in l.as_slice(), at));
+            r = wrapping_add(r, widen_u64(to_bits_f32(load_floats(in f.as_slice(), at))));
+        }
+        if Isa::supported[Avx2]() {
+            r = wrapping_add(r, widen_u64(load_wide(in w.as_slice(), 6)));
+        }
+        r
+    } else {
+        0
+    }
+}
+";
+
+const MIN_VECTOR_SLICES_EMITTED: u64 = 28;
+// The fixture's functions that the hook must emit (`load_wide` needs AVX2,
+// which the host may lack).
+const VECTOR_SLICE_FUNCTIONS: [&str; 14] = [
+    "load_words",
+    "load_bytes",
+    "load_longs",
+    "load_floats",
+    "load_doubles",
+    "load_chunks",
+    "store_words",
+    "store_bytes",
+    "store_floats",
+    "store_chunks",
+    "checked_load",
+    "checked_store",
+    "checked_floats",
+    "main",
+];
+
+#[test]
+fn vesper_vector_slices_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(VECTOR_SLICES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        EMITTED_NAMES.with(|names| names.borrow_mut().clear());
+        let total = both("vector_slices", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        let names = EMITTED_NAMES.with(|names| names.take());
+        for name in VECTOR_SLICE_FUNCTIONS {
+            assert!(
+                names.iter().any(|emitted| emitted == name),
+                "{name} did not come from Vesper: {names:?}"
+            );
+        }
+        eprintln!(
+            "vector_slices: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(
+            emitted >= MIN_VECTOR_SLICES_EMITTED,
+            "only {emitted} vector_slices functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+#[test]
+fn vesper_vector_lanes_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(VECTOR_LANES);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        let total = both("vector_lanes", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "vector_lanes: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(
+            emitted >= MIN_VECTOR_LANES_EMITTED,
+            "only {emitted} vector_lanes functions came from Vesper"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The 14 functions of `VECTOR_LANES` at both optimizer settings.
+const MIN_VECTOR_LANES_EMITTED: u64 = 28;
 
 /// Foreign (`.vsys`) calls in plain bodies (#2751): `Ffi[Lib]` rows are
 /// passive for the frame, and a foreign operation is a direct call of its
@@ -13372,6 +13809,126 @@ fn vesper_sha_compress_matches() {
             "sha_compress: {}; {emitted} functions emitted from Vesper",
             total.summary()
         );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Function values (#5717): a function named as an argument and called
+/// through its parameter, `run(seven)`.
+const FN_VALUE_SOURCE: &str = "
+fn seven() -> u64 {
+    7
+}
+fn run(f: fn() -> u64) -> u64 {
+    f()
+}
+fn twice(f: fn() -> u64) -> u64 {
+    wrapping_add(f(), f())
+}
+fn outer(f: fn() -> u64) -> u64 {
+    run(f)
+}
+fn double(x: u64) -> u64 {
+    wrapping_mul(x, 2)
+}
+fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+    f(x)
+}
+fn main() -> u64 {
+    wrapping_add(
+        wrapping_add(run(seven), twice(seven)),
+        wrapping_add(outer(seven), apply(double, 21))
+    )
+}
+";
+
+/// The function of `FN_VALUE_SOURCE` that names a function as an argument.
+const FN_VALUE_ENTRY: &str = "main";
+
+#[test]
+fn vesper_fn_value_callees_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(FN_VALUE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let before = EMITTED_HERE.with(std::cell::Cell::get);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("fn_value", &checked.world, true);
+        let emitted = EMITTED_HERE.with(std::cell::Cell::get) - before;
+        eprintln!(
+            "fn_value: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        // `main` names the tag of `seven` and runs `run`'s graph inline: its
+        // plan holds the indirect call's dispatch.
+        assert!(
+            names.iter().any(|n| n == FN_VALUE_ENTRY),
+            "{FN_VALUE_ENTRY} should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A `Never` local, as the `guard` sugar binds (`let rejected: Never`, lowered
+/// by Stage 2 since #5844), is a register: `first` is planned from Vesper.
+const GUARD_NEVER_SOURCE: &str = "
+fn first(o: Option[u64]) -> u64 {
+    match o {
+        Option::Some(x) => x,
+        Option::None => {
+            let rejected: Never = return 0;
+            rejected
+        },
+    }
+}
+fn main() -> u64 {
+    first(Option::Some(5))
+}
+";
+
+#[test]
+fn vesper_guard_never_local_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(GUARD_NEVER_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("guard_never", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("guard_never: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == "first"),
+            "`first` should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Two `let ... else` guards bind two `Never` locals in one function. The
+/// hook numbers the SSA builder's removed values differently from the walk
+/// there (`MAX_NEVER_LOCALS`), so `first_two` stays with the walk.
+const TWO_GUARDS_SOURCE: &str = "
+fn first_two(o: Option[u64], p: Option[u64]) -> u64 {
+    let Option::Some(a) = o else { return 1; };
+    let Option::Some(b) = p else { return 1; };
+    wrapping_add(a, b)
+}
+fn main() -> u64 {
+    first_two(Option::Some(5), Option::Some(6))
+}
+";
+
+#[test]
+fn vesper_two_guard_never_locals_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(TWO_GUARDS_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("two_guards", &checked.world, true);
         assert!(total.is_clean(), "{}", total.summary());
     });
 }

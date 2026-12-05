@@ -77,7 +77,11 @@ _SELF_HOST_CODEGEN = (
 # BuildBuddy runs as "Self-host differentials 2" (tag `self_host_part2`): on
 # one runner, three at a time, all of them neared the one-hour limit (#1882).
 # The rest stay in "Self-host differentials". To rebalance, move prefixes
-# here using the per-target times the two checks print.
+# here using the per-target times the two checks print. Moving `stage2_`,
+# `proof_lens` and `verify_format` here on 2026-12-04 (balancing the summed
+# times, 3800 s and 3900 s) made this check outrun the hour on #5813:
+# self_host_check_pact shard 1 ran over 1880 s, against 633 s at most on main.
+# They stay in "Self-host differentials".
 _SELF_HOST_PART2 = (
     "backend_checks",
     "check",
@@ -183,7 +187,8 @@ def vesper_crate(
         copy_test_cwd = [],
         test_size = "medium",
         test_target_compatible_with = {},
-        test_timeouts = {}):
+        test_timeouts = {},
+        all_test_tags = []):
     """Declares the Cargo targets of the workspace member in this package.
 
     Args:
@@ -231,6 +236,8 @@ def vesper_crate(
         `target_compatible_with`, to skip one test on some platforms.
       test_timeouts: map from test target name to a Bazel timeout, such as
         "long". Unlisted tests keep the default determined by their size.
+      all_test_tags: tags for every test of the crate except the `self_host_*`
+        ones, which have check tags of their own.
     """
     pkg = native.package_name()
     if pkg not in PACKAGES:
@@ -347,7 +354,7 @@ def vesper_crate(
         # differentials".
         test_name = label.split("/")[-1]
         self_host = ["self_host"] if test_name.startswith("self_host_") else []
-        label_tags = test_tags.get(label, [])
+        label_tags = test_tags.get(label, []) + ([] if self_host else all_test_tags)
         if self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_CODEGEN):
             self_host.append("self_host_codegen")
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART2):

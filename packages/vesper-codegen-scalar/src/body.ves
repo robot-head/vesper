@@ -45,6 +45,7 @@ use @vesper/codegen-seq::{
 use @vesper/check-data::types::{TyKind, debug_type, default_type, display};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
+use @vesper/codegen-calls::instances::{contains_function};
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use super::{
@@ -52,8 +53,9 @@ use super::{
     FOP_FROM_BITS_F64,
     FOP_MAX, FOP_MIN, FOP_NEAREST_F32, FOP_NEAREST_F64, FOP_ROUND, FOP_SAT_BASE, FOP_SQRT,
     FOP_TO_BITS_F32, FOP_TO_BITS_F64, FOP_TRUNC, FOP_WIDEN_F32, FOP_WIDEN_F64, Gen, get, kind_bits,
-    kind_unsigned, ATOMIC_CAS, ATOMIC_LOAD
+    kind_unsigned, Ops, ATOMIC_CAS, ATOMIC_LOAD
 };
+use @vesper/check-data::input::{Ctx};
 use super::blocks::{layout};
 use super::fields::{NODE_STR};
 use super::refusals::{
@@ -67,7 +69,9 @@ use super::refusals::{
     SEQ_RECEIVER_SLICE, SEQ_RECEIVER_TEXT, SEQ_WHY_COUNT_SHIFT, SEQ_WHY_LABEL_SHIFT,
     SEQ_WHY_RECEIVER_SHIFT, seq_label_code
 };
-use super::handlers::{CallSlots, HANDLER_BASE, HANDLER_HOME};
+use super::handlers::{
+    CallSlots, HANDLER_BASE, HANDLER_HOME, inner_env, site_target, static_function_in
+};
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
 
@@ -94,6 +98,13 @@ pub const LOCAL_PARAM_PRODUCT: u64 = 65536;
 // Added to a local's entry when it keeps a home slot on the optimize path
 // too (`body_homed`, #2614).
 pub const LOCAL_HOME: u64 = 4294967296;
+// Added to the entry of a `Never` local (the `guard` sugar's `let rejected:
+// Never`): a zeroed word, whose zero-sized aggregate storage the walk
+// reserves at entry.
+pub const LOCAL_ZERO_SLOT: u64 = 8589934592;
+// How many `Never` locals one graph may plan: with two or more, the walk
+// numbers the SSA builder's removed values differently from the hook.
+const MAX_NEVER_LOCALS: u64 = 1;
 // `aggregates::LOOP_WEIGHT`: a use inside a loop counts this many times
 // (`body_homed`).
 const LOOP_WEIGHT: u64 = 8;
@@ -165,6 +176,9 @@ const RECORD_OPERANDS: u64 = 4;
 const RECORD_OPERANDS_AT: u64 = 5;
 // The emitter's `REPLAYED`: set on every instruction planned again.
 const REPLAYED: u64 = 4398046511104;
+// The emitter's `ABORT_DROP`: set on a replayed checked `Get` of a
+// `Box[dyn]` element, which the walk still owns where the `Get` raises.
+const ABORT_DROP: u64 = 35184372088832;
 // An explicit `Fail::raise` of a value (#2657): through the failure record,
 // or to the handler in scope.
 pub const INST_RAISE: u64 = 44;
@@ -373,6 +387,8 @@ const FILL_LABEL: Str = "Fill";
 // `fill(lo, hi, v)` of a slice or sequence of plain elements (quarry's
 // `internal_build`): `SEQ_FILL`'s words, stored over `lo..hi`.
 const SEQ_FILL_RANGE: u64 = 72;
+// `Vec::load`, `Vec::store` and their masked forms (`SeqOp::Vector`, #5108).
+pub const SEQ_VECTOR: u64 = 73;
 const FILL_RANGE_LABEL: Str = "FillRange { total: false }";
 const TRY_FILL_RANGE_LABEL: Str = "FillRange { total: true }";
 // `fill`'s range operands: the receiver, `lo`, `hi` and the value.
@@ -422,6 +438,7 @@ const BYTES_EQ_LABEL: Str = "BytesEq";
 // `sum_view`): the form and whether the receiver is a `ChunkSeq`; the
 // result is the sum's word.
 const SEQ_SUM_BE16: u64 = 71;
+const VECTOR_PREFIX: Str = "Vector(";
 const SUM_BE16_LABEL: Str = "SumBe16";
 const EQ_IGNORE_CASE_LABEL: Str = "EqIgnoreAsciiCase";
 const BYTES_CMP_LABEL: Str = "BytesCmp";
@@ -628,6 +645,32 @@ pub const INST_ATOMIC: u64 = 136;
 // and names its address as `x`'s home, so a write to `x` (a `replace`)
 // reaches the buffer. The words are the local only.
 pub const INST_BIND_VIEW: u64 = 137;
+// A call the Rust walk expands in its caller (#5717, #5108): a generic-free
+// callee whose row is `Fail[E]` beside `Isa[P]` (`native::inline_fail_row`),
+// of scalar `in` or slice `inout` parameters and a scalar result. The words
+// are the call's slot, its arguments as `INST_INOUT_CALL` lends them, each
+// parameter's name, then the callee's graph as a nested graph (`ir_graph`
+// with a join block) in a scope of the parameters alone.
+pub const INST_INLINE_CALL: u64 = 139;
+// A read of a top-level function's name, its tag (`function_tag`, #5717):
+// `iconst.i64` of the next closure id. No words.
+pub const INST_FN_TAG: u64 = 140;
+// An indirect call of a statically known function (`invoke_tag` with one
+// target, #5717). The words are the result's lane, then the call's own
+// record, which reads no operands: a join block, a jump to the call's block,
+// the call, a jump to the join, and a trap (code `DISPATCH_TRAP`) in the
+// block the jump skips.
+pub const INST_INDIRECT: u64 = 141;
+// The deepest a nested graph may sit in an inlined call chain: the walk's
+// `inline_depth` limit (`call_function_into`), past which it refuses.
+const INLINE_CALL_DEPTH: u64 = 64;
+// The mark on an inline call's slot in the plan's builtin list, which the
+// emitter reads to refuse a call the walk and the plan disagree on.
+const INLINE_CALL_SLOT: u64 = 4611686018427387904;
+// A source vector lane operation (`Op::Vector` `Lanes`, #5108): the
+// `numeric::VECTOR` request's intrinsic, element, lane count and constants
+// (vectors.ves), the operands being the instruction's values.
+pub const INST_VECTOR: u64 = 138;
 // The arguments of an atomic call: the receiver, the values (none for a
 // load, two for a compare_exchange, else one) and the memory orders.
 const ATOMIC_RECEIVER_ARGS: u64 = 1;
@@ -954,6 +997,10 @@ pub const STORE_AGGREGATE: u64 = 65536;
 // (field name, value) pair per field.
 const DATA_HEADER_WORDS: u64 = 2;
 const DATA_PAIR_WORDS: u64 = 2;
+// An `Op::Handle` row's alias count word, and the words of each alias pair
+// (nested name, the local it names): handlers.ves `HANDLE_ALIASES`.
+const HANDLE_ALIAS_COUNT: u64 = 3;
+const HANDLE_ALIAS_WORDS: u64 = 2;
 
 // `Op::Write`'s words: the place, the assignment operator, then the value.
 const WRITE_VALUE: u64 = 2;
@@ -1263,6 +1310,11 @@ impl Gen {
         }
         if n.kind == TyKind::Tuple {
             return self.body_product_lane(d);
+        }
+        // A function value is its tag, one word (`function_tag`, #5717), in
+        // a graph that calls what the walk expands in its caller.
+        if n.kind == TyKind::Fn {
+            return if self.fn_lane { LANE_I64 } else { 0 };
         }
         let k = self.ctx.world.k;
         // A sequence is its header's handle, one word (#2750).
@@ -1801,6 +1853,9 @@ impl Gen {
         if self.is_box(d) {
             return true;
         }
+        if n.kind == TyKind::Fn {
+            return self.fn_lane;
+        }
         if n.kind != TyKind::Named || n.n != 0 {
             return false;
         }
@@ -1846,6 +1901,133 @@ impl Gen {
     }
 
     // The header words of `f` (place-ir `header`).
+    // Whether a value of type `t` is a scalar word: `native::inline_call_word`'s
+    // `scalar_type` (an integer, float, `bool` or unit, no sequence, slice or
+    // aggregate).
+    fn body_scalar_type(inout self, t: u32) -> bool {
+        if self.body_seq_type(t) || self.body_is_box(t) {
+            return false;
+        }
+        let lane = self.body_lane(t);
+        lane == LANE_I64 || lane == LANE_F32 || lane == LANE_F64 || lane == LANE_I128
+    }
+
+    // The words of `INST_INLINE_CALL` after its header (#5717): the call's
+    // slot, the arguments as `INST_INOUT_CALL` lends them, each parameter's
+    // name, then the callee `fi`'s graph with its calls the request's from
+    // this call's base (`handle_base`). False (the walk's) for any other shape:
+    // each parameter is a scalar taken `in` or a slice lent `inout`.
+    fn body_inline_call(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        fi: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let base = self.handle_base;
+        let f = self.program.function(fi);
+        let ch = self.body_header(f);
+        let n = self.program.op(inc(i.a));
+        if !ch.plain || n != ch.params.len() || self.nested_depth >= INLINE_CALL_DEPTH {
+            return false;
+        }
+        if !self.body_scalar_type(ch.result) {
+            return false;
+        }
+        let mut has_function = false;
+        // Each parameter is a scalar taken `in`, a slice lent `inout` or a
+        // function value, and its argument is passed alike.
+        for k in 0..n {
+            let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            let pass = self.program.op(at);
+            let param_pass = u64_at(in ch.ppass, k);
+            let param_ty = n32(u64_at(in ch.pty, k));
+            let scalar_in =
+                pass == PASS_IN && param_pass == PASS_IN && self.body_scalar_type(param_ty);
+            let param_def = default_type(inout self.ctx.types, param_ty);
+            let slice_inout = pass == PASS_INOUT
+                && param_pass == PASS_INOUT
+                && self.body_is_slice(param_def);
+            let slice_in = pass == PASS_IN && param_pass == PASS_IN && self.body_is_slice(param_def);
+            // A function value taken `in` that the call names statically is
+            // bound to its tag.
+            let function_in = pass == PASS_IN
+                && param_pass == PASS_IN
+                && self.ctx.types.node(param_def).kind == TyKind::Fn
+                && static_function_in(
+                    in self.program,
+                    self.fi,
+                    in self.fn_env,
+                    self.program.op(inc(at))
+                ) != 0;
+            if function_in {
+                has_function = true;
+            }
+            if !scalar_in && !slice_inout && !slice_in && !function_in {
+                return false;
+            }
+        }
+        extra.push(call);
+        builtin_calls.push(call | INLINE_CALL_SLOT);
+        // The arguments as `INST_INOUT_CALL` lends them: a count, then each
+        // one's tag and words.
+        if !self.body_inout_args(in h, i, n, inout ops, inout extra) {
+            return false;
+        }
+        for k in 0..n {
+            extra.push(u64_at(in ch.params, k));
+        }
+        // The callee's graph sees the functions its call binds to its
+        // parameters (`inner_env`), and its function values are tags.
+        let mut inner = inner_env(in self.program, self.fi, in self.fn_env, self.site_inst, fi);
+        let outer_lane = self.fn_lane;
+        self.fn_lane = outer_lane || has_function;
+        swap(inout inner, inout self.fn_env);
+        let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        swap(inout inner, inout self.fn_env);
+        self.fn_lane = outer_lane;
+        planned
+    }
+
+    // Whether graph `f` calls a function the walk expands in its caller
+    // (`inline_callee`): its function values are tags (#5717).
+    fn graph_inlines(in self, f: FnRow) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether the read `i` is of a top-level function's name that no local
+    // or parameter shadows (`native::static_function` with no bound
+    // parameters): its tag (#5717).
+    fn fn_tag_read(in self, i: InstRow) -> bool {
+        let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        static_function_in(in self.program, self.fi, in none, widen_u64(i.dest)) != 0
+    }
+
+    // The function index of the graph a call to `name` inlines (#5717), or
+    // NONE64: the Rust walk expands a callee with an `inline_fail_row` in its
+    // caller (`call_function_into`'s `specialized_function` branch).
+    pub fn inline_callee(in self, name: u32) -> u64 {
+        inline_callee_in(in self.inline_by_name, name)
+    }
+
+    // The graph the instruction `x` inlines, or NONE64: a call (not through
+    // a capability) to a function `inline_callee` names.
+    pub fn inline_site(in self, x: u64) -> u64 {
+        inline_site_in(in self.program, in self.inline_by_name, x)
+    }
+
     fn body_header(inout self, f: FnRow) -> Header {
         let mut h = Header {
             params: ChunkSeq::new[u64](),
@@ -4361,6 +4543,7 @@ impl Gen {
         // `ir_inline::operands`, which the walk reads before the arm.
         let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut kind = INST_PLANNED;
+        let mut indirect = false;
         let mut extra: ChunkSeq[u64] = ChunkSeq::new[u64]();
         // An empty tuple `()` is the unit value, as `Codegen::data_into`
         // makes of a layout with no words (bbr `ack_check`, #2873).
@@ -4541,6 +4724,9 @@ impl Gen {
             if !self.body_binary(in h, i, planned, inout ops, inout kind, inout extra) {
                 return false;
             }
+        } else if i.op == Op::Read && self.fn_lane && self.fn_tag_read(i) {
+            // A top-level function's name is its tag (`function_tag`).
+            kind = INST_FN_TAG;
         } else if i.op == Op::Read {
             let root = self.program.op(i.a);
             let path_id = self.program.op(inc(i.a));
@@ -4908,11 +5094,19 @@ impl Gen {
                 return false;
             }
             let profile = self.vector_profile(row.label);
-            if profile == NONE64 || self.program.op(inc(i.a)) != 0 {
-                return false;
+            if profile != NONE64 {
+                if self.program.op(inc(i.a)) != 0 {
+                    return false;
+                }
+                kind = INST_ISA_SUPPORTED;
+                extra.push(profile);
+            } else {
+                // A lanes operation: `numeric::VECTOR`'s request (#5108).
+                kind = INST_VECTOR;
+                if !self.body_vector(in h, i, row.label, inout ops, inout extra) {
+                    return false;
+                }
             }
-            kind = INST_ISA_SUPPORTED;
-            extra.push(profile);
         } else if i.op == Op::Seq {
             kind = INST_SEQ;
             if !self.body_seq(in h, i, dest, kept, inout ops, inout extra) {
@@ -4951,6 +5145,45 @@ impl Gen {
             if !self.body_raise_call(in h, i, call, inout builtin_calls, inout ops, inout extra) {
                 return false;
             }
+        } else if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
+            kind = INST_INLINE_CALL;
+            let callee = self.inline_callee(n32(self.program.op(i.a)));
+            if !self.body_inline_call(in h, i, call, callee, inout builtin_calls, inout ops, inout extra) {
+                return false;
+            }
+        } else if i.op == Op::Indirect && self.site_target != 0 {
+            // `invoke_tag` with one target (#5717): a direct call of the
+            // function, in a dispatch block. Its arguments are scalars read
+            // `in`, and it neither fails nor writes a stored result.
+            kind = INST_CALL;
+            indirect = true;
+            let callee = self.body_function(n32(wrapping_sub(self.site_target, 1)));
+            if callee == NONE64 || kept != 0 || self.body_lane(i.ty) == LANE_PRODUCT {
+                return false;
+            }
+            let ch = self.body_header(self.program.function(callee));
+            let n = self.program.op(inc(i.a));
+            if !ch.plain
+                || ch.fails.len() != 0
+                || self.body_never(ch.result)
+                || self.body_has_inout(i, n)
+            {
+                return false;
+            }
+            extra.push(call);
+            for k in 0..n {
+                let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+                if !self.body_operand(in h, inc(at), inout ops) {
+                    return false;
+                }
+                let read = self.body_kind(n32(u64_at(in h.vty, u64_at(in ops, k))));
+                if read == NONE64 {
+                    return false;
+                }
+                extra.push(read);
+            }
+            // The result's size: a scalar, none stored.
+            extra.push(0);
         } else if i.op == Op::Call {
             if self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
                 // A foreign (`.vsys`) operation (#2751).
@@ -5183,6 +5416,7 @@ impl Gen {
                 && kind != INST_RAISE
                 && kind != INST_EXIT
                 && kind != INST_HANDLE
+                && kind != INST_VECTOR
             {
                 return false;
             }
@@ -5194,6 +5428,7 @@ impl Gen {
                 && kind != INST_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
+                && kind != INST_INLINE_CALL
                 && kind != INST_ATOMIC
                 && kind != INST_FOREIGN
                 && kind != INST_RAISE
@@ -5205,6 +5440,7 @@ impl Gen {
                 && kind != INST_ICONST
                 && kind != INST_AGG_EQ
                 && kind != INST_STR_CMP
+                && kind != INST_VECTOR
             {
                 for k in 0..ops.len() {
                     if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) == LANE_PRODUCT {
@@ -5222,20 +5458,33 @@ impl Gen {
         if i.op == Op::Call && self.body_never(i.ty) {
             kind_word = kind | NEVER_CALL;
         }
+        let location = if i.s1 == 0 {
+            NONE64
+        } else if i.s0 > MAX_SRCLOC {
+            MAX_SRCLOC
+        } else {
+            i.s0
+        };
+        // An indirect call's dispatch reads the operands, then the call
+        // (flagged to read none) is made in the block it jumps to.
+        if indirect {
+            o.push(INST_INDIRECT);
+            o.push(dest);
+            o.push(post);
+            o.push(location);
+            o.push(ops.len());
+            for k in 0..ops.len() {
+                o.push(u64_at(in ops, k));
+            }
+            o.push(self.body_lane(i.ty));
+            kind_word = kind_word | NO_READ;
+        }
         o.push(kind_word);
         o.push(dest);
         o.push(post);
         // `set_location`'s offset (`native::source_loc`), or NONE64 for an
         // instruction with no span.
-        o.push(
-            if i.s1 == 0 {
-                NONE64
-            } else if i.s0 > MAX_SRCLOC {
-                MAX_SRCLOC
-            } else {
-                i.s0
-            }
-        );
+        o.push(location);
         o.push(ops.len());
         for k in 0..ops.len() {
             o.push(u64_at(in ops, k));
@@ -5337,6 +5586,9 @@ impl Gen {
         let slice = node.kind == TyKind::Named && node.n == 1 && node.name == k.slice;
         let chunk = node.kind == TyKind::Named && node.n == 1 && node.name == k.chunk_seq;
         let ops_s = self.ops;
+        if (slice || chunk) && self.ctx.names.has_prefix(label, in VECTOR_PREFIX.as_bytes()) {
+            return self.body_seq_vector(in h, label, n, kept, chunk, receiver, in ops, inout extra);
+        }
         let wide = self.ctx.names.has_prefix(label, in WIDE_PREFIX.as_bytes())
             || self.ctx.names.has_prefix(label, in HOISTED_WIDE_PREFIX.as_bytes());
         if wide && (n == 2 || n == WIDE_WRITE_OPERANDS) && (slice || chunk) {
@@ -5477,7 +5729,9 @@ impl Gen {
         } else {
             ops_s.seq_slice_get
         };
-        let unchecked = if hoisted { SEQ_HOISTED } else { 0 };
+        // The walk reads a vtable receiver's element again as the checked
+        // `Index` of its place, which `bounds_hoist` has no facts for.
+        let unchecked = if hoisted && !self.replay_checked { SEQ_HOISTED } else { 0 };
         let store = label == ops_s.seq_try_set
             || label == ops_s.seq_set
             || label == ops_s.seq_slice_set;
@@ -6143,7 +6397,7 @@ impl Gen {
             extra.push(add(unchecked, if chunk { SEQ_CHUNK_GET } else { SEQ_GET }));
             extra.push(stride);
             extra.push(lane);
-            if hoisted {
+            if unchecked != 0 {
                 return true;
             }
             return self.body_raise(
@@ -7055,6 +7309,7 @@ impl Gen {
                 && !self.body_borrowed_param(in h, name)
                 && !self.body_moved_out(f, name)
                 && !self.body_static_string_local(f, name)
+                && !self.body_handler_aliased(f, name)
             {
                 // A `String` the body owns is a drop slot of its own
                 // (`fip::seq_drop_plan`'s `SeqDrop::Str`): its header's
@@ -7115,7 +7370,7 @@ impl Gen {
             // freeing one frees no elements.
             let seq = default_type(inout self.ctx.types, t);
             let elem = self.ctx.types.arg(seq, 0);
-            if !self.body_register(elem) && type_needs_drop(inout self.ctx, elem) {
+            if self.body_seq_owns_elements(t) {
                 // Its elements are freed by the slot's drop tree
                 // (`body_seq_slot_tree`); one that tree cannot name stays
                 // with the walk.
@@ -7571,6 +7826,32 @@ impl Gen {
             }
         }
         bound
+    }
+
+    // Whether an `Op::Handle` of `f` names local `name` through an alias:
+    // `fip::seq_drop_plan` plans no `String` slot for one (the handler's
+    // graphs name it, and a string they name is not tracked).
+    fn body_handler_aliased(in self, f: FnRow, name: u64) -> bool {
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            for ii in 0..block.ic {
+                let inst = self.program.inst(add(block.i0, ii));
+                if inst.op != Op::Handle {
+                    continue;
+                }
+                let aliases = self.program.op(add(inst.a, HANDLE_ALIAS_COUNT));
+                for k in 0..aliases {
+                    let at = add(
+                        add(inst.a, inc(HANDLE_ALIAS_COUNT)),
+                        wrapping_mul(k, HANDLE_ALIAS_WORDS)
+                    );
+                    if self.program.op(inc(at)) == name {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     // Whether `f` reads local `name` by `sink` anywhere (`Op::Read`'s
@@ -8689,6 +8970,7 @@ impl Gen {
                 }
                 for r in 0..replay.len() {
                     let record_at = block_words.len();
+                    self.replay_checked = r == 1;
                     if !self.body_emit(
                         in h,
                         f,
@@ -8701,9 +8983,15 @@ impl Gen {
                     ) {
                         return false;
                     }
+                    self.replay_checked = false;
                     let word = at(in block_words, record_at);
                     let marked = if r == 1 { word | NO_READ } else { word };
-                    set(inout block_words, record_at, marked | REPLAYED);
+                    let owned = if r == 1 && self.body_replay_owns_box(u64_at(in replay, r)) {
+                        ABORT_DROP
+                    } else {
+                        0
+                    };
+                    set(inout block_words, record_at, marked | REPLAYED | owned);
                     replayed = inc(replayed);
                 }
                 for k in 0..call_words.len() {
@@ -8778,6 +9066,12 @@ impl Gen {
         self.handle_row = at(in slots.rows, off);
         self.handle_base = at(in slots.bases, off);
         let inst = self.program.inst(x);
+        self.site_inst = x;
+        self.site_target = if inst.op == Op::Indirect {
+            site_target(in self.program, self.fi, in self.fn_env, x)
+        } else {
+            0
+        };
         if !self.body_inst(in h, f.name, inst, planned, call, inout builtin_calls, inout block_words) {
             if self.why == WHY_NONE {
                 let detail = if inst.op == Op::Seq {
@@ -8818,6 +9112,17 @@ impl Gen {
             }
         }
         n
+    }
+
+    // Whether the replayed `Get` `x` reads a `Box[dyn]` the walk owns: a
+    // plain element read is lent (`fip::block_drops`), but a hoisted one
+    // (`seq_hoisted_get`) is counted owned at the instruction, so a failure
+    // there drops it (`ABORT_DROP`).
+    fn body_replay_owns_box(inout self, x: u64) -> bool {
+        let get = self.program.inst(x);
+        let row = self.program.pool_row(self.program.op(get.a));
+        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
+        label == self.ops.seq_hoisted_get && self.body_box_dyn(get.ty)
     }
 
     // The instructions to plan again before instruction `x`: for a vtable
@@ -8864,7 +9169,7 @@ impl Gen {
         }
         declined.push(NONE64);
         let base = add(get.a, CALL_ARGS);
-        if label != ops_s.seq_get
+        if (label != ops_s.seq_get && label != ops_s.seq_hoisted_get)
             || self.program.op(inc(get.a)) != 2
             || self.program.op(add(base, CALL_ARG_ROOT_OFFSET)) == 0
             || self.body_use_count(f, value) != 1
@@ -8890,6 +9195,8 @@ impl Gen {
     pub fn body(inout self, fi: u64, from: u64, inout r#out: ChunkSeq[u64]) {
         self.fi = fi;
         let f = self.program.function(fi);
+        self.fn_env = ChunkSeq::new[u64]();
+        self.fn_lane = self.graph_inlines(f);
         let h = self.body_header(f);
         self.exit_owner = f.name;
         self.exit_result = h.result;
@@ -8931,6 +9238,7 @@ impl Gen {
         // variable; every other local gets a zeroed one. Each has its kind.
         let homed = self.body_homed(f);
         graph_words.push(h.lname.len());
+        let mut never_locals: u64 = 0;
         for k in 0..h.lname.len() {
             let t = n32(u64_at(in h.lty, k));
             let name = u64_at(in h.lname, k);
@@ -8951,10 +9259,19 @@ impl Gen {
             let seq = self.body_seq_type(t) || self.body_is_box(t);
             // A `Unit` local (a `_` binding of a `()` result) is a zeroed
             // word like a register scalar.
-            let scalar = self.body_register(t) || self.body_unit(t);
+            let never = self.body_never(t);
+            let scalar = self.body_register(t) || self.body_unit(t) || never;
             if (!scalar && self.body_lane(t) != LANE_PRODUCT && !seq) || entry == 0 {
                 self.why = why_of(WHY_LOCAL_TYPE, widen_u64(t));
                 return;
+            }
+            if never && !is_param {
+                never_locals = inc(never_locals);
+                if never_locals > MAX_NEVER_LOCALS {
+                    self.why = why_of(WHY_LOCAL_TYPE, widen_u64(t));
+                    return;
+                }
+                entry = add(entry, LOCAL_ZERO_SLOT);
             }
             // A sequence keeps a home slot (`register_locals` keeps only
             // numbers), unless it is an `in` parameter
@@ -9227,4 +9544,102 @@ fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
         }
     }
     false
+}
+
+// Whether function `f`'s row is `native::inline_fail_row`'s: an unlabeled
+// `Fail[E]` beside a capability effect that takes an argument. Read from
+// the row alone, so that marking every function interns no type.
+fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool {
+    let mut i = f.ha;
+    let np = program.op(i);
+    i = inc(i);
+    for k in 0..np {
+        let nproj = program.op(add(i, 2));
+        i = add(add(i, 3), nproj);
+        // type, span start, span end
+        i = add(i, 3);
+    }
+    let effects = n32(program.op(inc(i)));
+    let row = ctx.types.row(ctx.types.node(effects).r2);
+    if row.tail != 0 {
+        return false;
+    }
+    let mut fails = false;
+    let mut cap_args = false;
+    for k in 0..widen_u64(row.n) {
+        let eff = ctx.types.effect_at(add(widen_u64(row.a), k));
+        if eff.name == ops.fail_ && eff.label == 0 && eff.n == 1 {
+            fails = true;
+        } else if (eff.name == ops.isa
+            || eff.name == ops.const_time
+            || eff.name == ops.realtime
+            || eff.name == ops.det_float)
+            && eff.n != 0
+        {
+            cap_args = true;
+        }
+    }
+    fails && cap_args
+}
+
+// Whether function `f` is `native::inline_function_param`'s: a generic-free
+// function with an empty effect row that takes a function value and does not
+// return one (#5717).
+fn inline_function_param(in program: Program, inout ctx: Ctx, f: FnRow) -> bool {
+    let mut i = f.ha;
+    let np = program.op(i);
+    i = inc(i);
+    let mut takes_function = false;
+    for k in 0..np {
+        let nproj = program.op(add(i, 2));
+        i = add(add(i, 3), nproj);
+        if ctx.types.node(n32(program.op(i))).kind == TyKind::Fn {
+            takes_function = true;
+        }
+        // type, span start, span end
+        i = add(i, 3);
+    }
+    if !takes_function {
+        return false;
+    }
+    let result = n32(program.op(i));
+    let effects = n32(program.op(inc(i)));
+    let row = ctx.types.row(ctx.types.node(effects).r2);
+    // No generic parameter follows the effects (`FunctionIr::bounds`).
+    row.n == 0
+        && row.tail == 0
+        && program.op(add(i, 2)) == 0
+        && !contains_function(inout ctx.types, in ctx.world, result)
+}
+
+// `Gen::inline_by_name`: each function whose row `native::inline_fail_row`
+// or `inline_function_param` names, by the name it is called by (#5717).
+// Listed over the program as read, with the nested calls
+// (`nested_entries_of`).
+pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
+    let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for fi in 0..program.fn_count() {
+        let f = program.function(fi);
+        if inline_fail_row(in program, in ctx, ops, f) || inline_function_param(in program, inout ctx, f) {
+            grow_set(inout rows, widen_u64(f.name), inc(fi));
+        }
+    }
+    rows
+}
+
+// The function index of the graph a call to `name` inlines (#5717), or
+// NONE64, by an `inline_rows` table.
+pub fn inline_callee_in(in rows: ChunkSeq[u64], name: u32) -> u64 {
+    let found = at(in rows, widen_u64(name));
+    if found == 0 { NONE64 } else { wrapping_sub(found, 1) }
+}
+
+// The graph the instruction `x` inlines, or NONE64: a call (not through a
+// capability) to a function `inline_callee_in` names.
+pub fn inline_site_in(in program: Program, in rows: ChunkSeq[u64], x: u64) -> u64 {
+    let i = program.inst(x);
+    if i.op != Op::Call {
+        return NONE64;
+    }
+    inline_callee_in(in rows, n32(program.op(i.a)))
 }
