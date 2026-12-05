@@ -16,6 +16,10 @@ use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{u32_at};
 use @vesper/check-data::world::{Variant, constructor};
+use self::projections::{
+    Projections, argument_projection, declared_path, field_chain, overlaps, path_count,
+    projections_sound
+};
 use self::linear::{
     FailUnwind, builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked,
     mode_at, names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
@@ -449,9 +453,93 @@ fn disjoint_views(inout ck: Ck, call: Ex, i: u64, j: u64) -> bool {
     true
 }
 
+// The field path of a lent place: its own chain, then the declared path `k`
+// of the parameter's projections `p` (NONE64 when it has none).
+fn place_path(in base: ChunkSeq[u32], in proj: Projections, p: u64, k: u64) -> ChunkSeq[u32] {
+    let mut full: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..base.len() {
+        full.push(u32_at(in base, i));
+    }
+    if p != NONE64 {
+        let declared = declared_path(in proj, p, k);
+        for i in 0..declared.len() {
+            full.push(u32_at(in declared, i));
+        }
+    }
+    full
+}
+
+// Whether the places arguments `i` and `j` of `call` lend may overlap: a
+// place that is not a field chain of a local, bindings that may differ, or a
+// path of one that is a prefix of a path of the other. A parameter with
+// projections lends only its declared paths of the argument's place.
+fn loans_overlap(inout ck: Ck, in proj: Projections, call_id: u32, i: u64, j: u64) -> bool {
+    let call = ck.ex(call_id);
+    let first = arg_at(in ck, wrapping_add(widen_u64(call.a), i));
+    let second = arg_at(in ck, wrapping_add(widen_u64(call.a), j));
+    if widen_u64(first.expr) >= ck.exs.len() || widen_u64(second.expr) >= ck.exs.len() {
+        return true;
+    }
+    let mut base_a: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut base_b: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root_a = field_chain(in ck, first.expr, inout base_a);
+    let root_b = field_chain(in ck, second.expr, inout base_b);
+    if root_a == NONE32 || root_b == NONE32 {
+        return true;
+    }
+    if ck.ex(root_a).x != ck.ex(root_b).x || ex_site(in ck, root_a) != ex_site(in ck, root_b) {
+        return true;
+    }
+    let pa = argument_projection(in ck, in proj, call_id, i);
+    let pb = argument_projection(in ck, in proj, call_id, j);
+    let na = if pa == NONE64 {
+        1
+    } else {
+        path_count(in proj, pa)
+    };
+    let nb = if pb == NONE64 {
+        1
+    } else {
+        path_count(in proj, pb)
+    };
+    for u in 0..na {
+        for v in 0..nb {
+            let full_a = place_path(in base_a, in proj, pa, u);
+            let full_b = place_path(in base_b, in proj, pb, v);
+            if overlaps(in full_a, in full_b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the arguments `i` and `j` of the call may be lent together: interval
+// views `seq_call_slices` proves disjoint, or places whose paths do not
+// overlap.
+fn disjoint_args(
+    inout ck: Ck,
+    in proj: Projections,
+    call: Ex,
+    call_id: u32,
+    i: u64,
+    j: u64
+) -> bool {
+    disjoint_views(inout ck, call, i, j) || !loans_overlap(inout ck, in proj, call_id, i, j)
+}
+
 // Whether an expression inside `start..end` names `root` other than within an
 // argument of `call` that is a view disjoint from argument `i`.
-fn names_outside_views(inout ck: Ck, root: u32, start: u64, end: u64, call: Ex, i: u64) -> bool {
+fn names_outside_views(
+    inout ck: Ck,
+    in proj: Projections,
+    root: u32,
+    start: u64,
+    end: u64,
+    call: Ex,
+    call_id: u32,
+    i: u64
+) -> bool {
     for k in 0..ck.exs.len() {
         let name = ck.ex(wrapping_u32(k));
         if name.kind != E_NAME || name.x != root || name.start < start || name.end > end {
@@ -469,7 +557,7 @@ fn names_outside_views(inout ck: Ck, root: u32, start: u64, end: u64, call: Ex, 
             let inside = ck.ex(arg.expr);
             if name.start >= inside.start
                 && name.end <= inside.end
-                && disjoint_views(inout ck, call, i, j)
+                && disjoint_args(inout ck, in proj, call, call_id, i, j)
             {
                 covered = true;
             }
@@ -489,6 +577,7 @@ fn call_conflicts(
     inout ck: Ck,
     in user: ChunkSeq[u8],
     in spans: ChunkSeq[u64],
+    in proj: Projections,
     e: u32,
     ex: Ex,
     inout borrowed: ChunkSeq[u8],
@@ -567,8 +656,8 @@ fn call_conflicts(
             continue;
         }
         // Another argument, or the receiver, naming the lent binding.
-        if names_outside_views(inout ck, root, lo, a.start, ex, i)
-            || names_outside_views(inout ck, root, a.end, hi, ex, i)
+        if names_outside_views(inout ck, in proj, root, lo, a.start, ex, e, i)
+            || names_outside_views(inout ck, in proj, root, a.end, hi, ex, e, i)
         {
             return true;
         }
@@ -783,7 +872,8 @@ fn element_view_call(inout ck: Ck, call: Ex) -> bool {
 pub fn maybe_ownership_error(
     inout ck: Ck,
     in user: ChunkSeq[u8],
-    inout unwinds: ChunkSeq[FailUnwind]
+    inout unwinds: ChunkSeq[FailUnwind],
+    in proj: Projections
 ) -> Str {
     let count = ck.exs.len();
     let mut borrowed: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -794,7 +884,10 @@ pub fn maybe_ownership_error(
     }
     // Projections of parameters (E0300, E0304).
     for i in 0..ck.params.len() {
-        if marked(in user, wrapping_u32(i)) && ck.param(i).projections != 0 {
+        if marked(in user, wrapping_u32(i))
+            && ck.param(i).projections != 0
+            && !projections_sound(inout ck, in proj, wrapping_u32(i))
+        {
             return OWNERSHIP_PARAMETER;
         }
     }
@@ -843,6 +936,7 @@ pub fn maybe_ownership_error(
                 inout ck,
                 in user,
                 in spans,
+                in proj,
                 wrapping_u32(i),
                 ex,
                 inout borrowed,

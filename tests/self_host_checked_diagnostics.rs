@@ -1797,6 +1797,111 @@ const OWNERSHIP_RULE_SOURCES: &[(&str, bool)] = &[
         "fn main() -> i64 { region r(40) { let x = r.box(5); r.set(inout x, 6); 0 } }",
         false,
     ),
+    // A projected parameter lends only its declared paths: `config` is free.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn append(inout broker.{index, metrics}: Broker, in config: u64) {
+             broker.index = wrapping_add(broker.index, config);
+             broker.metrics = wrapping_add(broker.metrics, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             append(inout broker, in broker.config);
+             broker.index
+         }",
+        true,
+    ),
+    // E0300: a projection that is not a field of the parameter.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn append(inout broker.{index, nope}: Broker) {
+             broker.index = wrapping_add(broker.index, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             append(inout broker);
+             broker.index
+         }",
+        false,
+    ),
+    // E0301: overlapping projections.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn append(inout broker.{index, index}: Broker) {
+             broker.index = wrapping_add(broker.index, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             append(inout broker);
+             broker.index
+         }",
+        false,
+    ),
+    // E0304: a use of the parameter outside its declared paths.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn append(inout broker.{index}: Broker) {
+             broker.index = wrapping_add(broker.index, broker.config);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             append(inout broker);
+             broker.index
+         }",
+        false,
+    ),
+    // Two arguments lend one place through the same projected path.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn bump(inout a.{index}: Broker, inout b.{index}: Broker) {
+             a.index = wrapping_add(a.index, 1);
+             b.index = wrapping_add(b.index, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             bump(inout broker, inout broker);
+             broker.index
+         }",
+        false,
+    ),
+    // Two arguments lend one place through disjoint projected paths.
+    (
+        "copy struct Broker {
+             index: u64,
+             metrics: u64,
+             config: u64
+         }
+         fn bump(inout a.{index}: Broker, inout b.{metrics}: Broker) {
+             a.index = wrapping_add(a.index, 1);
+             b.metrics = wrapping_add(b.metrics, 1);
+         }
+         fn main() -> u64 {
+             let mut broker = Broker { index: 1, metrics: 0, config: 41 };
+             bump(inout broker, inout broker);
+             broker.index
+         }",
+        true,
+    ),
 ];
 
 #[test]
@@ -1817,4 +1922,29 @@ fn ownership_rules_certify_or_decline() {
     tally.report("ownership rule sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Corpus programs with `inout` projections that Rust accepts certify.
+const PROJECTION_PROGRAMS: &[&str] = &[
+    "examples/projections.ves",
+    "tests/fixtures/highlight/abort_across_inout.ves",
+    "tests/fixtures/highlight/wal_txn.ves",
+    "tests/fixtures/verified_codegen/projections.ves",
+];
+
+#[test]
+fn projection_programs_certify() {
+    let files = single_files();
+    for wanted in PROJECTION_PROGRAMS {
+        let (_, source) = files
+            .iter()
+            .find(|(name, _)| name.ends_with(wanted))
+            .unwrap_or_else(|| panic!("{wanted} is not in the corpus"));
+        assert_eq!(rust(source).expect(wanted), vec![], "{wanted}");
+        assert_eq!(
+            vesper(source),
+            Answer::Declined(CERTIFIED.into()),
+            "{wanted}"
+        );
+    }
 }
