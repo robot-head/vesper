@@ -86,6 +86,10 @@ enum Answer {
     Declined(String),
 }
 
+/// A newline inside a message travels as this character, since a row ends at
+/// the first newline.
+const WIRE_NEWLINE: char = '\u{1}';
+
 fn number(s: &str) -> usize {
     s.parse().unwrap_or_else(|_| panic!("not a number: {s:?}"))
 }
@@ -116,7 +120,7 @@ fn vesper(source: &str) -> Answer {
             let code = parts.next().unwrap_or_default().to_string();
             let start = number(parts.next().unwrap_or_default());
             let end = number(parts.next().unwrap_or_default());
-            let message = parts.next().unwrap_or_default().to_string();
+            let message = parts.next().unwrap_or_default().replace(WIRE_NEWLINE, "\n");
             rows.push(Diag {
                 code,
                 message,
@@ -840,7 +844,7 @@ fn frozen_binding_guard_respects_resolved_mutable_places() {
         assert_eq!(vesper_fields(good), Err("post-checks".into()), "{good}");
         let bad = good.replace(mutable, frozen);
         assert!(rust(&bad).unwrap().iter().any(|d| d.code == "E0313"));
-        assert_eq!(vesper_fields(&bad), Err("frozen-binding".into()), "{bad}");
+        assert_rejected_exactly_or_declined(&bad, "frozen-binding");
     }
 }
 
@@ -868,7 +872,7 @@ fn frozen_binding_guard_respects_resolved_numeric_intrinsics() {
         }";
     for source in [shadowed, local] {
         assert!(rust(source).unwrap().iter().any(|d| d.code == "E0313"));
-        assert_eq!(vesper_fields(source), Err("frozen-binding".into()));
+        assert_rejected_exactly_or_declined(source, "frozen-binding");
     }
 }
 
@@ -1686,6 +1690,49 @@ fn resolved_conformances_match_rust_or_decline() {
 }
 
 const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 17;
+
+/// Named models and `use model` scopes of a trait of bare signatures (D2 of
+/// #5843): Pact resolves each trait call under the models in scope at the call
+/// (the generated `model$Name$method` answers it), and reports the brand and
+/// ambiguity errors itself. Calls the first pass cannot resolve stay with Rust.
+const MODEL_SOURCES: &[&str] = &[
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; let canonical = p.score(); let chosen = { use model ByY; p.score() }; canonical + chosen }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByX: Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; let a = { use model ByX; let inner = { use model ByY; p.score() }; inner + p.score() }; a + p.score() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; ByY::score(p) }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; use model ByY; p.score() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } model ByY: Score for Point { fn score(in self) -> i64 { true } } fn main() -> i64 { 0 }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; use model Missing; p.score() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } trait Rank { fn rank(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Rank for Point { fn rank(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; ByY::score(p) }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } model ByX: Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; p.score() }",
+    "struct Point { x: i64, y: i64 } struct Other { z: i64 } trait Score { fn score(in self) -> i64; } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let o = Other { z: 1 }; ByY::score(o) }",
+    "trait Show { fn show(in self) -> i64; } model Loud: Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; use model Loud; x.show() }",
+    "trait Show { fn show(in self) -> i64; } model Loud: Show for i64 { fn show(in self) -> i64 { self } } fn main() -> i64 { let x: i64 = 5; x.show() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } model ByY: Score for Point { fn score(in self) -> i64 { self.x } } fn main() -> i64 { 0 }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> bool { true } } fn main() -> i64 { 0 }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn total[T: Score](v: T) -> i64 { v.score() } fn main() -> i64 { let p = Point { x: 1, y: 2 }; use model ByY; total(p) }",
+    "copy struct Secret[T] { v: T } trait Show { fn show(in self) -> i64; } model Hidden: Show for Secret[i64] { fn show(in self) -> i64 { 0 } } fn main() -> i64 { let s = Secret { v: 9 }; use model Hidden; s.show() }",
+    "struct Point { x: i64, y: i64 } trait Score { fn score(in self) -> i64; } impl Score for Point { fn score(in self) -> i64 { self.x } } model ByY: Score for Point { fn score(in self) -> i64 { self.y } } fn main() -> i64 { let p = Point { x: 1, y: 2 }; let a = { use model ByY; 1 }; p.score() }",
+];
+
+/// The model sources the chain computes: no error of Rust's it skips, and every
+/// trait call resolved under the models in scope.
+const MIN_MODEL_COMPUTED: usize = 12;
+
+#[test]
+fn models_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in MODEL_SOURCES.iter().enumerate() {
+        tally.compare(&format!("model {i}"), source);
+    }
+    tally.report("model sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(computed >= MIN_MODEL_COMPUTED, "{computed} computed");
+}
 
 #[test]
 fn plain_conformances_match_rust_or_decline() {
@@ -3030,6 +3077,123 @@ fn affine_findings_match_rust_or_decline() {
         }
     }
     tally.report("affine finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Rust-rejected programs that mutate a `let` binding without `mut` (E0313):
+/// the flag says whether Vesper must answer with Rust's rows.
+const FROZEN_FINDING_SOURCES: &[(&str, bool)] = &[
+    // An assignment.
+    (
+        "fn main() -> i64 {
+             let total = 0;
+             total = wrapping_add(total, 1);
+             total
+         }",
+        true,
+    ),
+    // An assignment in a loop.
+    (
+        "fn main() -> i64 {
+             let total = 0;
+             for i in 0..3 {
+                 total = wrapping_add(total, i);
+             }
+             total
+         }",
+        true,
+    ),
+    // An explicit `inout` argument.
+    (
+        "fn bump(inout x: i64) {
+             x = wrapping_add(x, 1);
+         }
+         fn main() -> i64 {
+             let x = 1;
+             bump(inout x);
+             x
+         }",
+        true,
+    ),
+    // Two mutations, in source order.
+    (
+        "fn bump(inout x: i64) {
+             x = wrapping_add(x, 1);
+         }
+         fn main() -> i64 {
+             let a = 1;
+             let b = 2;
+             bump(inout b);
+             a = 3;
+             wrapping_add(a, b)
+         }",
+        true,
+    ),
+    // A shadowed mutable binding next to a frozen one of the same name.
+    (
+        "fn main() -> i64 {
+             let x = 1;
+             {
+                 let mut x = 2;
+                 x = 3;
+             };
+             x = 4;
+             x
+         }",
+        true,
+    ),
+    // A field of a frozen record.
+    (
+        "copy struct P { a: i64 }
+         fn main() -> i64 {
+             let p = P { a: 1 };
+             p.a = 2;
+             p.a
+         }",
+        true,
+    ),
+    // A method that lends its receiver `inout` (not modelled: declines).
+    (
+        "fn main() -> u64 {
+             let v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+             v.push(1);
+             v.len()
+         }",
+        false,
+    ),
+    // A mutation next to a use of an unrelated mutable binding.
+    (
+        "fn main() -> i64 {
+             let mut n = 0;
+             n = 1;
+             let k = 2;
+             k = n;
+             k
+         }",
+        true,
+    ),
+];
+
+#[test]
+fn frozen_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (source, answered)) in FROZEN_FINDING_SOURCES.iter().enumerate() {
+        let name = format!("frozen finding {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        }
+    }
+    tally.report("frozen finding sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
