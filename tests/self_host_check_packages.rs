@@ -167,10 +167,8 @@ fn package_diagnostics_match_rust_or_decline() {
                         rust.len()
                     );
                 }
-                if reason == CERTIFIED {
-                    if rust.is_empty() {
-                        certified += 1;
-                    }
+                if reason == CERTIFIED && rust.is_empty() {
+                    certified += 1;
                 }
                 *declined.entry(reason).or_default() += 1;
             }
