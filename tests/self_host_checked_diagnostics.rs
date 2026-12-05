@@ -2931,3 +2931,59 @@ fn affine_findings_match_rust_or_decline() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
+
+const LOAN_PRELUDE: &str = "struct Pair { a: u64 }
+fn pair(inout a: u64, inout b: u64) {}
+fn pair_struct(inout a: Pair, inout b: Pair) {}
+fn bump(inout a: u64) -> u64 { a }
+";
+
+const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
+    ("fn run(sink a: u64) { pair(inout a, inout a); }", true),
+    ("fn run(inout a: u64) { pair(inout a, inout a); }", true),
+    (
+        "fn run(sink a: Pair) { pair_struct(inout a, inout a); }",
+        true,
+    ),
+    (
+        "fn run(sink a: u64, sink b: u64) { pair(inout a, inout b); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { pair(inout a, bump(inout a)); }",
+        false,
+    ),
+];
+
+#[test]
+fn loan_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in LOAN_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{LOAN_PRELUDE}{body}");
+        let name = format!("loan finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *answered {
+            assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else if rows.is_empty() {
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    tally.report("loan finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
