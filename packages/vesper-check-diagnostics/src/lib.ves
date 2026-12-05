@@ -63,6 +63,7 @@ use @vesper/check-world::{
 use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
+use self::builtin_prelude::{Builtins, DeriveErrors, Injection, builtins_of, lowered_injection};
 use self::declarations::{maybe_declaration_error};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
 use self::effects::{isa_profile_nodes, maybe_invalid_rows};
@@ -70,7 +71,7 @@ use self::linear::{
     FailUnwind, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error};
-use self::pact_ast::{pact_pass1_ast, pact_pass1_text};
+use self::pact_ast::{NO_BUILTINS, pact_pass1_ast, pact_pass1_text};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
 
@@ -188,6 +189,10 @@ const REASON_DECLARATION: Str = "declarations";
 // trace_effects) run inside the checker, and core typing does not write
 // them.
 const REASON_TRACE: Str = "trace";
+// A diagnostic whose span is in the builtin traits' source, which Rust relocates.
+const REASON_BUILTIN_SPAN: Str = "builtin-span";
+// The code of a derive request that fails (`builtin_traits::derivable`).
+const DERIVE_ERROR_CODE: Str = "E0616";
 const TRACE_EFFECT: Str = "Trace";
 
 // The text answer's first line, and its related and help lines.
@@ -1148,16 +1153,83 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 // `check::check(source).diagnostics` into `d`, or the reason the chain
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
+    match builtins_of(in source) {
+        Builtins::NotInjected => (),
+        Builtins::Rejected(errors) => {
+            report_derive_errors(in errors, inout d);
+            return ChunkSeq::new[u8]();
+        },
+        Builtins::Injected(injection) => return checked_injected(in injection, inout d),
+    }
     match lowered_standalone(in source) {
         ShellLowering::Lowered(a) => checked_of(in source, in a, true, inout d),
         ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
     }
 }
 
+// The derive requests Rust rejects before anything else, as its E0616 rows.
+fn report_derive_errors(in errors: DeriveErrors, inout d: Diags) {
+    let text = errors.text.as_slice();
+    let mut from: u64 = 0;
+    for i in 0..errors.starts.len() {
+        let cut = u64_at(in errors.cuts, i);
+        let row = new_diag(
+            inout d,
+            in DERIVE_ERROR_CODE.as_bytes(),
+            in text[from..cut],
+            u64_at(in errors.starts, i),
+            u64_at(in errors.ends, i)
+        );
+        d.rows.push(row);
+        from = cut;
+    }
+}
+
+// Whether a row or a related label of `d` lies past the module's own source,
+// in the builtin items.
+fn builtin_rows(in d: Diags, user_len: u64) -> bool {
+    for i in 0..d.rows.len() {
+        if diag_at(in d.rows, i).start >= user_len {
+            return true;
+        }
+    }
+    for i in 0..d.rels.len() {
+        if rel_at(in d, i).start >= user_len {
+            return true;
+        }
+    }
+    false
+}
+
+// `checked` of a module the builtin `Eq`/`Ord`/`Hash` prelude was appended to
+// (D of #5785): the module is checked as `check_lowered_package` types it, the
+// builtin items after the module's own.
+fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
+    let text = injection.text.as_str();
+    match lowered_standalone(in text) {
+        ShellLowering::Lowered(lowered) => {
+            let (a, builtin_from) = lowered_injection(sink lowered, in injection.spans);
+            let reason = checked_core(
+                in text,
+                in a,
+                true,
+                builtin_from,
+                injection.user_len,
+                inout d
+            );
+            if reason.len() == 0 && builtin_rows(in d, injection.user_len) {
+                return reason_text(in REASON_BUILTIN_SPAN);
+            }
+            reason
+        },
+        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+    }
+}
+
 // Pact reports declaration failures before resolving calls and checking any
 // function bodies. A clean declaration pass cannot certify the rest of Check.
-fn rejected_pact_declarations(in source: Str, in a: Ast, inout d: Diags) -> bool {
-    if !has_local_pact_declarations(in source, in a) {
+fn rejected_pact_declarations(in source: Str, in a: Ast, builtins: bool, inout d: Diags) -> bool {
+    if !has_local_pact_declarations(in source, in a, builtins) {
         return false;
     }
     let words = match pact_declaration_input_words_of(in a, in STANDALONE_PACT_IDENTITY) {
@@ -1235,7 +1307,14 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
     if standalone {
         match elaborate_module(in a) {
             TensorStage::TensorLowered(lowered) => {
-                let reason = checked_core(in source, in lowered.ast, true, inout d);
+                let reason = checked_core(
+                    in source,
+                    in lowered.ast,
+                    true,
+                    NO_BUILTINS,
+                    source.len(),
+                    inout d
+                );
                 remap_rows(inout d, in lowered);
                 return reason;
             },
@@ -1243,7 +1322,7 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
             TensorStage::TensorRefused => {},
         }
     }
-    checked_core(in source, in a, standalone, inout d)
+    checked_core(in source, in a, standalone, NO_BUILTINS, source.len(), inout d)
 }
 
 // `Elaborated::remap` of each diagnostic and each related label.
@@ -1266,30 +1345,38 @@ fn remap_rows(inout d: Diags, in lowered: Elaborated) {
 
 // `checked` over the module `a` the caller lowered, `source` being the
 // text its spans index (a package graph's joined sources).
-fn checked_core(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+fn checked_core(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
     // Pact reports declaration failures first, whether or not the rest of the
     // module is one core typing can take (unused trait declarations are).
-    if standalone && rejected_pact_declarations(in source, in a, inout d) {
+    let builtins = builtin_from != NO_BUILTINS;
+    if standalone && rejected_pact_declarations(in source, in a, builtins, inout d) {
         return ChunkSeq::new[u8]();
     }
     // Plain conformances are `impl` blocks of their types for core typing.
-    if standalone {
+    if standalone && !builtins {
         match plain_conformance_module(in source, in a) {
             Option::Some(plain) =>
-                return checked_typed(in source, in plain, true, in a, false, inout d),
+                return checked_typed(in source, in plain, true, in a, false, scan_len, inout d),
             Option::None => (),
         }
     }
     // The first pass over the trait frontend's module, its trait calls
     // resolved by Pact (the resolver hook, #5785). Bounds stay with Rust.
     if standalone && a.m_bounds.len() == 0 {
-        match pact_pass1_ast(in source, in a) {
+        match pact_pass1_ast(in source, in a, builtin_from) {
             Option::Some(first) =>
-                return checked_typed(in source, in first, true, in a, true, inout d),
+                return checked_typed(in source, in first, true, in a, true, scan_len, inout d),
             Option::None => (),
         }
     }
-    checked_typed(in source, in a, false, in a, false, inout d)
+    checked_typed(in source, in a, false, in a, false, scan_len, inout d)
 }
 
 // The most core typing runs the resolver loop makes: a chained trait call's
@@ -1391,6 +1478,7 @@ fn checked_typed(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
     let words = if plain {
@@ -1448,7 +1536,7 @@ fn checked_typed(
     if maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck)) {
         return reason_text(in REASON_UNKNOWN_TYPE);
     }
-    if unscoped_generic(inout ck, in source, in a) {
+    if unscoped_generic(inout ck, in source, scan_len, in a) {
         return reason_text(in REASON_UNKNOWN_TYPE);
     }
     if d.unhandled || maybe_invalid_rows(inout ck, input_types) {
@@ -1602,11 +1690,9 @@ fn put_len_bytes(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64) 
 // `check::check(source).diagnostics` in `push_diag_fields`' layout, for
 // the Rust-free front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
-    match lowered_standalone(in source) {
-        ShellLowering::Lowered(a) => checked_fields_in(in source, in a, true),
-        ShellLowering::Refused(refusal) =>
-            CheckedFields::Declined(reason_text(in refusal.reason())),
-    }
+    let mut d = diags_new();
+    let reason = checked(in source, inout d);
+    fields_of(sink reason, in d)
 }
 
 // `checked_fields` over the module `a` the caller lowered (a package
@@ -1618,6 +1704,12 @@ pub fn checked_fields_of(in source: Str, in a: Ast) -> CheckedFields {
 fn checked_fields_in(in source: Str, in a: Ast, standalone: bool) -> CheckedFields {
     let mut d = diags_new();
     let reason = checked_of(in source, in a, standalone, inout d);
+    fields_of(sink reason, in d)
+}
+
+// `checked`'s answer as `checked_fields`': the diagnostics in `push_diag_fields`'
+// layout, or the reason.
+fn fields_of(sink reason: ChunkSeq[u8], in d: Diags) -> CheckedFields {
     if reason.len() != 0 {
         return CheckedFields::Declined(reason);
     }
