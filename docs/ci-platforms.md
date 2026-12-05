@@ -223,8 +223,23 @@ on the executors. `Test all targets` downloads remote outputs as local actions n
 them and excludes the Bazel test targets tagged `lean_replay` from its
 build and test selection. `Native and acceptance
 scripts` runs the acceptance scripts, the Lean model audit and, when
-selected, the tagged replay tests on its own runner. Both status checks
+selected, the tagged replay tests on its own runner.
+It builds `//:vesper_shipped` with
+`--//tools/bazel:stage2_default_objects=false`: the ports of
+`STAGE2_OBJECTS` come from `//:bin/vesper`, byte-identical to the Stage 2
+port builder's objects, which `Stage 2 builder differentials` checks. Built by
+the Stage 2 chain, the 77 or more objects (each 2 to 4 minutes, behind a
+bootstrap that queued for up to 15 minutes) took this check past the hour on
+`#5718` (#5809). Both status checks
 remain required for merge and release.
+
+A newer push cancels the older BuildBuddy run of the same action on every
+branch, main included (`allow_concurrent_runs_on_branches: []` in each
+action). Main takes about 8 merges an hour and each merge starts seven
+workflows of up to an hour, so uncancelled main runs queued every other check
+behind them on the shared executors (#5809). A main commit that a later merge
+superseded keeps no BuildBuddy result; the newest main commit carries the
+signal.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
