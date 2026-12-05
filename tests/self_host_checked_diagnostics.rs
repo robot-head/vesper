@@ -39,6 +39,9 @@ fn fields_entry() -> &'static Entry {
 
 /// The answer's first line when the chain computed the diagnostics.
 const ANSWER_OK: &str = "ok";
+/// Set to print each declined source's reason beside Rust's rows.
+const HARNESS_VERBOSE: &str = "CHECK_HARNESS_VERBOSE";
+
 /// The prefix of the answer's first line when it declined.
 const ANSWER_DECLINED: &str = "declined ";
 /// The prefixes of a diagnostic's related-label and help lines.
@@ -288,6 +291,9 @@ impl Tally {
         }
         match v {
             Ok((Answer::Declined(reason), Err(fields_reason))) if reason == fields_reason => {
+                if std::env::var(HARNESS_VERBOSE).is_ok() {
+                    eprintln!("{name}: declined {reason}; rust reports {rows:?}");
+                }
                 *self.declined.entry(reason).or_default() += 1
             }
             Ok((Answer::Rows(v), Ok(fields))) if v == rows && fields == hybrid_fields(&r) => {
@@ -367,8 +373,12 @@ fn missing_traits_on_function_bounds_match_rust() {
         let source = format!("fn f[T: {name}](x: T) -> u64 {{ 0 }}");
         assert_eq!(vesper_fields(&source), Err("frontend".to_owned()), "{name}");
     }
+    // A clean bounded module needs pass 2 (monomorphization) to certify.
+    assert_eq!(
+        vesper_fields("trait Present {} fn f[T: Present](x: T) -> u64 { 0 }"),
+        Err("pact-monomorphization".to_owned())
+    );
     for source in [
-        "trait Present {} fn f[T: Present](x: T) -> u64 { 0 }",
         "fn f[T](x: T) -> u64 where X: Missing { 0 } fn g[T: Eq](x: T) -> u64 { 0 }",
         "use model Ghost; fn f[T: Missing](x: T) -> u64 { 0 }",
     ] {
@@ -396,13 +406,20 @@ fn explicit_local_trait_declarations_match_rust_rejections() {
          impl Show for i64 { fn show(in self) -> i64 { self } }
          fn show_value[T: Show](in x: T) -> i64 { x.show() }";
     assert!(rust(valid).unwrap().is_empty());
-    assert_eq!(vesper_fields(valid), Err("frontend".to_owned()));
-    for needs_preparation in [
-        "trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }",
-        "trait Show { fn show(in self) -> i64; } type Alias = i64; fn f[T: Show](x: T) -> Alias { 0 }",
-    ] {
-        assert_eq!(vesper_fields(needs_preparation), Err("frontend".to_owned()));
-    }
+    assert_eq!(
+        vesper_fields(valid),
+        Err("pact-monomorphization".to_owned())
+    );
+    assert_eq!(
+        vesper_fields("trait Show { fn show(in self) -> i64; } fn f[T: Eq](in x: T) -> i64 { 0 }"),
+        Err("frontend".to_owned())
+    );
+    assert_eq!(
+        vesper_fields(
+            "trait Show { fn show(in self) -> i64; } type Alias = i64; fn f[T: Show](x: T) -> Alias { 0 }"
+        ),
+        Err("type-validity".to_owned())
+    );
 }
 
 #[test]
@@ -1616,7 +1633,7 @@ fn bounded_functions_match_rust_or_decline() {
     );
 }
 
-const MIN_BOUNDED_MATCHED: usize = 1;
+const MIN_BOUNDED_MATCHED: usize = 5;
 
 #[test]
 fn resolved_conformances_match_rust_or_decline() {
@@ -1637,7 +1654,7 @@ fn resolved_conformances_match_rust_or_decline() {
     );
 }
 
-const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 14;
+const MIN_RESOLVED_CONFORMANCE_COMPUTED: usize = 17;
 
 #[test]
 fn plain_conformances_match_rust_or_decline() {
@@ -1745,6 +1762,21 @@ const ROW_GENERIC_SOURCES: &[(&str, bool, bool)] = &[
     (
         "linear effect Read { fn adjust(value: i64) -> i64; } linear effect Offset { fn offset() -> i64; } fn supplied() -> i64 eff [Offset] { Offset::offset() } gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [Read | r] { yield Read::adjust(source()); } fn main() -> i64 { let mut cursor = readings[eff [Offset]](supplied); let first = handle Read in { handle Offset in { cursor.next() } with { return value => value, offset(k) => k(10), } } with { return value => value, adjust(value, k) => k(value), }; first.unwrap_or(0) }",
         true,
+        true,
+    ),
+    (
+        "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn good() -> i64 eff [Read[i64]] { read_value[i64]() } fn inferred() -> i64 eff [Read[i64]] { let x: i64 = read_value(); x }",
+        true,
+        true,
+    ),
+    (
+        "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn bad() -> i64 { read_value[i64]() }",
+        false,
+        false,
+    ),
+    (
+        "linear effect Read[T: mod copy] { fn read() -> T; } fn read_value[T: mod copy]() -> T eff [Read[T]] { Read::read() } fn bad() -> i64 eff [Read[u64]] { read_value[i64]() }",
+        false,
         false,
     ),
 ];
@@ -2348,6 +2380,142 @@ const OWNERSHIP_RULE_SOURCES: &[(&str, bool)] = &[
          }",
         false,
     ),
+    // Vector intrinsics borrow their text operand: it can be read again.
+    (
+        "         fn count(s: String, offset: u64) -> u64 eff [Isa[Baseline128]] {
+             let bytes = Vec::load_masked[u8, 16](s, offset);
+             let live = Mask::in_bounds[u8, 16](s, offset);
+             wrapping_add(Mask::count(live), Mask::count(Vec::lt(bytes, Vec::splat[u8, 16](32))))
+         }
+         fn main() -> u64 {
+             0
+         }",
+        true,
+    ),
+    // A text operand moved before the intrinsic that borrows it.
+    (
+        "         fn count(sink s: String, offset: u64) -> u64 eff [Isa[Baseline128]] {
+             let kept = s;
+             let live = Mask::in_bounds[u8, 16](s, offset);
+             Mask::count(live)
+         }
+         fn main() -> u64 {
+             0
+         }",
+        false,
+    ),
+    // A vector store lends a `mut` sequence.
+    (
+        "         fn fill(offset: u64) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {
+             let mut buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+             Vec::store(inout buffer, offset, Vec::splat[u8, 16](1));
+             0
+         }
+         fn main() -> u64 {
+             0
+         }",
+        true,
+    ),
+    // A vector store into a sequence bound without `mut`.
+    (
+        "         fn fill(offset: u64) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {
+             let buffer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+             Vec::store(inout buffer, offset, Vec::splat[u8, 16](1));
+             0
+         }
+         fn main() -> u64 {
+             0
+         }",
+        false,
+    ),
+    // A linear continuation resumed twice.
+    (
+        "linear effect Ask {
+             fn ask() -> i64;
+         }
+         fn main() -> i64 {
+             handle Ask in {
+                 Ask::ask()
+             } with {
+                 return v => v,
+                 ask(k) => wrapping_add(k(1), k(2)),
+             }
+         }",
+        false,
+    ),
+    // A linear continuation never resumed.
+    (
+        "linear effect Ask {
+             fn ask() -> i64;
+         }
+         fn main() -> i64 {
+             handle Ask in {
+                 Ask::ask()
+             } with {
+                 return v => v,
+                 ask(k) => 5,
+             }
+         }",
+        false,
+    ),
+    // The outer continuation resumed twice around an inner handler.
+    (
+        "linear effect Ask {
+             fn ask() -> i64;
+         }
+         linear effect Tell {
+             fn tell(sink v: i64) -> i64;
+         }
+         fn main() -> i64 {
+             handle Ask in {
+                 handle Tell in {
+                     Tell::tell(Ask::ask())
+                 } with {
+                     return v => v,
+                     tell(v, k) => k(v),
+                 }
+             } with {
+                 return v => v,
+                 ask(k) => wrapping_add(k(1), k(2)),
+             }
+         }",
+        false,
+    ),
+    // A binding shadowed inside the argument that moves it (E0302, E0301).
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn lend(in t: Ticket, sink u: Ticket) -> u64 {
+             let Ticket { id } = u;
+             id
+         }
+         fn main() -> u64 {
+             let t = Ticket { id: 1 };
+             let n = lend(t, {
+                 let t = Ticket { id: 2 };
+                 t
+             });
+             let Ticket { id } = t;
+             wrapping_add(n, id)
+         }",
+        false,
+    ),
+    // The same binding lent and moved by one call.
+    (
+        "linear struct Ticket {
+             id: u64
+         }
+         fn lend(in t: Ticket, sink u: Ticket) -> u64 {
+             let Ticket { id } = u;
+             id
+         }
+         fn main() -> u64 {
+             let t = Ticket { id: 1 };
+             lend(t, t)
+         }",
+        false,
+    ),
 ];
 
 #[test]
@@ -2373,6 +2541,9 @@ fn ownership_rules_certify_or_decline() {
 /// Corpus programs with `inout` projections, linear region handles or linear
 /// sequence elements that Rust accepts certify.
 const OWNERSHIP_PROGRAMS: &[&str] = &[
+    "tests/fixtures/lean_extract/generator_captured_callback.ves",
+    "tests/fixtures/lean_extract/generator_residual_callback.ves",
+    "tests/fixtures/vector/json_escape.ves",
     "tests/fixtures/regions/commit_reclaim.ves",
     "tests/fixtures/regions/fault_stale.ves",
     "tests/fixtures/regions/linear_take.ves",
@@ -2398,4 +2569,60 @@ fn ownership_programs_certify() {
             "{wanted}"
         );
     }
+}
+
+/// `Trace` programs: the source and whether the Vesper chain certifies it. The
+/// chain answers a module that names `Trace` only when none of the trace rules
+/// (E0750-E0754) can fire; the rest stay declined, so a failing program never
+/// certifies.
+const TRACE_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn finish(sink s: ActiveSpan) -> u64 eff [Trace] { Trace::emit_ok(sink s, 1); 1 } fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); finish(sink s) }",
+        true,
+    ),
+    (
+        "fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); let w = Option::Some(s); 0 }",
+        false,
+    ),
+    (
+        "fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+        false,
+    ),
+];
+
+#[test]
+fn trace_programs_certify_only_when_no_rule_can_fire() {
+    let mut tally = Tally::default();
+    for (i, (source, certified)) in TRACE_SOURCES.iter().enumerate() {
+        let name = format!("trace {i}");
+        tally.compare(&name, source);
+        let answer = vesper(source);
+        assert_eq!(
+            answer == Answer::Declined(CERTIFIED.into()),
+            *certified,
+            "{name}: {source}: {answer:?}"
+        );
+    }
+    for dir in ["accept", "reject"] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/trace_effects")
+            .join(dir);
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let source = std::fs::read_to_string(&path).unwrap();
+            let answer = vesper(&source);
+            let certified = answer == Answer::Declined(CERTIFIED.into());
+            // Only the rejecting fixtures are failing programs.
+            assert!(
+                dir == "accept" || !certified,
+                "{}: certified a failing program",
+                path.display()
+            );
+            if path.file_name().is_some_and(|n| n == "nested_calls.ves") {
+                assert!(certified, "{}: {answer:?}", path.display());
+            }
+        }
+    }
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
