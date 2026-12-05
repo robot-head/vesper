@@ -41,11 +41,12 @@ use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, none};
 use @vesper/check-collect::{collected_of, name_text, plain_conformance_module, word32};
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
+use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
     ANSWER_DIAGNOSTIC, ANSWER_FUNCTION, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD,
-    QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, answered_function, check_exprs, ck_new,
-    fn_index, frozen_fact, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE
+    QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, answered_diagnostic, answered_function,
+    check_exprs, ck_new, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -73,6 +74,7 @@ use self::ownership::{maybe_ownership_error};
 use self::pact_ast::{pact_mono_text, pact_pass1_ast, pact_pass1_text};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
+use self::trace::{TRACE_BEACON_ONLY, trace_rules_may_fire};
 use self::trait_scope::{trait_scope};
 
 const NONE32: u32 = 4294967295;
@@ -178,6 +180,7 @@ const REASON_ATOMICS: Str = "atomics";
 const REASON_STR_SLICE: Str = "str-slice";
 const REASON_CONSTANTS: Str = "constants";
 const REASON_MESSAGE: Str = "message";
+const NONE64: u64 = 18446744073709551615;
 const REASON_EFFECTS: Str = "effects";
 // A module with bounds is monomorphized and checked again after the first
 // pass (`check_lowered_package`'s pass 2), which only Rust runs yet.
@@ -188,9 +191,9 @@ const REASON_USE: Str = "use-outside-package";
 // A clean world with a declaration rule core typing does not write
 // (declarations.ves).
 const REASON_DECLARATION: Str = "declarations";
-// A clean world naming `Trace`: the trace rules (E0750-E0754, src/
-// trace_effects) run inside the checker, and core typing does not write
-// them.
+// A clean world naming `Trace` whose rules (E0750-E0754, src/
+// trace_effects) may fire: core typing does not write them (trace.ves
+// decides).
 const REASON_TRACE: Str = "trace";
 const TRACE_EFFECT: Str = "Trace";
 
@@ -984,6 +987,10 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     if frozen_fact(in ck, ex.x) == FROZEN_OWNED_CALLEE {
         return false;
     }
+    if answered_diagnostic(in ck, ex.start, ex.end) {
+        // Core typing never checked the operands of a reported trait call.
+        return false;
+    }
     let callee = ck.ex(ex.x);
     let method = callee.kind == E_FIELD;
     let mut f = if callee.kind == E_NAME {
@@ -1483,9 +1490,20 @@ fn checked_typed(
         return reason_text(in REASON_EFFECTS);
     }
     let user = source_params(in ck, in a);
+    let generated_from = if resolving {
+        widen_u64(source.len())
+    } else {
+        NONE64
+    };
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
-    let ownership = maybe_ownership_error(inout ck, in user, inout unwinds, in proj);
+    let ownership = maybe_ownership_error(
+        inout ck,
+        in user,
+        inout unwinds,
+        in proj,
+        generated_from
+    );
     if ownership.len() != 0 {
         return reason_text(in ownership);
     }
@@ -1497,7 +1515,11 @@ fn checked_typed(
         if maybe_declaration_error(in a) {
             return reason_text(in REASON_DECLARATION);
         }
-        if has_word(in source.as_bytes(), TRACE_EFFECT) {
+        // The trace rules run only under the built-in Beacon prelude; a
+        // module that declares its own `Trace` stays declined.
+        if has_word(in source.as_bytes(), TRACE_EFFECT)
+            && (trace_prelude(in a) != TRACE_BEACON_ONLY || trace_rules_may_fire(in ck, in user))
+        {
             return reason_text(in REASON_TRACE);
         }
         if a.m_uses.len() != 0 {
