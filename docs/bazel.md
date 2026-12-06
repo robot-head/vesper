@@ -268,7 +268,8 @@ would conflict constantly. Bazel regenerates it locally.
 
 `Test all targets` and the Lean replay step use `--config=ci_tests`. Local tests share a six-CPU,
 18,432 MiB scheduling budget on the 8 CPU / 28GB VM (32GB for the three self-host
-checks, whose runs reached 30.88GB of 30.06GB). The remaining capacity is
+checks, whose runs reached 30.88GB of 30.06GB; the 16 CPU / 64GB "Lean replay" VM
+passes `cpu=14 memory=50000` through `VESPER_REPLAY_LOCAL_RESOURCES`). The remaining capacity is
 for Bazel, downloads and other workflow processes. `--local_test_jobs=0` lets
 Bazel use test resource estimates; a positive test-count limit bypasses those
 estimates. Unclassified tests reserve 4,096 MiB, while the large Lean replays

@@ -279,6 +279,13 @@ the same triggers and Bazel flags as Native, and is part of release validation
 and of the BuildBuddy checks that must not fail before Platforms starts. A
 ruleset that requires checks by name needs "Lean replay" added.
 
+A cold "Lean replay" (replay tests missing from the remote cache) hit the cap on
+#6171's head with 6 of 20 tests done: each Lean audit needs about 6 GiB, so the
+28GB VM's 18 GiB `ci_tests` budget ran three at a time. The check therefore asks
+for a 16 CPU / 64GB VM, and `VESPER_REPLAY_LOCAL_RESOURCES` (`cpu=14
+memory=50000`) gives `ci test-lean-replay` that budget after `--config=ci_tests`,
+which is eight 6 GiB slots. The reservations themselves are unchanged.
+
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
 `crates/vesper-oracles`), `resource_model42` and `replay42_kernel`. They run on every scheduled `main` run and on pull requests
