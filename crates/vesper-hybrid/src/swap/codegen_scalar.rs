@@ -251,37 +251,10 @@ fn leaves_to_walk(world: &vesper::check::World, function: &str) -> bool {
     let mut found = false;
     if let Some(body) = world.functions.get(function).and_then(|f| f.body.as_ref()) {
         vesper::lean::visit_exprs(body, &mut |e| {
-            found |= match &e.kind {
-                ExprKind::Handle { .. } => true,
-                ExprKind::Call { args, .. } => borrows_inout_projection(args),
-                _ => false,
-            };
+            found |= matches!(&e.kind, ExprKind::Handle { .. });
         });
     }
     found
-}
-
-/// Whether a call passes `inout x` and another argument rooted in the same
-/// `x` (`append(inout broker, in broker.config)`, `update(inout p, inout p)`):
-/// the walk keeps a stack slot for the projection that the Vesper body does
-/// not.
-fn borrows_inout_projection(args: &[vesper::ast::Arg]) -> bool {
-    use vesper::ast::{ExprKind, Pass};
-    fn root(e: &vesper::ast::Expr) -> Option<&str> {
-        match &e.kind {
-            ExprKind::Name(name) => Some(name),
-            ExprKind::Field(inner, _) | ExprKind::Index(inner, _) => root(inner),
-            _ => None,
-        }
-    }
-    args.iter().enumerate().any(|(i, a)| {
-        a.pass == Pass::Inout
-            && root(&a.expr).is_some_and(|r| {
-                args.iter()
-                    .enumerate()
-                    .any(|(j, b)| i != j && root(&b.expr) == Some(r))
-            })
-    })
 }
 
 // The prefix of a generator's frame type, whose methods carry it.
