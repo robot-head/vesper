@@ -1720,8 +1720,10 @@ impl<'a> Parser<'a> {
             None
         };
         // `wire struct` (§13.2, §28.2): a padding-free byte layout. It is a
-        // copy struct in the AST; `vesper::tensor_types` checks its layout.
-        let mode = if self.at_word(0, "wire") && self.nth(1) == K::Struct {
+        // copy struct in the AST marked `wire`; `vesper::tensor_types` checks
+        // its layout.
+        let wire = self.at_word(0, "wire") && self.nth(1) == K::Struct;
+        let mode = if wire {
             self.bump_token();
             Mode::Copy
         } else {
@@ -1773,6 +1775,7 @@ impl<'a> Parser<'a> {
                     }],
                     is_enum: false,
                     tile_width,
+                    wire,
                     span: start..self.end(),
                 }))
             }
@@ -1836,6 +1839,7 @@ impl<'a> Parser<'a> {
                     variants,
                     is_enum: true,
                     tile_width: None,
+                    wire: false,
                     span: start..self.end(),
                 }))
             }
