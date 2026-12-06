@@ -281,10 +281,14 @@ ruleset that requires checks by name needs "Lean replay" added.
 
 A cold "Lean replay" (replay tests missing from the remote cache) hit the cap on
 #6171's head with 6 of 20 tests done: each Lean audit needs about 6 GiB, so the
-28GB VM's 18 GiB `ci_tests` budget ran three at a time. The check therefore asks
-for a 16 CPU / 64GB VM, and `VESPER_REPLAY_LOCAL_RESOURCES` (`cpu=14
-memory=50000`) gives `ci test-lean-replay` that budget after `--config=ci_tests`,
-which is eight 6 GiB slots. The reservations themselves are unchanged.
+28GB VM's 18 GiB `ci_tests` budget ran three at a time. The hosted tier caps a
+runner at 32 GiB, so the replay is split over two checks, "Lean replay" and
+"Lean replay 2". `VESPER_REPLAY_PART` (`1/2`, `2/2`) makes `ci test-lean-replay`
+run every other target of the sorted list, and `VESPER_REPLAY_LOCAL_RESOURCES`
+(`memory=24576`) lifts its budget after `--config=ci_tests` to four 6 GiB slots
+on the 32GB VM. "Lean replay" also runs the model validation and receipt export,
+and "Lean replay 2" the certificate replay. A ruleset that requires checks by
+name needs both names. The reservations themselves are unchanged.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
