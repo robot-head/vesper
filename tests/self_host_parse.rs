@@ -70,6 +70,11 @@ fn recovery_diagnostics_match_the_seed() {
             "fn f() { match 1 { -true => 0, -thing => 1, } }",
             "trait T { huh fn f(in self); type A mod copy; }",
             "fn f() -> String { \"\\q\" } fn g() -> u64 { 18446744073709551616 }",
+            // Item-level imports (#880).
+            "use self; use self::{}; fn good() {}",
+            "use self::m::1; use self::m::x as 2; fn good() {}",
+            "use std::io::print; fn good() {}",
+            "pub effect alias R = []; fn good() {}",
         ] {
             let expected = parser::parse(source).diagnostics;
             assert!(!expected.is_empty(), "{source}");
