@@ -49,8 +49,8 @@ use self::unhandled::{
 };
 use self::moves::{Moves, closure_moves, moves_clear, moves_new};
 use self::opfacts::{
-    OpFacts, array_element, begin_run, children, facts_new, finish_run, function_body, note_body,
-    note_pattern, op_fails, write_ops
+    OpFacts, array_element, begin_run, facts_new, finish_run, note_body, note_pattern, op_fails,
+    write_ops
 };
 use self::regions::{
     contains_capability, region_active, region_annotation, region_capability, region_deref,
@@ -276,6 +276,7 @@ pub const QUERY_WIDTH: u64 = 6;
 // A call row (`Ck::calls`): start, end, variable count.
 pub const CALL_ROW_COUNT: u64 = 2;
 pub const CALL_ROW_WIDTH: u64 = 3;
+pub const BOX_ROW_WIDTH: u64 = 4;
 // A call variable in `Ck::call_vars`: its name symbol, then its type.
 pub const CALL_VAR_WIDTH: u64 = 2;
 pub const CALL_VAR_NAME: u64 = 0;
@@ -593,6 +594,11 @@ pub struct Ck {
     pub call_vars: ChunkSeq[u32],
     fn_calls: ChunkSeq[u64],
     fn_call_vars: ChunkSeq[u32],
+    // The boxed-object coercions (§7.3), `Box::new[dyn Trait](value)`: rows
+    // of (call start, call end, value type, trait type) per function, kept
+    // like `calls`.
+    pub box_coercions: ChunkSeq[u64],
+    fn_box_coercions: ChunkSeq[u64],
     // The names closure bodies may capture.
     closure_free: ChunkSeq[u32],
     // `world.moves` of closures and handlers (moves.ves).
@@ -735,6 +741,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         call_vars: ChunkSeq::new[u32](),
         fn_calls: ChunkSeq::new[u64](),
         fn_call_vars: ChunkSeq::new[u32](),
+        box_coercions: ChunkSeq::new[u64](),
+        fn_box_coercions: ChunkSeq::new[u64](),
         closure_free: ChunkSeq::new[u32](),
         moves: moves_new(),
         lent_closure: NONE64,
@@ -1414,70 +1422,6 @@ pub fn fn_index(in ck: Ck, name: u32) -> u32 {
 }
 
 // ----- checker state ---------------------------------------------------------
-
-// The positive cases of strings::static_tail. The unit and diverging tails
-// have already been checked against the declared result by core typing.
-fn static_str_tail(in ck: Ck, e: u32) -> bool {
-    if e == NONE32 {
-        return true;
-    }
-    let ex = ck.ex(e);
-    if ex.kind == E_BLOCK {
-        return static_str_tail(in ck, ex.x);
-    }
-    if ex.kind == E_IF {
-        return static_str_tail(in ck, ex.y) && static_str_tail(in ck, ex.z);
-    }
-    if ex.kind == E_MATCH {
-        for i in 0..w(ex.n) {
-            if !static_str_tail(in ck, ck.arm(add(w(ex.a), i)).body) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if ex.kind == E_CALL {
-        let callee = ck.ex(ex.x);
-        let f = fn_index(in ck, callee.x);
-        return callee.kind == E_NAME && f != NONE32 && is_str(in ck, ck.fsig(f).result);
-    }
-    ex.kind == E_STRING || ex.kind == E_RETURN || ex.kind == E_BREAK || ex.kind == E_CONTINUE
-}
-
-// strings::static_result checks both the tail and every explicit return
-// outside a nested closure. An unavailable body keeps the post-check guard.
-pub fn static_str_results(in ck: Ck) -> bool {
-    let mut pending = ChunkSeq::new[u32]();
-    for i in 0..ck.fns.len() {
-        let sig = ck.fsig(n32(i));
-        if sig.effect != NONE32 || !is_str(in ck, sig.result) {
-            continue;
-        }
-        let body = function_body(in ck, sig.name);
-        if body == NONE32 || !static_str_tail(in ck, body) {
-            return false;
-        }
-        pending.push(body);
-        loop {
-            let id = match pending.pop() {
-                Option::Some(id) => id,
-                Option::None => break,
-            };
-            let ex = ck.ex(id);
-            if ex.kind == E_CLOSURE {
-                continue;
-            }
-            if ex.kind == E_OTHER {
-                return false;
-            }
-            if ex.kind == E_RETURN && ex.y != 0 && !static_str_tail(in ck, ex.x) {
-                return false;
-            }
-            children(in ck, ex, inout pending);
-        }
-    }
-    true
-}
 
 // Whether `ty` belongs to another lane's rules (tiled sequences,
 // vectors, boxes, regions, atomics, function types, effect rows).
@@ -3842,7 +3786,7 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
 
 // `Expr::match_guard`: a guarded arm's body is `if guard { arm } else { () }`
 // with an empty-span unit fallback; its `then` branch, or NONE32.
-fn match_guard(in ck: Ck, body: u32) -> u32 {
+pub fn match_guard(in ck: Ck, body: u32) -> u32 {
     let ex = ck.ex(body);
     if ex.kind != E_IF || ex.z == NONE32 {
         return NONE32;
@@ -5770,6 +5714,12 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             error(inout ck, "E0631", arg_ex.start, arg_ex.end);
         } else if mode(inout ck, concrete) > TyMode::Affine {
             error(inout ck, "E0205", arg_ex.start, arg_ex.end);
+        } else {
+            ck.fn_box_coercions.push(ex.start);
+            ck.fn_box_coercions.push(ex.end);
+            ck.fn_box_coercions.push(w(concrete));
+            ck.fn_box_coercions
+                .push(w(item(in ck.ctx.types, w(ck.ctx.types.node(inner_expected).a))));
         }
         return boxed;
     }
@@ -6650,6 +6600,10 @@ fn write_calls(inout ck: Ck) {
         let v = u32_at(in ck.fn_call_vars, i);
         ck.call_vars.push(v);
     }
+    for i in 0..ck.fn_box_coercions.len() {
+        let v = u64_at(in ck.fn_box_coercions, i);
+        ck.box_coercions.push(v);
+    }
 }
 
 // ----- functions -------------------------------------------------------------
@@ -6704,6 +6658,7 @@ fn run_body(
     ck.extra_rows.truncate(0);
     ck.fn_calls.truncate(0);
     ck.fn_call_vars.truncate(0);
+    ck.fn_box_coercions.truncate(0);
     ck.handler_caps.truncate(0);
     ck.handlers = 0;
     ck.no_return = 0;
