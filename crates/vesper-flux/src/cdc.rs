@@ -1,5 +1,6 @@
 use super::{Circuit, Executor, TickInput};
 use crate::{Budget, CELL_BYTES, Error, ZSet, zset::Accumulator};
+#[cfg(test)]
 use std::ops::Range;
 
 /// Most source bindings one policy (and one checkpoint) may hold.
@@ -23,13 +24,33 @@ pub struct CdcHeader {
 impl CdcHeader {
     pub const BYTES: usize = 32;
     /// Each field's bytes in the encoded header.
+    #[cfg(test)]
     const LSN: Range<usize> = 0..8;
+    #[cfg(test)]
     const EVENT_TS: Range<usize> = 8..16;
+    #[cfg(test)]
     const WEIGHT: Range<usize> = 16..24;
+    #[cfg(test)]
     const PARTITION: Range<usize> = 24..28;
+    #[cfg(test)]
     const SCHEMA: Range<usize> = 28..30;
+    #[cfg(test)]
     const FLAGS: Range<usize> = 30..32;
     pub fn encode(self) -> [u8; Self::BYTES] {
+        crate::port::cdc_encode_header(
+            self.source_lsn,
+            self.event_ts_ms,
+            self.z_weight,
+            self.partition_id,
+            self.schema_id,
+            self.flags,
+        )
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        crate::port::cdc_decode_header(bytes)
+    }
+    #[cfg(test)]
+    pub(crate) fn encode_ref(self) -> [u8; Self::BYTES] {
         let mut out = [0; Self::BYTES];
         out[Self::LSN].copy_from_slice(&self.source_lsn.to_le_bytes());
         out[Self::EVENT_TS].copy_from_slice(&self.event_ts_ms.to_le_bytes());
@@ -39,7 +60,8 @@ impl CdcHeader {
         out[Self::FLAGS].copy_from_slice(&self.flags.to_le_bytes());
         out
     }
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    #[cfg(test)]
+    pub(crate) fn decode_ref(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != Self::BYTES {
             return Err(Error::Cdc("header length"));
         }
@@ -103,6 +125,27 @@ pub struct CdcPolicy {
 }
 impl CdcPolicy {
     pub(super) fn validate(&self, circuit: &Circuit) -> Result<(), Error> {
+        let binding_inputs: Vec<u64> = self.bindings.iter().map(|b| b.input as u64).collect();
+        let binding_partitions: Vec<u64> = self
+            .bindings
+            .iter()
+            .map(|b| u64::from(b.partition_id))
+            .collect();
+        crate::port::cdc_validate_policy(
+            self.max_records,
+            self.max_batch_bytes,
+            circuit.limits.max_input_entries,
+            circuit.inputs.len(),
+            &binding_inputs,
+            &binding_partitions,
+            MAX_BINDINGS,
+            MAX_BATCH_RECORDS,
+            MAX_BATCH_BYTES,
+        )
+    }
+
+    #[cfg(test)]
+    fn validate_ref(&self, circuit: &Circuit) -> Result<(), Error> {
         if self.bindings.is_empty()
             || self.bindings.len() > MAX_BINDINGS
             || self.max_records == 0
@@ -236,5 +279,106 @@ impl Executor {
             records,
             max_event_ts_ms: max_ts,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CircuitBuilder, Limits, WeightPolicy};
+
+    #[test]
+    fn cdc_policy_validate_matches_reference() {
+        let mut builder = CircuitBuilder::new(Limits::default()).expect("valid limits");
+        let a = builder.input(1).expect("valid input");
+        let circuit = builder.finish(a).expect("valid circuit");
+        let base = SourceBinding {
+            partition_id: 1,
+            schema_id: 1,
+            input: 0,
+            first_lsn: 0,
+            weights: WeightPolicy::Unit,
+        };
+        let policies = [
+            CdcPolicy {
+                bindings: vec![],
+                max_batch_bytes: 1024,
+                max_records: 8,
+            },
+            CdcPolicy {
+                bindings: vec![base.clone()],
+                max_batch_bytes: 0,
+                max_records: 8,
+            },
+            CdcPolicy {
+                bindings: vec![base.clone()],
+                max_batch_bytes: 1024,
+                max_records: 0,
+            },
+            CdcPolicy {
+                bindings: vec![SourceBinding {
+                    input: 1,
+                    ..base.clone()
+                }],
+                max_batch_bytes: 1024,
+                max_records: 8,
+            },
+            CdcPolicy {
+                bindings: vec![
+                    base.clone(),
+                    SourceBinding {
+                        partition_id: 1,
+                        ..base.clone()
+                    },
+                ],
+                max_batch_bytes: 1024,
+                max_records: 8,
+            },
+            CdcPolicy {
+                bindings: vec![
+                    base,
+                    SourceBinding {
+                        partition_id: 2,
+                        schema_id: 1,
+                        input: 0,
+                        first_lsn: 10,
+                        weights: WeightPolicy::NonZero,
+                    },
+                ],
+                max_batch_bytes: 1024,
+                max_records: 8,
+            },
+        ];
+        for policy in &policies {
+            assert_eq!(policy.validate(&circuit), policy.validate_ref(&circuit));
+        }
+    }
+
+    #[test]
+    fn cdc_header_matches_reference() {
+        for header in [
+            CdcHeader {
+                source_lsn: 0,
+                event_ts_ms: 0,
+                z_weight: 0,
+                partition_id: 0,
+                schema_id: 0,
+                flags: 0,
+            },
+            CdcHeader {
+                source_lsn: u64::MAX,
+                event_ts_ms: i64::MIN,
+                z_weight: i64::MAX,
+                partition_id: u32::MAX,
+                schema_id: u16::MAX,
+                flags: 0x1234,
+            },
+        ] {
+            let bytes = header.encode();
+            assert_eq!(bytes, header.encode_ref());
+            assert_eq!(CdcHeader::decode(&bytes), CdcHeader::decode_ref(&bytes));
+        }
+        assert_eq!(CdcHeader::decode(&[0; 31]), CdcHeader::decode_ref(&[0; 31]));
+        assert_eq!(CdcHeader::decode(&[0; 33]), CdcHeader::decode_ref(&[0; 33]));
     }
 }

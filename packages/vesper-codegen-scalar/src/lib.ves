@@ -1717,15 +1717,21 @@ enum BodyFacts {
 // (@vesper/native-lib, whose input has the calls section after the
 // program).
 fn read_gen_with(in bytes: Slice[u8], facts: BodyFacts, in foreign_bytes: Slice[u8]) -> Gen {
-    let (gen, _) = read_gen_with_homes(in bytes, facts, in foreign_bytes, false);
+    let (gen, _) = read_gen_with_options(in bytes, facts, in foreign_bytes, false, true);
     gen
 }
 
-fn read_gen_with_homes(
+fn read_gen_body_only(in bytes: Slice[u8], in foreign_bytes: Slice[u8]) -> Gen {
+    let (gen, _) = read_gen_with_options(in bytes, BodyFacts::Plan, in foreign_bytes, false, false);
+    gen
+}
+
+fn read_gen_with_options(
     in bytes: Slice[u8],
     facts: BodyFacts,
     in foreign_bytes: Slice[u8],
-    collect_homes: bool
+    collect_homes: bool,
+    with_nested: bool
 ) -> (Gen, ChunkSeq[u64]) {
     let mut reader = Reader { pos: 0 };
     let mut ctx = read_ctx(inout reader, in bytes);
@@ -1785,7 +1791,11 @@ fn read_gen_with_homes(
     let ops = ops_new(inout ctx.names, inout tables);
     // The calls an inlined callee lists follow its call (#5717).
     let inline_by_name = inline_rows(in program, inout ctx, ops);
-    let nested = nested_entries_of(in program, in ctx.names, in handlers, in inline_by_name);
+    let nested = if with_nested {
+        nested_entries_of(in program, in ctx.names, in handlers, in inline_by_name)
+    } else {
+        ChunkSeq::new[u64]()
+    };
     let enums = if has_facts {
         scalar_enum_words(inout ctx, inout program, inout reader, in bytes)
     } else {
@@ -1892,7 +1902,7 @@ pub fn codegen_scalar_plan_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
 // @vesper/codegen-scalar-emit's `body_hook` emits whole, over the same
 // input as `codegen_scalar_plan`.
 pub fn codegen_scalar_body_plan_bytes(in bytes: Slice[u8]) -> ChunkSeq[u64] {
-    body_plans(read_gen(in bytes))
+    body_plans(read_gen_body_only(in bytes, in NO_FOREIGN.as_bytes()))
 }
 
 // `codegen_scalar_body_plan_bytes` with the foreign-call facts `foreign`
@@ -1902,7 +1912,7 @@ pub fn codegen_scalar_body_plan_bytes_with(
     in bytes: Slice[u8],
     in foreign: Slice[u8]
 ) -> ChunkSeq[u64] {
-    body_plans(read_gen_with(in bytes, BodyFacts::Plan, in foreign))
+    body_plans(read_gen_body_only(in bytes, in foreign))
 }
 
 // `codegen_scalar_body_plan_bytes` of the context and program at the
@@ -1987,7 +1997,7 @@ pub fn codegen_scalar_body_plan_bytes_with_homes(
     in bytes: Slice[u8],
     in foreign: Slice[u8]
 ) -> (ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64]) {
-    let (codegen, homes) = read_gen_with_homes(in bytes, BodyFacts::Plan, in foreign, true);
+    let (codegen, homes) = read_gen_with_options(in bytes, BodyFacts::Plan, in foreign, true, true);
     let (plans, whys) = finish_body_plans(sink codegen);
     (plans, whys, homes)
 }
@@ -2083,13 +2093,18 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
     codegen.plan_from.reserve(count);
     codegen.plan_to.reserve(count);
     whys.reserve(count);
-    codegen.hstack.reserve(HSTACK_RESERVE);
-    codegen.layouts.reserve_rows(LAYOUT_ROWS_RESERVE);
     let mut layout_rows = codegen.layouts.rows();
-    codegen.plan.reserve(PLAN_WORDS_RESERVE);
-    let mut plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
-    codegen.value_types.reserve(VALUE_TYPES_RESERVE);
-    let mut types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+    let mut plan_room = codegen.plan.len();
+    let mut types_room = codegen.value_types.len();
+    if freeing {
+        codegen.hstack.reserve(HSTACK_RESERVE);
+        codegen.layouts.reserve_rows(LAYOUT_ROWS_RESERVE);
+        layout_rows = codegen.layouts.rows();
+        codegen.plan.reserve(PLAN_WORDS_RESERVE);
+        plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
+        codegen.value_types.reserve(VALUE_TYPES_RESERVE);
+        types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+    }
     // The hole `respine` rebuilds the records in, before each reset.
     let mut hole: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let hole_end = if freeing {
@@ -2106,43 +2121,43 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
         let before = footprint(in codegen);
         let mark = stage2_heap_mark();
         codegen.plan_function(func_index);
-        let fits = codegen.plan.len() <= plan_room && codegen.value_types.len() <= types_room;
-        if freeing
-            && fits
-            && layouts_fit(in codegen, layout_rows)
-            && same_footprint(before, footprint(in codegen))
-        {
-            let at = wrapping_sub(
-                hole_end,
-                wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
-            );
-            let outside = stage2_heap_swap(at);
-            respine(inout codegen);
-            let rebuilt = stage2_heap_swap(outside);
-            freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
-            stage2_heap_reset(mark);
-            half = wrapping_sub(1, half);
-        } else if !fits {
-            codegen.plan.reserve(PLAN_WORDS_RESERVE);
-            plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
-            codegen.value_types.reserve(VALUE_TYPES_RESERVE);
-            types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+        if freeing {
+            let fits = codegen.plan.len() <= plan_room && codegen.value_types.len() <= types_room;
+            if fits
+                && layouts_fit(in codegen, layout_rows)
+                && same_footprint(before, footprint(in codegen))
+            {
+                let at = wrapping_sub(
+                    hole_end,
+                    wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
+                );
+                let outside = stage2_heap_swap(at);
+                respine(inout codegen);
+                let rebuilt = stage2_heap_swap(outside);
+                freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
+                stage2_heap_reset(mark);
+                half = wrapping_sub(1, half);
+            } else if !fits {
+                codegen.plan.reserve(PLAN_WORDS_RESERVE);
+                plan_room = add(codegen.plan.len(), PLAN_WORDS_RESERVE);
+                codegen.value_types.reserve(VALUE_TYPES_RESERVE);
+                types_room = add(codegen.value_types.len(), VALUE_TYPES_RESERVE);
+            }
+            layout_rows = keep_layout_room(inout codegen, layout_rows);
         }
-        layout_rows = keep_layout_room(inout codegen, layout_rows);
         codegen.plan_to.push(codegen.plan.len());
     }
-    let body_room = if freeing {
+    let mut out_room: u64 = 0;
+    if freeing {
         let estimate = wrapping_mul(count, BODY_WORDS_PER_FUNCTION);
-        if estimate > BODY_WORDS_RESERVE {
+        let body_room = if estimate > BODY_WORDS_RESERVE {
             estimate
         } else {
             BODY_WORDS_RESERVE
-        }
-    } else {
-        BODY_WORDS_RESERVE
-    };
-    r#out.reserve(body_room);
-    let mut out_room = body_room;
+        };
+        r#out.reserve(body_room);
+        out_room = body_room;
+    }
     for func_index in 0..count {
         if freeing && add(r#out.len(), BODY_WORDS_AHEAD) > out_room {
             r#out.reserve(BODY_WORDS_RESERVE);
@@ -2153,27 +2168,28 @@ fn body_plans_why(sink codegen: Gen, inout whys: ChunkSeq[u64]) -> ChunkSeq[u64]
         let before = footprint(in codegen);
         let mark = stage2_heap_mark();
         codegen.body(func_index, from, inout r#out);
-        let fits = r#out.len() <= out_room;
-        if freeing
-            && fits
-            && layouts_fit(in codegen, layout_rows)
-            && same_footprint(before, footprint(in codegen))
-        {
-            let at = wrapping_sub(
-                hole_end,
-                wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
-            );
-            let outside = stage2_heap_swap(at);
-            respine(inout codegen);
-            let rebuilt = stage2_heap_swap(outside);
-            freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
-            stage2_heap_reset(mark);
-            half = wrapping_sub(1, half);
-        } else if !fits {
-            r#out.reserve(BODY_WORDS_RESERVE);
-            out_room = add(r#out.len(), BODY_WORDS_RESERVE);
+        if freeing {
+            let fits = r#out.len() <= out_room;
+            if fits
+                && layouts_fit(in codegen, layout_rows)
+                && same_footprint(before, footprint(in codegen))
+            {
+                let at = wrapping_sub(
+                    hole_end,
+                    wrapping_mul(wrapping_sub(2, half), RESPINE_HALF_BYTES)
+                );
+                let outside = stage2_heap_swap(at);
+                respine(inout codegen);
+                let rebuilt = stage2_heap_swap(outside);
+                freeing = rebuilt <= add(at, RESPINE_HALF_BYTES);
+                stage2_heap_reset(mark);
+                half = wrapping_sub(1, half);
+            } else if !fits {
+                r#out.reserve(BODY_WORDS_RESERVE);
+                out_room = add(r#out.len(), BODY_WORDS_RESERVE);
+            }
+            layout_rows = keep_layout_room(inout codegen, layout_rows);
         }
-        layout_rows = keep_layout_room(inout codegen, layout_rows);
         whys.push(codegen.why);
     }
     r#out

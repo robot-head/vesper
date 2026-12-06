@@ -26,7 +26,7 @@ const LOG_COUNT_BYTES: usize = size_of::<u32>();
 #[path = "../port/binding.rs"]
 pub(crate) mod binding;
 
-use binding::{CdcErr, CircErr, CpErr, FrErr, LogErr, ZErr};
+use binding::{CdcErr, CircErr, CpErr, FrErr, LogErr, SinkErr, ZErr};
 
 fn zset_error(e: ZErr) -> Error {
     match e {
@@ -272,7 +272,12 @@ pub(crate) fn cdc_ingest(
         &mut stats,
     );
     budget.remaining = left as usize;
-    out.map_err(|e| match e {
+    out.map_err(cdc_error)?;
+    Ok((stats[CDC_STAT_RECORDS] as usize, stats[CDC_STAT_MAX_TS]))
+}
+
+fn cdc_error(e: CdcErr) -> Error {
+    match e {
         CdcErr::Work => Error::Limit("work"),
         CdcErr::Rows => Error::Limit("rows"),
         CdcErr::Overflow => Error::Overflow,
@@ -284,8 +289,13 @@ pub(crate) fn cdc_ingest(
         CdcErr::Weight => Error::Cdc("weight"),
         CdcErr::Offset => Error::Cdc("source offset"),
         CdcErr::TruncatedRow => Error::Cdc("truncated row"),
-    })?;
-    Ok((stats[CDC_STAT_RECORDS] as usize, stats[CDC_STAT_MAX_TS]))
+        CdcErr::PolicyLimit => Error::Limit("CDC policy"),
+        CdcErr::PolicySchema => Error::Schema,
+        CdcErr::PartitionOrder => Error::Cdc("partition order"),
+        CdcErr::HeaderLength => Error::Cdc("header length"),
+        CdcErr::GroupOffsetMeta => Error::Kafka("group offset metadata"),
+        CdcErr::RecordLength => Error::Cdc("record length"),
+    }
 }
 
 fn log_error(e: LogErr) -> Error {
@@ -404,6 +414,9 @@ fn cp_error(e: CpErr) -> Error {
         CpErr::BatchRows => Error::Checkpoint("batch rows"),
         CpErr::NamedTwice => Error::Checkpoint("batch named twice"),
         CpErr::ParentTag => Error::Checkpoint("parent tag"),
+        CpErr::OffsetCount => Error::Checkpoint("offset count"),
+        CpErr::OffsetRegression => Error::Checkpoint("offset regression"),
+        CpErr::OffsetTickCount => Error::Checkpoint("offset tick count"),
     }
 }
 
@@ -665,4 +678,188 @@ pub(crate) fn circuit_plan(
         w(limits.max_depth),
     )
     .map_err(circuit_error)
+}
+
+fn sink_error(e: SinkErr) -> Error {
+    match e {
+        SinkErr::AnotherCircuit => Error::Checkpoint("sink belongs to another circuit"),
+        SinkErr::OffsetRegression => Error::Checkpoint("sink offset regression"),
+        SinkErr::OutputEpoch => Error::Checkpoint("sink output epoch"),
+        SinkErr::Record => Error::Storage("sink record"),
+        SinkErr::Epoch => Error::Storage("sink epoch"),
+        SinkErr::Output => Error::Storage("sink output"),
+        SinkErr::RowBytes => Error::Limit("sink row bytes"),
+        SinkErr::Overflow => Error::Overflow,
+    }
+}
+
+pub(crate) fn sink_check_commit(
+    has_prev: bool,
+    prev_fp: &[u8],
+    prev_after: u64,
+    rec_fp: &[u8],
+    rec_after: u64,
+    epochs: &[u64],
+) -> Result<(), Error> {
+    binding::sk_check_commit(has_prev, prev_fp, prev_after, rec_fp, rec_after, epochs)
+        .map_err(sink_error)
+}
+
+pub(crate) fn sink_encode_record(
+    fingerprint: &[u8; DIGEST_BYTES],
+    after_epoch: u64,
+    workers: u32,
+    global: &[u8; DIGEST_BYTES],
+) -> Vec<u8> {
+    binding::sk_encode_record(fingerprint, after_epoch, u64::from(workers), global)
+}
+
+pub(crate) fn sink_decode_record(b: &[u8]) -> Result<(u64, u32), Error> {
+    let (after_epoch, workers) = binding::sk_decode_record(b).map_err(sink_error)?;
+    let workers = u32::try_from(workers).map_err(|_| Error::Overflow)?;
+    Ok((after_epoch, workers))
+}
+
+pub(crate) fn sink_encode_output(
+    epoch: u64,
+    row: &[i64],
+    weight: i64,
+    max_value: usize,
+) -> Result<Vec<u8>, Error> {
+    binding::sk_encode_output(epoch, row, weight, w(max_value)).map_err(sink_error)
+}
+
+pub(crate) fn sink_encode_epoch(epoch: u64, width: usize) -> Result<Vec<u8>, Error> {
+    binding::sk_encode_epoch(epoch, w(width)).map_err(sink_error)
+}
+
+pub(crate) fn sink_decode_epoch(b: &[u8], max_columns: usize) -> Result<(u64, usize), Error> {
+    let (epoch, width) = binding::sk_decode_epoch(b, w(max_columns)).map_err(sink_error)?;
+    let width = usize::try_from(width).map_err(|_| Error::Overflow)?;
+    Ok((epoch, width))
+}
+
+pub(crate) fn sink_decode_output(
+    b: &[u8],
+    max_columns: usize,
+) -> Result<(u64, Vec<i64>, i64), Error> {
+    const DECODE_HEAD: usize = 2;
+    let words = binding::sk_decode_output(b, w(max_columns)).map_err(sink_error)?;
+    let epoch = words[0].cast_unsigned();
+    let weight = words[1];
+    let row = words[DECODE_HEAD..].to_vec();
+    Ok((epoch, row, weight))
+}
+
+pub(crate) fn cp_count_rows(
+    set_dims: &[u64],
+    max_total_rows: usize,
+    max_total_cells: usize,
+) -> Result<(), Error> {
+    binding::cp_count_rows(set_dims, w(max_total_rows), w(max_total_cells)).map_err(cp_error)
+}
+
+pub(crate) fn cp_validate_offsets(
+    first_lsns: &[u64],
+    nexts: &[u64],
+    ticks: u64,
+    max_records: usize,
+) -> Result<(), Error> {
+    binding::cp_validate_offsets(first_lsns, nexts, ticks, w(max_records)).map_err(cp_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cdc_validate_policy(
+    max_records: usize,
+    max_batch_bytes: usize,
+    max_input_entries: usize,
+    circuit_inputs: usize,
+    binding_inputs: &[u64],
+    binding_partitions: &[u64],
+    max_bindings: usize,
+    max_batch_records: usize,
+    max_batch_bytes_limit: usize,
+) -> Result<(), Error> {
+    binding::cdc_validate_policy(
+        w(max_records),
+        w(max_batch_bytes),
+        w(max_input_entries),
+        w(circuit_inputs),
+        binding_inputs,
+        binding_partitions,
+        w(max_bindings),
+        w(max_batch_records),
+        w(max_batch_bytes_limit),
+    )
+    .map_err(cdc_error)
+}
+
+pub(crate) fn cdc_encode_header(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u32,
+    schema_id: u16,
+    flags: u16,
+) -> [u8; crate::CdcHeader::BYTES] {
+    let bytes = binding::cdc_encode_header(
+        source_lsn,
+        event_ts_ms,
+        z_weight,
+        u64::from(partition_id),
+        u64::from(schema_id),
+        u64::from(flags),
+    );
+    let mut out = [0u8; crate::CdcHeader::BYTES];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+pub(crate) fn cdc_decode_header(bytes: &[u8]) -> Result<crate::CdcHeader, Error> {
+    const IDX_LSN: usize = 0;
+    const IDX_TS: usize = 1;
+    const IDX_WEIGHT: usize = 2;
+    const IDX_PART: usize = 3;
+    const IDX_SCHEMA: usize = 4;
+    const IDX_FLAGS: usize = 5;
+    let words = binding::cdc_decode_header(bytes).map_err(cdc_error)?;
+    Ok(crate::CdcHeader {
+        source_lsn: words[IDX_LSN].cast_unsigned(),
+        event_ts_ms: words[IDX_TS],
+        z_weight: words[IDX_WEIGHT],
+        partition_id: words[IDX_PART].cast_unsigned() as u32,
+        schema_id: words[IDX_SCHEMA].cast_unsigned() as u16,
+        flags: words[IDX_FLAGS].cast_unsigned() as u16,
+    })
+}
+
+pub(crate) fn kg_input_metadata(lsn: u64) -> String {
+    String::from_utf8(binding::kg_input_metadata(lsn)).expect("metadata is ASCII")
+}
+
+pub(crate) fn kg_parse_input_metadata(m: &str) -> Result<u64, Error> {
+    binding::kg_parse_input_metadata(m.as_bytes()).map_err(cdc_error)
+}
+
+pub(crate) fn kg_decode_record(
+    bytes: &[u8],
+    width: usize,
+) -> Result<(crate::CdcHeader, Vec<i64>), Error> {
+    const IDX_LSN: usize = 0;
+    const IDX_TS: usize = 1;
+    const IDX_WEIGHT: usize = 2;
+    const IDX_PART: usize = 3;
+    const IDX_SCHEMA: usize = 4;
+    const IDX_FLAGS: usize = 5;
+    const HEADER_WORDS: usize = 6;
+    let words = binding::kg_decode_record(bytes, w(width)).map_err(cdc_error)?;
+    let header = crate::CdcHeader {
+        source_lsn: words[IDX_LSN].cast_unsigned(),
+        event_ts_ms: words[IDX_TS],
+        z_weight: words[IDX_WEIGHT],
+        partition_id: words[IDX_PART].cast_unsigned() as u32,
+        schema_id: words[IDX_SCHEMA].cast_unsigned() as u16,
+        flags: words[IDX_FLAGS].cast_unsigned() as u16,
+    };
+    Ok((header, words[HEADER_WORDS..].to_vec()))
 }
