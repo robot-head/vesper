@@ -765,6 +765,8 @@ unsafe extern "C" {
     fn vesper_quarry_btree_latch_key(b: *mut u64, out: *mut u64) -> i64;
     fn vesper_quarry_db_limits_validate(pool_frames: i64, max_pages: i64, max_wal_bytes: i64, max_active_txns: i64) -> i64;
     fn vesper_quarry_ddl_apply(result: *mut u64, meta: *mut u64, text: *mut u64, revision: i64, sql: *mut u64, limits: *mut u64) -> i64;
+    fn vesper_quarry_device_aligned_request(offset: i64, len: i64) -> i64;
+    fn vesper_quarry_device_splitmix_next(state: i64, out_state: *mut u64) -> i64;
     fn vesper_quarry_execute(result: *mut u64, prog: *mut u64, text: *mut u64) -> i64;
     fn vesper_quarry_fsm_decode(b: *mut u64, out_pages: *mut u64, out_count: *mut u64) -> i64;
     fn vesper_quarry_fsm_encode(b: *mut u64, pages: *mut u64) -> i64;
@@ -815,7 +817,9 @@ unsafe extern "C" {
     fn vesper_quarry_page_validate(b: *mut u64, seen: *mut u64) -> i64;
     fn vesper_quarry_pool_can_evict(shared_count: i64, has_exclusive: i64) -> i64;
     fn vesper_quarry_pool_fix_check(is_exclusive: i64, shared_count: i64, has_exclusive: i64, pins: i64, max_pins: i64, next_serial: i64, next_out: *mut u64) -> i64;
+    fn vesper_quarry_pool_install_check(duplicate: i64, free_slot_found: i64, slot_gen: i64, new_gen: *mut u64) -> i64;
     fn vesper_quarry_pool_limits_validate(frames: i64, pins: i64) -> i64;
+    fn vesper_quarry_pool_release_check(has_pin: i64, pins: i64, remaining: *mut u64) -> i64;
     fn vesper_quarry_pool_unpin_dirty_check(wal_lsn: i64, page_lsn: i64, is_modified: i64, pins: i64, has_dirty_lsn: i64, dirty_lsn: i64, first_lsn: *mut u64) -> i64;
     fn vesper_quarry_pool_validate_pin_key(key_pool: i64, pool_owner: i64, key_slot: i64, slot_count: i64, key_gen: i64, slot_gen: i64, frame_present: i64, key_page_id: i64, frame_page_id: i64) -> i64;
     fn vesper_quarry_prepare(result: *mut u64, tabs: *mut u64, cols: *mut u64, meta: *mut u64, text: *mut u64, sql: *mut u64, limits: *mut u64) -> i64;
@@ -847,9 +851,11 @@ unsafe extern "C" {
     fn vesper_quarry_vector_tile_arena_alloc(arena_len: i64) -> i64;
     fn vesper_quarry_vector_tile_cell_coords(row: i64, len: i64, col: i64, col_count: i64, coords: *mut u64) -> i64;
     fn vesper_quarry_vector_tile_cell_kind(null_mask: i64, lane: i64, place_kind: i64, col_tag: i64) -> i64;
+    fn vesper_quarry_vector_tile_hot_index(col: i64, place_count: i64, place_kind: i64, place_idx: i64, idx_out: *mut u64) -> i64;
     fn vesper_quarry_vector_tile_push_slot(len: i64, used: i64, tile_count: i64, slot_out: *mut u64) -> i64;
     fn vesper_quarry_vector_tile_set_null(null_mask: i64, lane: i64) -> i64;
     fn vesper_quarry_vector_tile_shape(col_tags: *mut u64, places_out: *mut u64, counts_out: *mut u64) -> i64;
+    fn vesper_quarry_vector_tile_word_cell(w: *mut u64, text_len: i64, cell_out: *mut u64) -> i64;
     fn vesper_quarry_vexecute(result: *mut u64, prog: *mut u64, text: *mut u64, extra: *mut u64) -> i64;
     fn vesper_quarry_wal_check_reserve(used: i64, reserved: i64, need: i64, reserve: i64, max_bytes: i64) -> i64;
     fn vesper_quarry_wal_decode(payload: *mut u64, meta: *mut u64) -> i64;
@@ -923,6 +929,24 @@ pub fn ddl_apply(meta: &[u64], text: &[u8], revision: u64, sql: &[u8], limits: &
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(meta, |view_meta| vesper_port_abi::with_slice(text, |view_text| vesper_port_abi::with_slice(sql, |view_sql| vesper_port_abi::with_slice(limits, |view_limits| unsafe { vesper_quarry_ddl_apply(result.as_mut_ptr(), view_meta, view_text, revision as i64, view_sql, view_limits) }))));
     unsafe { Q::from_words(&result[0..]) }
+}
+
+/// Calls `device_aligned_request` of the Vesper library `quarry` (`vesper_quarry_device_aligned_request`).
+pub fn device_aligned_request(offset: u64, len: u64) -> bool {
+    // SAFETY: `vesper_quarry_device_aligned_request` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_quarry_device_aligned_request(offset as i64, len as i64) };
+    raw != 0
+}
+
+/// Calls `device_splitmix_next` of the Vesper library `quarry` (`vesper_quarry_device_splitmix_next`).
+pub fn device_splitmix_next(state: u64, out_state: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_device_splitmix_next` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(out_state, |view_out_state| unsafe { vesper_quarry_device_splitmix_next(state as i64, view_out_state) });
+    raw as u64
 }
 
 /// Calls `execute` of the Vesper library `quarry` (`vesper_quarry_execute`).
@@ -1377,6 +1401,15 @@ pub fn pool_fix_check(is_exclusive: bool, shared_count: u64, has_exclusive: bool
     raw as u64
 }
 
+/// Calls `pool_install_check` of the Vesper library `quarry` (`vesper_quarry_pool_install_check`).
+pub fn pool_install_check(duplicate: bool, free_slot_found: bool, slot_gen: u64, new_gen: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_pool_install_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(new_gen, |view_new_gen| unsafe { vesper_quarry_pool_install_check(duplicate as i64, free_slot_found as i64, slot_gen as i64, view_new_gen) });
+    raw as u64
+}
+
 /// Calls `pool_limits_validate` of the Vesper library `quarry` (`vesper_quarry_pool_limits_validate`).
 pub fn pool_limits_validate(frames: u64, pins: u64) -> bool {
     // SAFETY: `vesper_quarry_pool_limits_validate` has exactly this signature in the export ABI; every
@@ -1384,6 +1417,15 @@ pub fn pool_limits_validate(frames: u64, pins: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_quarry_pool_limits_validate(frames as i64, pins as i64) };
     raw != 0
+}
+
+/// Calls `pool_release_check` of the Vesper library `quarry` (`vesper_quarry_pool_release_check`).
+pub fn pool_release_check(has_pin: bool, pins: u64, remaining: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_pool_release_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(remaining, |view_remaining| unsafe { vesper_quarry_pool_release_check(has_pin as i64, pins as i64, view_remaining) });
+    raw as u64
 }
 
 /// Calls `pool_unpin_dirty_check` of the Vesper library `quarry` (`vesper_quarry_pool_unpin_dirty_check`).
@@ -1668,6 +1710,15 @@ pub fn vector_tile_cell_kind(null_mask: u64, lane: u64, place_kind: u64, col_tag
     raw as u64
 }
 
+/// Calls `vector_tile_hot_index` of the Vesper library `quarry` (`vesper_quarry_vector_tile_hot_index`).
+pub fn vector_tile_hot_index(col: u64, place_count: u64, place_kind: u64, place_idx: u64, idx_out: &mut [u64]) -> bool {
+    // SAFETY: `vesper_quarry_vector_tile_hot_index` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(idx_out, |view_idx_out| unsafe { vesper_quarry_vector_tile_hot_index(col as i64, place_count as i64, place_kind as i64, place_idx as i64, view_idx_out) });
+    raw != 0
+}
+
 /// Calls `vector_tile_push_slot` of the Vesper library `quarry` (`vesper_quarry_vector_tile_push_slot`).
 pub fn vector_tile_push_slot(len: u64, used: u64, tile_count: u64, slot_out: &mut [u64]) -> () {
     // SAFETY: `vesper_quarry_vector_tile_push_slot` has exactly this signature in the export ABI; every
@@ -1693,6 +1744,15 @@ pub fn vector_tile_shape(col_tags: &[u8], places_out: &mut [u64], counts_out: &m
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(col_tags, |view_col_tags| vesper_port_abi::with_slice_mut(places_out, |view_places_out| vesper_port_abi::with_slice_mut(counts_out, |view_counts_out| unsafe { vesper_quarry_vector_tile_shape(view_col_tags, view_places_out, view_counts_out) })));
     { let _ = raw; }
+}
+
+/// Calls `vector_tile_word_cell` of the Vesper library `quarry` (`vesper_quarry_vector_tile_word_cell`).
+pub fn vector_tile_word_cell(w: &[u64], text_len: u64, cell_out: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_quarry_vector_tile_word_cell` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(w, |view_w| vesper_port_abi::with_slice_mut(cell_out, |view_cell_out| unsafe { vesper_quarry_vector_tile_word_cell(view_w, text_len as i64, view_cell_out) }));
+    raw as u64
 }
 
 /// Calls `vexecute` of the Vesper library `quarry` (`vesper_quarry_vexecute`).
