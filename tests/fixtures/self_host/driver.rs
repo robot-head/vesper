@@ -328,18 +328,9 @@ pub(super) fn fixtures() -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                // Syntax the self-hosted parser does not have yet: slice
-                // intervals `p[a..b]` (lane F1, #874; follow-up #887, also
-                // used by the string fixtures of lane F2, #896).
-                if path.ends_with("tests/fixtures/seq")
-                    || path.ends_with("tests/fixtures/strings")
-                    // Self-hosting SH0 lane 6 (#1128): `p[a..b]` string intervals (#887).
-                    || path.ends_with("crates/vesper-span/vesper")
-                    || path.ends_with("crates/vesper-lean-syntax/vesper")
-                    // Self-hosting SH1 lane 1 (#1128): `t[a..b]` intervals (#887).
-                    || path.ends_with("crates/vesper-diagnostics/vesper")
-                    // P3b lane 3 (#1065): `.vsys` handle fixtures (slice intervals).
-                    || path.ends_with("tests/fixtures/ffi_handles")
+                // Syntax the self-hosted parser does not have yet.
+                // P3b lane 3 (#1065): `.vsys` handle fixtures (slice intervals).
+                if path.ends_with("tests/fixtures/ffi_handles")
                     // SH1 lane 5 (#1148): or-patterns, which the Stage 1
                     // parser lacks.
                     || path.ends_with("tests/fixtures/ergonomics")
