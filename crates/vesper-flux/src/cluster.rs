@@ -150,6 +150,7 @@ const PART_DATA: u8 = 0;
 const PART_SHUFFLE: u8 = 1;
 /// Salts of the bin-ownership hash ("bins") and the link-delay generator
 /// ("fluxnet").
+#[cfg(test)]
 const BIN_SALT: u64 = 0x6269_6e73;
 const NET_SALT: u64 = 0x666c_7578_6e65_7400;
 /// Checkpoint intervals a worker's read lease spans.
@@ -228,6 +229,10 @@ pub struct RescaleRequest {
 pub const BINS: usize = 256;
 
 fn bin_of(key: i64) -> usize {
+    crate::port::cl_bin_of(key)
+}
+#[cfg(test)]
+fn bin_of_ref(key: i64) -> usize {
     (mix(u64::from_le_bytes(key.to_le_bytes())) % BINS as u64) as usize
 }
 
@@ -241,6 +246,13 @@ impl Layout {
     /// Rendezvous (highest random weight) hashing over `n` workers: going
     /// from `n` to `m` workers moves only the bins whose winner changes.
     fn uniform(n: usize) -> Self {
+        Self {
+            workers: n,
+            owner: crate::port::cl_layout_uniform(n),
+        }
+    }
+    #[cfg(test)]
+    fn uniform_ref(n: usize) -> Self {
         let mut owner = [0u8; BINS];
         for (bin, o) in owner.iter_mut().enumerate() {
             let best = (0..n)
@@ -283,6 +295,34 @@ impl Schedule {
     /// steps of at most `per_step` bins (0: one step) at barriers `interval`
     /// apart.
     fn push(&mut self, after: u64, m: usize, per_step: usize, interval: u64) -> Result<(), Error> {
+        let from = self.last();
+        let last_barrier = self.steps.last().map(|(b, _)| *b);
+        let new_steps = crate::port::cl_schedule_push(
+            from.workers,
+            &from.owner,
+            last_barrier,
+            after,
+            m,
+            per_step,
+            interval,
+            MAX_WORKERS,
+        )?;
+        let first = self.steps.len();
+        let count = new_steps.len();
+        for (at, workers, owner) in new_steps {
+            self.steps.push((at, Layout { workers, owner }));
+        }
+        self.rescales.push((first, count));
+        Ok(())
+    }
+    #[cfg(test)]
+    fn push_ref(
+        &mut self,
+        after: u64,
+        m: usize,
+        per_step: usize,
+        interval: u64,
+    ) -> Result<(), Error> {
         if m == 0 || m > MAX_WORKERS {
             return Err(Error::Limit("workers"));
         }
@@ -3334,4 +3374,43 @@ fn refs_with(state: &State<'_>, plan: &Plan, id: &ObjectId) -> Result<BTreeSet<O
         out.extend(parsed.batches());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_rendezvous_matches_reference() {
+        for key in [0i64, -1, 1, 42, i64::MIN, i64::MAX] {
+            assert_eq!(bin_of(key), bin_of_ref(key));
+        }
+        for workers in [1usize, 2, 3, 7, 16, 64] {
+            assert_eq!(Layout::uniform(workers), Layout::uniform_ref(workers));
+        }
+    }
+
+    #[test]
+    fn schedule_push_matches_reference() {
+        for (init, ops) in [
+            (2usize, vec![(10u64, 4usize, 16usize, 5u64), (50, 2, 0, 1)]),
+            (4, vec![(0, 0, 1, 1)]),
+            (4, vec![(0, MAX_WORKERS + 1, 1, 1)]),
+            (4, vec![(0, 4, 1, 1)]),
+            (2, vec![(10, 4, 8, u64::MAX)]),
+            (2, vec![(10, 4, 32, 2), (12, 3, 16, 1)]),
+        ] {
+            let mut a = Schedule::new(init);
+            let mut b = Schedule::new(init);
+            for (after, m, per_step, interval) in ops {
+                let ra = a.push(after, m, per_step, interval);
+                let rb = b.push_ref(after, m, per_step, interval);
+                assert_eq!(ra, rb);
+                if ra.is_ok() {
+                    assert_eq!(a.steps, b.steps);
+                    assert_eq!(a.rescales, b.rescales);
+                }
+            }
+        }
+    }
 }

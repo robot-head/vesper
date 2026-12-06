@@ -3711,6 +3711,54 @@ fn callee_findings_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+/// Second-class `dyn` parameters (#5986, D3c of #5978): `dyn_trait::lower`
+/// turns each `p: dyn Trait` into a hidden bounded type parameter whose calls
+/// name `vtable$Trait$method` stubs, and no `dyn` generic is monomorphized.
+/// Valid sources certify (`post-checks`); every rejected use matches Rust or
+/// declines.
+const DYN_TRAITS: &str = "struct Circle { r: i64 } struct Rect { w: i64, h: i64 } trait Shape { fn area(in self) -> i64; fn sides(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { wrapping_mul(wrapping_mul(self.r, self.r), 3) } fn sides(in self) -> i64 { 0 } } impl Shape for Rect { fn area(in self) -> i64 { wrapping_mul(self.w, self.h) } fn sides(in self) -> i64 { 4 } } impl Shape for i64 { fn area(in self) -> i64 { self } fn sides(in self) -> i64 { 1 } } ";
+
+const DYN_SOURCES: &[&str] = &[
+    // Valid: one body, several implementing types, forwarding and trait paths.
+    "{T}fn describe(in s: dyn Shape) -> i64 { wrapping_add(wrapping_mul(s.area(), 10), s.sides()) } fn twice(in s: dyn Shape) -> i64 { wrapping_add(describe(in s), Shape::area(s)) } fn main() -> i64 { let c = Circle { r: 2 }; let r = Rect { w: 3, h: 5 }; let n: i64 = 7; wrapping_add(wrapping_add(describe(in c), describe(in r)), twice(in n)) }",
+    "struct Counter { n: i64, steps: i64 } trait Bump { fn bump(inout self, by: i64); fn get(in self) -> i64; } impl Bump for Counter { fn bump(inout self, by: i64) { self.n = wrapping_add(self.n, by); self.steps = wrapping_add(self.steps, 1); } fn get(in self) -> i64 { wrapping_add(wrapping_mul(self.n, 100), self.steps) } } fn twice(inout b: dyn Bump) { b.bump(5); b.bump(7); } fn thrice(inout b: dyn Bump) { twice(inout b); b.bump(1); } fn main() -> i64 { let mut c = Counter { n: 1, steps: 0 }; thrice(inout c); c.get() }",
+    "struct Circle { r: i64 } struct Square { s: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for Circle { fn area(in self) -> i64 { wrapping_mul(self.r, 3) } } impl Shape for Square { fn area(in self) -> i64 { wrapping_mul(self.s, self.s) } } fn scaled[T](in k: T, in s: dyn Shape) -> i64 where T: Shape { wrapping_mul(k.area(), s.area()) } fn pick[T: Shape](in a: T, in b: T) -> i64 { wrapping_add(scaled(in a, in b), scaled(in b, in a)) } fn main() -> i64 { let c = Circle { r: 2 }; let q = Square { s: 3 }; wrapping_add(wrapping_mul(scaled(in c, in q), 1000), pick(in q, in q)) }",
+    // A shadowing binding is an ordinary local.
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { let s = 4; wrapping_add(s, 1) } fn main() -> i64 { let p = P { x: 1 }; f(in p) }",
+    // Rejected: `dyn` outside parameter position (E0632).
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> dyn Shape { s } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } struct Holder { s: dyn Shape } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in p: P) -> i64 { let s: dyn Shape = p; 0 } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: Option[dyn Shape]) -> i64 { 0 } fn main() -> i64 { 0 }",
+    // Rejected: escaping values (E0631) and mismatches.
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { let t = s; 0 } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { let t = (s, 1); 0 } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { return s; } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn id[T](in x: T) -> i64 { 0 } fn f(in s: dyn Shape) -> i64 { id(in s) } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn g(in p: P) -> i64 { p.x } fn f(in s: dyn Shape) -> i64 { g(in s) } fn main() -> i64 { 0 }",
+    // Rejected: not object safe (E0630), no conformance (E0608), a generic
+    // type coerced before instantiation (E0633).
+    "trait T1 { fn m[U](in self, in u: U) -> i64; } fn f(in x: dyn T1) -> i64 { 0 } fn main() -> i64 { 0 }",
+    "trait T1 { fn make() -> i64; } fn f(in x: dyn T1) -> i64 { 0 } fn main() -> i64 { 0 }",
+    "trait T1 { fn dup(in self) -> Self; } fn f(in x: dyn T1) -> i64 { 0 } fn main() -> i64 { 0 }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { s.area() } fn main() -> i64 { f(in true) }",
+    "struct P { x: i64 } trait Shape { fn area(in self) -> i64; } impl Shape for P { fn area(in self) -> i64 { self.x } } fn f(in s: dyn Shape) -> i64 { s.area() } fn g[T](in x: T) -> i64 { f(in x) } fn main() -> i64 { g(in P { x: 1 }) }",
+];
+
+#[test]
+fn dyn_parameters_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in DYN_SOURCES.iter().enumerate() {
+        tally.compare(&format!("dyn {i}"), &source.replace("{T}", DYN_TRAITS));
+    }
+    tally.report("dyn sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
 /// The sources of [`GENERIC_TRAIT_SOURCES`] the chain computes (rows or a clean
 /// world).
 const MIN_GENERIC_TRAIT_COMPUTED: usize = 16;
@@ -3801,6 +3849,166 @@ fn generic_trait_sources_match_rust_or_decline() {
     let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
     assert!(
         computed >= MIN_GENERIC_TRAIT_COMPUTED,
+        "{computed} computed: {:?}",
+        tally.declined
+    );
+}
+
+/// Boxed trait objects (#5986, D3c of #5978): `Box[dyn Trait]` is a value
+/// whose calls go through the trait's vtable stubs, and `Box::new[dyn
+/// Trait](x)` is the coercion.
+const DYN_BOX_SOURCES: &[&str] = &[
+    // Valid: boxed values, a boxed parameter, two types behind one object type.
+    "{T}fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Circle { r: 2 }); b.area() }",
+    "{T}fn total(in b: Box[dyn Shape]) -> i64 { wrapping_add(b.area(), b.sides()) } fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Rect { w: 3, h: 5 }); let c: Box[dyn Shape] = Box::new[dyn Shape](7); wrapping_add(total(in b), total(in c)) }",
+    // Rejected: no conformance, boxing a `dyn` value, a missing method.
+    "{T}fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](true); b.area() }",
+    "{T}fn f(in s: dyn Shape) -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](s); b.area() } fn main() -> i64 { f(in 3) }",
+    "{T}fn main() -> i64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Circle { r: 1 }); b.volume() }",
+];
+
+#[test]
+fn dyn_boxed_objects_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in DYN_BOX_SOURCES.iter().enumerate() {
+        tally.compare(&format!("dyn box {i}"), &source.replace("{T}", DYN_TRAITS));
+    }
+    tally.report("dyn boxed sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Inherent impls whose methods carry the impl's bounds
+/// (`impl [T: mod copy + Show] P[T] { .. }`): checked once generically, then
+/// instantiated like bounded functions, a method call naming the instance.
+const INHERENT_IMPL_SOURCES: &[&str] = &[
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] { fn total(in self) -> i64 { wrapping_add(self.a.show(), self.b.show()) } }
+     fn main() -> i64 { let p = P { a: 1, b: 2 }; p.total() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] {
+         fn first(in self) -> i64 { self.a.show() }
+         fn total(in self) -> i64 { wrapping_add(self.first(), self.b.show()) }
+     }
+     fn main() -> i64 { let p = P { a: 1, b: 2 }; wrapping_add(p.total(), p.first()) }",
+    "trait Show { fn show(in self) -> i64; }
+     copy struct W { v: i64 }
+     impl Show for W { fn show(in self) -> i64 { self.v } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] { fn total(in self) -> i64 { wrapping_add(self.a.show(), self.b.show()) } }
+     fn main() -> i64 { let p = P { a: W { v: 1 }, b: W { v: 2 } }; p.total() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct W { v: i64 }
+     impl Show for W { fn show(in self) -> i64 { self.v } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] { fn total(in self) -> i64 { wrapping_add(self.a.show(), self.b.show()) } }
+     fn main() -> i64 {
+         let x = P { a: 1, b: 2 };
+         let y = P { a: W { v: 3 }, b: W { v: 4 } };
+         wrapping_add(x.total(), y.total())
+     }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn with[U: mod copy + Show](in self, in u: U) -> i64 { wrapping_add(self.a.show(), u.show()) } }
+     fn main() -> i64 { let p = P { a: 1 }; p.with(2) }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     impl [T: mod copy + Show] P[T] { fn twice(in self) -> i64 { wrapping_add(self.get(), self.get()) } }
+     fn main() -> i64 { let p = P { a: 4 }; p.twice() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn use_it[T: mod copy + Show](p: P[T]) -> i64 { p.get() }
+     fn main() -> i64 { use_it(P { a: 7 }) }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     copy struct Q { p: P[i64] }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { let q = Q { p: P { a: 9 } }; q.p.get() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { let p = P { a: 2 }; (in p).get() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy] P[T] { fn raw(in self) -> T { self.a } }
+     fn main() -> i64 { let p = P { a: 2 }; p.raw() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct W { v: i64 }
+     impl W { fn get(in self) -> i64 { self.v } }
+     fn main() -> i64 { let w = W { v: 1 }; w.get() }",
+    "copy struct Square { side: i64 }
+     impl Ord for Square {}
+     copy struct Pair[T] { a: T, b: T }
+     impl [T: mod copy + Ord] Pair[T] {
+         fn larger(in self) -> T { match self.a.cmp(self.b) { Less => self.b, _ => self.a } }
+     }
+     fn main() -> i64 { let p = Pair { a: Square { side: 2 }, b: Square { side: 5 } }; p.larger().side }",
+    "copy struct Pair[T] { a: T, b: T }
+     impl [T: mod copy + Ord] Pair[T] {
+         fn larger(in self) -> T { match self.a.cmp(self.b) { Less => self.b, _ => self.a } }
+     }
+     fn main() -> i64 { let p = Pair { a: 1, b: 9 }; p.larger() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T, b: T }
+     impl [T: mod copy + Show] P[T] { fn total(in self) -> i64 { wrapping_add(self.a.show(), self.b.show()) } }
+     fn main() -> i64 { let p = P { a: true, b: false }; p.total() }",
+    "trait Show { fn show(in self) -> i64; }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { 0 }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Missing] P[T] { fn get(in self) -> i64 { 0 } }
+     fn main() -> i64 { 0 }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { let p = P { a: 1 }; p.nope() }",
+    "trait Show { fn show(in self) -> i64; }
+     impl Show for i64 { fn show(in self) -> i64 { self } }
+     copy struct P[T] { a: T }
+     impl [T: mod copy + Show] P[T] { fn get(in self) -> i64 { self.a.show() } }
+     fn main() -> i64 { let p = P { a: 1 }; p.get(1) }",
+];
+
+/// The sources of [`INHERENT_IMPL_SOURCES`] the chain computes (rows or a
+/// clean front end).
+const MIN_INHERENT_IMPL_COMPUTED: usize = 12;
+
+#[test]
+fn inherent_impl_sources_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in INHERENT_IMPL_SOURCES.iter().enumerate() {
+        tally.compare(&format!("inherent impl source {i}"), source);
+    }
+    tally.report("inherent impl sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_INHERENT_IMPL_COMPUTED,
         "{computed} computed: {:?}",
         tally.declined
     );

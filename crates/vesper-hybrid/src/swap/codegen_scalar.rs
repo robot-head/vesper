@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 mod codegen_scalar_binding;
 
 use super::{
-    Registry, Swap, aggregate_facts, env_off, foreign_facts, handler_facts, ir_words, on, open,
-    pass,
+    Registry, Swap, aggregate_facts, env_off, foreign_facts, handler_facts, ir_words, on, pass,
 };
 
 /// `scalar` requests (scalars, locals, control flow) the Vesper module
@@ -254,7 +253,6 @@ fn leaves_to_walk(world: &vesper::check::World, function: &str) -> bool {
         vesper::lean::visit_exprs(body, &mut |e| {
             found |= match &e.kind {
                 ExprKind::Handle { .. } => true,
-                ExprKind::Binary(op, ..) => op == SATURATING_MULTIPLY,
                 ExprKind::Call { args, .. } => borrows_inout_projection(args),
                 _ => false,
             };
@@ -288,9 +286,6 @@ fn borrows_inout_projection(args: &[vesper::ast::Arg]) -> bool {
 
 // The prefix of a generator's frame type, whose methods carry it.
 const GENERATOR_FRAME_PREFIX: &str = "_generator_frame_";
-
-// The saturating multiply operator.
-const SATURATING_MULTIPLY: &str = "*|";
 
 /// The `body` hook of `vesper::codegen_swap` from `modules/codegen_scalar`
 /// (#2094): a function the walk lends whole (a plain scalar frame) is
@@ -381,7 +376,7 @@ fn vesper_body(lent: &mut vesper::codegen_swap::Lent<'_, '_>) -> Result<bool, St
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
     pass("scalar", "codegen-scalar", "#5280"),
-    open("body", "0 diffs; no flip-gate configuration"),
+    pass("body", "codegen-body", "#6174"),
 ];
 
 pub(super) fn register(r: &mut Registry) {

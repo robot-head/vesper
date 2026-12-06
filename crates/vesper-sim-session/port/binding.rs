@@ -850,6 +850,9 @@ unsafe extern "C" {
     fn vesper_sim_scan_result_valid_bytes(s: *mut u64) -> i64;
     fn vesper_sim_sha256(bytes: *mut u64) -> i64;
     fn vesper_sim_short_header(first_byte: i64, dcid: i64, pkt_num: i64) -> i64;
+    fn vesper_sim_sim_canonical_json(result: *mut u64, text: *mut u64) -> i64;
+    fn vesper_sim_sim_canonical_json_sha256_hex(result: *mut u64, text: *mut u64) -> i64;
+    fn vesper_sim_sim_event_budget_allows(trace_len: i64, model_trace_len: i64, additional: i64, max_events: i64) -> i64;
     fn vesper_sim_sim_failure_table_clone(result: *mut u64, t: *mut u64) -> i64;
     fn vesper_sim_sim_failure_table_new(result: *mut u64, rules: *mut u64) -> i64;
     fn vesper_sim_sim_failure_table_next(result: *mut u64, t: *mut u64, target_id: i64, op: i64) -> i64;
@@ -861,15 +864,27 @@ unsafe extern "C" {
     fn vesper_sim_sim_process_table_len(t: *mut u64) -> i64;
     fn vesper_sim_sim_process_table_new(result: *mut u64, n: i64, max_epochs: i64) -> i64;
     fn vesper_sim_sim_process_table_restart(result: *mut u64, t: *mut u64, p: i64) -> i64;
+    fn vesper_sim_sim_run_step_gate(steps: i64, max_steps: i64, dispatches: i64, max_dispatches: i64) -> i64;
+    fn vesper_sim_sim_sha256_hex(bytes: *mut u64) -> i64;
     fn vesper_sim_sim_umem_hex(bytes: *mut u64) -> i64;
+    fn vesper_sim_sim_valid_cancel_after(after_submissions: i64) -> i64;
+    fn vesper_sim_sim_valid_fault_time(at_ns: i64, max_virtual_ns: i64) -> i64;
+    fn vesper_sim_sim_valid_log_name(name: *mut u64) -> i64;
+    fn vesper_sim_sim_valid_scenario_format(format: *mut u64) -> i64;
+    fn vesper_sim_sim_valid_task_name(name: *mut u64) -> i64;
+    fn vesper_sim_sim_valid_value_depth(depth: i64) -> i64;
     fn vesper_sim_sim_validate_log_bounds(max_records: i64, max_bytes: i64, max_record_bytes: i64) -> i64;
     fn vesper_sim_sim_validate_model_bounds(max_events: i64, max_epochs: i64, max_instances: i64, n_processes: i64, n_logs: i64, n_networks: i64, n_faults: i64, n_failures: i64) -> i64;
+    fn vesper_sim_sim_validate_model_budgets(crashes: i64, max_epochs: i64, instances: i64, max_instances: i64) -> i64;
     fn vesper_sim_sim_validate_network_bounds(max_in_flight: i64, max_inbox: i64, max_message_bytes: i64, timeout_code: i64, unreachable_code: i64) -> i64;
     fn vesper_sim_sim_validate_process_timeline(result: *mut u64, events: *mut u64) -> i64;
+    fn vesper_sim_sim_validate_scenario_counts(script_entries: i64, initial_tasks: i64, restart_tasks: i64) -> i64;
+    fn vesper_sim_sim_validate_scenario_header(version: i64, has_model: i64, has_warp: i64, fuel: i64, max_operations_per_task: i64, max_dispatches: i64, task_count: i64, binding_count: i64) -> i64;
     fn vesper_sim_sim_validate_warp_ack_path(ack_every: i64, max_ack_delay_ns: i64, max_ranges: i64, frame_bytes: i64, headroom: i64) -> i64;
     fn vesper_sim_sim_validate_warp_bounds(max_in_flight: i64, max_leases: i64, n_nics: i64, n_links: i64, n_flows: i64, n_events: i64) -> i64;
     fn vesper_sim_sim_validate_warp_flow(result: *mut u64, malformed_ppm: i64, unknown_cid_ppm: i64, payload_bytes: i64, frame_bytes: i64, headroom: i64, bursts: i64, burst_packets: i64, burst_interval_ns: i64, start_ns: i64, first_pn: i64, max_virtual_ns: i64, acc_packets: i64) -> i64;
     fn vesper_sim_sim_validate_warp_link_params(loss_ppm: i64, dup_ppm: i64, reorder_ppm: i64, ge_g2b: i64, ge_b2g: i64, ge_lg: i64, ge_lb: i64, buffer_packets: i64, rate_bps: i64) -> i64;
+    fn vesper_sim_sim_value_uint_in_range(n: i64, bits: i64) -> i64;
     fn vesper_sim_sim_warp_admit_allows(in_flight: i64, egress_in_flight: i64, max_in_flight: i64) -> i64;
     fn vesper_sim_sim_warp_burst_packet(result: *mut u64, rng: *mut u64, cid: i64, pkt_num: i64, malformed_ppm: i64, unknown_cid_ppm: i64, payload_bytes: i64) -> i64;
     fn vesper_sim_splitmix_chance(state: *mut u64, ppm: i64) -> i64;
@@ -1297,6 +1312,35 @@ pub fn short_header(first_byte: u8, dcid: u64, pkt_num: u64) -> Vec<u8> {
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
+/// Calls `sim_canonical_json` of the Vesper library `sim` (`vesper_sim_sim_canonical_json`).
+pub fn sim_canonical_json(text: &str) -> (bool, Vec<u8>) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_sim_sim_canonical_json` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(text, |view_text| unsafe { vesper_sim_sim_canonical_json(result.as_mut_ptr(), view_text) });
+    (<bool as Abi>::get(&result[0..]), unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, result[1]) })
+}
+
+/// Calls `sim_canonical_json_sha256_hex` of the Vesper library `sim` (`vesper_sim_sim_canonical_json_sha256_hex`).
+pub fn sim_canonical_json_sha256_hex(text: &str) -> (bool, Vec<u8>) {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_sim_sim_canonical_json_sha256_hex` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(text, |view_text| unsafe { vesper_sim_sim_canonical_json_sha256_hex(result.as_mut_ptr(), view_text) });
+    (<bool as Abi>::get(&result[0..]), unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, result[1]) })
+}
+
+/// Calls `sim_event_budget_allows` of the Vesper library `sim` (`vesper_sim_sim_event_budget_allows`).
+pub fn sim_event_budget_allows(trace_len: u64, model_trace_len: u64, additional: u64, max_events: u64) -> bool {
+    // SAFETY: `vesper_sim_sim_event_budget_allows` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_event_budget_allows(trace_len as i64, model_trace_len as i64, additional as i64, max_events as i64) };
+    raw != 0
+}
+
 /// Calls `sim_failure_table_clone` of the Vesper library `sim` (`vesper_sim_sim_failure_table_clone`).
 pub fn sim_failure_table_clone(t: &vesper__sim_2session__failure__FailureTable) -> vesper__sim_2session__failure__FailureTable {
     let mut result = [0u64; 3];
@@ -1409,6 +1453,24 @@ pub fn sim_process_table_restart(t: &mut vesper__sim_2session__process__ProcessT
     <(u8, u64) as Abi>::get(&result[0..])
 }
 
+/// Calls `sim_run_step_gate` of the Vesper library `sim` (`vesper_sim_sim_run_step_gate`).
+pub fn sim_run_step_gate(steps: u64, max_steps: u64, dispatches: u64, max_dispatches: u64) -> u8 {
+    // SAFETY: `vesper_sim_sim_run_step_gate` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_run_step_gate(steps as i64, max_steps as i64, dispatches as i64, max_dispatches as i64) };
+    raw as u8
+}
+
+/// Calls `sim_sha256_hex` of the Vesper library `sim` (`vesper_sim_sim_sha256_hex`).
+pub fn sim_sha256_hex(bytes: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_sim_sim_sha256_hex` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_sim_sim_sha256_hex(view_bytes) });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
 /// Calls `sim_umem_hex` of the Vesper library `sim` (`vesper_sim_sim_umem_hex`).
 pub fn sim_umem_hex(bytes: &[u8]) -> Vec<u8> {
     // SAFETY: `vesper_sim_sim_umem_hex` has exactly this signature in the export ABI; every
@@ -1416,6 +1478,60 @@ pub fn sim_umem_hex(bytes: &[u8]) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_sim_sim_umem_hex(view_bytes) });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `sim_valid_cancel_after` of the Vesper library `sim` (`vesper_sim_sim_valid_cancel_after`).
+pub fn sim_valid_cancel_after(after_submissions: u64) -> bool {
+    // SAFETY: `vesper_sim_sim_valid_cancel_after` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_valid_cancel_after(after_submissions as i64) };
+    raw != 0
+}
+
+/// Calls `sim_valid_fault_time` of the Vesper library `sim` (`vesper_sim_sim_valid_fault_time`).
+pub fn sim_valid_fault_time(at_ns: u64, max_virtual_ns: u64) -> bool {
+    // SAFETY: `vesper_sim_sim_valid_fault_time` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_valid_fault_time(at_ns as i64, max_virtual_ns as i64) };
+    raw != 0
+}
+
+/// Calls `sim_valid_log_name` of the Vesper library `sim` (`vesper_sim_sim_valid_log_name`).
+pub fn sim_valid_log_name(name: &str) -> bool {
+    // SAFETY: `vesper_sim_sim_valid_log_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(name, |view_name| unsafe { vesper_sim_sim_valid_log_name(view_name) });
+    raw != 0
+}
+
+/// Calls `sim_valid_scenario_format` of the Vesper library `sim` (`vesper_sim_sim_valid_scenario_format`).
+pub fn sim_valid_scenario_format(format: &str) -> bool {
+    // SAFETY: `vesper_sim_sim_valid_scenario_format` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(format, |view_format| unsafe { vesper_sim_sim_valid_scenario_format(view_format) });
+    raw != 0
+}
+
+/// Calls `sim_valid_task_name` of the Vesper library `sim` (`vesper_sim_sim_valid_task_name`).
+pub fn sim_valid_task_name(name: &str) -> bool {
+    // SAFETY: `vesper_sim_sim_valid_task_name` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_str(name, |view_name| unsafe { vesper_sim_sim_valid_task_name(view_name) });
+    raw != 0
+}
+
+/// Calls `sim_valid_value_depth` of the Vesper library `sim` (`vesper_sim_sim_valid_value_depth`).
+pub fn sim_valid_value_depth(depth: u64) -> bool {
+    // SAFETY: `vesper_sim_sim_valid_value_depth` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_valid_value_depth(depth as i64) };
+    raw != 0
 }
 
 /// Calls `sim_validate_log_bounds` of the Vesper library `sim` (`vesper_sim_sim_validate_log_bounds`).
@@ -1436,6 +1552,15 @@ pub fn sim_validate_model_bounds(max_events: u64, max_epochs: u64, max_instances
     raw as u8
 }
 
+/// Calls `sim_validate_model_budgets` of the Vesper library `sim` (`vesper_sim_sim_validate_model_budgets`).
+pub fn sim_validate_model_budgets(crashes: u64, max_epochs: u64, instances: u64, max_instances: u64) -> u8 {
+    // SAFETY: `vesper_sim_sim_validate_model_budgets` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_validate_model_budgets(crashes as i64, max_epochs as i64, instances as i64, max_instances as i64) };
+    raw as u8
+}
+
 /// Calls `sim_validate_network_bounds` of the Vesper library `sim` (`vesper_sim_sim_validate_network_bounds`).
 pub fn sim_validate_network_bounds(max_in_flight: u64, max_inbox: u64, max_message_bytes: u64, timeout_code: u64, unreachable_code: u64) -> u8 {
     // SAFETY: `vesper_sim_sim_validate_network_bounds` has exactly this signature in the export ABI; every
@@ -1453,6 +1578,24 @@ pub fn sim_validate_process_timeline(events: &[u64]) -> (bool, u64) {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(events, |view_events| unsafe { vesper_sim_sim_validate_process_timeline(result.as_mut_ptr(), view_events) });
     <(bool, u64) as Abi>::get(&result[0..])
+}
+
+/// Calls `sim_validate_scenario_counts` of the Vesper library `sim` (`vesper_sim_sim_validate_scenario_counts`).
+pub fn sim_validate_scenario_counts(script_entries: u64, initial_tasks: u64, restart_tasks: u64) -> u32 {
+    // SAFETY: `vesper_sim_sim_validate_scenario_counts` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_validate_scenario_counts(script_entries as i64, initial_tasks as i64, restart_tasks as i64) };
+    raw as u32
+}
+
+/// Calls `sim_validate_scenario_header` of the Vesper library `sim` (`vesper_sim_sim_validate_scenario_header`).
+pub fn sim_validate_scenario_header(version: u32, has_model: bool, has_warp: bool, fuel: u64, max_operations_per_task: u64, max_dispatches: u64, task_count: u64, binding_count: u64) -> u32 {
+    // SAFETY: `vesper_sim_sim_validate_scenario_header` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_validate_scenario_header(version as i64, has_model as i64, has_warp as i64, fuel as i64, max_operations_per_task as i64, max_dispatches as i64, task_count as i64, binding_count as i64) };
+    raw as u32
 }
 
 /// Calls `sim_validate_warp_ack_path` of the Vesper library `sim` (`vesper_sim_sim_validate_warp_ack_path`).
@@ -1490,6 +1633,15 @@ pub fn sim_validate_warp_link_params(loss_ppm: u64, dup_ppm: u64, reorder_ppm: u
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_sim_sim_validate_warp_link_params(loss_ppm as i64, dup_ppm as i64, reorder_ppm as i64, ge_g2b as i64, ge_b2g as i64, ge_lg as i64, ge_lb as i64, buffer_packets as i64, rate_bps as i64) };
     raw as u8
+}
+
+/// Calls `sim_value_uint_in_range` of the Vesper library `sim` (`vesper_sim_sim_value_uint_in_range`).
+pub fn sim_value_uint_in_range(n: u64, bits: u32) -> bool {
+    // SAFETY: `vesper_sim_sim_value_uint_in_range` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_sim_sim_value_uint_in_range(n as i64, bits as i64) };
+    raw != 0
 }
 
 /// Calls `sim_warp_admit_allows` of the Vesper library `sim` (`vesper_sim_sim_warp_admit_allows`).

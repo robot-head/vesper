@@ -3449,25 +3449,94 @@ enum Target {
     Stack { frame: u8, at: usize },
 }
 
+#[cfg(vesper_port)]
+#[allow(dead_code)]
 fn byte_mask(first: usize, n: usize) -> u8 {
+    crate::port::ffi::verifier_byte_mask(first as u64, n as u64) as u8
+}
+
+#[cfg(not(vesper_port))]
+#[allow(dead_code)]
+fn byte_mask(first: usize, n: usize) -> u8 {
+    byte_mask_reference(first, n)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+#[allow(dead_code)]
+fn byte_mask_reference(first: usize, n: usize) -> u8 {
     let m: u16 = ((1u16 << n) - 1) << first;
     m as u8
 }
 
 /// The kernel's rounding of a subprogram's stack depth (at least one
 /// granule of `STACK_DEPTH_ALIGN` bytes).
+#[cfg(vesper_port)]
 pub(crate) fn round_stack(d: u32) -> u32 {
+    crate::port::ffi::verifier_round_stack(d as u64) as u32
+}
+
+#[cfg(not(vesper_port))]
+pub(crate) fn round_stack(d: u32) -> u32 {
+    round_stack_reference(d)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+pub(crate) fn round_stack_reference(d: u32) -> u32 {
     d.max(1).div_ceil(STACK_DEPTH_ALIGN) * STACK_DEPTH_ALIGN
 }
 
+#[cfg(vesper_port)]
+fn reg_or_null_tag_and_id(p: &RegType) -> (u64, u64) {
+    const T_OTHER: u64 = 0;
+    const T_MAP_VALUE_OR_NULL: u64 = 9;
+    const T_MEM_OR_NULL: u64 = 11;
+    const T_SOCKET_OR_NULL: u64 = 14;
+    match *p {
+        RegType::MapValueOrNull { id, .. } => (T_MAP_VALUE_OR_NULL, u64::from(id)),
+        RegType::MemOrNull { id, .. } => (T_MEM_OR_NULL, u64::from(id)),
+        RegType::SocketOrNull { id, .. } => (T_SOCKET_OR_NULL, u64::from(id)),
+        _ => (T_OTHER, 0),
+    }
+}
+
+#[cfg(vesper_port)]
+#[allow(dead_code)]
 fn is_or_null(p: &RegType) -> bool {
+    let (tag, _) = reg_or_null_tag_and_id(p);
+    crate::port::ffi::verifier_reg_is_or_null(tag)
+}
+
+#[cfg(not(vesper_port))]
+#[allow(dead_code)]
+fn is_or_null(p: &RegType) -> bool {
+    is_or_null_reference(p)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+#[allow(dead_code)]
+fn is_or_null_reference(p: &RegType) -> bool {
     matches!(
         p,
         RegType::MapValueOrNull { .. } | RegType::MemOrNull { .. } | RegType::SocketOrNull { .. }
     )
 }
 
+#[cfg(vesper_port)]
+#[allow(dead_code)]
 fn null_id(p: &RegType) -> u32 {
+    let (tag, id) = reg_or_null_tag_and_id(p);
+    crate::port::ffi::verifier_reg_null_id(tag, id) as u32
+}
+
+#[cfg(not(vesper_port))]
+#[allow(dead_code)]
+fn null_id(p: &RegType) -> u32 {
+    null_id_reference(p)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+#[allow(dead_code)]
+fn null_id_reference(p: &RegType) -> u32 {
     match *p {
         RegType::MapValueOrNull { id, .. }
         | RegType::MemOrNull { id, .. }
@@ -3535,4 +3604,202 @@ pub fn refine_jmp(
 /// Used by tests: the abstract value of a constant.
 pub fn sext_imm(imm: i32, bits: u32) -> u64 {
     crate::port::ffi::verifier_sext_imm(imm, bits)
+}
+
+#[cfg(all(test, vesper_port))]
+mod round_stack_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_round_stack_matches_reference() {
+        for d in [
+            0u32,
+            1,
+            2,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            512,
+            513,
+            u32::MAX - 32,
+            u32::MAX - 31,
+            u32::MAX,
+        ] {
+            assert_eq!(round_stack(d), round_stack_reference(d), "d={d}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_round_stack() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(round_stack(129));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(round_stack_reference(129));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "verifier::round_stack port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod byte_mask_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_byte_mask_matches_reference() {
+        for first in 0usize..=8 {
+            for n in 0usize..=8 {
+                assert_eq!(
+                    byte_mask(first, n),
+                    byte_mask_reference(first, n),
+                    "first={first}, n={n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_byte_mask() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box(byte_mask(2, 4));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box(byte_mask_reference(2, 4));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "verifier::byte_mask port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+}
+
+#[cfg(all(test, vesper_port))]
+mod or_null_differential {
+    use super::*;
+
+    #[test]
+    fn vesper_is_or_null_and_null_id_match_reference() {
+        let cases = [
+            RegType::NotInit,
+            RegType::Scalar(Scalar::konst(42)),
+            RegType::MapValueOrNull { map: 0, id: 7 },
+            RegType::MemOrNull {
+                size: 16,
+                id: 11,
+                ref_id: 3,
+            },
+            RegType::SocketOrNull { id: 19, ref_id: 5 },
+            RegType::Socket { ref_id: 5 },
+        ];
+        for r in &cases {
+            assert_eq!(is_or_null(r), is_or_null_reference(r), "r={r:?}");
+            assert_eq!(null_id(r), null_id_reference(r), "r={r:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_or_null() {
+        const WARMUP: usize = 200;
+        const ITERS: usize = 50_000;
+        const EPOCHS: usize = 7;
+        let r = RegType::MemOrNull {
+            size: 16,
+            id: 11,
+            ref_id: 3,
+        };
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            for _ in 0..WARMUP {
+                f();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut port = || {
+            let _ = std::hint::black_box((is_or_null(&r), null_id(&r)));
+        };
+        let mut rust = || {
+            let _ = std::hint::black_box((is_or_null_reference(&r), null_id_reference(&r)));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (
+                time(&mut port),
+                time(&mut rust),
+                time(&mut rust),
+                time(&mut port),
+            );
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "verifier::or_null port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
 }

@@ -16,6 +16,7 @@
 // outcome, never a raise.
 
 use self::failure::{FailureTable, failure_table_clone, failure_table_new, failure_table_next};
+use self::json::{canonical_json};
 use self::process::{
     ProcessTable, process_table_clone, process_table_crash, process_table_crashes,
     process_table_epoch, process_table_is_up, process_table_len, process_table_new,
@@ -1926,4 +1927,259 @@ pub fn sim_validate_warp_flow(
         return (FLOW_ERR_PN_RANGE, acc_packets);
     }
     (FLOW_OK, next_acc)
+}
+
+// ---------------------------------------------------------------------------
+// Part 10: canonical JSON (json.ves, src/scenario.rs `canonical`) and the
+// SHA-256 hex digests (src/program.rs `sha256_hex` and the replay identity
+// digests in src/identity.rs).
+
+// Whether `text` is JSON, and its canonical form (empty when it is not).
+pub fn sim_canonical_json(in text: Str) -> (bool, ChunkSeq[u8]) {
+    match canonical_json(in text.as_bytes()) {
+        Option::Some(canonical) => (true, canonical),
+        Option::None => (false, ChunkSeq::new[u8]()),
+    }
+}
+
+// Lowercase hex of the SHA-256 of `bytes`.
+pub fn sim_sha256_hex(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let digest = sha256_digest(in bytes);
+    sim_umem_hex(in digest.as_slice())
+}
+
+// Whether `text` is JSON, and the lowercase hex SHA-256 of its canonical
+// form (empty when it is not).
+pub fn sim_canonical_json_sha256_hex(in text: Str) -> (bool, ChunkSeq[u8]) {
+    match canonical_json(in text.as_bytes()) {
+        Option::Some(canonical) => (true, sim_sha256_hex(in canonical.as_slice())),
+        Option::None => (false, ChunkSeq::new[u8]()),
+    }
+}
+
+const SCENARIO_V1: u32 = 1;
+const SCENARIO_V2: u32 = 2;
+const SCENARIO_V3: u32 = 3;
+const SCENARIO_MAX_TASKS: u64 = 64;
+const SCENARIO_MAX_BINDINGS: u64 = 256;
+const SCENARIO_MAX_FUEL: u64 = 1000000000;
+const SCENARIO_MAX_OPERATIONS: u64 = 1000000;
+const SCENARIO_MAX_DISPATCHES: u64 = 1000000;
+
+const HDR_OK: u32 = 0;
+const HDR_V1_HAS_MODEL: u32 = 1;
+const HDR_V2_NEEDS_MODEL: u32 = 2;
+const HDR_V2_HAS_WARP: u32 = 3;
+const HDR_V3_NEEDS_WARP: u32 = 4;
+const HDR_BAD_VERSION: u32 = 5;
+const HDR_BAD_FUEL: u32 = 6;
+const HDR_BAD_OPS: u32 = 7;
+const HDR_BAD_DISPATCHES: u32 = 8;
+const HDR_BAD_TASKS: u32 = 9;
+const HDR_BAD_BINDINGS: u32 = 10;
+
+// `scenario::validate`: validates scenario version/model/warp pairing and limits.
+pub fn sim_validate_scenario_header(
+    version: u32,
+    has_model: bool,
+    has_warp: bool,
+    fuel: u64,
+    max_operations_per_task: u64,
+    max_dispatches: u64,
+    task_count: u64,
+    binding_count: u64
+) -> u32 {
+    if version == SCENARIO_V1 {
+        if has_model {
+            return HDR_V1_HAS_MODEL;
+        }
+    } else if version == SCENARIO_V2 {
+        if !has_model {
+            return HDR_V2_NEEDS_MODEL;
+        }
+        if has_warp {
+            return HDR_V2_HAS_WARP;
+        }
+    } else if version == SCENARIO_V3 {
+        if !has_model || !has_warp {
+            return HDR_V3_NEEDS_WARP;
+        }
+    } else {
+        return HDR_BAD_VERSION;
+    }
+    if fuel == 0 || fuel > SCENARIO_MAX_FUEL {
+        return HDR_BAD_FUEL;
+    }
+    if max_operations_per_task == 0 || max_operations_per_task > SCENARIO_MAX_OPERATIONS {
+        return HDR_BAD_OPS;
+    }
+    if max_dispatches == 0 || max_dispatches > SCENARIO_MAX_DISPATCHES {
+        return HDR_BAD_DISPATCHES;
+    }
+    if task_count == 0 || task_count > SCENARIO_MAX_TASKS {
+        return HDR_BAD_TASKS;
+    }
+    if binding_count > SCENARIO_MAX_BINDINGS {
+        return HDR_BAD_BINDINGS;
+    }
+    HDR_OK
+}
+
+const VALUE_U8_BITS: u32 = 8;
+const VALUE_U32_BITS: u32 = 32;
+const VALUE_U64_BITS: u32 = 64;
+const VALUE_U8_MAX: u64 = 255;
+const VALUE_U32_MAX: u64 = 4294967295;
+
+// `value::decode_at`: returns true iff `n` fits in `bits` (8, 32, or 64).
+pub fn sim_value_uint_in_range(n: u64, bits: u32) -> bool {
+    if bits == VALUE_U8_BITS {
+        return n <= VALUE_U8_MAX;
+    }
+    if bits == VALUE_U32_BITS {
+        return n <= VALUE_U32_MAX;
+    }
+    bits == VALUE_U64_BITS
+}
+
+const ASCII_AT: u8 = 64;
+
+// `scenario::task_plan`: returns true iff `name` is non-empty and free of `@`.
+pub fn sim_valid_task_name(in name: Str) -> bool {
+    let bytes = name.as_bytes();
+    let n: u64 = bytes.len();
+    if n == 0 {
+        return false;
+    }
+    for i in 0..n {
+        let b: u8 = match bytes.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if b == ASCII_AT {
+            return false;
+        }
+    }
+    true
+}
+
+// `session::event_budget`: returns true iff `trace_len + model_trace_len + additional <= max_events`.
+pub fn sim_event_budget_allows(
+    trace_len: u64,
+    model_trace_len: u64,
+    additional: u64,
+    max_events: u64,
+) -> bool {
+    if trace_len > max_events {
+        return false;
+    }
+    let rem_after_trace: u64 = wrapping_sub(max_events, trace_len);
+    if model_trace_len > rem_after_trace {
+        return false;
+    }
+    additional <= wrapping_sub(rem_after_trace, model_trace_len)
+}
+
+const SCENARIO_MAX_SCRIPT_ENTRIES: u64 = 4096;
+const COUNTS_OK: u32 = 0;
+const COUNTS_BAD_SCRIPTS: u32 = 1;
+const COUNTS_BAD_TASKS: u32 = 2;
+
+// `scenario::validate`: checks total script entries and total task specs (initial + restart).
+pub fn sim_validate_scenario_counts(
+    script_entries: u64,
+    initial_tasks: u64,
+    restart_tasks: u64,
+) -> u32 {
+    if script_entries > SCENARIO_MAX_SCRIPT_ENTRIES {
+        return COUNTS_BAD_SCRIPTS;
+    }
+    if initial_tasks > SCENARIO_MAX_TASKS {
+        return COUNTS_BAD_TASKS;
+    }
+    if restart_tasks > wrapping_sub(SCENARIO_MAX_TASKS, initial_tasks) {
+        return COUNTS_BAD_TASKS;
+    }
+    COUNTS_OK
+}
+
+const BUDGET_OK: u8 = 0;
+const BUDGET_EPOCHS: u8 = 2;
+const BUDGET_INSTANCES: u8 = 3;
+
+// `model::validate`: checks crash count against `max_epochs` and task instances against `max_instances`.
+pub fn sim_validate_model_budgets(
+    crashes: u64,
+    max_epochs: u64,
+    instances: u64,
+    max_instances: u64,
+) -> u8 {
+    if crashes > max_epochs {
+        return BUDGET_EPOCHS;
+    }
+    if instances > max_instances {
+        return BUDGET_INSTANCES;
+    }
+    BUDGET_OK
+}
+
+const VALUE_MAX_DEPTH: u64 = 64;
+
+// `model::validate`: returns true iff a fault timestamp fits within `max_virtual_ns`.
+pub fn sim_valid_fault_time(at_ns: u64, max_virtual_ns: u64) -> bool {
+    at_ns <= max_virtual_ns
+}
+
+// `scenario::task_plan`: returns true iff a cancellation submission threshold is at least 1.
+pub fn sim_valid_cancel_after(after_submissions: u64) -> bool {
+    after_submissions > 0
+}
+
+// `value::{decode_at, encode_at}`: returns true iff `depth` is within the nesting limit.
+pub fn sim_valid_value_depth(depth: u64) -> bool {
+    depth <= VALUE_MAX_DEPTH
+}
+
+const STEP_GATE_OK: u8 = 0;
+const STEP_GATE_BUDGET: u8 = 1;
+const STEP_GATE_DISPATCH_LIMIT: u8 = 2;
+
+// `session::run`: checks per-call step budget and scenario dispatch limit.
+pub fn sim_run_step_gate(steps: u64, max_steps: u64, dispatches: u64, max_dispatches: u64) -> u8 {
+    if steps >= max_steps {
+        return STEP_GATE_BUDGET;
+    }
+    if dispatches >= max_dispatches {
+        return STEP_GATE_DISPATCH_LIMIT;
+    }
+    STEP_GATE_OK
+}
+
+// `model::validate`: returns true iff a log name is non-empty.
+pub fn sim_valid_log_name(in name: Str) -> bool {
+    name.as_bytes().len() > 0
+}
+
+// `scenario::validate`: returns true iff `format` equals `"vesper-sim-scenario"`.
+pub fn sim_valid_scenario_format(in format: Str) -> bool {
+    let actual = format.as_bytes();
+    let expected = "vesper-sim-scenario".as_bytes();
+    let n: u64 = expected.len();
+    if actual.len() != n {
+        return false;
+    }
+    for i in 0..n {
+        let a: u8 = match actual.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        let b: u8 = match expected.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        };
+        if a != b {
+            return false;
+        }
+    }
+    true
 }
