@@ -491,35 +491,21 @@ pub(crate) fn hex_array<const N: usize>(
     s: &str,
     what: &'static str,
 ) -> Result<[u8; N], AttestError> {
+    const HEX_OK: u64 = 0;
+    const HEX_ERR_LEN: u64 = 1;
     let b = s.as_bytes();
-    if b.len() != HEX_DIGITS_PER_BYTE * N {
-        return Err(collateral(
+    let mut out = [0u8; N];
+    match crate::port_binding::intel_hex_decode(b, &mut out) {
+        HEX_OK => Ok(out),
+        HEX_ERR_LEN => Err(collateral(
             what,
             format!(
                 "expected {} hex digits, got {}",
                 HEX_DIGITS_PER_BYTE * N,
                 b.len()
             ),
-        ));
-    }
-    let mut out = [0u8; N];
-    for (i, o) in out.iter_mut().enumerate() {
-        let hi = hex_digit(b[HEX_DIGITS_PER_BYTE * i]);
-        let lo = hex_digit(b[HEX_DIGITS_PER_BYTE * i + 1]);
-        match (hi, lo) {
-            (Some(h), Some(l)) => *o = (h << NIBBLE_BITS) | l,
-            _ => return Err(collateral(what, "non-hex digit".into())),
-        }
-    }
-    Ok(out)
-}
-
-fn hex_digit(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
+        )),
+        _ => Err(collateral(what, "non-hex digit".into())),
     }
 }
 
@@ -1173,16 +1159,6 @@ pub fn parse_pck_extensions(cert_der: &[u8]) -> Result<PckExtensions, AttestErro
 
 // ---------------------------------------------------------- evaluation --
 
-fn masked_eq(a: &[u8], b: &[u8], mask: &[u8]) -> bool {
-    crate::port_binding::intel_masked_eq(a, b, mask)
-}
-
-fn isv_status(levels: &[IsvTcbLevel], isv_svn: u16) -> Option<&IsvTcbLevel> {
-    let svns: Vec<u64> = levels.iter().map(|l| u64::from(l.isv_svn)).collect();
-    let idx = crate::port_binding::intel_isv_level_match(&svns, u64::from(isv_svn)) as usize;
-    levels.get(idx)
-}
-
 pub(crate) fn push_unique(out: &mut Vec<String>, ids: &[String]) {
     for id in ids {
         if !out.contains(id) {
@@ -1193,37 +1169,48 @@ pub(crate) fn push_unique(out: &mut Vec<String>, ids: &[String]) {
 
 /// Check the QE report against the QE identity and return its level.
 pub fn evaluate_qe(qe: &QeReportBody, identity: &QeIdentity) -> Result<IsvTcbLevel, AttestError> {
-    if qe.mr_signer != identity.mr_signer {
-        return Err(AttestError::CollateralMismatch {
-            what: "QE MRSIGNER",
-        });
-    }
-    if qe.isv_prod_id != identity.isv_prod_id {
-        return Err(AttestError::CollateralMismatch {
-            what: "QE ISVPRODID",
-        });
-    }
-    if qe.misc_select & identity.misc_select_mask
-        != identity.misc_select & identity.misc_select_mask
-    {
-        return Err(AttestError::CollateralMismatch {
-            what: "QE MISCSELECT",
-        });
-    }
-    if !masked_eq(
+    const QE_OK: u64 = 0;
+    const QE_ERR_MRSIGNER: u64 = 1;
+    const QE_ERR_ISVPRODID: u64 = 2;
+    const QE_ERR_MISCSELECT: u64 = 3;
+    const QE_ERR_ATTRIBUTES: u64 = 4;
+    let svns: Vec<u64> = identity
+        .levels
+        .iter()
+        .map(|l| u64::from(l.isv_svn))
+        .collect();
+    let res = crate::port_binding::intel_evaluate_qe(
+        &qe.mr_signer,
+        &identity.mr_signer,
+        u64::from(qe.isv_prod_id),
+        u64::from(identity.isv_prod_id),
+        u64::from(qe.misc_select),
+        u64::from(identity.misc_select),
+        u64::from(identity.misc_select_mask),
         &qe.attributes,
         &identity.attributes,
         &identity.attributes_mask,
-    ) {
-        return Err(AttestError::CollateralMismatch {
+        &svns,
+        u64::from(qe.isv_svn),
+    );
+    match res.status {
+        QE_OK => Ok(identity.levels[res.level_idx as usize].clone()),
+        QE_ERR_MRSIGNER => Err(AttestError::CollateralMismatch {
+            what: "QE MRSIGNER",
+        }),
+        QE_ERR_ISVPRODID => Err(AttestError::CollateralMismatch {
+            what: "QE ISVPRODID",
+        }),
+        QE_ERR_MISCSELECT => Err(AttestError::CollateralMismatch {
+            what: "QE MISCSELECT",
+        }),
+        QE_ERR_ATTRIBUTES => Err(AttestError::CollateralMismatch {
             what: "QE ATTRIBUTES",
-        });
-    }
-    isv_status(&identity.levels, qe.isv_svn)
-        .cloned()
-        .ok_or(AttestError::TcbLevelNotFound {
+        }),
+        _ => Err(AttestError::TcbLevelNotFound {
             what: "QE identity level for the QE ISVSVN",
-        })
+        }),
+    }
 }
 
 /// Evaluate the TCB status of `quote` (already signature-checked) against
@@ -1279,6 +1266,9 @@ fn evaluate_tdx_tcb_svn(
     let seam_attributes = quote.body.seam_attributes.to_le_bytes();
     let module_status;
     let mut module_advisories: &[String] = &[];
+    const QE_OK: u64 = 0;
+    const QE_ERR_MRSIGNER: u64 = 1;
+    const QE_ERR_ATTRIBUTES: u64 = 4;
     if use_identities {
         let want = format!("{TDX_MODULE_ID_PREFIX}{major:02X}");
         let m = tcb_info
@@ -1288,39 +1278,69 @@ fn evaluate_tdx_tcb_svn(
             .ok_or(AttestError::TcbLevelNotFound {
                 what: "TDX module identity for TEE_TCB_SVN[1]",
             })?;
-        if m.mr_signer != quote.body.mr_signer_seam {
-            return Err(AttestError::CollateralMismatch {
-                what: "TDX module MRSIGNER",
-            });
+        let svns: Vec<u64> = m.levels.iter().map(|l| u64::from(l.isv_svn)).collect();
+        let res = crate::port_binding::intel_evaluate_tdx_module(
+            true,
+            &m.mr_signer,
+            &quote.body.mr_signer_seam,
+            &seam_attributes,
+            &m.attributes,
+            &m.attributes_mask,
+            &svns,
+            u64::from(tee[TEE_TCB_SVN_MINOR]),
+        );
+        match res.status {
+            QE_OK => {
+                let level = &m.levels[res.level_idx as usize];
+                module_status = Some(level.status);
+                module_advisories = &level.advisory_ids;
+            }
+            QE_ERR_MRSIGNER => {
+                return Err(AttestError::CollateralMismatch {
+                    what: "TDX module MRSIGNER",
+                });
+            }
+            QE_ERR_ATTRIBUTES => {
+                return Err(AttestError::CollateralMismatch {
+                    what: "TDX module attributes",
+                });
+            }
+            _ => {
+                return Err(AttestError::TcbLevelNotFound {
+                    what: "TDX module level for TEE_TCB_SVN[0]",
+                });
+            }
         }
-        if !masked_eq(&seam_attributes, &m.attributes, &m.attributes_mask) {
-            return Err(AttestError::CollateralMismatch {
-                what: "TDX module attributes",
-            });
-        }
-        let level = isv_status(&m.levels, u16::from(tee[TEE_TCB_SVN_MINOR])).ok_or(
-            AttestError::TcbLevelNotFound {
-                what: "TDX module level for TEE_TCB_SVN[0]",
-            },
-        )?;
-        module_status = Some(level.status);
-        module_advisories = &level.advisory_ids;
     } else {
         let m = tcb_info
             .tdx_module
             .as_ref()
             .ok_or_else(|| collateral("tcbInfo.tdxModule", "missing".into()))?;
-        if m.mr_signer != quote.body.mr_signer_seam {
-            return Err(AttestError::CollateralMismatch {
-                what: "TDX module MRSIGNER",
-            });
+        let res = crate::port_binding::intel_evaluate_tdx_module(
+            false,
+            &m.mr_signer,
+            &quote.body.mr_signer_seam,
+            &seam_attributes,
+            &m.attributes,
+            &m.attributes_mask,
+            &[],
+            0,
+        );
+        match res.status {
+            QE_OK => {
+                module_status = None;
+            }
+            QE_ERR_MRSIGNER => {
+                return Err(AttestError::CollateralMismatch {
+                    what: "TDX module MRSIGNER",
+                });
+            }
+            _ => {
+                return Err(AttestError::CollateralMismatch {
+                    what: "TDX module attributes",
+                });
+            }
         }
-        if !masked_eq(&seam_attributes, &m.attributes, &m.attributes_mask) {
-            return Err(AttestError::CollateralMismatch {
-                what: "TDX module attributes",
-            });
-        }
-        module_status = None;
     }
 
     // Platform level.
@@ -1755,6 +1775,134 @@ mod port_differential {
                 assert_eq!(policy.check(status).is_ok(), rust_ok);
             }
         }
+
+        assert_eq!(
+            hex_array::<4>("0a1B2cFf", "test").unwrap(),
+            [0x0A, 0x1B, 0x2C, 0xFF]
+        );
+        assert!(hex_array::<4>("0a1b2c", "test").is_err());
+        assert!(hex_array::<4>("0a1b2cZZ", "test").is_err());
+
+        let base_id = QeIdentity {
+            issue_date: 0,
+            next_update: 100,
+            tcb_evaluation_data_number: 1,
+            misc_select: 0x01,
+            misc_select_mask: 0x0F,
+            attributes: [0x11; 16],
+            attributes_mask: [0xFF; 16],
+            mr_signer: [0x22; 32],
+            isv_prod_id: 3,
+            levels: vec![IsvTcbLevel {
+                isv_svn: 5,
+                tcb_date: 0,
+                status: TcbStatus::UpToDate,
+                advisory_ids: vec![],
+            }],
+        };
+        let base_qe = QeReportBody {
+            cpu_svn: [0; 16],
+            misc_select: 0x11,
+            attributes: [0x11; 16],
+            mr_enclave: [0; 32],
+            mr_signer: [0x22; 32],
+            isv_prod_id: 3,
+            isv_svn: 5,
+            report_data: [0; 64],
+        };
+        assert_eq!(
+            evaluate_qe(&base_qe, &base_id).unwrap().status,
+            TcbStatus::UpToDate
+        );
+        let mut qe_bad_signer = base_qe.clone();
+        qe_bad_signer.mr_signer[0] ^= 1;
+        assert!(evaluate_qe(&qe_bad_signer, &base_id).is_err());
+        let mut qe_bad_prod = base_qe.clone();
+        qe_bad_prod.isv_prod_id = 4;
+        assert!(evaluate_qe(&qe_bad_prod, &base_id).is_err());
+        let mut qe_bad_misc = base_qe.clone();
+        qe_bad_misc.misc_select = 0x02;
+        assert!(evaluate_qe(&qe_bad_misc, &base_id).is_err());
+        let mut qe_bad_attr = base_qe.clone();
+        qe_bad_attr.attributes[15] ^= 1;
+        assert!(evaluate_qe(&qe_bad_attr, &base_id).is_err());
+        let mut qe_low_svn = base_qe;
+        qe_low_svn.isv_svn = 4;
+        assert!(evaluate_qe(&qe_low_svn, &base_id).is_err());
+
+        let m_mrsigner = [0x33u8; 48];
+        let mut q_mrsigner = m_mrsigner;
+        let seam_attrs = [0x12u8; 8];
+        let m_attrs = [0x12u8; 8];
+        let m_mask = [0xFFu8; 8];
+        let mod_svns = [5u64, 2];
+        let ok = crate::port_binding::intel_evaluate_tdx_module(
+            true,
+            &m_mrsigner,
+            &q_mrsigner,
+            &seam_attrs,
+            &m_attrs,
+            &m_mask,
+            &mod_svns,
+            3,
+        );
+        assert_eq!(ok.status, 0);
+        assert_eq!(ok.level_idx, 1);
+        let no_id = crate::port_binding::intel_evaluate_tdx_module(
+            false,
+            &m_mrsigner,
+            &q_mrsigner,
+            &seam_attrs,
+            &m_attrs,
+            &m_mask,
+            &[],
+            0,
+        );
+        assert_eq!(no_id.status, 0);
+        q_mrsigner[0] ^= 1;
+        assert_eq!(
+            crate::port_binding::intel_evaluate_tdx_module(
+                true,
+                &m_mrsigner,
+                &q_mrsigner,
+                &seam_attrs,
+                &m_attrs,
+                &m_mask,
+                &mod_svns,
+                3,
+            )
+            .status,
+            1
+        );
+        let bad_attrs = [0x13u8; 8];
+        assert_eq!(
+            crate::port_binding::intel_evaluate_tdx_module(
+                false,
+                &m_mrsigner,
+                &m_mrsigner,
+                &bad_attrs,
+                &m_attrs,
+                &m_mask,
+                &[],
+                0,
+            )
+            .status,
+            4
+        );
+        assert_eq!(
+            crate::port_binding::intel_evaluate_tdx_module(
+                true,
+                &m_mrsigner,
+                &m_mrsigner,
+                &seam_attrs,
+                &m_attrs,
+                &m_mask,
+                &mod_svns,
+                1,
+            )
+            .status,
+            5
+        );
     }
 
     struct Arm<F: FnMut() -> u64>(F);
