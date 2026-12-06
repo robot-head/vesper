@@ -6,7 +6,7 @@
 // file reads the result back into `packages::Assembled`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use vesper::ast::{Diagnostic, Effects, Item, Module, Span, SugarEffectRegion, SugarPass};
@@ -30,7 +30,8 @@ static ASSEMBLED: AtomicU64 = AtomicU64::new(0);
 /// does not cover them (manifest errors, oversized sources).
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// Package graphs the Vesper driver read without their parses whose
-/// modules had parse diagnostics: the Rust loader loaded them again.
+/// modules had parse diagnostics, or carry a Vesper-lowered generator the
+/// Rust checker cannot take: the Rust loader loaded them again.
 static PARSE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// The assembly's costs: Vesper is the driver's assembly, decode this
 /// file's read-back.
@@ -211,6 +212,9 @@ fn assembled_from(
     // as a shell (a `gen fn` in a test block under `--include-tests`); the
     // Rust checker needs Rust's own load.
     if parse_words::uses_vesper_generator_lowering(&module) {
+        // The Rust loader answers this load, so it is not one the Vesper
+        // assembly answered: take it back out of that count.
+        ASSEMBLED.fetch_sub(1, Relaxed);
         PARSE_FALLBACKS.fetch_add(1, Relaxed);
         return rust();
     }
@@ -283,6 +287,39 @@ fn sugar_region(words: &[u64], r: &mut Words<'_>) -> SugarEffectRegion {
     }
 }
 
+/// Lexical path normalization so relative `..` hops collapsed on Windows
+/// match uncollapsed `PathBuf`s from `packages::load_for_target`.
+fn norm_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn same_objects(a: &[PackageObject], b: &[PackageObject]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.package == y.package
+                && x.display == y.display
+                && x.files.len() == y.files.len()
+                && x.files
+                    .iter()
+                    .zip(&y.files)
+                    .all(|((tx, px), (ty, py))| tx == ty && norm_path(px) == norm_path(py))
+        })
+}
+
 /// Whether two loads of one package agree on everything but the module,
 /// its qualified names and its diagnostics.
 fn same_graph(a: &Assembled, b: &Assembled) -> bool {
@@ -293,7 +330,7 @@ fn same_graph(a: &Assembled, b: &Assembled) -> bool {
         && a.root_module == b.root_module
         && a.root_package_files == b.root_package_files
         && a.vsys == b.vsys
-        && a.objects == b.objects
+        && same_objects(&a.objects, &b.objects)
 }
 
 /// Package graphs the Vesper driver read itself (#1986 slice 2).
@@ -544,7 +581,7 @@ pub(super) fn register(_r: &mut Registry) {}
 pub(super) fn report() {
     eprintln!(
         "vesper-hybrid: assemble answered {} package loads from Vesper ({} assembled in Rust, \
-         {} with parse errors)",
+         {} with parse errors or Vesper-lowered generators)",
         ASSEMBLED.load(Relaxed),
         FALLBACKS.load(Relaxed),
         PARSE_FALLBACKS.load(Relaxed),
