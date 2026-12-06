@@ -1168,10 +1168,13 @@ unsafe extern "C" {
     fn vesper_ebpf_btf_ext_build_ext(sec: i64, fi: *mut u64, lines: *mut u64, core: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_local_type(tab: *mut u64, idx: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_btf_ext_maps_from_btf(tab: *mut u64, idx: *mut u64, strs: *mut u64) -> i64;
+    fn vesper_ebpf_btf_ext_pack_line(line: i64, col: i64, packed_out: *mut u64) -> i64;
     fn vesper_ebpf_btf_ext_parse(tab: *mut u64, idx: *mut u64, strs: *mut u64, ext: *mut u64, section: *mut u64) -> i64;
+    fn vesper_ebpf_btf_func_id(tab: *mut u64, idx: *mut u64, candidate_ids: *mut u64, out_id: *mut u64) -> i64;
     fn vesper_ebpf_btf_func_info_bytes(words: *mut u64) -> i64;
     fn vesper_ebpf_btf_parse(btf: *mut u64, split: i64, base_types: i64, base_strings: *mut u64) -> i64;
     fn vesper_ebpf_btf_rd32(b: *mut u64, at: i64, out_val: *mut u64) -> i64;
+    fn vesper_ebpf_btf_resolve_kfunc_slot(in_bounds: i64, code: i64, src: i64, id: i64) -> i64;
     fn vesper_ebpf_btf_size_of(tab: *mut u64, idx: *mut u64, id: i64, out_size: *mut u64) -> i64;
     fn vesper_ebpf_btf_skip_mods(tab: *mut u64, idx: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_btf_subprog_starts(slots: *mut u64) -> i64;
@@ -1182,6 +1185,8 @@ unsafe extern "C" {
     fn vesper_ebpf_core_combine(kind: i64, values: *mut u64) -> i64;
     fn vesper_ebpf_core_essential_name_len(n: *mut u64) -> i64;
     fn vesper_ebpf_core_field_value(kind: i64, bits: i64, width: i64, size: i64, signed: i64, dst: *mut u64) -> i64;
+    fn vesper_ebpf_core_find_member(tab: *mut u64, idx: *mut u64, strs: *mut u64, id: i64, name: *mut u64, depth: i64, member_out: *mut u64) -> i64;
+    fn vesper_ebpf_core_is_valid_kind(c: i64) -> i64;
     fn vesper_ebpf_core_kind_compatible(local_tag: i64, local_union: i64, target_kind: i64) -> i64;
     fn vesper_ebpf_core_kind_flags(code: i64) -> i64;
     fn vesper_ebpf_core_local_type_size(base_tag: i64, base_size: i64, array_lens: *mut u64) -> i64;
@@ -1190,6 +1195,7 @@ unsafe extern "C" {
     fn vesper_ebpf_core_parse_array_index(s: *mut u64, len: i64) -> i64;
     fn vesper_ebpf_core_patch(present: i64, code: i64, imm: i64, off: i64, has_next: i64, next_imm: i64, expected: i64, value: i64) -> i64;
     fn vesper_ebpf_core_target_value(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, ids: *mut u64, value: *mut u64, bad: *mut u64) -> i64;
+    fn vesper_ebpf_core_types_match(lt: *mut u64, ltext: *mut u64, p: i64, tab: *mut u64, idx: *mut u64, strs: *mut u64, id: i64, behind_ptr: i64, depth: i64) -> i64;
     fn vesper_ebpf_core_values(kind: i64, lt: *mut u64, ltext: *mut u64, access: *mut u64, tab: *mut u64, idx: *mut u64, strs: *mut u64, cands: *mut u64) -> i64;
     fn vesper_ebpf_elf_apply_reloc(insns: *mut u64, off: i64, kind: i64, map_idx: i64) -> i64;
     fn vesper_ebpf_elf_cstr_len(bytes: *mut u64) -> i64;
@@ -1284,8 +1290,10 @@ unsafe extern "C" {
     fn vesper_ebpf_tnum_umax_of(t: *mut u64) -> i64;
     fn vesper_ebpf_tnum_umin_of(t: *mut u64) -> i64;
     fn vesper_ebpf_tnum_xor_of(result: *mut u64, a: *mut u64, b: *mut u64) -> i64;
+    fn vesper_ebpf_verifier_byte_mask(first: i64, n: i64) -> i64;
     fn vesper_ebpf_verifier_new_pools(result: *mut u64) -> i64;
     fn vesper_ebpf_verifier_refine_jmp(result: *mut u64, op: *mut u64, wide: i64, a: *mut u64, b: *mut u64, holds: i64) -> i64;
+    fn vesper_ebpf_verifier_round_stack(d: i64) -> i64;
     fn vesper_ebpf_verifier_scalar_alu(result: *mut u64, op: *mut u64, wide: i64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_ebpf_verifier_sext_imm(imm: i64, width: i64) -> i64;
     fn vesper_ebpf_verifier_verify(result: *mut u64, slots: *mut u64, ptype: *mut u64, pt_regs: i64, gpl: i64, maps: *mut u64, kfuncs: *mut u64, text: *mut u64, max_insns: i64, max_states: i64, widen_loops: i64, pools: *mut u64) -> i64;
@@ -1442,6 +1450,15 @@ pub fn btf_ext_maps_from_btf(tab: &[u64], idx: &[u64], strs: &[u8]) -> Vec<u64> 
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
 }
 
+/// Calls `btf_ext_pack_line` of the Vesper library `ebpf` (`vesper_ebpf_btf_ext_pack_line`).
+pub fn btf_ext_pack_line(line: u64, col: u64, packed_out: &mut [u64]) -> bool {
+    // SAFETY: `vesper_ebpf_btf_ext_pack_line` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(packed_out, |view_packed_out| unsafe { vesper_ebpf_btf_ext_pack_line(line as i64, col as i64, view_packed_out) });
+    raw != 0
+}
+
 /// Calls `btf_ext_parse` of the Vesper library `ebpf` (`vesper_ebpf_btf_ext_parse`).
 pub fn btf_ext_parse(tab: &[u64], idx: &[u64], strs: &[u8], ext: &[u8], section: &[u8]) -> Vec<u64> {
     // SAFETY: `vesper_ebpf_btf_ext_parse` has exactly this signature in the export ABI; every
@@ -1449,6 +1466,15 @@ pub fn btf_ext_parse(tab: &[u64], idx: &[u64], strs: &[u8], ext: &[u8], section:
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(tab, |view_tab| vesper_port_abi::with_slice(idx, |view_idx| vesper_port_abi::with_slice(strs, |view_strs| vesper_port_abi::with_slice(ext, |view_ext| vesper_port_abi::with_slice(section, |view_section| unsafe { vesper_ebpf_btf_ext_parse(view_tab, view_idx, view_strs, view_ext, view_section) })))));
     unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }
+}
+
+/// Calls `btf_func_id` of the Vesper library `ebpf` (`vesper_ebpf_btf_func_id`).
+pub fn btf_func_id(tab: &[u64], idx: &[u64], candidate_ids: &[u64], out_id: &mut [u64]) -> bool {
+    // SAFETY: `vesper_ebpf_btf_func_id` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(tab, |view_tab| vesper_port_abi::with_slice(idx, |view_idx| vesper_port_abi::with_slice(candidate_ids, |view_candidate_ids| vesper_port_abi::with_slice_mut(out_id, |view_out_id| unsafe { vesper_ebpf_btf_func_id(view_tab, view_idx, view_candidate_ids, view_out_id) }))));
+    raw != 0
 }
 
 /// Calls `btf_func_info_bytes` of the Vesper library `ebpf` (`vesper_ebpf_btf_func_info_bytes`).
@@ -1476,6 +1502,15 @@ pub fn btf_rd32(b: &[u8], at: u64, out_val: &mut [u64]) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out_val, |view_out_val| unsafe { vesper_ebpf_btf_rd32(view_b, at as i64, view_out_val) }));
     raw != 0
+}
+
+/// Calls `btf_resolve_kfunc_slot` of the Vesper library `ebpf` (`vesper_ebpf_btf_resolve_kfunc_slot`).
+pub fn btf_resolve_kfunc_slot(in_bounds: bool, code: u64, src: u64, id: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_btf_resolve_kfunc_slot` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_btf_resolve_kfunc_slot(in_bounds as i64, code as i64, src as i64, id as i64) };
+    raw as u64
 }
 
 /// Calls `btf_size_of` of the Vesper library `ebpf` (`vesper_ebpf_btf_size_of`).
@@ -1571,6 +1606,24 @@ pub fn core_field_value(kind: u64, bits: u64, width: u64, size: u64, signed: boo
     raw as u64
 }
 
+/// Calls `core_find_member` of the Vesper library `ebpf` (`vesper_ebpf_core_find_member`).
+pub fn core_find_member(tab: &[u64], idx: &[u64], strs: &[u8], id: u64, name: &[u8], depth: u64, member_out: &mut [u64]) -> bool {
+    // SAFETY: `vesper_ebpf_core_find_member` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(tab, |view_tab| vesper_port_abi::with_slice(idx, |view_idx| vesper_port_abi::with_slice(strs, |view_strs| vesper_port_abi::with_slice(name, |view_name| vesper_port_abi::with_slice_mut(member_out, |view_member_out| unsafe { vesper_ebpf_core_find_member(view_tab, view_idx, view_strs, id as i64, view_name, depth as i64, view_member_out) })))));
+    raw != 0
+}
+
+/// Calls `core_is_valid_kind` of the Vesper library `ebpf` (`vesper_ebpf_core_is_valid_kind`).
+pub fn core_is_valid_kind(c: u64) -> bool {
+    // SAFETY: `vesper_ebpf_core_is_valid_kind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_core_is_valid_kind(c as i64) };
+    raw != 0
+}
+
 /// Calls `core_kind_compatible` of the Vesper library `ebpf` (`vesper_ebpf_core_kind_compatible`).
 pub fn core_kind_compatible(local_tag: u64, local_union: bool, target_kind: u64) -> bool {
     // SAFETY: `vesper_ebpf_core_kind_compatible` has exactly this signature in the export ABI; every
@@ -1647,6 +1700,15 @@ pub fn core_target_value(kind: u64, lt: &[u64], ltext: &[u8], access: &[u32], ta
     *value = <u64 as Abi>::get(&arg_value);
     *bad = <u64 as Abi>::get(&arg_bad);
     raw as u64
+}
+
+/// Calls `core_types_match` of the Vesper library `ebpf` (`vesper_ebpf_core_types_match`).
+pub fn core_types_match(lt: &[u64], ltext: &[u8], p: u64, tab: &[u64], idx: &[u64], strs: &[u8], id: u64, behind_ptr: bool, depth: u64) -> bool {
+    // SAFETY: `vesper_ebpf_core_types_match` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(lt, |view_lt| vesper_port_abi::with_slice(ltext, |view_ltext| vesper_port_abi::with_slice(tab, |view_tab| vesper_port_abi::with_slice(idx, |view_idx| vesper_port_abi::with_slice(strs, |view_strs| unsafe { vesper_ebpf_core_types_match(view_lt, view_ltext, p as i64, view_tab, view_idx, view_strs, id as i64, behind_ptr as i64, depth as i64) })))));
+    raw != 0
 }
 
 /// Calls `core_values` of the Vesper library `ebpf` (`vesper_ebpf_core_values`).
@@ -2708,6 +2770,15 @@ pub fn tnum_xor_of(a: crate::port::vesper__ebpf__scalar__Tnum, b: crate::port::v
     <crate::port::vesper__ebpf__scalar__Tnum as Abi>::get(&result[0..])
 }
 
+/// Calls `verifier_byte_mask` of the Vesper library `ebpf` (`vesper_ebpf_verifier_byte_mask`).
+pub fn verifier_byte_mask(first: u64, n: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_verifier_byte_mask` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_verifier_byte_mask(first as i64, n as i64) };
+    raw as u64
+}
+
 /// Calls `verifier_new_pools` of the Vesper library `ebpf` (`vesper_ebpf_verifier_new_pools`).
 pub fn verifier_new_pools() -> vesper__ebpf__verifier__Pools {
     let mut result = [0u64; 11];
@@ -2732,6 +2803,15 @@ pub fn verifier_refine_jmp(op: crate::port::vesper__ebpf__insn__JmpOp, wide: boo
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ebpf_verifier_refine_jmp(result.as_mut_ptr(), arg_op.as_mut_ptr(), wide as i64, arg_a.as_mut_ptr(), arg_b.as_mut_ptr(), holds as i64) };
     <Option<(crate::port::vesper__ebpf__scalar__Scalar, crate::port::vesper__ebpf__scalar__Scalar)> as Abi>::get(&result[0..])
+}
+
+/// Calls `verifier_round_stack` of the Vesper library `ebpf` (`vesper_ebpf_verifier_round_stack`).
+pub fn verifier_round_stack(d: u64) -> u64 {
+    // SAFETY: `vesper_ebpf_verifier_round_stack` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ebpf_verifier_round_stack(d as i64) };
+    raw as u64
 }
 
 /// Calls `verifier_scalar_alu` of the Vesper library `ebpf` (`vesper_ebpf_verifier_scalar_alu`).

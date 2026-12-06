@@ -269,6 +269,31 @@ The divergent `hybrid_driver` object, a second such compile that no test reads, 
 tagged `hybrid_tests` and built by `//crates/vesper-hybrid:divergent_objects_build`
 in "Hybrid driver tests", so "Test all targets" does not build it (#5905).
 
+The Lean replay has a BuildBuddy check of its own, "Lean replay" (#6216): the
+model validation (`ci check-lean-models`), the certificate replays and the Lean
+replay tests, which "Native and acceptance scripts" used to run after its
+acceptance tasks. On 2026-12-06 they did not fit the 30 minutes Native had left:
+four replay tests were still running at the one-hour cap on every scheduled main
+run and on every pull request touching a replay trigger. "Lean replay" runs on
+the same triggers and Bazel flags as Native, and is part of release validation
+and of the BuildBuddy checks that must not fail before Platforms starts. A
+ruleset that requires checks by name needs "Lean replay" added.
+
+A cold "Lean replay" (replay tests missing from the remote cache) hit the cap on
+#6171's head with 6 of 20 tests done: each Lean audit needs about 6 GiB, so the
+28GB VM's 18 GiB `ci_tests` budget ran three at a time. The hosted tier caps a
+runner at 32 GiB, so the replay is split over two checks, "Lean replay" and
+"Lean replay 2". `VESPER_REPLAY_PART` (`1/2`, `2/2`) makes `ci test-lean-replay`
+run every other target of the sorted list, and `VESPER_REPLAY_LOCAL_RESOURCES`
+(`memory=24576`) lifts its budget after `--config=ci_tests` to four 6 GiB slots
+on the 32GB VM. "Lean replay" also runs the model validation and receipt export,
+and "Lean replay 2" the certificate replay. A ruleset that requires checks by
+name needs both names. The reservations themselves are unchanged. The slow
+targets are pinned to a part (`_TWO_PART_PINS` in `.aspect/logos-ci.axl`):
+`generator_state_certificate` to part 2, `lean_ir_ast` and `oracle42_acceptance`
+to part 1. On the first split the interleave put all three in part 1, which hit
+the hour with 6 of 10 tests done while part 2 finished in 25 minutes.
+
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
 `crates/vesper-oracles`), `resource_model42` and `replay42_kernel`. They run on every scheduled `main` run and on pull requests
