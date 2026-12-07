@@ -100,11 +100,13 @@ const DECLINES: &[&str] = &[
 /// scalar constant whose value folds to a literal lowers as that literal and
 /// emits no callable `const$` function, so `REGS` and `KIND` are no longer
 /// functions (#5908). An annotated array literal's elements take the
-/// annotated kind in Rust too (#2691). 109 of the 115 match: the other six
+/// annotated kind in Rust too (#2691). Three probe libraries cover the
+/// `let` of a diverging value, `?` on an option and tuple literals in a joined
+/// `let` (#6307). 112 of the 118 match: the other six
 /// are `handler_literals` clauses whose header types Rust's second check
 /// (after the AST optimizer that Stage 2's `ast_optimize` mirrors) keeps as
 /// `IntLiteral` (#6307).
-const MIN_SAME_FUNCTIONS: usize = 109;
+const MIN_SAME_FUNCTIONS: usize = 112;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -125,7 +127,12 @@ const MIN_SAME_FUNCTIONS: usize = 109;
 /// Stage 2's calls input runs (`ast_optimize`), so the folded literals
 /// (`0 - 128`, `1 + 0`, `wrapping_add(x, 0)`) no longer differ; 50 functions
 /// still differ.
-const MIN_SAME_PORT_FUNCTIONS: usize = 18057;
+///
+/// Raised to 18109 (#6307): Stage 2's checker ends a block only at a `Never`
+/// expression statement (not a `let`), lowers an option `?` at the `?` token
+/// with the function's exit type, and leaves joined tuple literals as Rust
+/// does; 25 functions still differ.
+const MIN_SAME_PORT_FUNCTIONS: usize = 18109;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -363,6 +370,21 @@ const MORE_ROOTS_TASK: u64 = 8;
 
 /// Libraries and their export roots.
 const LIBRARIES: &[(&str, &str, &[&str])] = &[
+    (
+        "never_let_tail",
+        "pub fn lt_at(in s: Slice[u32], i: u64) -> bool { match s.try_get(i) { Option::Some(a) => { a < 3 }, _ => { let rejected: Never = { return false; }; rejected }, } }",
+        &["lt_at"],
+    ),
+    (
+        "option_try_exit",
+        "pub fn pick(s: Slice[u32], i: u64) -> Option[u32] { let v = s.try_get(i)?; Option::Some(v) }",
+        &["pick"],
+    ),
+    (
+        "tuple_join_literals",
+        "pub fn width_of(n: u64) -> (u64, bool) { let (width, unsigned): (u64, bool) = if n == 1 { (8, true) } else { (16, false) }; (width, unsigned) }",
+        &["width_of"],
+    ),
     (
         "arith",
         "pub fn add3(a: i64, b: i64, c: i64) -> i64 { wrapping_add(wrapping_add(a, b), c) }
