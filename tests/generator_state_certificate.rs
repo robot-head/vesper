@@ -16,12 +16,11 @@ use vesper::{
 #[path = "common/corpus_shard.rs"]
 mod corpus_shard;
 
-/// Bazel runs each of the five Lean checks below in a shard of its own
-/// (`test/generator_state_certificate` has five shards): the checks are
-/// numbered in file order and a shard keeps the ones whose number is its index
-/// modulo the shard count. Each process still runs one Lean at a time
-/// (`check_lean`), but the checks no longer queue behind each other, which took
-/// the target past 2600 s. Without the Bazel variables one run does them all.
+/// The five Lean checks below are numbered in file order, and a Bazel shard
+/// keeps the ones whose number is its index modulo the shard count. Each
+/// process runs one Lean at a time (`check_lean`). Since the source proofs
+/// stopped lexing with `cbv` (#6358) the five take about 84 s in one process,
+/// so the target has one shard and one run does them all.
 fn owned(number: usize) -> bool {
     let shard = corpus_shard::Shard::from_environment();
     number % shard.total == shard.index
@@ -91,8 +90,11 @@ fn artifact(lean: &mut String, name: &str, source: &str, program: &ir::Program, 
     let raw = serde_json::to_string(&serde_json::to_string(program).unwrap()).unwrap();
     let source = serde_json::to_string(source).unwrap();
     writeln!(lean, "private noncomputable def {name} : Source.Parsed × Int × Graph := generatorInput% {source} {raw}").unwrap();
+    // `cbv` lexes a source of a hundred characters for close to an hour, while
+    // the kernel checks the token list in seconds (#6358). The proofs check the
+    // tokens with `decide` and evaluate only the parser and decoder with `cbv`.
     if verify {
-        writeln!(lean, "private def {name}Source := {source}\nprivate noncomputable def {name}Raw : J := placeIRJSON% {raw}\nprivate theorem {name}_parsed : Source.parse {name}Source = .ok {name}.1 := by cbv\nprivate theorem {name}_checked : decodeProgram {name}Source {name}Raw = .ok {name} := by cbv").unwrap();
+        writeln!(lean, "private def {name}Source := {source}\nprivate noncomputable def {name}Raw : J := placeIRJSON% {raw}\nprivate theorem {name}_lexed : (Source.tokenize {name}Source).toOption = some (sourceTokens% {source}) := by decide\nprivate theorem {name}_parsed : Source.parse {name}Source = .ok {name}.1 := by\n  rw [Source.parse_of_tokens {name}_lexed]; cbv\nprivate theorem {name}_checked : decodeProgram {name}Source {name}Raw = .ok {name} := by\n  rw [decodeProgram, {name}_parsed]; cbv").unwrap();
     }
 }
 
@@ -177,7 +179,7 @@ fn lean_validates_cyclic_generator_frame_phase_from_place_ir() {
         };
     });
     let raw = serde_json::to_string(&serde_json::to_string(&unsupported).unwrap()).unwrap();
-    writeln!(lean, "private def unsupportedRaw : J := placeIRJSON% {raw}\nexample : (decodeProgram originalSource unsupportedRaw).isOk = false := by cbv").unwrap();
+    writeln!(lean, "private def unsupportedRaw : J := placeIRJSON% {raw}\nexample : (decodeProgram originalSource unsupportedRaw).isOk = false := by\n  rw [decodeProgram, original_parsed]; cbv").unwrap();
     let overwritten = changed(&p, "ticks", |f| {
         let receiver = f.params[0].name.clone();
         let write = f.blocks[0]

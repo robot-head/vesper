@@ -227,7 +227,9 @@ by moving prefixes between `_SELF_HOST_PART2`, `_SELF_HOST_PART3` and
 `_SELF_HOST_PART4`. The Stage 2 port builder
 differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
 minutes, so its six shards run as `Stage 2 builder differentials` and
-`Test all targets` leaves them out (#5809). The Stage 2 gate
+`Test all targets` leaves them out (#5809). That check skips `hybrid_driver`
+(`VESPER_PORT_SKIP`), whose Rust and Stage 2 builds take about an hour
+together; `stage2-builder-scheduled.yml` runs it nightly (#6318). The Stage 2 gate
 (`crates/vesper-stage2-gate`, tag `stage2_gate`) runs as `Stage 2 gate tests`,
 its `seed_runner` (tag `stage2_runner`) as `Stage 2 runner tests`, and the port
 harness's `stage2_executable` (tag `stage2_executable`) as `Stage 2 executable
@@ -308,12 +310,11 @@ reservations themselves are unchanged. The slow targets `lean_ir_ast` and
 `.aspect/logos-ci.axl`); on the first split the interleave put the three slow
 targets in part 1, which hit the hour with 6 of 10 tests done.
 
-The five `generator_state_certificate` Lean checks each outlast the hour, even
-with all five shards running at once (#6256), so they are not in either check.
-`ci test-lean-replay` leaves them out unless `VESPER_REPLAY_SCHEDULED=only`, and
-the "Lean scheduled replay" workflow (`.github/workflows/lean-scheduled.yml`)
-runs just them nightly on main, with no pull request run: a regression in them
-shows up a day late.
+The five `generator_state_certificate` Lean checks once each outlasted the hour,
+even with all five shards running at once (#6256), and ran only in a nightly
+GitHub Actions job. Since their source proofs stopped lexing with `cbv` (#6358)
+they take about 84 s together in one shard, and they are back in the regular
+Lean replay checks.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in

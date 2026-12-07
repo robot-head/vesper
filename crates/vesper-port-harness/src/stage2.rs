@@ -32,13 +32,27 @@ const DEFAULT_OBJECTS_OPEN: &str = "STAGE2_OBJECTS = [";
 /// The line that closes it.
 const DEFAULT_OBJECTS_CLOSE: &str = "]";
 
+/// The line that opens the scheduled list in [`DEFAULT_OBJECTS_FILE`].
+const SCHEDULED_OBJECTS_OPEN: &str = "STAGE2_SCHEDULED_OBJECTS = [";
+
 /// The libraries tools/bazel/vesper_port.bzl builds with the Stage 2 port
 /// builder by default (`STAGE2_OBJECTS`), in file order. Panics if the
 /// file is not one quoted name per line.
 pub fn default_objects() -> Vec<&'static str> {
+    objects_listed_under(DEFAULT_OBJECTS_OPEN)
+}
+
+/// The libraries whose Stage 2 object is identical but is only checked on a
+/// schedule (`STAGE2_SCHEDULED_OBJECTS`): Bazel keeps building them with the
+/// Rust compiler.
+pub fn scheduled_objects() -> Vec<&'static str> {
+    objects_listed_under(SCHEDULED_OBJECTS_OPEN)
+}
+
+fn objects_listed_under(open: &str) -> Vec<&'static str> {
     let mut lines = DEFAULT_OBJECTS_FILE
         .lines()
-        .skip_while(|l| l.trim() != DEFAULT_OBJECTS_OPEN)
+        .skip_while(|l| l.trim() != open)
         .skip(1);
     let mut names = Vec::new();
     for line in lines.by_ref() {
@@ -55,9 +69,16 @@ pub fn default_objects() -> Vec<&'static str> {
             });
         names.push(name);
     }
-    panic!("stage2_objects.bzl: no `{DEFAULT_OBJECTS_OPEN}` ... `{DEFAULT_OBJECTS_CLOSE}` list")
+    panic!("stage2_objects.bzl: no `{open}` ... `{DEFAULT_OBJECTS_CLOSE}` list")
 }
 
+/// Virtual address space (16 GiB) wasmtime reserves for each linear memory of
+/// the builder, which is more than the 8 GiB Stage 2 heap it is built with.
+/// Reserved space is not resident. A 64-bit memory that outgrows its default
+/// reservation is moved by wasmtime on `memory.grow`, which holds the old and
+/// the new mapping resident together: the hybrid_driver request step peaked at
+/// 12.8 GB that way and 6.1 GB without it.
+const MEMORY_RESERVATION_OPTION: &str = "memory-reservation=17179869184";
 /// The guest directory the builder sees the shared ancestor of its inputs
 /// and outputs at.
 const GUEST_ROOT: &str = "/w";
@@ -189,6 +210,7 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
             command.args(["-C", "cache=n", "--allow-precompiled"]);
         }
         command
+            .args(["-O", MEMORY_RESERVATION_OPTION])
             .arg("--dir")
             .arg(format!("{}::{GUEST_ROOT}", base.display()))
             .args(["--argv0", "port-builder"])
@@ -414,6 +436,12 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len(), "a library is listed twice");
+        for scheduled in scheduled_objects() {
+            assert!(
+                !names.contains(&scheduled),
+                "{scheduled} is in both lists of stage2_objects.bzl"
+            );
+        }
     }
 
     #[test]
