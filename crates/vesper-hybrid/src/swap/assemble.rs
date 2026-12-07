@@ -6,7 +6,7 @@
 // file reads the result back into `packages::Assembled`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use vesper::ast::{Diagnostic, Effects, Item, Module, Span, SugarEffectRegion, SugarPass};
@@ -18,7 +18,7 @@ use vesper::packages::{
 // The `ast` section reader of the parse swap.
 use super::parse::parse_words;
 
-use super::{Registry, Swap, env_off, on, open, stats};
+use super::{Registry, Swap, pass, stats};
 
 /// The layout version this reader understands (`assembled_format()` in
 /// packages/vesper-driver-front/src/assemble.ves).
@@ -30,7 +30,8 @@ static ASSEMBLED: AtomicU64 = AtomicU64::new(0);
 /// does not cover them (manifest errors, oversized sources).
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// Package graphs the Vesper driver read without their parses whose
-/// modules had parse diagnostics: the Rust loader loaded them again.
+/// modules had parse diagnostics, or carry a Vesper-lowered generator the
+/// Rust checker cannot take: the Rust loader loaded them again.
 static PARSE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 /// The assembly's costs: Vesper is the driver's assembly, decode this
 /// file's read-back.
@@ -62,13 +63,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether the Vesper driver assembles the package it loads: the assemble
-/// swap is on (`VESPER_HYBRID_SWAPS`, and not `VESPER_HYBRID_ASSEMBLE=0`)
-/// and the load leaves out test-only declarations (the assembler parses
-/// every module with the ordinary parser). The Rust loader then reads the
-/// graph without parsing it (`packages::read_for_target`).
+/// Whether the Vesper driver assembles the package it loads: the load
+/// leaves out test-only declarations (the assembler parses every module
+/// with the ordinary parser). The Rust loader then reads the graph without
+/// parsing it (`packages::read_for_target`).
 pub(crate) fn driver_assembles(include_tests: bool) -> bool {
-    on("assemble") && !env_off("VESPER_HYBRID_ASSEMBLE") && !include_tests
+    !include_tests
 }
 
 /// The input of the Vesper driver's assembly for `loading`, when the
@@ -211,6 +211,9 @@ fn assembled_from(
     // as a shell (a `gen fn` in a test block under `--include-tests`); the
     // Rust checker needs Rust's own load.
     if parse_words::uses_vesper_generator_lowering(&module) {
+        // The Rust loader answers this load, so it is not one the Vesper
+        // assembly answered: take it back out of that count.
+        ASSEMBLED.fetch_sub(1, Relaxed);
         PARSE_FALLBACKS.fetch_add(1, Relaxed);
         return rust();
     }
@@ -283,6 +286,39 @@ fn sugar_region(words: &[u64], r: &mut Words<'_>) -> SugarEffectRegion {
     }
 }
 
+/// Lexical path normalization so relative `..` hops collapsed on Windows
+/// match uncollapsed `PathBuf`s from `packages::load_for_target`.
+fn norm_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn same_objects(a: &[PackageObject], b: &[PackageObject]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.package == y.package
+                && x.display == y.display
+                && x.files.len() == y.files.len()
+                && x.files
+                    .iter()
+                    .zip(&y.files)
+                    .all(|((tx, px), (ty, py))| tx == ty && norm_path(px) == norm_path(py))
+        })
+}
+
 /// Whether two loads of one package agree on everything but the module,
 /// its qualified names and its diagnostics.
 fn same_graph(a: &Assembled, b: &Assembled) -> bool {
@@ -293,7 +329,7 @@ fn same_graph(a: &Assembled, b: &Assembled) -> bool {
         && a.root_module == b.root_module
         && a.root_package_files == b.root_package_files
         && a.vsys == b.vsys
-        && a.objects == b.objects
+        && same_objects(&a.objects, &b.objects)
 }
 
 /// Package graphs the Vesper driver read itself (#1986 slice 2).
@@ -302,19 +338,8 @@ static READ: AtomicU64 = AtomicU64::new(0);
 /// Rust loader (a manifest or I/O error, or a graph it does not cover).
 static READ_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the Vesper driver reads the package graph itself: the assemble
-/// and load swaps are on (and not `VESPER_HYBRID_ASSEMBLE=0` or
-/// `VESPER_HYBRID_LOAD=0`). Its read parses the root package with its test
-/// blocks for `--include-tests` itself.
-pub(crate) fn driver_reads() -> bool {
-    on("assemble")
-        && !env_off("VESPER_HYBRID_ASSEMBLE")
-        && on("load")
-        && !env_off("VESPER_HYBRID_LOAD")
-}
-
-/// The Vesper driver starts its read: with stats on, its Vesper time runs
-/// from here to `hd_assembled`.
+/// The Vesper driver starts its read (the session opens): with stats on,
+/// its Vesper time runs from here to `hd_assembled`.
 pub(crate) fn driver_read_begin() {
     if stats::level() > 0 {
         START.with(|t| t.set(Some(std::time::Instant::now())));
@@ -331,8 +356,8 @@ pub(crate) fn driver_read_fallback() {
     }
 }
 
-/// The package graph the Vesper driver read (the `Graph` step, the layout
-/// is in src/driver/load.rs): the assembler's input, from which the
+/// The package graph the Vesper driver read (`hd_assembled`'s bytes, the
+/// layout is at `driver_graph`): the assembler's input, from which the
 /// sources come, and the `.vsys` libraries and objects.
 pub(crate) struct DriverGraph {
     input: Vec<u8>,
@@ -374,7 +399,18 @@ impl<'a> Bytes<'a> {
     }
 }
 
-/// The `Graph` step's stream.
+/// The bytes of a package graph the Vesper driver read, a stream of
+/// little-endian `u64`s and texts (the length, then the bytes zero-padded to
+/// eight), the layout of the assembler's input
+/// (packages/vesper-check-names-packages/src/load.ves).
+///
+/// ```text
+/// input length, the assembler's input, n vsys (package,
+///    display, text, n targets (target, display, text)),
+///    n objects (package, display, n files (target or 4, path))
+///    n originals (file, text): the sources of the modules
+///    whose sugar the driver expanded
+/// ```
 pub(crate) fn driver_graph(arg: &[u8]) -> Result<DriverGraph, String> {
     let mut r = Bytes { b: arg, at: 0 };
     let len = r.n()?;
@@ -529,14 +565,8 @@ impl DriverGraph {
 
 /// The flip-gate rows of this file's swaps (`swaps::on`).
 pub(super) const SWAPS: &[Swap] = &[
-    open(
-        "assemble",
-        "driver package assembly; 0 diffs; no flip-gate configuration",
-    ),
-    open(
-        "load",
-        "driver package graph read (#1986 slice 2); 0 diffs; no flip-gate configuration",
-    ),
+    pass("assemble", "driver-load", "#6223"),
+    pass("load", "driver-load", "#6223"),
 ];
 
 pub(super) fn register(_r: &mut Registry) {}
@@ -544,7 +574,7 @@ pub(super) fn register(_r: &mut Registry) {}
 pub(super) fn report() {
     eprintln!(
         "vesper-hybrid: assemble answered {} package loads from Vesper ({} assembled in Rust, \
-         {} with parse errors)",
+         {} with parse errors or Vesper-lowered generators)",
         ASSEMBLED.load(Relaxed),
         FALLBACKS.load(Relaxed),
         PARSE_FALLBACKS.load(Relaxed),

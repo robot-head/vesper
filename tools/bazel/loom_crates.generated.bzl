@@ -72,6 +72,10 @@ LOOM_CRATES = {
     ],
     "crates/vesper-bench-pmu": [
         struct(
+            name = "events_port_package",
+            directory = "port/events_port",
+        ),
+        struct(
             name = "port_package",
             directory = "vesper",
             vsys = [
@@ -133,6 +137,12 @@ LOOM_CRATES = {
         ),
     ],
     "crates/vesper-ebpf": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
+    "crates/vesper-ffi": [
         struct(
             name = "port_package",
             directory = "vesper",
@@ -434,6 +444,7 @@ LOOM_CRATES = {
             directory = "modules/pact",
             deps = [
                 "//packages/vesper-check-data:package",
+                "//packages/vesper-check-layout:package",
                 "//packages/vesper-check-pact:package",
             ],
         ),

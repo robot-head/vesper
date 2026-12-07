@@ -14,8 +14,8 @@
 use self::insn::{
     AluOp, AtomicOp, DecodeError, Encoded, Endian, Insn, JmpOp, RawInsn, Size, atomic_fetches,
     decode, decode_all, encode, insn_slots as insn_slots_impl, jmp_negate, jmp_swap, raw_class,
-    raw_from_bytes, raw_to_bytes, reg_is_valid, size_bytes, size_from_bytes, slots_from_bytes,
-    slots_to_bytes
+    raw_from_bytes, raw_to_bytes, reg_is_valid, reg_is_writable, size_bytes, size_from_bytes,
+    slots_from_bytes, slots_to_bytes
 };
 use self::scalar::{
     Scalar, Tnum, refine_jmp, scalar_add, scalar_alu, scalar_and, scalar_arsh, scalar_as_const,
@@ -29,30 +29,36 @@ use self::common::{sext_const};
 use self::concrete::{alu_concrete, cmp_concrete, endian};
 use self::helpers::{allowed, gpl_compatible, name_index};
 use self::program::{
-    MapKind, ProgramType, map_from_kernel_type, map_is_array, map_kernel_type, map_validate,
-    prog_from_kernel_type, prog_has_packet, prog_is_tracing, prog_kernel_type, resolve_fixups
+    core_offset_fits_i16, core_value_fits_i32, MapKind, ProgramType, map_from_kernel_type,
+    map_is_array, map_kernel_type, map_validate, prog_from_kernel_type, prog_has_packet,
+    prog_is_tracing, prog_kernel_type, resolve_fixups
 };
 use self::btf::{
     c_identifier, encode_aggregate, encode_array, encode_datasec, encode_enum, encode_func_proto,
-    encode_func, encode_header, encode_int, encode_ptr, encode_var, encode_word, func_info_bytes,
-    parse_btf, rd32, subprog_starts, type_header
+    encode_func, encode_header, encode_int, encode_ptr, encode_var, encode_word, func_id,
+    func_info_bytes, func_linkage, parse_btf, rd32, resolve_kfunc_slot, subprog_starts, type_header
 };
 use self::elf::{
-    apply_reloc, cstr_len, find_u64, map_fields, maps_btf, needs_ext, parse_maps_btf, parse_section,
-    program_section, section_name_index, subprog_symbol_spans
+    apply_reloc, byte_offset_to_slot, classify_reloc, cstr_len, find_u64, map_fields,
+    map_struct_size, maps_btf, needs_ext, parse_maps_btf, parse_section, program_section,
+    section_name_index, slot_byte_offset, subprog_is_global, subprog_symbol_spans
 };
-use self::btf_ext::{build_ext, local_type_words, maps_from_btf, parse_ext};
+use self::btf_ext::{build_ext, local_type_words, maps_from_btf, pack_line, parse_ext};
 use self::interp::{
     Mach, clone_mach, map_has, map_key_spans, map_value, new_env, ringbuf_next_record,
     ringbuf_reader_check, run_program, skb_test_run_class, skb_to_ctx, task_comm
 };
 use self::core::{
     access_string, combine, essential_name_len, field_value_word, filter_candidates,
-    kind_compatible_tags, kind_flags, local_type_size, local_value, names_match_slices,
-    parse_array_index, patch_insn, size_of, skip_mods, target_value, values_over
+    find_member_slice, is_valid_kind, kind_compatible_tags, kind_flags, local_type_size,
+    local_value, names_match_slices, parse_array_index, patch_insn, size_of, skip_mods,
+    target_value, types_match, values_over
 };
 use self::callgraph::{check_stack};
-use self::verifier::{new_pools, Outcome, Pools, verify_program};
+use self::verifier::{
+    byte_mask, is_or_null_tag, new_pools, null_id_for_tag, Outcome, Pools, round_stack,
+    verify_program
+};
 use self::mitigator::{Decision, build_mitigator, reference_decision};
 use self::wire::{
     EthIpv4TcpWire, SynDropAlertWire, WireError, alert_decode, alert_encode_into, eth_decode,
@@ -120,6 +126,10 @@ pub fn insn_atomic_fetches(op: AtomicOp) -> bool {
 
 pub fn insn_reg_is_valid(n: u8) -> bool {
     reg_is_valid(n)
+}
+
+pub fn insn_reg_is_writable(n: u8) -> bool {
+    reg_is_writable(n)
 }
 
 pub fn insn_slots(i: Insn) -> usize {
@@ -381,6 +391,14 @@ pub fn program_resolve_fixups(
     inout err_val: u64
 ) -> u64 {
     resolve_fixups(inout slots, in labels, in fixups, inout err_val)
+}
+
+pub fn program_core_value_fits_i32(v: u64) -> bool {
+    core_value_fits_i32(v)
+}
+
+pub fn program_core_offset_fits_i16(v: u64) -> bool {
+    core_offset_fits_i16(v)
 }
 
 // callgraph.rs
@@ -774,6 +792,31 @@ pub fn elf_find_u64(in hay: Slice[u64], needle: u64, inout idx_out: Slice[u64]) 
     find_u64(in hay, needle, inout idx_out)
 }
 
+pub fn elf_classify_reloc(
+    r_type: u64,
+    has_symbol: bool,
+    sym_undefined: bool,
+    sym_in_maps: bool,
+) -> u64 {
+    classify_reloc(r_type, has_symbol, sym_undefined, sym_in_maps)
+}
+
+pub fn elf_slot_byte_offset(slot: u64) -> u64 {
+    slot_byte_offset(slot)
+}
+
+pub fn elf_byte_offset_to_slot(addr: u64) -> u64 {
+    byte_offset_to_slot(addr)
+}
+
+pub fn elf_subprog_is_global(index_or_addr: u64) -> bool {
+    subprog_is_global(index_or_addr)
+}
+
+pub fn elf_map_struct_size(field_count: u64) -> u64 {
+    map_struct_size(field_count)
+}
+
 pub fn btf_subprog_starts(in slots: Slice[RawInsn]) -> ChunkSeq[u64] {
     subprog_starts(in slots)
 }
@@ -869,6 +912,23 @@ pub fn btf_encode_word(v: u64) -> ChunkSeq[u8] {
     encode_word(v)
 }
 
+pub fn btf_func_id(
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in candidate_ids: Slice[u64],
+    inout out_id: Slice[u64],
+) -> bool {
+    func_id(in tab, in idx, in candidate_ids, inout out_id)
+}
+
+pub fn btf_resolve_kfunc_slot(in_bounds: bool, code: u64, src: u64, id: u64) -> u64 {
+    resolve_kfunc_slot(in_bounds, code, src, id)
+}
+
+pub fn btf_func_linkage(start: u64) -> u64 {
+    func_linkage(start)
+}
+
 pub fn btf_ext_build_ext(
     sec: u64,
     in fi: Slice[u64],
@@ -876,6 +936,26 @@ pub fn btf_ext_build_ext(
     in core: Slice[u64],
 ) -> ChunkSeq[u8] {
     build_ext(sec, in fi, in lines, in core)
+}
+
+pub fn btf_ext_pack_line(line: u64, col: u64, inout packed_out: Slice[u64]) -> bool {
+    pack_line(line, col, inout packed_out)
+}
+
+pub fn verifier_round_stack(d: u64) -> u64 {
+    round_stack(d)
+}
+
+pub fn verifier_byte_mask(first: u64, n: u64) -> u64 {
+    byte_mask(first, n)
+}
+
+pub fn verifier_reg_is_or_null(tag: u64) -> bool {
+    is_or_null_tag(tag)
+}
+
+pub fn verifier_reg_null_id(tag: u64, id: u64) -> u64 {
+    null_id_for_tag(tag, id)
 }
 
 pub fn core_access_string(in access: Slice[u64]) -> ChunkSeq[u8] {
@@ -892,4 +972,34 @@ pub fn core_local_type_size(base_tag: u64, base_size: u64, in array_lens: Slice[
 
 pub fn core_parse_array_index(in s: Slice[u8], len: u64) -> u64 {
     parse_array_index(in s, len)
+}
+
+pub fn core_find_member(
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    id: u64,
+    in name: Slice[u8],
+    depth: u64,
+    inout member_out: Slice[u64],
+) -> bool {
+    find_member_slice(in tab, in idx, in strs, id, in name, depth, inout member_out)
+}
+
+pub fn core_types_match(
+    in lt: Slice[u64],
+    in ltext: Slice[u8],
+    p: u64,
+    in tab: Slice[u64],
+    in idx: Slice[u64],
+    in strs: Slice[u8],
+    id: u64,
+    behind_ptr: bool,
+    depth: u64,
+) -> bool {
+    types_match(in lt, in ltext, p, in tab, in idx, in strs, id, behind_ptr, depth)
+}
+
+pub fn core_is_valid_kind(c: u64) -> bool {
+    is_valid_kind(c)
 }

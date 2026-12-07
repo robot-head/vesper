@@ -103,6 +103,9 @@ pub const CALLS_OK: u8 = 0;
 pub const CALLS_FRONT_END: u8 = 1;
 pub const CALLS_FEATURES: u8 = 2;
 pub const CALLS_NO_ROOT: u8 = 3;
+// An unoptimized library with a handler: Rust's unoptimized walk lowers
+// `handle` through its generic path, which the body hook does not follow.
+pub const CALLS_UNOPT_HANDLER: u8 = 4;
 
 pub struct CallsInput {
     declined: u8,
@@ -299,7 +302,20 @@ pub fn stage2_calls_input(
     in roots: Slice[u8],
     optimize: bool
 ) -> CallsInput eff [Ffi[StdFs]] {
-    stage2_calls_input_with(in root_dir, in os, in roots, optimize, in NO_WRAPPERS.as_bytes())
+    // The comparison with Rust's calls input reads Rust's shapes; the object
+    // build (`stage2_calls_input_discovered`) keeps the native emitter's.
+    calls_input_of(
+        in root_dir,
+        in os,
+        in roots,
+        optimize,
+        optimize,
+        in NO_WRAPPERS.as_bytes(),
+        true,
+        false,
+        true,
+        Option::None
+    )
 }
 
 // No instance wrappers.
@@ -333,6 +349,7 @@ pub fn stage2_calls_input_discovered(
         optimize,
         in wrappers,
         true,
+        false,
         false,
         sink discovery
     )
@@ -372,6 +389,7 @@ pub fn stage2_entry_calls_input_with_optimizers(
         in NO_WRAPPERS.as_bytes(),
         false,
         profile,
+        false,
         Option::None
     )
 }
@@ -385,6 +403,7 @@ fn calls_input_of(
     in wrappers: Slice[u8],
     library: bool,
     profile: bool,
+    rust_shape: bool,
     sink discovery: Option[PackageGraph]
 ) -> CallsInput eff [Ffi[StdFs]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -415,6 +434,8 @@ fn calls_input_of(
         in graph,
         ast_optimize,
         profile,
+        optimize || !library,
+        rust_shape,
         inout err
     ) {
         Option::Some(lw) => lw,
@@ -546,6 +567,19 @@ fn calls_input_from_lowered(
     if root_syms.len() == 0 {
         return CallsInput {
             declined: CALLS_NO_ROOT,
+            err: err,
+            head: ChunkSeq::new[u64](),
+            tail: ChunkSeq::new[u64](),
+            det_float: false,
+            verified: false,
+            foreign: false,
+            libraries: ChunkSeq::new[ChunkSeq[u8]](),
+            links: ChunkSeq::new[u8]()
+        };
+    }
+    if library && !optimize && lw.low.ast.hds.len() != 0 {
+        return CallsInput {
+            declined: CALLS_UNOPT_HANDLER,
             err: err,
             head: ChunkSeq::new[u64](),
             tail: ChunkSeq::new[u64](),
@@ -863,13 +897,13 @@ fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
         let e = lw.low.ast.ex(ii);
         if e.kind == X_FOR && e.b < ex_len {
             // checked_for_element emits the synthetic try_get at the
-            // start of the sequence place. Its mode is checked below.
+            // start of the iterable: a sequence place, or the hidden
+            // binding of any other iterable (Rust's `Plan::Seq`). Its
+            // mode is checked below, and only a try_get has the span.
             let iter = lw.low.ast.ex(e.b);
-            if iter.kind == X_NAME || iter.kind == X_FIELD {
-                starts.push(iter.s0);
-                ends.push(iter.s0);
-                muts.push(false);
-            }
+            starts.push(iter.s0);
+            ends.push(iter.s0);
+            muts.push(false);
         }
         if e.kind != X_MATCH || e.a >= ex_len {
             continue;

@@ -10,6 +10,7 @@ use crate::{
 use serde_json::{Map, Number, Value as Json};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
 const MAX_DEPTH: usize = 64;
 
 /// Canonical display of a checked type, used to compare declared signatures.
@@ -35,7 +36,7 @@ pub fn decode(world: &World, ty: &Type, json: &Json) -> Result<Value, String> {
 }
 
 fn decode_at(world: &World, ty: &Type, json: &Json, depth: usize) -> Result<Value, String> {
-    if depth > MAX_DEPTH {
+    if !crate::port::sim_valid_value_depth(depth as u64) {
         return Err("value nesting exceeds the scenario limit".into());
     }
     let mismatch = || format!("expected a value of type {}, found {json}", type_name(ty));
@@ -49,7 +50,7 @@ fn decode_at(world: &World, ty: &Type, json: &Json, depth: usize) -> Result<Valu
     match ty {
         Type::Tuple(items) => {
             let values = json.as_array().ok_or_else(mismatch)?;
-            if values.len() != items.len() {
+            if !crate::port::sim_valid_arity(items.len() as u64, values.len() as u64) {
                 return Err(mismatch());
             }
             items
@@ -67,7 +68,7 @@ fn decode_at(world: &World, ty: &Type, json: &Json, depth: usize) -> Result<Valu
                     "u32" => u32::BITS,
                     _ => u64::BITS,
                 };
-                if bits < u64::BITS && n >> bits != 0 {
+                if !crate::port::sim_value_uint_in_range(n, bits) {
                     return Err(format!("{n} is out of range for {name}"));
                 }
                 Ok(Value::UInt(n, bits))
@@ -181,7 +182,7 @@ fn encode_at(world: &World, ty: &Type, value: &Value, depth: usize) -> Result<Js
             "tracked resource identity cannot cross an uninstrumented JSON boundary".into(),
         );
     }
-    if depth > MAX_DEPTH {
+    if !crate::port::sim_valid_value_depth(depth as u64) {
         return Err("value nesting exceeds the scenario limit".into());
     }
     let mismatch = || {
@@ -197,12 +198,16 @@ fn encode_at(world: &World, ty: &Type, value: &Value, depth: usize) -> Result<Js
         };
     }
     match (ty, value) {
-        (Type::Tuple(items), Value::Tuple(values)) if items.len() == values.len() => items
-            .iter()
-            .zip(values)
-            .map(|(t, v)| encode_at(world, t, v, depth + 1))
-            .collect::<Result<_, _>>()
-            .map(Json::Array),
+        (Type::Tuple(items), Value::Tuple(values))
+            if crate::port::sim_valid_arity(items.len() as u64, values.len() as u64) =>
+        {
+            items
+                .iter()
+                .zip(values)
+                .map(|(t, v)| encode_at(world, t, v, depth + 1))
+                .collect::<Result<_, _>>()
+                .map(Json::Array)
+        }
         (Type::Named(name, args), value) => match (name.as_str(), value) {
             ("u8", Value::UInt(n, u8::BITS))
             | ("u32", Value::UInt(n, u32::BITS))
@@ -269,5 +274,54 @@ fn encode_at(world: &World, ty: &Type, value: &Value, depth: usize) -> Result<Js
             _ => Err(mismatch()),
         },
         _ => Err(mismatch()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn uint_in_range_rust(n: u64, bits: u32) -> bool {
+        if bits < u64::BITS {
+            n >> bits == 0
+        } else {
+            bits == u64::BITS
+        }
+    }
+
+    #[test]
+    fn uint_in_range_matches_rust() {
+        for bits in [u8::BITS, u32::BITS, u64::BITS] {
+            for n in [
+                0u64,
+                1,
+                255,
+                256,
+                u32::MAX as u64,
+                u32::MAX as u64 + 1,
+                u64::MAX,
+            ] {
+                assert_eq!(
+                    crate::port::sim_value_uint_in_range(n, bits),
+                    uint_in_range_rust(n, bits),
+                    "n={n}, bits={bits}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn value_depth_matches_rust() {
+        for depth in [
+            0usize,
+            1,
+            super::MAX_DEPTH,
+            super::MAX_DEPTH + 1,
+            usize::MAX,
+        ] {
+            assert_eq!(
+                crate::port::sim_valid_value_depth(depth as u64),
+                depth <= super::MAX_DEPTH,
+                "depth={depth}"
+            );
+        }
     }
 }

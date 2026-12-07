@@ -18,7 +18,7 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_OK, RUN_DECLINED};
-use @vesper/run-input::{run_checked};
+use @vesper/run-input::{lowered_entry_error, run_checked};
 use super::ir::{IrStatus, optimize_program};
 use super::world::{run_entry_error, world_of};
 use @vesper/optimize::{optimize_checked};
@@ -43,9 +43,6 @@ const FRONT_IN_DRIVER: u32 = 1;
 // The passes this host answers (`step_*` of lib.ves and `part_*` of
 // check.ves).
 const STEP_LOAD: u32 = 2;
-const STEP_PACKAGE_VSYS: u32 = 7;
-const STEP_LOAD_BEGIN: u32 = 71;
-const STEP_GRAPH: u32 = 75;
 const STEP_CHECK_UNTYPED: u32 = 28;
 const STEP_CHECK_TENSOR: u32 = 29;
 const STEP_CHECK_FRONTEND: u32 = 30;
@@ -55,12 +52,9 @@ const STEP_CHECK_REPORT: u32 = 33;
 const STEP_EMIT_IR: u32 = 23;
 const STEP_WORLD_DECLS: u32 = 80;
 const STEP_HIR_INPUT: u32 = 82;
-// `LoadBegin`: the driver reads a package graph itself (`DRIVER_READS` of
-// load.ves) instead of handing the read to the Rust loader. The read's own
-// manifest and I/O errors are reported in Vesper; a graph it reads whole
-// is kept at `Graph` and assembled by the driver, whose stream
-// `dh_assembled` reads.
-const LOAD_IN_DRIVER: i64 = 1;
+// The driver reads a package graph itself. The read's own manifest and I/O
+// errors are reported in Vesper; a graph it reads whole is kept at `Graph`
+// and assembled by the driver, whose stream `dh_assembled` reads.
 // `EmitIr`'s return code for the lowering input
 // (`EMIT_IR_LOWER_INPUT` of @vesper/driver-front), and the first word of
 // `emit_ir_input_words` when it produced the input (`PRODUCED` of
@@ -92,7 +86,10 @@ pub struct HostSession {
     ast_optimize: bool,
     ir_optimize: bool,
     entry: ChunkSeq[u8],
-    fuel: u64
+    fuel: u64,
+    // The loaded package carries `.vsys` libraries (never set here: the
+    // CLI's package load reports none).
+    vsys: bool
 }
 
 // An empty session.
@@ -115,8 +112,19 @@ pub fn host_session_new() -> HostSession {
         ast_optimize: true,
         ir_optimize: true,
         entry: ChunkSeq::new[u8](),
-        fuel: 0
+        fuel: 0,
+        vsys: false
     }
+}
+
+// Record that the loaded package carries `.vsys` libraries.
+pub fn dh_set_vsys(inout s: HostSession) {
+    s.vsys = true;
+}
+
+// Whether the loaded package carries `.vsys` libraries.
+pub fn dh_has_vsys(in s: HostSession) -> bool {
+    s.vsys
 }
 
 // `text` on stdout (1) or stderr (2); a failed write is dropped, as the
@@ -431,16 +439,21 @@ fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         Option::None => return not_yet(inout s),
     };
     let words = run_lower_input_words_of(in text.as_str(), in parsed);
-    let decls = match decls_bytes_of(in text.as_str(), sink parsed) {
-        Option::Some(d) => d,
-        Option::None => return not_yet(inout s),
-    };
-    let w = world_of(sink decls);
-    let message = run_entry_error(in w, in s.entry.as_slice());
-    if message.len() != 0 {
-        s.text.clear();
-        s.text.extend(in message.as_bytes());
-        return PASS_FAILED;
+    // The collected world gives the entry's error; a module it declines (an
+    // unused trait, say) gives it from the lowering below.
+    let mut entry_checked = false;
+    match decls_bytes_of(in text.as_str(), sink parsed) {
+        Option::Some(d) => {
+            let w = world_of(sink d);
+            let message = run_entry_error(in w, in s.entry.as_slice());
+            if message.len() != 0 {
+                s.text.clear();
+                s.text.extend(in message.as_bytes());
+                return PASS_FAILED;
+            }
+            entry_checked = true;
+        },
+        Option::None => {},
     }
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return not_yet(inout s);
@@ -462,6 +475,14 @@ fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         Option::Some(name) => name,
         Option::None => return not_yet(inout s),
     };
+    if !entry_checked {
+        let message = lowered_entry_error(in l, in entry.as_str());
+        if message.len() != 0 {
+            s.text.clear();
+            s.text.extend(in message.as_bytes());
+            return PASS_FAILED;
+        }
+    }
     let answer = run_checked(in text.as_str(), inout l, in entry.as_str(), s.fuel);
     if answer.status == RUN_OK {
         let mut output = answer.message;
@@ -484,8 +505,7 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [
         s.source.extend(in arg);
         return PASS_DONE;
     }
-    if which == STEP_PACKAGE_VSYS
-        || which == STEP_CHECK_UNTYPED
+    if which == STEP_CHECK_UNTYPED
         || which == STEP_CHECK_TENSOR
         || which == STEP_CHECK_USES
         || which == STEP_CHECK_FINISH
@@ -506,19 +526,6 @@ pub fn dh_step(inout s: HostSession, which: u32, in arg: Slice[u8]) -> i64 eff [
     }
     if which == step_run() {
         return run_program(inout s);
-    }
-    if which == STEP_LOAD_BEGIN {
-        s.graph.clear();
-        s.packaged = false;
-        s.merged.clear();
-        s.pairs.clear();
-        s.sugar.clear();
-        return LOAD_IN_DRIVER;
-    }
-    if which == STEP_GRAPH {
-        s.graph.clear();
-        s.graph.extend(in arg);
-        return PASS_DONE;
     }
     if which == STEP_WORLD_DECLS {
         return world_decls(inout s, in arg);
@@ -1152,7 +1159,14 @@ fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
 // graph without any is the session's input, which the passes after the
 // load do not run in Vesper yet. A stream with sugar regions, or one the
 // reader does not know, is `NOT_YET`.
-pub fn dh_assembled(inout s: HostSession, in words: Slice[u64]) -> i64 eff [Ffi[StdFs]] {
+pub fn dh_assembled(
+    inout s: HostSession,
+    in words: Slice[u64],
+    in graph: Slice[u8]
+) -> i64 eff [Ffi[StdFs]] {
+    // The graph's own bytes, which the checks after the load read.
+    s.graph.clear();
+    s.graph.extend(in graph);
     let bytes_seq = word_bytes(in words);
     let bytes = bytes_seq.as_slice();
     let mut r = word_reader();

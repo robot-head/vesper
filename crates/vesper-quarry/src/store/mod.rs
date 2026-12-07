@@ -525,14 +525,41 @@ impl Txns {
     /// Cahill's rule: a pivot (an incoming and an outgoing edge) must not
     /// commit, and a transaction next to a committed pivot must abort.
     fn dangerous(&self, ssi: &Ssi) -> bool {
-        if !ssi.ins.is_empty() && !ssi.outs.is_empty() {
-            return true;
+        let has_in = !ssi.ins.is_empty();
+        let has_out = !ssi.outs.is_empty();
+        if has_in && has_out {
+            return crate::port::binding::store_ssi_dangerous(true, true, &[]);
         }
-        ssi.ins
-            .iter()
-            .chain(&ssi.outs)
-            .filter_map(|n| self.done.get(n))
-            .any(|d| !d.ssi.ins.is_empty() && !d.ssi.outs.is_empty())
+        const SSI_NEIGHBOR_STRIDE: usize = 2;
+        const SSI_STACK_NEIGHBORS: usize = 32;
+        let mut stack = [0u64; SSI_STACK_NEIGHBORS * SSI_NEIGHBOR_STRIDE];
+        let mut heap = Vec::new();
+        let mut count = 0usize;
+        for n in ssi.ins.iter().chain(&ssi.outs) {
+            if let Some(d) = self.done.get(n) {
+                let pair = [
+                    u64::from(!d.ssi.ins.is_empty()),
+                    u64::from(!d.ssi.outs.is_empty()),
+                ];
+                if count < SSI_STACK_NEIGHBORS && heap.is_empty() {
+                    let base = count * SSI_NEIGHBOR_STRIDE;
+                    stack[base] = pair[0];
+                    stack[base + 1] = pair[1];
+                } else {
+                    if heap.is_empty() {
+                        heap.extend_from_slice(&stack[..count * SSI_NEIGHBOR_STRIDE]);
+                    }
+                    heap.extend_from_slice(&pair);
+                }
+                count += 1;
+            }
+        }
+        let edges = if heap.is_empty() {
+            &stack[..count * SSI_NEIGHBOR_STRIDE]
+        } else {
+            heap.as_slice()
+        };
+        crate::port::binding::store_ssi_dangerous(has_in, has_out, edges)
     }
     /// Removes an aborted serializable transaction and its edges.
     fn forget(&mut self, id: u64) {
@@ -548,6 +575,36 @@ impl Txns {
             ssi.outs.remove(&id);
         }
     }
+    fn prunable_ids(&self, visible_ts: u64, oldest: Option<u64>) -> Vec<u64> {
+        const SSI_DONE_STRIDE: usize = 2;
+        const SSI_STACK_DONE: usize = 32;
+        if self.done.is_empty() {
+            return Vec::new();
+        }
+        let (has_oldest, oldest_ts) = match oldest {
+            Some(o) => (true, o),
+            None => (false, 0),
+        };
+        let mut stack = [0u64; SSI_STACK_DONE * SSI_DONE_STRIDE];
+        let mut heap = Vec::new();
+        let n = self.done.len();
+        let pairs: &[u64] = if n <= SSI_STACK_DONE {
+            for (idx, (&id, d)) in self.done.iter().enumerate() {
+                let base = idx * SSI_DONE_STRIDE;
+                stack[base] = id;
+                stack[base + 1] = d.end;
+            }
+            &stack[..n * SSI_DONE_STRIDE]
+        } else {
+            heap.reserve(n * SSI_DONE_STRIDE);
+            for (&id, d) in &self.done {
+                heap.push(id);
+                heap.push(d.end);
+            }
+            heap.as_slice()
+        };
+        crate::port::binding::store_ssi_prunable(visible_ts, has_oldest, oldest_ts, pairs)
+    }
     /// Drops committed records no transaction can still be concurrent with.
     fn prune(&mut self) {
         let oldest = self
@@ -556,13 +613,7 @@ impl Txns {
             .filter(|s| s.ssi.is_some())
             .map(|s| s.snapshot)
             .min();
-        let visible = self.visible_ts;
-        let gone: Vec<u64> = self
-            .done
-            .iter()
-            .filter(|(_, d)| d.end <= visible && oldest.is_none_or(|o| o >= d.end))
-            .map(|(&id, _)| id)
-            .collect();
+        let gone = self.prunable_ids(self.visible_ts, oldest);
         for id in gone {
             self.done.remove(&id);
         }
@@ -2943,6 +2994,246 @@ mod tests {
         ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
             "store::collectable port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn dangerous_reference(txns: &Txns, ssi: &Ssi) -> bool {
+        if !ssi.ins.is_empty() && !ssi.outs.is_empty() {
+            return true;
+        }
+        ssi.ins
+            .iter()
+            .chain(&ssi.outs)
+            .filter_map(|n| txns.done.get(n))
+            .any(|d| !d.ssi.ins.is_empty() && !d.ssi.outs.is_empty())
+    }
+
+    #[test]
+    fn vesper_ssi_dangerous_matches_reference() {
+        let mut seed = 0x5510_d4a9_e705_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..300 {
+            let mut txns = Txns {
+                active: BTreeMap::new(),
+                locks: BTreeMap::new(),
+                next_rowid: BTreeMap::new(),
+                next_txn: 1,
+                visible_ts: 0,
+                pending: VecDeque::new(),
+                done: BTreeMap::new(),
+                done_by_ts: BTreeMap::new(),
+            };
+            let done_count = next() % 48;
+            for id in 1..=done_count {
+                let mut d_ssi = Ssi::default();
+                let n_in = (next() % 4) as usize;
+                let n_out = (next() % 4) as usize;
+                for _ in 0..n_in {
+                    d_ssi.ins.insert(1 + (next() % 64));
+                }
+                for _ in 0..n_out {
+                    d_ssi.outs.insert(1 + (next() % 64));
+                }
+                txns.done.insert(
+                    id,
+                    Done {
+                        end: id * 10,
+                        ssi: d_ssi,
+                    },
+                );
+            }
+            let mut cand = Ssi::default();
+            let c_in = (next() % 6) as usize;
+            let c_out = (next() % 6) as usize;
+            for _ in 0..c_in {
+                cand.ins.insert(1 + (next() % 64));
+            }
+            for _ in 0..c_out {
+                cand.outs.insert(1 + (next() % 64));
+            }
+            assert_eq!(
+                txns.dangerous(&cand),
+                dangerous_reference(&txns, &cand),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_ssi_dangerous() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let mut txns = Txns {
+            active: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            next_rowid: BTreeMap::new(),
+            next_txn: 1,
+            visible_ts: 0,
+            pending: VecDeque::new(),
+            done: BTreeMap::new(),
+            done_by_ts: BTreeMap::new(),
+        };
+        for id in 1..=16u64 {
+            let mut d_ssi = Ssi::default();
+            if id % 2 == 0 {
+                d_ssi.ins.insert(100 + id);
+            }
+            if id == 15 {
+                d_ssi.ins.insert(200);
+                d_ssi.outs.insert(201);
+            }
+            txns.done.insert(
+                id,
+                Done {
+                    end: id,
+                    ssi: d_ssi,
+                },
+            );
+        }
+        let mut cand = Ssi::default();
+        for id in 1..=16u64 {
+            cand.ins.insert(id);
+        }
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(txns.dangerous(std::hint::black_box(&cand)));
+        };
+        let rust = || {
+            std::hint::black_box(dangerous_reference(
+                std::hint::black_box(&txns),
+                std::hint::black_box(&cand),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::ssi_dangerous port/rust median {:.3}x [{:.3}, {:.3}]",
+            ratios[EPOCHS / 2],
+            ratios[0],
+            ratios[EPOCHS - 1]
+        );
+    }
+
+    fn prunable_ids_reference(txns: &Txns, visible_ts: u64, oldest: Option<u64>) -> Vec<u64> {
+        txns.done
+            .iter()
+            .filter(|(_, d)| d.end <= visible_ts && oldest.is_none_or(|o| o >= d.end))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    #[test]
+    fn vesper_ssi_prunable_matches_reference() {
+        let mut seed = 0x5510_9404_ab1e_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..300 {
+            let mut txns = Txns {
+                active: BTreeMap::new(),
+                locks: BTreeMap::new(),
+                next_rowid: BTreeMap::new(),
+                next_txn: 1,
+                visible_ts: next() % 200,
+                pending: VecDeque::new(),
+                done: BTreeMap::new(),
+                done_by_ts: BTreeMap::new(),
+            };
+            let done_count = next() % 48;
+            for i in 0..done_count {
+                let id = 1 + i * 2 + (next() % 2);
+                txns.done.insert(
+                    id,
+                    Done {
+                        end: next() % 250,
+                        ssi: Ssi::default(),
+                    },
+                );
+            }
+            let oldest = if next() % 3 == 0 {
+                None
+            } else {
+                Some(next() % 250)
+            };
+            assert_eq!(
+                txns.prunable_ids(txns.visible_ts, oldest),
+                prunable_ids_reference(&txns, txns.visible_ts, oldest),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA benchmark"]
+    fn abba_ssi_prunable() {
+        const ITERS: usize = 5000;
+        const EPOCHS: usize = 15;
+        let mut txns = Txns {
+            active: BTreeMap::new(),
+            locks: BTreeMap::new(),
+            next_rowid: BTreeMap::new(),
+            next_txn: 1,
+            visible_ts: 100,
+            pending: VecDeque::new(),
+            done: BTreeMap::new(),
+            done_by_ts: BTreeMap::new(),
+        };
+        for id in 1..=24u64 {
+            txns.done.insert(
+                id,
+                Done {
+                    end: (id * 9) % 200,
+                    ssi: Ssi::default(),
+                },
+            );
+        }
+        let oldest = Some(120);
+        let time = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..ITERS {
+                f();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let port = || {
+            std::hint::black_box(txns.prunable_ids(
+                std::hint::black_box(txns.visible_ts),
+                std::hint::black_box(oldest),
+            ));
+        };
+        let rust = || {
+            std::hint::black_box(prunable_ids_reference(
+                std::hint::black_box(&txns),
+                std::hint::black_box(txns.visible_ts),
+                std::hint::black_box(oldest),
+            ));
+        };
+        let mut ratios = Vec::new();
+        for _ in 0..EPOCHS {
+            let (a1, b1, b2, a2) = (time(&port), time(&rust), time(&rust), time(&port));
+            ratios.push((a1 + a2) / (b1 + b2));
+        }
+        ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "store::ssi_prunable port/rust median {:.3}x [{:.3}, {:.3}]",
             ratios[EPOCHS / 2],
             ratios[0],
             ratios[EPOCHS - 1]

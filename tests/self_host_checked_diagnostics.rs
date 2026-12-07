@@ -481,6 +481,22 @@ fn small_sources_match_rust() {
 }
 
 #[test]
+fn break_and_continue_outside_loop_match_rust() {
+    for source in [
+        "fn f() -> i64 { break; 0 }",
+        "fn f() -> i64 { break 1; }",
+        "fn f() -> i64 { continue; 0 }",
+    ] {
+        let ds = rust(source).unwrap();
+        assert!(
+            !ds.is_empty() && ds.iter().all(|d| d.code == "E0213"),
+            "{source}"
+        );
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)), "{source}");
+    }
+}
+
+#[test]
 fn shared_slice_loops_borrow_the_iterable() {
     let valid = "fn check(in bytes: Slice[u8], start: u64) -> u64 {
         let mut total: u64 = 0;
@@ -3491,8 +3507,9 @@ fn builtin_trait_fixtures_match_rust_or_decline() {
 }
 
 /// `max`, `sorted` and `hash`: bounds over the builtin traits, a derived
-/// conformance, and the tuples' generic conformances.
-const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 5;
+/// conformance, and the tuples' generic conformances; `generator_scoped_pair`,
+/// `_rows` and `_shadow`: row generics on traits and scoped capability rows.
+const MIN_BOUNDED_FIXTURES_CERTIFIED: usize = 8;
 
 /// `derive_field`, `derive_nested` and `derive_shape`.
 const MIN_DERIVE_REJECTS_MATCHED: usize = 3;
@@ -4010,6 +4027,234 @@ fn inherent_impl_sources_match_rust_or_decline() {
     assert!(
         computed >= MIN_INHERENT_IMPL_COMPUTED,
         "{computed} computed: {:?}",
+        tally.declined
+    );
+}
+
+const SCOPED_ROW_PRELUDE: &str = "linear effect Offset { fn offset() -> i64; }
+     trait Source[r: eff] { fn value(in self) -> i64 eff [r]; }
+     copy struct Sensor {}
+     copy struct Other {}
+     impl Source[eff [left: Offset]] for Sensor {
+         fn value(in self) -> i64 eff [left: Offset] { left.offset() }
+     }
+     gen fn readings[r: eff, S: mod copy + Source[eff r]](source: S) -> i64 eff [r] {
+         yield source.value();
+     }
+     fn fetch[r: eff, S: mod copy + Source[eff r]](in source: S) -> i64 eff [r] {
+         source.value()
+     }\n";
+
+/// Programs over a trait with a row generic and generator streams. Valid ones
+/// certify; the mutants (an unmet bound, a different row, a wrong `next`
+/// call, a shadowed `Stream`) must never certify against Rust's diagnostics.
+const SCOPED_ROW_BODIES: &[&str] = &[
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let mut a = readings[eff [left: Offset], Sensor](Sensor {});
+             a.next().unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let mut a = readings[eff [left: Offset], Sensor](Sensor {});
+             EffStream::next(inout a).unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in { fetch[eff [left: Offset], Sensor](in Sensor {}) }
+         with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let mut a = readings[eff [left: Offset], Other](Other {});
+             a.next().unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in { fetch[eff [left: Offset], Other](in Other {}) }
+         with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle right: Offset in {
+             let mut a = readings[eff [right: Offset], Sensor](Sensor {});
+             a.next().unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let mut a = readings[eff [left: Offset], Sensor](Sensor {});
+             EffStream::next(a).unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "fn main() -> i64 {
+         handle left: Offset in {
+             let a = readings[eff [left: Offset], Sensor](Sensor {});
+             EffStream::next(inout a).unwrap_or(0)
+         } with { return x => x, offset(k) => k(1) }
+     }",
+    "struct Counter { n: i64 }
+     fn main() -> i64 {
+         let mut c = Counter { n: 1 };
+         EffStream::next(inout c).unwrap_or(0)
+     }",
+];
+
+#[test]
+fn scoped_row_programs_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, body) in SCOPED_ROW_BODIES.iter().enumerate() {
+        tally.compare(
+            &format!("scoped row program {i}"),
+            &format!("{SCOPED_ROW_PRELUDE}{body}"),
+        );
+    }
+    tally.compare(
+        "shadowed Stream",
+        &format!(
+            "trait Stream {{ fn next(inout self) -> i64; }}\n{SCOPED_ROW_PRELUDE}{}",
+            SCOPED_ROW_BODIES[0]
+        ),
+    );
+    tally.report("scoped row programs");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_SCOPED_ROW_COMPUTED,
+        "{computed} computed: {:?}",
+        tally.declined
+    );
+}
+
+/// The valid programs of [`SCOPED_ROW_BODIES`] (certified) plus the mutants
+/// that reproduce Rust's rows.
+const MIN_SCOPED_ROW_COMPUTED: usize = 3;
+
+/// Generator programs whose suspension sits inside a `?` operand or whose
+/// effect rows carry labels: Rust accepts them and the chain certifies.
+const GENERATOR_PROGRAMS: &[&str] = &[
+    "tests/fixtures/lean_extract/generator_try.ves",
+    "tests/fixtures/lean_extract/generator_labeled_row.ves",
+    "tests/fixtures/lean_extract/owned_effect_branch.ves",
+    "tests/fixtures/lean_extract/owned_effect_nested.ves",
+    "tests/fixtures/lean_extract/owned_effect_trace.ves",
+];
+
+#[test]
+fn generator_try_and_labeled_row_certify() {
+    for wanted in GENERATOR_PROGRAMS {
+        let source = std::fs::read_to_string(repo().join(wanted))
+            .unwrap_or_else(|e| panic!("{wanted} is not readable: {e}"));
+        assert_eq!(rust(&source).expect(wanted), vec![], "{wanted}");
+        assert_eq!(
+            vesper(&source),
+            Answer::Declined(CERTIFIED.into()),
+            "{wanted}"
+        );
+    }
+}
+
+const LINEAR_GENERATOR_PRELUDE: &str = "linear struct Ticket { value: u64 }
+     effect Measure { fn read(sink input: u64) -> u64; }
+     effect Check { fn validate(sink input: u64) -> u64; }\n";
+
+/// Bodies of `linear gen fn observed(...)`: a valid one certifies; each
+/// mutant breaks a linear rule or writes a match that does not cover its
+/// scrutinee, and must never certify where Rust rejects it. A generated
+/// trap match must not hide a user's non-exhaustive match.
+const LINEAR_GENERATOR_SOURCES: &[&str] = &[
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+         yield Ticket { value: 1 };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let value = 1;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let Ticket { value: again } = ticket;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = match value { 0 => Measure::read(value), 1 => 2 };
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = Measure::read(value);
+         yield Ticket { value: Check::validate(measured) };
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         let Ticket { value } = ticket;
+         let measured = Measure::read(value);
+         let leak = Ticket { value: 5 };
+         yield Ticket { value: Check::validate(measured) };
+     }",
+];
+
+/// The valid sources (the first two) certify.
+const MIN_LINEAR_GENERATORS_COMPUTED: usize = 2;
+
+#[test]
+fn linear_generator_sources_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, body) in LINEAR_GENERATOR_SOURCES.iter().enumerate() {
+        tally.compare(
+            &format!("linear generator source {i}"),
+            &format!("{LINEAR_GENERATOR_PRELUDE}{body}"),
+        );
+    }
+    tally.report("linear generator sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(
+        computed >= MIN_LINEAR_GENERATORS_COMPUTED,
+        "{computed} computed: {:?}",
+        tally.declined
+    );
+}
+
+/// The tensor shape errors in `tests/fixtures/tensor_types/reject` the chain
+/// reports exactly as Rust does; the wire layout rejects (`wire_*`) stay
+/// declined.
+const MIN_TENSOR_REJECTS_MATCHED: usize = 34;
+
+#[test]
+fn tensor_shape_errors_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (name, source) in ves_files("tests/fixtures/tensor_types/reject") {
+        tally.compare(&name, &source);
+    }
+    tally.report("tensor reject fixtures");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_TENSOR_REJECTS_MATCHED,
+        "{} matched: {:?}",
+        tally.matched,
         tally.declined
     );
 }

@@ -780,8 +780,7 @@ pub(crate) fn validate(
     let mut process_index = BTreeMap::new();
     let mut addresses: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
     for (i, process) in spec.processes.iter().enumerate() {
-        if process.name.is_empty()
-            || process.name.contains(crate::scenario::INSTANCE_SEPARATOR)
+        if !crate::port::sim_valid_task_name(&process.name)
             || process_index.insert(process.name.clone(), i).is_some()
         {
             return fail(format!(
@@ -808,7 +807,7 @@ pub(crate) fn validate(
     }
     let mut logs = BTreeSet::new();
     for log in &spec.logs {
-        if log.name.is_empty() || !logs.insert(log.name.as_str()) {
+        if !crate::port::sim_valid_log_name(&log.name) || !logs.insert(log.name.as_str()) {
             return fail(format!("log names must be unique: {:?}", log.name));
         }
         if !process_index.contains_key(&log.process) {
@@ -858,7 +857,7 @@ pub(crate) fn validate(
     let mut timeline: BTreeMap<&str, Vec<(u64, bool)>> = BTreeMap::new();
     let mut crashes = 0u32;
     for timed in &spec.faults {
-        if timed.at_ns > max_virtual_ns {
+        if !crate::port::sim_valid_fault_time(timed.at_ns, max_virtual_ns) {
             return fail(format!(
                 "fault at {} ns exceeds max_virtual_ns",
                 timed.at_ns
@@ -897,7 +896,9 @@ pub(crate) fn validate(
             }
             Fault::Partition { network, a, b } | Fault::Heal { network, a, b } => {
                 let known = addresses.get(network.as_str());
-                if !known.is_some_and(|k| k.contains(a) && k.contains(b)) || a == b {
+                if !known.is_some_and(|k| k.contains(a) && k.contains(b))
+                    || !crate::port::sim_valid_partition_pair(*a, *b)
+                {
                     return fail(format!(
                         "partition {a}<->{b} names an unknown network or endpoint"
                     ));
@@ -905,7 +906,13 @@ pub(crate) fn validate(
             }
         }
     }
-    if crashes > limits.max_epochs {
+    if crate::port::sim_validate_model_budgets(
+        u64::from(crashes),
+        u64::from(limits.max_epochs),
+        0,
+        0,
+    ) == MODEL_BOUNDS_EPOCHS
+    {
         return fail(format!(
             "{crashes} crashes exceed model max_epochs {}",
             limits.max_epochs
@@ -928,7 +935,9 @@ pub(crate) fn validate(
             instances += restarts * spec.processes[process_index[process]].restart.len() as u64;
         }
     }
-    if instances > limits.max_instances {
+    if crate::port::sim_validate_model_budgets(0, 0, instances, limits.max_instances)
+        == MODEL_BOUNDS_INSTANCES
+    {
         return fail(format!(
             "{instances} task instances exceed model max_instances {}",
             limits.max_instances
@@ -1032,6 +1041,75 @@ mod tests {
             assert_eq!(
                 (occ_c, has_code_c.then_some(code_c as u32)),
                 (expected_occ, expected_code)
+            );
+        }
+    }
+
+    #[test]
+    fn model_budgets_validation_matches_rust() {
+        let cases = [
+            (0u64, 0u64, 0u64, 0u64),
+            (3, 3, 10, 10),
+            (4, 3, 10, 10),
+            (3, 3, 11, 10),
+            (5, 3, 11, 10),
+        ];
+        for (crashes, max_epochs, instances, max_instances) in cases {
+            let rust_code = if crashes > max_epochs {
+                MODEL_BOUNDS_EPOCHS
+            } else if instances > max_instances {
+                MODEL_BOUNDS_INSTANCES
+            } else {
+                PORT_OK
+            };
+            assert_eq!(
+                crate::port::sim_validate_model_budgets(
+                    crashes,
+                    max_epochs,
+                    instances,
+                    max_instances,
+                ),
+                rust_code,
+                "crashes={crashes}, max_epochs={max_epochs}, instances={instances}, max_instances={max_instances}"
+            );
+        }
+    }
+
+    #[test]
+    fn fault_time_matches_rust() {
+        for (at_ns, max_ns) in [
+            (0u64, 0u64),
+            (1, 0),
+            (100, 100),
+            (101, 100),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(
+                crate::port::sim_valid_fault_time(at_ns, max_ns),
+                at_ns <= max_ns,
+                "at_ns={at_ns}, max_ns={max_ns}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_name_matches_rust() {
+        for name in ["", "wal", "log-1", "a@b"] {
+            assert_eq!(
+                crate::port::sim_valid_log_name(name),
+                !name.is_empty(),
+                "name={name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn partition_pair_matches_rust() {
+        for (a, b) in [(0u64, 0u64), (0, 1), (1, 0), (u64::MAX, u64::MAX)] {
+            assert_eq!(
+                crate::port::sim_valid_partition_pair(a, b),
+                a != b,
+                "a={a}, b={b}"
             );
         }
     }

@@ -37,7 +37,10 @@
 // tests/self_host_checked_diagnostics.rs compares both with Rust's
 // `check::check(...).diagnostics` (every field, in order).
 
-use @vesper/ast::{Ast, ParamNode, PatNode, StmtNode, UseNode, ast_clone_in_heap, none};
+use @vesper/ast::{
+    Ast, ArgNode, ExprNode, ItemNode, ParamNode, PatNode, StmtNode, TraitNode, UseNode,
+    ast_clone_in_heap, expr_at, list_at, list_len, none
+};
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/check-collect::{
     collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
@@ -49,16 +52,18 @@ use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
     ANSWER_DIAGNOSTIC, ANSWER_FUNCTION, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD,
     QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, answered_diagnostic, answered_function,
-    check_exprs, ck_new, ex_site, fn_index, frozen_fact, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE
+    check_exprs, ck_new, ex_site, fn_index, frozen_fact, FROZEN_CAPABILITY_CALLEE,
+    FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{add, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-data::util::{add, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/check-pact::{
     ST_ERR, ST_OK, declaration_diagnostics, resolve_trait_call, session_is_ok, session_open
 };
-use @vesper/check-tensor-types::{TensorStage, elaborate_module};
+use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
     checked_typing_input_words_of, pact_declaration_input_words_of, pact_session_input_words_of,
@@ -494,7 +499,21 @@ fn find_text(in s: Slice[u8], at: u64, stop: u64, in needle: Str) -> u64 {
 // Core typing's text: its `D code start end message` rows, with the `L`
 // (related) and `N` (help) rows after each, into `d`; whether it skipped
 // a function.
-fn typing_rows(in text: Slice[u8], inout d: Diags) -> bool {
+// The code of a match-coverage row (core typing's E0212).
+const COVERAGE_CODE: Str = "E0212";
+
+// Core typing reports a generated `match` that is deliberately not
+// exhaustive (a generator lowering's trap on an impossible continuation or
+// slot variant, `generator_exact_match`) at a span past the source's end. Rust
+// lowers the same generator to a form it checks cleanly, so such a row is not
+// one of Rust's.
+fn generated_coverage(in code: Slice[u8], end: u64, source_len: u64) -> bool {
+    end > source_len
+        && code.len() == COVERAGE_CODE.len()
+        && starts_with_text(in code, in COVERAGE_CODE)
+}
+
+fn typing_rows(in text: Slice[u8], source_len: u64, inout d: Diags) -> bool {
     let mut skipped = false;
     let mut pending = no_diag();
     let mut open = false;
@@ -518,10 +537,15 @@ fn typing_rows(in text: Slice[u8], inout d: Diags) -> bool {
         } else if tag == ROW_DIAGNOSTIC {
             if open {
                 d.rows.push(pending);
+                open = false;
             }
             let code_end = find_byte(in text, body, SPACE);
             let (start, past_start) = number_at(in text, wrapping_add(code_end, 1));
             let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+            if generated_coverage(in text[body..code_end], end, source_len) {
+                at = wrapping_add(line_end, 1);
+                continue;
+            }
             let message_at = if past_end < line_end {
                 wrapping_add(past_end, 1)
             } else {
@@ -1203,6 +1227,8 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     }
     let callee = ck.ex(ex.x);
     let method = callee.kind == E_FIELD;
+    // `label.op(..)`: the base is a capability, no place to lend.
+    let capability = frozen_fact(in ck, ex.x) == FROZEN_CAPABILITY_CALLEE;
     let mut f = if callee.kind == E_NAME {
         fn_index(in ck, callee.x)
     } else {
@@ -1244,7 +1270,7 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
             }
         }
     }
-    if method && possibly_frozen(in ck, in frozen, callee.x) {
+    if method && !capability && possibly_frozen(in ck, in frozen, callee.x) {
         if method_param_inout(inout ck, callee.y, 0) || seq_method_may_lend(in ck, callee) {
             return true;
         }
@@ -1254,7 +1280,7 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
         if !possibly_frozen(in ck, in frozen, arg.expr) {
             continue;
         }
-        if arg.pass == PASS_INOUT {
+        if arg.pass == PASS_INOUT || capability {
             return true;
         }
         if method {
@@ -1773,11 +1799,40 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
                 remap_rows(inout d, in lowered);
                 return reason;
             },
+            TensorStage::TensorDiagnosed(found) => {
+                report_tensor(inout d, in found);
+                return ChunkSeq::new[u8]();
+            },
             TensorStage::NoTensors => {},
             TensorStage::TensorRefused => {},
         }
     }
     checked_core(in source, in a, standalone, NO_BUILTINS, source.len(), inout d)
+}
+
+// The prefix of a diagnostic code: `E0` then the number the shape pass keeps.
+const TENSOR_CODE_PREFIX: Str = "E0";
+
+// The shape pass's diagnostics as rows: Rust's `tensor_types::check` answers
+// with exactly these when it finds any.
+fn report_tensor(inout d: Diags, in found: TensorDiagnostics) {
+    for i in 0..found.codes.len() {
+        let mut code = ChunkSeq::new[u8]();
+        code.extend(in TENSOR_CODE_PREFIX.as_bytes());
+        push_decimal(inout code, widen_u64(u32_at(in found.codes, i)));
+        let mut message = ChunkSeq::new[u8]();
+        for k in u64_at(in found.msg_starts, i)..u64_at(in found.msg_ends, i) {
+            message.push(u8_at(in found.text, k));
+        }
+        let row = new_diag(
+            inout d,
+            in code.as_slice(),
+            in message.as_slice(),
+            u64_at(in found.starts, i),
+            u64_at(in found.ends, i)
+        );
+        d.rows.push(row);
+    }
 }
 
 // `Elaborated::remap` of each diagnostic and each related label.
@@ -2052,6 +2107,118 @@ fn instance_origin(in function: ChunkSeq[u8]) -> ChunkSeq[u8] {
     origin
 }
 
+// `ExprNode::kind` of a call and a name, and `ItemNode::kind` of a trait.
+const AST_EX_NAME: u8 = 2;
+const AST_EX_CALL: u8 = 6;
+const AST_ITEM_TRAIT: u8 = 5;
+// The prelude's pull-stream traits, which a generator's state implements, and
+// the method a path call of them names.
+const TRAIT_EFF_STREAM: Str = "EffStream";
+const TRAIT_STREAM: Str = "Stream";
+const TRAIT_TRY_STREAM: Str = "TryStream";
+const STEP_PATH_EFF_STREAM: Str = "EffStream::next";
+const STEP_PATH_STREAM: Str = "Stream::next";
+// The prefix of the name of a generator's state type (`GENERATOR_FRAME_PREFIX`;
+// a method's starts with the same text).
+const STATE_NAME_PREFIX: Str = "_generator_frame_";
+const STATE_STEP: Str = "::next";
+
+fn text_in(in names: Names, sym: u32, in wanted: Str) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    names.write(sym, inout text);
+    text.len() == wanted.len() && starts_with_text(in text.as_slice(), in wanted)
+}
+
+fn starts_with_text(in text: Slice[u8], in prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if text.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if text.try_get(i) != p.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The function a path call `EffStream::next(inout state)` of a generator's
+// state applies: the state's own `next` (the conformance's forwarder calls
+// it), or NONE32. The call must write one explicit `inout` argument, and no
+// module trait may shadow the prelude's (Rust hides the prelude's then).
+fn generator_state_step(
+    in ck: Ck,
+    in original: Ast,
+    method: u32,
+    receiver: u32,
+    start: u64,
+    end: u64
+) -> u32 {
+    let named_step = text_in(in ck.ctx.names, method, in STEP_PATH_EFF_STREAM)
+        || text_in(in ck.ctx.names, method, in STEP_PATH_STREAM);
+    let node = ck.ctx.types.node(receiver);
+    if !named_step || node.kind != TyKind::Named {
+        return NONE32;
+    }
+    let mut state = ChunkSeq::new[u8]();
+    ck.ctx.names.write(node.name, inout state);
+    if !starts_with_text(in state.as_slice(), in STATE_NAME_PREFIX) {
+        return NONE32;
+    }
+    for i in 0..original.m_items.len() {
+        let item = original.items.get_or(
+            idx_from_raw[ItemNode](u32_at(in original.m_items, i)),
+            ItemNode { kind: 0, node: 0 }
+        );
+        if item.kind != AST_ITEM_TRAIT {
+            continue;
+        }
+        let declared = original.traits.get_or(
+            idx_from_raw[TraitNode](item.node),
+            TraitNode {
+                name: none(),
+                public: false,
+                generics: 0,
+                assoc: 0,
+                methods: 0,
+                start: 0,
+                end: 0
+            }
+        );
+        let text = name_text(in original, declared.name);
+        if text == TRAIT_EFF_STREAM || text == TRAIT_STREAM || text == TRAIT_TRY_STREAM {
+            return NONE32;
+        }
+    }
+    let mut written = false;
+    for i in 0..original.exprs.len() {
+        let call = expr_at(in original, n32(i));
+        if call.kind != AST_EX_CALL
+            || widen_u64(call.start) != start
+            || widen_u64(call.end) != end
+        {
+            continue;
+        }
+        if expr_at(in original, call.a).kind != AST_EX_NAME || list_len(in original, call.c) != 1 {
+            return NONE32;
+        }
+        let arg = original.args.get_or(
+            idx_from_raw[ArgNode](list_at(in original, call.c, 0)),
+            ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+        );
+        written = arg.explicit && arg.pass == PASS_INOUT;
+    }
+    if !written {
+        return NONE32;
+    }
+    state.extend(in STATE_STEP.as_bytes());
+    let step = ck.ctx.names.lookup(in state.as_slice());
+    if step == NONE32 || fn_index(in ck, step) == NONE32 {
+        return NONE32;
+    }
+    step
+}
+
 // Answers the trait calls `ck` queried that Pact resolves (`resolve_call_one`
 // over a session of the module `original`), appending them to `answers`.
 // Calls in generic functions and calls Pact reports on stay queried, which
@@ -2078,6 +2245,18 @@ fn answer_queries(
         let end = u64_at(in ck.queries, add(row, QUERY_END));
         let method = n32(u64_at(in ck.queries, add(row, QUERY_METHOD)));
         let receiver = n32(u64_at(in ck.queries, add(row, QUERY_RECEIVER)));
+        if u64_at(in ck.queries, add(row, QUERY_PATH)) != 0 {
+            let step = generator_state_step(in ck, in original, method, receiver, start, end);
+            if step != NONE32 {
+                answers.push(start);
+                answers.push(end);
+                answers.push(ANSWER_FUNCTION);
+                answers.push(w(step));
+                answers.push(0);
+                grown = true;
+                continue;
+            }
+        }
         let enclosing = ck.fsig(n32(u64_at(in ck.queries, add(row, QUERY_ENCLOSING))));
         let mut function = ChunkSeq::new[u8]();
         ck.ctx.names.write(enclosing.name, inout function);
@@ -2182,7 +2361,7 @@ fn checked_typed(
     // `World::collect`'s diagnostics come first: they seed the checker's.
     let world = collected_of(in a);
     collect_rows(in world.c.diags.as_slice(), inout d);
-    if typing_rows(in ck.r#out.as_slice(), inout d) {
+    if typing_rows(in ck.r#out.as_slice(), source.len(), inout d) {
         return reason_text(in REASON_SKIPPED);
     }
     // A boxed object (`Box::new[dyn Trait](v)`) needs the plan's vtable check

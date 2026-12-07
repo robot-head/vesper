@@ -358,6 +358,9 @@ vesper_crate(
         # freestanding image builder.
         # Its build imports @vesper-std/collections (E0115 without it).
         "test/self_host_freestanding": loom_files("packages/vesper-codegen-freestanding") + loom_files("packages/vesper-std"),
+        # The Windows object half (src/native_windows.rs `inspect` and the
+        # linker command line) against the same package.
+        "test/self_host_freestanding_windows": loom_files("packages/vesper-codegen-freestanding") + loom_files("packages/vesper-std"),
         # SH3 lane 11 (#1250): the inliner differential on the same corpus.
         "test/self_host_ir_inline": glob([
             "examples/**",
@@ -902,6 +905,12 @@ vesper_crate(
             "examples/**",
             "tests/fixtures/**",
         ]) + _LOOM_FILES + ["//crates/vesper-resonance:files"],
+        # SH4 lane 17 part 2 (#1291): the package's coverage feed against
+        # native_coverage on the coverage fixtures and the corpus.
+        "test/self_host_backend_coverage": glob([
+            "examples/**",
+            "tests/fixtures/**",
+        ]) + _LOOM_FILES + ["//crates/vesper-resonance:files"],
         # SH4 lane 5 (#1279): the native optimizer policy against
         # ir_opt::optimize on the same corpus. Anchored globs.
         "test/optimizer_budget": glob([
@@ -952,6 +961,8 @@ vesper_crate(
             "//crates/vesper-cli-tests:files",
             "//crates/vesper-diagnostics:files",
             "//crates/vesper-fmt:files",
+            # The semantic tokens (#594) classify with @vesper/highlight.
+            "//crates/vesper-highlight:files",
             "//crates/vesper-span:files",
         ],
         # @vesper-std/fs, process and env (#1125): drivers over the packages
@@ -1067,12 +1078,22 @@ vesper_crate(
     test_shards = {
         "test/self_host_bounds_hoist_jit": 4,
         # Four balanced shards: keeps per-shard JIT setup small while staying well under 1h.
+        # The five Lean checks, each one pinned Lean process, queued behind a
+        # mutex in one process and ran past 2600 s, the cap of "Native and
+        # acceptance scripts" on every main run (#6168).
+        "test/generator_state_certificate": 5,
         "test/self_host_check_pact": 4,
         "test/self_host_codegen_scalar": 4,
         "test/self_host_front_end": 4,
         "test/self_host_ir_opt": 4,
         "test/self_host_ir_opt_policy": 4,
         "test/self_host_place_ir_jit": 4,
+        # The 53 proof-lens scenarios run one after another and took over
+        # 1600 s alone at the end of "Self-host differentials", past its hour
+        # (#6137); three shards were each still running at 58 minutes in
+        # "Self-host differentials 4" (2026-12-07). Eight shards of 4608 MiB
+        # run four at a time under ci_tests' 18 GiB budget.
+        "test/self_host_proof_lens": 8,
         "test/self_host_swap_inputs": 4,
     },
     # Reservations include subprocess overhead; they do not enforce RSS limits.
@@ -1086,9 +1107,11 @@ vesper_crate(
             "resources:cpu:6",
         ],
         # The serialized PlaceIR decoders and extracted poll proofs each run
-        # a single pinned Lean process at a time.
+        # a single pinned Lean process at a time, one per shard (test_shards).
+        # Since the source proofs stopped lexing with `cbv` (#6358), a check
+        # takes about 15 s and its Lean process peaks at 1.5 GB.
         "test/generator_state_certificate": [
-            "resources:memory:6144",
+            "resources:memory:2048",
             "resources:cpu:1",
             "lean_replay",
         ],
@@ -1145,6 +1168,15 @@ vesper_crate(
         # 1.0 GiB, measured as above.
         "test/self_host_verify_format": [
             "resources:memory:3072",
+            "resources:cpu:1",
+        ],
+        # One shard's test process held 4.0 GiB resident in a local run; 4608
+        # MiB lets four shards run at once under ci_tests' 18 GiB, where the
+        # default 6144 let three. Three shards at three at a time were all
+        # still running when "Self-host differentials 4" hit the hour on
+        # 2026-12-07; eight at four at a time are two waves.
+        "test/self_host_proof_lens": [
+            "resources:memory:4608",
             "resources:cpu:1",
         ],
         # Peaked at 1.0 GiB, measured as above.
@@ -1381,6 +1413,9 @@ vesper_crate(
         # SH4 lane 14 (#1288): 22 Cranelift image builds and the package's
         # JIT compile before the comparisons; 5-8 minutes unoptimized.
         "test/self_host_freestanding": "eternal",
+        # The package's JIT compile and 16 Windows object builds before the
+        # comparisons.
+        "test/self_host_freestanding_windows": "long",
         # Builds 51 port libraries with the vesper binary.
         "test/self_host_codegen_export": "long",
         # Builds and checks the 52 port libraries with Rust and Stage 2.
@@ -1520,6 +1555,8 @@ vesper_crate(
         "test/self_host_test_report": "long",
         # The backend-checks differential emits every corpus program 4 times.
         "test/self_host_backend_checks": "long",
+        # The coverage feed differential compiles every eligible corpus function.
+        "test/self_host_backend_coverage": "long",
         # The optimizer policy (#1279) optimizes every corpus world three times.
         "test/optimizer_budget": "long",
         # The wasm/emit optimizer input (#1332) over the corpus.
@@ -1793,9 +1830,10 @@ stage2_bootstrap(
 # (static-trait elaboration), so it gets a 64-bit heap. The 16 GiB of
 # STAGE2_WIDE_HEAP_PAGES lets that build reach 13.6 GiB resident, which a
 # 15 GB cloud container cannot hold (it is OOM-killed). 6 GiB covers the
-# interface and binding exports and peaks at 7.5 GiB; the object's native
-# step declines when it runs out, as it did at 4 GiB.
-STAGE2_PORT_BUILDER_HEAP_PAGES = 98304
+# interface and binding exports and peaks at 7.5 GiB, but the object's native
+# step declines when it runs out (its apply phase traps below 7 GiB). 8 GiB
+# builds the listed hybrid_driver object (#6318) at about 11.5 GiB resident.
+STAGE2_PORT_BUILDER_HEAP_PAGES = 131072
 
 stage2_port_builder(
     name = "port_builder",

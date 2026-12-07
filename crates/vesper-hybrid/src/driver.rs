@@ -31,8 +31,6 @@ mod binding;
 mod backends;
 #[path = "driver/front.rs"]
 mod front;
-#[path = "driver/load.rs"]
-mod load;
 #[path = "driver/native.rs"]
 mod native_steps;
 #[path = "driver/world.rs"]
@@ -293,12 +291,6 @@ pub struct Session {
     /// The package graph `LoadPackage` read for the Vesper driver to
     /// assemble (`hd_assembled`, #1986).
     loading: Option<packages::Loading<'static>>,
-    /// The package graph the Vesper driver read itself (`Graph`), for
-    /// `hd_assembled`.
-    graph: Option<crate::vesper_hybrid::DriverGraph>,
-    /// The Vesper driver is reading the package graph (`LoadBegin` said
-    /// so); a `LoadPackage` now is its fallback to the Rust loader.
-    reading: bool,
     /// The input as read (`original` in `cli()`).
     original: String,
     /// The compiled text: `original`, or its sugar expansion (`source`).
@@ -354,9 +346,11 @@ enum Step {
     // parts itself (#1900) and never asked for the whole pass. 81
     // (`WorldBegin`) is gone: the Vesper driver always collects a
     // standalone source's declarations itself (`VESPER_HYBRID_WORLD=0`
-    // no longer exists).
+    // no longer exists). So is 71 (`LoadBegin`): the Vesper driver always
+    // reads the package graph itself and hands it back with `LoadPackage`
+    // (`VESPER_HYBRID_ASSEMBLE=0` and `VESPER_HYBRID_LOAD=0` no longer
+    // exist).
     Load = 2,
-    PackageVsys = 7,
     VsysRun = 8,
     LibBuild = 10,
     Optimize = 12,
@@ -381,18 +375,18 @@ enum Step {
     VerifiedInput = 62,
     /// Load the package the Vesper driver found at the input (#1896).
     LoadPackage = 70,
-    // The Vesper driver's own read of the package graph (#1986 slice 2,
-    // driver/load.rs); 74 (`VsysNames`) moved to @vesper/vsys (#2760).
-    LoadBegin = 71,
-    Graph = 75,
+    // 7 (`PackageVsys`, whether the loaded package carries `.vsys` libraries)
+    // is gone: the answers of `LoadPackage` and `hd_assembled` carry it
+    // (`PACKAGE_VSYS`). 74 (`VsysNames`) moved to @vesper/vsys (#2760), and 75 (`Graph`, the
+    // Vesper driver's own read of the package graph, #1986 slice 2) is gone:
+    // the graph's bytes go to `hd_assembled` with the assembly.
     /// The checked world's declarations, for the Vesper driver to hold.
     WorldDecls = 80,
     HirInput = 82,
 }
 
-const STEPS: [Step; 27] = [
+const STEPS: [Step; 24] = [
     Step::Load,
-    Step::PackageVsys,
     Step::VsysRun,
     Step::LibBuild,
     Step::Optimize,
@@ -415,8 +409,6 @@ const STEPS: [Step; 27] = [
     Step::EbpfInput,
     Step::VerifiedInput,
     Step::LoadPackage,
-    Step::LoadBegin,
-    Step::Graph,
     Step::WorldDecls,
 ];
 
@@ -424,6 +416,12 @@ const STEPS: [Step; 27] = [
 const FAIL: i64 = -1;
 /// A pass panicked (the panic hook already printed it).
 const PANIC: i64 = -2;
+/// `hd_assembled` could not decode the graph's bytes: the Vesper driver goes
+/// on with `LoadPackage`, which reads the package here.
+const HANDED_BACK: i64 = -3;
+/// Added to the answer of a package load that kept its package (the
+/// answer is otherwise 0) when the package carries `.vsys` libraries.
+const PACKAGE_VSYS: i64 = 1 << 40;
 
 impl Session {
     fn parsed(&self) -> Result<&parser::Parse, String> {
@@ -455,7 +453,8 @@ impl Session {
     }
 
     /// The end of `LoadPackage`: reports an assembled package's errors
-    /// (their count), or keeps it (0).
+    /// (their count), or keeps it (0, or `PACKAGE_VSYS` when it carries
+    /// `.vsys` libraries).
     fn package_loaded(&mut self, mut assembled: packages::Assembled) -> i64 {
         if !assembled.ok() {
             crate::package_diagnostics(&assembled, &assembled.diagnostics, self.o.json);
@@ -470,8 +469,9 @@ impl Session {
             green: parser::parse("").green,
             diagnostics: vec![],
         });
+        let vsys = !assembled.vsys.is_empty();
         self.loaded = Some(assembled);
-        0
+        if vsys { PACKAGE_VSYS } else { 0 }
     }
 
     fn step(&mut self, step: Step, arg: &[u8]) -> Result<i64, String> {
@@ -483,11 +483,9 @@ impl Session {
             // session's text; else the Rust loader loads it here and the
             // text is empty.
             Step::LoadPackage => {
-                if self.reading {
-                    // The Vesper driver's read handed the graph back.
-                    self.reading = false;
-                    crate::vesper_hybrid::driver_read_fallback();
-                }
+                // Only the Vesper driver's read, handing the graph back,
+                // asks for this.
+                crate::vesper_hybrid::driver_read_fallback();
                 let timer = crate::vesper_hybrid::driver_load_timer();
                 let path = Path::new(o.input());
                 self.text.clear();
@@ -514,7 +512,6 @@ impl Session {
                     io::read_to_string(arg).map_err(|e| format!("{}: {e}", o.input()))?;
                 Ok(0)
             }
-            Step::PackageVsys => Ok(count(self.package_vsys().len())),
             Step::VsysRun => {
                 // Programs over package-carried imports check and run only
                 // through the Bridge lowering (#1150).
@@ -554,7 +551,6 @@ impl Session {
             Step::WasmBuild | Step::WasmInput | Step::EbpfInput | Step::VerifiedInput => {
                 self.backends_step(step, arg)
             }
-            Step::LoadBegin | Step::Graph => self.load_step(step, arg),
             Step::WorldDecls => self.world_step(step, arg),
         }
     }
@@ -658,6 +654,9 @@ pub mod host {
         let Some(o) = Options::decode(record) else {
             return 0;
         };
+        // With stats on, the Vesper time of a package load runs from here
+        // to `hd_assembled` (or to the hand-back at `LoadPackage`).
+        crate::vesper_hybrid::driver_read_begin();
         // `cli()` sets them once the argument checks reach them; the
         // driver's checks have all passed here.
         if let Some(features) = o.slot(TARGET_FEATURES) {
@@ -668,8 +667,6 @@ pub mod host {
             loaded: None,
             package_source: Default::default(),
             loading: None,
-            graph: None,
-            reading: false,
             original: String::new(),
             source: String::new(),
             source_map: Vec::new(),
@@ -803,17 +800,24 @@ pub mod host {
         })
     }
 
-    /// The package graph `LoadPackage` read, as the Vesper driver
-    /// assembled it (`assembled_words` of
+    /// The package graph the Vesper driver read itself (`graph`, the
+    /// layout at `driver_graph`) or `LoadPackage` read (`graph` empty), as the
+    /// Vesper driver assembled it (`assembled_words` of
     /// packages/vesper-driver-front/src/assemble.ves, #1986):
-    /// `LoadPackage`'s result for it.
+    /// `LoadPackage`'s result for it, or `HANDED_BACK` for a graph that does
+    /// not decode.
     ///
     /// # Safety
-    /// `words` is a lent word slice.
+    /// `words` is a lent word slice and `graph` a lent byte slice.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hd_assembled(words: *const u64, len: usize) -> i64 {
+    pub unsafe extern "C" fn hd_assembled(
+        words: *const u64,
+        len: usize,
+        graph: *const u8,
+        graph_len: usize,
+    ) -> i64 {
         // SAFETY: lent for the call.
-        let words = unsafe { lent_words(words, len) };
+        let (words, graph) = unsafe { (lent_words(words, len), bytes(graph, graph_len)) };
         PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The Vesper assembly between the two timers is the assemble
         // cost's Vesper time; the stats' load time adds it.
@@ -823,7 +827,10 @@ pub mod host {
                 let o = &s.o;
                 let rust =
                     || packages::load_for_target(Path::new(o.input()), o.target(), o.include_tests);
-                let assembled = if let Some(graph) = s.graph.take() {
+                let assembled = if !graph.is_empty() {
+                    let Ok(graph) = crate::vesper_hybrid::driver_graph(graph) else {
+                        return HANDED_BACK;
+                    };
                     crate::vesper_hybrid::driver_graph_assembled(graph, words, rust)
                 } else if let Some(loading) = s.loading.take() {
                     crate::vesper_hybrid::driver_assembled(loading, words, rust)

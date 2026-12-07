@@ -48,6 +48,7 @@ use self::traits::{
     mark_for_instantiation, mono_plan, mono_plan_new
 };
 use self::facts::{record_failure_ops};
+use self::handler_moves::{infer_handler_moves};
 use self::handler_rows::{infer_handler_rows};
 use self::tables::{lower_table_reads, restore_seq_eq};
 pub use self::ffi::{ForeignSource, called_libraries, foreign_source, put_foreign_facts};
@@ -126,6 +127,7 @@ pub fn sugar_policy_exports_valid(
         sink types,
         sink world,
         sink sugar,
+        false,
         inout region_errors
     );
     !has_failure(violation) && region_errors.len() == 0
@@ -673,6 +675,8 @@ pub fn stage2_lower_dir_with(
         in discovered,
         false,
         false,
+        true,
+        false,
         inout err
     )
 }
@@ -686,6 +690,8 @@ pub fn stage2_lower_dir_with_discovery(
     in discovered: Option[PackageGraph],
     ast_optimize: bool,
     profile: bool,
+    scalar_handlers: bool,
+    rust_shape: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
@@ -698,6 +704,8 @@ pub fn stage2_lower_dir_with_discovery(
         in generated,
         ast_optimize,
         profile,
+        scalar_handlers,
+        rust_shape,
         inout err
     )
 }
@@ -720,6 +728,8 @@ pub fn stage2_lower_dir_with_codegen(
         in discovered,
         in generated,
         false,
+        false,
+        true,
         false,
         inout err
     )
@@ -809,6 +819,8 @@ fn lower_dir_with_modules(
     in generated: ChunkSeq[GeneratedModule],
     ast_optimize: bool,
     profile: bool,
+    scalar_handlers: bool,
+    rust_shape: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     profile_heap(profile, in "read_foreign_declarations");
@@ -852,14 +864,25 @@ fn lower_dir_with_modules(
         },
     };
     profile_heap(profile, in "assemble_modules");
-    let front = assemble_native_front(in encoded.as_slice(), true, sink foreign);
+    let mut front = assemble_native_front(in encoded.as_slice(), true, sink foreign);
+    // A comparison entry lowers the unoptimized front (a `.vsys` library) with
+    // Rust's shapes as well.
+    front.rust_shape = rust_shape;
     // The lowerings reset the heap, so they answer their error text by
     // value; `err`'s cell was made before the front's mark and survives.
-    if ast_optimize && generated.len() == 0 {
-        let (optimized, optimize_why) = optimize_library_front_with(sink front, sink again);
+    // Rust's `compile_foreign` (a library with `.vsys` imports) checks the
+    // module as it is, without the AST optimizer; the comparison with Rust's
+    // calls input follows it.
+    let foreign_as_written = rust_shape && foreign_sources.len() != 0;
+    if ast_optimize && generated.len() == 0 && !foreign_as_written {
+        let (optimized, optimize_why) = optimize_library_front_with(
+            sink front,
+            sink again,
+            rust_shape
+        );
         return match optimized {
             Option::Some(f) => {
-                let (lowered, why) = stage2_lower_library_front(sink f);
+                let (lowered, why) = stage2_lower_library_front(sink f, true);
                 err.extend(in why.as_slice());
                 lowered
             },
@@ -874,7 +897,8 @@ fn lower_dir_with_modules(
         in generated,
         in generated_indices,
         profile,
-        false
+        false,
+        scalar_handlers
     );
     err.extend(in why.as_slice());
     lowered
@@ -889,6 +913,11 @@ pub struct LibraryFront {
     // The graph's bytes, to assemble the modules again for the AST
     // optimizer's second pass (`optimize_library_front`).
     encoded: ChunkSeq[u8],
+    // Set by the calls input's AST-optimized front: that front is lowered for
+    // Rust's code generator, so it keeps Rust's shapes where the native
+    // emitter's differ (`Try` rows of an effect, joined tuple literals). The
+    // native object build (`optimize_library_front`) leaves it off.
+    rust_shape: bool,
 }
 
 pub fn assemble_library_front(in encoded: Slice[u8], retain: bool) -> LibraryFront {
@@ -932,7 +961,8 @@ fn assemble_native_front(
         declarations: Option::None,
         foreign: foreign,
         scratch: scratch,
-        encoded: kept
+        encoded: kept,
+        rust_shape: false
     }
 }
 
@@ -958,11 +988,12 @@ pub fn library_declarations_shared(in front: LibraryFront) -> bool {
 /// cell of an `inout` argument made at the call, so the error text (empty
 /// when it succeeds) is answered by value.
 pub fn stage2_lower_library_front(
-    sink front: LibraryFront
+    sink front: LibraryFront,
+    scalar_handlers: bool
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
-    lower_assembled_dir(sink front, in generated, in indices, false, false)
+    lower_assembled_dir(sink front, in generated, in indices, false, false, scalar_handlers)
 }
 
 // The checked world of `front`, with none of the lowering after it: what the
@@ -974,7 +1005,7 @@ fn check_library_front(
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let indices = ChunkSeq::new[u64]();
-    lower_assembled_dir(sink front, in generated, in indices, false, true)
+    lower_assembled_dir(sink front, in generated, in indices, false, true, true)
 }
 
 /// The front of a library built with the AST optimizer on (`vesper build
@@ -987,14 +1018,17 @@ fn check_library_front(
 pub fn optimize_library_front(
     sink front: LibraryFront
 ) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
-    optimize_library_front_with(sink front, Option::None)
+    optimize_library_front_with(sink front, Option::None, false)
 }
 
 // `optimize_library_front` with an untouched copy of the front's import
-// table (made below the front's mark) for the second lowering.
+// table (made below the front's mark) for the second lowering. `rust_shape`
+// marks the answer for Rust's code generator (the calls input); the native
+// object build keeps the native emitter's shapes.
 fn optimize_library_front_with(
     sink front: LibraryFront,
-    sink again: Option[Foreign]
+    sink again: Option[Foreign],
+    rust_shape: bool
 ) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let shared = has_declarations(in front);
     let retain = front.scratch != 0;
@@ -1007,7 +1041,8 @@ fn optimize_library_front_with(
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
-        encoded: encoded
+        encoded: encoded,
+        rust_shape: _first_shape
     } = front;
     let unmarked = LibraryFront {
         assembly: first_assembly,
@@ -1015,7 +1050,8 @@ fn optimize_library_front_with(
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
-        encoded: ChunkSeq::new[u8]()
+        encoded: ChunkSeq::new[u8](),
+        rust_shape: rust_shape
     };
     let (first_lowered, first_why) = check_library_front(sink unmarked);
     let mut first = match first_lowered {
@@ -1095,7 +1131,8 @@ fn optimize_library_front_with(
         declarations: declarations,
         foreign: foreign,
         scratch: scratch,
-        encoded: encoded
+        encoded: encoded,
+        rust_shape: rust_shape
     };
     (Option::Some(front), ChunkSeq::new[u8]())
 }
@@ -1140,7 +1177,8 @@ fn lower_assembled_dir(
     in generated: ChunkSeq[GeneratedModule],
     in generated_indices: ChunkSeq[u64],
     profile: bool,
-    check_only: bool
+    check_only: bool,
+    scalar_handlers: bool
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     // The error text is answered by value: `move_lowered_front` resets the
     // heap to the front's mark, which frees the cell of an `inout` argument
@@ -1153,7 +1191,8 @@ fn lower_assembled_dir(
         declarations: declarations,
         foreign: foreign,
         scratch: m_front,
-        encoded: _encoded
+        encoded: _encoded,
+        rust_shape: rust_shape
     } = front;
     let front_perm = wrapping_sub(m_front, FRONT_PERM_BYTES);
     let mut a = a0;
@@ -1193,6 +1232,7 @@ fn lower_assembled_dir(
                 false,
                 Option::None,
                 profile,
+                rust_shape,
                 inout err
             )
         },
@@ -1263,6 +1303,7 @@ fn lower_assembled_dir(
         sink types0,
         sink world0,
         sink sugar,
+        rust_shape,
         inout err
     );
     if err.len() != 0 {
@@ -1321,11 +1362,15 @@ fn lower_assembled_dir(
         };
         return (Option::Some(checked), ChunkSeq::new[u8]());
     }
+    // The places each handler moves out of its function.
+    infer_handler_moves(inout ir_ast, inout c);
     let top_fns = ir_ast.fns.len();
     let mut low = l_new(sink c, sink ir_ast);
     // The packaged native emitter uses the ordinary Fail call path.
-    low.expand_effect_tries = true;
-    low.native_scalar_handlers = true;
+    low.expand_effect_tries = !rust_shape;
+    // An unoptimized library keeps `Op::Handle`, as Rust's IR does until its
+    // inliner expands the handler.
+    low.native_scalar_handlers = scalar_handlers;
     low.native_effect_row_limit = top_fns;
     check_region_rewinds(inout low, inout err);
     if err.len() != 0 {
@@ -1380,7 +1425,16 @@ fn lower_deferred_shells(
     let mut foreign = foreign_none();
     let mut probe_err = ChunkSeq::new[u8]();
     let mut oracles = ChunkSeq::new[GeneratorOracle]();
-    match front_with_traits(in mods, inout foreign, in "", false, prelude, false, inout probe_err) {
+    match front_with_traits(
+        in mods,
+        inout foreign,
+        in "",
+        false,
+        prelude,
+        false,
+        false,
+        inout probe_err
+    ) {
         Option::Some((ir, names, types, world, _objects)) => {
             let mut tc_err = ChunkSeq::new[u8]();
             let (names, types, world, _rows, _pairs, _bad) = typecheck_ast(
@@ -1389,6 +1443,7 @@ fn lower_deferred_shells(
                 sink types,
                 sink world,
                 sink empty_inputs(),
+                false,
                 inout tc_err
             );
             let mut checked = Ctx {
@@ -1492,6 +1547,7 @@ fn front_with_traits(
     specialize_generics: bool,
     prelude: Option[u32],
     profile: bool,
+    rust_shape: bool,
     inout err: ChunkSeq[u8]
 ) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     // The heap mark before the first pass (0 without Stage 2's heap).
@@ -1545,6 +1601,7 @@ fn front_with_traits(
         sink world1,
         sink empty_inputs(),
         sink tr1,
+        rust_shape,
         inout err
     );
     if err.len() != 0 {
@@ -1851,6 +1908,7 @@ fn stage2_lower_entry_impl(
         native,
         prelude,
         false,
+        false,
         inout detail
     ) {
         Option::Some(front) => front,
@@ -1935,6 +1993,7 @@ fn stage2_lower_entry_impl(
         sink types0,
         sink world0,
         sink sugar,
+        false,
         inout region_errors
     );
     if region_errors.len() != 0 {

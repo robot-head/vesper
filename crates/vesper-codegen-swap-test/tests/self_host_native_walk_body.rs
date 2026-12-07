@@ -14161,3 +14161,135 @@ fn vesper_three_guard_never_locals_match() {
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
+
+#[test]
+fn vesper_examples_projections_matches() {
+    big_stack(|| {
+        let src = std::fs::read_to_string(check_harness::repo().join("examples/projections.ves"))
+            .expect("read examples/projections.ves");
+        let parsed = vesper::parser::parse(&src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("examples_projections", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+const INOUT_PROJ_SOURCE: &str = "
+struct Sub {
+    x: i64,
+    y: i64,
+}
+struct Pair {
+    a: i64,
+    sub: Sub,
+}
+fn add_sub(inout s: Sub, x: i64) -> i64 {
+    s.x = wrapping_add(s.x, x);
+    wrapping_add(s.x, s.y)
+}
+fn add_pair(inout p: Pair, v: i64) -> i64 {
+    p.a = wrapping_add(p.a, v);
+    wrapping_add(p.a, p.sub.y)
+}
+fn main() -> i64 {
+    let mut p = Pair { a: 10, sub: Sub { x: 20, y: 30 } };
+    let r1 = add_sub(inout p.sub, p.a);
+    let r2 = add_pair(inout p, p.sub.x);
+    wrapping_add(r1, r2)
+}
+";
+
+#[test]
+fn vesper_inout_projection_call_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(INOUT_PROJ_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("inout_proj", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+const SATURATING_MUL_SOURCE: &str = "
+fn mul_u8(a: u8, b: u8) -> u8 { a *| b }
+fn mul_i32(a: i32, b: i32) -> i32 { a *| b }
+fn mul_u64(a: u64, b: u64) -> u64 { a *| b }
+fn mul_i64(a: i64, b: i64) -> i64 { a *| b }
+fn mul_u128(a: u128, b: u128) -> u128 { a *| b }
+fn mul_i128(a: i128, b: i128) -> i128 { a *| b }
+fn main() -> i64 {
+    let x = mul_u8(20, 20);
+    let y = mul_i32(100000, 100000);
+    let z = mul_u64(10000000000, 10000000000);
+    let w = mul_u128(1, 2);
+    let v = mul_i128(-1, 2);
+    if x == 255 && y == 2147483647 && z == 18446744073709551615 && w == 2 && v == -2 {
+        mul_i64(10000000000, 10000000000)
+    } else {
+        0
+    }
+}
+";
+
+#[test]
+fn vesper_saturating_multiply_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SATURATING_MUL_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("saturating_mul", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+const BODY_COST_STEP_MULTIPLIER: usize = 4;
+const BODY_COST_WORKLOAD: &str = "codegen-body";
+const BODY_COST_ENTRY: &str = "main";
+
+#[test]
+#[ignore = "timing; CHECK_HARNESS_SPEED=1"]
+fn body_cost() {
+    if !check_harness::speed() {
+        return;
+    }
+    big_stack(|| {
+        let hooks = hooks();
+        let all_worlds: Vec<&vesper::check::World> = check_harness::corpus()
+            .iter()
+            .filter(|c| c.world.functions.contains_key(BODY_COST_ENTRY))
+            .step_by(step() * BODY_COST_STEP_MULTIPLIER)
+            .map(|c| &c.world)
+            .collect();
+        if let Some(first) = all_worlds.first() {
+            codegen_swap::with_hooks(hooks, || {
+                PLAN.with(|p| *p.borrow_mut() = None);
+                let _ = build(first, BODY_COST_ENTRY, true);
+            });
+        }
+        eprintln!("body_cost: {} worlds", all_worlds.len());
+        check_harness::abba(
+            BODY_COST_WORKLOAD,
+            &mut || {
+                check_harness::time(|| {
+                    for w in &all_worlds {
+                        let _ = std::hint::black_box(build(w, BODY_COST_ENTRY, true));
+                    }
+                })
+            },
+            &mut || {
+                check_harness::time(|| {
+                    codegen_swap::with_hooks(hooks, || {
+                        for w in &all_worlds {
+                            PLAN.with(|p| *p.borrow_mut() = None);
+                            let _ = std::hint::black_box(build(w, BODY_COST_ENTRY, true));
+                        }
+                    });
+                })
+            },
+        );
+    });
+}

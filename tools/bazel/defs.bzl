@@ -88,8 +88,37 @@ _SELF_HOST_PART2 = (
     "ir_",
 )
 
+# Name prefixes, after `self_host_`, of the non-codegen differentials that
+# BuildBuddy runs as "Self-host differentials 3" (tag `self_host_part3`). On
+# 2026-12-06 "Self-host differentials" asked for more than its 32GB VM and ran
+# past the hour: self_host_proof_audit and self_host_proof_lens took about 30
+# minutes each, self_host_stage2_calls_input about 9, and
+# self_host_verified_codegen is the one the kernel killed at 25GB (#2418).
+_SELF_HOST_PART3 = (
+    "lean_extract",
+    "proof_",
+    "stage2_",
+    "verif",
+)
+
+# Name prefixes, after `self_host_`, of the differentials that GitHub Actions runs
+# nightly in .github/workflows/self-host-scheduled.yml (tag `self_host_part4`), checked before
+# _SELF_HOST_PART3. In "Self-host differentials 3" self_host_proof_lens shared
+# the runner with self_host_proof_audit and was still running when the check
+# hit the hour on 2026-12-06.
+_SELF_HOST_PART4 = (
+    "proof_lens",
+)
+
 # Bazel's memory reservation for each "Self-host differentials" test.
 _SELF_HOST_MEMORY = "resources:memory:6144"
+
+# Test threads for each "Self-host differentials" test unless its target sets
+# RUST_TEST_THREADS itself. Cargo's default is one thread per CPU, and every
+# case compiles a Vesper entry on its own large-stack thread, so a many-case
+# test outgrew the 6 GiB it reserves: self_host_lean_extract and
+# self_host_check_regions_seqs were both Killed after 118 s on #6396 (#6414).
+_SELF_HOST_TEST_THREADS = "4"
 
 def _fix_label(label):
     # rules_rs renders a path dependency on the workspace root crate as
@@ -350,8 +379,10 @@ def vesper_crate(
         # one-hour limit (#1519). The codegen differentials (_SELF_HOST_CODEGEN)
         # also get `self_host_codegen` and run as "Self-host codegen
         # differentials". Those in _SELF_HOST_PART2 also get `self_host_part2`
-        # and run as "Self-host differentials 2"; the rest run as "Self-host
-        # differentials".
+        # and run as "Self-host differentials 2", those in _SELF_HOST_PART4 get
+        # `self_host_part4` and run nightly (self-host-scheduled.yml), those in
+        # _SELF_HOST_PART3 get `self_host_part3` and run as "Self-host
+        # differentials 3"; the rest run as "Self-host differentials".
         test_name = label.split("/")[-1]
         self_host = ["self_host"] if test_name.startswith("self_host_") else []
         label_tags = test_tags.get(label, []) + ([] if self_host else all_test_tags)
@@ -359,6 +390,10 @@ def vesper_crate(
             self_host.append("self_host_codegen")
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART2):
             self_host.append("self_host_part2")
+        elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART4):
+            self_host.append("self_host_part4")
+        elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART3):
+            self_host.append("self_host_part3")
         if self_host and not [tag for tag in label_tags if tag.startswith("resources:memory:")]:
             # Four of these at once outgrew the 22 GB runner: the kernel killed
             # the Bazel server mid-run ("Server terminated abruptly", no JVM
@@ -388,7 +423,10 @@ def vesper_crate(
             test = ":" + inner,
             cwd = rel_dir,
             copy_cwd = label in copy_test_cwd,
-            env = dict(test_env, **test_env_by_target.get(label, {})),
+            env = dict(
+                {"RUST_TEST_THREADS": _SELF_HOST_TEST_THREADS} if label.split("/")[-1].startswith("self_host_") else {},
+                **dict(test_env, **test_env_by_target.get(label, {}))
+            ),
             env_inherit = test_env_inherit.get(label, []),
             shard_count = test_shards.get(label, 0),
             exec_properties = test_exec_properties.get(label, {}),
