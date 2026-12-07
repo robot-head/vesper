@@ -10,6 +10,7 @@ use super::{IoDriver as Port, ReferenceIoDriver as Reference};
 use crate::driver::{Completion, CompletionDriver, Operation, Request};
 use crate::test_rng::Rng;
 use std::hint::black_box;
+use std::time::{Duration, Instant};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -41,6 +42,9 @@ const BOGUS_ID_ONE_IN: u64 = 4;
 const NULL_DEVICE: &str = "/dev/null";
 const POLL_NOW: i32 = 0;
 const DONT_WAIT: bool = false;
+/// How long `flush` waits for the kernel to finish what needs no feed.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+const SETTLE_PAUSE: Duration = Duration::from_millis(1);
 
 fn pipe() -> (File, File) {
     let (r, w) = io::pipe().expect("pipe");
@@ -72,6 +76,8 @@ struct World<D> {
     /// Ids the driver still owns whose completion must be seen before this
     /// side feeds a pipe: pipe writes, and reads that were cancelled.
     unsettled: Vec<u64>,
+    /// Ids and pipes of the non-empty reads the driver still owns.
+    reads: Vec<(u64, usize)>,
 }
 
 /// An `io::Error` as the comparison sees it: kind, errno and message.
@@ -134,6 +140,7 @@ fn world<D>(driver: D, seed: u64) -> World<D> {
         carried: Vec::new(),
         carried_failure: None,
         unsettled: Vec::new(),
+        reads: Vec::new(),
         null: File::options()
             .read(true)
             .write(true)
@@ -323,6 +330,12 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
                     if matches!(target, Target::PipeWrite(_)) && *op == Operation::Write {
                         w.unsettled.push(id.get());
                     }
+                    if let Target::PipeRead(pipe) = target
+                        && *op == Operation::Read
+                        && !bytes.is_empty()
+                    {
+                        w.reads.push((id.get(), *pipe));
+                    }
                     Ok(id.get())
                 }
                 Err((e, r)) => Err(Rejection {
@@ -352,9 +365,9 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
     }
 }
 
-/// Hand every queued entry to the kernel, and wait for the queued pipe writes
-/// and the cancelled reads to complete, before a byte reaches any pipe from
-/// this side.
+/// Hand every queued entry to the kernel, and wait for the queued pipe writes,
+/// the cancelled reads and the reads that already have data to complete, before
+/// a byte reaches any pipe from this side.
 ///
 /// Entries stay queued until the next poll, so a cancellation and the read it
 /// targets can sit in one batch, and a cancelled read may still be running when
@@ -364,15 +377,29 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
 /// and waiting for the cancelled reads leaves them settled on an empty pipe,
 /// the same on both rings. The kernel also runs a pipe write inline or from a
 /// worker, so waiting for the writes keeps their bytes ahead of the ones fed
-/// next on both rings.
+/// next on both rings, and a read of data already in the pipe may run late for
+/// the same reason, so it too finishes before the next bytes arrive.
 fn flush<D: CompletionDriver<u64>>(w: &mut World<D>) {
     let polled = w.driver.poll(DONT_WAIT);
     harvest(w, polled);
-    while !w.unsettled.is_empty() && w.carried_failure.is_none() {
-        let polled = w.driver.poll(true);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    while !settled(w) && w.carried_failure.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the kernel did not finish the requests that need no feed"
+        );
+        std::thread::sleep(SETTLE_PAUSE);
+        let polled = w.driver.poll(DONT_WAIT);
         harvest(w, polled);
     }
     w.unsettled.clear();
+    w.reads.clear();
+}
+
+/// Whether everything that can finish without a byte from this side has: the
+/// writes and cancelled reads, and each read whose pipe already holds data.
+fn settled<D>(w: &World<D>) -> bool {
+    w.unsettled.is_empty() && w.reads.iter().all(|&(_, pipe)| !readable(&w.pipes[pipe].0))
 }
 
 /// Keep what a poll returned for the next sync.
@@ -391,6 +418,7 @@ fn harvest<D>(
         }
     };
     w.unsettled.retain(|id| !done.iter().any(|c| c.id == *id));
+    w.reads.retain(|(id, _)| !done.iter().any(|c| c.id == *id));
     w.carried.extend(done);
 }
 
