@@ -1563,6 +1563,43 @@ fn name_and_declaration_rows_match_rust() {
     );
 }
 
+/// `break`, `continue` and `return` that leave a closure, a handled body or a
+/// handler clause (E0213): each must match Rust or decline, and the first
+/// [`MIN_CONTROL_ANSWERED`] must be answered.
+const CONTROL_SOURCES: &[&str] = &[
+    "fn main() -> i64 { loop { let f = || { break; }; break; } 0 }",
+    "fn main() -> i64 { loop { let f = || { continue; }; break; } 0 }",
+    "fn main() -> i64 { let f = || { break; }; 0 }",
+    "fn main() -> i64 { let f = || { continue; }; 0 }",
+    "fn main() -> i64 { loop { let f = || { break 1; }; break; } 0 }",
+    "fn main() -> i64 { loop { let f = || { loop { break; } break; }; break; } 0 }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { loop { handle Ask in { break; } with { return v => v, ask(resume) => 1, } } 0 }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { loop { handle Ask in { Ask::ask() } with { return v => v, ask(resume) => { break; }, } } 0 }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { loop { handle Ask in { Ask::ask() } with { return v => v, ask(resume) => { continue; }, } } 0 }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return v => v, ask(resume) => { return 3; }, } }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return v => v, ask(resume) => { let f = || { return 3; }; 4 }, } }",
+];
+
+/// The least of [`CONTROL_SOURCES`] the chain answers.
+const MIN_CONTROL_ANSWERED: usize = 4;
+
+#[test]
+fn control_exit_rows_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in CONTROL_SOURCES.iter().enumerate() {
+        tally.compare(&format!("control {i}"), source);
+    }
+    tally.report("control sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_CONTROL_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// The sources of [`UNUSED_TRAIT_SOURCES`] that name no trait and have no error
 /// of their own to skip: the chain computes them.
 const MIN_UNUSED_TRAIT_COMPUTED: usize = 4;
