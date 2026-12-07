@@ -98,6 +98,7 @@ STAGE2_OBJECTS = [
     "widen",
     "hybrid_wasm_backend",
     "hybrid_verified_codegen",
+    "hybrid_driver",
     "hybrid_sugar",
     "resonance",
 ]
