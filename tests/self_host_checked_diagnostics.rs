@@ -1817,6 +1817,9 @@ const TELEMETRY_SOURCES: &[&str] = &[
     "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> bool { true } } fn main() -> u64 { 0 }",
     "struct Order { id: u64 } fn emit[T: Telemetrable](x: T) -> u64 { 0 } fn main() -> u64 { 0 }",
     "fn main() -> u64 eff [Trace] { let s = Trace::start_span(0, \"x\"); Trace::emit_ok(sink s, 1); 1 }",
+    // The Beacon rules beside the Telemetrable rules: both reach the post-checks.
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } model Dup: Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::NoAttr } } fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
 ];
 
 /// The `Telemetrable` sources the chain computes (valid ones certify; a row of
@@ -1828,7 +1831,7 @@ const MIN_TELEMETRY_COMPUTED: usize = 5;
 /// (the rows come from `post_checks_from_source`, which
 /// tests/self_host_check_post_checks.rs compares with Rust) rather than
 /// declining them as `trace`.
-const MIN_TELEMETRY_RULE_SOURCES: usize = 5;
+const MIN_TELEMETRY_RULE_SOURCES: usize = 7;
 
 #[test]
 fn telemetrable_programs_match_rust_or_decline() {
@@ -1841,9 +1844,12 @@ fn telemetrable_programs_match_rust_or_decline() {
         let name = format!("telemetry {i}");
         let only_rules = rust(source).is_some_and(|ds| {
             !ds.is_empty()
-                && ds
-                    .iter()
-                    .all(|d| matches!(d.code.as_str(), "E0756" | "E0757" | "E0758"))
+                && ds.iter().all(|d| {
+                    matches!(
+                        d.code.as_str(),
+                        "E0750" | "E0753" | "E0756" | "E0757" | "E0758"
+                    )
+                })
         });
         if only_rules {
             // Rust's rows come after every other check: the front end is clean.

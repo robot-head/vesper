@@ -63,10 +63,14 @@ use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-diagnostics::{
-    CheckedFields, InjectedModule, source_params, telemetry_injected_module
+    CheckedFields, InjectedModule, injected_answers, names_beacon_types, source_params,
+    telemetry_injected_module
 };
 use @vesper/check-diagnostics::telemetry::{telemetry_rows};
-use @vesper/check-diagnostics::trace::{TRACE_BEACON_ONLY, trace_rows};
+use @vesper/check-data::diag::{diags_new};
+use @vesper/check-diagnostics::trace::{
+    TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, merge_diags, trace_rows
+};
 use @vesper/check-diagnostics::generators::{ShellLowering, lowered_standalone};
 use @vesper/check-effects::{check_effects_bytes};
 use @vesper/check-fip::{check_fip_bytes};
@@ -336,7 +340,17 @@ fn typed_for_lowering(
     // The world `check::check` collects, as check-world's typing input
     // does: with the Beacon prelude when the module names `Trace`.
     let w = checked_collected(in source);
-    typed_from(sink w, in typing, verification, verification_regions, inout code)
+    let answers = ChunkSeq::new[u64]();
+    let answer_texts = ChunkSeq::new[u8]();
+    typed_from(
+        sink w,
+        in typing,
+        verification,
+        verification_regions,
+        in answers,
+        in answer_texts,
+        inout code
+    )
 }
 
 // `typed` over the module `a` the caller lowered (a package graph's merged
@@ -348,7 +362,9 @@ fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
         return Option::None;
     }
     let w = checked_collected_of(in a);
-    typed_from(sink w, in typing, false, false, inout code)
+    let answers = ChunkSeq::new[u64]();
+    let answer_texts = ChunkSeq::new[u8]();
+    typed_from(sink w, in typing, false, false, in answers, in answer_texts, inout code)
 }
 
 // The typed world of the collected world `w` and its typing input
@@ -358,6 +374,8 @@ fn typed_from(
     in typing: ChunkSeq[u64],
     verification: bool,
     verification_regions: bool,
+    in answers: ChunkSeq[u64],
+    in answer_texts: ChunkSeq[u8],
     inout code: u64
 ) -> Option[Typed] {
     if w.c.diags.len() != 0 {
@@ -369,6 +387,8 @@ fn typed_from(
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes);
     let mut ck = ck_new(sink ctx);
+    ck.answers.extend(in answers.as_slice());
+    ck.answer_text.extend(in answer_texts.as_slice());
     ck.verification_scalar_handlers = verification;
     ck.verification_region_returns = verification_regions && lexical_regions_only(in w);
     check_exprs(inout reader, in bytes, inout ck);
@@ -1082,7 +1102,7 @@ pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
         Option::Some(t) => t,
         Option::None => return post_declined_code(code),
     };
-    post_checks_typed(in source, in a, sink t, false)
+    post_checks_typed(in source, in a, in a, sink t, false)
 }
 
 // The typed world of the module a `Telemetrable` source's front end typed
@@ -1098,7 +1118,8 @@ fn typed_injected(in m: InjectedModule, inout code: u64) -> Option[Typed] {
         return Option::None;
     }
     let w = checked_collected_of(in m.module);
-    typed_from(sink w, in typing, false, false, inout code)
+    let (answers, answer_texts) = injected_answers(in m, in typing);
+    typed_from(sink w, in typing, false, false, in answers, in answer_texts, inout code)
 }
 
 // The post-checks of a source the `Telemetrable` prelude is appended to: the
@@ -1110,14 +1131,16 @@ fn post_checks_injected(in m: InjectedModule) -> CheckedFields {
         Option::Some(t) => t,
         Option::None => return post_declined_code(code),
     };
-    post_checks_typed(in m.text.as_str(), in m.original, sink t, true)
+    post_checks_typed(in m.text.as_str(), in m.module, in m.original, sink t, true)
 }
 
-// `post_checks_of` over the typed world `t` of `a` (`injected`: `a` is a
-// module the `Telemetrable` prelude was appended to).
+// `post_checks_of` over the typed world `t` of `a` (`injected`: `a` is the typed
+// module of a source the `Telemetrable` prelude was appended to, `original` the
+// injected module as lowered, whose conformances the rules read).
 fn post_checks_typed(
     in source: Str,
     in a: Ast,
+    in original: Ast,
     sink typed: Typed,
     injected: bool
 ) -> CheckedFields {
@@ -1196,21 +1219,37 @@ fn post_checks_typed(
         post.add_ir_words(in checked, 1);
         post.add_lines(in split.program.as_slice());
     }
-    // `BeaconModule::check`: the `Trace` rules add their diagnostics to an
-    // otherwise clean result.
-    if post.len() == 0 && trace_prelude(in a) == TRACE_BEACON_ONLY {
+    // `BeaconModule::check`: the `Trace` rules, then the `Telemetrable` rules,
+    // add their diagnostics to an otherwise clean result, in one list sorted by
+    // (start, end, code).
+    if post.len() == 0 && !injected && trace_prelude(in a) == TRACE_BEACON_ONLY {
         let user = source_params(in t.ck, in a);
         match trace_rows(in t.ck, in a, in user) {
             Option::Some(rows) => post.add_diags(in rows),
             Option::None => return post_declined(REASON_TRACE),
         }
     }
-    // `telemetry::check`: the `Telemetrable` rules join the Beacon rules'
-    // diagnostics in one sorted list; this module has the first set only
-    // when no Beacon name is used, so a module with rows of both declines.
     if post.len() == 0 && injected {
-        match telemetry_rows(in t.ck, in a) {
-            Option::Some(rows) => post.add_diags(in rows),
+        let beacon = trace_prelude(in a);
+        let mut trace = diags_new();
+        if beacon != 0 || names_beacon_types(in source) {
+            if beacon != TRACE_BEACON_TELEMETRABLE {
+                return post_declined(REASON_TRACE);
+            }
+            let user = source_params(in t.ck, in a);
+            match trace_rows(in t.ck, in a, in user) {
+                Option::Some(rows) => trace = rows,
+                // The walk needs the `Trace` operations in the module; one
+                // that names a Beacon type without them is not followed.
+                Option::None => {
+                    if names_beacon_types(in source) {
+                        return post_declined(REASON_TRACE);
+                    }
+                },
+            }
+        }
+        match telemetry_rows(in t.ck, in original) {
+            Option::Some(rows) => post.add_diags(in merge_diags(in trace, in rows)),
             Option::None => return post_declined(REASON_TRACE),
         }
     }

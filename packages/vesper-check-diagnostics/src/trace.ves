@@ -21,9 +21,9 @@ use @vesper/check-collect::codes::{I_ADT};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-core-typing::exprs::{Ck, Ex};
 use @vesper/check-core-typing::opfacts::{children};
-use @vesper/check-data::diag::{Diags, diags_new};
+use @vesper/check-data::diag::{DiagRow, Diags, RelRow, diags_new};
 use @vesper/check-data::types::{TyKind, display};
-use @vesper/check-data::util::{u32_at, u8_at};
+use @vesper/check-data::util::{n32, u32_at, u8_at};
 use self::linear::{ex_type};
 
 const NONE32: u32 = 4294967295;
@@ -941,4 +941,88 @@ pub fn trace_rows(in ck: Ck, in a: Ast, in user: ChunkSeq[u8]) -> Option[Diags] 
         return Option::None;
     }
     Option::Some(render(in ck, in w.rows))
+}
+
+// Whether the diagnostic `a` of `x` sorts after `b` of `y` by (start, end,
+// code): `check`'s `sort_by` compares the code as text.
+fn after(in x: Diags, a: DiagRow, in y: Diags, b: DiagRow) -> bool {
+    if a.start != b.start {
+        return a.start > b.start;
+    }
+    if a.stop != b.stop {
+        return a.stop > b.stop;
+    }
+    let xt = x.text.as_slice();
+    let yt = y.text.as_slice();
+    let ca = xt[a.code_a..a.msg_a];
+    let cb = yt[b.code_a..b.msg_a];
+    for i in 0..ca.len() {
+        let l = ca.try_get(i).unwrap_or(0);
+        let r = cb.try_get(i).unwrap_or(0);
+        if l != r {
+            return l > r;
+        }
+    }
+    ca.len() > cb.len()
+}
+
+// Appends the diagnostic `row` of `src` to `merged`: code, message, related
+// labels, help.
+fn copy_diag(inout merged: Diags, in src: Diags, row: DiagRow) {
+    let t = src.text.as_slice();
+    let code_a = merged.text.len();
+    merged.text.extend(in t[row.code_a..row.msg_a]);
+    let msg_a = merged.text.len();
+    merged.text.extend(in t[row.msg_a..row.msg_b]);
+    let msg_b = merged.text.len();
+    let ra = n32(merged.rel.len());
+    for j in 0..widen_u64(row.rn) {
+        let rel = match src.rel.try_get(wrapping_add(widen_u64(row.ra), j)) {
+            Option::Some(r) => r,
+            Option::None => continue,
+        };
+        let a = merged.text.len();
+        merged.text.extend(in t[rel.a..rel.b]);
+        let b = merged.text.len();
+        merged.rel.push(RelRow { a: a, b: b, start: rel.start, stop: rel.stop });
+    }
+    let help_a = merged.text.len();
+    merged.text.extend(in t[row.help_a..row.end]);
+    merged.rows.push(DiagRow {
+        code_a: code_a,
+        msg_a: msg_a,
+        msg_b: msg_b,
+        help_a: help_a,
+        end: merged.text.len(),
+        start: row.start,
+        stop: row.stop,
+        ra: ra,
+        rn: row.rn
+    });
+}
+
+// `BeaconModule::check`'s one list of the `Trace` rules' diagnostics `x` and the
+// `Telemetrable` rules' `y` (each already sorted by (start, end, code)): the
+// stable sort of `x` then `y`, so `x` comes first on a tie.
+pub fn merge_diags(in x: Diags, in y: Diags) -> Diags {
+    let mut merged = diags_new();
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    while i < x.len() || j < y.len() {
+        let take_x = if i >= x.len() {
+            false
+        } else if j >= y.len() {
+            true
+        } else {
+            !after(in x, x.row(i), in y, y.row(j))
+        };
+        if take_x {
+            copy_diag(inout merged, in x, x.row(i));
+            i = wrapping_add(i, 1);
+        } else {
+            copy_diag(inout merged, in y, y.row(j));
+            j = wrapping_add(j, 1);
+        }
+    }
+    merged
 }

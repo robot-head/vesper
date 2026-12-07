@@ -503,6 +503,12 @@ const TRACE_SOURCES: &[&str] = &[
     // A handler beside the same rules: a nested handler that propagates and
     // one that does not (E0754).
     "fn inner() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); Trace::emit_ok(sink s, 1); 1 } fn outer(sink p: SpanContext) -> u64 eff [Trace] { handle Trace in { inner() } with { return v => v, current_ctx(resume) => resume(p), start_span(schema, name, resume) => resume(Trace::start_child(p, schema, name)), start_child(q, schema, name, resume) => resume(Trace::start_child(q, schema, name)), emit_ok(span, attr, resume) => { Trace::emit_ok(sink span, attr); resume(()) }, emit_err(span, code, msg, resume) => { Trace::emit_err(sink span, code, msg); resume(()) }, emit_attr(span, attr, resume) => { Trace::emit_attr(sink span, attr); resume(()) }, } } fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); outer(c) }",
+    // The Beacon rules and the Telemetrable rules in one program: both sets
+    // sort into one list by (start, end, code), the Beacon rows first on a tie.
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } model Dup: Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::NoAttr } } fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+    "fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 } struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } model Dup: Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::NoAttr } }",
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } fn main() -> u64 eff [Trace] { let c = Trace::current_ctx(); 0 }",
+    "struct Order { id: u64 } impl Telemetrable for Order { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.id) } } linear struct Hold { s: ActiveSpan } fn main() -> u64 eff [Trace] { let o = Order { id: 1 }; let a = o.telemetry_attr(); 0 }",
 ];
 
 #[test]
@@ -530,12 +536,12 @@ fn trace_rules_match_rust_after_the_front_end() {
     }
     tally.report("trace sources and fixtures");
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
-    // The Telemetrable accept fixture is clean at the front end (the prelude
-    // trait is appended to its text) but its trait calls are not answered in
-    // the post-checks' typing, so they decline it; the reject fixtures' rows
-    // (E0756-E0758) come out of the typed module of the front end.
+    // The Telemetrable fixtures are typed with the prelude trait appended to
+    // their text, their trait calls answered by the Pact session: the post-checks
+    // follow them, and the rules' rows (E0756-E0758, with the Beacon rules')
+    // come out of that typed module.
     let declined: usize = tally.declined.values().sum();
     assert_eq!(declined, INJECTED_TRACE_DECLINES, "{:?}", tally.declined);
 }
 
-const INJECTED_TRACE_DECLINES: usize = 1;
+const INJECTED_TRACE_DECLINES: usize = 0;
