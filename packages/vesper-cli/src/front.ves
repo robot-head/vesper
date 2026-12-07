@@ -14,10 +14,13 @@ use @vesper/driver-front::{
     open_compile, pass, pass_failed, print, stdout_stream, step_run, text, value, world_decls
 };
 use @vesper/driver-front::world::{function, is_none, main_result, param_count, world_of};
+use @vesper/driver-front::front::{source_has_pub_fn, source_names_tensor};
 use @vesper/driver-front::host::{HostSession, dh_close};
 use @vesper/exe-builder::object::{jit_package};
-use @vesper-std/fs::{IoError, is_dir_path};
-use super::build::{build_single, host_triple};
+use @vesper-std/fs::{IoError, is_dir_path, read_path};
+use super::build::{
+    build_lib_single, build_single, host_triple, lib_no_exports, lib_tensor_declined
+};
 use super::single::{scratch_directory};
 
 // The entry `vesper build` requires, and the Rust CLI's messages for a
@@ -63,6 +66,39 @@ fn build_checked(
     let scratch = scratch_directory();
     let status = handle Fail[IoError] in {
         build_single(in o, in source, in scratch.as_slice())
+    } with {
+        return v => v,
+        raise(_e, _k) => BUILD_IO_FAILED,
+    };
+    wrapping_i64(status)
+}
+
+// `vesper build --lib` of the checked source file (build.ves,
+// `build_lib_single`): the file is read again and written as the root
+// module of a one-module package. A file that cannot be read or a scratch
+// directory that cannot be written ends the process as the Rust CLI's
+// panicking `print!` does.
+fn lib_checked(
+    inout s: HostSession,
+    in o: Options
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Ffi[HybridDriver]] {
+    let input = value(in o, slot_input());
+    let scratch = scratch_directory();
+    let status = handle Fail[IoError] in {
+        let source = read_path(in input.as_slice());
+        // A source that is not UTF-8 goes to the build, which reports it.
+        match String::from_utf8(in source.as_slice()) {
+            Option::Some(text) => {
+                if source_names_tensor(in text.as_str()) {
+                    lib_tensor_declined()
+                } else if source_has_pub_fn(in text.as_str()) {
+                    build_lib_single(in o, in source.as_slice(), in scratch.as_slice())
+                } else {
+                    lib_no_exports()
+                }
+            },
+            Option::None => build_lib_single(in o, in source.as_slice(), in scratch.as_slice()),
+        }
     } with {
         return v => v,
         raise(_e, _k) => BUILD_IO_FAILED,
@@ -138,7 +174,11 @@ pub fn front_command()
             let code = match drive_front(inout s, in o) {
                 FrontEnd::FrontDone(c) => c,
                 FrontEnd::FrontBpf => error(in BACKEND_NOT_YET.as_bytes()),
-                FrontEnd::FrontLib(_) => error(in BACKEND_NOT_YET.as_bytes()),
+                FrontEnd::FrontLib(package) => if package {
+                    error(in BACKEND_NOT_YET.as_bytes())
+                } else {
+                    lib_checked(inout s, in o)
+                },
                 FrontEnd::FrontChecked(source, held) =>
                     checked_command(inout s, in o, in source.as_slice(), held),
             };

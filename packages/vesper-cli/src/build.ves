@@ -172,10 +172,14 @@ const OBJECT_NOT_WRITTEN: Str = ": the object could not be written";
 const NOT_YET_INSTANCE: Str = "--lib with --instance";
 const NOT_YET_LIB_FILE: Str = "--lib of a single source file";
 const NOT_YET_LIB_NO_OPT: Str = "--lib with --no-opt";
+const NOT_YET_LIB_TENSOR: Str = "--lib of a tensor program";
 // Why Stage 2's library steps stopped, after `vesper: build --lib: `.
 const LIB_PREFIX: Str = "build --lib: ";
 const LIB_DECLINED: Str = "Stage 2's export plan declined the library (reason ";
 const LIB_DECLINED_END: Str = ")";
+// The Rust CLI's answer to a library without a `pub fn`
+// (src/native_export.rs, `ExportError::NoExports`).
+const LIB_NO_EXPORTS: Str = "library has no `pub fn` to export";
 const LIB_NO_INTERFACE: Str = "the parked interface did not read back";
 // `vesper build --lib`'s summary: `built <object> (<n> exported
 // function(s), <abi>)`.
@@ -884,7 +888,7 @@ pub fn is_single_file_build(in args: Args) -> bool eff [Ffi[StdFs]] {
         return false;
     }
     let o = parsed.options;
-    if o.command != cmd_build() || lib_mode(in o) {
+    if o.command != cmd_build() {
         return false;
     }
     let input = value(in o, slot_input());
@@ -1106,6 +1110,28 @@ fn remove_lib_outputs(in o: Options) eff [Ffi[StdFs]] {
     }
 }
 
+// What `build --lib` refuses before it builds: the library flags that do
+// not apply, and what the Rust-free build does not take yet. The exit
+// status, or None when the build may go on.
+fn lib_refused(in o: Options) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut checks: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    lib_job_checks(in o, inout checks);
+    if checks.len() != 0 {
+        return Option::Some(error(in checks.as_slice()));
+    }
+    if lib_has_instances(in o) {
+        return Option::Some(not_yet_str(in NOT_YET_INSTANCE));
+    }
+    if !o.optimize || !o.ast_optimize {
+        return Option::Some(not_yet_str(in NOT_YET_LIB_NO_OPT));
+    }
+    let what = declined(in o);
+    if what.len() != 0 {
+        return Option::Some(not_yet(in what.as_slice()));
+    }
+    Option::None
+}
+
 // `vesper build --lib` with the parsed options `o`. The exit status.
 fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
     // The Rust CLI loads the input before it checks the library flags.
@@ -1116,24 +1142,53 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
             return unreadable;
         }
     }
-    let mut checks: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    lib_job_checks(in o, inout checks);
-    if checks.len() != 0 {
-        return error(in checks.as_slice());
-    }
-    if lib_has_instances(in o) {
-        return not_yet_str(in NOT_YET_INSTANCE);
-    }
-    if !o.optimize || !o.ast_optimize {
-        return not_yet_str(in NOT_YET_LIB_NO_OPT);
-    }
-    let what = declined(in o);
-    if what.len() != 0 {
-        return not_yet(in what.as_slice());
+    if let Option::Some(status) = lib_refused(in o) {
+        return status;
     }
     if !is_package(in input.as_slice()) {
         return not_yet_str(in NOT_YET_LIB_FILE);
     }
+    build_lib_at(in o, in input.as_slice(), in input.as_slice())
+}
+
+// `vesper build --lib` of a source that writes tensor types.
+pub fn lib_tensor_declined() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    not_yet_str(in NOT_YET_LIB_TENSOR)
+}
+
+// `vesper build --lib` of a source that declares no `pub fn`.
+pub fn lib_no_exports() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    error(in LIB_NO_EXPORTS.as_bytes())
+}
+
+// `vesper build --lib` of the checked source file `source`, as the library
+// of the one-module package it is written to (single.ves). The library's
+// default name is the file's, as for a source file in the Rust CLI.
+pub fn build_lib_single(
+    in o: Options,
+    in source: Slice[u8],
+    in scratch: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
+    if let Option::Some(status) = lib_refused(in o) {
+        return status;
+    }
+    let root = match package_new(in scratch, in source) {
+        Option::Some(r) => r,
+        Option::None => return not_yet_str(in NOT_YET_LIB_FILE),
+    };
+    let input = value(in o, slot_input());
+    let status = build_lib_at(in o, in root.as_slice(), in input.as_slice());
+    package_remove(in root.as_slice());
+    status
+}
+
+// The library of the package at `input` (`named`: the path its default name
+// comes from). The exit status.
+fn build_lib_at(
+    in o: Options,
+    in input: Slice[u8],
+    in named: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
     let triple = if has(in o, slot_target()) {
         value(in o, slot_target())
     } else {
@@ -1145,7 +1200,7 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
     let name = if has(in o, slot_lib_name()) {
         value(in o, slot_lib_name())
     } else {
-        lib_default_name(in input.as_slice(), false)
+        lib_default_name(in named, false)
     };
     let object = value(in o, slot_output());
     let interface = value(in o, slot_interface());
@@ -1154,11 +1209,11 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
     // Step 1: the interface and the binding, and the interface parked at
     // the object's path.
     let graph_mark = stage2_heap_mark();
-    let discovery = discover_package_graph(in input.as_slice());
+    let discovery = discover_package_graph(in input);
     let mut reuse = export_reuse(true);
     reuse.scratch = stage2_heap_mark();
     let exported = export_step(
-        in input.as_slice(),
+        in input,
         in name.as_slice(),
         in triple.as_slice(),
         has(in o, slot_rust_types()),
@@ -1208,7 +1263,7 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
         }
     } else {
         request_step(
-            in input.as_slice(),
+            in input,
             in triple.as_slice(),
             in object.as_slice(),
             false,
