@@ -1103,6 +1103,9 @@ const LINEAR_ACCEPTED: &[&str] = &[
     "fn f() -> u64 { region r(64) { let b = r.box(5); r.get(b) } }",
 ];
 
+/// How many of `LINEAR_REJECTED` match Rust's rows exactly.
+const LINEAR_REJECTED_MATCHED: usize = 1;
+
 /// How many of `LINEAR_ACCEPTED` the linear proof follows to a match.
 const LINEAR_MIN_MATCHED: usize = 11;
 
@@ -1116,7 +1119,8 @@ fn linear_sources_match_or_decline() {
     rejected.report("linear rule broken");
     assert_eq!(rejected.unparsed, 0);
     assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
-    assert_eq!(rejected.matched, 0);
+    // Only the lent linear temporary (core typing's own row) answers.
+    assert_eq!(rejected.matched, LINEAR_REJECTED_MATCHED);
     let mut accepted = Tally::default();
     for (i, source) in LINEAR_ACCEPTED.iter().enumerate() {
         accepted.compare(&format!("accepted {i}"), &format!("{source}\n{mutant}\n"));
@@ -1523,6 +1527,137 @@ fn effect_argument_resolution_certifies_or_declines() {
     tally.report("effect argument sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Programs with a name, duplicate or field-modality error that core typing
+/// or the declaration rules answer (E0201, E0100, E0105): Rust's rows come
+/// back as the answer, not a decline. Each is `(source, answered)`; an
+/// unanswered one must still match Rust or decline.
+const DECLARATION_SOURCES: &[(&str, bool)] = &[
+    ("fn main() { missing; }", true),
+    ("fn main() -> i64 { y }", true),
+    ("fn main() -> i64 { let a = nope; let b = other; 0 }", true),
+    (
+        "fn first() -> i64 { missing } fn second() -> i64 { absent }",
+        true,
+    ),
+    ("fn main() -> i64 { loop { break; } missing }", true),
+    ("fn main() -> i64 { self::helper() }", false),
+    ("copy struct Pair { x: i64, x: i64 }", true),
+    ("copy enum Flag { Off, Off }", true),
+    ("copy enum Flag { On(i64), On(i64) }", true),
+    ("fn bad(x: i64, x: i64) {}", true),
+    ("fn bad(x: i64, y: i64, x: i64, y: i64) {}", true),
+    (
+        "copy struct Zed { a: i64, a: i64 } copy struct Alpha { b: i64, b: i64 }",
+        true,
+    ),
+    (
+        "copy struct Pair { x: i64, x: i64 } fn bad(x: i64, x: i64) {}",
+        true,
+    ),
+    (
+        "fn bad(x: i64, x: i64) {} fn worse(y: i64, y: i64) {}",
+        false,
+    ),
+    (
+        "linear struct Ticket {} copy struct Hidden { ticket: Ticket @@copy }",
+        true,
+    ),
+    (
+        "linear struct Ticket {} affine struct Held { ticket: Ticket @@affine }",
+        true,
+    ),
+    (
+        "affine struct Cell {} copy struct Hidden { cell: Cell @@copy }",
+        true,
+    ),
+    (
+        "linear struct Ticket {} copy struct Hidden { pair: (i64, Ticket) @@copy }",
+        true,
+    ),
+    ("copy struct Fine { n: i64 @@copy }", false),
+    (
+        "linear struct Ticket {} linear struct Held { ticket: Ticket @@linear }",
+        false,
+    ),
+    (
+        "linear struct Ticket {} copy struct Hidden { ticket: Ticket @@copy } fn main() -> i64 { missing }",
+        false,
+    ),
+    (
+        "copy struct Pair { x: i64, x: i64 } fn main() -> i64 { missing }",
+        false,
+    ),
+];
+
+/// The least of [`DECLARATION_SOURCES`] the chain answers.
+const MIN_DECLARATION_ANSWERED: usize = 16;
+
+#[test]
+fn name_and_declaration_rows_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, (source, answered)) in DECLARATION_SOURCES.iter().enumerate() {
+        let name = format!("declaration {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert!(
+            !rows.is_empty() || !answered,
+            "{name}: Rust accepts {source}"
+        );
+        if *answered {
+            assert!(
+                matches!(vesper(source), Answer::Rows(_)),
+                "{name}: not answered: {source}"
+            );
+        }
+    }
+    tally.report("declaration sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_DECLARATION_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// `break`, `continue` and `return` that leave a closure, a handled body or a
+/// handler clause (E0213): each must match Rust or decline, and the first
+/// [`MIN_CONTROL_ANSWERED`] must be answered.
+const CONTROL_SOURCES: &[&str] = &[
+    "fn main() -> i64 { loop { let f = || { break; }; break; } 0 }",
+    "fn main() -> i64 { loop { let f = || { continue; }; break; } 0 }",
+    "fn main() -> i64 { let f = || { break; }; 0 }",
+    "fn main() -> i64 { let f = || { continue; }; 0 }",
+    "fn main() -> i64 { loop { let f = || { break 1; }; break; } 0 }",
+    "fn main() -> i64 { loop { let f = || { loop { break; } break; }; break; } 0 }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { loop { handle Ask in { break; } with { return v => v, ask(resume) => 1, } } 0 }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { loop { handle Ask in { Ask::ask() } with { return v => v, ask(resume) => { break; }, } } 0 }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { loop { handle Ask in { Ask::ask() } with { return v => v, ask(resume) => { continue; }, } } 0 }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return v => v, ask(resume) => { return 3; }, } }",
+    "effect Ask { fn ask() -> i64; } fn main() -> i64 { handle Ask in { Ask::ask() } with { return v => v, ask(resume) => { let f = || { return 3; }; 4 }, } }",
+];
+
+/// The least of [`CONTROL_SOURCES`] the chain answers.
+const MIN_CONTROL_ANSWERED: usize = 4;
+
+#[test]
+fn control_exit_rows_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in CONTROL_SOURCES.iter().enumerate() {
+        tally.compare(&format!("control {i}"), source);
+    }
+    tally.report("control sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_CONTROL_ANSWERED,
+        "{} match",
+        tally.matched
+    );
 }
 
 /// The sources of [`UNUSED_TRAIT_SOURCES`] that name no trait and have no error
@@ -4315,6 +4450,260 @@ fn tensor_shape_errors_match_rust() {
         tally.matched,
         tally.declined
     );
+}
+
+/// Rust-rejected linear programs about control flow (`return`, `break`,
+/// `continue`, loops, shadowing and temporaries): the flag says whether
+/// Vesper must answer with Rust's diagnostics instead of declining.
+const FLOW_FINDING_SOURCES: &[(&str, bool)] = &[
+    // A `return` drops a live linear local (E0302 at the `return`).
+    (
+        "fn early(flag: bool) -> u64 {
+             let t = make();
+             if flag { return 0; }
+             consume(sink t);
+             1
+         }",
+        true,
+    ),
+    // A `return` drops a `sink` parameter.
+    (
+        "fn early(sink t: Ticket, flag: bool) -> u64 {
+             if flag { return 0; }
+             consume(sink t);
+             1
+         }",
+        true,
+    ),
+    // A `return` inside a block with its own linear local reports twice: at
+    // the `return` and at the block's end.
+    (
+        "fn early(flag: bool) -> u64 {
+             let outer = make();
+             if flag { let inner = make(); return 1; }
+             consume(sink outer);
+             0
+         }",
+        true,
+    ),
+    // `break` and `continue` drop a loop-local linear value.
+    (
+        "fn f() -> u64 {
+             loop { let t = make(); break; }
+             0
+         }",
+        true,
+    ),
+    ("fn f() { loop { let t = make(); continue; } }", true),
+    // A move in one iteration is a move in the next (E0312), at the loop end
+    // or at a `continue`.
+    (
+        "fn f() -> u64 {
+             let t = make();
+             let mut n = 0;
+             loop {
+                 consume(sink t);
+                 n = 1;
+                 if n > 0 { break; }
+             }
+             n
+         }",
+        true,
+    ),
+    (
+        "fn f(sink t: Ticket) {
+             loop { consume(sink t); continue; }
+         }",
+        true,
+    ),
+    // A `for` loop may also end at its header: the move is reported and the
+    // binding stays owed after the loop.
+    (
+        "fn f(sink t: Ticket) {
+             for i in 0..3 { consume(sink t); }
+         }",
+        true,
+    ),
+    // A loop nothing leaves keeps the bindings its body ended with.
+    (
+        "fn f(sink t: Ticket, flag: bool) -> u64 {
+             loop {
+                 if flag { consume(sink t); return 1; }
+                 continue;
+             }
+         }",
+        true,
+    ),
+    // Shadowing an unconsumed linear value (E0302).
+    (
+        "fn f(sink ticket: Ticket) {
+             let ticket = 1;
+         }",
+        true,
+    ),
+    (
+        "fn f() {
+             let t = make();
+             let t = make();
+             consume(sink t);
+         }",
+        true,
+    ),
+    // A linear temporary lent to a call (E0302).
+    ("fn f() { peek(in make()); }", true),
+    ("fn f() { peek(make()); }", true),
+    // A moved arm binding used again.
+    (
+        "linear enum Slot { Full(Ticket), Empty }
+         fn f(sink s: Slot) {
+             match s {
+                 Slot::Full(t) => { consume(sink t); consume(sink t); },
+                 Slot::Empty => {},
+             }
+         }",
+        true,
+    ),
+    // An outer binding used again inside a branch: Rust's join adds E0309.
+    (
+        "fn f(sink t: Ticket, flag: bool) {
+             consume(sink t);
+             if flag { consume(sink t); }
+         }",
+        false,
+    ),
+];
+
+#[test]
+fn flow_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut wrong = vec![];
+    for (i, (body, answered)) in FLOW_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{TICKET_PRELUDE}{body}");
+        let name = format!("flow finding {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        let answer = vesper(&source);
+        let right = if *answered {
+            answer == Answer::Rows(rows_of(&rows))
+        } else {
+            matches!(answer, Answer::Declined(_))
+        };
+        if !right {
+            wrong.push(format!("{name}: {answer:?}\nRust: {rows:?}\n{body}"));
+        }
+    }
+    tally.report("flow finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// Linear programs with the same control flow that Rust accepts: Vesper
+/// certifies them or declines, and never reports a row.
+const FLOW_ACCEPTED_SOURCES: &[&str] = &[
+    "fn f(flag: bool) -> u64 {
+         let t = make();
+         if flag { consume(sink t); return 0; }
+         consume(sink t);
+         1
+     }",
+    "fn f() -> u64 {
+         let t = make();
+         loop { consume(sink t); break; }
+         0
+     }",
+    "fn f() -> u64 {
+         let mut n = 0;
+         loop {
+             let t = make();
+             consume(sink t);
+             n = 1;
+             if n > 0 { break; }
+         }
+         n
+     }",
+    "fn f(sink t: Ticket) {
+         for i in 0..3 { let s = make(); consume(sink s); }
+         consume(sink t);
+     }",
+    "fn f(sink t: Ticket) -> u64 {
+         loop { consume(sink t); return 1; }
+     }",
+    "fn f() { let t = make(); let u = 1; consume(sink t); }",
+];
+
+#[test]
+fn flow_accepted_sources_never_report() {
+    let mut tally = Tally::default();
+    for (i, body) in FLOW_ACCEPTED_SOURCES.iter().enumerate() {
+        let source = format!("{TICKET_PRELUDE}{body}");
+        let rows = rust(&source).expect(&source);
+        assert!(rows.is_empty(), "flow accepted {i}: Rust rejects {source}");
+        tally.compare(&format!("flow accepted {i}"), &source);
+        assert!(
+            !matches!(vesper(&source), Answer::Rows(_)),
+            "flow accepted {i}: {source}"
+        );
+    }
+    tally.report("flow accepted sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Corpus programs that break a linear rule through control flow: Vesper
+/// answers with Rust's diagnostics exactly (#6494).
+const FLOW_FIXTURES: &[&str] = &[
+    "tests/fixtures/loops/reject/break_drops_linear.ves",
+    "tests/fixtures/loops/reject/return_drops_linear.ves",
+    "tests/fixtures/loops/reject/moved_in_loop.ves",
+    "tests/fixtures/self_host_check/linear_temporary.ves",
+    "tests/fixtures/self_host_check/shadow_linear.ves",
+    "tests/fixtures/tensor_types/reject/lease_twice.ves",
+];
+
+#[test]
+fn flow_fixtures_answer_rust_rows() {
+    // Read the named files directly: `single_files` thins the corpus by
+    // CHECK_HARNESS_STRIDE, which can drop any of them.
+    for wanted in FLOW_FIXTURES {
+        let source = std::fs::read_to_string(repo().join(wanted))
+            .unwrap_or_else(|e| panic!("{wanted}: {e}"));
+        let rows = rust(&source).expect(wanted);
+        assert!(!rows.is_empty(), "{wanted}: Rust accepts it");
+        assert_eq!(vesper(&source), Answer::Rows(rows_of(&rows)), "{wanted}");
+    }
+}
+
+/// A closure that names no linear binding beside one certifies; one that
+/// captures it stays declined.
+#[test]
+fn closures_beside_linear_values_certify_unless_they_capture_them() {
+    let beside = format!(
+        "{TICKET_PRELUDE}fn f() -> u64 {{
+             let t = make();
+             let g = |x: u64| x;
+             consume(sink t);
+             g(1)
+         }}"
+    );
+    assert!(rust(&beside).unwrap().is_empty());
+    assert_eq!(vesper(&beside), Answer::Declined(CERTIFIED.into()));
+    let capturing = format!(
+        "{TICKET_PRELUDE}fn f() -> u64 {{
+             let t = make();
+             let g = |x: u64| {{ peek(in t); x }};
+             consume(sink t);
+             g(1)
+         }}"
+    );
+    assert!(matches!(
+        vesper(&capturing),
+        Answer::Declined(reason) if reason != CERTIFIED
+    ));
 }
 
 #[test]
