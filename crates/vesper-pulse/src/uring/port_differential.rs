@@ -78,6 +78,8 @@ struct World<D> {
     unsettled: Vec<u64>,
     /// Ids and pipes of the non-empty reads the driver still owns.
     reads: Vec<(u64, usize)>,
+    /// The pipes with a request queued but not yet handed to the kernel.
+    queued: [bool; PIPES],
 }
 
 /// An `io::Error` as the comparison sees it: kind, errno and message.
@@ -141,6 +143,7 @@ fn world<D>(driver: D, seed: u64) -> World<D> {
         carried_failure: None,
         unsettled: Vec::new(),
         reads: Vec::new(),
+        queued: [false; PIPES],
         null: File::options()
             .read(true)
             .write(true)
@@ -325,13 +328,25 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
             offset,
         } => {
             // A queued write reaches its pipe in the same batch as a cancellation
-            // queued before it, and the kernel may let the write win.
-            if matches!(target, Target::PipeWrite(_)) && *op == Operation::Write {
+            // queued before it, and the kernel may let the write win. Two
+            // requests on one pipe in one batch can likewise run in either
+            // order (inline or from a worker), so a second one waits for the
+            // first to be entered and settled.
+            let pipe = match target {
+                Target::PipeRead(p) | Target::PipeWrite(p) => Some(*p),
+                Target::File | Target::Null => None,
+            };
+            if (matches!(target, Target::PipeWrite(_)) && *op == Operation::Write)
+                || pipe.is_some_and(|p| w.queued[p])
+            {
                 flush(w);
             }
             let req = request(w, *target, *op, bytes, *offset, tag);
             Observed::Submitted(match w.driver.submit(req) {
                 Ok(id) => {
+                    if let Some(p) = pipe {
+                        w.queued[p] = true;
+                    }
                     if matches!(target, Target::PipeWrite(_)) && *op == Operation::Write {
                         w.unsettled.push(id.get());
                     }
@@ -399,6 +414,7 @@ fn flush<D: CompletionDriver<u64>>(w: &mut World<D>) {
     }
     w.unsettled.clear();
     w.reads.clear();
+    w.queued = [false; PIPES];
 }
 
 /// Whether everything that can finish without a byte from this side has: the
