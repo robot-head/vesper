@@ -101,11 +101,13 @@ const DECLINES: &[&str] = &[
 /// emits no callable `const$` function, so `REGS` and `KIND` are no longer
 /// functions (#5908). An annotated array literal's elements take the
 /// annotated kind in Rust too (#2691). Two probe libraries cover the
-/// `let` of a diverging value and `?` on an option (#6307). 111 of the 117
-/// match: the other six are `handler_literals` clauses whose header types
-/// Rust's second check (after the AST optimizer that Stage 2's `ast_optimize`
-/// mirrors) keeps as `IntLiteral` (#6307).
-const MIN_SAME_FUNCTIONS: usize = 111;
+/// `let` of a diverging value and `?` on an option (#6307); three more cover
+/// joined tuple literals, enum values and `for` loops. All 133 match: a
+/// literal handler keeps its literal kind when the optimizer writes the type
+/// on its `let`, its operation clauses unify literals with their other
+/// operands, and the optimizer's first check follows Rust's literal rules too
+/// (#6307).
+const MIN_SAME_FUNCTIONS: usize = 133;
 
 /// The port functions Stage 2 must lower as Rust does today (main's 18872
 /// plus the trait frontend's instances, then stddriver once Stage 2
@@ -132,7 +134,24 @@ const MIN_SAME_FUNCTIONS: usize = 111;
 /// with the function's exit type; 30 functions still differ. Joined tuple
 /// literals stay typed by their annotation: Rust keeps them `i64`, but the
 /// native backend refuses such literals (`aggregate_join` in stage2-gate).
-const MIN_SAME_PORT_FUNCTIONS: usize = 18112;
+///
+/// Raised to 18175 (#6307): the final lowering of the AST optimizer's front
+/// (`LibraryFront::rust_shape`, set only for the calls input, not for the native object build) follows Rust for effect `try` rows and joined
+/// tuple literals, the native emitter's front keeps its own; hidden `for`
+/// bindings are numbered like Rust's; 3 functions still differ (stddriver
+/// vsys branch, one fmt `recover`).
+///
+/// Raised to 18192 (#6307): the handler and tuple literal rules above reach
+/// the trait first pass and the `.vsys` branch (which Rust checks without the
+/// AST optimizer); one function still differs, stddriver's `start_pipeline`,
+/// whose `loop` break values keep `Infer` type arguments where Rust settles
+/// them.
+///
+/// Raised to 18212 (#6307): the `break` values of an unannotated `loop` settle
+/// to the joined type (`Result[Infer, E]` and `Result[(), Infer]` join as
+/// `Result[(), E]`), so stddriver's `start_pipeline` matches; no function
+/// differs.
+const MIN_SAME_PORT_FUNCTIONS: usize = 18212;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -288,6 +307,10 @@ fn nested_by_order(dump: &str) -> String {
 /// The first span of a module after the first in Stage 2's lowering: its
 /// spans carry the module's index above the low 32 bits.
 const MODULE_SPAN: u64 = 1 << 32;
+/// The least number of a synthetic span in a loop's pattern line (counts and ids stay below).
+const SYNTHETIC_SPAN_FLOOR: u64 = 16;
+/// What a synthetic span reads as.
+const SYNTHETIC_SPAN: &str = "#span";
 
 /// Whether two bodies agree once spans are left out: `@a..b` tokens, every
 /// number of a header line (parameter spans sit among them), and the
@@ -297,12 +320,23 @@ const MODULE_SPAN: u64 = 1 << 32;
 /// pattern spans of `term` and `bind` lines are compared relative to the
 /// start of each body's range.
 fn same_body(a: &[String], b: &[String]) -> bool {
-    let strip = |l: &String, range: Option<(u64, u64)>| -> Vec<String> {
+    let has_loops = |body: &[String]| {
+        body.iter()
+            .any(|l| l.contains(HIDDEN_FOR) || l.contains(HIDDEN_LOOP))
+    };
+    let strip = |l: &String, range: Option<(u64, u64)>, loops: bool| -> Vec<String> {
         let header = l.starts_with("header");
+        // Only the pattern spans of `term` and `bind` lines are positions; a
+        // literal's value (`const 0 3304 0`) is compared as it is.
+        let pattern = l.starts_with("term") || l.contains(" = bind ");
+        // A rewritten loop's patterns carry synthetic spans (Rust counts them
+        // from the package's last span, Stage 2 from its module).
+        let synthetic = pattern && loops;
         l.split(' ')
             .filter(|w| !w.starts_with('@') && !(header && w.parse::<u64>().is_ok()))
             .map(|w| match (w.parse::<u64>(), range) {
-                (Ok(n), Some((lo, hi))) if n >= lo && n <= hi => format!("+{}", n - lo),
+                (Ok(n), _) if synthetic && n >= SYNTHETIC_SPAN_FLOOR => SYNTHETIC_SPAN.to_string(),
+                (Ok(n), Some((lo, hi))) if pattern && n >= lo && n <= hi => format!("+{}", n - lo),
                 _ => w.to_string(),
             })
             .collect()
@@ -311,7 +345,8 @@ fn same_body(a: &[String], b: &[String]) -> bool {
         (Ok(m), Ok(n)) => m == n || m.max(n) >= MODULE_SPAN,
         _ => x == y,
     };
-    let (a, b) = (&caps_by_order(a), &caps_by_order(b));
+    let (a, b) = (&numbered_names_by_order(a), &numbered_names_by_order(b));
+    let loops = (has_loops(a), has_loops(b));
     let (ra, rb) = (span_range(a), span_range(b));
     // Bodies in the same range compare their spans as they are.
     let (ra, rb) = if ra.map(|r| r.0) == rb.map(|r| r.0) {
@@ -321,39 +356,60 @@ fn same_body(a: &[String], b: &[String]) -> bool {
     };
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| {
-            let (x, y) = (strip(x, ra), strip(y, rb));
+            let (x, y) = (strip(x, ra, loops.0), strip(y, rb, loops.1));
             x.len() == y.len() && x.iter().zip(&y).all(|(m, n)| same_word(m, n))
         })
 }
 
 /// A handler's capability label (`$cap<start>`, src/check.rs `handle`).
 const HANDLER_CAP: &str = "$cap";
+/// The hidden binding of a rewritten `for` (`$for<k>_i`, `_x`, `_seq`, src/loops/for_sequences.rs).
+const HIDDEN_FOR: &str = "$for";
+/// The index and bound of a loop (`$loop<n>_index`, `_bound`).
+const HIDDEN_LOOP: &str = "$loop";
+/// A struct update's hidden binding (`$update<k>`, src/check/struct_updates.rs).
+const HIDDEN_UPDATE: &str = "$update";
+/// Names that end in a number the compiler takes from a span or a counter.
+const NUMBERED_NAMES: [&str; 3] = [HANDLER_CAP, HIDDEN_FOR, HIDDEN_UPDATE];
 
-/// `body` with each handler capability label `$cap<start>` replaced by its
-/// place in order of first use: the start is a span, which Stage 2 counts
-/// from its module and Rust from the package's first module.
-fn caps_by_order(body: &[String]) -> Vec<String> {
-    let mut seen: Vec<String> = vec![];
+/// `body` with each numbered name (`$cap<start>`, `$for<k>`, `$update<k>`)
+/// replaced by its place in order of first use: the number is a span or a
+/// counter, which Stage 2 counts from its module and Rust from the package's
+/// first module.
+fn numbered_names_by_order(body: &[String]) -> Vec<String> {
+    let mut seen: Vec<Vec<String>> = vec![vec![]; NUMBERED_NAMES.len()];
     body.iter()
         .map(|line| {
             let mut out = String::with_capacity(line.len());
             let mut rest = line.as_str();
-            while let Some(i) = rest.find(HANDLER_CAP) {
-                let digits = rest[i + HANDLER_CAP.len()..]
+            loop {
+                let next = NUMBERED_NAMES
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(kind, prefix)| rest.find(prefix).map(|i| (i, kind)))
+                    .min();
+                let Some((i, kind)) = next else {
+                    break;
+                };
+                let prefix = NUMBERED_NAMES[kind];
+                let digits = rest[i + prefix.len()..]
                     .bytes()
                     .take_while(u8::is_ascii_digit)
                     .count();
-                let end = i + HANDLER_CAP.len() + digits;
+                let end = i + prefix.len() + digits;
                 out.push_str(&rest[..i]);
                 if digits == 0 {
-                    out.push_str(HANDLER_CAP);
+                    out.push_str(prefix);
                 } else {
                     let label = &rest[i..end];
-                    let place = seen.iter().position(|s| s == label).unwrap_or_else(|| {
-                        seen.push(label.to_string());
-                        seen.len() - 1
-                    });
-                    out.push_str(&format!("{HANDLER_CAP}#{place}"));
+                    let place = seen[kind]
+                        .iter()
+                        .position(|s| s == label)
+                        .unwrap_or_else(|| {
+                            seen[kind].push(label.to_string());
+                            seen[kind].len() - 1
+                        });
+                    out.push_str(&format!("{prefix}#{place}"));
                 }
                 rest = &rest[end..];
             }
@@ -379,6 +435,60 @@ const LIBRARIES: &[(&str, &str, &[&str])] = &[
         "option_try_exit",
         "pub fn pick(s: Slice[u32], i: u64) -> Option[u32] { let v = s.try_get(i)?; Option::Some(v) }",
         &["pick"],
+    ),
+    (
+        "tuple_join_chain",
+        "pub fn width_of(n: u64) -> Option[(u64, bool)] { let (width, unsigned): (u64, bool) = if n == 1 { (8, true) } else if n == 2 { (16, false) } else { return Option::None; }; Option::Some((width, unsigned)) }
+pub fn width_plain(n: u64) -> (u64, bool) { let (width, unsigned): (u64, bool) = if n == 1 { (8, true) } else { (16, false) }; (width, unsigned) }",
+        &["width_of", "width_plain"],
+    ),
+    // A literal handler whose `raise` clause is a call with a literal argument
+    // (stddriver's `wrapping_add(1000, widen_u64(e.kind))`).
+    (
+        "handler_call_literal",
+        "pub fn code(d: u64) -> u64 { let failed = handle Fail[RuntimeError] in { let q = 10 / d; 0 } with { return v => v, raise(e, k) => wrapping_add(1000, widen_u64(d)), }; if failed != 0 { wrapping_sub(failed, 1000) } else { 0 } }",
+        &["code"],
+    ),
+    // An unannotated `loop` whose `break` values each know one type argument
+    // (stddriver's `start_pipeline`, #6307).
+    (
+        "loop_break_results",
+        "pub fn pick(n: u64) -> Result[(), u64] { let result = loop { if n == 1 { break Result::Err(n); } break Result::Ok(()); }; result }",
+        &["pick"],
+    ),
+    // `character_scalar`'s three-way tuple of mixed kinds.
+    (
+        "tuple_join_widths",
+        "pub fn utf8_shape(first: u8, size: u64) -> u64 { let (width, prefix_mask, min_scalar): (u64, u8, u64) = if first < 0xe0 { (2, 0x1f, 0x80) } else if first < 0xf0 { (3, 0x0f, 0x800) } else { (4, 0x07, 0x10000) }; if width != size { return 0; } wrapping_add(widen_u64(prefix_mask), min_scalar) }
+fn less[T: mod copy](a: T, b: T) -> bool where T: Ord { match a.cmp(b) { Less => true, _ => false } }
+pub fn num_less(x: u64, y: u64) -> bool { less(x, y) }",
+        &["utf8_shape", "num_less"],
+    ),
+    (
+        "enum_value_sum",
+        "pub enum Base: _ { Start = 2147483648, Finish = 4294967295 }
+pub enum Kind: _ { Module = 200, Item = 201 }
+pub fn tag(extra: u32) -> u32 { wrapping_add(Base::Start, Kind::Module) }
+pub fn push_tag(sink ev: ChunkSeq[u32]) -> ChunkSeq[u32] { let mut grown = ev; grown.push(wrapping_add(Base::Start, Kind::Item)); grown }",
+        &["tag", "push_tag"],
+    ),
+    // The same sum across modules: `recover` pushes
+    // `wrapping_add(Event::NodeStartBase, NodeKind::Module)` and Rust's
+    // optimizer leaves it unfolded (#6307).
+    (
+        "enum_value_cross",
+        "use self::kinds::{Base, Kind};
+pub fn push_tag(sink ev: ChunkSeq[u32]) -> ChunkSeq[u32] { let mut grown = ev; grown.push(wrapping_add(Base::Start, Kind::Item)); grown }
+//// file: kinds.ves
+pub enum Base: _ { Start = 2147483648, Finish = 4294967295 }
+pub enum Kind: _ { Module = 200, Item = 201 }",
+        &["push_tag"],
+    ),
+    (
+        "for_seq_loops",
+        "pub fn total(s: Slice[u64]) -> u64 { let mut t: u64 = 0; for v in s { t = wrapping_add(t, v); } t }
+pub fn append(sink cells: ChunkSeq[i64], sink row: ChunkSeq[i64]) -> ChunkSeq[i64] { let mut grown = cells; for value in row { grown.push(value); } grown }",
+        &["total", "append"],
     ),
     (
         "arith",
@@ -899,7 +1009,12 @@ fn compare(
     }
 }
 
-/// A one-file library as a package directory.
+/// A line that starts another module file of a probe library: the name
+/// follows it (`//// file: kinds.ves`).
+const FILE_MARKER: &str = "//// file: ";
+
+/// A small library as a package directory: `src/lib.ves`, then one more
+/// module file per [`FILE_MARKER`] line of `source`.
 fn one_file_package(scratch: &Path, library: &str, source: &str) -> PathBuf {
     let package = scratch.join(format!("pkg-{library}"));
     std::fs::create_dir_all(package.join("src")).unwrap();
@@ -911,7 +1026,20 @@ fn one_file_package(scratch: &Path, library: &str, source: &str) -> PathBuf {
         ),
     )
     .unwrap();
-    std::fs::write(package.join("src/lib.ves"), source).unwrap();
+    let mut files = vec![("lib.ves", String::new())];
+    for line in source.lines() {
+        match line.strip_prefix(FILE_MARKER) {
+            Some(name) => files.push((name.trim(), String::new())),
+            None => {
+                let text = &mut files.last_mut().unwrap().1;
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+    for (name, text) in files {
+        std::fs::write(package.join("src").join(name), text).unwrap();
+    }
     package
 }
 
