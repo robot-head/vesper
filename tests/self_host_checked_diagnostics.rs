@@ -4328,3 +4328,52 @@ fn unhandled_failure_effects_match_rust() {
         assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)), "{source}");
     }
 }
+
+/// Calls of a callee whose effect the checked function's closed row lacks,
+/// each with whether the chain answers Rust's E0401 row (a function with a
+/// row tail may provide the effect through it: declined).
+const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn effectful() eff [Fail[i64]] {} fn main() { effectful(); }",
+        true,
+    ),
+    (
+        "linear effect Ask { fn ask() -> i64; } fn g() -> i64 eff [Ask] { Ask::ask() } fn main() -> i64 { g() }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[i64]] {} fn other() eff [Fail[i64]] {} fn main() { effectful(); other(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[i64]] {} fn main() { let a = false && { effectful(); true }; }",
+        true,
+    ),
+    (
+        "effect Log { fn log(n: i64); } fn effectful() eff [Fail[i64], Log] {} fn main() eff [Log] { effectful(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[i64]] {} fn main() eff [Fail[i64]] { effectful(); }",
+        false,
+    ),
+];
+
+#[test]
+fn missing_effect_rows_match_rust() {
+    let mut tally = Tally::default();
+    for (i, (source, answered)) in MISSING_EFFECT_SOURCES.iter().enumerate() {
+        let name = format!("missing effect {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        let reached = matches!(vesper(source), Answer::Rows(_));
+        if rows.is_empty() {
+            assert_eq!(vesper(source), Answer::Declined(CERTIFIED.into()), "{name}");
+        } else {
+            assert_eq!(reached, *answered, "{name}: {rows:?}");
+        }
+    }
+    tally.report("missing effect sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
