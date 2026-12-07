@@ -133,12 +133,12 @@ const MIN_SAME_FUNCTIONS: usize = 117;
 /// literals stay typed by their annotation: Rust keeps them `i64`, but the
 /// native backend refuses such literals (`aggregate_join` in stage2-gate).
 ///
-/// Raised to 18167 (#6307): the final lowering of the AST optimizer's front
+/// Raised to 18175 (#6307): the final lowering of the AST optimizer's front
 /// (`LibraryFront::rust_shape`, set only for the calls input, not for the native object build) follows Rust for effect `try` rows and joined
 /// tuple literals, the native emitter's front keeps its own; hidden `for`
 /// bindings are numbered like Rust's; 3 functions still differ (stddriver
 /// vsys branch, one fmt `recover`).
-const MIN_SAME_PORT_FUNCTIONS: usize = 18167;
+const MIN_SAME_PORT_FUNCTIONS: usize = 18175;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
