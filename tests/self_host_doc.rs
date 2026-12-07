@@ -1479,7 +1479,7 @@ fn layout_svg_matches_rust() {
     let s_uni = syms.intern("αβγδεζηθ").unwrap();
     let s_zero = syms.intern("zero_width_marker").unwrap();
 
-    let diagrams = vec![
+    let diagrams = [
         LayoutDiagram {
             name: "Empty".into(),
             source: LayoutSource::Native,
@@ -1612,7 +1612,7 @@ fn typestate_svg_matches_rust() {
     let m_commit = syms.intern("commit&flush").unwrap();
     let m_upgrade = syms.intern("upgrade").unwrap();
 
-    let visuals_cases = vec![
+    let visuals_cases = [
         Visuals::default(),
         Visuals {
             symbols: syms.clone(),
