@@ -1469,6 +1469,100 @@ fn effect_argument_resolution_certifies_or_declines() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+/// Programs with a name, duplicate or field-modality error that core typing
+/// or the declaration rules answer (E0201, E0100, E0105): Rust's rows come
+/// back as the answer, not a decline. Each is `(source, answered)`; an
+/// unanswered one must still match Rust or decline.
+const DECLARATION_SOURCES: &[(&str, bool)] = &[
+    ("fn main() { missing; }", true),
+    ("fn main() -> i64 { y }", true),
+    ("fn main() -> i64 { let a = nope; let b = other; 0 }", true),
+    (
+        "fn first() -> i64 { missing } fn second() -> i64 { absent }",
+        true,
+    ),
+    ("fn main() -> i64 { loop { break; } missing }", true),
+    ("fn main() -> i64 { self::helper() }", false),
+    ("copy struct Pair { x: i64, x: i64 }", true),
+    ("copy enum Flag { Off, Off }", true),
+    ("copy enum Flag { On(i64), On(i64) }", true),
+    ("fn bad(x: i64, x: i64) {}", true),
+    ("fn bad(x: i64, y: i64, x: i64, y: i64) {}", true),
+    (
+        "copy struct Zed { a: i64, a: i64 } copy struct Alpha { b: i64, b: i64 }",
+        true,
+    ),
+    (
+        "copy struct Pair { x: i64, x: i64 } fn bad(x: i64, x: i64) {}",
+        true,
+    ),
+    (
+        "fn bad(x: i64, x: i64) {} fn worse(y: i64, y: i64) {}",
+        false,
+    ),
+    (
+        "linear struct Ticket {} copy struct Hidden { ticket: Ticket @@copy }",
+        true,
+    ),
+    (
+        "linear struct Ticket {} affine struct Held { ticket: Ticket @@affine }",
+        true,
+    ),
+    (
+        "affine struct Cell {} copy struct Hidden { cell: Cell @@copy }",
+        true,
+    ),
+    (
+        "linear struct Ticket {} copy struct Hidden { pair: (i64, Ticket) @@copy }",
+        true,
+    ),
+    ("copy struct Fine { n: i64 @@copy }", false),
+    (
+        "linear struct Ticket {} linear struct Held { ticket: Ticket @@linear }",
+        false,
+    ),
+    (
+        "linear struct Ticket {} copy struct Hidden { ticket: Ticket @@copy } fn main() -> i64 { missing }",
+        false,
+    ),
+    (
+        "copy struct Pair { x: i64, x: i64 } fn main() -> i64 { missing }",
+        false,
+    ),
+];
+
+/// The least of [`DECLARATION_SOURCES`] the chain answers.
+const MIN_DECLARATION_ANSWERED: usize = 16;
+
+#[test]
+fn name_and_declaration_rows_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, (source, answered)) in DECLARATION_SOURCES.iter().enumerate() {
+        let name = format!("declaration {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert!(
+            !rows.is_empty() || !answered,
+            "{name}: Rust accepts {source}"
+        );
+        if *answered {
+            assert!(
+                matches!(vesper(source), Answer::Rows(_)),
+                "{name}: not answered: {source}"
+            );
+        }
+    }
+    tally.report("declaration sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_DECLARATION_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// The sources of [`UNUSED_TRAIT_SOURCES`] that name no trait and have no error
 /// of their own to skip: the chain computes them.
 const MIN_UNUSED_TRAIT_COMPUTED: usize = 4;
