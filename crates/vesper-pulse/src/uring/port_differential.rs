@@ -78,8 +78,6 @@ struct World<D> {
     unsettled: Vec<u64>,
     /// Ids and pipes of the non-empty reads the driver still owns.
     reads: Vec<(u64, usize)>,
-    /// The pipes with a request queued but not yet handed to the kernel.
-    queued: [bool; PIPES],
 }
 
 /// An `io::Error` as the comparison sees it: kind, errno and message.
@@ -143,7 +141,6 @@ fn world<D>(driver: D, seed: u64) -> World<D> {
         carried_failure: None,
         unsettled: Vec::new(),
         reads: Vec::new(),
-        queued: [false; PIPES],
         null: File::options()
             .read(true)
             .write(true)
@@ -327,26 +324,9 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
             bytes,
             offset,
         } => {
-            // A queued write reaches its pipe in the same batch as a cancellation
-            // queued before it, and the kernel may let the write win. Two
-            // requests on one pipe in one batch can likewise run in either
-            // order (inline or from a worker), so a second one waits for the
-            // first to be entered and settled.
-            let pipe = match target {
-                Target::PipeRead(p) | Target::PipeWrite(p) => Some(*p),
-                Target::File | Target::Null => None,
-            };
-            if (matches!(target, Target::PipeWrite(_)) && *op == Operation::Write)
-                || pipe.is_some_and(|p| w.queued[p])
-            {
-                flush(w);
-            }
             let req = request(w, *target, *op, bytes, *offset, tag);
-            Observed::Submitted(match w.driver.submit(req) {
+            let submitted = match w.driver.submit(req) {
                 Ok(id) => {
-                    if let Some(p) = pipe {
-                        w.queued[p] = true;
-                    }
                     if matches!(target, Target::PipeWrite(_)) && *op == Operation::Write {
                         w.unsettled.push(id.get());
                     }
@@ -363,12 +343,15 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
                     buffer: r.buffer,
                     offset: r.offset,
                 }),
-            })
+            };
+            flush(w);
+            Observed::Submitted(submitted)
         }
         Step::Feed { pipe, bytes } => {
-            flush(w);
             // A full pipe would block; the scenario's bytes stay far below it.
             (&w.pipes[*pipe].1).write_all(bytes).unwrap();
+            // The reads the bytes wake finish before the next request starts.
+            flush(w);
             Observed::Done
         }
         Step::Cancel { id } => {
@@ -379,26 +362,26 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
             if let Ok(true) = cancelled {
                 w.unsettled.push(*id);
             }
+            flush(w);
             Observed::Cancelled(cancelled)
         }
         Step::Sync => sync(w),
     }
 }
 
-/// Hand every queued entry to the kernel, and wait for the queued pipe writes,
-/// the cancelled reads and the reads that already have data to complete, before
-/// a byte reaches any pipe, from this side or from a write queued next.
+/// Hand the queued entry to the kernel and wait for everything that needs no
+/// byte from this side: the pipe writes, the cancelled reads and the reads that
+/// already have data.
 ///
-/// Entries stay queued until the next poll, so a cancellation and the read it
-/// targets can sit in one batch, and a cancelled read may still be running when
-/// bytes arrive. Whether the kernel then completes the read from the data or
-/// cancels it is its own business: on one CI host it cancelled on the Rust ring
-/// and completed on the port's for the same batch (#6384). Entering the batch
-/// and waiting for the cancelled reads leaves them settled on an empty pipe,
-/// the same on both rings. The kernel also runs a pipe write inline or from a
-/// worker, so waiting for the writes keeps their bytes ahead of the ones fed
-/// next on both rings, and a read of data already in the pipe may run late for
-/// the same reason, so it too finishes before the next bytes arrive.
+/// The differential enters one request at a time. The kernel runs a request
+/// inline or from a worker as it sees fit, so two requests in one batch, or a
+/// request and a byte fed before the batch is entered, can finish in either
+/// order. On one CI host a cancellation lost to a feed, a write landed after
+/// the bytes fed next, and two reads on a pipe were served in opposite orders,
+/// on the Rust ring for the same batch where the port's went the other way
+/// (#6384). With one request in flight at a time both rings see the same thing.
+/// This gives up batches of several queued entries, and the submission-queue
+/// full path they reach.
 fn flush<D: CompletionDriver<u64>>(w: &mut World<D>) {
     let polled = w.driver.poll(DONT_WAIT);
     harvest(w, polled);
@@ -413,8 +396,6 @@ fn flush<D: CompletionDriver<u64>>(w: &mut World<D>) {
         harvest(w, polled);
     }
     w.unsettled.clear();
-    w.reads.clear();
-    w.queued = [false; PIPES];
 }
 
 /// Whether everything that can finish without a byte from this side has: the
@@ -445,7 +426,6 @@ fn harvest<D>(
 
 /// Feed every pipe, poll until the driver owns nothing, and drain every pipe.
 fn sync<D: CompletionDriver<u64>>(w: &mut World<D>) -> Observed {
-    flush(w);
     for (_, writer) in &w.pipes {
         (&*writer).write_all(&[0xA5; SYNC_FEED_BYTES]).unwrap();
     }
@@ -464,6 +444,9 @@ fn sync<D: CompletionDriver<u64>>(w: &mut World<D>) -> Observed {
             }
         }
     }
+    // The driver owns nothing now, so nothing is outstanding.
+    w.reads.clear();
+    w.unsettled.clear();
     done.sort_by_key(|c| c.id);
     let mut drained = Vec::new();
     for (reader, _) in &w.pipes {
