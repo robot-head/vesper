@@ -4117,3 +4117,24 @@ fn scoped_row_programs_match_rust_or_decline() {
 /// The valid programs of [`SCOPED_ROW_BODIES`] (certified) plus the mutants
 /// that reproduce Rust's rows.
 const MIN_SCOPED_ROW_COMPUTED: usize = 3;
+
+/// Generator programs whose suspension sits inside a `?` operand or whose
+/// effect rows carry labels: Rust accepts them and the chain certifies.
+const GENERATOR_PROGRAMS: &[&str] = &[
+    "tests/fixtures/lean_extract/generator_try.ves",
+    "tests/fixtures/lean_extract/generator_labeled_row.ves",
+];
+
+#[test]
+fn generator_try_and_labeled_row_certify() {
+    for wanted in GENERATOR_PROGRAMS {
+        let source = std::fs::read_to_string(repo().join(wanted))
+            .unwrap_or_else(|e| panic!("{wanted} is not readable: {e}"));
+        assert_eq!(rust(&source).expect(wanted), vec![], "{wanted}");
+        assert_eq!(
+            vesper(&source),
+            Answer::Declined(CERTIFIED.into()),
+            "{wanted}"
+        );
+    }
+}
