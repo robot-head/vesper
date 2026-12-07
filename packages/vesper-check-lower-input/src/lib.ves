@@ -48,7 +48,7 @@
 // Rust's (`atomics_from_source` and its mutants).
 
 use @vesper/ast::lower::{lower_source};
-use @vesper/ast::{Ast, ListRef, TypeNode, expr_at, none, type_at};
+use @vesper/ast::{Ast, EffectNode, EffectsNode, ListRef, TypeNode, expr_at, none, type_at};
 use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, lexical_regions_only, region_active
 };
@@ -1239,6 +1239,7 @@ pub const OPTIMIZER_ROW_WORDS: u64 = 3;
 // `@vesper/ast` type kinds written for an inferred `let` type.
 const AST_TYPE_NAMED: u8 = 1;
 const AST_TYPE_TUPLE: u8 = 2;
+const AST_TYPE_FUNCTION: u8 = 3;
 // `@vesper/ast` statement kind of a `let` and type kind of an inferred type.
 const AST_STMT_LET: u8 = 1;
 // `@vesper/ast` expression kinds, and the reserved wrapping intrinsics.
@@ -1298,10 +1299,85 @@ fn ast_list(inout ast: Ast, in words: ChunkSeq[u32]) -> u32 {
     list.raw()
 }
 
+// The AST name of checker symbol `symbol`, or `none()` when it is not text.
+fn ast_symbol(in ctx: Ctx, inout ast: Ast, symbol: u32) -> u32 {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ctx.names.write(symbol, inout text);
+    match String::from_utf8(in text.as_slice()) {
+        Option::Some(t) => ast.names.intern(in t.as_str()).id(),
+        Option::None => none(),
+    }
+}
+
+// The AST function type of checker function type `ty` (`default_type` keeps
+// its parameters, result, effects and mode), or `none()` for one with an open
+// effect row or a part the AST cannot spell.
+fn ast_function_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
+    let node = ctx.types.node(ty);
+    let row = ctx.types.row(node.r2);
+    if row.tail != 0 {
+        return none();
+    }
+    let mut pairs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..widen_u64(node.n) {
+        let param = ast_type(in ctx, inout ast, ctx.types.arg(ty, i));
+        if param == none() {
+            return none();
+        }
+        pairs.push(widen_u32(ctx.types.param_pass(ty, i)));
+        pairs.push(param);
+    }
+    let params = ast_list(inout ast, in pairs);
+    let result = ast_type(in ctx, inout ast, node.r);
+    if result == none() {
+        return none();
+    }
+    let mut instances: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for j in 0..widen_u64(row.n) {
+        let effect = ctx.types.effect_at(wrapping_add(widen_u64(row.a), j));
+        // The label is stored as its symbol plus one, 0 for none.
+        let label = if effect.label == 0 {
+            none()
+        } else {
+            ast_symbol(in ctx, inout ast, wrapping_sub(effect.label, 1))
+        };
+        let name = ast_symbol(in ctx, inout ast, effect.name);
+        if name == none() {
+            return none();
+        }
+        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..widen_u64(effect.n) {
+            let item = ctx.types.items.try_get(wrapping_add(widen_u64(effect.a), k)).unwrap_or(0);
+            let arg = ast_type(in ctx, inout ast, item);
+            if arg == none() {
+                return none();
+            }
+            args.push(arg);
+        }
+        let args = ast_list(inout ast, in args);
+        let id = ast.effect_nodes.alloc(EffectNode { label: label, name: name, args: args });
+        instances.push(id.raw());
+    }
+    let instances = ast_list(inout ast, in instances);
+    let effects = ast.effects.alloc(EffectsNode { instances: instances, tail: none() });
+    let id = ast.types.alloc(TypeNode {
+        kind: AST_TYPE_FUNCTION,
+        a: params,
+        b: result,
+        c: effects.raw(),
+        d: widen_u32(node.mode)
+    });
+    id.raw()
+}
+
 // The AST type of checker type `ty`, or `none()` for one the optimizer's
-// `let` annotations do not write yet (functions, rows, literals, inferred).
+// `let` annotations do not write yet (rows, literals, inferred, and a
+// function type with an open effect row).
 fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
     let node = ctx.types.node(ty);
+    if node.kind == TyKind::Fn {
+        return ast_function_type(in ctx, inout ast, ty);
+    }
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return none();
     }
@@ -1532,9 +1608,9 @@ pub enum TensorModule {
     NotTensor,
     // A tensor module this port does not carry through.
     TensorUnsupported,
-    // The shape pass's diagnostics, as `{:?}` of Rust's `Vec<Diagnostic>`
-    // prints them (the optimizer-validation message follows them).
-    TensorInvalid(ChunkSeq[u8]),
+    // The shape pass's diagnostics (`tensor_diagnostics_debug` and
+    // `tensor_diagnostics_lines` print them as Rust's commands do).
+    TensorInvalid(TensorDiagnostics),
     // The module it lowers to, the one the world and the IR are built from.
     TensorElaborated(Ast)
 }
@@ -1554,6 +1630,8 @@ const BACKSLASH: u8 = 92;
 const NEWLINE: u8 = 10;
 const CARRIAGE_RETURN: u8 = 13;
 const TAB: u8 = 9;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
 
 // `text` as Rust's `{:?}` writes a `str`: quoted, with `"` and `\` and the
 // line and tab controls escaped (a diagnostic message is ASCII).
@@ -1579,7 +1657,7 @@ fn push_debug_str(inout buf: ChunkSeq[u8], in text: ChunkSeq[u8]) {
 
 // `{:?}` of the shape pass's diagnostics: a `Vec<Diagnostic>` whose rows have
 // no related labels and no help.
-fn debug_tensor_diagnostics(in found: TensorDiagnostics) -> ChunkSeq[u8] {
+pub fn tensor_diagnostics_debug(in found: TensorDiagnostics) -> ChunkSeq[u8] {
     let mut buf = ChunkSeq::new[u8]();
     buf.extend(in DEBUG_OPEN.as_bytes());
     for i in 0..found.codes.len() {
@@ -1609,14 +1687,45 @@ fn debug_tensor_diagnostics(in found: TensorDiagnostics) -> ChunkSeq[u8] {
     buf
 }
 
+// The most diagnostics `vesper build --lib` shows (`native_export::diagnostics`).
+const LIB_SHOWN_DIAGNOSTICS: u64 = 8;
+const LIB_VALIDATION_ERRORS: Str = " optimizer validation error(s)";
+
+// The library build's message for the shape pass's diagnostics of the module
+// the optimizer rewrote: the count, then `path:start: code: message` for the
+// first few.
+pub fn tensor_diagnostics_lines(in found: TensorDiagnostics, in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    push_decimal(inout buf, found.codes.len());
+    buf.extend(in LIB_VALIDATION_ERRORS.as_bytes());
+    for i in 0..found.codes.len() {
+        if i >= LIB_SHOWN_DIAGNOSTICS {
+            break;
+        }
+        buf.push(NEWLINE);
+        buf.extend(in path);
+        buf.push(COLON);
+        push_decimal(inout buf, found.starts.try_get(i).unwrap_or(0));
+        buf.push(COLON);
+        buf.push(SPACE);
+        buf.extend(in TENSOR_CODE_PREFIX.as_bytes());
+        push_decimal(inout buf, widen_u64(found.codes.try_get(i).unwrap_or(0)));
+        buf.push(COLON);
+        buf.push(SPACE);
+        for k in found.msg_starts.try_get(i).unwrap_or(0)..found.msg_ends.try_get(i).unwrap_or(0) {
+            buf.push(found.text.try_get(k).unwrap_or(0));
+        }
+    }
+    buf
+}
+
 // `tensor_types::check` of the module `a` as far as the Vesper chain follows
 // it, for the module the CLI lowers (after the AST optimizer, when it ran).
 pub fn tensor_module_of(in a: Ast) -> TensorModule {
     match elaborate_module(in a) {
         TensorStage::NoTensors => TensorModule::NotTensor,
         TensorStage::TensorRefused => TensorModule::TensorUnsupported,
-        TensorStage::TensorDiagnosed(found) =>
-            TensorModule::TensorInvalid(debug_tensor_diagnostics(in found)),
+        TensorStage::TensorDiagnosed(found) => TensorModule::TensorInvalid(found),
         TensorStage::TensorLowered(lowered) => TensorModule::TensorElaborated(lowered.ast),
     }
 }

@@ -138,10 +138,14 @@ const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &[
 /// The tensor programs `run` answers as the shipped compiler does: none runs
 /// (the AST optimizer annotates a `let` with the lowered `Tensor`, which the
 /// re-check rejects, or the program has no `main`), so the answer is the
-/// optimizer-validation or entry error. Fewer than this many may decline:
-/// `values.ves` holds a `let` of a function type, which the AST cannot spell yet.
+/// optimizer-validation or entry error; `build --lib` answers the same
+/// validation error or the missing `pub fn`. All the valid fixtures answer
+/// but `wire_flags.ves`, whose flag layouts the tensor lowering does not
+/// carry yet (7 of 8, two commands each).
 const TENSOR_FIXTURES: &str = "tests/fixtures/tensor_types";
-const MIN_TENSOR_RUN_ANSWERS: usize = 6;
+const MIN_TENSOR_ANSWERS: usize = 14;
+/// The target a library build names (the host triple is empty under WASI).
+const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// Differing answers printed in full before the rest are only counted.
@@ -355,8 +359,9 @@ fn check_rewritten_ir(cli: &Compiler, exe: &Path, _repo: &Path, dir: &Path) {
     assert_ne!(optimized.stdout, original.stdout, "expected an AST rewrite");
 }
 
-/// `run` of each valid tensor fixture answers as the shipped compiler or declines.
-fn check_tensor_run(cli: &Compiler, exe: &Path, repo: &Path) {
+/// `run` and `build --lib` of each valid tensor fixture answer as the shipped
+/// compiler or decline.
+fn check_tensor_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
     let mut answered = 0;
     for entry in fixture_entries(&repo.join(TENSOR_FIXTURES)) {
         let path = entry.path();
@@ -370,29 +375,43 @@ fn check_tensor_run(cli: &Compiler, exe: &Path, repo: &Path) {
             })
             .to_string_lossy()
             .replace('\\', "/");
-        let args = vec![String::from("run"), rel.clone()];
-        let argv: Vec<_> = std::iter::once(String::from("vesper"))
-            .chain(args.iter().cloned())
-            .collect();
-        let ours = cli
-            .prepared
-            .answer(&argv, repo)
-            .unwrap_or_else(|e| panic!("vesper run {rel} trapped: {e}"));
-        if is_decline(&ours, &args) {
-            continue;
+        let object = dir.join("tensor.o").to_string_lossy().into_owned();
+        let commands = [
+            vec![String::from("run"), rel.clone()],
+            vec![
+                String::from("build"),
+                String::from("--lib"),
+                rel.clone(),
+                String::from("--target"),
+                String::from(LIB_TARGET),
+                String::from("-o"),
+                object,
+            ],
+        ];
+        for args in commands {
+            let argv: Vec<_> = std::iter::once(String::from("vesper"))
+                .chain(args.iter().cloned())
+                .collect();
+            let ours = cli
+                .prepared
+                .answer(&argv, repo)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            if is_decline(&ours, &args) {
+                continue;
+            }
+            answered += 1;
+            let theirs = reference(exe, &args, repo);
+            assert!(
+                ours == theirs,
+                "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+                show(&ours),
+                show(&theirs)
+            );
         }
-        answered += 1;
-        let theirs = reference(exe, &args, repo);
-        assert!(
-            ours == theirs,
-            "vesper run {rel} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
-            show(&ours),
-            show(&theirs)
-        );
     }
     assert!(
-        answered >= MIN_TENSOR_RUN_ANSWERS,
-        "only {answered} tensor programs answered `run`"
+        answered >= MIN_TENSOR_ANSWERS,
+        "only {answered} tensor commands answered"
     );
 }
 
@@ -516,7 +535,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         check_rewritten_ir(&cli, &exe, &repo, &dir);
-        check_tensor_run(&cli, &exe, &repo);
+        check_tensor_programs(&cli, &exe, &repo, &dir);
 
         let sources: Vec<String> = corpus(&repo);
         let broken = dir.join("broken");
