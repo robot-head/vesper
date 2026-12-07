@@ -22,12 +22,17 @@ impl ThemeSwatch {
     /// A swatch whose `rel_lum_x1000` is computed (rounded to nearest) from
     /// `srgb_hex`.
     pub fn new(oklch_l_bp: u16, oklch_c_bp: u16, oklch_hue_deg: u16, srgb_hex: u32) -> Self {
+        #[cfg(vesper_port)]
+        let rel_lum_x1000 =
+            crate::port::palette_rel_lum_x1000(relative_luminance(srgb_hex).to_bits());
+        #[cfg(not(vesper_port))]
+        let rel_lum_x1000 = rel_lum_x1000_reference(srgb_hex);
         Self {
             oklch_l_bp,
             oklch_c_bp,
             oklch_hue_deg,
             srgb_hex,
-            rel_lum_x1000: (relative_luminance(srgb_hex) * 1000.0).round() as u32,
+            rel_lum_x1000,
         }
     }
     /// The sRGB colour the OKLCH coordinates give, and whether it was out of
@@ -320,6 +325,53 @@ impl ChromaPalette {
 /// `num/den` contrast gate on luminance thousandths:
 /// `den * (max + 50) >= num * (min + 50)`, in u64 so it cannot overflow.
 fn gate(a: u32, b: u32, num: u64, den: u64) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::palette_contrast_gate(a, b, num, den)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        gate_reference(a, b, num, den)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn gate_reference(a: u32, b: u32, num: u64, den: u64) -> bool {
+    const LUM_OFFSET: u64 = 50;
     let (hi, lo) = (u64::from(a.max(b)), u64::from(a.min(b)));
-    den * (hi + 50) >= num * (lo + 50)
+    den * (hi + LUM_OFFSET) >= num * (lo + LUM_OFFSET)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn rel_lum_x1000_reference(srgb_hex: u32) -> u32 {
+    const LUM_SCALE_F64: f64 = 1000.0;
+    (relative_luminance(srgb_hex) * LUM_SCALE_F64).round() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rel_lum_x1000_matches_reference() {
+        for hex in [
+            0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0x111625, 0xFFB454, 0x777777,
+        ] {
+            let sw = ThemeSwatch::new(0, 0, 0, hex);
+            assert_eq!(sw.rel_lum_x1000, rel_lum_x1000_reference(hex), "{hex:06X}");
+        }
+    }
+
+    #[test]
+    fn gate_matches_reference() {
+        for (a, b, num, den) in [
+            (0, 1000, 21, 1),
+            (1000, 0, 7, 1),
+            (200, 800, 45, 10),
+            (200, 800, 7, 1),
+            (500, 500, 1, 1),
+        ] {
+            assert_eq!(gate(a, b, num, den), gate_reference(a, b, num, den));
+        }
+    }
 }
