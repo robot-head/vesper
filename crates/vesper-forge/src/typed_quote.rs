@@ -52,7 +52,22 @@ impl TypedLimits {
         max_metadata_bytes: 16 * 1024 * 1024,
         max_work: 128 * 1024 * 1024,
     };
+    #[cfg(vesper_port)]
     pub fn validate(self) -> Result<(), TypedError> {
+        if crate::port::typed_limits_valid(self) {
+            Ok(())
+        } else {
+            Err(TypedError::InvalidLimits)
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn validate(self) -> Result<(), TypedError> {
+        self.validate_rust()
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn validate_rust(self) -> Result<(), TypedError> {
         let h = Self::HARD;
         for (n, max) in [
             (self.max_slots, h.max_slots),
@@ -118,7 +133,18 @@ impl TypedBudget {
     pub fn limits(&self) -> TypedLimits {
         self.limits
     }
+    #[cfg(vesper_port)]
     pub fn used(&self) -> usize {
+        crate::port::typed_budget_used(self.limits.max_work, self.remaining)
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn used(&self) -> usize {
+        self.used_rust()
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn used_rust(&self) -> usize {
         self.limits.max_work - self.remaining
     }
     pub fn remaining(&self) -> usize {
@@ -127,7 +153,27 @@ impl TypedBudget {
     pub fn remaining_work(&self) -> usize {
         self.remaining
     }
+    #[cfg(vesper_port)]
     pub fn charge_work(&mut self, n: usize) -> Result<(), TypedError> {
+        match crate::port::typed_budget_charge_work(self.remaining, n) {
+            Some(next) => {
+                self.remaining = next;
+                Ok(())
+            }
+            None => {
+                self.remaining = 0;
+                Err(TypedError::Budget("work"))
+            }
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn charge_work(&mut self, n: usize) -> Result<(), TypedError> {
+        self.charge_work_rust(n)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn charge_work_rust(&mut self, n: usize) -> Result<(), TypedError> {
         if n > self.remaining {
             self.remaining = 0;
             return Err(TypedError::Budget("work"));
@@ -139,19 +185,51 @@ impl TypedBudget {
     pub(crate) fn charge_metadata(&mut self, n: usize) -> Result<(), TypedError> {
         self.metadata(n)
     }
+    #[cfg(vesper_port)]
     fn parse(&mut self, n: usize) -> Result<(), TypedError> {
-        self.charge_work(
+        match crate::port::typed_budget_parse(self.remaining, n) {
+            Ok(next) => {
+                self.remaining = next;
+                Ok(())
+            }
+            Err(zero_remaining) => {
+                if zero_remaining {
+                    self.remaining = 0;
+                }
+                Err(TypedError::Budget("work"))
+            }
+        }
+    }
+
+    #[cfg(not(vesper_port))]
+    fn parse(&mut self, n: usize) -> Result<(), TypedError> {
+        self.parse_rust(n)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn parse_rust(&mut self, n: usize) -> Result<(), TypedError> {
+        self.charge_work_rust(
             n.checked_add(1)
                 .and_then(|x| x.checked_mul(x))
                 .ok_or(TypedError::Budget("work"))?,
         )
     }
     fn metadata(&mut self, n: usize) -> Result<(), TypedError> {
-        let total = add(self.metadata_used, n)?;
-        if total > self.limits.max_metadata_bytes {
+        #[cfg(vesper_port)]
+        let ok = crate::port::typed_budget_metadata_ok(
+            self.metadata_used,
+            n,
+            self.limits.max_metadata_bytes,
+        );
+        #[cfg(not(vesper_port))]
+        let ok = self
+            .metadata_used
+            .checked_add(n)
+            .is_some_and(|total| total <= self.limits.max_metadata_bytes);
+        if !ok {
             return Err(TypedError::Budget("metadata"));
         }
-        self.metadata_used = total;
+        self.metadata_used += n;
         self.charge_work(n)
     }
 }
@@ -1898,9 +1976,71 @@ fn resolution_work(
         .unwrap_or(0);
     // Parameter names are distinct, so at most one more same-name binding is
     // a candidate. All parameter scans and added initial scope depth are paid.
-    budget.charge_work(
-        tokens
-            .len()
+    charge_resolution_tail_work(
+        budget,
+        tokens.len(),
+        parameters,
+        global_duplicates,
+        local_duplicates,
+    )
+}
+
+#[cfg(vesper_port)]
+fn charge_resolution_tail_work(
+    budget: &mut TypedBudget,
+    tokens_len: usize,
+    parameters: usize,
+    global_duplicates: usize,
+    local_duplicates: usize,
+) -> Result<(), TypedError> {
+    match crate::port::typed_resolution_tail_work(
+        budget.remaining,
+        tokens_len,
+        parameters,
+        global_duplicates,
+        local_duplicates,
+        budget.limits.max_depth,
+    ) {
+        Ok(next) => {
+            budget.remaining = next;
+            Ok(())
+        }
+        Err(zero_remaining) => {
+            if zero_remaining {
+                budget.remaining = 0;
+            }
+            Err(TypedError::Budget("work"))
+        }
+    }
+}
+
+#[cfg(not(vesper_port))]
+fn charge_resolution_tail_work(
+    budget: &mut TypedBudget,
+    tokens_len: usize,
+    parameters: usize,
+    global_duplicates: usize,
+    local_duplicates: usize,
+) -> Result<(), TypedError> {
+    charge_resolution_tail_work_rust(
+        budget,
+        tokens_len,
+        parameters,
+        global_duplicates,
+        local_duplicates,
+    )
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn charge_resolution_tail_work_rust(
+    budget: &mut TypedBudget,
+    tokens_len: usize,
+    parameters: usize,
+    global_duplicates: usize,
+    local_duplicates: usize,
+) -> Result<(), TypedError> {
+    budget.charge_work_rust(
+        tokens_len
             .checked_mul(parameters)
             .ok_or(TypedError::Budget("work"))?,
     )?;
@@ -1909,8 +2049,7 @@ fn resolution_work(
         usize::from(parameters != 0),
     )?
     .max(1);
-    let cost = tokens
-        .len()
+    let cost = tokens_len
         .checked_mul(candidates)
         .and_then(|n| n.checked_mul(candidates))
         .and_then(|n| {
@@ -1923,5 +2062,220 @@ fn resolution_work(
             )
         })
         .ok_or(TypedError::Budget("work"))?;
-    budget.charge_work(cost)
+    budget.charge_work_rust(cost)
+}
+
+#[cfg(all(test, vesper_port))]
+mod port_tests {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[test]
+    fn typed_limits_and_budget_match_rust() {
+        assert_eq!(
+            TypedLimits::default().validate().is_ok(),
+            TypedLimits::default().validate_rust().is_ok()
+        );
+        assert_eq!(
+            TypedLimits::HARD.validate().is_ok(),
+            TypedLimits::HARD.validate_rust().is_ok()
+        );
+        let bad_zero = TypedLimits {
+            max_slots: 0,
+            ..TypedLimits::default()
+        };
+        assert_eq!(
+            bad_zero.validate().is_err(),
+            bad_zero.validate_rust().is_err()
+        );
+        let bad_over = TypedLimits {
+            max_work: TypedLimits::HARD.max_work + 1,
+            ..TypedLimits::default()
+        };
+        assert_eq!(
+            bad_over.validate().is_err(),
+            bad_over.validate_rust().is_err()
+        );
+
+        let lim = TypedLimits {
+            max_work: 100,
+            max_metadata_bytes: 50,
+            ..TypedLimits::default()
+        };
+        let mut b_port = TypedBudget::new(lim).unwrap();
+        let mut b_rust = TypedBudget::new(lim).unwrap();
+        for charge in [10, 40, 60] {
+            assert_eq!(
+                b_port.charge_work(charge).is_ok(),
+                b_rust.charge_work_rust(charge).is_ok()
+            );
+            assert_eq!(b_port.remaining(), b_rust.remaining());
+        }
+        let mut bm = TypedBudget::new(lim).unwrap();
+        assert!(bm.metadata(50).is_ok());
+        assert!(bm.metadata(1).is_err());
+
+        for n in [0, 1, 5, 9, 10, usize::MAX] {
+            let mut bp = TypedBudget::new(lim).unwrap();
+            let mut br = TypedBudget::new(lim).unwrap();
+            assert_eq!(bp.parse(n).is_ok(), br.parse_rust(n).is_ok());
+            assert_eq!(bp.remaining(), br.remaining());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn typed_budget_parse_speed() {
+        let lim = TypedLimits::default();
+        const ITERS: usize = 50_000;
+        let run_rust = || {
+            let mut ok = 0u64;
+            let mut b = TypedBudget::new(lim).unwrap();
+            for i in 0..ITERS {
+                ok += u64::from(b.parse_rust(i % 10).is_ok());
+            }
+            ok
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            let mut b = TypedBudget::new(lim).unwrap();
+            for i in 0..ITERS {
+                ok += u64::from(b.parse(i % 10).is_ok());
+            }
+            ok
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA typed_budget_parse: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
+
+    #[test]
+    fn resolution_tail_work_and_used_match_rust() {
+        let lim = TypedLimits {
+            max_work: 1000,
+            max_depth: 8,
+            ..TypedLimits::default()
+        };
+        let cases = [
+            (0, 0, 0, 0),
+            (5, 0, 0, 0),
+            (5, 2, 1, 1),
+            (10, 3, 2, 2),
+            (100, 1, 0, 0),
+            (usize::MAX, 2, 0, 0),
+        ];
+        for (toks, params, gdups, ldups) in cases {
+            let mut bp = TypedBudget::new(lim).unwrap();
+            let mut br = TypedBudget::new(lim).unwrap();
+            assert_eq!(
+                charge_resolution_tail_work(&mut bp, toks, params, gdups, ldups).is_ok(),
+                charge_resolution_tail_work_rust(&mut br, toks, params, gdups, ldups).is_ok()
+            );
+            assert_eq!(bp.remaining(), br.remaining());
+            assert_eq!(bp.used(), br.used_rust());
+        }
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn resolution_tail_work_speed() {
+        let lim = TypedLimits::default();
+        const ITERS: usize = 50_000;
+        let run_rust = || {
+            let mut ok = 0u64;
+            let mut b = TypedBudget::new(lim).unwrap();
+            for _ in 0..ITERS {
+                ok += u64::from(charge_resolution_tail_work_rust(&mut b, 4, 1, 0, 0).is_ok());
+            }
+            ok + b.used_rust() as u64
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            let mut b = TypedBudget::new(lim).unwrap();
+            for _ in 0..ITERS {
+                ok += u64::from(charge_resolution_tail_work(&mut b, 4, 1, 0, 0).is_ok());
+            }
+            ok + b.used() as u64
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA resolution_tail_work: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
+
+    #[test]
+    #[ignore = "ABBA speed benchmark"]
+    fn typed_limits_and_budget_speed() {
+        let lim = TypedLimits::default();
+        const ITERS: usize = 50_000;
+        let run_rust = || {
+            let mut ok = 0u64;
+            let mut b = TypedBudget::new(lim).unwrap();
+            for _ in 0..ITERS {
+                ok += u64::from(lim.validate_rust().is_ok());
+                ok += u64::from(b.charge_work_rust(1).is_ok());
+            }
+            ok
+        };
+        let run_vesper = || {
+            let mut ok = 0u64;
+            let mut b = TypedBudget::new(lim).unwrap();
+            for _ in 0..ITERS {
+                ok += u64::from(lim.validate().is_ok());
+                ok += u64::from(b.charge_work(1).is_ok());
+            }
+            ok
+        };
+        assert_eq!(run_rust(), run_vesper());
+        let t0 = Instant::now();
+        black_box(run_rust());
+        let r0 = t0.elapsed();
+        let t1 = Instant::now();
+        black_box(run_vesper());
+        let v0 = t1.elapsed();
+        let t2 = Instant::now();
+        black_box(run_vesper());
+        let v1 = t2.elapsed();
+        let t3 = Instant::now();
+        black_box(run_rust());
+        let r1 = t3.elapsed();
+        let rust_s = (r0 + r1).as_secs_f64();
+        let vesper_s = (v0 + v1).as_secs_f64();
+        println!(
+            "ABBA typed_limits_and_budget: rust={rust_s:.6}s vesper={vesper_s:.6}s ratio={:.3}x",
+            vesper_s / rust_s
+        );
+    }
 }

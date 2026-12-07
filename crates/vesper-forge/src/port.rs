@@ -10,13 +10,15 @@
 
 use std::collections::BTreeSet;
 
-use crate::error::{ForgeError, IdentityKind};
-use crate::host::HygieneHost;
-use crate::identity::{BinderId, ScopeId, ScopeSet, Symbol};
+use crate::authority::{Authority, AuthorityGrant};
+use crate::error::{ForgeError, IdentityKind, SpliceFault};
+use crate::host::{HygieneHost, InvocationSite};
+use crate::identity::{BinderId, ExpansionId, ScopeId, ScopeSet, SessionId, SpliceHandle, Symbol};
 use crate::registry::{DefId, DefKind, PackageId, Visibility};
 use crate::resolve::{BinderInfo, EmittedOperation, OperationKind, Resolution, ResolvedRef};
 use crate::syntax::{Path, Term};
-use crate::token::{Delim, HostToken, Origin, TokenKind};
+use crate::token::{Delim, GeneratedToken, HostToken, Origin, QuoteLimits, TokenKind};
+use crate::typed_quote::TypedLimits;
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
@@ -24,6 +26,10 @@ use crate::token::{Delim, HostToken, Origin, TokenKind};
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod binding;
+
+// The authority closure and the authority gate (src/authority.rs).
+mod authority;
+pub(crate) use authority::{GraphCache, GraphTable, check_authority, graph_requirements};
 
 /// The implementation the crate was built with.
 pub const IMPLEMENTATION: &str = "vesper";
@@ -793,164 +799,518 @@ fn resolve_with(
     })
 }
 
-// `fg_requirements`: the operation kinds it takes and the edge tags of its
-// graph table (`op_kind` and `ek` in authority.ves).
-const AUTH_OP_USE: u64 = 0;
-const AUTH_OP_HANDLER: u64 = 1;
-const EDGE_CALL: u64 = 0;
-const EDGE_HANDLER: u64 = 1;
-const EDGE_UNRESOLVED: u64 = 2;
-// Its result: a code, then on success a count of (authority, path) records
-// from `REQ_RECORDS`, or the faulting definition, the unresolved edge's
-// note and the path to it (an unresolved edge, code 4, takes the last
-// arm). A path is a count of (package, item) steps.
-const REQ_CODE: usize = 0;
-const REQ_OK: u64 = 0;
-const REQ_UNKNOWN_CALLEE: u64 = 1;
-const REQ_MISSING_NODE: u64 = 2;
-const REQ_MISSING_HANDLER_RULE: u64 = 3;
-const REQ_COUNT: usize = 1;
-const REQ_RECORDS: usize = 2;
-const FAULT_PACKAGE: usize = 1;
-const FAULT_ITEM: usize = 2;
-const FAULT_PATH: usize = 3;
-const UNRESOLVED_NOTE: usize = 3;
-const UNRESOLVED_PATH: usize = 4;
-const PATH_STEP_WORDS: usize = 2;
+fn token_kind(code: u64) -> TokenKind {
+    match code {
+        TK_IDENT => TokenKind::Ident,
+        TK_INT => TokenKind::Int,
+        TK_STR => TokenKind::Str,
+        TK_OPEN_PAREN => TokenKind::Open(Delim::Paren),
+        TK_OPEN_BRACKET => TokenKind::Open(Delim::Bracket),
+        TK_OPEN_BRACE => TokenKind::Open(Delim::Brace),
+        c if c == TK_OPEN_PAREN + TK_CLOSE => TokenKind::Close(Delim::Paren),
+        c if c == TK_OPEN_BRACKET + TK_CLOSE => TokenKind::Close(Delim::Bracket),
+        c if c == TK_OPEN_BRACE + TK_CLOSE => TokenKind::Close(Delim::Brace),
+        _ => TokenKind::Punct,
+    }
+}
 
-pub(crate) fn graph_requirements(
-    graph: &crate::authority::AuthorityGraph,
-    op: &OperationKind,
-) -> Result<crate::authority::Requirements, crate::authority::GraphFault> {
-    use crate::authority::{Authority, AuthorityNode, GraphEdge, GraphFault, Requirements};
-    use std::collections::BTreeMap;
+pub(crate) fn lex_ascii(src: &str) -> Vec<GeneratedToken> {
+    const LEX_TRIPLE_WORDS: usize = 3;
+    let raw = binding::fg_lex(src.as_bytes());
+    let mut out = Vec::with_capacity(raw.len() / LEX_TRIPLE_WORDS);
+    for triple in raw.as_chunks::<LEX_TRIPLE_WORDS>().0 {
+        let kind = token_kind(triple[0]);
+        let start = u(triple[1]);
+        let end = u(triple[2]);
+        out.push(GeneratedToken::new(kind, src[start..end].to_owned()));
+    }
+    out
+}
 
-    let (op_kind, op_a, op_b, op_c, op_d) = match *op {
-        OperationKind::Use { def } => (
-            AUTH_OP_USE,
-            u64::from(def.package.0),
-            u64::from(def.item),
+const COUNTER_EXHAUSTED: u64 = u32::MAX as u64 + 1;
+
+pub(crate) fn counter_mint(next: u32, limit: u32) -> Option<u32> {
+    let res = binding::fg_counter_mint(u64::from(next), u64::from(limit));
+    if res >= COUNTER_EXHAUSTED {
+        None
+    } else {
+        Some(res as u32)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn counter_minted(index: u32, next: u32) -> bool {
+    binding::fg_counter_minted(u64::from(index), u64::from(next))
+}
+
+pub(crate) fn registry_visible_from(
+    from: PackageId,
+    def: DefId,
+    def_known: bool,
+    from_known: bool,
+    is_dep: bool,
+    vis: Visibility,
+) -> Result<(), ForgeError> {
+    let vis_code = match vis {
+        Visibility::Public => VIS_PUBLIC,
+        Visibility::Package => VIS_PACKAGE,
+    };
+    let code = binding::fg_registry_visible_from(
+        u64::from(from.0),
+        u64::from(def.package.0),
+        def_known,
+        from_known,
+        is_dep,
+        vis_code,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        CODE_UNKNOWN_DEFINITION => Err(ForgeError::UnknownDefinition(def)),
+        CODE_UNKNOWN_PACKAGE => Err(ForgeError::UnknownPackage(from)),
+        CODE_NOT_A_DEPENDENCY => Err(ForgeError::NotADependency { from, def }),
+        _ => Err(ForgeError::PrivateDefinition { from, def }),
+    }
+}
+
+pub(crate) fn registry_claim_error_code(err: &ForgeError) -> u64 {
+    match err {
+        ForgeError::UnknownDefinition(_) => CODE_UNKNOWN_DEFINITION,
+        ForgeError::UnknownPackage(_) => CODE_UNKNOWN_PACKAGE,
+        ForgeError::NotADependency { .. } => CODE_NOT_A_DEPENDENCY,
+        ForgeError::PrivateDefinition { .. } => CODE_PRIVATE,
+        _ => CODE_PRINTED_MISMATCH,
+    }
+}
+
+pub(crate) fn registry_claim_matches_printed(printed_matches: bool) -> bool {
+    binding::fg_registry_claim_valid(CODE_OK, printed_matches) == CODE_OK
+}
+
+const HOST_FOREIGN_SCOPE: u64 = 1;
+const HOST_FORGED_SCOPE: u64 = 2;
+
+const TOKEN_FORGED_SYMBOL: u64 = 1;
+const TOKEN_UNKNOWN_PACKAGE: u64 = 2;
+const TOKEN_FOREIGN_EXPANSION: u64 = 3;
+const TOKEN_UNKNOWN_EXPANSION: u64 = 4;
+
+pub(crate) const EXP_STATUS_MISSING: u64 = 0;
+pub(crate) const EXP_STATUS_OPEN: u64 = 1;
+pub(crate) const EXP_STATUS_FINISHED: u64 = 2;
+pub(crate) const EXP_STATUS_FAILED: u64 = 3;
+
+const SPLICE_FOREIGN: u64 = 1;
+const SPLICE_STALE: u64 = 2;
+
+pub(crate) fn host_validate_scope(
+    s: ScopeId,
+    host_session: SessionId,
+    minted_next: u32,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_validate_scope(
+        s.session.0,
+        u64::from(s.index),
+        host_session.0,
+        u64::from(minted_next),
+    );
+    match code {
+        CODE_OK => Ok(()),
+        HOST_FOREIGN_SCOPE => Err(ForgeError::ForeignScope(s)),
+        HOST_FORGED_SCOPE => Err(ForgeError::ForgedScope(s)),
+        _ => Err(ForgeError::ForgedScope(s)),
+    }
+}
+
+pub(crate) fn host_validate_token_tail(
+    t: &HostToken,
+    symbols_len: usize,
+    pkg_known: bool,
+    host_session: SessionId,
+    exp_status: u64,
+) -> Result<(), ForgeError> {
+    let (origin_is_exp, exp_id, exp_session, pkg) = match t.origin {
+        Origin::Source { package } => (
+            false,
+            ExpansionId {
+                session: host_session,
+                index: 0,
+            },
             0,
+            package,
+        ),
+        Origin::Expansion(x) => (true, x, x.session.0, PackageId(0)),
+    };
+    let code = binding::fg_host_validate_token_tail(
+        u64::from(t.text.0),
+        symbols_len as u64,
+        origin_is_exp,
+        pkg_known,
+        exp_session,
+        host_session.0,
+        exp_status,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        TOKEN_FORGED_SYMBOL => Err(ForgeError::ForgedSymbol(t.text.0)),
+        TOKEN_UNKNOWN_PACKAGE => Err(ForgeError::UnknownPackage(pkg)),
+        TOKEN_FOREIGN_EXPANSION => Err(ForgeError::ForeignExpansion(exp_id)),
+        TOKEN_UNKNOWN_EXPANSION => Err(ForgeError::UnknownExpansion(exp_id)),
+        _ => Err(ForgeError::ExpansionNotFinished(exp_id)),
+    }
+}
+
+pub(crate) fn host_check_splice(
+    id: ExpansionId,
+    h: SpliceHandle,
+    host_session: SessionId,
+    exp_exists: bool,
+    nonce_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_splice(
+        h.session.0,
+        h.expansion.session.0,
+        u64::from(h.expansion.index),
+        host_session.0,
+        u64::from(id.index),
+        exp_exists,
+        nonce_exists,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        SPLICE_FOREIGN => Err(ForgeError::Splice {
+            fault: SpliceFault::Foreign,
+            handle: h,
+        }),
+        SPLICE_STALE => Err(ForgeError::Splice {
+            fault: SpliceFault::Stale,
+            handle: h,
+        }),
+        _ => Err(ForgeError::Splice {
+            fault: SpliceFault::Forged,
+            handle: h,
+        }),
+    }
+}
+
+const BEGIN_UNKNOWN_DEFINITION: u64 = 1;
+const BEGIN_NOT_A_MACRO: u64 = 2;
+const BEGIN_UNKNOWN_PACKAGE: u64 = 3;
+const BEGIN_FOREIGN_EXPANSION: u64 = 4;
+const BEGIN_UNKNOWN_EXPANSION: u64 = 5;
+
+pub(crate) fn host_check_begin_expansion(
+    macro_def: DefId,
+    def_known: bool,
+    def_is_macro: bool,
+    site: InvocationSite,
+    pkg_known: bool,
+    host_session: SessionId,
+    parent_status: u64,
+) -> Result<(), ForgeError> {
+    let (site_is_exp, pkg, parent_id, parent_session) = match site {
+        InvocationSite::Source(p) => (
+            false,
+            p,
+            ExpansionId {
+                session: host_session,
+                index: 0,
+            },
             0,
         ),
-        OperationKind::Handler { effect, handler } => (
-            AUTH_OP_HANDLER,
-            u64::from(effect.package.0),
-            u64::from(effect.item),
-            u64::from(handler.package.0),
-            u64::from(handler.item),
+        InvocationSite::Expansion(parent) => (true, PackageId(0), parent, parent.session.0),
+    };
+    let code = binding::fg_host_check_begin_expansion(
+        def_known,
+        def_is_macro,
+        site_is_exp,
+        pkg_known,
+        parent_session,
+        host_session.0,
+        parent_status,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        BEGIN_UNKNOWN_DEFINITION => Err(ForgeError::UnknownDefinition(macro_def)),
+        BEGIN_NOT_A_MACRO => Err(ForgeError::NotAMacro(macro_def)),
+        BEGIN_UNKNOWN_PACKAGE => Err(ForgeError::UnknownPackage(pkg)),
+        BEGIN_FOREIGN_EXPANSION => Err(ForgeError::ForeignExpansion(parent_id)),
+        BEGIN_UNKNOWN_EXPANSION => Err(ForgeError::UnknownExpansion(parent_id)),
+        _ => Err(ForgeError::ExpansionNotFinished(parent_id)),
+    }
+}
+
+const QUOTE_BOUND_ITEMS: u64 = 1;
+const QUOTE_BOUND_SPLICES: u64 = 2;
+const QUOTE_BOUND_OUTPUT_TOKENS: u64 = 3;
+
+pub(crate) fn host_check_quote_bounds(
+    items_len: usize,
+    splices: usize,
+    out_len: usize,
+    text_bytes: usize,
+    lim: QuoteLimits,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_quote_bounds(
+        items_len as u64,
+        lim.max_items as u64,
+        splices as u64,
+        lim.max_splices as u64,
+        out_len as u64,
+        lim.max_output_tokens as u64,
+        text_bytes as u64,
+        lim.max_text_bytes as u64,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        QUOTE_BOUND_ITEMS => Err(ForgeError::QuoteLimit {
+            what: "quotation items",
+            limit: lim.max_items,
+        }),
+        QUOTE_BOUND_SPLICES => Err(ForgeError::QuoteLimit {
+            what: "splices",
+            limit: lim.max_splices,
+        }),
+        QUOTE_BOUND_OUTPUT_TOKENS => Err(ForgeError::QuoteLimit {
+            what: "output tokens",
+            limit: lim.max_output_tokens,
+        }),
+        _ => Err(ForgeError::QuoteLimit {
+            what: "text bytes",
+            limit: lim.max_text_bytes,
+        }),
+    }
+}
+
+const EXP_CHECK_FOREIGN: u64 = 1;
+const EXP_CHECK_UNKNOWN: u64 = 2;
+
+pub(crate) fn host_check_expansion_exists(
+    x: ExpansionId,
+    host_session: SessionId,
+    exp_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_expansion_exists(x.session.0, host_session.0, exp_exists);
+    match code {
+        CODE_OK => Ok(()),
+        EXP_CHECK_FOREIGN => Err(ForgeError::ForeignExpansion(x)),
+        _ => Err(ForgeError::UnknownExpansion(x)),
+    }
+}
+
+pub(crate) fn host_check_expansion_open(
+    id: ExpansionId,
+    host_session: SessionId,
+    exp_status: u64,
+    typed_alive: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_expansion_open(
+        id.session.0,
+        host_session.0,
+        exp_status,
+        typed_alive,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        EXP_CHECK_FOREIGN => Err(ForgeError::ForeignExpansion(id)),
+        EXP_CHECK_UNKNOWN => Err(ForgeError::UnknownExpansion(id)),
+        _ => Err(ForgeError::ExpansionClosed(id)),
+    }
+}
+
+const REG_ADD_DUPLICATE: u64 = 1;
+
+pub(crate) fn registry_check_add_package(
+    id: PackageId,
+    pkg_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_registry_check_add_package(pkg_exists);
+    match code {
+        CODE_OK => Ok(()),
+        REG_ADD_DUPLICATE => Err(ForgeError::DuplicateEntry {
+            what: "package",
+            id: id.to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn registry_check_add_definition(
+    id: DefId,
+    pkg_exists: bool,
+    def_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_registry_check_add_definition(pkg_exists, def_exists);
+    match code {
+        CODE_OK => Ok(()),
+        REG_ADD_DUPLICATE => Err(ForgeError::DuplicateEntry {
+            what: "definition",
+            id: id.to_string(),
+        }),
+        _ => Err(ForgeError::UnknownPackage(id.package)),
+    }
+}
+
+pub(crate) fn check_schema(
+    what: &'static str,
+    found: u32,
+    expected: u32,
+) -> Result<(), ForgeError> {
+    if binding::fg_check_schema(u64::from(found), u64::from(expected)) {
+        Ok(())
+    } else {
+        Err(ForgeError::Schema {
+            what,
+            found,
+            expected,
+        })
+    }
+}
+
+pub(crate) fn authority_check_duplicate(
+    what: &'static str,
+    id: impl std::fmt::Display,
+    exists: bool,
+) -> Result<(), ForgeError> {
+    if binding::fg_authority_check_duplicate(exists) {
+        Ok(())
+    } else {
+        Err(ForgeError::DuplicateEntry {
+            what,
+            id: id.to_string(),
+        })
+    }
+}
+
+pub(crate) fn host_check_package_known(
+    package: PackageId,
+    pkg_known: bool,
+) -> Result<(), ForgeError> {
+    if binding::fg_host_check_package_known(pkg_known) {
+        Ok(())
+    } else {
+        Err(ForgeError::UnknownPackage(package))
+    }
+}
+
+pub(crate) fn authority_grant_permits(grant: &AuthorityGrant, a: &Authority) -> bool {
+    match grant {
+        AuthorityGrant::Exact(g) => binding::fg_authority_grant_permits(
+            false,
+            u64::from(g.effect.package.0),
+            u64::from(a.effect.package.0),
+            g.effect.name == a.effect.name,
+            g.args == a.args,
         ),
-        OperationKind::IndirectCall => return Err(GraphFault::UnknownCallee),
-    };
-
-    let (nodes, handler_rules) = graph.raw_tables();
-    let mut auth_list: Vec<Authority> = Vec::new();
-    let mut auth_ids: BTreeMap<Authority, u64> = BTreeMap::new();
-    let mut intern_auth = |a: &Authority| -> u64 {
-        if let Some(&id) = auth_ids.get(a) {
-            return id;
-        }
-        let id = auth_list.len() as u64;
-        auth_list.push(a.clone());
-        auth_ids.insert(a.clone(), id);
-        id
-    };
-    let mut notes: Vec<String> = Vec::new();
-
-    let mut words = Vec::new();
-    words.push(nodes.len() as u64);
-    words.push(handler_rules.len() as u64);
-    for (&def_id, node) in nodes {
-        let node: &AuthorityNode = node;
-        words.push(u64::from(def_id.package.0));
-        words.push(u64::from(def_id.item));
-        words.push(node.direct.len() as u64);
-        for a in &node.direct {
-            words.push(intern_auth(a));
-        }
-        words.push(node.edges.len() as u64);
-        for e in &node.edges {
-            match e {
-                GraphEdge::Call(c) => {
-                    words.push(EDGE_CALL);
-                    words.push(u64::from(c.package.0));
-                    words.push(u64::from(c.item));
-                }
-                GraphEdge::Handler { effect, handler } => {
-                    words.push(EDGE_HANDLER);
-                    words.push(u64::from(effect.package.0));
-                    words.push(u64::from(effect.item));
-                    words.push(u64::from(handler.package.0));
-                    words.push(u64::from(handler.item));
-                }
-                GraphEdge::Unresolved { note } => {
-                    let nid = notes.len() as u64;
-                    notes.push(note.clone());
-                    words.push(EDGE_UNRESOLVED);
-                    words.push(nid);
-                }
-            }
-        }
+        AuthorityGrant::AnyArguments(e) => binding::fg_authority_grant_permits(
+            true,
+            u64::from(e.package.0),
+            u64::from(a.effect.package.0),
+            e.name == a.effect.name,
+            false,
+        ),
     }
-    for (&eff_id, auths) in handler_rules {
-        words.push(u64::from(eff_id.package.0));
-        words.push(u64::from(eff_id.item));
-        words.push(auths.len() as u64);
-        for a in auths {
-            words.push(intern_auth(a));
-        }
-    }
+}
 
-    let out = binding::fg_requirements(&words, op_kind, op_a, op_b, op_c, op_d);
-    let read_path = |at: &mut usize| -> Vec<DefId> {
-        let len = u(out[*at]);
-        *at += 1;
-        let mut p = Vec::with_capacity(len);
-        for _ in 0..len {
-            p.push(def(out[*at], out[*at + 1]));
-            *at += PATH_STEP_WORDS;
-        }
-        p
-    };
-    match out[REQ_CODE] {
-        REQ_OK => {
-            let n = u(out[REQ_COUNT]);
-            let mut at = REQ_RECORDS;
-            let mut reqs = Requirements::new();
-            for _ in 0..n {
-                let aid = u(out[at]);
-                at += 1;
-                let path = read_path(&mut at);
-                reqs.insert(auth_list[aid].clone(), path);
-            }
-            Ok(reqs)
-        }
-        REQ_UNKNOWN_CALLEE => Err(GraphFault::UnknownCallee),
-        REQ_MISSING_NODE => {
-            let d = def(out[FAULT_PACKAGE], out[FAULT_ITEM]);
-            let mut at = FAULT_PATH;
-            Err(GraphFault::MissingNode {
-                def: d,
-                path: read_path(&mut at),
-            })
-        }
-        REQ_MISSING_HANDLER_RULE => {
-            let eff = def(out[FAULT_PACKAGE], out[FAULT_ITEM]);
-            let mut at = FAULT_PATH;
-            Err(GraphFault::MissingHandlerRule {
-                effect: eff,
-                path: read_path(&mut at),
-            })
-        }
-        _ => {
-            let d = def(out[FAULT_PACKAGE], out[FAULT_ITEM]);
-            let nid = u(out[UNRESOLVED_NOTE]);
-            let mut at = UNRESOLVED_PATH;
-            Err(GraphFault::Unresolved {
-                at: d,
-                note: notes[nid].clone(),
-                path: read_path(&mut at),
-            })
-        }
+pub(crate) fn quote_bound(n: usize, max: usize) -> bool {
+    binding::fg_quote_bound(n as u64, max as u64)
+}
+
+pub(crate) fn quote_checked_add(a: usize, b: usize) -> Option<usize> {
+    if binding::fg_quote_checked_add_ok(a as u64, b as u64, usize::MAX as u64) {
+        Some(a + b)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn typed_limits_valid(lim: TypedLimits) -> bool {
+    binding::fg_typed_limits_valid(
+        lim.max_slots as u64,
+        lim.max_input_tokens as u64,
+        lim.max_input_bytes as u64,
+        lim.max_output_tokens as u64,
+        lim.max_output_bytes as u64,
+        lim.max_scope_entries as u64,
+        lim.max_slot_occurrences as u64,
+        lim.max_depth as u64,
+        lim.max_metadata_bytes as u64,
+        lim.max_work as u64,
+    )
+}
+
+const TYPED_BUDGET_EXHAUSTED: u64 = 0;
+
+pub(crate) fn typed_budget_charge_work(remaining: usize, n: usize) -> Option<usize> {
+    let res = binding::fg_typed_budget_charge_work(remaining as u64, n as u64);
+    if res == TYPED_BUDGET_EXHAUSTED {
+        None
+    } else {
+        Some((res - 1) as usize)
+    }
+}
+
+pub(crate) fn typed_budget_metadata_ok(used: usize, n: usize, max_metadata_bytes: usize) -> bool {
+    binding::fg_typed_budget_metadata_ok(used as u64, n as u64, max_metadata_bytes as u64)
+}
+
+const TYPED_PARSE_EXHAUSTED: u64 = 0;
+const TYPED_PARSE_OVERFLOW: u64 = 1;
+const TYPED_PARSE_OK_BASE: u64 = 2;
+
+pub(crate) fn typed_budget_parse(remaining: usize, n: usize) -> Result<usize, bool> {
+    let res = binding::fg_typed_budget_parse(remaining as u64, n as u64, usize::MAX as u64);
+    match res {
+        TYPED_PARSE_EXHAUSTED => Err(true),
+        TYPED_PARSE_OVERFLOW => Err(false),
+        _ => Ok((res - TYPED_PARSE_OK_BASE) as usize),
+    }
+}
+
+#[cfg(feature = "sandbox-transport")]
+const TK_CLOSE_PAREN: u64 = 8;
+#[cfg(feature = "sandbox-transport")]
+const TK_CLOSE_BRACKET: u64 = 9;
+
+#[cfg(feature = "sandbox-transport")]
+pub(crate) fn transport_kind_from_code(k: u64) -> TokenKind {
+    match binding::fg_transport_kind_normalize(k) {
+        TK_IDENT => TokenKind::Ident,
+        TK_PUNCT => TokenKind::Punct,
+        TK_INT => TokenKind::Int,
+        TK_STR => TokenKind::Str,
+        TK_OPEN_PAREN => TokenKind::Open(Delim::Paren),
+        TK_OPEN_BRACKET => TokenKind::Open(Delim::Bracket),
+        TK_OPEN_BRACE => TokenKind::Open(Delim::Brace),
+        TK_CLOSE_PAREN => TokenKind::Close(Delim::Paren),
+        TK_CLOSE_BRACKET => TokenKind::Close(Delim::Bracket),
+        _ => TokenKind::Close(Delim::Brace),
+    }
+}
+
+pub(crate) fn typed_budget_used(max_work: usize, remaining: usize) -> usize {
+    binding::fg_typed_budget_used(max_work as u64, remaining as u64) as usize
+}
+
+pub(crate) fn typed_resolution_tail_work(
+    remaining: usize,
+    tokens_len: usize,
+    parameters: usize,
+    global_dups: usize,
+    local_dups: usize,
+    max_depth: usize,
+) -> Result<usize, bool> {
+    let res = binding::fg_typed_resolution_tail_work(
+        remaining as u64,
+        tokens_len as u64,
+        parameters as u64,
+        global_dups as u64,
+        local_dups as u64,
+        max_depth as u64,
+        usize::MAX as u64,
+    );
+    match res {
+        TYPED_PARSE_EXHAUSTED => Err(true),
+        TYPED_PARSE_OVERFLOW => Err(false),
+        _ => Ok((res - TYPED_PARSE_OK_BASE) as usize),
     }
 }

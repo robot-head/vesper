@@ -9,10 +9,8 @@
 //! objects).
 //!
 //! `VESPER_DRIVER_PACKAGES_STRIDE=n` checks every nth package (Bazel);
-//! Cargo checks them all. `DRIVER_PACKAGES_SPEED=1` runs the ignored ABBA
-//! timing of the load against the Rust assembler. Both print the lines
-//! `aspect ci flip-gate -- driver-load` reads (`flip-gate differential ...`,
-//! `flip-gate pairs package-load ...`).
+//! Cargo checks them all. The differential prints the line
+//! `aspect ci flip-gate -- driver-load` reads (`flip-gate differential ...`).
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -203,16 +201,6 @@ fn differ(report: &str) -> Option<u64> {
     before.rsplit(' ').next()?.parse().ok()
 }
 
-/// `assemble: package load <ms> ms`.
-fn load_ms(report: &str) -> f64 {
-    report
-        .lines()
-        .find_map(|l| l.strip_prefix("vesper-hybrid: assemble: package load "))
-        .and_then(|t| t.split(' ').next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0.0)
-}
-
 #[test]
 fn package_load_matches_the_default_compiler() {
     let root = repository();
@@ -327,112 +315,6 @@ fn package_load_matches_the_default_compiler() {
         mismatches.join("\n")
     );
 }
-
-/// ABBA timing of the driver's package load (the hybrid's
-/// `assemble: package load` stats line: the Vesper read, assembly and
-/// read-back, or the whole Rust load) with the Vesper load on and off
-/// (`VESPER_HYBRID_ASSEMBLE=0`), over every package the Vesper driver
-/// reads and assembles (or every nth), through `vesper check`: rounds of
-/// on/off/off/on, the ratio's mean and 95% confidence interval.
-/// `DRIVER_PACKAGES_SPEED_OFF=VESPER_HYBRID_LOAD` times the read alone
-/// (off: the Rust read with the Vesper assembly).
-#[test]
-#[ignore = "timing; DRIVER_PACKAGES_SPEED=1"]
-fn package_load_speed() {
-    if std::env::var_os("DRIVER_PACKAGES_SPEED").is_none() {
-        return;
-    }
-    let root = repository();
-    let hybrid = hybrid();
-    let rounds: usize = std::env::var("DRIVER_PACKAGES_ROUNDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(10)
-        .max(2);
-    // `vesper check` checks each package too, so a full pass takes minutes:
-    // `DRIVER_PACKAGES_SPEED_STRIDE=n` times every nth package.
-    let stride: usize = std::env::var("DRIVER_PACKAGES_SPEED_STRIDE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1)
-        .max(1);
-    let packages: Vec<String> = corpus_packages(&root)
-        .iter()
-        .step_by(stride)
-        .map(|p| {
-            p.strip_prefix(&root)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .replace('\\', "/")
-        })
-        .filter(|p| {
-            let h = run(&hybrid, &root, &["check", p], Some("1"));
-            let report = split_report(&h.stderr).0;
-            answered(&report).0 == 1 && read(&report).0 == 1
-        })
-        .collect();
-    let off_var = std::env::var("DRIVER_PACKAGES_SPEED_OFF")
-        .unwrap_or_else(|_| "VESPER_HYBRID_ASSEMBLE".into());
-    let time = |on: bool| -> f64 {
-        let mut ms = 0.0;
-        for p in &packages {
-            let mut c = Command::new(&hybrid);
-            c.current_dir(&root)
-                .args(["check", p])
-                .env("VESPER_HYBRID_STATS", "1");
-            if !on {
-                c.env(&off_var, "0");
-            }
-            let h = c.output().expect("run the hybrid");
-            ms += load_ms(&split_report(&h.stderr).0);
-        }
-        ms
-    };
-    let _ = (time(true), time(false));
-    let (mut ratios, mut on_ms, mut off_ms) = (vec![], 0.0, 0.0);
-    // The round's Rust and Vesper load times in nanoseconds, for the flip gate.
-    let mut pairs = vec![];
-    for _ in 0..rounds {
-        let a1 = time(true);
-        let b1 = time(false);
-        let b2 = time(false);
-        let a2 = time(true);
-        on_ms += a1 + a2;
-        off_ms += b1 + b2;
-        ratios.push((a1 + a2) / (b1 + b2));
-        pairs.push(format!(
-            "{}:{}",
-            ((b1 + b2) * NANOS_PER_MILLI) as u64,
-            ((a1 + a2) * NANOS_PER_MILLI) as u64
-        ));
-    }
-    println!("flip-gate pairs package-load {}", pairs.join(" "));
-    let n = ratios.len() as f64;
-    let mean = ratios.iter().sum::<f64>() / n;
-    let var = ratios.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
-    // Student's t at 97.5% for n - 1 degrees of freedom (normal past 30).
-    let t = [
-        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
-        2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
-        2.052, 2.048, 2.045,
-    ]
-    .get(ratios.len() - 2)
-    .copied()
-    .unwrap_or(1.96);
-    let half = t * (var / n).sqrt();
-    eprintln!(
-        "driver package load speed: {} packages, {rounds} ABBA rounds: load on {:.1} ms, off \
-         {:.1} ms per pass; Vesper/Rust {mean:.3}x (95% CI {:.3}..{:.3})",
-        packages.len(),
-        on_ms / (2.0 * rounds as f64),
-        off_ms / (2.0 * rounds as f64),
-        mean - half,
-        mean + half
-    );
-}
-
-/// The load times are read in milliseconds; the flip gate takes nanoseconds.
-const NANOS_PER_MILLI: f64 = 1_000_000.0;
 
 /// A package source with one function, so a dependency has a root module.
 const LIB_SOURCE: &str = "pub fn one() -> i32 {\n    1\n}\n";

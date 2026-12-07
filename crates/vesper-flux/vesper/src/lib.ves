@@ -55,6 +55,18 @@ use self::log::{frame_bytes, frame_decode, frame_ok, header_bytes};
 use self::image::{identity, image_bytes, image_check, image_head, image_sets};
 use self::spine::{batch_bytes, batch_read, manifest_bytes, manifest_nodes};
 use self::wide::{Acc, acc_add, acc_fits, acc_is_zero, acc_value, acc_zero, mul_fits};
+use self::quarry_sink::{
+    sink_check_commit, sink_decode_epoch, sink_decode_output, sink_decode_record, sink_encode_epoch,
+    sink_encode_output, sink_encode_record
+};
+use self::validate::{validate_cdc_policy, validate_count_rows, validate_source_offsets};
+use self::cdc_codec::{
+    cluster_bin_of_key, cluster_decode_set, cluster_encode_set, cluster_layout_uniform_bins,
+    cluster_schedule_push_steps, decode_cdc_header, decode_group_record, encode_cdc_header,
+    encode_cdc_value, format_input_metadata, format_progress_metadata, hex_encode,
+    parse_input_metadata_bytes, parse_progress_metadata, splitmix64_hash
+};
+use self::cluster_global::{decode_global_manifest, encode_global_manifest};
 
 pub copy enum ZErr {
     Work,
@@ -724,7 +736,14 @@ pub copy enum CdcErr {
     Flags,
     Weight,
     Offset,
-    TruncatedRow
+    TruncatedRow,
+    PolicyLimit,
+    PolicySchema,
+    PartitionOrder,
+    HeaderLength,
+    GroupOffsetMeta,
+    RecordLength,
+    OutputProgress
 }
 
 // Decodes a batch into the accumulator (see cdc.ves for the arguments).
@@ -823,7 +842,10 @@ pub copy enum CpErr {
     SpineRanges,
     BatchRows,
     NamedTwice,
-    ParentTag
+    ParentTag,
+    OffsetCount,
+    OffsetRegression,
+    OffsetTickCount
 }
 
 // The execution identity digest of a circuit's flattened words.
@@ -1471,4 +1493,273 @@ pub fn ci_plan(
     max_depth: u64
 ) -> ChunkSeq[u64] eff [Fail[CircErr]] {
     circuit_plan(in nodes, n, in inputs, in cols, output, max_nodes, max_depth)
+}
+
+// ---------------------------------------------------------------------
+// QuarrySink validation and codecs (sink.rs)
+
+pub copy enum SinkErr {
+    AnotherCircuit,
+    OffsetRegression,
+    OutputEpoch,
+    Record,
+    Epoch,
+    Output,
+    RowBytes,
+    Overflow
+}
+
+pub fn sk_check_commit(
+    has_prev: bool,
+    in prev_fp: Slice[u8],
+    prev_after: u64,
+    in rec_fp: Slice[u8],
+    rec_after: u64,
+    in epochs: Slice[u64]
+) eff [Fail[SinkErr]] {
+    sink_check_commit(has_prev, in prev_fp, prev_after, in rec_fp, rec_after, in epochs)
+}
+
+pub fn sk_encode_record(
+    in fingerprint: Slice[u8],
+    after_epoch: u64,
+    workers: u64,
+    in global: Slice[u8]
+) -> ChunkSeq[u8] {
+    sink_encode_record(in fingerprint, after_epoch, workers, in global)
+}
+
+pub fn sk_decode_record(in b: Slice[u8]) -> (u64, u64) eff [Fail[SinkErr]] {
+    sink_decode_record(in b)
+}
+
+pub fn sk_encode_output(
+    epoch: u64,
+    in row: Slice[i64],
+    weight: i64,
+    max_value: u64
+) -> ChunkSeq[u8] eff [Fail[SinkErr]] {
+    sink_encode_output(epoch, in row, weight, max_value)
+}
+
+pub fn sk_encode_epoch(epoch: u64, width: u64) -> ChunkSeq[u8] eff [Fail[SinkErr]] {
+    sink_encode_epoch(epoch, width)
+}
+
+pub fn sk_decode_epoch(in b: Slice[u8], max_columns: u64) -> (u64, u64) eff [Fail[SinkErr]] {
+    sink_decode_epoch(in b, max_columns)
+}
+
+pub fn sk_decode_output(in b: Slice[u8], max_columns: u64) -> ChunkSeq[i64] eff [Fail[SinkErr]] {
+    sink_decode_output(in b, max_columns)
+}
+
+// ---------------------------------------------------------------------
+// Checkpoint row/offset validation and CDC policy validation
+
+pub fn cp_count_rows(
+    in set_dims: Slice[u64],
+    max_total_rows: u64,
+    max_total_cells: u64
+) eff [Fail[CpErr]] {
+    validate_count_rows(in set_dims, max_total_rows, max_total_cells)
+}
+
+pub fn cp_validate_offsets(
+    in first_lsns: Slice[u64],
+    in nexts: Slice[u64],
+    ticks: u64,
+    max_records: u64
+) eff [Fail[CpErr]] {
+    validate_source_offsets(in first_lsns, in nexts, ticks, max_records)
+}
+
+pub fn cdc_validate_policy(
+    max_records: u64,
+    max_batch_bytes: u64,
+    max_input_entries: u64,
+    circuit_inputs: u64,
+    in binding_inputs: Slice[u64],
+    in binding_partitions: Slice[u64],
+    max_bindings: u64,
+    max_batch_records: u64,
+    max_batch_bytes_limit: u64
+) eff [Fail[CdcErr]] {
+    validate_cdc_policy(
+        max_records,
+        max_batch_bytes,
+        max_input_entries,
+        circuit_inputs,
+        in binding_inputs,
+        in binding_partitions,
+        max_bindings,
+        max_batch_records,
+        max_batch_bytes_limit
+    )
+}
+
+// ---------------------------------------------------------------------
+// CdcHeader and KafkaGroupSource codecs (cdc.rs, kafka_group.rs)
+
+pub fn cdc_encode_header(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u64,
+    schema_id: u64,
+    flags: u64
+) -> ChunkSeq[u8] {
+    encode_cdc_header(source_lsn, event_ts_ms, z_weight, partition_id, schema_id, flags)
+}
+
+pub fn cdc_decode_header(in bytes: Slice[u8]) -> ChunkSeq[i64] eff [Fail[CdcErr]] {
+    decode_cdc_header(in bytes)
+}
+
+pub fn kg_input_metadata(lsn: u64) -> ChunkSeq[u8] {
+    format_input_metadata(lsn)
+}
+
+pub fn kg_parse_input_metadata(in m: Slice[u8]) -> u64 eff [Fail[CdcErr]] {
+    parse_input_metadata_bytes(in m)
+}
+
+pub fn kg_decode_record(in bytes: Slice[u8], width: u64) -> ChunkSeq[i64] eff [Fail[CdcErr]] {
+    decode_group_record(in bytes, width)
+}
+
+pub fn kf_cdc_value(
+    source_lsn: u64,
+    event_ts_ms: i64,
+    z_weight: i64,
+    partition_id: u64,
+    schema_id: u64,
+    flags: u64,
+    in row: Slice[i64]
+) -> ChunkSeq[u8] {
+    encode_cdc_value(source_lsn, event_ts_ms, z_weight, partition_id, schema_id, flags, in row)
+}
+
+pub fn kf_splitmix64(key: i64) -> u64 {
+    splitmix64_hash(key)
+}
+
+pub fn kf_hex(in b: Slice[u8]) -> ChunkSeq[u8] {
+    hex_encode(in b)
+}
+
+pub fn kf_progress_metadata(epoch: u64, in tag: Slice[u8]) -> ChunkSeq[u8] {
+    format_progress_metadata(epoch, in tag)
+}
+
+pub fn kf_parse_progress(
+    in meta: Slice[u8],
+    expected_tag_hex_len: u64
+) -> (u64, u64, u64) eff [Fail[CdcErr]] {
+    parse_progress_metadata(in meta, expected_tag_hex_len)
+}
+
+pub fn cl_bin_of(key: i64) -> u64 {
+    cluster_bin_of_key(key)
+}
+
+pub fn cl_layout_uniform(workers: u64) -> ChunkSeq[u8] {
+    cluster_layout_uniform_bins(workers)
+}
+
+pub copy enum ClErr {
+    Workers,
+    RescaleSchedule,
+    Overflow,
+    Truncated,
+    ChannelSchema,
+    StateLimit,
+    Noncanonical,
+    GlobalVersion,
+    GlobalIdentity,
+    GlobalWorkers,
+    GlobalColumns,
+    GlobalChannelTag,
+    GlobalBinOwner,
+    GlobalDecisions,
+    TrailingBytes
+}
+
+pub fn cl_schedule_push(
+    from_workers: u64,
+    in from_owner: Slice[u8],
+    has_last: bool,
+    last_barrier: u64,
+    after: u64,
+    m: u64,
+    per_step: u64,
+    interval: u64,
+    max_workers: u64
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    cluster_schedule_push_steps(
+        from_workers,
+        in from_owner,
+        has_last,
+        last_barrier,
+        after,
+        m,
+        per_step,
+        interval,
+        max_workers
+    )
+}
+
+pub fn cl_encode_set(
+    width: u64,
+    in cells: Slice[i64],
+    count: u64
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    cluster_encode_set(width, in cells, count)
+}
+
+pub fn cl_decode_set(
+    in b: Slice[u8],
+    at: u64,
+    width: u64,
+    rows_left: u64
+) -> ChunkSeq[i64] eff [Fail[ClErr]] {
+    cluster_decode_set(in b, at, width, rows_left)
+}
+
+pub fn cl_encode_global(
+    in base_fp: Slice[u8],
+    in plan_fp: Slice[u8],
+    workers: u64,
+    in columns: Slice[u64],
+    after_epoch: u64,
+    in entry_m: Slice[u8],
+    in entry_has_ch: Slice[u8],
+    in entry_ch: Slice[u8],
+    in owner: Slice[u8],
+    channel_workers: u64,
+    in decisions: Slice[u64]
+) -> ChunkSeq[u8] eff [Fail[ClErr]] {
+    encode_global_manifest(
+        in base_fp,
+        in plan_fp,
+        workers,
+        in columns,
+        after_epoch,
+        in entry_m,
+        in entry_has_ch,
+        in entry_ch,
+        in owner,
+        channel_workers,
+        in decisions
+    )
+}
+
+pub fn cl_decode_global(
+    in bytes: Slice[u8],
+    in expected_base_fp: Slice[u8],
+    expected_cols: u64,
+    max_workers: u64,
+    max_decisions: u64
+) -> ChunkSeq[u64] eff [Fail[ClErr]] {
+    decode_global_manifest(in bytes, in expected_base_fp, expected_cols, max_workers, max_decisions)
 }

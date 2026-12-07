@@ -72,6 +72,10 @@ LOOM_CRATES = {
     ],
     "crates/vesper-bench-pmu": [
         struct(
+            name = "events_port_package",
+            directory = "port/events_port",
+        ),
+        struct(
             name = "port_package",
             directory = "vesper",
             vsys = [
@@ -138,6 +142,12 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
+    "crates/vesper-ffi": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
     "crates/vesper-flux": [
         struct(
             name = "port_package",
@@ -191,6 +201,12 @@ LOOM_CRATES = {
                 "//packages/vesper-std/hash/sys:package",
                 "//packages/vesper-std/hash:package",
             ],
+        ),
+    ],
+    "crates/vesper-forge-runner": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
         ),
     ],
     "crates/vesper-forge": [
@@ -428,6 +444,7 @@ LOOM_CRATES = {
             directory = "modules/pact",
             deps = [
                 "//packages/vesper-check-data:package",
+                "//packages/vesper-check-layout:package",
                 "//packages/vesper-check-pact:package",
             ],
         ),
@@ -587,6 +604,12 @@ LOOM_CRATES = {
             ],
         ),
     ],
+    "crates/vesper-loom-sandbox": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
     "crates/vesper-loom-solver": [
         struct(
             name = "port_package",
@@ -612,6 +635,12 @@ LOOM_CRATES = {
         ),
     ],
     "crates/vesper-migrate": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+    ],
+    "crates/vesper-nexus": [
         struct(
             name = "port_package",
             directory = "vesper",

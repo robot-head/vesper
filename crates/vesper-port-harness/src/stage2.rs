@@ -32,13 +32,27 @@ const DEFAULT_OBJECTS_OPEN: &str = "STAGE2_OBJECTS = [";
 /// The line that closes it.
 const DEFAULT_OBJECTS_CLOSE: &str = "]";
 
+/// The line that opens the scheduled list in [`DEFAULT_OBJECTS_FILE`].
+const SCHEDULED_OBJECTS_OPEN: &str = "STAGE2_SCHEDULED_OBJECTS = [";
+
 /// The libraries tools/bazel/vesper_port.bzl builds with the Stage 2 port
 /// builder by default (`STAGE2_OBJECTS`), in file order. Panics if the
 /// file is not one quoted name per line.
 pub fn default_objects() -> Vec<&'static str> {
+    objects_listed_under(DEFAULT_OBJECTS_OPEN)
+}
+
+/// The libraries whose Stage 2 object is identical but is only checked on a
+/// schedule (`STAGE2_SCHEDULED_OBJECTS`): Bazel keeps building them with the
+/// Rust compiler.
+pub fn scheduled_objects() -> Vec<&'static str> {
+    objects_listed_under(SCHEDULED_OBJECTS_OPEN)
+}
+
+fn objects_listed_under(open: &str) -> Vec<&'static str> {
     let mut lines = DEFAULT_OBJECTS_FILE
         .lines()
-        .skip_while(|l| l.trim() != DEFAULT_OBJECTS_OPEN)
+        .skip_while(|l| l.trim() != open)
         .skip(1);
     let mut names = Vec::new();
     for line in lines.by_ref() {
@@ -55,7 +69,7 @@ pub fn default_objects() -> Vec<&'static str> {
             });
         names.push(name);
     }
-    panic!("stage2_objects.bzl: no `{DEFAULT_OBJECTS_OPEN}` ... `{DEFAULT_OBJECTS_CLOSE}` list")
+    panic!("stage2_objects.bzl: no `{open}` ... `{DEFAULT_OBJECTS_CLOSE}` list")
 }
 
 /// The guest directory the builder sees the shared ancestor of its inputs
@@ -67,6 +81,13 @@ const TAG_OBJECT: &str = "object";
 /// The object reason of a run that trapped in native-lib
 /// (`OBJECT_TRAPPED` of @vesper/port-builder).
 pub const OBJECT_TRAPPED: u64 = 4;
+/// The object reason of a run that stopped before the object's phase
+/// (`OBJECT_PHASES_PENDING` of @vesper/port-builder): the second process
+/// builds the object.
+const OBJECT_PHASES_PENDING: u64 = 5;
+/// The builder's flags that split the object step across two processes.
+const FLAG_STOP_BEFORE_OBJECT: &str = "--stop-before-object";
+const FLAG_OBJECT_ONLY: &str = "--object-only";
 /// A decline reason of 0: the files were written.
 const BUILT: u64 = 0;
 
@@ -175,27 +196,53 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
     );
     let base = crate::common_ancestor(&dirs);
     let guest = |p: &Path| guest_path(&base, p);
-    let mut command = Command::new(r.wasmtime);
-    command.arg("run");
-    if precompiled {
-        command.args(["-C", "cache=n", "--allow-precompiled"]);
+    let command_with = |flag: &str| -> Result<Command, String> {
+        let mut command = Command::new(r.wasmtime);
+        command.arg("run");
+        if precompiled {
+            command.args(["-C", "cache=n", "--allow-precompiled"]);
+        }
+        command
+            .arg("--dir")
+            .arg(format!("{}::{GUEST_ROOT}", base.display()))
+            .args(["--argv0", "port-builder"])
+            .arg(r.builder)
+            .arg(guest(package)?)
+            .arg(r.library)
+            .arg(r.target);
+        for out in &outputs {
+            command.arg(guest(out)?);
+        }
+        if let Some(types) = r.rust_types {
+            command.args(["--rust-types", types]);
+        }
+        command.arg(flag);
+        Ok(command)
+    };
+    // A request big enough to run as phases builds its object in a second
+    // process: the first one's memory (the front ends' heap) is gone
+    // before the object phase's Cranelift component grows.
+    let first = run_builder(
+        command_with(FLAG_STOP_BEFORE_OBJECT)?,
+        r.wasmtime,
+        &status,
+        &trap,
+    )?;
+    if first.object != OBJECT_PHASES_PENDING {
+        return Ok(first);
     }
-    command
-        .arg("--dir")
-        .arg(format!("{}::{GUEST_ROOT}", base.display()))
-        .args(["--argv0", "port-builder"])
-        .arg(r.builder)
-        .arg(guest(package)?)
-        .arg(r.library)
-        .arg(r.target);
-    for out in &outputs {
-        command.arg(guest(out)?);
-    }
-    if let Some(types) = r.rust_types {
-        command.args(["--rust-types", types]);
-    }
-    let ran = crate::run(&mut command, r.wasmtime);
-    let text = std::fs::read_to_string(&status);
+    run_builder(command_with(FLAG_OBJECT_ONLY)?, r.wasmtime, &status, &trap)
+}
+
+/// Runs one builder process and reads the status it left.
+fn run_builder(
+    mut command: Command,
+    wasmtime: &Path,
+    status: &Path,
+    trap: &Path,
+) -> Result<Outcome, String> {
+    let ran = crate::run(&mut command, wasmtime);
+    let text = std::fs::read_to_string(status);
     match (ran, text) {
         (Ok(()), Ok(text)) => parse_status(&text)
             .ok_or_else(|| format!("{}: malformed status {text:?}", status.display())),
@@ -208,7 +255,7 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
             .inspect(|_| {
                 // Keep why it trapped: a panic in native-lib's Cranelift
                 // component is not Stage 2 running out of memory.
-                let _ = std::fs::write(&trap, trap_reason(&e));
+                let _ = std::fs::write(trap, trap_reason(&e));
             }),
         (Err(e), Err(_)) => Err(e),
     }
@@ -381,6 +428,12 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len(), "a library is listed twice");
+        for scheduled in scheduled_objects() {
+            assert!(
+                !names.contains(&scheduled),
+                "{scheduled} is in both lists of stage2_objects.bzl"
+            );
+        }
     }
 
     #[test]

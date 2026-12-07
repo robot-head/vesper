@@ -12,6 +12,10 @@ use self::ipc_read::{
     check_buffer_desc, check_buffer_width, check_field_node, compressed_buf_len,
     parse_ipc_message_prefix
 };
+use self::proto::{
+    batch_headers_into, batch_headers_len, batch_id_into, batch_id_len, payload_entry_into,
+    payload_entry_len, scan_batch, scan_payload, scan_status, status_into, status_len
+};
 use self::scalars::{
     be_u128, charge_budget, check_nonneg_time, check_signed_i64, checked_end_time_ns, payload_signal
 };
@@ -221,4 +225,171 @@ pub fn otap_row_delta_encode(in values: Slice[u8], inout r#out: Slice[u8]) -> u6
 // Computes `start_ns + duration_ns` into `end_ns` (`0` = ok, `1` = overflow).
 pub fn otap_checked_end_time_ns(start_ns: u64, duration_ns: u64, inout end_ns: u64) -> u64 {
     checked_end_time_ns(start_ns, duration_ns, inout end_ns)
+}
+
+// The bytes one `ArrowPayload` entry takes inside `BatchArrowRecords`.
+pub fn otap_pb_payload_entry_len(schema_id_len: u64, payload_type: i64, record_len: u64) -> u64 {
+    payload_entry_len(schema_id_len, payload_type, record_len)
+}
+
+// Writes one `ArrowPayload` entry of `BatchArrowRecords` into `out`.
+pub fn otap_pb_payload_entry_into(
+    in schema_id: Slice[u8],
+    payload_type: i64,
+    in record: Slice[u8],
+    inout r#out: Slice[u8]
+) -> u64 {
+    payload_entry_into(in schema_id, payload_type, in record, inout r#out)
+}
+
+// The bytes the `batch_id` field of `BatchArrowRecords` takes.
+pub fn otap_pb_batch_id_len(batch_id: i64) -> u64 {
+    batch_id_len(batch_id)
+}
+
+// Writes the `batch_id` field of `BatchArrowRecords` into `out`.
+pub fn otap_pb_batch_id_into(batch_id: i64, inout r#out: Slice[u8]) -> u64 {
+    batch_id_into(batch_id, inout r#out)
+}
+
+// The bytes the `headers` field of `BatchArrowRecords` takes.
+pub fn otap_pb_batch_headers_len(headers_len: u64) -> u64 {
+    batch_headers_len(headers_len)
+}
+
+// Writes the `headers` field of `BatchArrowRecords` into `out`.
+pub fn otap_pb_batch_headers_into(in headers: Slice[u8], inout r#out: Slice[u8]) -> u64 {
+    batch_headers_into(in headers, inout r#out)
+}
+
+// The encoded length of a `BatchStatus`.
+pub fn otap_pb_status_len(batch_id: i64, status_code: i64, message_len: u64) -> u64 {
+    status_len(batch_id, status_code, message_len)
+}
+
+// Writes a `BatchStatus` into `out`.
+pub fn otap_pb_status_into(
+    batch_id: i64,
+    status_code: i64,
+    in message: Slice[u8],
+    inout r#out: Slice[u8]
+) -> u64 {
+    status_into(batch_id, status_code, in message, inout r#out)
+}
+
+// Scans a `BatchArrowRecords` into its batch id, headers range and payload
+// ranges.
+pub fn otap_pb_scan_batch(
+    in bytes: Slice[u8],
+    inout batch_id: u64,
+    inout headers_start: u64,
+    inout headers_end: u64,
+    inout ranges: Slice[u64],
+    inout payload_count: u64
+) -> u64 {
+    scan_batch(
+        in bytes,
+        inout batch_id,
+        inout headers_start,
+        inout headers_end,
+        inout ranges,
+        inout payload_count
+    )
+}
+
+// Scans one `ArrowPayload` body into its schema id range, type and record
+// range.
+pub fn otap_pb_scan_payload(
+    in bytes: Slice[u8],
+    inout schema_start: u64,
+    inout schema_end: u64,
+    inout payload_type: u64,
+    inout record_start: u64,
+    inout record_end: u64
+) -> u64 {
+    scan_payload(
+        in bytes,
+        inout schema_start,
+        inout schema_end,
+        inout payload_type,
+        inout record_start,
+        inout record_end
+    )
+}
+
+// Scans a `BatchStatus` into its batch id, status code and message range.
+pub fn otap_pb_scan_status(
+    in bytes: Slice[u8],
+    inout batch_id: u64,
+    inout status_code: u64,
+    inout message_start: u64,
+    inout message_end: u64
+) -> u64 {
+    scan_status(in bytes, inout batch_id, inout status_code, inout message_start, inout message_end)
+}
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > wrapping_sub(18446744073709551615, b) {
+        return 18446744073709551615;
+    }
+    wrapping_add(a, b)
+}
+
+// Mirrors `otap::headers::HeaderDecoder::decode` per-field RFC 7541 budget charge.
+// Updates `used` saturatingly and returns true iff `used <= max`.
+pub fn otap_hpack_charge_entry(
+    inout used: u64,
+    name_len: u64,
+    value_len: u64,
+    overhead: u64,
+    max: u64
+) -> bool {
+    let u1 = sat_add_u64(used, name_len);
+    let u2 = sat_add_u64(u1, value_len);
+    let u3 = sat_add_u64(u2, overhead);
+    used = u3;
+    u3 <= max
+}
+
+// Mirrors `otap::model::SpanKind::from_i32` (0..=5 valid, 255 = invalid).
+pub fn otap_span_kind_id(v: i32) -> u8 {
+    if v >= 0 && v <= 5 {
+        return wrapping_u8(wrapping_u64(v));
+    }
+    255
+}
+
+// Mirrors `otap::model::Severity::new` (0..=24).
+pub fn otap_severity_valid(number: u8, max_number: u8) -> bool {
+    number <= max_number
+}
+
+// Mirrors `otap::model::Temporality::from_i32` (1 = Delta, 2 = Cumulative, 0 = None).
+pub fn otap_temporality_id(v: i32, delta_val: i32, cum_val: i32) -> u8 {
+    if v == delta_val {
+        return 1;
+    }
+    if v == cum_val {
+        return 2;
+    }
+    0
+}
+
+// Mirrors `lib::plan` row-count bound check.
+pub fn span_plan_check_rows(rows: u64, max_rows: u64, limit_rows: u64) -> bool {
+    rows <= max_rows && rows <= limit_rows
+}
+
+// Mirrors `lib::plan` per-attribute byte budget accumulation.
+// Returns 0 = ok, 1 = Overflow, 2 = AttributeLimit.
+pub fn span_plan_charge_attr(inout attr_bytes: u64, delta: u64, max_attr_bytes: u64) -> u8 {
+    if attr_bytes > wrapping_sub(18446744073709551615, delta) {
+        return 1;
+    }
+    let next = wrapping_add(attr_bytes, delta);
+    if next > max_attr_bytes {
+        return 2;
+    }
+    attr_bytes = next;
+    0
 }

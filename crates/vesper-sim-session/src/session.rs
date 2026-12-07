@@ -391,7 +391,7 @@ impl<'w> RunResult<'w> {
     /// Drive budget exits to completion; any other result is returned. A zero
     /// budget makes no progress, so the result is returned unchanged.
     pub fn finish(self, steps_per_call: u64) -> Self {
-        if steps_per_call == 0 {
+        if !crate::port::sim_can_finish_steps(steps_per_call) {
             return self;
         }
         let mut result = self;
@@ -778,11 +778,19 @@ impl<'w> Session<'w> {
             if self.sim.is_complete() {
                 return self.complete();
             }
-            if steps >= max_steps {
-                return RunResult::Budget(self);
-            }
-            if self.dispatches >= self.plan.scenario().limits.max_dispatches {
-                return self.interrupt(SessionError::DispatchLimit);
+            const STEP_GATE_OK: u8 = 0;
+            const STEP_GATE_BUDGET: u8 = 1;
+            const STEP_GATE_DISPATCH_LIMIT: u8 = 2;
+            match crate::port::sim_run_step_gate(
+                steps,
+                max_steps,
+                self.dispatches,
+                self.plan.scenario().limits.max_dispatches,
+            ) {
+                STEP_GATE_OK => {}
+                STEP_GATE_BUDGET => return RunResult::Budget(self),
+                STEP_GATE_DISPATCH_LIMIT => return self.interrupt(SessionError::DispatchLimit),
+                other => unreachable!("unexpected sim_run_step_gate code {other}"),
             }
             let token = match self.sim.next_task() {
                 Ok(Some(token)) => token,
@@ -791,7 +799,10 @@ impl<'w> Session<'w> {
             };
             steps += 1;
             self.dispatches += 1;
-            let outcome = if self.sim.now_ns() > self.plan.scenario().limits.max_virtual_ns {
+            let outcome = if !crate::port::sim_valid_fault_time(
+                self.sim.now_ns(),
+                self.plan.scenario().limits.max_virtual_ns,
+            ) {
                 Err(Fault::stall(
                     token,
                     SessionError::VirtualTimeLimit {
@@ -900,8 +911,13 @@ impl<'w> Session<'w> {
 
     fn event_budget(&self, additional: usize) -> Result<(), SessionError> {
         if let Some(model) = &self.plan.model {
-            let used = (self.trace.len() + self.model_trace.len() + additional) as u64;
-            if used > model.spec.limits.max_events {
+            let allows = crate::port::sim_event_budget_allows(
+                self.trace.len() as u64,
+                self.model_trace.len() as u64,
+                additional as u64,
+                model.spec.limits.max_events,
+            );
+            if !allows {
                 return Err(SessionError::EventLimit);
             }
         }
@@ -1236,7 +1252,10 @@ impl<'w> Session<'w> {
                     },
                 ));
             };
-            let arguments = if request.arguments.len() == bound.params.len() {
+            let arguments = if crate::port::sim_valid_arity(
+                bound.params.len() as u64,
+                request.arguments.len() as u64,
+            ) {
                 bound
                     .params
                     .iter()
@@ -1258,7 +1277,10 @@ impl<'w> Session<'w> {
             };
             let progress = &mut self.instances[index].progress;
             progress.operations += 1;
-            if progress.operations > self.plan.scenario().limits.max_operations_per_task {
+            if !crate::port::sim_operation_budget_allows(
+                progress.operations,
+                self.plan.scenario().limits.max_operations_per_task,
+            ) {
                 token.payload_mut().owner = Owner::Routing(continuation);
                 return Err(Fault::stall(
                     token,
@@ -1456,7 +1478,15 @@ impl<'w> Session<'w> {
         let instance = &mut self.instances[index];
         instance.progress.submissions += 1;
         let task = &self.plan.tasks[instance.spec];
-        if task.cancel_after == Some(instance.progress.submissions) {
+        let (has_cancel, cancel_after) = match task.cancel_after {
+            Some(n) => (true, n),
+            None => (false, 0),
+        };
+        if crate::port::sim_should_cancel_on_submission(
+            has_cancel,
+            cancel_after,
+            instance.progress.submissions,
+        ) {
             let event = SourceEvent::CancelRequested {
                 task: instance.name.clone(),
                 at_ns: self.sim.now_ns(),
@@ -1478,5 +1508,99 @@ fn recovered(owner: Owner<'_>) -> RecoveredOwner<'_> {
         }
         Owner::Internal(internal, _) => RecoveredOwner::Internal(internal.describe()),
         Owner::Empty => RecoveredOwner::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn event_budget_matches_rust() {
+        let cases = [
+            (0u64, 0u64, 0u64, 0u64),
+            (0, 0, 1, 0),
+            (10, 5, 1, 16),
+            (10, 5, 2, 16),
+            (16, 0, 1, 16),
+            (0, 16, 1, 16),
+            (u64::MAX, 0, 1, u64::MAX),
+            (u64::MAX - 1, 1, 1, u64::MAX),
+        ];
+        for (trace_len, model_len, additional, max_events) in cases {
+            let rust_allows = trace_len
+                .checked_add(model_len)
+                .and_then(|s| s.checked_add(additional))
+                .is_some_and(|used| used <= max_events);
+            assert_eq!(
+                crate::port::sim_event_budget_allows(trace_len, model_len, additional, max_events),
+                rust_allows,
+                "trace={trace_len}, model={model_len}, add={additional}, max={max_events}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_step_gate_matches_rust() {
+        let cases = [
+            (0u64, 0u64, 0u64, 10u64),
+            (0, 5, 0, 0),
+            (4, 5, 9, 10),
+            (5, 5, 9, 10),
+            (4, 5, 10, 10),
+            (5, 5, 10, 10),
+        ];
+        for (steps, max_steps, dispatches, max_dispatches) in cases {
+            let rust_code = if steps >= max_steps {
+                1u8
+            } else if dispatches >= max_dispatches {
+                2u8
+            } else {
+                0u8
+            };
+            assert_eq!(
+                crate::port::sim_run_step_gate(steps, max_steps, dispatches, max_dispatches),
+                rust_code,
+                "steps={steps}, max_steps={max_steps}, dispatches={dispatches}, max_dispatches={max_dispatches}"
+            );
+        }
+    }
+
+    #[test]
+    fn can_finish_steps_matches_rust() {
+        for n in [0u64, 1, 10, u64::MAX] {
+            assert_eq!(
+                crate::port::sim_can_finish_steps(n),
+                n > 0,
+                "steps_per_call={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn operation_budget_and_cancel_trigger_match_rust() {
+        for (ops, max_ops) in [(0u64, 0u64), (1, 1), (2, 1), (u64::MAX, u64::MAX)] {
+            assert_eq!(
+                crate::port::sim_operation_budget_allows(ops, max_ops),
+                ops <= max_ops,
+                "ops={ops}, max_ops={max_ops}"
+            );
+        }
+        for (cancel_after, subs) in [
+            (None, 0u64),
+            (None, 1),
+            (Some(1u64), 0),
+            (Some(1), 1),
+            (Some(3), 2),
+            (Some(3), 3),
+        ] {
+            let (has, val) = match cancel_after {
+                Some(v) => (true, v),
+                None => (false, 0),
+            };
+            assert_eq!(
+                crate::port::sim_should_cancel_on_submission(has, val, subs),
+                cancel_after == Some(subs),
+                "cancel_after={cancel_after:?}, subs={subs}"
+            );
+        }
     }
 }

@@ -124,8 +124,8 @@ use crate::ack::{AckError, Ecn, MAX_ACK_DELAY_EXPONENT, ReceivedPackets};
 use crate::cc::{CcError, QuicBbr};
 use crate::frame::{Frame, FrameError, PATH_DATA_LEN, RESET_TOKEN_LEN, StreamFrame, scan_payload};
 use crate::handshake::{
-    AMPLIFICATION_FACTOR, ClientSetup, ConnectionEvent, HandshakePhase, Hs, Listener,
-    MIN_INITIAL_DATAGRAM, MIN_ORIGINAL_DCID, NO_CREDIT, TlsError, peer_params, pn_space,
+    ClientSetup, ConnectionEvent, HandshakePhase, Hs, Listener, MIN_INITIAL_DATAGRAM,
+    MIN_ORIGINAL_DCID, NO_CREDIT, TlsError, peer_params, pn_space,
 };
 use crate::header::{
     FIXED_BIT, HEADER_FORM, HP_SAMPLE_OFFSET, HeaderError, HeaderParser, LongHeader,
@@ -1159,16 +1159,19 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         status: HandshakeStatus,
         now_ns: u64,
     ) -> Result<SlotHandle, WarpError> {
-        if peer.initial_max_streams_bidi > crate::frame::MAX_STREAM_COUNT
-            || peer.initial_max_streams_uni > crate::frame::MAX_STREAM_COUNT
-        {
-            return Err(WarpError::Config("peer stream limits out of range"));
+        match crate::ported::binding::endpoint_insert_conn_check(
+            peer.initial_max_streams_bidi,
+            peer.initial_max_streams_uni,
+            crate::frame::MAX_STREAM_COUNT,
+            local_cid.len() as u64,
+            u64::from(self.config.cid_len),
+        ) {
+            0 => {}
+            1 => return Err(WarpError::Config("peer stream limits out of range")),
+            _ => return Err(WarpError::Config("connection IDs must have cid_len bytes")),
         }
         let streams = StreamSet::new(self.config.role, self.config.streams, peer)
             .map_err(WarpError::Config)?;
-        if local_cid.len() != usize::from(self.config.cid_len) {
-            return Err(WarpError::Config("connection IDs must have cid_len bytes"));
-        }
         let local = ConnectionId::from_slice(local_cid)
             .map_err(|_| WarpError::Config("connection ID too long"))?;
         let peer = ConnectionId::from_slice(peer_cid)
@@ -1183,11 +1186,10 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             peer,
             cc.cwnd_bytes(),
             // Zero disables the idle timeout (as in `touch_idle`).
-            if self.config.idle_timeout_ns == 0 {
-                u64::MAX
-            } else {
-                now_ns.saturating_add(self.config.idle_timeout_ns)
-            },
+            crate::ported::binding::endpoint_initial_idle_deadline(
+                now_ns,
+                self.config.idle_timeout_ns,
+            ),
         );
         let handle = self.table.insert(&local, &state).map_err(|e| {
             WarpError::Shard(match e {
@@ -1869,14 +1871,20 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         // RFC 9000 §9.3: the server follows a client that sends its
         // largest packet number so far, non-probing, from a new address.
         let c = self.conns[slot.index() as usize].as_mut().expect("live");
-        if server && from.is_some() && from != c.path.remote {
-            if c.path.remote.is_none() {
-                c.path.remote = from;
-            } else if (migration || crate::lifecycle::port_only_change(c.path.remote, from))
-                && confirmed
-                && non_probing
-                && largest
-            {
+        match crate::ported::binding::endpoint_peer_migration_action(
+            server,
+            from.is_some(),
+            from == c.path.remote,
+            c.path.remote.is_some(),
+            migration,
+            crate::lifecycle::port_only_change(c.path.remote, from),
+            confirmed,
+            non_probing,
+            largest,
+            !c.path.validated,
+        ) {
+            1 => c.path.remote = from,
+            2 => {
                 // disable_active_migration does not forbid NAT rebinding
                 // (§18.2): a port-only change is followed and validated
                 // even with migration off.
@@ -1899,35 +1907,37 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                 let fallback = old.validated.then_some(old.remote);
                 self.start_probe(slot, from, fallback, now_ns);
             }
-        } else if let Some(c) = self.conns[slot.index() as usize].as_mut()
-            && !c.path.validated
-            && from == c.path.remote
-        {
-            c.path.received += datagram_len as u64;
+            3 => c.path.received += datagram_len as u64,
+            _ => {}
         }
         // RFC 9000 §9.6.2: a non-probing packet at our preferred address
         // starts validating the path from there; we keep sending from the
         // original address until it is validated.
-        if server
-            && let Some(local) = to_local
-            && self
-                .config
-                .lifecycle
-                .preferred_address
-                .is_some_and(|p| p.contains(local))
+        if let Some(local) = to_local
             && let Some(c) = self.conns[slot.index() as usize].as_ref()
-            && c.path.local != Some(local)
-            && confirmed
-            && non_probing
-            && largest
-            && c.probe.is_none_or(|p| p.local != Some(local))
+            && crate::ported::binding::endpoint_should_probe_preferred(
+                server,
+                true,
+                self.config
+                    .lifecycle
+                    .preferred_address
+                    .is_some_and(|p| p.contains(local)),
+                c.path.local == Some(local),
+                confirmed,
+                non_probing,
+                largest,
+                c.probe.is_some_and(|p| p.local == Some(local)),
+            )
         {
             let remote = c.path.remote;
             self.start_probe_from(slot, remote, None, Some(local), None, false, now_ns);
         }
         if let Some((data, to, at)) = challenge {
             // Padded unless that would exceed 3× what the path sent us.
-            let pad = datagram_len >= MIN_INITIAL_DATAGRAM / AMPLIFICATION_FACTOR as usize;
+            let pad = crate::ported::binding::endpoint_challenge_pad(
+                datagram_len as u64,
+                MIN_INITIAL_DATAGRAM as u64,
+            );
             // On the path the challenge came in on (RFC 9000 §8.2.2): from
             // the local address it reached.
             self.next_from = server.then_some(at);
@@ -2010,15 +2020,12 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
         let Ok(c) = self.conn(slot) else {
             return;
         };
-        let timeout = c.idle_timeout_ns;
-        let deadline = if timeout == 0 {
-            u64::MAX
-        } else {
-            // At least three PTOs, so probes can run first.
-            now_ns.saturating_add(
-                timeout.max(c.recovery.rtt().pto_base_ns().saturating_mul(PTO_MULTIPLE)),
-            )
-        };
+        let deadline = crate::ported::binding::endpoint_idle_deadline(
+            now_ns,
+            c.idle_timeout_ns,
+            c.recovery.rtt().pto_base_ns(),
+            PTO_MULTIPLE,
+        );
         if let Ok(mut st) = self.table.get(slot) {
             st.idle_deadline_ns = deadline;
             let _ = self.table.set(slot, &st);
@@ -2055,16 +2062,18 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             c.zero_rtt_opener = None;
             c.zero_rtt_discard_ns = None;
         }
-        let mut want = c.close_deadline_ns.unwrap_or(u64::MAX);
-        if c.error.is_none() {
-            want = want.min(idle);
-            if let Some(d) = c.zero_rtt_discard_ns {
-                want = want.min(d);
-            }
-            if let Some(p) = c.probe {
-                want = want.min(p.deadline_ns).min(p.sent_ns.saturating_add(pto));
-            }
-        }
+        let want = crate::ported::binding::endpoint_life_want(
+            c.error.is_some(),
+            c.close_deadline_ns.is_some(),
+            c.close_deadline_ns.unwrap_or(u64::MAX),
+            idle,
+            c.zero_rtt_discard_ns.is_some(),
+            c.zero_rtt_discard_ns.unwrap_or(u64::MAX),
+            c.probe.is_some(),
+            c.probe.map_or(u64::MAX, |p| p.deadline_ns),
+            c.probe.map_or(u64::MAX, |p| p.sent_ns),
+            pto,
+        );
         if want == u64::MAX {
             return;
         }
@@ -2089,30 +2098,38 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
             return;
         };
         c.life_timer = None;
-        if let Some(deadline) = c.close_deadline_ns
-            && now_ns >= deadline
-        {
-            let error = c.error.unwrap_or(ConnectionError::IdleTimeout);
-            self.free_slot(slot, error, now_ns);
-            return;
-        }
-        if c.error.is_none() && now_ns >= idle {
-            // Closed silently (RFC 9000 §10.1).
-            self.stats.idle_timeouts += 1;
-            self.free_slot(slot, ConnectionError::IdleTimeout, now_ns);
-            return;
-        }
         let pto = c
             .recovery
             .rtt()
             .pto_base_ns()
             .saturating_add(c.recovery.max_ack_delay_ns());
-        if c.error.is_none()
-            && let Some(p) = c.probe
-        {
-            if now_ns >= p.deadline_ns {
-                c.probe = None;
-                if let Some(back) = p.fallback {
+        let action = crate::ported::binding::endpoint_life_timer_action(
+            now_ns,
+            c.close_deadline_ns.is_some(),
+            c.close_deadline_ns.unwrap_or(u64::MAX),
+            c.error.is_some(),
+            idle,
+            c.probe.is_some(),
+            c.probe.map_or(u64::MAX, |p| p.deadline_ns),
+            c.probe.map_or(u64::MAX, |p| p.sent_ns),
+            pto,
+        );
+        match action {
+            1 => {
+                let error = c.error.unwrap_or(ConnectionError::IdleTimeout);
+                self.free_slot(slot, error, now_ns);
+                return;
+            }
+            2 => {
+                // Closed silently (RFC 9000 §10.1).
+                self.stats.idle_timeouts += 1;
+                self.free_slot(slot, ConnectionError::IdleTimeout, now_ns);
+                return;
+            }
+            3 => {
+                if let Some(p) = c.probe.take()
+                    && let Some(back) = p.fallback
+                {
                     // RFC 9000 §9.3.2: back to the last validated path.
                     c.path = Path {
                         remote: back,
@@ -2123,9 +2140,9 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
                 }
                 self.stats.path_failures += 1;
                 self.push_conn_event(ConnectionEvent::PathFailed(slot));
-            } else if now_ns >= p.sent_ns.saturating_add(pto) {
-                self.send_challenge(slot, now_ns);
             }
+            4 => self.send_challenge(slot, now_ns),
+            _ => {}
         }
         self.sync_life(slot, now_ns);
     }
@@ -2173,18 +2190,25 @@ impl<B: XskBackend, R: Responder, T: TxTap> WarpEndpoint<B, R, T> {
     /// stateless reset (RFC 9000 §10.3): shorter than the trigger (so two
     /// endpoints cannot loop), at least 21 bytes, otherwise unpredictable.
     fn send_stateless_reset(&mut self, dcid: &[u8], received_len: usize, now_ns: u64) {
-        if !self.config.lifecycle.stateless_reset || dcid.is_empty() {
-            return;
-        }
-        let len = received_len.saturating_sub(1).min(MAX_STATELESS_RESET);
-        if len < MIN_STATELESS_RESET {
+        let len = crate::ported::binding::endpoint_stateless_reset_len(
+            self.config.lifecycle.stateless_reset,
+            dcid.len() as u64,
+            received_len as u64,
+            MIN_STATELESS_RESET as u64,
+            MAX_STATELESS_RESET as u64,
+        ) as usize;
+        if len == 0 {
             return;
         }
         let token = self.reset_key.token(dcid);
         let buf = &mut self.stateless_buf;
         crate::lifecycle::random(&mut buf[..len - crate::frame::RESET_TOKEN_LEN]);
         // A short header's first bits: form 0, fixed bit 1.
-        buf[0] = FIXED_BIT | (buf[0] & !(HEADER_FORM | FIXED_BIT));
+        buf[0] = crate::ported::binding::endpoint_stateless_reset_first_byte(
+            buf[0],
+            FIXED_BIT,
+            HEADER_FORM,
+        );
         buf[len - crate::frame::RESET_TOKEN_LEN..len].copy_from_slice(&token);
         if self.send_stateless(len, now_ns) {
             self.stats.stateless_resets_sent += 1;
@@ -6252,7 +6276,10 @@ fn scan_bytes<R: Responder>(
                 // At most what one datagram can carry after a header and
                 // the tag; a reply that still does not fit with its ACK
                 // falls back to the ACK alone.
-                let budget = app_out.len().saturating_sub(TAG_LEN + MAX_SHORT_HEADER);
+                let budget = crate::ported::binding::endpoint_raw_stream_budget(
+                    app_out.len() as u64,
+                    (TAG_LEN + MAX_SHORT_HEADER) as u64,
+                ) as usize;
                 if app_len < budget {
                     app_len += app.on_stream(slot, s, &mut app_out[app_len..budget]);
                 }
@@ -6365,26 +6392,30 @@ fn on_new_cid(
     let Ok(id) = ConnectionId::from_slice(cid) else {
         return Err(violation(crate::TransportErrorCode::FrameEncodingError));
     };
-    if retire_prior_to > seq {
-        // §19.15: Retire Prior To may not exceed the frame's own sequence.
-        return Err(violation(crate::TransportErrorCode::FrameEncodingError));
-    }
     // Retirements first, so that an ID replacing a retired one does not
     // count against the active_connection_id_limit (§5.1.2).
-    if retire_prior_to > conn.cids.peer_retire_prior_to {
-        conn.cids.peer_retire_prior_to = retire_prior_to;
-        for i in 0..MAX_ACTIVE_CIDS {
-            let Some(p) = conn.cids.peer[i] else {
-                continue;
-            };
-            if p.seq < retire_prior_to {
-                conn.cids.peer[i] = None;
-                conn.streams.queue_retire_connection_id(p.seq);
-                if p.seq == conn.cids.active_peer_seq {
-                    conn.peer_cid_retired = true;
+    match crate::ported::binding::endpoint_new_cid_retire_check(
+        seq,
+        retire_prior_to,
+        conn.cids.peer_retire_prior_to,
+    ) {
+        1 => return Err(violation(crate::TransportErrorCode::FrameEncodingError)),
+        2 => {
+            conn.cids.peer_retire_prior_to = retire_prior_to;
+            for i in 0..MAX_ACTIVE_CIDS {
+                let Some(p) = conn.cids.peer[i] else {
+                    continue;
+                };
+                if p.seq < retire_prior_to {
+                    conn.cids.peer[i] = None;
+                    conn.streams.queue_retire_connection_id(p.seq);
+                    if p.seq == conn.cids.active_peer_seq {
+                        conn.peer_cid_retired = true;
+                    }
                 }
             }
         }
+        _ => {}
     }
     let entry = PeerCid {
         seq,
@@ -6487,7 +6518,9 @@ fn local_transport_params(
         stateless_reset_token: reset,
         active_connection_id_limit: u64::from(config.lifecycle.active_connection_id_limit),
         initial_source_connection_id: vesper_warp_tls::ConnectionId::new(local_cid).ok(),
-        max_idle_timeout_ms: config.idle_timeout_ns / NS_PER_MS,
+        max_idle_timeout_ms: crate::ported::binding::endpoint_idle_timeout_ms(
+            config.idle_timeout_ns,
+        ),
         max_udp_payload_size: u64::from(config.max_datagram),
         initial_max_data: config.streams.conn_window,
         initial_max_stream_data_bidi_local: w,
@@ -6496,7 +6529,9 @@ fn local_transport_params(
         initial_max_streams_bidi: config.streams.max_streams_bidi,
         initial_max_streams_uni: config.streams.max_streams_uni,
         ack_delay_exponent: u64::from(config.ack_delay_exponent),
-        max_ack_delay_ms: config.max_ack_delay_ns.div_ceil(NS_PER_MS),
+        max_ack_delay_ms: crate::ported::binding::endpoint_max_ack_delay_ms(
+            config.max_ack_delay_ns,
+        ),
         disable_active_migration: !config.lifecycle.migration,
         ..TransportParameters::default()
     }
@@ -6512,22 +6547,21 @@ fn apply_lifecycle_params(
     now_ns: u64,
 ) {
     // RFC 9000 §10.1: the smaller of the two non-zero timeouts.
-    let peer_idle = p.max_idle_timeout_ms.saturating_mul(NS_PER_MS);
-    let ours = config.idle_timeout_ns;
-    c.idle_timeout_ns = match (ours, peer_idle) {
-        (0, x) | (x, 0) => x,
-        (a, b) => a.min(b),
-    };
+    c.idle_timeout_ns = crate::ported::binding::endpoint_negotiate_idle_timeout(
+        config.idle_timeout_ns,
+        p.max_idle_timeout_ms,
+    );
     c.recovery
         .set_max_ack_delay_ns(p.max_ack_delay_ms.saturating_mul(NS_PER_MS), now_ns);
-    let peer_max = u16::try_from(p.max_udp_payload_size).unwrap_or(u16::MAX);
-    c.max_datagram = config
-        .max_datagram
-        .min(peer_max.max(MIN_INITIAL_DATAGRAM as u16));
-    let ours = u64::from(config.lifecycle.active_connection_id_limit);
-    c.cids.issue_limit = ours.min(
-        p.active_connection_id_limit
-            .max(u64::from(MIN_ACTIVE_CONNECTION_ID_LIMIT)),
+    c.max_datagram = crate::ported::binding::endpoint_negotiate_max_datagram(
+        u64::from(config.max_datagram),
+        p.max_udp_payload_size,
+        MIN_INITIAL_DATAGRAM as u64,
+    ) as u16;
+    c.cids.issue_limit = crate::ported::binding::endpoint_negotiate_cid_limit(
+        u64::from(config.lifecycle.active_connection_id_limit),
+        p.active_connection_id_limit,
+        u64::from(MIN_ACTIVE_CONNECTION_ID_LIMIT),
     );
     c.peer_disables_migration = p.disable_active_migration;
     if config.role == Role::Client
@@ -6570,4 +6604,294 @@ fn reconstruct(u: &Unprotected, largest: Option<u64>) -> Option<u64> {
         value: u32::try_from(u.truncated_pn).ok()?,
     };
     pn.decode(largest).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_negotiation_helpers_differential() {
+        for &ours in &[0u64, 1, 5_000_000, 30_000_000_000, u64::MAX] {
+            for &peer_ms in &[0u64, 1, 10, 30_000, u64::MAX / NS_PER_MS, u64::MAX] {
+                let peer_idle = peer_ms.saturating_mul(NS_PER_MS);
+                let expected = match (ours, peer_idle) {
+                    (0, x) | (x, 0) => x,
+                    (a, b) => a.min(b),
+                };
+                assert_eq!(
+                    crate::ported::binding::endpoint_negotiate_idle_timeout(ours, peer_ms),
+                    expected
+                );
+            }
+        }
+        for &ours in &[1200u16, 1400, 1500, 65535] {
+            for &peer_max in &[0u64, 500, 1200, 1350, 1500, 65535, 100_000, u64::MAX] {
+                let clamped = u16::try_from(peer_max)
+                    .unwrap_or(u16::MAX)
+                    .max(MIN_INITIAL_DATAGRAM as u16);
+                let expected = ours.min(clamped);
+                assert_eq!(
+                    crate::ported::binding::endpoint_negotiate_max_datagram(
+                        u64::from(ours),
+                        peer_max,
+                        MIN_INITIAL_DATAGRAM as u64,
+                    ) as u16,
+                    expected
+                );
+            }
+        }
+        for &ours in &[0u64, 2, 4, 8, 16] {
+            for &peer_lim in &[0u64, 1, 2, 3, 8, 100, u64::MAX] {
+                let expected = ours.min(peer_lim.max(u64::from(MIN_ACTIVE_CONNECTION_ID_LIMIT)));
+                assert_eq!(
+                    crate::ported::binding::endpoint_negotiate_cid_limit(
+                        ours,
+                        peer_lim,
+                        u64::from(MIN_ACTIVE_CONNECTION_ID_LIMIT),
+                    ),
+                    expected
+                );
+            }
+        }
+        for &ns in &[
+            0u64,
+            1,
+            999_999,
+            1_000_000,
+            1_000_001,
+            25_000_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_max_ack_delay_ms(ns),
+                ns.div_ceil(NS_PER_MS)
+            );
+        }
+        for &now_ns in &[0u64, 1_000, u64::MAX - 500] {
+            for &timeout_ns in &[0u64, 100, 10_000, u64::MAX] {
+                for &pto_base in &[0u64, 50, 5_000, u64::MAX / 2] {
+                    let expected = if timeout_ns == 0 {
+                        u64::MAX
+                    } else {
+                        now_ns.saturating_add(timeout_ns.max(pto_base.saturating_mul(PTO_MULTIPLE)))
+                    };
+                    assert_eq!(
+                        crate::ported::binding::endpoint_idle_deadline(
+                            now_ns,
+                            timeout_ns,
+                            pto_base,
+                            PTO_MULTIPLE,
+                        ),
+                        expected
+                    );
+                }
+            }
+        }
+        for &has_error in &[false, true] {
+            for &close_deadline in &[None, Some(500u64), Some(2000u64)] {
+                for &idle in &[1000u64, u64::MAX] {
+                    for &z_discard in &[None, Some(800u64)] {
+                        for &probe in &[None, Some((700u64, 300u64))] {
+                            let pto = 250u64;
+                            let mut expected = close_deadline.unwrap_or(u64::MAX);
+                            if !has_error {
+                                expected = expected.min(idle);
+                                if let Some(d) = z_discard {
+                                    expected = expected.min(d);
+                                }
+                                if let Some((pd, ps)) = probe {
+                                    expected = expected.min(pd).min(ps.saturating_add(pto));
+                                }
+                            }
+                            let got = crate::ported::binding::endpoint_life_want(
+                                has_error,
+                                close_deadline.is_some(),
+                                close_deadline.unwrap_or(u64::MAX),
+                                idle,
+                                z_discard.is_some(),
+                                z_discard.unwrap_or(u64::MAX),
+                                probe.is_some(),
+                                probe.map_or(u64::MAX, |(pd, _)| pd),
+                                probe.map_or(u64::MAX, |(_, ps)| ps),
+                                pto,
+                            );
+                            assert_eq!(got, expected);
+                        }
+                    }
+                }
+            }
+        }
+        for &ns in &[0u64, 999_999, 1_000_000, 30_000_000_000, u64::MAX] {
+            assert_eq!(
+                crate::ported::binding::endpoint_idle_timeout_ms(ns),
+                ns / NS_PER_MS
+            );
+        }
+        for &now in &[0u64, 1000, u64::MAX - 10] {
+            for &idle in &[0u64, 500, u64::MAX] {
+                let expected = if idle == 0 {
+                    u64::MAX
+                } else {
+                    now.saturating_add(idle)
+                };
+                assert_eq!(
+                    crate::ported::binding::endpoint_initial_idle_deadline(now, idle),
+                    expected
+                );
+            }
+        }
+        for &(bidi, uni, cid_len, cfg_len, expected) in &[
+            (10, 10, 8, 8, 0u8),
+            (crate::frame::MAX_STREAM_COUNT + 1, 10, 8, 8, 1),
+            (10, crate::frame::MAX_STREAM_COUNT + 1, 8, 8, 1),
+            (10, 10, 7, 8, 2),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_insert_conn_check(
+                    bidi,
+                    uni,
+                    crate::frame::MAX_STREAM_COUNT,
+                    cid_len,
+                    cfg_len,
+                ),
+                expected
+            );
+        }
+        for &(now, close_dl, has_err, idle_dl, probe_dl, probe_sent, pto, expected) in &[
+            (100u64, Some(100u64), false, 50, Some(50), 10, 20, 1u8),
+            (100, Some(200), false, 100, Some(50), 10, 20, 2),
+            (100, None, true, 100, Some(50), 10, 20, 0),
+            (100, None, false, 200, Some(100), 10, 20, 3),
+            (100, None, false, 200, Some(150), 80, 20, 4),
+            (100, None, false, 200, Some(150), 90, 20, 0),
+            (100, None, false, 200, None, 0, 20, 0),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_life_timer_action(
+                    now,
+                    close_dl.is_some(),
+                    close_dl.unwrap_or(u64::MAX),
+                    has_err,
+                    idle_dl,
+                    probe_dl.is_some(),
+                    probe_dl.unwrap_or(u64::MAX),
+                    probe_sent,
+                    pto,
+                ),
+                expected
+            );
+        }
+        for &enabled in &[false, true] {
+            for &dcid_len in &[0usize, 8] {
+                for &rx_len in &[0usize, 20, 21, 22, 64, 1500] {
+                    let expected = if !enabled || dcid_len == 0 {
+                        0
+                    } else {
+                        let l = rx_len.saturating_sub(1).min(MAX_STATELESS_RESET);
+                        if l < MIN_STATELESS_RESET { 0 } else { l }
+                    };
+                    assert_eq!(
+                        crate::ported::binding::endpoint_stateless_reset_len(
+                            enabled,
+                            dcid_len as u64,
+                            rx_len as u64,
+                            MIN_STATELESS_RESET as u64,
+                            MAX_STATELESS_RESET as u64,
+                        ) as usize,
+                        expected
+                    );
+                }
+            }
+        }
+        for b in 0u8..=255 {
+            assert_eq!(
+                crate::ported::binding::endpoint_stateless_reset_first_byte(
+                    b,
+                    FIXED_BIT,
+                    HEADER_FORM,
+                ),
+                FIXED_BIT | (b & !(HEADER_FORM | FIXED_BIT))
+            );
+        }
+        for &(seq, rpt, prev, expected) in &[
+            (2u64, 3u64, 0u64, 1u8),
+            (5, 3, 1, 2),
+            (5, 3, 3, 0),
+            (5, 2, 3, 0),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_new_cid_retire_check(seq, rpt, prev),
+                expected
+            );
+        }
+        for &dlen in &[0u64, 399, 400, 401, 1200] {
+            assert_eq!(
+                crate::ported::binding::endpoint_challenge_pad(dlen, MIN_INITIAL_DATAGRAM as u64),
+                dlen >= (MIN_INITIAL_DATAGRAM / crate::handshake::AMPLIFICATION_FACTOR as usize)
+                    as u64
+            );
+        }
+        for &app_len in &[0u64, 10, 40, 1200] {
+            let overhead = (TAG_LEN + MAX_SHORT_HEADER) as u64;
+            assert_eq!(
+                crate::ported::binding::endpoint_raw_stream_budget(app_len, overhead),
+                app_len.saturating_sub(overhead)
+            );
+        }
+        for &(
+            srv,
+            has_from,
+            eq_rem,
+            has_rem,
+            mig,
+            port_only,
+            conf,
+            non_prob,
+            largest,
+            not_val,
+            exp,
+        ) in &[
+            (
+                true, true, false, false, false, false, false, false, false, true, 1u8,
+            ),
+            (
+                true, true, false, true, true, false, true, true, true, false, 2,
+            ),
+            (
+                true, true, false, true, false, true, true, true, true, false, 2,
+            ),
+            (
+                true, true, false, true, true, false, false, true, true, false, 0,
+            ),
+            (
+                false, true, true, true, false, false, true, true, true, true, 3,
+            ),
+            (
+                false, true, true, true, false, false, true, true, true, false, 0,
+            ),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_peer_migration_action(
+                    srv, has_from, eq_rem, has_rem, mig, port_only, conf, non_prob, largest,
+                    not_val,
+                ),
+                exp
+            );
+        }
+        for &(srv, has_loc, pref_has, path_eq, conf, non_prob, largest, probe_eq, exp) in &[
+            (true, true, true, false, true, true, true, false, true),
+            (true, true, true, true, true, true, true, false, false),
+            (true, true, true, false, true, true, true, true, false),
+            (false, true, true, false, true, true, true, false, false),
+        ] {
+            assert_eq!(
+                crate::ported::binding::endpoint_should_probe_preferred(
+                    srv, has_loc, pref_has, path_eq, conf, non_prob, largest, probe_eq,
+                ),
+                exp
+            );
+        }
+    }
 }

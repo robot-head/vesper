@@ -20,7 +20,8 @@
 // (frame.rs), received-packet tracking (ack.rs), loss recovery
 // (recovery.rs) and the stream byte buffers (stream.rs); part 2: the
 // keyed tokens of lifecycle.rs and the 1-RTT packet assembly of
-// endpoint.rs (packet.ves; the endpoint driver stays Rust). AES-256-GCM,
+// endpoint.rs (packet.ves; the endpoint driver stays Rust); part 3: the
+// stream state machines and stream-layer checks of stream.rs. AES-256-GCM,
 // HMAC-SHA-256 and the CSPRNG stay Rust, behind the `.vsys` library `WarpKeys` above, which the
 // wrapper (src/ported/lifecycle.rs) provides.
 //
@@ -39,8 +40,10 @@ use self::ack::{
     rx_ack_delay, rx_check, rx_new, rx_on_ack_of_ack, rx_on_ack_sent, rx_on_packet_received
 };
 use self::stream::{
-    rb_insert, rb_new, rb_read, rb_reset_for_reuse, sb_copy_out, sb_discard, sb_free_space, sb_new,
-    sb_next_lost, sb_on_ack, sb_on_lost, sb_reset_for_reuse, sb_take_new, sb_write
+    rb_insert, rb_new, rb_read, rb_reset_for_reuse, rs_check_data, rs_check_reset, rs_state,
+    sb_copy_out, sb_discard, sb_free_space, sb_new, sb_next_lost, sb_on_ack, sb_on_lost,
+    sb_reset_for_reuse, sb_take_new, sb_write, ss_credit, ss_fin_due, ss_state, st_config_check,
+    st_peer_limits_check, st_peer_raise_check, st_send_credit
 };
 use self::recovery::{
     rec_ack_delay_ns, rec_clear_space, rec_new, rec_on_ack_received, rec_on_packet_sent,
@@ -899,6 +902,91 @@ pub copy struct LostRange {
     len: u64
 }
 
+// `stream::SendState`: the RFC 9000 §3.1 sending-part states.
+pub copy enum SendState {
+    Ready,
+    Send,
+    DataSent,
+    DataRecvd,
+    ResetSent,
+    ResetRecvd
+}
+
+// `stream::RecvState`: the RFC 9000 §3.2 receiving-part states.
+pub copy enum RecvState {
+    Recv,
+    SizeKnown,
+    DataRecvd,
+    DataRead,
+    ResetRecvd,
+    ResetRead
+}
+
+// A `SendStream`'s FIN and reset flags, the FIN offset as a flag and a
+// word (the reset's error code and final size stay Rust).
+pub copy struct SendFlags {
+    has_fin: bool,
+    fin: u64,
+    fin_sent: bool,
+    fin_pending: bool,
+    fin_acked: bool,
+    reset: bool,
+    reset_acked: bool
+}
+
+// A `RecvStream`'s final size (a flag and a word) and reset flags.
+pub copy struct RecvFlags {
+    has_final_size: bool,
+    final_size: u64,
+    reset: bool,
+    reset_read: bool,
+    all_read: bool
+}
+
+// The `TransportErrorCode`s a receiving part raises.
+pub copy enum RecvErr {
+    FrameEncoding,
+    FinalSize,
+    FlowControl
+}
+
+// `stream::StreamConfig`'s checked limits (`tracked_frames` as u64; the
+// event queue's capacity is not checked).
+pub copy struct StreamCfg {
+    max_streams_bidi: u64,
+    max_streams_uni: u64,
+    stream_window: u32,
+    send_buffer: u32,
+    conn_window: u64,
+    crypto_buffer: u32,
+    tracked_frames: u64
+}
+
+// Why `StreamConfig::validate` refuses a configuration.
+pub copy enum CfgErr {
+    EmptyBuffers,
+    CryptoBufferTooSmall,
+    LimitsOutOfRange,
+    TooManyStreams,
+    TooFewTrackedFrames
+}
+
+// `stream::PeerParams`.
+pub copy struct PeerParams {
+    initial_max_data: u64,
+    initial_max_stream_data_bidi_local: u64,
+    initial_max_stream_data_bidi_remote: u64,
+    initial_max_stream_data_uni: u64,
+    initial_max_streams_bidi: u64,
+    initial_max_streams_uni: u64
+}
+
+// Why `StreamSet` refuses the peer's transport parameters.
+pub copy enum PeerErr {
+    Reduced,
+    LimitsOutOfRange
+}
+
 pub fn send_buf_new(cap: u64) -> SendSt {
     sb_new(cap)
 }
@@ -976,6 +1064,62 @@ pub fn recv_buf_read(
 
 pub fn recv_buf_reset_for_reuse(inout s: RecvSt, inout have: Slice[u64]) {
     rb_reset_for_reuse(inout s, inout have)
+}
+
+// ---------------------------------------------------------------------------
+// stream.rs: the §3 stream state machines and the stream layer's checks
+// (`StreamSet` itself stays Rust).
+
+pub fn send_stream_state(f: SendFlags, in s: SendSt) -> SendState {
+    ss_state(f, in s)
+}
+
+pub fn send_stream_credit(max_data: u64, in s: SendSt) -> u64 {
+    ss_credit(max_data, in s)
+}
+
+pub fn send_stream_fin_due(f: SendFlags, in s: SendSt) -> bool {
+    ss_fin_due(f, in s)
+}
+
+pub fn recv_stream_state(f: RecvFlags, in s: RecvSt) -> RecvState {
+    rs_state(f, in s)
+}
+
+pub fn recv_stream_check_data(
+    off: u64,
+    len: u64,
+    fin: bool,
+    f: RecvFlags,
+    highest: u64,
+    max_data: u64
+) -> u64 eff [Fail[RecvErr]] {
+    rs_check_data(off, len, fin, f, highest, max_data)
+}
+
+pub fn recv_stream_check_reset(
+    final_size: u64,
+    f: RecvFlags,
+    highest: u64,
+    max_data: u64
+) eff [Fail[RecvErr]] {
+    rs_check_reset(final_size, f, highest, max_data)
+}
+
+pub fn stream_config_check(c: StreamCfg, min_tracked_frames: u64) eff [Fail[CfgErr]] {
+    st_config_check(c, min_tracked_frames)
+}
+
+pub fn stream_peer_limits_check(p: PeerParams) eff [Fail[PeerErr]] {
+    st_peer_limits_check(p)
+}
+
+pub fn stream_peer_raise_check(old: PeerParams, new: PeerParams) eff [Fail[PeerErr]] {
+    st_peer_raise_check(old, new)
+}
+
+pub fn stream_send_credit(p: PeerParams, local: bool, uni: bool) -> u64 {
+    st_send_credit(p, local, uni)
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,4 +1512,468 @@ pub fn endpoint_migrate_check(
         return 5;
     }
     0
+}
+
+pub fn endpoint_negotiate_idle_timeout(ours_ns: u64, peer_idle_ms: u64) -> u64 {
+    let max_u64: u64 = 18446744073709551615;
+    let ns_per_ms: u64 = 1000000;
+    let peer_idle = if peer_idle_ms > max_u64 / ns_per_ms {
+        max_u64
+    } else {
+        wrapping_mul(peer_idle_ms, ns_per_ms)
+    };
+    if ours_ns == 0 {
+        return peer_idle;
+    }
+    if peer_idle == 0 {
+        return ours_ns;
+    }
+    if ours_ns < peer_idle {
+        return ours_ns;
+    }
+    peer_idle
+}
+
+pub fn endpoint_negotiate_max_datagram(
+    ours: u64,
+    peer_max_udp_payload: u64,
+    min_initial_datagram: u64,
+) -> u64 {
+    let peer_max: u64 = if peer_max_udp_payload > 65535 {
+        65535
+    } else {
+        peer_max_udp_payload
+    };
+    let clamped = if peer_max < min_initial_datagram {
+        min_initial_datagram
+    } else {
+        peer_max
+    };
+    if ours < clamped {
+        return ours;
+    }
+    clamped
+}
+
+pub fn endpoint_negotiate_cid_limit(
+    ours: u64,
+    peer_limit: u64,
+    min_active_cid_limit: u64,
+) -> u64 {
+    let peer_clamped = if peer_limit < min_active_cid_limit {
+        min_active_cid_limit
+    } else {
+        peer_limit
+    };
+    if ours < peer_clamped {
+        return ours;
+    }
+    peer_clamped
+}
+
+pub fn endpoint_max_ack_delay_ms(max_ack_delay_ns: u64) -> u64 {
+    if max_ack_delay_ns == 0 {
+        return 0;
+    }
+    wrapping_add(wrapping_sub(max_ack_delay_ns, 1) / 1000000, 1)
+}
+
+pub fn cc_bbr_next_edt_ns(
+    bbr_edt_ns: u64,
+    now_ns: u64,
+    max_lead_ns: u64,
+    has_local_edt: bool,
+    local_edt_ns: u64,
+) -> u64 {
+    if cc_bbr_lead_exceeded(bbr_edt_ns, now_ns, max_lead_ns) {
+        if has_local_edt {
+            return local_edt_ns;
+        }
+        return now_ns;
+    }
+    bbr_edt_ns
+}
+
+pub fn lifecycle_cids_active_local(table_retired: bool, local_count: u64) -> u64 {
+    if table_retired {
+        return local_count;
+    }
+    wrapping_add(local_count, 1)
+}
+
+pub fn lifecycle_cids_spare_peer(in seqs: Slice[u64], active_peer_seq: u64) -> u64 {
+    let max_u64: u64 = 18446744073709551615;
+    let n = seqs.len();
+    let mut best_idx: u64 = max_u64;
+    let mut best_seq: u64 = max_u64;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let seq = match seqs.try_get(i) {
+            Some(v) => v,
+            None => break
+        };
+        if seq != active_peer_seq && (best_idx == max_u64 || seq < best_seq) {
+            best_idx = i;
+            best_seq = seq;
+        }
+        i = wrapping_add(i, 1);
+    }
+    best_idx
+}
+
+// 0 = insert, 1 = noop (already present or retired), 2 = ProtocolViolation, 3 = ConnectionIdLimitError.
+pub fn lifecycle_cids_add_peer_check(
+    in seqs: Slice[u64],
+    in cids_match: Slice[bool],
+    new_seq: u64,
+    retire_prior_to: u64,
+    limit: u64,
+    max_slots: u64,
+) -> u8 {
+    let n = seqs.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let seq = match seqs.try_get(i) {
+            Some(v) => v,
+            None => break
+        };
+        if seq == new_seq {
+            let matches = match cids_match.try_get(i) {
+                Some(v) => v,
+                None => false
+            };
+            if matches {
+                return 1;
+            }
+            return 2;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if new_seq < retire_prior_to {
+        return 1;
+    }
+    if n >= limit || n >= max_slots {
+        return 3;
+    }
+    0
+}
+
+fn warp_sat_mul_u64(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 18446744073709551615;
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let mut acc: u64 = 0;
+    let mut x: u64 = a;
+    let mut y: u64 = b;
+    loop {
+        if y == 0 {
+            break;
+        }
+        if (y & 1) != 0 {
+            acc = sat_add_u64(acc, x);
+            if acc == max_u64 {
+                return max_u64;
+            }
+        }
+        y = y >> 1;
+        if y != 0 {
+            if x > (max_u64 >> 1) {
+                x = max_u64;
+            } else {
+                x = x << 1;
+            }
+        }
+    }
+    acc
+}
+
+pub fn endpoint_idle_deadline(
+    now_ns: u64,
+    timeout_ns: u64,
+    pto_base_ns: u64,
+    pto_multiple: u64,
+) -> u64 {
+    let max_u64: u64 = 18446744073709551615;
+    if timeout_ns == 0 {
+        return max_u64;
+    }
+    let min_pto = warp_sat_mul_u64(pto_base_ns, pto_multiple);
+    let span = if timeout_ns > min_pto {
+        timeout_ns
+    } else {
+        min_pto
+    };
+    sat_add_u64(now_ns, span)
+}
+
+pub fn endpoint_life_want(
+    has_error: bool,
+    has_close_deadline: bool,
+    close_deadline_ns: u64,
+    idle_deadline_ns: u64,
+    has_zero_rtt_discard: bool,
+    zero_rtt_discard_ns: u64,
+    has_probe: bool,
+    probe_deadline_ns: u64,
+    probe_sent_ns: u64,
+    pto_ns: u64,
+) -> u64 {
+    let max_u64: u64 = 18446744073709551615;
+    let mut want = if has_close_deadline {
+        close_deadline_ns
+    } else {
+        max_u64
+    };
+    if !has_error {
+        if idle_deadline_ns < want {
+            want = idle_deadline_ns;
+        }
+        if has_zero_rtt_discard && zero_rtt_discard_ns < want {
+            want = zero_rtt_discard_ns;
+        }
+        if has_probe {
+            if probe_deadline_ns < want {
+                want = probe_deadline_ns;
+            }
+            let probe_retry = sat_add_u64(probe_sent_ns, pto_ns);
+            if probe_retry < want {
+                want = probe_retry;
+            }
+        }
+    }
+    want
+}
+
+// 0 = none, 1 = ipv4, 2 = ipv6.
+pub fn lifecycle_choose_preferred(has_v4: bool, has_v6: bool, current_is_v6: bool) -> u8 {
+    if current_is_v6 {
+        if has_v6 {
+            return 2;
+        }
+        if has_v4 {
+            return 1;
+        }
+        return 0;
+    }
+    if has_v4 {
+        return 1;
+    }
+    if has_v6 {
+        return 2;
+    }
+    0
+}
+
+// Encodes `family` (0 = none, 4 = IPv4, 6 = IPv6), `ip`, and `port` into `out` (19 bytes).
+pub fn lifecycle_encode_addr(family: u8, in ip: Slice[u8], port: u64, inout dst: Slice[u8]) {
+    let n = dst.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let _ = dst.try_set(i, 0);
+        i = wrapping_add(i, 1);
+    }
+    if family != 0 {
+        let _ = dst.try_set(0, family);
+        let ip_len = ip.len();
+        let mut j: u64 = 0;
+        loop {
+            if j >= ip_len {
+                break;
+            }
+            let b = match ip.try_get(j) {
+                Some(v) => v,
+                None => break
+            };
+            let _ = dst.try_set(wrapping_add(1, j), b);
+            j = wrapping_add(j, 1);
+        }
+        let _ = dst.try_set(17, wrapping_u8(port >> 8));
+        let _ = dst.try_set(18, wrapping_u8(port & 255));
+    }
+}
+
+// 0 = ok, 1 = peer stream limits out of range, 2 = connection IDs must have cid_len bytes.
+pub fn endpoint_insert_conn_check(
+    peer_bidi_streams: u64,
+    peer_uni_streams: u64,
+    max_stream_count: u64,
+    local_cid_len: u64,
+    config_cid_len: u64,
+) -> u8 {
+    if peer_bidi_streams > max_stream_count || peer_uni_streams > max_stream_count {
+        return 1;
+    }
+    if local_cid_len != config_cid_len {
+        return 2;
+    }
+    0
+}
+
+pub fn endpoint_initial_idle_deadline(now_ns: u64, idle_timeout_ns: u64) -> u64 {
+    let max_u64: u64 = 18446744073709551615;
+    if idle_timeout_ns == 0 {
+        return max_u64;
+    }
+    sat_add_u64(now_ns, idle_timeout_ns)
+}
+
+// 0 = sync_life only, 1 = free_slot (close deadline), 2 = free_slot (idle timeout),
+// 3 = probe failed, 4 = send probe challenge.
+pub fn endpoint_life_timer_action(
+    now_ns: u64,
+    has_close_deadline: bool,
+    close_deadline_ns: u64,
+    has_error: bool,
+    idle_deadline_ns: u64,
+    has_probe: bool,
+    probe_deadline_ns: u64,
+    probe_sent_ns: u64,
+    pto_ns: u64,
+) -> u8 {
+    if has_close_deadline && now_ns >= close_deadline_ns {
+        return 1;
+    }
+    if !has_error && now_ns >= idle_deadline_ns {
+        return 2;
+    }
+    if !has_error && has_probe {
+        if now_ns >= probe_deadline_ns {
+            return 3;
+        }
+        if now_ns >= sat_add_u64(probe_sent_ns, pto_ns) {
+            return 4;
+        }
+    }
+    0
+}
+
+pub fn endpoint_idle_timeout_ms(idle_timeout_ns: u64) -> u64 {
+    idle_timeout_ns / 1000000
+}
+
+pub fn endpoint_stateless_reset_len(
+    enabled: bool,
+    dcid_len: u64,
+    received_len: u64,
+    min_len: u64,
+    max_len: u64,
+) -> u64 {
+    if !enabled || dcid_len == 0 || received_len == 0 {
+        return 0;
+    }
+    let sub1 = wrapping_sub(received_len, 1);
+    let len = if sub1 < max_len { sub1 } else { max_len };
+    if len < min_len {
+        return 0;
+    }
+    len
+}
+
+pub fn endpoint_stateless_reset_first_byte(b: u8, fixed_bit: u8, header_form: u8) -> u8 {
+    let mask = wrapping_u8(wrapping_sub(255, widen_u64(header_form | fixed_bit)));
+    fixed_bit | (b & mask)
+}
+
+// 0 = ok (no retirements), 1 = FrameEncodingError, 2 = apply retirements.
+pub fn endpoint_new_cid_retire_check(
+    seq: u64,
+    retire_prior_to: u64,
+    prev_retire_prior_to: u64,
+) -> u8 {
+    if retire_prior_to > seq {
+        return 1;
+    }
+    if retire_prior_to > prev_retire_prior_to {
+        return 2;
+    }
+    0
+}
+
+pub fn cc_snapshots_len(in has_state: Slice[bool]) -> u64 {
+    let n = has_state.len();
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= n {
+            break;
+        }
+        let present = match has_state.try_get(i) {
+            Some(v) => v,
+            None => false
+        };
+        if present {
+            count = wrapping_add(count, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    count
+}
+
+pub fn endpoint_challenge_pad(datagram_len: u64, min_initial_datagram: u64) -> bool {
+    datagram_len >= min_initial_datagram / 3
+}
+
+// 0 = noop, 1 = set initial remote, 2 = migrate to new path, 3 = accumulate unvalidated rx bytes.
+pub fn endpoint_peer_migration_action(
+    server: bool,
+    has_from: bool,
+    from_eq_remote: bool,
+    has_remote: bool,
+    migration: bool,
+    port_only: bool,
+    confirmed: bool,
+    non_probing: bool,
+    largest: bool,
+    not_validated: bool,
+) -> u8 {
+    if server && has_from && !from_eq_remote {
+        if !has_remote {
+            return 1;
+        }
+        if (migration || port_only) && confirmed && non_probing && largest {
+            return 2;
+        }
+        return 0;
+    }
+    if not_validated && from_eq_remote {
+        return 3;
+    }
+    0
+}
+
+pub fn endpoint_should_probe_preferred(
+    server: bool,
+    has_local: bool,
+    preferred_contains_local: bool,
+    path_local_eq: bool,
+    confirmed: bool,
+    non_probing: bool,
+    largest: bool,
+    probe_local_eq: bool,
+) -> bool {
+    server
+        && has_local
+        && preferred_contains_local
+        && !path_local_eq
+        && confirmed
+        && non_probing
+        && largest
+        && !probe_local_eq
+}
+
+pub fn endpoint_raw_stream_budget(app_out_len: u64, overhead: u64) -> u64 {
+    if app_out_len < overhead {
+        return 0;
+    }
+    wrapping_sub(app_out_len, overhead)
 }

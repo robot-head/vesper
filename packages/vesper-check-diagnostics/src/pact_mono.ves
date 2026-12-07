@@ -12,13 +12,14 @@
 // other module answers `None`, which declines it as before.
 
 use @vesper/ast::{
-    Ast, ListRef, BoundNode, ConfNode, ExprNode, GenericNode, ItemNode, TraitRefNode, TypeNode,
-    WhereNode, expr_at, list_at, list_len, none, type_at
+    Ast, ListRef, BoundNode, ConfNode, EffectNode, EffectsNode, ExprNode, GenericNode, ImplNode,
+    ItemNode, TraitRefNode, TypeNode, WhereNode, expr_at, list_at, list_len, none, type_at,
+    type_name
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{
     ANSWER_A, ANSWER_END, ANSWER_FUNCTION, ANSWER_KIND, ANSWER_START, ANSWER_WIDTH, CALL_ROW_COUNT,
-    CALL_ROW_WIDTH, CALL_VAR_NAME, CALL_VAR_TYPE, CALL_VAR_WIDTH, Ck
+    BOX_ROW_WIDTH, CALL_ROW_WIDTH, CALL_VAR_NAME, CALL_VAR_TYPE, CALL_VAR_WIDTH, Ck
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
@@ -26,7 +27,10 @@ use @vesper/check-data::util::{add, n32, put_text_words, u32_at, u64_at, w};
 use @vesper/check-pact::{MonoPlan, session_is_ok, session_mono_plan, session_open};
 use @vesper/check-world::{pact_session_input_words_of};
 use @vesper-std/arena::{idx_from_raw};
-use self::pact_ast::{InstancePlan, bounded_conformance_of, fn_at, instance_plan_new};
+use self::pact_ast::{
+    InstancePlan, bounded_conformance_of, fn_at, impl_at, impl_method_name, instance_plan_new,
+    is_dyn_parameter
+};
 use self::trait_scope::{model_scopes_at};
 
 // `ItemNode::kind`.
@@ -36,15 +40,19 @@ const ITEM_IMPL: u8 = 4;
 // `ExprNode::kind`.
 const EX_NAME: u8 = 2;
 const EX_CALL: u8 = 6;
+const EX_FIELD: u8 = 7;
+const EX_UNARY: u8 = 10;
 
 // `TypeNode::kind` of the first pass module's own types.
 const TYPE_NAMED: u8 = 1;
 const TYPE_TUPLE: u8 = 2;
+const TYPE_ROW: u8 = 4;
 
 // The type words (`read_q_types`): a literal (sign, magnitude), a named
 // type, a tuple.
 const TYPE_WORD_LITERAL: u64 = 0;
 const TYPE_WORD_NAMED: u64 = 1;
+const TYPE_WORD_ROW: u64 = 4;
 const TYPE_WORD_TUPLE: u64 = 2;
 
 const NONE32: u32 = 4294967295;
@@ -53,7 +61,11 @@ const NO_ADT: u32 = 4294967295;
 // The call kind of core typing's `Ex`.
 const CK_EX_CALL: u8 = 9;
 const NONE64: u64 = 18446744073709551615;
+// `callee_of`: a method call whose receiver the plan cannot name.
+const UNRESOLVED_CALL: u64 = 18446744073709551614;
 
+// Between a type and its method in a method's plan name.
+const MEMBER_SEPARATOR: Str = "::";
 const WORD_BYTES: u64 = 8;
 const BYTE_MASK: u64 = 255;
 const BYTE_BITS: u32 = 8;
@@ -127,6 +139,43 @@ fn enc_type(inout e: Enc, in types: Types, in names: Names, ty: u32) -> u64 {
         }
         words.push(args.len());
         words.extend(in args.as_slice());
+    } else if node.kind == TyKind::Row {
+        // `read_q_row`: the effects (label word, name, arguments), then the
+        // tail; a label or tail is its name's index + 1, or 0.
+        let row = types.row(node.r2);
+        let mut effects = ChunkSeq::new[u64]();
+        for i in 0..w(row.n) {
+            let eff = types.effect_at(add(w(row.a), i));
+            let mut args = ChunkSeq::new[u64]();
+            for j in 0..w(eff.n) {
+                let arg = enc_type(
+                    inout e,
+                    in types,
+                    in names,
+                    u32_at(in types.items, add(w(eff.a), j))
+                );
+                args.push(arg);
+            }
+            if eff.label == 0 {
+                effects.push(0);
+            } else {
+                let label = enc_symbol(inout e, in names, wrapping_sub(eff.label, 1));
+                effects.push(add(label, 1));
+            }
+            let name = enc_symbol(inout e, in names, eff.name);
+            effects.push(name);
+            effects.push(args.len());
+            effects.extend(in args.as_slice());
+        }
+        words.push(TYPE_WORD_ROW);
+        words.push(w(row.n));
+        words.extend(in effects.as_slice());
+        if row.tail == 0 {
+            words.push(0);
+        } else {
+            let tail = enc_symbol(inout e, in names, wrapping_sub(row.tail, 1));
+            words.push(add(tail, 1));
+        }
     } else {
         e.failed = true;
         return 0;
@@ -159,6 +208,48 @@ fn enc_ast_type(inout e: Enc, in a: Ast, t: u32) -> u64 {
             args.push(arg);
         }
         words.push(TYPE_WORD_TUPLE);
+    } else if n.kind == TYPE_ROW {
+        // As `enc_type`'s rows: the written instances, then the tail.
+        let row = a.effects
+            .get_or(idx_from_raw[EffectsNode](n.a), EffectsNode { instances: 0, tail: none() });
+        let mut effects = ChunkSeq::new[u64]();
+        for i in 0..list_len(in a, row.instances) {
+            let eff = a.effect_nodes.get_or(
+                idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
+                EffectNode { label: none(), name: none(), args: 0 }
+            );
+            let mut eff_args = ChunkSeq::new[u64]();
+            for j in 0..list_len(in a, eff.args) {
+                let arg = enc_ast_type(inout e, in a, list_at(in a, eff.args, j));
+                eff_args.push(arg);
+            }
+            if eff.label == none() {
+                effects.push(0);
+            } else {
+                let label_text = name_text(in a, eff.label);
+                let label = enc_name(inout e, label_text.as_bytes());
+                effects.push(add(label, 1));
+            }
+            let name_text_of = name_text(in a, eff.name);
+            let name = enc_name(inout e, name_text_of.as_bytes());
+            effects.push(name);
+            effects.push(eff_args.len());
+            effects.extend(in eff_args.as_slice());
+        }
+        words.push(TYPE_WORD_ROW);
+        words.push(list_len(in a, row.instances));
+        words.extend(in effects.as_slice());
+        if row.tail == none() {
+            words.push(0);
+        } else {
+            let tail_text = name_text(in a, row.tail);
+            let tail = enc_name(inout e, tail_text.as_bytes());
+            words.push(add(tail, 1));
+        }
+        let at = e.type_count;
+        e.type_count = add(at, 1);
+        e.types.extend(in words.as_slice());
+        return at;
     } else {
         e.failed = true;
         return 0;
@@ -230,9 +321,54 @@ fn same_text(x: Slice[u8], y: Slice[u8]) -> bool {
     true
 }
 
+// The inherent impl that function `f` is a method of: its node, or `NONE32`.
+fn impl_of(in a: Ast, f: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let item = item_at(in a, u32_at(in a.m_items, i));
+        if item.kind != ITEM_IMPL {
+            continue;
+        }
+        let imp = impl_at(in a, item.node);
+        for j in 0..list_len(in a, imp.methods) {
+            if list_at(in a, imp.methods, j) == f {
+                return item.node;
+            }
+        }
+    }
+    NONE32
+}
+
+// The name the plan gives function `f`: `Type::method` for a method of an
+// inherent impl (`collect_mono_funcs`), else its own.
+fn plan_name(in a: Ast, f: u32) -> String {
+    let node = fn_at(in a, f);
+    let imp = impl_of(in a, f);
+    if imp == NONE32 {
+        return name_text(in a, node.name);
+    }
+    impl_method_name(in a, type_name(in a, impl_at(in a, imp).ty), node.name)
+}
+
+// The type parameters of function `f` in the plan: its impl's, then its own.
+fn plan_generics(in a: Ast, f: u32) -> ChunkSeq[u32] {
+    let mut ids = ChunkSeq::new[u32]();
+    let imp = impl_of(in a, f);
+    if imp != NONE32 {
+        let leading = impl_at(in a, imp).generics;
+        for g in 0..list_len(in a, leading) {
+            ids.push(list_at(in a, leading, g));
+        }
+    }
+    let own = fn_at(in a, f).generics;
+    for g in 0..list_len(in a, own) {
+        ids.push(list_at(in a, own, g));
+    }
+    ids
+}
+
 fn fn_name_less(in a: Ast, x: u32, y: u32) -> bool {
-    let p = name_text(in a, fn_at(in a, x).name);
-    let q = name_text(in a, fn_at(in a, y).name);
+    let p = plan_name(in a, x);
+    let q = plan_name(in a, y);
     text_less(p.as_bytes(), q.as_bytes())
 }
 
@@ -259,15 +395,21 @@ fn trait_ref_at(in a: Ast, id: u32) -> TraitRefNode {
     )
 }
 
-// The functions of the module, by name (`collect_mono_funcs` is a `BTreeMap`),
-// or `None` for a module with inherent methods, which the plan input names
-// differently.
+// The functions of the module and the methods of its inherent impls, by plan
+// name (`collect_mono_funcs` is a `BTreeMap`), or `None` for an impl whose
+// type is not a named type.
 fn sorted_functions(in a: Ast) -> Option[ChunkSeq[u32]] {
     let mut all = ChunkSeq::new[u32]();
     for i in 0..a.m_items.len() {
         let item = item_at(in a, u32_at(in a.m_items, i));
         if item.kind == ITEM_IMPL {
-            return Option::None;
+            let imp = impl_at(in a, item.node);
+            if type_name(in a, imp.ty) == none() {
+                return Option::None;
+            }
+            for j in 0..list_len(in a, imp.methods) {
+                all.push(list_at(in a, imp.methods, j));
+            }
         }
         if item.kind == ITEM_FN {
             all.push(item.node);
@@ -301,7 +443,7 @@ fn sorted_functions(in a: Ast) -> Option[ChunkSeq[u32]] {
 // The index of the function named like `text`, or NONE64.
 fn function_named(in a: Ast, in fns: ChunkSeq[u32], in text: ChunkSeq[u8]) -> u64 {
     for i in 0..fns.len() {
-        let name = name_text(in a, fn_at(in a, u32_at(in fns, i)).name);
+        let name = plan_name(in a, u32_at(in fns, i));
         if same_text(name.as_bytes(), text.as_slice()) {
             return i;
         }
@@ -329,6 +471,9 @@ fn callee_of(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], start: u64, end: u64) 
             continue;
         }
         let callee = expr_at(in a, n.a);
+        if callee.kind == EX_FIELD {
+            return method_callee(in ck, in a, in fns, callee);
+        }
         if callee.kind != EX_NAME {
             continue;
         }
@@ -338,6 +483,49 @@ fn callee_of(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], start: u64, end: u64) 
         return function_named(in a, in fns, in text);
     }
     NONE64
+}
+
+// The head type name of the expression spanning `start..end` in core typing's
+// expression types (`world.types`), or an empty text.
+fn typed_head(in ck: Ck, start: u64, end: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    for e in 0..ck.exs.len() {
+        let ex = ck.ex(n32(e));
+        if ex.start != start || ex.end != end || e >= ck.ex_types.len() {
+            continue;
+        }
+        let node = ck.ctx.types.node(u32_at(in ck.ex_types, e));
+        if node.kind == TyKind::Named {
+            ck.ctx.names.write(node.name, inout text);
+            return text;
+        }
+    }
+    text
+}
+
+// The method of an inherent impl a call `receiver.method(..)` applies:
+// `Mono::callee`'s `Type::method` of the receiver's type. NONE64 when that is
+// no function of the module; `UNRESOLVED_CALL` when the receiver's type is not
+// known here and a method of that name exists.
+fn method_callee(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], callee: ExprNode) -> u64 {
+    let mut receiver = expr_at(in a, callee.a);
+    if receiver.kind == EX_UNARY {
+        receiver = expr_at(in a, receiver.b);
+    }
+    let method = name_text(in a, callee.b);
+    let mut key = typed_head(in ck, w(receiver.start), w(receiver.end));
+    if key.len() == 0 {
+        for i in 0..fns.len() {
+            let f = u32_at(in fns, i);
+            if impl_of(in a, f) != NONE32 && name_text(in a, fn_at(in a, f).name) == method {
+                return UNRESOLVED_CALL;
+            }
+        }
+        return NONE64;
+    }
+    key.extend(MEMBER_SEPARATOR.as_bytes());
+    key.extend(method.as_bytes());
+    function_named(in a, in fns, in key)
 }
 
 // Whether a name of a module function is used other than as a callee (a
@@ -463,7 +651,7 @@ fn type_bound_rows(
         let owner = name_text(in original, b.owner);
         let mut on_function = false;
         for k in 0..fns.len() {
-            let name = name_text(in a, fn_at(in a, u32_at(in fns, k)).name);
+            let name = plan_name(in a, u32_at(in fns, k));
             if same_text(name.as_bytes(), owner.as_bytes()) {
                 on_function = true;
             }
@@ -675,7 +863,8 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
     body.push(fns.len());
     for fi in 0..fns.len() {
         let f = fn_at(in a, u32_at(in fns, fi));
-        let name = name_text(in a, f.name);
+        let name = plan_name(in a, u32_at(in fns, fi));
+        let generic_ids = plan_generics(in a, u32_at(in fns, fi));
         let name_word = enc_name(inout e, name.as_bytes());
         body.push(name_word);
         body.push(w(f.start));
@@ -683,10 +872,10 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
         // The context header: generics with their bounds, then the bounds
         // on other types (none in the subset) and the model scopes (none).
         let owned = owner_bounds(in original, name);
-        let count = list_len(in a, f.generics);
+        let count = generic_ids.len();
         body.push(count);
         for g in 0..count {
-            let generic = generic_at(in a, list_at(in a, f.generics, g));
+            let generic = generic_at(in a, u32_at(in generic_ids, g));
             let generic_name = name_text(in a, generic.name);
             let word = enc_name(inout e, generic_name.as_bytes());
             body.push(word);
@@ -713,7 +902,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
             let b = owned.try_get(k).unwrap_or(OwnedBound { param: none(), trait_ref: none() });
             let mut on_generic = false;
             for g in 0..count {
-                let generic = generic_at(in a, list_at(in a, f.generics, g));
+                let generic = generic_at(in a, u32_at(in generic_ids, g));
                 if name_text(in a, generic.name) == name_text(in original, b.param) {
                     on_generic = true;
                 }
@@ -725,9 +914,19 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
         body.push(0);
         body.push(0);
         // The non-`dyn` bounds, in declaration order: trait, bounded type.
-        body.push(owned.len());
+        let mut plain_bounds = 0;
         for k in 0..owned.len() {
             let b = owned.try_get(k).unwrap_or(OwnedBound { param: none(), trait_ref: none() });
+            if !is_dyn_parameter(in original, b.param) {
+                plain_bounds = add(plain_bounds, 1);
+            }
+        }
+        body.push(plain_bounds);
+        for k in 0..owned.len() {
+            let b = owned.try_get(k).unwrap_or(OwnedBound { param: none(), trait_ref: none() });
+            if is_dyn_parameter(in original, b.param) {
+                continue;
+            }
             let tr = trait_ref_at(in original, b.trait_ref);
             let trait_name = name_text(in original, tr.name);
             let trait_word = enc_name(inout e, trait_name.as_bytes());
@@ -803,6 +1002,9 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
                 u64_at(in rows, row),
                 u64_at(in rows, add(row, 1))
             );
+            if callee == UNRESOLVED_CALL {
+                return Option::None;
+            }
             if callee == NONE64 {
                 continue;
             }
@@ -872,8 +1074,64 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
             return Option::None;
         }
     }
-    for _ in 0..fns.len() {
-        body.push(0);
+    // Whether each function has a `dyn` parameter (`has_dyn`).
+    for fi in 0..fns.len() {
+        let f = fn_at(in a, u32_at(in fns, fi));
+        let mut has_dyn = false;
+        for g in 0..list_len(in a, f.generics) {
+            if is_dyn_parameter(in a, generic_at(in a, list_at(in a, f.generics, g)).name) {
+                has_dyn = true;
+            }
+        }
+        body.push(if has_dyn { 1 } else { 0 });
+    }
+    // The boxed-object coercions of each function (`box_coercions_in`): the
+    // call span, the value type and the trait name.
+    for fi in 0..fns.len() {
+        let f = fn_at(in a, u32_at(in fns, fi));
+        let mut count: u64 = 0;
+        for r in 0..ck.box_coercions.len() / BOX_ROW_WIDTH {
+            let row = wrapping_mul(r, BOX_ROW_WIDTH);
+            let start = u64_at(in ck.box_coercions, row);
+            let end = u64_at(in ck.box_coercions, add(row, 1));
+            if start >= w(f.start) && end <= w(f.end) {
+                count = add(count, 1);
+            }
+        }
+        body.push(count);
+        for r in 0..ck.box_coercions.len() / BOX_ROW_WIDTH {
+            let row = wrapping_mul(r, BOX_ROW_WIDTH);
+            let start = u64_at(in ck.box_coercions, row);
+            let end = u64_at(in ck.box_coercions, add(row, 1));
+            if start < w(f.start) || end > w(f.end) {
+                continue;
+            }
+            // A model in scope would change the conformance the vtable uses,
+            // and a trait with arguments has no vtable here.
+            let box_layers = model_scopes_at(in original, start);
+            if box_layers.len() != 0 {
+                return Option::None;
+            }
+            let trait_ty = n32(u64_at(in ck.box_coercions, add(row, 3)));
+            let trait_node = ck.ctx.types.node(trait_ty);
+            if trait_node.kind != TyKind::Named || trait_node.n != 0 {
+                return Option::None;
+            }
+            body.push(start);
+            body.push(end);
+            let ty_word = enc_type(
+                inout e,
+                in ck.ctx.types,
+                in ck.ctx.names,
+                n32(u64_at(in ck.box_coercions, add(row, 2)))
+            );
+            body.push(ty_word);
+            let name_word = enc_symbol(inout e, in ck.ctx.names, trait_node.name);
+            body.push(name_word);
+        }
+    }
+    if e.failed {
+        return Option::None;
     }
     let mut words = ChunkSeq::new[u64]();
     words.push(e.name_count);
@@ -908,6 +1166,9 @@ fn list_of(inout b: Ast, in items: ChunkSeq[u32]) -> u32 {
 // plan does not spell (literals are defaulted before they reach an instance).
 fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
     let node = types.node(ty);
+    if node.kind == TyKind::Row {
+        return row_into(inout b, in types, in names, node.r2);
+    }
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return none();
     }
@@ -925,6 +1186,47 @@ fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
     }
     let name = intern_text(inout b, in names, node.name);
     b.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: list, c: 0, d: 0 }).raw()
+}
+
+// The row `row_id` of `types` as a row type node of `b`: its instances (label,
+// effect, arguments) and its tail variable; `none()` for an argument the plan
+// does not spell.
+fn row_into(inout b: Ast, in types: Types, in names: Names, row_id: u32) -> u32 {
+    let row = types.row(row_id);
+    let mut instances = ChunkSeq::new[u32]();
+    for i in 0..w(row.n) {
+        let eff = types.effect_at(add(w(row.a), i));
+        let mut args = ChunkSeq::new[u32]();
+        for j in 0..w(eff.n) {
+            let arg = type_into(
+                inout b,
+                in types,
+                in names,
+                u32_at(in types.items, add(w(eff.a), j))
+            );
+            if arg == none() {
+                return none();
+            }
+            args.push(arg);
+        }
+        let label = if eff.label == 0 {
+            none()
+        } else {
+            intern_text(inout b, in names, wrapping_sub(eff.label, 1))
+        };
+        let name = intern_text(inout b, in names, eff.name);
+        let list = list_of(inout b, in args);
+        instances
+            .push(b.effect_nodes.alloc(EffectNode { label: label, name: name, args: list }).raw());
+    }
+    let list = list_of(inout b, in instances);
+    let tail = if row.tail == 0 {
+        none()
+    } else {
+        intern_text(inout b, in names, wrapping_sub(row.tail, 1))
+    };
+    let effects = b.effects.alloc(EffectsNode { instances: list, tail: tail }).raw();
+    b.types.alloc(TypeNode { kind: TYPE_ROW, a: effects, b: none(), c: none(), d: none() }).raw()
 }
 
 // `plan` over the names and types of `sess` as an `InstancePlan` of `b`.

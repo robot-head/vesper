@@ -332,46 +332,20 @@ pub(crate) fn param_name(pass: Pass, ty: &Type) -> String {
 }
 
 pub(crate) fn validate(world: &World, scenario: Scenario) -> Result<Plan, ScenarioError> {
-    if scenario.format != SCENARIO_FORMAT {
+    if !crate::port::sim_valid_scenario_format(&scenario.format) {
         return fail(format!("unknown format {:?}", scenario.format));
     }
     let warp = scenario.model.as_ref().map(|m| m.warp.is_some());
-    match (scenario.version, warp) {
-        (SCENARIO_VERSION, None)
-        | (MODEL_SCENARIO_VERSION, Some(false))
-        | (WARP_SCENARIO_VERSION, Some(true)) => {}
-        (SCENARIO_VERSION, Some(_)) => {
-            return fail("scenario version 1 has no model section; use version 2");
-        }
-        (MODEL_SCENARIO_VERSION, None) => {
-            return fail("scenario version 2 requires a model section");
-        }
-        (MODEL_SCENARIO_VERSION, Some(true)) => {
-            return fail("a warp section needs scenario version 3");
-        }
-        (WARP_SCENARIO_VERSION, _) => {
-            return fail("scenario version 3 requires a model with a warp section");
-        }
-        (version, _) => return fail(format!("unsupported scenario version {version}")),
-    }
     let limits = &scenario.limits;
-    if scenario.runtime.fuel == 0 || scenario.runtime.fuel > MAX_FUEL {
-        return fail(format!("runtime fuel must be in 1..={MAX_FUEL}"));
-    }
-    if limits.max_operations_per_task == 0 || limits.max_operations_per_task > MAX_OPERATIONS {
-        return fail(format!(
-            "max_operations_per_task must be in 1..={MAX_OPERATIONS}"
-        ));
-    }
-    if limits.max_dispatches == 0 || limits.max_dispatches > MAX_DISPATCHES {
-        return fail(format!("max_dispatches must be in 1..={MAX_DISPATCHES}"));
-    }
-    if scenario.tasks.is_empty() || scenario.tasks.len() > MAX_TASKS {
-        return fail(format!("a scenario needs 1..={MAX_TASKS} tasks"));
-    }
-    if scenario.bindings.len() > MAX_BINDINGS {
-        return fail(format!("at most {MAX_BINDINGS} bindings are allowed"));
-    }
+    validate_header_and_limits(
+        scenario.version,
+        warp,
+        scenario.runtime.fuel,
+        limits.max_operations_per_task,
+        limits.max_dispatches,
+        scenario.tasks.len(),
+        scenario.bindings.len(),
+    )?;
     let restart_specs: Vec<&TaskSpec> = scenario
         .model
         .iter()
@@ -383,15 +357,26 @@ pub(crate) fn validate(world: &World, scenario: Scenario) -> Result<Plan, Scenar
         .chain(restart_specs.iter().copied())
         .map(|t| t.script.len())
         .sum();
-    if entries > MAX_SCRIPT_ENTRIES {
-        return fail(format!(
-            "at most {MAX_SCRIPT_ENTRIES} script entries are allowed"
-        ));
-    }
-    if scenario.tasks.len() + restart_specs.len() > MAX_TASKS {
-        return fail(format!(
-            "at most {MAX_TASKS} task specifications (initial plus restart) are allowed"
-        ));
+    const COUNTS_OK: u32 = 0;
+    const COUNTS_BAD_SCRIPTS: u32 = 1;
+    const COUNTS_BAD_TASKS: u32 = 2;
+    match crate::port::sim_validate_scenario_counts(
+        entries as u64,
+        scenario.tasks.len() as u64,
+        restart_specs.len() as u64,
+    ) {
+        COUNTS_OK => {}
+        COUNTS_BAD_SCRIPTS => {
+            return fail(format!(
+                "at most {MAX_SCRIPT_ENTRIES} script entries are allowed"
+            ));
+        }
+        COUNTS_BAD_TASKS => {
+            return fail(format!(
+                "at most {MAX_TASKS} task specifications (initial plus restart) are allowed"
+            ));
+        }
+        other => unreachable!("unexpected sim_validate_scenario_counts code {other}"),
     }
     let model = match &scenario.model {
         Some(spec) => Some(
@@ -951,10 +936,7 @@ fn task_plan(
     restart: bool,
     names: &mut BTreeSet<String>,
 ) -> Result<TaskPlan, ScenarioError> {
-    if task.name.is_empty()
-        || task.name.contains(INSTANCE_SEPARATOR)
-        || !names.insert(task.name.clone())
-    {
+    if !crate::port::sim_valid_task_name(&task.name) || !names.insert(task.name.clone()) {
         return fail(format!(
             "task names must be unique, non-empty and free of '@': {:?}",
             task.name
@@ -1021,7 +1003,7 @@ fn task_plan(
             }
         }
     }
-    if function.params.len() != task.arguments.len() {
+    if !crate::port::sim_valid_arity(function.params.len() as u64, task.arguments.len() as u64) {
         return Err(context(format!(
             "{} takes {} arguments",
             task.entry,
@@ -1057,7 +1039,7 @@ fn task_plan(
                     entry.effect, entry.operation
                 ))
             })?;
-        if entry.arguments.len() != bound.params.len() {
+        if !crate::port::sim_valid_arity(bound.params.len() as u64, entry.arguments.len() as u64) {
             return Err(context("argument count differs from the signature".into()));
         }
         let mut arguments = vec![];
@@ -1096,9 +1078,9 @@ fn task_plan(
         });
     }
     let cancel_after = match &task.cancel {
-        Some(CancelSpec {
-            after_submissions: 0,
-        }) => return Err(context("after_submissions must be at least 1".into())),
+        Some(spec) if !crate::port::sim_valid_cancel_after(spec.after_submissions) => {
+            return Err(context("after_submissions must be at least 1".into()));
+        }
         Some(spec) => Some(spec.after_submissions),
         None => None,
     };
@@ -1156,38 +1138,221 @@ fn supported(world: &World, ty: &Type) -> Result<(), String> {
     walk(world, ty, &mut BTreeSet::new())
 }
 
-/// Deterministic JSON with recursively sorted object keys.
+/// Deterministic JSON with recursively sorted object keys, computed by the
+/// Vesper port (port/src/json.ves) from the compact serde_json text.
 pub(crate) fn canonical(json: &Json) -> String {
-    fn write(json: &Json, out: &mut String) {
-        match json {
-            Json::Object(map) => {
-                out.push('{');
-                let mut keys: Vec<_> = map.keys().collect();
-                keys.sort();
-                for (i, key) in keys.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&Json::String(key.clone()).to_string());
-                    out.push(':');
-                    write(&map[key], out);
-                }
-                out.push('}');
-            }
-            Json::Array(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write(item, out);
-                }
-                out.push(']');
-            }
-            other => out.push_str(&other.to_string()),
+    let (is_json, bytes) = crate::port::sim_canonical_json(&json.to_string());
+    assert!(is_json, "serde_json writes JSON with unique object keys");
+    String::from_utf8(bytes).expect("canonical JSON reorders whole members of UTF-8 text")
+}
+
+fn validate_header_and_limits(
+    version: u32,
+    warp: Option<bool>,
+    fuel: u64,
+    max_operations_per_task: u64,
+    max_dispatches: u64,
+    task_count: usize,
+    binding_count: usize,
+) -> Result<(), ScenarioError> {
+    const HDR_OK: u32 = 0;
+    const HDR_V1_HAS_MODEL: u32 = 1;
+    const HDR_V2_NEEDS_MODEL: u32 = 2;
+    const HDR_V2_HAS_WARP: u32 = 3;
+    const HDR_V3_NEEDS_WARP: u32 = 4;
+    const HDR_BAD_VERSION: u32 = 5;
+    const HDR_BAD_FUEL: u32 = 6;
+    const HDR_BAD_OPS: u32 = 7;
+    const HDR_BAD_DISPATCHES: u32 = 8;
+    const HDR_BAD_TASKS: u32 = 9;
+
+    let status = crate::port::sim_validate_scenario_header(
+        version,
+        warp.is_some(),
+        warp.unwrap_or(false),
+        fuel,
+        max_operations_per_task,
+        max_dispatches,
+        task_count as u64,
+        binding_count as u64,
+    );
+    match status {
+        HDR_OK => Ok(()),
+        HDR_V1_HAS_MODEL => fail("scenario version 1 has no model section; use version 2"),
+        HDR_V2_NEEDS_MODEL => fail("scenario version 2 requires a model section"),
+        HDR_V2_HAS_WARP => fail("a warp section needs scenario version 3"),
+        HDR_V3_NEEDS_WARP => fail("scenario version 3 requires a model with a warp section"),
+        HDR_BAD_VERSION => fail(format!("unsupported scenario version {version}")),
+        HDR_BAD_FUEL => fail(format!("runtime fuel must be in 1..={MAX_FUEL}")),
+        HDR_BAD_OPS => fail(format!(
+            "max_operations_per_task must be in 1..={MAX_OPERATIONS}"
+        )),
+        HDR_BAD_DISPATCHES => fail(format!("max_dispatches must be in 1..={MAX_DISPATCHES}")),
+        HDR_BAD_TASKS => fail(format!("a scenario needs 1..={MAX_TASKS} tasks")),
+        _ => fail(format!("at most {MAX_BINDINGS} bindings are allowed")),
+    }
+}
+
+#[cfg(test)]
+fn validate_header_and_limits_rust(
+    version: u32,
+    warp: Option<bool>,
+    fuel: u64,
+    max_operations_per_task: u64,
+    max_dispatches: u64,
+    task_count: usize,
+    binding_count: usize,
+) -> Result<(), ScenarioError> {
+    match (version, warp) {
+        (SCENARIO_VERSION, None)
+        | (MODEL_SCENARIO_VERSION, Some(false))
+        | (WARP_SCENARIO_VERSION, Some(true)) => {}
+        (SCENARIO_VERSION, Some(_)) => {
+            return fail("scenario version 1 has no model section; use version 2");
+        }
+        (MODEL_SCENARIO_VERSION, None) => {
+            return fail("scenario version 2 requires a model section");
+        }
+        (MODEL_SCENARIO_VERSION, Some(true)) => {
+            return fail("a warp section needs scenario version 3");
+        }
+        (WARP_SCENARIO_VERSION, _) => {
+            return fail("scenario version 3 requires a model with a warp section");
+        }
+        (version, _) => return fail(format!("unsupported scenario version {version}")),
+    }
+    if fuel == 0 || fuel > MAX_FUEL {
+        return fail(format!("runtime fuel must be in 1..={MAX_FUEL}"));
+    }
+    if max_operations_per_task == 0 || max_operations_per_task > MAX_OPERATIONS {
+        return fail(format!(
+            "max_operations_per_task must be in 1..={MAX_OPERATIONS}"
+        ));
+    }
+    if max_dispatches == 0 || max_dispatches > MAX_DISPATCHES {
+        return fail(format!("max_dispatches must be in 1..={MAX_DISPATCHES}"));
+    }
+    if task_count == 0 || task_count > MAX_TASKS {
+        return fail(format!("a scenario needs 1..={MAX_TASKS} tasks"));
+    }
+    if binding_count > MAX_BINDINGS {
+        return fail(format!("at most {MAX_BINDINGS} bindings are allowed"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scenario_header_validation_matches_rust() {
+        let cases = [
+            (1, None, 100, 10, 10, 1, 0),
+            (1, Some(false), 100, 10, 10, 1, 0),
+            (2, None, 100, 10, 10, 1, 0),
+            (2, Some(false), 100, 10, 10, 1, 0),
+            (2, Some(true), 100, 10, 10, 1, 0),
+            (3, Some(false), 100, 10, 10, 1, 0),
+            (3, Some(true), 100, 10, 10, 1, 0),
+            (4, None, 100, 10, 10, 1, 0),
+            (1, None, 0, 10, 10, 1, 0),
+            (1, None, MAX_FUEL + 1, 10, 10, 1, 0),
+            (1, None, 100, 0, 10, 1, 0),
+            (1, None, 100, MAX_OPERATIONS + 1, 10, 1, 0),
+            (1, None, 100, 10, 0, 1, 0),
+            (1, None, 100, 10, MAX_DISPATCHES + 1, 1, 0),
+            (1, None, 100, 10, 10, 0, 0),
+            (1, None, 100, 10, 10, MAX_TASKS + 1, 0),
+            (1, None, 100, 10, 10, 1, MAX_BINDINGS + 1),
+        ];
+        for (v, w, f, ops, disp, tasks, binds) in cases {
+            assert_eq!(
+                validate_header_and_limits(v, w, f, ops, disp, tasks, binds),
+                validate_header_and_limits_rust(v, w, f, ops, disp, tasks, binds),
+                "v={v}, w={w:?}, f={f}, ops={ops}, disp={disp}, tasks={tasks}, binds={binds}"
+            );
         }
     }
-    let mut out = String::new();
-    write(json, &mut out);
-    out
+
+    #[test]
+    fn task_name_validation_matches_rust() {
+        for name in ["", "@", "a@b", "worker-1", "@worker", "worker@", "main"] {
+            let rust_ok = !name.is_empty() && !name.contains(INSTANCE_SEPARATOR);
+            assert_eq!(
+                crate::port::sim_valid_task_name(name),
+                rust_ok,
+                "name={name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scenario_counts_validation_matches_rust() {
+        let cases = [
+            (0usize, 1usize, 0usize),
+            (MAX_SCRIPT_ENTRIES, MAX_TASKS, 0),
+            (MAX_SCRIPT_ENTRIES + 1, 1, 0),
+            (10, MAX_TASKS, 1),
+            (10, 32, 32),
+            (10, 32, 33),
+        ];
+        for (entries, initial, restart) in cases {
+            let rust_code = if entries > MAX_SCRIPT_ENTRIES {
+                1
+            } else if initial + restart > MAX_TASKS {
+                2
+            } else {
+                0
+            };
+            assert_eq!(
+                crate::port::sim_validate_scenario_counts(
+                    entries as u64,
+                    initial as u64,
+                    restart as u64,
+                ),
+                rust_code,
+                "entries={entries}, initial={initial}, restart={restart}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_after_matches_rust() {
+        for n in [0u64, 1, 2, u64::MAX] {
+            assert_eq!(
+                crate::port::sim_valid_cancel_after(n),
+                n > 0,
+                "after_submissions={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn scenario_format_matches_rust() {
+        for fmt in [
+            "",
+            SCENARIO_FORMAT,
+            "vesper-sim-scenari",
+            "vesper-sim-scenario-2",
+            "VESPER-SIM-SCENARIO",
+        ] {
+            assert_eq!(
+                crate::port::sim_valid_scenario_format(fmt),
+                fmt == SCENARIO_FORMAT,
+                "format={fmt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn arity_matches_rust() {
+        for (expected, actual) in [(0u64, 0u64), (0, 1), (3, 3), (3, 4), (u64::MAX, u64::MAX)] {
+            assert_eq!(
+                crate::port::sim_valid_arity(expected, actual),
+                actual == expected,
+                "expected={expected}, actual={actual}"
+            );
+        }
+    }
 }

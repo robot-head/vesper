@@ -40,6 +40,13 @@ struct Port {
     pretty: WordFunction,
     page: WordFunction,
     linked: WordFunction,
+    capabilities: WordFunction,
+    modes: WordFunction,
+    heatmaps: WordFunction,
+    footprints: WordFunction,
+    package_impls: WordFunction,
+    package_overview: WordFunction,
+    codex_badges: WordFunction,
 }
 
 static PORT: OnceLock<Port> = OnceLock::new();
@@ -58,6 +65,13 @@ fn port() -> &'static Port {
             pretty: compile("pretty_json"),
             page: compile("static_page"),
             linked: compile("linked_page"),
+            capabilities: compile("capabilities"),
+            modes: compile("mode_crossings"),
+            heatmaps: compile("heatmaps"),
+            footprints: compile("footprints"),
+            package_impls: compile("package_impls"),
+            package_overview: compile("package_overview"),
+            codex_badges: compile("codex_badges"),
         }
     })
 }
@@ -95,6 +109,24 @@ fn page_fn(request: &[u8]) -> Vec<u8> {
 }
 fn linked_fn(request: &[u8]) -> Vec<u8> {
     call_bytes(&port().linked, request)
+}
+fn capabilities_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().capabilities, request)
+}
+fn heatmaps_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().heatmaps, request)
+}
+fn footprints_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().footprints, request)
+}
+fn package_impls_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().package_impls, request)
+}
+fn package_overview_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().package_overview, request)
+}
+fn codex_badges_fn(request: &[u8]) -> Vec<u8> {
+    call_bytes(&port().codex_badges, request)
 }
 
 const TABLE: swap::RenderTable = swap::RenderTable {
@@ -765,4 +797,654 @@ fn speed() {
         values.len(),
         b.as_secs_f64() / a.as_secs_f64()
     );
+}
+
+#[test]
+fn capabilities_match_rust() {
+    use vesper_doc::capabilities::{
+        Capabilities, Capability, CapabilityBadge, ItemCapabilities, PackageCapabilities,
+        WcsdStackBound, capabilities, package, render,
+    };
+
+    #[derive(Serialize)]
+    struct CapsInput<'a> {
+        caps: &'a Capabilities,
+        package: Option<&'a PackageCapabilities>,
+    }
+
+    let synth_caps = Capabilities {
+        items: vec![
+            ItemCapabilities {
+                item: "pure_fn<T>".to_string(),
+                effects: vec![],
+                badges: vec![
+                    CapabilityBadge {
+                        capability: Capability::Pure,
+                        evidence: "eff [] & \"verified\"".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::ZeroAlloc,
+                        evidence: "no Alloc".to_string(),
+                    },
+                ],
+                undetermined: None,
+                wcsd_stack: Some(WcsdStackBound {
+                    target: "x86_64".to_string(),
+                    worst_case_bytes: Some(128),
+                    worst_path: vec!["pure_fn".to_string(), "helper<A&B>".to_string()],
+                    unavailable_reason: None,
+                }),
+            },
+            ItemCapabilities {
+                item: "rt_fn".to_string(),
+                effects: vec![
+                    "Realtime".to_string(),
+                    "ConstTime".to_string(),
+                    "DetFloat".to_string(),
+                ],
+                badges: vec![
+                    CapabilityBadge {
+                        capability: Capability::UncancellableLinearIo,
+                        evidence: "linear".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::AbortableCheckpoint,
+                        evidence: "tx's".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::ConstantTime,
+                        evidence: "secret-flow".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::HardRealtime,
+                        evidence: "realtime".to_string(),
+                    },
+                    CapabilityBadge {
+                        capability: Capability::DeterministicFloat,
+                        evidence: "detfloat".to_string(),
+                    },
+                ],
+                undetermined: None,
+                wcsd_stack: Some(WcsdStackBound {
+                    target: "aarch64".to_string(),
+                    worst_case_bytes: Some(64),
+                    worst_path: vec![],
+                    unavailable_reason: None,
+                }),
+            },
+            ItemCapabilities {
+                item: "open_fn".to_string(),
+                effects: vec!["Fail".to_string()],
+                badges: vec![],
+                undetermined: Some("open row '..r'".to_string()),
+                wcsd_stack: Some(WcsdStackBound {
+                    target: "wasm32".to_string(),
+                    worst_case_bytes: None,
+                    worst_path: vec![],
+                    unavailable_reason: Some("dynamic <call>".to_string()),
+                }),
+            },
+        ],
+    };
+
+    let synth_pkg_some = PackageCapabilities {
+        ceiling: Some(vec!["Realtime".to_string(), "ConstTime".to_string()]),
+        effects: vec![
+            "ConstTime".to_string(),
+            "Fail".to_string(),
+            "Realtime".to_string(),
+        ],
+        badges: vec![Capability::Pure, Capability::ZeroAlloc],
+        outside_ceiling: vec![("open_fn".to_string(), "Fail&More".to_string())],
+        undetermined: vec!["open_fn".to_string()],
+    };
+    let synth_pkg_none = PackageCapabilities {
+        ceiling: None,
+        effects: vec![],
+        badges: vec![],
+        outside_ceiling: vec![],
+        undetermined: vec![],
+    };
+
+    let mut cases: Vec<(Capabilities, Option<PackageCapabilities>)> = vec![
+        (Capabilities::default(), None),
+        (synth_caps.clone(), Some(synth_pkg_some)),
+        (synth_caps, Some(synth_pkg_none)),
+    ];
+
+    for path in sources() {
+        let Some(report) = cli_report(&path) else {
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        let doc_val = value.get("document").unwrap_or(&value);
+        if let Ok(doc) = serde_json::from_value::<Document>(doc_val.clone()) {
+            let caps = capabilities(&doc.functions, None);
+            let pkg = package(
+                &caps.items,
+                Some(&["Alloc".to_string(), "Fail".to_string()]),
+            );
+            cases.push((caps, Some(pkg)));
+        }
+    }
+
+    port();
+    for (idx, (caps, pkg)) in cases.iter().enumerate() {
+        let rust_html = render(caps, pkg.as_ref());
+        let json = serde_json::to_vec(&CapsInput {
+            caps,
+            package: pkg.as_ref(),
+        })
+        .unwrap();
+        let raw = capabilities_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "case {idx} diverged");
+    }
+}
+
+fn modes_fn(input: &[u8]) -> Vec<u8> {
+    call_bytes(&port().modes, input)
+}
+
+#[test]
+fn mode_crossings_match_rust() {
+    use vesper_doc::Mode;
+    use vesper_doc::modes::{ModeCrossing, ModeCrossings, TypeParam, render, table};
+
+    let empty = ModeCrossings::default();
+    let rich = ModeCrossings {
+        tables: vec![
+            table(
+                "Box<T>",
+                "documented",
+                Mode::Affine,
+                vec![TypeParam {
+                    name: "T".into(),
+                    bound: Mode::Affine,
+                }],
+                |args| args[0].max(Mode::Affine),
+            ),
+            table(
+                "Pair",
+                "builtin",
+                Mode::Copy,
+                vec![
+                    TypeParam {
+                        name: "A".into(),
+                        bound: Mode::Linear,
+                    },
+                    TypeParam {
+                        name: "B".into(),
+                        bound: Mode::Linear,
+                    },
+                ],
+                |args| args[0].max(args[1]),
+            ),
+            ModeCrossing {
+                ty: "Big\"&<>'".into(),
+                origin: "documented".into(),
+                declared_mode: Mode::Linear,
+                params: (0..5)
+                    .map(|i| TypeParam {
+                        name: format!("P{i}"),
+                        bound: Mode::Linear,
+                    })
+                    .collect(),
+                rows: table(
+                    "Big",
+                    "documented",
+                    Mode::Linear,
+                    (0..5)
+                        .map(|i| TypeParam {
+                            name: format!("P{i}"),
+                            bound: Mode::Linear,
+                        })
+                        .collect(),
+                    |_| Mode::Linear,
+                )
+                .rows,
+                complete: false,
+            },
+        ],
+        unsupported: vec![("<R>".into(), "row \"poly\"".into())],
+    };
+
+    for (label, c) in [("empty", &empty), ("rich", &rich)] {
+        let rust_html = render(c);
+        let json = serde_json::to_vec(c).unwrap();
+        let vesper_html = String::from_utf8(swap::decode(modes_fn(&json)).unwrap()).unwrap();
+        assert_eq!(vesper_html, rust_html, "mismatch for {label}");
+    }
+}
+
+#[test]
+fn heatmaps_match_rust() {
+    use vesper_doc::Pass;
+    use vesper_doc::heatmap::{Access, FootprintRow, Heatmap, Heatmaps, heatmaps, render};
+
+    let mut cases: Vec<Heatmaps> = vec![
+        Heatmaps::default(),
+        Heatmaps {
+            heatmaps: vec![Heatmap {
+                ty: "Broker<A&B>".to_string(),
+                leaves: vec![
+                    "index".to_string(),
+                    "metrics".to_string(),
+                    "tag's".to_string(),
+                ],
+                rows: vec![
+                    FootprintRow {
+                        function: "update<T>".to_string(),
+                        parameter: "self's".to_string(),
+                        pass: Pass::Inout,
+                        selector: vec!["index".to_string(), "a&b".to_string()],
+                        cells: vec![Access::Write, Access::Free, Access::Read],
+                        free: vec!["metrics".to_string(), "tag's".to_string()],
+                        may_use: Some(vec![Access::Free, Access::Free, Access::Read]),
+                    },
+                    FootprintRow {
+                        function: "inspect".to_string(),
+                        parameter: "b".to_string(),
+                        pass: Pass::In,
+                        selector: vec![],
+                        cells: vec![Access::Read, Access::Consume, Access::Free],
+                        free: vec!["tag's".to_string()],
+                        may_use: Some(vec![Access::Read, Access::Free, Access::Free]),
+                    },
+                    FootprintRow {
+                        function: "close".to_string(),
+                        parameter: "b".to_string(),
+                        pass: Pass::Sink,
+                        selector: vec![],
+                        cells: vec![Access::Consume, Access::Free, Access::Write],
+                        free: vec![],
+                        may_use: None,
+                    },
+                ],
+                writers: vec![1, 0, 1],
+                readers: vec![1, 0, 1],
+                consumers: vec![1, 1, 0],
+                opaque: vec![("tag's".to_string(), "enum <T> & \"more\"".to_string())],
+            }],
+            unsupported: vec![("Pair<A>".to_string(), "generic & 'opaque'".to_string())],
+        },
+    ];
+
+    for path in sources() {
+        let Some(report) = cli_report(&path) else {
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        let doc_val = value.get("document").unwrap_or(&value);
+        if let Ok(doc) = serde_json::from_value::<Document>(doc_val.clone())
+            && let Ok(maps) = heatmaps(&doc.types, &doc.functions, Limits::default())
+        {
+            cases.push(maps);
+        }
+    }
+
+    port();
+    for (idx, maps) in cases.iter().enumerate() {
+        let rust_html = render(maps);
+        let json = serde_json::to_vec(maps).unwrap();
+        let raw = heatmaps_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "case {idx} diverged");
+    }
+}
+
+#[test]
+fn footprints_match_rust() {
+    use vesper_doc::Pass;
+    use vesper_doc::footprints::{FunctionMayUse, MayUseReport, ParamMayUse, PathUse, render};
+    use vesper_doc::heatmap::Access;
+
+    let mut cases: Vec<MayUseReport> = vec![
+        MayUseReport::default(),
+        MayUseReport {
+            functions: vec![
+                FunctionMayUse {
+                    function: "transfer<T&U>".to_string(),
+                    parameters: vec![
+                        ParamMayUse {
+                            parameter: "src's".to_string(),
+                            pass: Pass::Inout,
+                            declared: vec!["balance".to_string(), "tag".to_string()],
+                            uses: vec![
+                                PathUse {
+                                    path: "".to_string(),
+                                    access: Access::Read,
+                                },
+                                PathUse {
+                                    path: "balance.cents".to_string(),
+                                    access: Access::Write,
+                                },
+                            ],
+                            unused_declared: vec!["tag&meta".to_string()],
+                        },
+                        ParamMayUse {
+                            parameter: "unused_p".to_string(),
+                            pass: Pass::In,
+                            declared: vec![],
+                            uses: vec![],
+                            unused_declared: vec![],
+                        },
+                        ParamMayUse {
+                            parameter: "sink_p".to_string(),
+                            pass: Pass::Sink,
+                            declared: vec![],
+                            uses: vec![PathUse {
+                                path: "".to_string(),
+                                access: Access::Consume,
+                            }],
+                            unused_declared: vec![],
+                        },
+                    ],
+                    performed_effects: vec!["Fail".to_string(), "Log<A>".to_string()],
+                    effects_complete: false,
+                    declared_unperformed: vec!["Alloc".to_string(), "Net&Io".to_string()],
+                },
+                FunctionMayUse {
+                    function: "pure_helper".to_string(),
+                    parameters: vec![],
+                    performed_effects: vec![],
+                    effects_complete: true,
+                    declared_unperformed: vec![],
+                },
+            ],
+            unsupported: vec![(
+                "bad<fn>".to_string(),
+                "depth \"exceeded\" & 'more'".to_string(),
+            )],
+        },
+    ];
+
+    let fixture = repo().join("crates/vesper-doc/tests/fixtures/account-footprints.json");
+    if let Ok(bytes) = std::fs::read(&fixture)
+        && let Ok(report) = serde_json::from_slice::<MayUseReport>(&bytes)
+    {
+        cases.push(report);
+    }
+
+    port();
+    for (idx, report) in cases.iter().enumerate() {
+        let rust_html = render(report);
+        let json = serde_json::to_vec(report).unwrap();
+        let raw = footprints_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "case {idx} diverged");
+    }
+}
+
+#[test]
+fn package_pages_match_rust() {
+    use vesper_doc::capabilities::{Capability, PackageCapabilities};
+    use vesper_doc::hoogle::ImplMethod;
+    use vesper_doc::package::{FileSummary, render_impls, render_overview};
+    use vesper_doc::{Effects, FunctionDoc, Mode, Span, Type};
+
+    fn dummy_fn(name: &str) -> FunctionDoc {
+        FunctionDoc {
+            name: name.to_string(),
+            docs: String::new(),
+            span: Span { start: 0, end: 0 },
+            generics: vec![],
+            parameters: vec![],
+            result: Type::unit(),
+            declared_result: Type::unit(),
+            result_mode: Mode::Copy,
+            effects: Effects {
+                instances: vec![],
+                tail: None,
+            },
+            effect_resumptions: vec![],
+            unsupported: vec![],
+        }
+    }
+
+    let impl_cases: Vec<Vec<ImplMethod>> = vec![
+        vec![],
+        vec![
+            ImplMethod {
+                conformance: "pkg::Point_Score".to_string(),
+                trait_name: "Score".to_string(),
+                trait_args: vec![],
+                method: "score".to_string(),
+                self_ty: "Point<A&B>".to_string(),
+                model: None,
+                public: true,
+                function: dummy_fn("score"),
+            },
+            ImplMethod {
+                conformance: "pkg::X_Convert".to_string(),
+                trait_name: "Convert".to_string(),
+                trait_args: vec!["i64".to_string(), "Str's".to_string()],
+                method: "convert".to_string(),
+                self_ty: "X".to_string(),
+                model: None,
+                public: false,
+                function: dummy_fn("convert"),
+            },
+            ImplMethod {
+                conformance: "pkg::ByX".to_string(),
+                trait_name: "Score".to_string(),
+                trait_args: vec![],
+                method: "score".to_string(),
+                self_ty: "X".to_string(),
+                model: Some("ByX\"&<>'".to_string()),
+                public: false,
+                function: dummy_fn("score"),
+            },
+        ],
+    ];
+
+    port();
+    for (idx, impls) in impl_cases.iter().enumerate() {
+        let rust_html = render_impls(impls);
+        let json = serde_json::to_vec(impls).unwrap();
+        let raw = package_impls_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("impl case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "impl case {idx} diverged");
+    }
+
+    #[derive(Serialize)]
+    struct OverviewInput<'a> {
+        name: &'a str,
+        files: &'a [FileSummary],
+        caps: &'a PackageCapabilities,
+        search_href: &'a str,
+    }
+
+    let overview_cases: Vec<(&str, Vec<FileSummary>, PackageCapabilities, &str)> = vec![
+        (
+            "empty_pkg",
+            vec![],
+            PackageCapabilities::default(),
+            "search.html",
+        ),
+        (
+            "@vesper/doc <core>",
+            vec![
+                FileSummary {
+                    file: "src/lib.ves".to_string(),
+                    href: "lib.html?a=1&b=2".to_string(),
+                    module_docs: "".to_string(),
+                    functions: 3,
+                    types: 1,
+                    impl_methods: 0,
+                },
+                FileSummary {
+                    file: "src/mode's.ves".to_string(),
+                    href: "modes.html".to_string(),
+                    module_docs: "First \"line\" & more\nSecond line\nThird".to_string(),
+                    functions: 10,
+                    types: 2,
+                    impl_methods: 4,
+                },
+                FileSummary {
+                    file: "src/crlf.ves".to_string(),
+                    href: "crlf.html".to_string(),
+                    module_docs: "CRLF <line>\r\nIgnored second".to_string(),
+                    functions: 0,
+                    types: 0,
+                    impl_methods: 1,
+                },
+            ],
+            PackageCapabilities {
+                ceiling: Some(vec!["Fail".to_string(), "Alloc".to_string()]),
+                effects: vec!["Fail".to_string(), "Net".to_string()],
+                badges: vec![Capability::ZeroAlloc, Capability::Pure],
+                outside_ceiling: vec![("open_fn".to_string(), "Net&Io".to_string())],
+                undetermined: vec!["open_fn".to_string()],
+            },
+            "pkg/search.html?q=a&b=c",
+        ),
+    ];
+
+    for (idx, (name, files, caps, search_href)) in overview_cases.iter().enumerate() {
+        let rust_html = render_overview(name, files, caps, search_href);
+        let json = serde_json::to_vec(&OverviewInput {
+            name,
+            files,
+            caps,
+            search_href,
+        })
+        .unwrap();
+        let raw = package_overview_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("overview case {idx}: {e}"));
+        let vesper_html = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_html, rust_html, "overview case {idx} diverged");
+    }
+}
+
+#[test]
+fn codex_badges_match_rust() {
+    use vesper_doc::badges::{Badge, BadgeLevel, CertificateLink, CertificateStatus, Evidence};
+    use vesper_doc::visual::{Visuals, render_codex_html};
+
+    fn extract_badges_section(html: &str) -> &str {
+        let start = html.find("<section id=\"codex-badges\">").unwrap();
+        let rest = &html[start..];
+        let end = rest.find("</section>").unwrap() + "</section>".len();
+        &rest[..end]
+    }
+
+    let doc: Document = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "source_bytes": 0,
+        "module_docs": "",
+        "doc_comments": [],
+        "functions": [],
+        "types": [],
+        "effects": [],
+        "traits": [],
+        "conformances": [],
+        "source_conformances": [],
+        "graph": {"states": [], "edges": [], "omitted": []},
+        "reachability": [],
+        "limitations": []
+    }))
+    .unwrap();
+    let visuals = Visuals::default();
+
+    let base_badges = vec![
+        Badge {
+            item: "verify<T>".to_string(),
+            kind: "function".to_string(),
+            anchors: vec!["Thm.a".to_string()],
+            level: BadgeLevel::Proved,
+            reason: "proved & verified".to_string(),
+            evidence: vec![
+                Evidence {
+                    theorem: "Thm.a".to_string(),
+                    axioms: vec!["propext".to_string(), "quot".to_string()],
+                    module: "Mod.A".to_string(),
+                    lean_version: "4.12.0".to_string(),
+                    artifact_inventory_blake3: "0123456789abcdef0123456789abcdef".to_string(),
+                    auditor_blake3: "aaaa".to_string(),
+                },
+                Evidence {
+                    theorem: "Thm.b<X>".to_string(),
+                    axioms: vec![],
+                    module: "Mod.B".to_string(),
+                    lean_version: "4.12.0".to_string(),
+                    artifact_inventory_blake3: "short".to_string(),
+                    auditor_blake3: "bbbb".to_string(),
+                },
+            ],
+            certificates: vec![],
+        },
+        Badge {
+            item: "State's".to_string(),
+            kind: "type".to_string(),
+            anchors: vec!["Inv.one".to_string(), "Inv.two".to_string()],
+            level: BadgeLevel::Audited,
+            reason: "allowed \"axiom\"".to_string(),
+            evidence: vec![],
+            certificates: vec![],
+        },
+        Badge {
+            item: "unverified_fn".to_string(),
+            kind: "function".to_string(),
+            anchors: vec![],
+            level: BadgeLevel::Unverified,
+            reason: "missing <audit>".to_string(),
+            evidence: vec![],
+            certificates: vec![],
+        },
+    ];
+
+    let mut with_certs = base_badges.clone();
+    with_certs[0].certificates = vec![
+        CertificateLink {
+            module: "Mod.A".to_string(),
+            artifact_inventory_blake3: "0123456789abcdef".to_string(),
+            path: "a/b.olean".to_string(),
+            bytes: 123,
+            blake3: "fedcba9876543210deadbeef".to_string(),
+            status: CertificateStatus::Linked,
+            object_id: Some("artifact:blob:1".to_string()),
+            href: Some("certs/a.olean?x=1&y=2".to_string()),
+        },
+        CertificateLink {
+            module: "Mod.B".to_string(),
+            artifact_inventory_blake3: "0123456789abcdef".to_string(),
+            path: "b/c.olean".to_string(),
+            bytes: 45,
+            blake3: "1234".to_string(),
+            status: CertificateStatus::Linked,
+            object_id: Some("artifact:blob:2<x>".to_string()),
+            href: None,
+        },
+        CertificateLink {
+            module: "Mod.C".to_string(),
+            artifact_inventory_blake3: "0123456789abcdef".to_string(),
+            path: "c/d.olean".to_string(),
+            bytes: 0,
+            blake3: "".to_string(),
+            status: CertificateStatus::Missing,
+            object_id: None,
+            href: None,
+        },
+    ];
+
+    let cases: Vec<Vec<Badge>> = vec![vec![], base_badges, with_certs];
+
+    port();
+    for (idx, badges) in cases.iter().enumerate() {
+        let full_bytes =
+            render_codex_html(&doc, &doc, &visuals, badges, 1, Limits::default()).unwrap();
+        let full_html = String::from_utf8(full_bytes).unwrap();
+        let rust_section = extract_badges_section(&full_html);
+
+        let json = serde_json::to_vec(badges).unwrap();
+        let raw = codex_badges_fn(&json);
+        let vesper_bytes = swap::decode(raw).unwrap_or_else(|e| panic!("case {idx}: {e}"));
+        let vesper_section = String::from_utf8(vesper_bytes).unwrap();
+        assert_eq!(vesper_section, rust_section, "case {idx} diverged");
+    }
 }

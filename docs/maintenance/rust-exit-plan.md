@@ -323,6 +323,7 @@ the Rust lines deleted.
 | `codegen-export-plan` (PASS; compiler module: the swap answers `codegen_export::plan`; speed recorded, not enforced) | SH4-12 | 0 differences on 35 cases | 0.17x / 0.92x | 0 (at the retirement) | #4819 |
 | `codegen-numeric` (PASS; compiler module: the swap answers `codegen_numeric::numeric`; speed recorded, not enforced) | SH4 | 0 differences; 6/6 tests pass | 1.05x | 0 (at the retirement) | #5138 |
 | `codegen-scalar` (PASS; compiler module: the swap answers `codegen_scalar::scalar`; speed recorded, not enforced) | SH4-6 | 0 differences across 90 worlds, 295 functions, 22 runs (#5277) | 1.26x | 0 (at the retirement) | #5280 |
+| `codegen-body` (PASS; compiler module: the swap answers `codegen_scalar::body`; speed recorded, not enforced) | SH4-6 | 0 differences across 168 tests in `self_host_native_walk_body` (#6130) | 16.08x (body_cost, n=12; speed follow-up #3933) | 0 (at the retirement) | #6174 |
 | `codegen-seq` (PASS; compiler module: the swap answers `codegen_seq::seq`; speed recorded, not enforced) | SH4-9 | 0 differences; tests pass | 0.99x | 0 (at the retirement) | #5082 |
 | `native-walk-register-locals` (PASS; compiler module: the swap answers `codegen_walk::register_locals`; speed recorded, not enforced) | G1-11 | 0 differences on 47 cases | 0.85x / 3.42x | 0 (at the retirement) | #5012 |
 | `wasm-backend` (PASS; compiler module: the swap answers `wasm_backend::wasm`; speed recorded, not enforced) | SH5-11 | 0 differences; 14/14 tests pass | 7.15x | 0 (at the retirement) | #5197 |
@@ -357,3 +358,4 @@ the Rust lines deleted.
 | `block-plan` (PASS; compiler module, `src/native.rs` goes at the retirement) | SH4-11 | 0 differences; tests pass | block-plans 0.87x n=12 | 0 (at the retirement) | #2617 |
 | `ffi-lowering` (PASS; compiler module, `src/ffi_lowering.rs` goes at the retirement) | SH4-10 | 0 differences; tests pass | ffi-type-mapping 0.33x n=12 | 0 (at the retirement) | #2617 |
 | `codegen-export` (PASS; compiler module, `src/native_export.rs` goes at the retirement) | SH4-12 | 0 differences; tests pass | binding-generator-with-encode-and-unpack 1.45x n=12 | 0 (at the retirement) | #2647 |
+| `driver-load` (PASS; compiler module, `src/packages.rs` stays for Rust fallbacks) | #5722 | 0 differences; tests 4/4 pass | package-load 0.965x [0.958x, 0.972x] n=10 | 0 | #6223 |
