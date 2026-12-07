@@ -4342,10 +4342,19 @@ const LINEAR_GENERATOR_SOURCES: &[&str] = &[
          let leak = Ticket { value: 5 };
          yield Ticket { value: Check::validate(measured) };
      }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         yield Ticket { value: 20 };
+         yield ticket;
+     }",
+    "linear gen fn observed(sink ticket: Ticket) -> Ticket eff [Measure, Check] {
+         yield Ticket { value: 20 };
+         yield Ticket { value: 21 };
+     }",
 ];
 
-/// The valid sources (the first two) certify.
-const MIN_LINEAR_GENERATORS_COMPUTED: usize = 2;
+/// The valid sources (the first two and the pass-through of a `sink`
+/// parameter after an earlier `yield`) certify.
+const MIN_LINEAR_GENERATORS_COMPUTED: usize = 3;
 
 #[test]
 fn linear_generator_sources_match_rust_or_decline() {
