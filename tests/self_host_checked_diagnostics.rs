@@ -4794,6 +4794,12 @@ const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
         "fn effectful() eff [Fail[i64]] {} fn main() eff [Fail[i64]] { effectful(); }",
         false,
     ),
+    // Failing operations report in the order of Rust's walk.
+    ("fn f(a: i64, b: i64) -> i64 { let c = a + b; c + a }", true),
+    ("fn f(a: u64, b: u64) -> u64 { a / b + a + b }", true),
+    ("fn f(a: u64, b: u64) -> u64 { (a + b) / (a - b) }", true),
+    // An earlier row of core typing keeps the order unknown: declined.
+    ("fn f(a: u64, b: u64) -> bool { a / b }", false),
 ];
 
 #[test]
