@@ -13,6 +13,9 @@
 //! and [`vesper_port_harness::COMPILER_ENV`] (the Rust compiler). Bazel
 //! passes all three. Without the builder or the compiler, the test says so
 //! and passes, unless it runs under Bazel.
+#[path = "../../../tests/common/corpus_shard.rs"]
+mod corpus_shard;
+use corpus_shard::Shard;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -118,6 +121,22 @@ fn fixtures() -> PathBuf {
     panic!("no tests/stage2_executable beside the test")
 }
 
+/// The tests that share the second Bazel shard (with `TEST_TOTAL_SHARDS` of
+/// two): the two long Linux compiles of @vesper/cli, apart from the Windows
+/// request and the quick tests, which are on the first. Without Bazel's shard
+/// variables (Cargo) every test runs.
+const SECOND_SHARD: &[&str] = &[
+    "stage2_builds_the_rust_free_vesper",
+    "stage2_executables_match_rust",
+];
+
+/// Whether this shard runs `test`.
+fn owned(test: &str) -> bool {
+    let shard = Shard::from_environment();
+    let index = usize::from(SECOND_SHARD.contains(&test));
+    index % shard.total == shard.index
+}
+
 fn bazel() -> bool {
     std::env::var_os("TEST_SRCDIR").is_some()
 }
@@ -166,6 +185,9 @@ fn checkpoint_with_name(name: &[u8]) -> Vec<u8> {
 
 #[test]
 fn inline_checkpoint_preserves_words_across_chunk_boundaries() {
+    if !owned("inline_checkpoint_preserves_words_across_chunk_boundaries") {
+        return;
+    }
     let Some(builder) = env_path(stage2::EXE_BUILDER_ENV) else {
         assert!(
             !bazel(),
@@ -336,6 +358,9 @@ fn compare(
 
 #[test]
 fn stage2_executables_match_rust() {
+    if !owned("stage2_executables_match_rust") {
+        return;
+    }
     let builder = env_path(stage2::EXE_BUILDER_ENV);
     let compiler = env_path(vesper_port_harness::COMPILER_ENV);
     let (Some(builder), Some(compiler)) = (builder, compiler) else {
@@ -386,8 +411,56 @@ const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 /// The arguments both `vesper`s must answer byte for byte.
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
 
+/// The Windows target of @vesper/cli, parked as a request. This was the first
+/// phase of `stage2_builds_the_rust_free_vesper`; the two phases are separate
+/// compiles of @vesper/cli (about 25 minutes each), so as one test they took
+/// 50 minutes, and as two they run on two shards at once.
+#[test]
+fn stage2_parks_the_windows_cli_request() {
+    if !owned("stage2_parks_the_windows_cli_request") {
+        return;
+    }
+    let Some(builder) = env_path(stage2::EXE_BUILDER_ENV) else {
+        assert!(
+            !bazel(),
+            "{} must be set under Bazel",
+            stage2::EXE_BUILDER_ENV
+        );
+        eprintln!(
+            "skipped: set {} (//:vesper-exe-builder.wasm)",
+            stage2::EXE_BUILDER_ENV
+        );
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    // The fixtures sit two levels below the crate.
+    let package = std::fs::canonicalize(fixtures().join("../..").join(CLI_PACKAGE)).unwrap();
+    let scratch_dir = tempfile::Builder::new()
+        .prefix("vesper-stage2-windows-cli-")
+        .tempdir()
+        .unwrap();
+    // On this compiler-sized graph, a Windows-specific function set fills
+    // the checker's retained-row slab during trait planning. A bad rollover
+    // used to corrupt an earlier generic caller and trap before parking.
+    let windows_object = scratch_dir.path().join("vesper.o");
+    let parked = stage2::park_executable_request(&stage2::ExeRequest {
+        builder: &builder,
+        wasmtime: &wasmtime,
+        package: &package,
+        target: "x86_64-pc-windows-msvc",
+        object: &windows_object,
+        scratch: scratch_dir.path(),
+    })
+    .expect("park the Windows CLI request");
+    assert_eq!(parked.object, stage2::EXE_OBJECT_PARKED, "{}", parked.error);
+    assert!(std::fs::metadata(&windows_object).unwrap().len() > 0);
+}
+
 #[test]
 fn stage2_builds_the_rust_free_vesper() {
+    if !owned("stage2_builds_the_rust_free_vesper") {
+        return;
+    }
     let builder = env_path(stage2::EXE_BUILDER_ENV);
     let compiler = env_path(vesper_port_harness::COMPILER_ENV);
     let (Some(builder), Some(compiler)) = (builder, compiler) else {
@@ -412,24 +485,6 @@ fn stage2_builds_the_rust_free_vesper() {
         .tempdir()
         .unwrap();
     let scratch = scratch_dir.path();
-    // On this compiler-sized graph, a Windows-specific function set fills
-    // the checker's retained-row slab during trait planning. A bad rollover
-    // used to corrupt an earlier generic caller and trap before parking.
-    let windows = scratch.join("windows-request");
-    let windows_object = windows.join("vesper.o");
-    let parked = stage2::park_executable_request(&stage2::ExeRequest {
-        builder: &builder,
-        wasmtime: &wasmtime,
-        package: &package,
-        target: "x86_64-pc-windows-msvc",
-        object: &windows_object,
-        scratch: &windows,
-    })
-    .expect("park the Windows CLI request");
-    assert_eq!(parked.object, stage2::EXE_OBJECT_PARKED, "{}", parked.error);
-    assert!(std::fs::metadata(&windows_object).unwrap().len() > 0);
-    // Release the large request before running the Linux object phases below.
-    std::fs::remove_dir_all(windows).unwrap();
     let exe = scratch.join("vesper");
     stage2::build_shipped(&builder, &wasmtime, &package, TRIPLE, &exe, scratch)
         .unwrap_or_else(|e| panic!("the Rust-free vesper build failed: {e}"));
@@ -574,6 +629,9 @@ fn stage2_cli(
 
 #[test]
 fn rust_free_run_matches_reference() {
+    if !owned("rust_free_run_matches_reference") {
+        return;
+    }
     let Some((cli, compiler)) =
         env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
     else {
@@ -649,6 +707,9 @@ fn rust_free_run_matches_reference() {
 
 #[test]
 fn rust_free_check_localizes_large_qualified_name_sets() {
+    if !owned("rust_free_check_localizes_large_qualified_name_sets") {
+        return;
+    }
     let Some((cli, compiler)) =
         env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
     else {
@@ -709,6 +770,9 @@ fn rust_free_check_localizes_large_qualified_name_sets() {
 
 #[test]
 fn usage_mode_preview_matches_rust_under_wasi() {
+    if !owned("usage_mode_preview_matches_rust_under_wasi") {
+        return;
+    }
     let cli = env_path(STAGE2_CLI_ENV);
     let compiler = env_path(vesper_port_harness::COMPILER_ENV);
     let (Some(cli), Some(compiler)) = (cli, compiler) else {
@@ -890,6 +954,9 @@ fn cli_compare(
 
 #[test]
 fn rust_free_vesper_build_matches_rust() {
+    if !owned("rust_free_vesper_build_matches_rust") {
+        return;
+    }
     let cli = env_path(STAGE2_CLI_ENV);
     let compiler = env_path(vesper_port_harness::COMPILER_ENV);
     let (Some(cli), Some(compiler)) = (cli, compiler) else {
@@ -1140,6 +1207,9 @@ fn cli_single_error(
 
 #[test]
 fn rust_free_vesper_builds_single_files_like_rust() {
+    if !owned("rust_free_vesper_builds_single_files_like_rust") {
+        return;
+    }
     let (Some(cli), Some(compiler)) = (
         env_path(STAGE2_CLI_ENV),
         env_path(vesper_port_harness::COMPILER_ENV),
@@ -1294,6 +1364,9 @@ fn cli_lib_compare(
 
 #[test]
 fn rust_free_vesper_build_lib_matches_rust() {
+    if !owned("rust_free_vesper_build_lib_matches_rust") {
+        return;
+    }
     let cli = env_path(STAGE2_CLI_ENV);
     let compiler = env_path(vesper_port_harness::COMPILER_ENV);
     let (Some(cli), Some(compiler)) = (cli, compiler) else {
@@ -1355,6 +1428,9 @@ fn rust_free_vesper_build_lib_matches_rust() {
 
 #[test]
 fn rust_free_vesper_emit_object_matches_rust() {
+    if !owned("rust_free_vesper_emit_object_matches_rust") {
+        return;
+    }
     let (Some(cli), Some(compiler)) = (
         env_path(STAGE2_CLI_ENV),
         env_path(vesper_port_harness::COMPILER_ENV),
@@ -1453,6 +1529,9 @@ fn rust_free_vesper_emit_object_matches_rust() {
 
 #[test]
 fn rust_free_vesper_emit_clif_matches_rust() {
+    if !owned("rust_free_vesper_emit_clif_matches_rust") {
+        return;
+    }
     let (Some(cli), Some(compiler)) = (
         env_path(STAGE2_CLI_ENV),
         env_path(vesper_port_harness::COMPILER_ENV),
