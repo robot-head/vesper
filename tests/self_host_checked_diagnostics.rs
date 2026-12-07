@@ -1266,6 +1266,11 @@ const FUNCTION_VALUE_SOURCES: &[(&str, bool)] = &[
         "fn e() eff [Fail[i64]] {} fn accept(sink f: fn() eff [Fail[bool]]) {} fn main() { accept(e); }",
         false,
     ),
+    // One E0401 for each effect the parameter's closed row lacks.
+    (
+        "fn e() eff [Fail[i64], Fail[bool]] {} fn accept(sink f: fn()) {} fn main() { accept(e); }",
+        false,
+    ),
     // A captured capability passed to a callee that does or does not take it.
     (
         "fn accept(sink f: fn() eff [Fail[i64]]) eff [Fail[i64]] { f() } fn good(sink f: fn() eff [Fail[i64]]) eff [Fail[i64]] { accept(sink f); }",
