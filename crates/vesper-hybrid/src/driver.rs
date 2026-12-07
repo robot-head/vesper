@@ -349,7 +349,8 @@ enum Step {
     // no longer exists). So is 71 (`LoadBegin`): the Vesper driver always
     // reads the package graph itself and hands it back with `LoadPackage`
     // (`VESPER_HYBRID_ASSEMBLE=0` and `VESPER_HYBRID_LOAD=0` no longer
-    // exist).
+    // exist). 20 (`WindowsLink`, the Windows linker search and link) moved to
+    // the Vesper driver's own `windows_link` over @vesper/msvc (#6518).
     Load = 2,
     VsysRun = 8,
     LibBuild = 10,
@@ -358,7 +359,6 @@ enum Step {
     Jit = 14,
     WasmBuild = 16,
     NativeObject = 18,
-    WindowsLink = 20,
     EmitIr = 23,
     EmitLean = 24,
     EmitClif = 26,
@@ -385,7 +385,7 @@ enum Step {
     HirInput = 82,
 }
 
-const STEPS: [Step; 24] = [
+const STEPS: [Step; 23] = [
     Step::Load,
     Step::VsysRun,
     Step::LibBuild,
@@ -394,7 +394,6 @@ const STEPS: [Step; 24] = [
     Step::Jit,
     Step::WasmBuild,
     Step::NativeObject,
-    Step::WindowsLink,
     Step::HirInput,
     Step::EmitIr,
     Step::EmitLean,
@@ -545,7 +544,6 @@ impl Session {
             | Step::EmitClif
             | Step::EmitLean
             | Step::NativeObject
-            | Step::WindowsLink
             | Step::Run
             | Step::Jit => self.native_step(step, arg),
             Step::WasmBuild | Step::WasmInput | Step::EbpfInput | Step::VerifiedInput => {
