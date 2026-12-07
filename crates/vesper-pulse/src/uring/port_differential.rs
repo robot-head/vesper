@@ -69,6 +69,8 @@ struct World<D> {
     /// sync reports them.
     carried: Vec<Seen>,
     carried_failure: Option<PollFault>,
+    /// Ids of pipe writes the driver still owns.
+    pipe_writes: Vec<u64>,
 }
 
 /// An `io::Error` as the comparison sees it: kind, errno and message.
@@ -130,6 +132,7 @@ fn world<D>(driver: D, seed: u64) -> World<D> {
         file,
         carried: Vec::new(),
         carried_failure: None,
+        pipe_writes: Vec::new(),
         null: File::options()
             .read(true)
             .write(true)
@@ -315,7 +318,12 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
         } => {
             let req = request(w, *target, *op, bytes, *offset, tag);
             Observed::Submitted(match w.driver.submit(req) {
-                Ok(id) => Ok(id.get()),
+                Ok(id) => {
+                    if matches!(target, Target::PipeWrite(_)) && *op == Operation::Write {
+                        w.pipe_writes.push(id.get());
+                    }
+                    Ok(id.get())
+                }
                 Err((e, r)) => Err(Rejection {
                     fault: fault(&e),
                     buffer: r.buffer,
@@ -338,7 +346,8 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
     }
 }
 
-/// Hand every queued entry to the kernel before a byte reaches any pipe.
+/// Hand every queued entry to the kernel, and let every queued pipe write
+/// land, before a byte reaches any pipe from this side.
 ///
 /// Entries stay queued until the next poll, so a cancellation and the read it
 /// targets can sit in one batch. If bytes arrive before that batch is entered,
@@ -346,18 +355,36 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
 /// it does is its own business: on one CI host it cancelled on the Rust ring
 /// and completed on the port's for the same batch (sequence 3, step 15, #6384).
 /// Entering the batch first arms the read on an empty pipe and cancels it, the
-/// same on both rings.
+/// same on both rings. The kernel may also run a pipe write inline or from a
+/// worker, so waiting for the writes to complete keeps their bytes ahead of
+/// the ones fed next on both rings.
 fn flush<D: CompletionDriver<u64>>(w: &mut World<D>) {
-    match w.driver.poll(DONT_WAIT) {
-        Ok(v) => w.carried.extend(v.into_iter().map(seen)),
+    let polled = w.driver.poll(DONT_WAIT);
+    harvest(w, polled);
+    while !w.pipe_writes.is_empty() && w.carried_failure.is_none() {
+        let polled = w.driver.poll(true);
+        harvest(w, polled);
+    }
+    w.pipe_writes.clear();
+}
+
+/// Keep what a poll returned for the next sync.
+fn harvest<D>(
+    w: &mut World<D>,
+    polled: Result<Vec<Completion<u64>>, crate::driver::PollError<u64>>,
+) {
+    let done: Vec<Seen> = match polled {
+        Ok(v) => v.into_iter().map(seen).collect(),
         Err(e) => {
-            w.carried.extend(e.completed.into_iter().map(seen));
             w.carried_failure.get_or_insert(PollFault {
                 fault: fault(&e.error),
                 completed: Vec::new(),
             });
+            e.completed.into_iter().map(seen).collect()
         }
-    }
+    };
+    w.pipe_writes.retain(|id| !done.iter().any(|c| c.id == *id));
+    w.carried.extend(done);
 }
 
 /// Feed every pipe, poll until the driver owns nothing, and drain every pipe.
