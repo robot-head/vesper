@@ -489,6 +489,10 @@ impl Builder {
             }
         });
     }
+    /// Stop listing `b`, which is about to be consumed.
+    fn forget_edited(b: *mut Builder) {
+        let _ = EDITED.try_with(|e| e.borrow_mut().retain(|p| *p != b));
+    }
     /// Park every builder [`Builder::note_edited`] listed.
     fn park_edited() {
         let edited = EDITED
@@ -682,6 +686,18 @@ mod parked_builder_tests {
         let _next = Builder::new(Signature::new(CallConv::SystemV));
         assert!(b.parked.is_some());
         drop(b);
+        EDITED.with(|e| assert!(e.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_defined_builder_is_forgotten_at_its_own_address() {
+        let b = finished();
+        let at = Box::into_raw(b);
+        Builder::note_edited(at);
+        // SAFETY: `at` is a live owned handle, consumed once here.
+        let taken = unsafe { take_builder(at) }.unwrap();
+        // `finish` moves the builder out of its box: Drop sees another address.
+        taken.finish().unwrap();
         EDITED.with(|e| assert!(e.borrow().is_empty()));
     }
 }
@@ -1415,6 +1431,11 @@ fn normalize_jit_references(function: &mut ir::Function) {
 unsafe fn take_builder(b: *mut Builder) -> Option<Box<Builder>> {
     // SAFETY: a live handle or null.
     let lent = unsafe { b.as_ref() }.is_none_or(|b| b.lent.is_some());
+    if !lent {
+        // `Builder::finish` moves the builder out of its box, so Drop would
+        // see another address: forget the handle while it is still this one.
+        Builder::forget_edited(b);
+    }
     // SAFETY: an owned handle, consumed exactly once by the sink import.
     (!lent).then(|| unsafe { Box::from_raw(b) })
 }
