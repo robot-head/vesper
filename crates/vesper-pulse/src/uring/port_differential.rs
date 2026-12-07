@@ -324,6 +324,11 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
             bytes,
             offset,
         } => {
+            // A queued write reaches its pipe in the same batch as a cancellation
+            // queued before it, and the kernel may let the write win.
+            if matches!(target, Target::PipeWrite(_)) && *op == Operation::Write {
+                flush(w);
+            }
             let req = request(w, *target, *op, bytes, *offset, tag);
             Observed::Submitted(match w.driver.submit(req) {
                 Ok(id) => {
@@ -367,7 +372,7 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
 
 /// Hand every queued entry to the kernel, and wait for the queued pipe writes,
 /// the cancelled reads and the reads that already have data to complete, before
-/// a byte reaches any pipe from this side.
+/// a byte reaches any pipe, from this side or from a write queued next.
 ///
 /// Entries stay queued until the next poll, so a cancellation and the read it
 /// targets can sit in one batch, and a cancelled read may still be running when
