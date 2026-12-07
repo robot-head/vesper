@@ -36,6 +36,10 @@ const MIB: usize = 1024 * 1024;
 const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
 pub const WIDE_HEAP_PAGES: &str = "262144";
 const WASM_PAGE_BYTES: usize = 65536;
+/// Address space (16 GiB, virtual) reserved for a build's linear memory, so
+/// wasmtime does not move a 64-bit heap that grows and hold both copies
+/// resident (`@vesper/cli` peaked at 7.1 GB that way and 3.8 GB without it).
+const MEMORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// The repository root: the nearest ancestor that holds `packages/` and the
 /// seed. Under Bazel `CARGO_MANIFEST_DIR` is `.` (tests start in their
@@ -416,6 +420,9 @@ impl PreparedComponent {
         let mut c = wasmtime::Config::new();
         c.wasm_component_model(true);
         c.consume_fuel(true);
+        if cfg!(target_pointer_width = "64") {
+            c.memory_reservation(MEMORY_RESERVATION_BYTES);
+        }
         c.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
         let engine = wasmtime::Engine::new(&c).expect("engine");
         let component = Component::new(&engine, component).map_err(|e| format!("load: {e:?}"))?;

@@ -30,6 +30,12 @@ const STAGE2_ERROR_SUFFIX: &str = ".err.txt";
 const STAGE2_SIDECARS: &[&str] = &[STAGE2_ERROR_SUFFIX, ".stage", ".syms"];
 // Stage 2's heap size for the program it builds (packages/vesper-stage2).
 const HEAP_PAGES_ENV: &str = "VESPER_STAGE2_HEAP_PAGES";
+/// Virtual address space (16 GiB) wasmtime reserves for the compiler's linear
+/// memory when it has a 64-bit heap. A 64-bit memory that outgrows its default
+/// reservation is moved on `memory.grow`, with the old and the new mapping
+/// resident together: building `@vesper/cli` peaked at 7.1 GB that way and
+/// 3.8 GB without it.
+const MEMORY_RESERVATION_OPTION: &str = "memory-reservation=17179869184";
 const STAGE2_PRECOMPILE: &str = "--stage2-precompile";
 const STAGE2_EXE: &str = "--stage2-exe";
 
@@ -216,6 +222,7 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
                 .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
                 .ok_or("Stage 2 heap pages must be a decimal number")?;
             command
+                .args(["-O", MEMORY_RESERVATION_OPTION])
                 .arg("--env")
                 .arg(format!("{HEAP_PAGES_ENV}={pages}"));
         }
