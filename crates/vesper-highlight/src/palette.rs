@@ -22,12 +22,17 @@ impl ThemeSwatch {
     /// A swatch whose `rel_lum_x1000` is computed (rounded to nearest) from
     /// `srgb_hex`.
     pub fn new(oklch_l_bp: u16, oklch_c_bp: u16, oklch_hue_deg: u16, srgb_hex: u32) -> Self {
+        #[cfg(vesper_port)]
+        let rel_lum_x1000 =
+            crate::port::palette_rel_lum_x1000(relative_luminance(srgb_hex).to_bits());
+        #[cfg(not(vesper_port))]
+        let rel_lum_x1000 = rel_lum_x1000_reference(srgb_hex);
         Self {
             oklch_l_bp,
             oklch_c_bp,
             oklch_hue_deg,
             srgb_hex,
-            rel_lum_x1000: (relative_luminance(srgb_hex) * 1000.0).round() as u32,
+            rel_lum_x1000,
         }
     }
     /// The sRGB colour the OKLCH coordinates give, and whether it was out of
@@ -201,6 +206,38 @@ impl ChromaPalette {
 
     /// The palette slot a token class is drawn with.
     pub fn role_for(class: VesperTokenClass) -> SwatchRole {
+        #[cfg(vesper_port)]
+        {
+            const ROLE_BG_CANVAS: u8 = 0;
+            const ROLE_BG_CARD: u8 = 1;
+            const ROLE_FG_DEFAULT: u8 = 2;
+            const ROLE_LINEAR_AMBER: u8 = 3;
+            const ROLE_INOUT_CYAN: u8 = 4;
+            const ROLE_EFFECT_IRIS: u8 = 5;
+            const ROLE_WIRE_EMERALD: u8 = 6;
+            const ROLE_KEYWORD_ROSE: u8 = 7;
+            const ROLE_COMMENT_SLATE: u8 = 8;
+            match crate::port::palette_role_for(class as u16) {
+                ROLE_BG_CANVAS => SwatchRole::BgCanvas,
+                ROLE_BG_CARD => SwatchRole::BgCard,
+                ROLE_FG_DEFAULT => SwatchRole::FgDefault,
+                ROLE_LINEAR_AMBER => SwatchRole::LinearAmber,
+                ROLE_INOUT_CYAN => SwatchRole::InoutCyan,
+                ROLE_EFFECT_IRIS => SwatchRole::EffectIris,
+                ROLE_WIRE_EMERALD => SwatchRole::WireEmerald,
+                ROLE_KEYWORD_ROSE => SwatchRole::KeywordRose,
+                ROLE_COMMENT_SLATE => SwatchRole::CommentSlate,
+                _ => SwatchRole::FgDefault,
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            Self::role_for_reference(class)
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn role_for_reference(class: VesperTokenClass) -> SwatchRole {
         use VesperTokenClass as C;
         match class {
             C::KeywordControl => SwatchRole::KeywordRose,
@@ -237,6 +274,36 @@ impl ChromaPalette {
     /// both against `bg_card`. `lean/ChromaHighlightSafety.lean` proves this
     /// integer test implies the stated ratio bound on the integer model.
     pub fn verify_contrast_gates(&self) -> Result<(), ChromaError> {
+        #[cfg(vesper_port)]
+        {
+            let foreground = [
+                self.fg_default,
+                self.linear_amber,
+                self.inout_cyan,
+                self.effect_iris,
+                self.wire_emerald,
+                self.keyword_rose,
+                self.comment_slate,
+            ];
+            let lums = foreground.map(|sw| sw.rel_lum_x1000);
+            let fail_idx =
+                crate::port::palette_verify_contrast_gates(self.bg_card.rel_lum_x1000, &lums);
+            if fail_idx == u64::MAX {
+                Ok(())
+            } else {
+                Err(ChromaError::InsufficientContrast {
+                    srgb_hex: foreground[fail_idx as usize].srgb_hex,
+                })
+            }
+        }
+        #[cfg(not(vesper_port))]
+        {
+            self.verify_contrast_gates_reference()
+        }
+    }
+
+    #[cfg(any(not(vesper_port), test))]
+    fn verify_contrast_gates_reference(&self) -> Result<(), ChromaError> {
         let bg = self.bg_card.rel_lum_x1000;
         let primary = [
             self.fg_default,
@@ -266,7 +333,7 @@ impl ChromaPalette {
     pub fn verify_oklch_fallbacks(&self) -> Result<(), ChromaError> {
         for (_, sw) in self.swatches() {
             let (computed, clipped) = sw.oklch_srgb();
-            if clipped || sw.fallback_step_error() > 1 {
+            if !oklch_fallback_ok(clipped, sw.fallback_step_error()) {
                 return Err(ChromaError::OklchFallbackMismatch {
                     srgb_hex: sw.srgb_hex,
                     computed_hex: computed,
@@ -319,7 +386,110 @@ impl ChromaPalette {
 
 /// `num/den` contrast gate on luminance thousandths:
 /// `den * (max + 50) >= num * (min + 50)`, in u64 so it cannot overflow.
+#[cfg(any(not(vesper_port), test))]
 fn gate(a: u32, b: u32, num: u64, den: u64) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::palette_contrast_gate(a, b, num, den)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        gate_reference(a, b, num, den)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn gate_reference(a: u32, b: u32, num: u64, den: u64) -> bool {
+    const LUM_OFFSET: u64 = 50;
     let (hi, lo) = (u64::from(a.max(b)), u64::from(a.min(b)));
-    den * (hi + 50) >= num * (lo + 50)
+    den * (hi + LUM_OFFSET) >= num * (lo + LUM_OFFSET)
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn rel_lum_x1000_reference(srgb_hex: u32) -> u32 {
+    const LUM_SCALE_F64: f64 = 1000.0;
+    (relative_luminance(srgb_hex) * LUM_SCALE_F64).round() as u32
+}
+
+fn oklch_fallback_ok(clipped: bool, step_error: u8) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::palette_oklch_fallback_ok(clipped, step_error)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        oklch_fallback_ok_reference(clipped, step_error)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn oklch_fallback_ok_reference(clipped: bool, step_error: u8) -> bool {
+    const MAX_STEP_ERROR: u8 = 1;
+    !clipped && step_error <= MAX_STEP_ERROR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rel_lum_x1000_matches_reference() {
+        for hex in [
+            0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0x111625, 0xFFB454, 0x777777,
+        ] {
+            let sw = ThemeSwatch::new(0, 0, 0, hex);
+            assert_eq!(sw.rel_lum_x1000, rel_lum_x1000_reference(hex), "{hex:06X}");
+        }
+    }
+
+    #[test]
+    fn gate_matches_reference() {
+        for (a, b, num, den) in [
+            (0, 1000, 21, 1),
+            (1000, 0, 7, 1),
+            (200, 800, 45, 10),
+            (200, 800, 7, 1),
+            (500, 500, 1, 1),
+        ] {
+            assert_eq!(gate(a, b, num, den), gate_reference(a, b, num, den));
+        }
+    }
+
+    #[test]
+    fn verify_contrast_gates_matches_reference() {
+        let dusk = ChromaPalette::vesper_dusk();
+        let dawn = ChromaPalette::vesper_dawn();
+        let mut bad_primary = dusk.clone();
+        bad_primary.keyword_rose = dusk.bg_card;
+        let mut bad_comment = dawn.clone();
+        bad_comment.comment_slate = dawn.bg_card;
+        for p in [dusk, dawn, bad_primary, bad_comment] {
+            assert_eq!(
+                p.verify_contrast_gates(),
+                p.verify_contrast_gates_reference()
+            );
+        }
+    }
+
+    #[test]
+    fn oklch_fallback_ok_matches_reference() {
+        for clipped in [false, true] {
+            for step_error in [0, 1, 2, 10] {
+                assert_eq!(
+                    oklch_fallback_ok(clipped, step_error),
+                    oklch_fallback_ok_reference(clipped, step_error)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn role_for_matches_reference() {
+        for class in VesperTokenClass::ALL {
+            assert_eq!(
+                ChromaPalette::role_for(class),
+                ChromaPalette::role_for_reference(class)
+            );
+        }
+    }
 }

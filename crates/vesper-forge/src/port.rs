@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::authority::{Authority, AuthorityGrant};
 use crate::error::{ForgeError, IdentityKind, SpliceFault};
 use crate::host::{HygieneHost, InvocationSite};
 use crate::identity::{BinderId, ExpansionId, ScopeId, ScopeSet, SessionId, SpliceHandle, Symbol};
@@ -17,6 +18,7 @@ use crate::registry::{DefId, DefKind, PackageId, Visibility};
 use crate::resolve::{BinderInfo, EmittedOperation, OperationKind, Resolution, ResolvedRef};
 use crate::syntax::{Path, Term};
 use crate::token::{Delim, GeneratedToken, HostToken, Origin, QuoteLimits, TokenKind};
+use crate::typed_quote::TypedLimits;
 
 // Generated and committed, but kept outside src/ so formatters, which
 // check every file under src/, never reflow it (see the porting recipe).
@@ -1076,5 +1078,239 @@ pub(crate) fn host_check_quote_bounds(
             what: "text bytes",
             limit: lim.max_text_bytes,
         }),
+    }
+}
+
+const EXP_CHECK_FOREIGN: u64 = 1;
+const EXP_CHECK_UNKNOWN: u64 = 2;
+
+pub(crate) fn host_check_expansion_exists(
+    x: ExpansionId,
+    host_session: SessionId,
+    exp_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_expansion_exists(x.session.0, host_session.0, exp_exists);
+    match code {
+        CODE_OK => Ok(()),
+        EXP_CHECK_FOREIGN => Err(ForgeError::ForeignExpansion(x)),
+        _ => Err(ForgeError::UnknownExpansion(x)),
+    }
+}
+
+pub(crate) fn host_check_expansion_open(
+    id: ExpansionId,
+    host_session: SessionId,
+    exp_status: u64,
+    typed_alive: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_host_check_expansion_open(
+        id.session.0,
+        host_session.0,
+        exp_status,
+        typed_alive,
+    );
+    match code {
+        CODE_OK => Ok(()),
+        EXP_CHECK_FOREIGN => Err(ForgeError::ForeignExpansion(id)),
+        EXP_CHECK_UNKNOWN => Err(ForgeError::UnknownExpansion(id)),
+        _ => Err(ForgeError::ExpansionClosed(id)),
+    }
+}
+
+const REG_ADD_DUPLICATE: u64 = 1;
+
+pub(crate) fn registry_check_add_package(
+    id: PackageId,
+    pkg_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_registry_check_add_package(pkg_exists);
+    match code {
+        CODE_OK => Ok(()),
+        REG_ADD_DUPLICATE => Err(ForgeError::DuplicateEntry {
+            what: "package",
+            id: id.to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn registry_check_add_definition(
+    id: DefId,
+    pkg_exists: bool,
+    def_exists: bool,
+) -> Result<(), ForgeError> {
+    let code = binding::fg_registry_check_add_definition(pkg_exists, def_exists);
+    match code {
+        CODE_OK => Ok(()),
+        REG_ADD_DUPLICATE => Err(ForgeError::DuplicateEntry {
+            what: "definition",
+            id: id.to_string(),
+        }),
+        _ => Err(ForgeError::UnknownPackage(id.package)),
+    }
+}
+
+pub(crate) fn check_schema(
+    what: &'static str,
+    found: u32,
+    expected: u32,
+) -> Result<(), ForgeError> {
+    if binding::fg_check_schema(u64::from(found), u64::from(expected)) {
+        Ok(())
+    } else {
+        Err(ForgeError::Schema {
+            what,
+            found,
+            expected,
+        })
+    }
+}
+
+pub(crate) fn authority_check_duplicate(
+    what: &'static str,
+    id: impl std::fmt::Display,
+    exists: bool,
+) -> Result<(), ForgeError> {
+    if binding::fg_authority_check_duplicate(exists) {
+        Ok(())
+    } else {
+        Err(ForgeError::DuplicateEntry {
+            what,
+            id: id.to_string(),
+        })
+    }
+}
+
+pub(crate) fn host_check_package_known(
+    package: PackageId,
+    pkg_known: bool,
+) -> Result<(), ForgeError> {
+    if binding::fg_host_check_package_known(pkg_known) {
+        Ok(())
+    } else {
+        Err(ForgeError::UnknownPackage(package))
+    }
+}
+
+pub(crate) fn authority_grant_permits(grant: &AuthorityGrant, a: &Authority) -> bool {
+    match grant {
+        AuthorityGrant::Exact(g) => binding::fg_authority_grant_permits(
+            false,
+            u64::from(g.effect.package.0),
+            u64::from(a.effect.package.0),
+            g.effect.name == a.effect.name,
+            g.args == a.args,
+        ),
+        AuthorityGrant::AnyArguments(e) => binding::fg_authority_grant_permits(
+            true,
+            u64::from(e.package.0),
+            u64::from(a.effect.package.0),
+            e.name == a.effect.name,
+            false,
+        ),
+    }
+}
+
+pub(crate) fn quote_bound(n: usize, max: usize) -> bool {
+    binding::fg_quote_bound(n as u64, max as u64)
+}
+
+pub(crate) fn quote_checked_add(a: usize, b: usize) -> Option<usize> {
+    if binding::fg_quote_checked_add_ok(a as u64, b as u64, usize::MAX as u64) {
+        Some(a + b)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn typed_limits_valid(lim: TypedLimits) -> bool {
+    binding::fg_typed_limits_valid(
+        lim.max_slots as u64,
+        lim.max_input_tokens as u64,
+        lim.max_input_bytes as u64,
+        lim.max_output_tokens as u64,
+        lim.max_output_bytes as u64,
+        lim.max_scope_entries as u64,
+        lim.max_slot_occurrences as u64,
+        lim.max_depth as u64,
+        lim.max_metadata_bytes as u64,
+        lim.max_work as u64,
+    )
+}
+
+const TYPED_BUDGET_EXHAUSTED: u64 = 0;
+
+pub(crate) fn typed_budget_charge_work(remaining: usize, n: usize) -> Option<usize> {
+    let res = binding::fg_typed_budget_charge_work(remaining as u64, n as u64);
+    if res == TYPED_BUDGET_EXHAUSTED {
+        None
+    } else {
+        Some((res - 1) as usize)
+    }
+}
+
+pub(crate) fn typed_budget_metadata_ok(used: usize, n: usize, max_metadata_bytes: usize) -> bool {
+    binding::fg_typed_budget_metadata_ok(used as u64, n as u64, max_metadata_bytes as u64)
+}
+
+const TYPED_PARSE_EXHAUSTED: u64 = 0;
+const TYPED_PARSE_OVERFLOW: u64 = 1;
+const TYPED_PARSE_OK_BASE: u64 = 2;
+
+pub(crate) fn typed_budget_parse(remaining: usize, n: usize) -> Result<usize, bool> {
+    let res = binding::fg_typed_budget_parse(remaining as u64, n as u64, usize::MAX as u64);
+    match res {
+        TYPED_PARSE_EXHAUSTED => Err(true),
+        TYPED_PARSE_OVERFLOW => Err(false),
+        _ => Ok((res - TYPED_PARSE_OK_BASE) as usize),
+    }
+}
+
+#[cfg(feature = "sandbox-transport")]
+const TK_CLOSE_PAREN: u64 = 8;
+#[cfg(feature = "sandbox-transport")]
+const TK_CLOSE_BRACKET: u64 = 9;
+
+#[cfg(feature = "sandbox-transport")]
+pub(crate) fn transport_kind_from_code(k: u64) -> TokenKind {
+    match binding::fg_transport_kind_normalize(k) {
+        TK_IDENT => TokenKind::Ident,
+        TK_PUNCT => TokenKind::Punct,
+        TK_INT => TokenKind::Int,
+        TK_STR => TokenKind::Str,
+        TK_OPEN_PAREN => TokenKind::Open(Delim::Paren),
+        TK_OPEN_BRACKET => TokenKind::Open(Delim::Bracket),
+        TK_OPEN_BRACE => TokenKind::Open(Delim::Brace),
+        TK_CLOSE_PAREN => TokenKind::Close(Delim::Paren),
+        TK_CLOSE_BRACKET => TokenKind::Close(Delim::Bracket),
+        _ => TokenKind::Close(Delim::Brace),
+    }
+}
+
+pub(crate) fn typed_budget_used(max_work: usize, remaining: usize) -> usize {
+    binding::fg_typed_budget_used(max_work as u64, remaining as u64) as usize
+}
+
+pub(crate) fn typed_resolution_tail_work(
+    remaining: usize,
+    tokens_len: usize,
+    parameters: usize,
+    global_dups: usize,
+    local_dups: usize,
+    max_depth: usize,
+) -> Result<usize, bool> {
+    let res = binding::fg_typed_resolution_tail_work(
+        remaining as u64,
+        tokens_len as u64,
+        parameters as u64,
+        global_dups as u64,
+        local_dups as u64,
+        max_depth as u64,
+        usize::MAX as u64,
+    );
+    match res {
+        TYPED_PARSE_EXHAUSTED => Err(true),
+        TYPED_PARSE_OVERFLOW => Err(false),
+        _ => Ok((res - TYPED_PARSE_OK_BASE) as usize),
     }
 }

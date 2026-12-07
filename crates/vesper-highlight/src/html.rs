@@ -93,7 +93,7 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
         }
         lines
     };
-    let width = lines.to_string().len();
+    let width = decimal_width(lines);
     let mut out = String::with_capacity(src.len() * 4 + 64);
     out.push_str("<pre class=\"vc\"");
     if let Some(theme) = opts.theme {
@@ -141,7 +141,7 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
         let mut rest = text;
         let mut offset = sp.start;
         while !rest.is_empty() {
-            let (segment, terminator) = match rest.find(['\r', '\n']) {
+            let (segment, terminator) = match find_line_break(rest) {
                 Some(i) => (&rest[..=i], Some(rest.as_bytes()[i])),
                 None => (rest, None),
             };
@@ -158,11 +158,7 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
             } else {
                 write_segment(segment, terminator, is_crlf, &mut out);
             }
-            let line_end = match terminator {
-                Some(b'\n') => true,
-                Some(b'\r') => !is_crlf,
-                _ => false,
-            };
+            let line_end = is_line_end(terminator, is_crlf);
             if line_end {
                 line += 1;
                 if offset < src.len() {
@@ -173,6 +169,63 @@ pub fn render(src: &str, h: &Highlight, opts: &HtmlOptions) -> String {
     }
     out.push_str("</code></pre>\n");
     out
+}
+
+fn decimal_width(n: usize) -> usize {
+    #[cfg(vesper_port)]
+    {
+        crate::port::html_decimal_width(n as u64) as usize
+    }
+    #[cfg(not(vesper_port))]
+    {
+        decimal_width_reference(n)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn decimal_width_reference(n: usize) -> usize {
+    n.to_string().len()
+}
+
+fn find_line_break(text: &str) -> Option<usize> {
+    #[cfg(vesper_port)]
+    {
+        let idx = crate::port::html_find_line_break(text.as_bytes());
+        if idx == u64::MAX {
+            None
+        } else {
+            Some(idx as usize)
+        }
+    }
+    #[cfg(not(vesper_port))]
+    {
+        find_line_break_reference(text)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn find_line_break_reference(text: &str) -> Option<usize> {
+    text.find(['\r', '\n'])
+}
+
+fn is_line_end(terminator: Option<u8>, is_crlf: bool) -> bool {
+    #[cfg(vesper_port)]
+    {
+        crate::port::html_is_line_end(terminator.is_some(), terminator.unwrap_or(0), is_crlf)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        is_line_end_reference(terminator, is_crlf)
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn is_line_end_reference(terminator: Option<u8>, is_crlf: bool) -> bool {
+    match terminator {
+        Some(b'\n') => true,
+        Some(b'\r') => !is_crlf,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +247,32 @@ mod tests {
             let mut want = String::new();
             escape_into_reference(s, &mut want);
             assert_eq!(got, want, "mismatch for {s:?}");
+        }
+    }
+
+    #[test]
+    fn decimal_width_matches_reference() {
+        for n in [0, 1, 9, 10, 99, 100, 999, 1000, 123_456] {
+            assert_eq!(decimal_width(n), decimal_width_reference(n));
+        }
+    }
+
+    #[test]
+    fn find_line_break_matches_reference() {
+        for s in ["", "abc", "a\nb", "a\r\nb", "a\rb", "\n", "\r", "café\n€"] {
+            assert_eq!(find_line_break(s), find_line_break_reference(s));
+        }
+    }
+
+    #[test]
+    fn is_line_end_matches_reference() {
+        for term in [None, Some(b'\n'), Some(b'\r'), Some(b'a')] {
+            for is_crlf in [false, true] {
+                assert_eq!(
+                    is_line_end(term, is_crlf),
+                    is_line_end_reference(term, is_crlf)
+                );
+            }
         }
     }
 }

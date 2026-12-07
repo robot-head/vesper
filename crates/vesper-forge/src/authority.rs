@@ -115,7 +115,18 @@ pub enum AuthorityGrant {
 }
 
 impl AuthorityGrant {
+    #[cfg(vesper_port)]
     pub fn permits(&self, a: &Authority) -> bool {
+        crate::port::authority_grant_permits(self, a)
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn permits(&self, a: &Authority) -> bool {
+        self.permits_rust(a)
+    }
+
+    #[cfg(any(test, not(vesper_port)))]
+    fn permits_rust(&self, a: &Authority) -> bool {
         match self {
             Self::Exact(g) => g == a,
             Self::AnyArguments(e) => *e == a.effect,
@@ -249,7 +260,18 @@ impl From<AuthorityGraph> for GraphWire {
     }
 }
 
+#[cfg(vesper_port)]
 fn check_schema(what: &'static str, found: u32) -> Result<(), ForgeError> {
+    crate::port::check_schema(what, found, AUTHORITY_SCHEMA_VERSION)
+}
+
+#[cfg(not(vesper_port))]
+fn check_schema(what: &'static str, found: u32) -> Result<(), ForgeError> {
+    check_schema_rust(what, found)
+}
+
+#[cfg(any(test, not(vesper_port)))]
+fn check_schema_rust(what: &'static str, found: u32) -> Result<(), ForgeError> {
     if found != AUTHORITY_SCHEMA_VERSION {
         return Err(ForgeError::Schema {
             what,
@@ -339,6 +361,13 @@ impl AuthorityGraph {
     }
 
     pub fn add_node(&mut self, n: AuthorityNode) -> Result<(), ForgeError> {
+        #[cfg(vesper_port)]
+        crate::port::authority_check_duplicate(
+            "authority node",
+            n.def,
+            self.nodes.contains_key(&n.def),
+        )?;
+        #[cfg(not(vesper_port))]
         if self.nodes.contains_key(&n.def) {
             return Err(ForgeError::DuplicateEntry {
                 what: "authority node",
@@ -351,6 +380,13 @@ impl AuthorityGraph {
     }
 
     pub fn add_handler_rule(&mut self, r: HandlerRule) -> Result<(), ForgeError> {
+        #[cfg(vesper_port)]
+        crate::port::authority_check_duplicate(
+            "handler rule",
+            r.effect,
+            self.handler_rules.contains_key(&r.effect),
+        )?;
+        #[cfg(not(vesper_port))]
         if self.handler_rules.contains_key(&r.effect) {
             return Err(ForgeError::DuplicateEntry {
                 what: "handler rule",
@@ -923,4 +959,56 @@ fn check_authority_rust(
         },
         fragment,
     })
+}
+
+#[cfg(all(test, vesper_port))]
+mod port_tests {
+    use super::*;
+    use crate::registry::PackageId;
+
+    #[test]
+    fn check_schema_and_duplicate_match_rust() {
+        for v in [0, 1, 2, 99] {
+            assert_eq!(
+                check_schema("authority graph", v),
+                check_schema_rust("authority graph", v)
+            );
+        }
+        let d = DefId {
+            package: PackageId(1),
+            item: 0,
+        };
+        assert_eq!(
+            crate::port::authority_check_duplicate("authority node", d, false),
+            Ok(())
+        );
+        assert_eq!(
+            crate::port::authority_check_duplicate("authority node", d, true),
+            Err(ForgeError::DuplicateEntry {
+                what: "authority node",
+                id: d.to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn grant_permits_matches_rust() {
+        let e1 = EffectId::new(PackageId(1), "Net");
+        let e2 = EffectId::new(PackageId(1), "Fs");
+        let a_foo = Authority::new(e1.clone()).with_arg(AuthorityArg::Text("foo".into()));
+        let a_bar = Authority::new(e1.clone()).with_arg(AuthorityArg::Text("bar".into()));
+        let a_none = Authority::new(e1.clone());
+        let a_other = Authority::new(e2.clone()).with_arg(AuthorityArg::Text("foo".into()));
+        let grants = [
+            AuthorityGrant::Exact(a_foo.clone()),
+            AuthorityGrant::Exact(a_none.clone()),
+            AuthorityGrant::AnyArguments(e1),
+            AuthorityGrant::AnyArguments(e2),
+        ];
+        for g in &grants {
+            for a in [&a_foo, &a_bar, &a_none, &a_other] {
+                assert_eq!(g.permits(a), g.permits_rust(a));
+            }
+        }
+    }
 }
