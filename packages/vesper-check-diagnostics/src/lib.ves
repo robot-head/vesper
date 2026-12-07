@@ -96,7 +96,7 @@ use self::pact_ast::{
 use self::pact_mono::{STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_for, mono_plan_traced};
 use self::projections::{projections_of};
 use self::scopes::{stray_numeric_type, unscoped_generic};
-use self::telemetry::{telemetry_clean};
+use self::telemetry::{telemetry_rows};
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, trait_scope};
 
@@ -1707,6 +1707,72 @@ fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
     }
 }
 
+// The module the post-checks of a `Telemetrable` program run over: the module
+// `checked_injected` types (the prelude trait appended to the text), as
+// `checked_lowered` hands it to core typing (the pass 1 module, a
+// `plain_conformance_module`, or the module itself). `plain` says it is a
+// `plain_conformance_module` (typed with its own input words). `original` is
+// the injected module as lowered, whose conformances the rules read.
+pub struct InjectedModule {
+    text: String,
+    module: Ast,
+    original: Ast,
+    plain: bool
+}
+
+// What a `Telemetrable` source's post-checks need, or None for a source that is
+// not one (no prelude appended, or builtin traits too) or whose module the
+// chain would not hand to core typing as one of the two forms above.
+pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
+    let injection = match builtins_of(in source) {
+        Builtins::Injected(injection) => injection,
+        Builtins::NotInjected => return Option::None,
+        Builtins::Rejected(_) => return Option::None,
+    };
+    if injection.spans.len() != 0 {
+        return Option::None;
+    }
+    let text = injection.text;
+    let lowered = match lowered_standalone(in text.as_str()) {
+        ShellLowering::Lowered(lowered) => lowered,
+        ShellLowering::Refused(_) => return Option::None,
+    };
+    let (a, builtin_from) = lowered_injection(sink lowered, in injection.spans);
+    if builtin_from != NO_BUILTINS {
+        return Option::None;
+    }
+    // A `dyn` parameter is lowered before the pass the chain types.
+    match lower_dyn_module(in a) {
+        DynStage::DynNone => {},
+        DynStage::DynRejected(_) => return Option::None,
+        DynStage::DynLoweredModule(_) => return Option::None,
+    }
+    match plain_conformance_module(in text.as_str(), in a) {
+        Option::Some(plain) =>
+            return Option::Some(InjectedModule {
+                text: text,
+                module: plain,
+                original: a,
+                plain: true
+            }),
+        Option::None => (),
+    }
+    match pact_pass1_ast(in text.as_str(), in a, builtin_from) {
+        Option::Some(first) =>
+            return Option::Some(InjectedModule {
+                text: text,
+                module: first,
+                original: a,
+                plain: true
+            }),
+        Option::None => (),
+    }
+    // Neither form: core typing takes the module as lowered.
+    let mut scratch = String::new();
+    let copy = ast_clone_in_heap(in a, inout scratch);
+    Option::Some(InjectedModule { text: text, module: copy, original: a, plain: false })
+}
+
 // Pact reports declaration failures before resolving calls and checking any
 // function bodies. A clean declaration pass cannot certify the rest of Check.
 fn rejected_pact_declarations(in source: Str, in a: Ast, builtins: bool, inout d: Diags) -> bool {
@@ -2477,7 +2543,7 @@ fn checked_typed(
             if beacon != TRACE_BEACON_ONLY && !telemetrable {
                 return reason_text(in REASON_TRACE);
             }
-            match trace_rows(in ck, in user) {
+            match trace_rows(in ck, in a, in user) {
                 Option::Some(rows) => {
                     if injected && rows.rows.len() != 0 {
                         return reason_text(in REASON_TRACE);
@@ -2491,8 +2557,13 @@ fn checked_typed(
                     }
                 },
             }
-            if telemetrable && !telemetry_clean(in ck, in original) {
-                return reason_text(in REASON_TRACE);
+            // The rules E0756-E0758 report from the post-checks, once the
+            // front end is clean; a module they cannot follow stays declined.
+            if telemetrable {
+                match telemetry_rows(in ck, in original) {
+                    Option::Some(_) => (),
+                    Option::None => return reason_text(in REASON_TRACE),
+                }
             }
         }
         if a.m_uses.len() != 0 {

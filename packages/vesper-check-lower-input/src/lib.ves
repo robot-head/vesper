@@ -62,7 +62,10 @@ use @vesper/check-data::util::{copy_seq, push_decimal};
 use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
-use @vesper/check-diagnostics::{CheckedFields, source_params};
+use @vesper/check-diagnostics::{
+    CheckedFields, InjectedModule, source_params, telemetry_injected_module
+};
+use @vesper/check-diagnostics::telemetry::{telemetry_rows};
 use @vesper/check-diagnostics::trace::{TRACE_BEACON_ONLY, trace_rows};
 use @vesper/check-diagnostics::generators::{ShellLowering, lowered_standalone};
 use @vesper/check-effects::{check_effects_bytes};
@@ -75,7 +78,8 @@ use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
 use @vesper/check-tensor-types::{TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
-    typing_input_words, typing_input_words_of, verification_typing_input_words
+    checked_typing_input_words_of, plain_conformance_input_words_of, typing_input_words,
+    typing_input_words_of, verification_typing_input_words
 };
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
@@ -1013,6 +1017,10 @@ fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
 // The caller (@vesper/cli's front end) asks only when the front end found
 // no diagnostics (`checked_fields`' "post-checks" decline).
 pub fn post_checks_from_source(in source: Str) -> CheckedFields {
+    match telemetry_injected_module(in source) {
+        Option::Some(m) => return post_checks_injected(in m),
+        Option::None => {},
+    }
     match lowered_standalone(in source) {
         ShellLowering::Lowered(a) => match elaborate_module(in a) {
             TensorStage::TensorLowered(lowered) => lowered_post_checks(in source, in lowered),
@@ -1044,10 +1052,51 @@ fn lowered_post_checks(in source: Str, in lowered: Elaborated) -> CheckedFields 
 // package graph's merged module), `source` being the text its spans index.
 pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
     let mut code = PRODUCED;
-    let mut t = match typed_of(in source, in a, inout code) {
+    let t = match typed_of(in source, in a, inout code) {
         Option::Some(t) => t,
         Option::None => return post_declined_code(code),
     };
+    post_checks_typed(in source, in a, sink t, false)
+}
+
+// The typed world of the module a `Telemetrable` source's front end typed
+// (`telemetry_injected_module`), or None with the decline code in `code`.
+fn typed_injected(in m: InjectedModule, inout code: u64) -> Option[Typed] {
+    let typing = if m.plain {
+        plain_conformance_input_words_of(in m.text.as_str(), in m.module)
+    } else {
+        checked_typing_input_words_of(in m.text.as_str(), in m.module)
+    };
+    if word_at(in typing, 0) != PRODUCED {
+        code = DECLINED_WORLD;
+        return Option::None;
+    }
+    let w = checked_collected_of(in m.module);
+    typed_from(sink w, in typing, false, false, inout code)
+}
+
+// The post-checks of a source the `Telemetrable` prelude is appended to: the
+// checks over the typed module of its front end, then the rules E0756-E0758
+// (`telemetry_rows`) once every other check is clean.
+fn post_checks_injected(in m: InjectedModule) -> CheckedFields {
+    let mut code = PRODUCED;
+    let t = match typed_injected(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return post_declined_code(code),
+    };
+    post_checks_typed(in m.text.as_str(), in m.original, sink t, true)
+}
+
+// `post_checks_of` over the typed world `t` of `a` (`injected`: `a` is a
+// module the `Telemetrable` prelude was appended to).
+fn post_checks_typed(
+    in source: Str,
+    in a: Ast,
+    sink typed: Typed,
+    injected: bool
+) -> CheckedFields {
+    let mut t = typed;
+    let mut code = PRODUCED;
     let mut post = post_new();
     let effects = effects_check(inout t);
     let effects_first = word_at(in effects, 0);
@@ -1125,7 +1174,16 @@ pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
     // otherwise clean result.
     if post.len() == 0 && trace_prelude(in a) == TRACE_BEACON_ONLY {
         let user = source_params(in t.ck, in a);
-        match trace_rows(in t.ck, in user) {
+        match trace_rows(in t.ck, in a, in user) {
+            Option::Some(rows) => post.add_diags(in rows),
+            Option::None => return post_declined(REASON_TRACE),
+        }
+    }
+    // `telemetry::check`: the `Telemetrable` rules join the Beacon rules'
+    // diagnostics in one sorted list; this module has the first set only
+    // when no Beacon name is used, so a module with rows of both declines.
+    if post.len() == 0 && injected {
+        match telemetry_rows(in t.ck, in a) {
             Option::Some(rows) => post.add_diags(in rows),
             Option::None => return post_declined(REASON_TRACE),
         }

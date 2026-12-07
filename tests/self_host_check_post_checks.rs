@@ -237,7 +237,12 @@ impl Tally {
                     .collect();
                 self.differ.push(format!("{name}: rust {codes:?}"));
             }
-            Ok(Err(reason)) => *self.declined.entry(reason).or_default() += 1,
+            Ok(Err(reason)) => {
+                if std::env::var("CHECK_HARNESS_VERBOSE").is_ok() {
+                    eprintln!("{name}: declined {reason}; rust reports {} rows", r.len());
+                }
+                *self.declined.entry(reason).or_default() += 1
+            }
             Err(_) => self.differ.push(format!("{name}: the Vesper chain failed")),
         }
     }
@@ -517,14 +522,18 @@ fn trace_rules_match_rust_after_the_front_end() {
         paths.sort();
         for p in paths {
             let name = p.strip_prefix(repo()).unwrap_or(&p).display().to_string();
+            if std::env::var("CHECK_HARNESS_ONLY").is_ok_and(|only| !name.contains(&only)) {
+                continue;
+            }
             tally.compare(&name, &std::fs::read_to_string(&p).expect("fixture"));
         }
     }
     tally.report("trace sources and fixtures");
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     // The Telemetrable accept fixture is clean at the front end (the prelude
-    // trait is appended to its text) but the post-checks lower the module
-    // without it, so they decline it.
+    // trait is appended to its text) but its trait calls are not answered in
+    // the post-checks' typing, so they decline it; the reject fixtures' rows
+    // (E0756-E0758) come out of the typed module of the front end.
     let declined: usize = tally.declined.values().sum();
     assert_eq!(declined, INJECTED_TRACE_DECLINES, "{:?}", tally.declined);
 }
