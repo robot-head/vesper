@@ -40,6 +40,7 @@ const MIN_COVERAGE: u64 = 500;
 const BOGUS_ID_ONE_IN: u64 = 4;
 const NULL_DEVICE: &str = "/dev/null";
 const POLL_NOW: i32 = 0;
+const DONT_WAIT: bool = false;
 
 fn pipe() -> (File, File) {
     let (r, w) = io::pipe().expect("pipe");
@@ -64,6 +65,10 @@ struct World<D> {
     pipes: Vec<(File, File)>,
     file: File,
     null: File,
+    /// Completions (and the first failure) a flush harvested before the next
+    /// sync reports them.
+    carried: Vec<Seen>,
+    carried_failure: Option<PollFault>,
 }
 
 /// An `io::Error` as the comparison sees it: kind, errno and message.
@@ -123,6 +128,8 @@ fn world<D>(driver: D, seed: u64) -> World<D> {
         driver,
         pipes: (0..PIPES).map(|_| pipe()).collect(),
         file,
+        carried: Vec::new(),
+        carried_failure: None,
         null: File::options()
             .read(true)
             .write(true)
@@ -317,6 +324,7 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
             })
         }
         Step::Feed { pipe, bytes } => {
+            flush(w);
             // A full pipe would block; the scenario's bytes stay far below it.
             (&w.pipes[*pipe].1).write_all(bytes).unwrap();
             Observed::Done
@@ -330,13 +338,36 @@ fn apply<D: CompletionDriver<u64>>(w: &mut World<D>, step: &Step, tag: u64) -> O
     }
 }
 
+/// Hand every queued entry to the kernel before a byte reaches any pipe.
+///
+/// Entries stay queued until the next poll, so a cancellation and the read it
+/// targets can sit in one batch. If bytes arrive before that batch is entered,
+/// the kernel either completes the read from the data or cancels it, and which
+/// it does is its own business: on one CI host it cancelled on the Rust ring
+/// and completed on the port's for the same batch (sequence 3, step 15, #6384).
+/// Entering the batch first arms the read on an empty pipe and cancels it, the
+/// same on both rings.
+fn flush<D: CompletionDriver<u64>>(w: &mut World<D>) {
+    match w.driver.poll(DONT_WAIT) {
+        Ok(v) => w.carried.extend(v.into_iter().map(seen)),
+        Err(e) => {
+            w.carried.extend(e.completed.into_iter().map(seen));
+            w.carried_failure.get_or_insert(PollFault {
+                fault: fault(&e.error),
+                completed: Vec::new(),
+            });
+        }
+    }
+}
+
 /// Feed every pipe, poll until the driver owns nothing, and drain every pipe.
 fn sync<D: CompletionDriver<u64>>(w: &mut World<D>) -> Observed {
+    flush(w);
     for (_, writer) in &w.pipes {
         (&*writer).write_all(&[0xA5; SYNC_FEED_BYTES]).unwrap();
     }
-    let mut done = Vec::new();
-    let mut failure = None;
+    let mut done = std::mem::take(&mut w.carried);
+    let mut failure = w.carried_failure.take();
     while w.driver.pending() > 0 {
         match w.driver.poll(true) {
             Ok(v) => done.extend(v.into_iter().map(seen)),
