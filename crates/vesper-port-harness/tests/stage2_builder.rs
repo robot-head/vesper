@@ -37,8 +37,9 @@
 //! checks every library it owns exactly as the unsharded run does. The
 //! counts that span the whole list ([`MIN_EXPORTS`], [`MIN_OBJECTS`]) are
 //! checked per shard as a share of the misses they allow; `MIN_OBJECTS` is
-//! also the size of stage2_objects.bzl, so the listed-library check of each
-//! shard covers it exactly.
+//! also the size of both lists of stage2_objects.bzl, so the listed-library
+//! check of each shard covers it exactly (the hosted check skips the
+//! scheduled `hybrid_driver`, which stage2-builder-scheduled.yml checks).
 #[allow(dead_code)]
 #[path = "../../../tests/common/corpus_shard.rs"]
 mod corpus_shard;
@@ -56,7 +57,8 @@ use vesper_port_harness::stage2;
 
 /// Libraries whose interface and binding must be identical.
 const MIN_EXPORTS: usize = 86;
-/// Libraries whose object must be identical.
+/// Libraries whose object must be identical: `STAGE2_OBJECTS` and
+/// `STAGE2_SCHEDULED_OBJECTS` together.
 const MIN_OBJECTS: usize = 86;
 /// Limits the run to a comma-separated list of library names.
 const ONLY_ENV: &str = "VESPER_PORT_ONLY";
@@ -524,7 +526,10 @@ fn stage2_port_builder_matches_rust() {
         interface.differ.is_empty() && binding.differ.is_empty() && object.differ.is_empty(),
         "the port builder wrote outputs that differ from the Rust compiler's"
     );
-    let listed = stage2::default_objects();
+    // The scheduled objects must stay identical too, though Bazel builds
+    // them with the Rust compiler.
+    let mut listed = stage2::default_objects();
+    listed.extend(stage2::scheduled_objects());
     let unlisted: Vec<_> = object
         .identical
         .iter()
@@ -575,7 +580,10 @@ fn stage2_port_builder_matches_rust() {
 #[test]
 fn default_objects_are_port_libraries() {
     let all = all_ports(&repo());
-    for library in stage2::default_objects() {
+    for library in stage2::default_objects()
+        .into_iter()
+        .chain(stage2::scheduled_objects())
+    {
         assert!(
             all.iter().any(|p| p.1 == library),
             "stage2_objects.bzl lists {library}, which no port links"
