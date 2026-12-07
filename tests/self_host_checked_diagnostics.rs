@@ -4305,10 +4305,7 @@ const FLOW_FINDING_SOURCES: &[(&str, bool)] = &[
          }",
         true,
     ),
-    (
-        "fn f() { loop { let t = make(); continue; } }",
-        true,
-    ),
+    ("fn f() { loop { let t = make(); continue; } }", true),
     // A move in one iteration is a move in the next (E0312), at the loop end
     // or at a `continue`.
     (
@@ -4364,14 +4361,8 @@ const FLOW_FINDING_SOURCES: &[(&str, bool)] = &[
         true,
     ),
     // A linear temporary lent to a call (E0302).
-    (
-        "fn f() { peek(in make()); }",
-        true,
-    ),
-    (
-        "fn f() { peek(make()); }",
-        true,
-    ),
+    ("fn f() { peek(in make()); }", true),
+    ("fn f() { peek(make()); }", true),
     // A moved arm binding used again.
     (
         "linear enum Slot { Full(Ticket), Empty }
@@ -4496,4 +4487,32 @@ fn flow_fixtures_answer_rust_rows() {
         assert!(!rows.is_empty(), "{wanted}: Rust accepts it");
         assert_eq!(vesper(&source), Answer::Rows(rows_of(&rows)), "{wanted}");
     }
+}
+
+/// A closure that names no linear binding beside one certifies; one that
+/// captures it stays declined.
+#[test]
+fn closures_beside_linear_values_certify_unless_they_capture_them() {
+    let beside = format!(
+        "{TICKET_PRELUDE}fn f() -> u64 {{
+             let t = make();
+             let g = |x: u64| x;
+             consume(sink t);
+             g(1)
+         }}"
+    );
+    assert!(rust(&beside).unwrap().is_empty());
+    assert_eq!(vesper(&beside), Answer::Declined(CERTIFIED.into()));
+    let capturing = format!(
+        "{TICKET_PRELUDE}fn f() -> u64 {{
+             let t = make();
+             let g = |x: u64| {{ peek(in t); x }};
+             consume(sink t);
+             g(1)
+         }}"
+    );
+    assert!(matches!(
+        vesper(&capturing),
+        Answer::Declined(reason) if reason != CERTIFIED
+    ));
 }
