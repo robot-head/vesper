@@ -422,6 +422,9 @@ fn decode_calls_from_lean_words(
     calls
 }
 
+/// Fewest corpus files the unsampled Lean lowering differential must check.
+const MIN_LEAN_CHECKED_FILES: usize = 100;
+
 fn lean_lower_differential() {
     let _quiet = quiet_panics();
     let lower_entry = input_package().entry("lower_input_words", true);
@@ -456,8 +459,11 @@ fn lean_lower_differential() {
         checked_count += 1;
     }
     eprintln!("lean_lower_input_matches_rust: {checked_count} corpus files matched (0 diffs)");
-    assert!(
-        checked_count >= 100,
-        "expected >= 100 corpus files checked, got {checked_count}"
-    );
+    // The floor is for the whole corpus; BUILD.bazel samples every fourth file.
+    if !sampled() {
+        assert!(
+            checked_count >= MIN_LEAN_CHECKED_FILES,
+            "expected >= {MIN_LEAN_CHECKED_FILES} corpus files checked, got {checked_count}"
+        );
+    }
 }
