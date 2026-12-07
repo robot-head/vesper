@@ -546,7 +546,10 @@ fn operations_on_declared_capability_labels_reach_post_checks() {
     // A capability with other arguments is Rust's E0400 at the call, answered.
     let mismatch = "linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }";
     let rows = rust(mismatch).unwrap();
-    assert!(rows.iter().all(|d| d.code == "E0400") && !rows.is_empty(), "{rows:?}");
+    assert!(
+        rows.iter().all(|d| d.code == "E0400") && !rows.is_empty(),
+        "{rows:?}"
+    );
     let mut tally = Tally::default();
     tally.compare("labeled capability mismatch", mismatch);
     assert_eq!(tally.matched, 1, "{:#?}", tally.differ);
@@ -1497,10 +1500,17 @@ fn effect_argument_resolution_certifies_or_declines() {
         assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
         let answer = vesper(source);
         if *accepted {
-            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {source}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
         } else {
             assert!(matches!(answer, Answer::Rows(_)), "{name}: {answer:?}");
-            assert!(rows.iter().all(|d| d.code == EFFECT_ARGUMENT_CODE), "{name}: {rows:?}");
+            assert!(
+                rows.iter().all(|d| d.code == EFFECT_ARGUMENT_CODE),
+                "{name}: {rows:?}"
+            );
             answered += 1;
         }
     }
