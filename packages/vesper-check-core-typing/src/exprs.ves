@@ -94,6 +94,9 @@ const E_OTHER: u8 = 0;
 const E_INT: u8 = 1;
 const E_FLOAT: u8 = 2;
 const E_BOOL: u8 = 3;
+// The value of an `E_BOOL` expression (`ex.x`).
+const BOOL_FALSE: u32 = 0;
+const BOOL_TRUE: u32 = 1;
 const E_STRING: u8 = 4;
 const E_NAME: u8 = 5;
 const E_TUPLE: u8 = 6;
@@ -538,6 +541,9 @@ pub struct Ck {
     // Set while `apply` checks a call of a function value (`value_call`),
     // whose signature has no name.
     value_callee: bool,
+    // Nonzero inside the right operand of `false && _` or `true || _`, where
+    // Rust's `dead` silences effect requirements.
+    dead: u64,
     // Set when a `ChunkSeq` place was passed where a shared `Slice` is
     // expected (`shared_sequence_view`): Rust rewrites the module to borrow
     // the whole slice and checks that again (`Checker::view_args`).
@@ -715,6 +721,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         verification_scalar_handlers: false,
         verification_region_returns: false,
         value_callee: false,
+        dead: 0,
         view_rewrite: false,
         early_try: false,
         loop_floor: 0,
@@ -3440,6 +3447,19 @@ fn shift_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     ty
 }
 
+// 1 when the right operand of `ex` never runs: `false && _` or `true || _`
+// (the literal left operand Rust's `dead` counter looks for), else 0.
+fn short_circuit_dead(in ck: Ck, ex: Ex) -> u64 {
+    let left = ck.ex(ex.x);
+    if left.kind != E_BOOL {
+        return 0;
+    }
+    if (ex.y == B_AND && left.x == BOOL_FALSE) || (ex.y == B_OR && left.x == BOOL_TRUE) {
+        return 1;
+    }
+    0
+}
+
 fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -3482,7 +3502,10 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         hole
     };
     // `&&` and `||` merge the environments of both paths (facts: part 3).
+    let dead = short_circuit_dead(in ck, ex);
+    ck.dead = wrapping_add(ck.dead, dead);
     let right_ty = expr_expected(inout ck, ex.z, right_goal);
+    ck.dead = wrapping_sub(ck.dead, dead);
     if ck.skip {
         return hole;
     }
@@ -6058,7 +6081,7 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
                 }
             );
         }
-        callee_rows_unported(inout ck, sig, in capability, in vars);
+        callee_rows_unported(inout ck, sig, ex, in capability, in vars);
     }
     let substituted = substitute(inout ck.ctx.types, sig.inferred, in vars);
     if sig.inst_count == 0 || !has_row_type(in ck, substituted) {

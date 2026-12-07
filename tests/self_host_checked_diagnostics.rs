@@ -538,13 +538,18 @@ fn operations_on_declared_capability_labels_reach_post_checks() {
         assert!(rust(&source).unwrap().is_empty());
         assert_eq!(vesper_fields(&source), Err("post-checks".into()));
     }
-    for (source, code) in [
-        (format!("{effect}\nfn tick() -> i64 eff [c: Counter] {{ c.next() }}\nfn bad() -> i64 {{ tick() }}"), "E0401"),
-        ("linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }".into(), "E0400"),
-    ] {
-        assert!(rust(&source).unwrap().iter().any(|d| d.code == code));
-        assert_eq!(vesper_fields(&source), Err("effects".into()));
-    }
+    let unhandled = format!(
+        "{effect}\nfn tick() -> i64 eff [c: Counter] {{ c.next() }}\nfn bad() -> i64 {{ tick() }}"
+    );
+    assert!(rust(&unhandled).unwrap().iter().any(|d| d.code == "E0401"));
+    assert_eq!(vesper_fields(&unhandled), Err("effects".into()));
+    // A capability with other arguments is Rust's E0400 at the call, answered.
+    let mismatch = "linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }";
+    let rows = rust(mismatch).unwrap();
+    assert!(rows.iter().all(|d| d.code == "E0400") && !rows.is_empty(), "{rows:?}");
+    let mut tally = Tally::default();
+    tally.compare("labeled capability mismatch", mismatch);
+    assert_eq!(tally.matched, 1, "{:#?}", tally.differ);
 }
 
 #[test]
@@ -1404,8 +1409,8 @@ fn generator_sources_match_or_decline() {
 /// effect, whose arguments must be compatible with the request's (a `copy`
 /// function where a `linear` one is declared, not the reverse); a request
 /// with closed arguments prefers the innermost capability with exactly them.
-/// The accepted ones the chain must certify, and the rejected ones (E0400)
-/// it must not.
+/// The accepted ones the chain must certify, and the rejected ones it must
+/// answer with Rust's E0400 row at the call.
 const EFFECT_ARGUMENT_SOURCES: &[(&str, bool)] = &[
     (
         "fn effectful() eff [Fail[fn @copy()]] {} fn main() eff [Fail[fn @linear()]] { effectful(); }",
@@ -1451,19 +1456,55 @@ const EFFECT_ARGUMENT_SOURCES: &[(&str, bool)] = &[
         "fn callee() eff [Fail[fn() -> i64]] {} fn main() eff [Fail[fn() -> u64]] { callee(); }",
         false,
     ),
+    // Each callee effect and each call reports its own row.
+    (
+        "fn callee() eff [Fail[u64], Fail[bool]] {} fn main() eff [Fail[i64]] { callee(); }",
+        false,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { callee(); callee(); }",
+        false,
+    ),
+    // The right operand of `false && _` and `true || _` is dead: Rust reports
+    // nothing there.
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { let a = false && { callee(); true }; }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { let a = true || { callee(); true }; }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { let a = true && { callee(); true }; }",
+        false,
+    ),
 ];
+
+/// The code of a capability whose arguments differ from the request's.
+const EFFECT_ARGUMENT_CODE: &str = "E0400";
+/// How many `EFFECT_ARGUMENT_SOURCES` Rust rejects.
+const EFFECT_ARGUMENT_REJECTED: usize = 9;
 
 #[test]
 fn effect_argument_resolution_certifies_or_declines() {
     let mut tally = Tally::default();
+    let mut answered = 0;
     for (i, (source, accepted)) in EFFECT_ARGUMENT_SOURCES.iter().enumerate() {
         let name = format!("effect argument {i}");
         tally.compare(&name, source);
         let rows = rust(source).expect(source);
         assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
-        let certified = vesper(source) == Answer::Declined(CERTIFIED.into());
-        assert_eq!(certified, *accepted, "{name}: {source}");
+        let answer = vesper(source);
+        if *accepted {
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {source}");
+        } else {
+            assert!(matches!(answer, Answer::Rows(_)), "{name}: {answer:?}");
+            assert!(rows.iter().all(|d| d.code == EFFECT_ARGUMENT_CODE), "{name}: {rows:?}");
+            answered += 1;
+        }
     }
+    assert_eq!(answered, EFFECT_ARGUMENT_REJECTED, "rows answered");
     tally.report("effect argument sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);

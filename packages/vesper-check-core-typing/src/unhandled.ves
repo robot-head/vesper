@@ -7,10 +7,11 @@
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::types::{TyKind, Vars, substitute};
 use self::exprs::{
-    Ck, FnSig, Inst, cap_at, function_capability, is_capability_effect, open_type, request_label,
-    same_inst_args
+    Ck, Ex, FnSig, Inst, cap_at, function_capability, is_capability_effect, open_type,
+    request_label, same_inst_args
 };
 use self::relations::{compatible};
+use self::report::{fail};
 
 const ROW_UNHANDLED: Str = "U ";
 // The effect a requirement of a function argument names in its `U` row: the
@@ -30,6 +31,14 @@ const RUNTIME_ERROR: Str = "RuntimeError";
 const ARITH_OVERFLOW: Str = "ArithOverflow";
 // `Fail[E]` takes one type argument.
 const FAIL_ARGS: u32 = 1;
+
+// What the checked function's row makes of an unlabeled request.
+// `Checker::require_effect` finds a capability of the effect that provides
+// it (`ROW_PROVIDED`), finds one whose arguments differ (`ROW_MISMATCH`,
+// E0400), or finds none (`ROW_MISSING`, E0401).
+const ROW_PROVIDED: u8 = 0;
+const ROW_MISMATCH: u8 = 1;
+const ROW_MISSING: u8 = 2;
 
 // A span record of `failure_rows`' rows: start, end.
 const SPAN_WIDTH: u64 = 2;
@@ -152,7 +161,13 @@ pub fn open_row(inout ck: Ck, sig: FnSig) {
 // on the callee's arguments with its generics bound, and for an open row
 // (E0406). `capability` marks the built-in capability effects, which
 // constrain callees and are never requested from the caller.
-pub fn callee_rows_unported(inout ck: Ck, sig: FnSig, in capability: ChunkSeq[u8], in vars: Vars) {
+pub fn callee_rows_unported(
+    inout ck: Ck,
+    sig: FnSig,
+    call: Ex,
+    in capability: ChunkSeq[u8],
+    in vars: Vars
+) {
     if sig.row_tail != 0 {
         bound_row_unported(inout ck, sig, in vars);
     }
@@ -180,7 +195,10 @@ pub fn callee_rows_unported(inout ck: Ck, sig: FnSig, in capability: ChunkSeq[u8
                 arg_start: start,
                 arg_count: written.arg_count
             };
-            if !accepted(inout ck, request) {
+            let outcome = row_outcome(inout ck, request);
+            if outcome == ROW_MISMATCH {
+                mismatch(inout ck, request, call);
+            } else if outcome == ROW_MISSING {
                 put_row(inout ck, request.name);
             }
         } else if !declared(inout ck, written) || ambiguous_by_mode(in ck, written) {
@@ -273,6 +291,27 @@ fn own_capability(inout ck: Ck, request: Inst) -> bool {
 // compatible with the request's (E0400), or no capability has the effect
 // (E0401).
 fn accepted(inout ck: Ck, request: Inst) -> bool {
+    row_outcome(inout ck, request) == ROW_PROVIDED
+}
+
+// Rust's E0400 at the call `call`: the capability resolving `request` has
+// other arguments. Rust's `dead` silences it (the call is never reached).
+fn mismatch(inout ck: Ck, request: Inst, call: Ex) {
+    if ck.dead != 0 {
+        return;
+    }
+    fail(
+        inout ck,
+        "E0400 effect '$n' type arguments do not match its lexical capability",
+        w(request.name),
+        0,
+        0,
+        call.start,
+        call.end
+    );
+}
+
+fn row_outcome(inout ck: Ck, request: Inst) -> u8 {
     let sig = ck.fsig(ck.current);
     let mut closed = true;
     for j in 0..w(request.arg_count) {
@@ -290,21 +329,24 @@ fn accepted(inout ck: Ck, request: Inst) -> bool {
         innermost = d;
         found = true;
         if closed && request.arg_count != 0 && same_inst_args(in ck, d, request) {
-            return true;
+            return ROW_PROVIDED;
         }
     }
-    if !found || innermost.arg_count != request.arg_count {
-        return false;
+    if !found {
+        return ROW_MISSING;
+    }
+    if innermost.arg_count != request.arg_count {
+        return ROW_MISMATCH;
     }
     let known = ck.ctx.world.k;
     for j in 0..w(request.arg_count) {
         let have = u32_at(in ck.inst_args, add(w(innermost.arg_start), j));
         let want = u32_at(in ck.inst_args, add(w(request.arg_start), j));
         if !compatible(in ck.ctx.types, known, have, want) {
-            return false;
+            return ROW_MISMATCH;
         }
     }
-    true
+    ROW_PROVIDED
 }
 
 // Whether the function's row declares `Fail[error]`.
