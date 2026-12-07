@@ -21,7 +21,7 @@ use std::{
 };
 use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
 
-const SEQUENCES: u64 = 800;
+const SEQUENCES: u64 = 1000;
 const STEPS: u64 = 40;
 const OPERATIONS: u64 = 11;
 const SYNC_EVERY_STEPS: u64 = 10;
@@ -522,12 +522,29 @@ fn port_matches_the_rust_io_uring_driver() {
         let mut cancelable: Vec<(u64, usize)> = Vec::new();
         // The pipes a byte has reached since the last sync drained them.
         let mut fed = [false; PIPES];
+        // The pipes a read is blocked on, waiting for bytes.
+        let mut blocked = [false; PIPES];
         for step_no in 0..STEPS {
-            let step = if (step_no + 1) % SYNC_EVERY_STEPS == 0 {
+            let mut step = if (step_no + 1) % SYNC_EVERY_STEPS == 0 {
                 Step::Sync
             } else {
                 script(&mut rng, next_id, &cancelable)
             };
+            // Bytes that reach a pipe wake every read blocked on it, and the
+            // kernel does not serve those in a fixed order, so a pipe has at
+            // most one blocked read; a second becomes a sync point.
+            if let Step::Submit {
+                target: Target::PipeRead(pipe),
+                op: Operation::Read,
+                bytes,
+                ..
+            } = &step
+                && !bytes.is_empty()
+                && !fed[*pipe]
+                && blocked[*pipe]
+            {
+                step = Step::Sync;
+            }
             let tag = seed * STEPS + step_no;
             let x = apply(&mut a, &step, tag);
             let y = apply(&mut b, &step, tag);
@@ -541,15 +558,30 @@ fn port_matches_the_rust_io_uring_driver() {
                     ..
                 } => {
                     fed[*pipe] = true;
+                    blocked[*pipe] = false;
                     cancelable.retain(|&(_, p)| p != *pipe);
                 }
-                Step::Sync => fed = [false; PIPES],
+                Step::Sync => {
+                    fed = [false; PIPES];
+                    blocked = [false; PIPES];
+                }
                 _ => {}
             }
             if let Observed::Submitted(Ok(id)) = &x {
                 next_id = id + 1;
                 // A zero-length read completes at once, and a read on a pipe
                 // that already holds bytes does too, so neither is cancelable.
+                if let Step::Submit {
+                    target: Target::PipeRead(pipe),
+                    op: Operation::Read,
+                    bytes,
+                    ..
+                } = &step
+                    && !bytes.is_empty()
+                    && !fed[*pipe]
+                {
+                    blocked[*pipe] = true;
+                }
                 if let Step::Submit {
                     target: Target::PipeRead(pipe),
                     offset: 0,
