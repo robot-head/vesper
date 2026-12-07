@@ -29,8 +29,8 @@
 // verifier flags, `--tee`, `--codegen` and `--link-search`.
 use @vesper/driver::{
     Args, Options, cmd_build, eq, exclusive, format_windows_linker_failed, has, item_count,
-    lib_default_name, lib_has_instances, lib_job_checks, lib_mode, parse, parsed_help, parsed_ok,
-    slot_entry, slot_input, slot_interface, slot_lib_name, slot_linker, slot_output,
+    lib_default_name, lib_job_checks, lib_mode, list_instance, list_link_search, parse, parsed_help,
+    parsed_ok, slot_entry, slot_input, slot_interface, slot_lib_name, slot_linker, slot_output,
     slot_rust_binding, slot_rust_types, slot_target, slot_target_features, value_end, value_start,
     windows_link_args_nul, windows_lld_link_candidates_nul, windows_linker_flavor, with_extension
 };
@@ -50,7 +50,7 @@ use @vesper/exe-builder::object::{
 };
 use @vesper-std/env::{os_name, var_bytes};
 use self::msvc::find_msvc_if;
-use self::single::{package_new, package_remove};
+use self::single::{package_new, package_new_lib, package_remove};
 use @vesper-std/fs::{
     IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_path, write_stderr,
     write_stdout
@@ -170,7 +170,9 @@ const BUILT: Str = "built ";
 const WHAT_NOT_YET: Str = "build";
 const OBJECT_NOT_WRITTEN: Str = ": the object could not be written";
 // What `build` does not take yet, after `vesper: build `.
-const NOT_YET_INSTANCE: Str = "--lib with --instance";
+// An `--instance` spec as a directive line of the root module.
+const INSTANCE_DIRECTIVE_LINE: Str = "// @export instance ";
+const NEWLINE_BYTE_INSTANCE: u8 = 10;
 const NOT_YET_LIB_FILE: Str = "--lib of a single source file";
 const NOT_YET_LIB_NO_OPT: Str = "--lib with --no-opt";
 const NOT_YET_LIB_TENSOR: Str = "--lib of a tensor program";
@@ -1019,6 +1021,34 @@ fn apply_target_features(
     add_request_flags(in object, in extra.as_slice())
 }
 
+// Whether a `--link-search` was given.
+fn has_link_search(in o: Options) -> bool {
+    for i in 0..item_count(in o) {
+        if o.item_kind.try_get(i).unwrap_or(list_instance()) == list_link_search() {
+            return true;
+        }
+    }
+    false
+}
+
+// The `--instance` specs as `// @export instance <spec>` lines, one each.
+fn instance_directives(in o: Options) -> ChunkSeq[u8] {
+    let mut lines: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..item_count(in o) {
+        if o.item_kind.try_get(i).unwrap_or(list_link_search()) != list_instance() {
+            continue;
+        }
+        let from = o.item_start.try_get(i).unwrap_or(0);
+        let to = o.item_end.try_get(i).unwrap_or(0);
+        lines.extend(in INSTANCE_DIRECTIVE_LINE.as_bytes());
+        for k in from..to {
+            lines.push(o.text.try_get(k).unwrap_or(0));
+        }
+        lines.push(NEWLINE_BYTE_INSTANCE);
+    }
+    lines
+}
+
 // What `build` does not take here yet, or empty.
 pub fn declined(in o: Options) -> ChunkSeq[u8] {
     if exclusive(in o) {
@@ -1027,7 +1057,7 @@ pub fn declined(in o: Options) -> ChunkSeq[u8] {
     if !o.optimize || !o.ast_optimize {
         return str_bytes(in NOT_YET_NO_OPT);
     }
-    if item_count(in o) != 0 {
+    if has_link_search(in o) {
         return str_bytes(in NOT_YET_LINK_SEARCH);
     }
     if has(in o, slot_target()) {
@@ -1326,9 +1356,6 @@ fn lib_refused(in o: Options) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
     if checks.len() != 0 {
         return Option::Some(error(in checks.as_slice()));
     }
-    if lib_has_instances(in o) {
-        return Option::Some(not_yet_str(in NOT_YET_INSTANCE));
-    }
     if !o.optimize || !o.ast_optimize {
         return Option::Some(not_yet_str(in NOT_YET_LIB_NO_OPT));
     }
@@ -1379,7 +1406,7 @@ pub fn build_lib_single(
     if let Option::Some(status) = lib_refused(in o) {
         return status;
     }
-    let root = match package_new(in scratch, in source) {
+    let root = match package_new_lib(in scratch, in source) {
         Option::Some(r) => r,
         Option::None => return not_yet_str(in NOT_YET_LIB_FILE),
     };
@@ -1418,6 +1445,7 @@ fn build_lib_at(
     let graph_mark = stage2_heap_mark();
     let discovery = discover_package_graph(in input);
     let mut reuse = export_reuse(true);
+    reuse.instances = instance_directives(in o);
     reuse.scratch = stage2_heap_mark();
     let exported = export_step(
         in input,
