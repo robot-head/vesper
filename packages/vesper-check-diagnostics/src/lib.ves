@@ -77,7 +77,10 @@ use self::builtin_prelude::{
     Builtins, DeriveErrors, Injection, ModuleBuiltins, ModuleInjection, builtins_in_module,
     builtins_of, lowered_injection, request_free_items
 };
-use self::declarations::{maybe_declaration_error};
+use self::declarations::{
+    DECL_DUP_FIELD, DECL_DUP_PARAM, DECL_DUP_VARIANT, DECL_RELAX, DeclRow, declaration_rows,
+    maybe_declaration_error
+};
 use self::dyn_lower::{DynStage, ForwardFailure, forward_failures, lower_dyn_module};
 use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
 use self::effects::{isa_profile_nodes, maybe_invalid_rows};
@@ -85,8 +88,8 @@ use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN,
-    FINDING_MOVED, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index,
-    push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_LOOP_MOVE, FINDING_MOVED, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
+    FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -183,6 +186,15 @@ const BRANCH_CODE: Str = "E0309";
 const BRANCH_MESSAGE_END: Str = "' is consumed on only some control-flow paths";
 const BRANCH_CAUSE: Str = "ownership-taking use on one control-flow path";
 const BRANCH_HELP: Str = "Returning control-flow paths must agree on linear ownership state; borrowed parameters do not transfer ownership.";
+const LOOP_MOVE_CODE: Str = "E0312";
+const LOOP_MOVE_START: Str = "'";
+const LOOP_MOVE_END: Str = "' is moved in a previous iteration of the loop";
+const LOOP_MOVE_BINDING: Str = "binding introduced here, outside the loop";
+const LOOP_MOVE_CAUSE: Str = "moved here on a path that repeats";
+const LOOP_MOVE_HELP: Str = "Move the value only on a path that leaves the loop with 'break' or 'return', or clone a copy value.";
+const SHADOW_MESSAGE_START: Str = "shadowing would discard linear value '";
+const SHADOW_BINDING: Str = "unconsumed linear binding being shadowed";
+const SHADOW_HELP: Str = "A new binding does not consume the linear value with the same name.";
 const LOAN_CODE: Str = "E0301";
 const LOAN_OVERLAP_START: Str = "overlapping arguments '";
 const LOAN_OVERLAP_MIDDLE: Str = "' and '";
@@ -256,6 +268,11 @@ const REASON_USE: Str = "use-outside-package";
 // A clean world with a declaration rule core typing does not write
 // (declarations.ves).
 const REASON_DECLARATION: Str = "declarations";
+// The declaration rows' codes, and `Mode`'s codes (`TyMode`).
+const CODE_DUPLICATE: Str = "E0100";
+const CODE_RELAX: Str = "E0105";
+const MODE_CODE_COPY: u8 = 0;
+const MODE_CODE_AFFINE: u8 = 1;
 // A clean world naming `Trace` whose rules (E0750-E0754, src/
 // trace_effects) may fire: core typing does not write them (trace.ves
 // decides).
@@ -1485,6 +1502,49 @@ fn report_param(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     d.rows.push(row);
 }
 
+// A loop move (E0312) or a shadowed linear binding (E0302).
+fn report_flow(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    let mut code = UNCONSUMED_CODE;
+    if unwind.kind == FINDING_LOOP_MOVE {
+        code = LOOP_MOVE_CODE;
+        message.extend(in LOOP_MOVE_START.as_bytes());
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in LOOP_MOVE_END.as_bytes());
+    } else {
+        message.extend(in SHADOW_MESSAGE_START.as_bytes());
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in NAME_QUOTE.as_bytes());
+    }
+    let mut row = new_diag(
+        inout d,
+        in code.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let label = if unwind.kind == FINDING_LOOP_MOVE {
+        LOOP_MOVE_BINDING
+    } else {
+        SHADOW_BINDING
+    };
+    let (a, b) = add_text(inout d, in label.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
+    row.rel_n = 1;
+    let mut help = SHADOW_HELP;
+    if unwind.kind == FINDING_LOOP_MOVE {
+        let (cause_a, cause_b) = add_text(inout d, in LOOP_MOVE_CAUSE.as_bytes());
+        d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: cause_a, b: cause_b });
+        row.rel_n = 2;
+        help = LOOP_MOVE_HELP;
+    }
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // Two `inout` arguments of one binding: Rust's overlap row, then the row
 // for the access conflicting with the first argument's active loan.
 fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
@@ -1539,7 +1599,53 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     d.rows.push(second);
 }
 
+fn no_decl_row() -> DeclRow {
+    DeclRow { kind: DECL_DUP_PARAM, start: 0, end: 0, name: none(), from: 0, to: 0 }
+}
+
+// `{:?}` of a `Mode` by its code.
+fn mode_word(mode: u8) -> Str {
+    if mode == MODE_CODE_COPY {
+        "Copy"
+    } else if mode == MODE_CODE_AFFINE {
+        "Affine"
+    } else {
+        "Linear"
+    }
+}
+
+// One row of `declaration_rows`: E0100 for a repeat, E0105 for a relaxed field.
+fn report_declaration(inout d: Diags, in a: Ast, row: DeclRow) {
+    let mut message = ChunkSeq::new[u8]();
+    if row.kind == DECL_DUP_VARIANT {
+        message.extend(in "duplicate variant".as_bytes());
+    } else if row.kind == DECL_DUP_FIELD {
+        message.extend(in "duplicate field".as_bytes());
+    } else if row.kind == DECL_DUP_PARAM {
+        message.extend(in "duplicate parameter".as_bytes());
+    } else {
+        let field = name_text(in a, row.name);
+        message.extend(in "field '".as_bytes());
+        message.extend(in field.as_bytes());
+        message.extend(in "' cannot relax ".as_bytes());
+        message.extend(in mode_word(row.from).as_bytes());
+        message.extend(in " ownership to ".as_bytes());
+        message.extend(in mode_word(row.to).as_bytes());
+    }
+    let code = if row.kind == DECL_RELAX {
+        CODE_RELAX
+    } else {
+        CODE_DUPLICATE
+    };
+    let diag = new_diag(inout d, in code.as_bytes(), in message.as_slice(), row.start, row.end);
+    d.rows.push(diag);
+}
+
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
+        report_flow(inout d, in ck, unwind);
+        return;
+    }
     if unwind.kind == FINDING_LOAN {
         report_loan(inout d, in ck, unwind);
         return;
@@ -2494,9 +2600,27 @@ fn checked_typed(
         let ordered = sorted_by_start(in frozen_found);
         unwinds.extend(in ordered.as_slice());
     }
+    if !clean && maybe_declaration_error(in a) {
+        // The declarations' rows come before the typing rows this world has.
+        return reason_text(in REASON_DECLARATION);
+    }
     if clean {
         if maybe_declaration_error(in a) {
-            return reason_text(in REASON_DECLARATION);
+            match declaration_rows(in a, inout ck) {
+                Option::Some(found) => {
+                    if found.len() == 0 || unwinds.len() != 0 {
+                        return reason_text(in REASON_DECLARATION);
+                    }
+                    for i in 0..found.len() {
+                        report_declaration(
+                            inout d,
+                            in a,
+                            found.try_get(i).unwrap_or(no_decl_row())
+                        );
+                    }
+                },
+                Option::None => return reason_text(in REASON_DECLARATION),
+            }
         }
         // The trace rules run only under the built-in Beacon prelude; a
         // module that declares its own `Trace` stays declined.
@@ -2536,7 +2660,7 @@ fn checked_typed(
         if a.m_uses.len() != 0 {
             return reason_text(in REASON_USE);
         }
-        if unwinds.len() == 0 {
+        if unwinds.len() == 0 && d.rows.len() == 0 {
             return reason_text(in REASON_CLEAN);
         }
     } else if unwinds.len() != 0 {
