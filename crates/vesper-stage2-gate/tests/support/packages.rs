@@ -574,8 +574,12 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper build --target bpf`'s eBPF input from the Vesper checker (#6565), built under Stage 2 as a dependency of @vesper/cli and compared with the shipped compiler's objects by tests/cli_front.rs",
     ),
     (
+        "vesper-editor-guard",
+        "@vesper/editor-guard, the resource guards of the editor front end's `check_source` (#6657): built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above, `tool-facts chroma`)",
+    ),
+    (
         "vesper-ebpf-load",
-        "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 declines every load)",
+        "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES and inside the Rust-free `vesper` (vesper-cli, #6620); src-wasip2 declines every load",
     ),
     (
         "vesper-export-build",
@@ -598,8 +602,24 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper build --codegen verified`'s verified-codegen input from the Vesper checker (#6558), built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and compared with the shipped compiler's executables by tests/cli_front.rs",
     ),
     (
+        "vesper-forge-engine",
+        "`vesper forge` of the Rust-free `vesper` (#6623): the source and policy files, the configuration and the strict macro parse answered as the shipped compiler answers them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override and compared by tests/cli_front.rs",
+    ),
+    (
+        "vesper-lint-engine",
+        "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+    ),
+    (
+        "vesper-tool-json",
+        "@vesper/tool-json, `vesper-json` in Vesper (#6647): the bounded JSON check over @vesper/serde's Doc, built by the shipped compiler and compared with the Rust tool on 36 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-kit",
         "@vesper/tool-kit, what the `vesper-<tool>` executables written in Vesper share (#6647): built into each of them by `vesper build`, run against the Rust tools by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-tee",
+        "@vesper/tool-tee, `vesper-tee` in Vesper (#6647): BLAKE3 from @vesper-std/hash, SHA-384 and SHA-512 in its src/sha512.ves; built by the shipped compiler and compared with the Rust tool on 16 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-traceparent",
@@ -646,12 +666,20 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the JSON document reader and writer of @vesper/lsp-proof-run, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
     ),
     (
+        "vesper-run-host",
+        "`@vesper/run`'s dlopen host for `vesper run` of packages with `.vsys` imports (#6632), not yet linked into the CLI (that waits on the Bridge lowering, slice 1b of #6504): tests/self_host_run_vsys.rs JIT-compiles it over libc and compares it with the Rust evaluator's `EvalHost`",
+    ),
+    (
         "vesper-run-input",
         "@vesper/run's input built from the source, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
     ),
     (
         "vesper-test-engine",
         "`vesper test` of the Rust-free `vesper` (#6606): the unit tests of a standalone file on the Vesper evaluator, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+    ),
+    (
+        "vesper-wasm-input",
+        "`vesper build --target wasm32-wasip2`'s wasm backend input from the Vesper checker (#6590), compared with the Rust encoding's by tests/self_host_wasm_input.rs; the CLI links it in a later slice of #6558",
     ),
     (
         "vesper-sundance",

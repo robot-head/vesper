@@ -17,6 +17,9 @@ use self::err::{
     E_UNKNOWN_IR_OPERATION, U_FUNCTION_VALUE, U_GENERIC_EFFECT_INSTANCE, U_GENERIC_OPERATION,
     U_INDEX, U_LABELLED_EFFECT_ROW, U_OPERATION
 };
+use self::err::{
+    E_F32_OPERATOR, E_F64_OPERATOR, E_NONLOCAL_EXIT, E_UNARY_OPERATOR, werr_scalar_name
+};
 use @vesper/check-data::util::{packed_text_words, push_decimal, put_text_words, w};
 use @vesper/check-data::types::{display};
 use self::module::{Builder, builder_new};
@@ -34,15 +37,33 @@ use @vesper/place-ir::codes::{Op};
 const E_STATIC_TABLE_WORD: u64 = 246;
 // The names of a model's vtable functions.
 const VTABLE_PREFIX: Str = "vtable$";
+// `loops::WASM_REFUSAL` of src/loops.rs.
+const LOCAL_RETURNS_REFUSAL: Str = "Wasm lowering requires local returns and acyclic CPS control flow";
 const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
 // The Stage 2 heap that keeps every defined function body (site 93 when it
-// runs out): 320 MiB. The CLI's own build keeps 254 MiB of bodies (266845496
-// bytes, measured with the Lean extractor, the eBPF input and the verified
-// code generator in it), so 320 MiB leaves about 25% of headroom. The heap
-// was 192 MiB until #6558, then 256 MiB, and 128 MiB before Stage 2 outgrew
-// that (#1996).
-const DEFINE_PERM_BYTES: u64 = 335544320;
+// runs out) is sized from the plan: `DEFINE_PERM_BYTES_PER_INST` for each
+// planned instance, at least `DEFINE_PERM_FLOOR_BYTES`. What the bodies and
+// the state each round keeps took, measured (#6613): 36371128 bytes for the
+// 467 instances of packages/vesper-coma/receipt-replay-fixture (78 KiB an
+// instance, so cost is not proportional to the plan for a small program),
+// 115692392 for the 8411 of @vesper/stage2 (13755 an instance) and
+// 266862920 for the 18560 of @vesper/cli (14378 an instance). The floor is
+// the fixed 192 MiB every program but the CLI built in until #6558; above
+// 11.5K instances 17 KiB an instance leaves 18% over @vesper/cli. The fixed
+// sizes before were 128 MiB, 192 MiB, 256 MiB and 320 MiB.
+const DEFINE_PERM_BYTES_PER_INST: u64 = 17408;
+const DEFINE_PERM_FLOOR_BYTES: u64 = 201326592;
+
+// The bytes the define heap reserves for `insts` planned instances.
+fn define_perm_bytes(insts: u64) -> u64 {
+    let sized = wrapping_mul(insts, DEFINE_PERM_BYTES_PER_INST);
+    if sized < DEFINE_PERM_FLOOR_BYTES {
+        DEFINE_PERM_FLOOR_BYTES
+    } else {
+        sized
+    }
+}
 // The most 64 KiB pages a 32-bit Wasm memory can have (4 GiB).
 const MAX_MEMORY_PAGES: u64 = 65536;
 // The most pages a wide (64-bit) heap may ask for: 16 GiB.
@@ -153,10 +174,11 @@ fn compile_with_facts_core(
         }
     } else {
         let mut reserve_limits = lowerer.pre_reserve_define_all();
+        let perm_bytes = define_perm_bytes(lowerer.plan.insts.len());
         let mut d_perm_buf = ChunkSeq::new[u8]();
-        d_perm_buf.reserve(DEFINE_PERM_BYTES);
+        d_perm_buf.reserve(perm_bytes);
         let d_perm_end = stage2_heap_mark();
-        let mut d_perm = wrapping_sub(d_perm_end, DEFINE_PERM_BYTES);
+        let mut d_perm = wrapping_sub(d_perm_end, perm_bytes);
         let mut d_mark = d_perm_end;
         for i in 0..lowerer.plan.insts.len() {
             let n_mask = lowerer.ctx.names.mask_val();
@@ -522,6 +544,48 @@ fn backend_refusal(in input: Slice[u8], e: WErr) -> WasmModuleResult {
         text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
         text.extend(in name.as_slice());
         text.extend(in "': IR operation unknown to the Wasm backend".as_bytes());
+    } else if e.construct == U_OPERATION
+        && (e.site == E_UNARY_OPERATOR || e.site == E_F32_OPERATOR || e.site == E_F64_OPERATOR)
+    {
+        // A unary operator, or a float binary operator, Rust has no
+        // instruction for (the float math intrinsics `sqrt`, `abs`, `min`,
+        // ...).
+        let name = input_name(in input, e.fn_sym);
+        if name.len() == 0 {
+            return declined(in input, e);
+        }
+        text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': ".as_bytes());
+        let operator = input_name(in input, e.detail_sym);
+        if e.site == E_UNARY_OPERATOR {
+            text.extend(in "unary '".as_bytes());
+            text.extend(in operator.as_slice());
+            text.extend(in "' on ".as_bytes());
+            text.extend(in werr_scalar_name(e.scalar).as_bytes());
+        } else {
+            let float_kind = if e.site == E_F32_OPERATOR {
+                "f32 '"
+            } else {
+                "f64 '"
+            };
+            text.extend(in float_kind.as_bytes());
+            text.extend(in operator.as_slice());
+            text.push(39);
+        }
+    } else if e.construct == U_OPERATION && e.site == E_NONLOCAL_EXIT {
+        // Rust refuses every exit that leaves its handler body, and a loop
+        // in a continuation-captured function; this port lowers most of
+        // them, but not an exit through a handler that captures its
+        // continuation.
+        let name = input_name(in input, e.fn_sym);
+        if name.len() == 0 {
+            return declined(in input, e);
+        }
+        text.extend(in "wasm32-wasip2: unsupported Operation in '".as_bytes());
+        text.extend(in name.as_slice());
+        text.extend(in "': ".as_bytes());
+        text.extend(in LOCAL_RETURNS_REFUSAL.as_bytes());
     } else if e.construct == U_OPERATION && e.site == E_TRY_NON_RESULT {
         let mut reader = Reader { pos: 0 };
         let ctx = read_ctx(inout reader, in input);
@@ -731,5 +795,15 @@ pub fn wasm_backend_compile_diag_bytes(in input: Slice[u8]) -> ChunkSeq[u64] {
             r#out.push(e.site);
             r#out
         },
+    }
+}
+
+test {
+    fn test_define_perm_bytes_scales_with_instances_above_the_floor() -> bool {
+        define_perm_bytes(0) == DEFINE_PERM_FLOOR_BYTES
+            && define_perm_bytes(467) == DEFINE_PERM_FLOOR_BYTES
+            && define_perm_bytes(8411) >= 115692392
+            && define_perm_bytes(18560) == wrapping_mul(18560, DEFINE_PERM_BYTES_PER_INST)
+            && define_perm_bytes(18560) > 266862920
     }
 }
