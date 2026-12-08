@@ -114,6 +114,9 @@ const OPTION_CASES: &[&[&str]] = &[
     &["verify", "--refute", "x.ves"],
     &["verify", "--refute", "--help"],
     &["verify", "x.ves", "--refute", "--fuel", "10"],
+    &["check", "x.ves", "--tee"],
+    &["emit", "x.ves", "--emit", "object", "--tee"],
+    &["build", "--lib", "x.ves", "--tee"],
 ];
 /// The directories whose single-file sources are cases.
 const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
@@ -154,13 +157,14 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// slice intervals, and Rust's own refusals as the command's error), and
 /// 11586 since `proof-audit` and `verify --refute` route (#6603: 23 option
 /// cases), and 12357 measured once wide literals, region rewinds and open-row
-/// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074).
+/// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074), and
+/// 12368 once element views do (`emit --emit lean` 1024).
 /// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 12300;
+const MIN_ANSWERED: usize = 12350;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -226,6 +230,10 @@ const BPF_FIXTURES: &str = "tests/fixtures/ebpf_backend";
 const MIN_BPF_ANSWERS: usize = 3;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
+/// A package with `.vsys` imports: `build --tee` refuses it as the shipped
+/// compiler does (a link and a measurement cannot run under WASI, so the
+/// refusals are what the gate compares, #6619).
+const VSYS_PACKAGE: &str = "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout";
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// The programs `build --codegen verified` compiles (#6558, slice D): the
@@ -551,6 +559,43 @@ fn check_export_refusals(cli: &Compiler, exe: &Path, dir: &Path) {
     assert!(
         answered >= MIN_EXPORT_REFUSALS,
         "only {answered} export refusals answered"
+    );
+}
+
+/// `build --tee` of a package with `.vsys` imports is refused as the shipped
+/// compiler refuses it, and builds nothing.
+fn check_tee_refusals(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let args = vec![
+        String::from("build"),
+        String::from(VSYS_PACKAGE),
+        String::from("--tee"),
+        String::from("--target"),
+        String::from(LIB_TARGET),
+        String::from("-o"),
+        dir.join("tee.out").to_string_lossy().into_owned(),
+    ];
+    let argv: Vec<_> = std::iter::once(String::from("vesper"))
+        .chain(args.iter().cloned())
+        .collect();
+    let ours = cli
+        .prepared
+        .answer(&argv, repo)
+        .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+    assert!(
+        !is_decline(&ours, &args),
+        "vesper {args:?} declined:\n{}",
+        show(&ours)
+    );
+    let theirs = reference(exe, &args, repo);
+    assert!(
+        ours == theirs,
+        "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+        show(&ours),
+        show(&theirs)
+    );
+    assert!(
+        !dir.join("tee.out").exists() && !dir.join("tee.vesper.o").exists(),
+        "a refused --tee build left files behind"
     );
 }
 
@@ -994,6 +1039,273 @@ fn distinguishes_refusals_from_source_diagnostics() {
     ));
 }
 
+/// The `vesper tool-facts` cases that need no corpus source: each is the
+/// arguments after `tool-facts`, with `{out}` the facts file's path and
+/// `{dir}` the directory of the fixtures written by [`tool_facts_fixtures`].
+const TOOL_FACTS_CASES: &[&[&str]] = &[
+    &[],
+    &["publish"],
+    &["publish", "--out", "{out}"],
+    &["publish", "--out", "{out}", "--source", "{dir}/ok.ves"],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/missing.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/ok.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/ok.ves",
+        "--package",
+        "notapackage",
+    ],
+    &[
+        "publish",
+        "--source",
+        "{dir}/ok.ves",
+        "--package",
+        "@demo/x",
+        "--out",
+        "{out}",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/broken.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/unchecked.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{dir}/no-such-dir/facts.json",
+        "--source",
+        "{dir}/ok.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/not-utf8.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &["bogus", "--out", "{out}", "--source", "{dir}/ok.ves"],
+    &["bogus", "--out", "{out}", "--source", "{dir}/missing.ves"],
+    &["publish", "--bogus"],
+    &["publish", "--out"],
+    &["publish", "--source"],
+    &["publish", "--package"],
+    &["publish", "--fuel", "abc"],
+    &["publish", "--fuel", ""],
+    &["publish", "--fuel", "+"],
+    &["publish", "--fuel", "-1"],
+    &["publish", "--fuel", "18446744073709551616"],
+    &["publish", "--steps", "18446744073709551615"],
+    &["publish", "--steps", "+7"],
+    &["publish", "--span", "5"],
+    &["publish", "--span", "a..b"],
+    &["publish", "--span", "1..2..3"],
+    &["publish", "--span", "..2"],
+    &["publish", "--span", "+1..+2"],
+    &["publish", "--asm", "--out"],
+    &["publish", "--out", "{out}", "extra"],
+    &["--out", "{out}"],
+];
+/// (Reading a directory as the source is left out: WASI reports `EBADF` where
+/// a native process reports `EISDIR`, so only a native run can compare it.)
+/// The packages `publish` names its interface under.
+const TOOL_FACTS_PACKAGES: &[&str] = &["@demo/corpus", "std/demo"];
+/// At least this many `tool-facts` cases must answer (not decline).
+const MIN_TOOL_FACTS_ANSWERS: usize = 1000;
+
+/// The fixtures [`TOOL_FACTS_CASES`] name, in `dir`.
+fn tool_facts_fixtures(dir: &Path) {
+    std::fs::write(
+        dir.join("ok.ves"),
+        "effect Tick { fn tick() -> u64; }\npub fn run() -> u64 eff [Tick] { Tick::tick() }\npub fn id(x: u64) -> u64 { x }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("broken.ves"), SYNTAX_ERROR).unwrap();
+    std::fs::write(dir.join("unchecked.ves"), "fn f() -> u64 { x }\n").unwrap();
+    std::fs::write(dir.join("not-utf8.ves"), [0xff, 0xfe, b'\n']).unwrap();
+}
+
+/// `vesper tool-facts` answers as the shipped compiler: the exit status,
+/// both streams and the facts file, over the argument cases and `publish`
+/// of every corpus source (and its syntax-error twin).
+fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let fixtures = dir.join("tool-facts");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    tool_facts_fixtures(&fixtures);
+    let fixtures_text = fixtures.to_string_lossy().into_owned();
+    let ours_out = dir.join("ours.json");
+    let theirs_out = dir.join("theirs.json");
+    let mut cases: Vec<(&Path, Vec<String>)> = TOOL_FACTS_CASES
+        .iter()
+        .map(|case| {
+            (
+                dir,
+                std::iter::once("tool-facts")
+                    .chain(case.iter().copied())
+                    .map(String::from)
+                    .collect(),
+            )
+        })
+        .collect();
+    let sources = corpus(repo);
+    let broken = dir.join("tool-facts-broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    let mut inputs: Vec<(String, PathBuf)> = Vec::new();
+    for (i, rel) in sources.iter().enumerate() {
+        inputs.push((rel.clone(), repo.join(rel)));
+        let mut text = std::fs::read(repo.join(rel)).unwrap();
+        text.extend_from_slice(SYNTAX_ERROR.as_bytes());
+        let twin = broken.join(format!("{i}.ves"));
+        std::fs::write(&twin, text).unwrap();
+        inputs.push((format!("broken/{i}.ves"), twin));
+    }
+    for (n, (_, path)) in inputs.iter().enumerate() {
+        let package = TOOL_FACTS_PACKAGES[n % TOOL_FACTS_PACKAGES.len()];
+        cases.push((
+            dir,
+            [
+                "tool-facts",
+                "publish",
+                "--source",
+                &path.to_string_lossy(),
+                "--package",
+                package,
+                "--out",
+                "{out}",
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+        ));
+    }
+    let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
+    let mut shown = Vec::new();
+    for (cwd, template) in cases {
+        let fill = |out: &Path| -> Vec<String> {
+            template
+                .iter()
+                .map(|a| {
+                    a.replace("{out}", &out.to_string_lossy())
+                        .replace("{dir}", &fixtures_text)
+                })
+                .collect()
+        };
+        let _ = std::fs::remove_file(&ours_out);
+        let _ = std::fs::remove_file(&theirs_out);
+        let args = fill(&ours_out);
+        let mut argv = vec!["vesper".to_string()];
+        argv.extend(args.iter().cloned());
+        let ours = cli
+            .prepared
+            .answer(&argv, cwd)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        if is_decline(&ours, &args) {
+            declined += 1;
+            continue;
+        }
+        answered += 1;
+        let theirs = reference(exe, &fill(&theirs_out), cwd);
+        // The facts file's path is in the arguments of both sides only.
+        let facts = |path: &Path| std::fs::read(path).ok();
+        let ours_stderr =
+            String::from_utf8_lossy(&ours.stderr).replace(&*ours_out.to_string_lossy(), "{out}");
+        let theirs_stderr = String::from_utf8_lossy(&theirs.stderr)
+            .replace(&*theirs_out.to_string_lossy(), "{out}");
+        if ours.code != theirs.code
+            || ours.stdout != theirs.stdout
+            || ours_stderr != theirs_stderr
+            || facts(&ours_out) != facts(&theirs_out)
+        {
+            mismatches += 1;
+            if shown.len() < MAX_SHOWN {
+                shown.push(format!(
+                    "vesper {}\n=== ours\n{}facts: {:?}\n=== shipped\n{}facts: {:?}",
+                    args.join(" "),
+                    show(&ours),
+                    facts(&ours_out).map(|b| String::from_utf8_lossy(&b).into_owned()),
+                    show(&theirs),
+                    facts(&theirs_out).map(|b| String::from_utf8_lossy(&b).into_owned()),
+                ));
+            }
+        }
+    }
+    eprintln!("tool-facts: {answered} answered ({mismatches} differ), {declined} declined");
+    assert!(
+        mismatches == 0,
+        "{mismatches} tool-facts answers differ from the shipped compiler:\n{}",
+        shown.join("\n")
+    );
+    assert!(
+        answered >= MIN_TOOL_FACTS_ANSWERS,
+        "{answered} tool-facts cases answered, fewer than {MIN_TOOL_FACTS_ANSWERS}"
+    );
+}
+
+#[test]
+fn tool_facts_answers_as_the_shipped_compiler() {
+    with_large_stack(|| {
+        let Some(exe) = std::env::var_os(REFERENCE_ENV)
+            .or_else(|| std::env::var_os(DEFAULT_COMPILER_ENV))
+            .map(PathBuf::from)
+        else {
+            assert!(
+                !bazel(),
+                "set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} under Bazel"
+            );
+            eprintln!(
+                "skipped: set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} to the shipped vesper"
+            );
+            return;
+        };
+        let exe = std::path::absolute(&exe).unwrap();
+        let repo = repo();
+        let dir = fresh("tool-facts");
+        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        check_tool_facts(&cli, &exe, &repo, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 #[test]
 fn cli_front_answers_as_the_shipped_compiler() {
     with_large_stack(|| {
@@ -1023,6 +1335,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
         check_tensor_programs(&cli, &exe, &repo, &dir);
         check_bpf_programs(&cli, &exe, &repo, &dir);
         check_export_refusals(&cli, &exe, &dir);
+        check_tee_refusals(&cli, &exe, &repo, &dir);
         check_verified_programs(&cli, &exe, &repo, &dir);
 
         let sources: Vec<String> = corpus(&repo);
