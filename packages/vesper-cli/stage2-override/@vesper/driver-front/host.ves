@@ -5,7 +5,7 @@
 // with `NOT_YET` as its message, so the command exits 1 with
 // `vesper: <NOT_YET>` on stderr. Only Stage 2 builds this file: the Rust
 // loader never reads it.
-use @vesper/driver::{parse, parsed_ok, slot_entry, slot_input};
+use @vesper/driver::{Args, parse, parsed_ok, slot_entry, slot_input};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
@@ -95,7 +95,10 @@ pub struct HostSession {
     fuel: u64,
     // The loaded package carries `.vsys` libraries (never set here: the
     // CLI's package load reports none).
-    vsys: bool
+    vsys: bool,
+    // The load reports no diagnostics itself: an engine that loads a
+    // package (@vesper/test-engine) words them its own way.
+    quiet: bool
 }
 
 // An empty session.
@@ -119,8 +122,14 @@ pub fn host_session_new() -> HostSession {
         ir_optimize: true,
         entry: ChunkSeq::new[u8](),
         fuel: 0,
-        vsys: false
+        vsys: false,
+        quiet: false
     }
+}
+
+// Make the session's package load report no diagnostics.
+pub fn dh_set_quiet(inout s: HostSession) {
+    s.quiet = true;
 }
 
 // Record that the loaded package carries `.vsys` libraries.
@@ -163,9 +172,18 @@ pub fn dh_open(inout s: HostSession, in record: Slice[u8]) -> bool eff [Ffi[StdE
         Option::Some(a) => a,
         Option::None => return false,
     };
+    dh_open_args(inout s, in args)
+}
+
+// Opens the session over the arguments of a compile command that is not the
+// process's own (`vesper verify --extract` opens one for `emit --emit lean`
+// of its source); `dh_open` is this over the process's arguments.
+pub fn dh_open_args(inout s: HostSession, in args: Args) -> bool {
     let p = parse(in args);
+    // A command that is not a compile command (`vesper tool-facts`, #6604)
+    // opens a session with the defaults: it hands the front its own source.
     if p.status != parsed_ok() {
-        return false;
+        return true;
     }
     let o = p.options;
     s.file = value(in o, slot_input());
@@ -392,6 +410,16 @@ fn session_text(in s: HostSession) -> Option[String] {
         return String::from_utf8(in joined.as_slice());
     }
     String::from_utf8(in s.source.as_slice())
+}
+
+// The text and AST of the session's loaded input, for engines that run it
+// themselves (@vesper/test-engine).
+pub fn dh_session_text(in s: HostSession) -> Option[String] {
+    session_text(in s)
+}
+
+pub fn dh_session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
+    session_ast(in s, in text)
 }
 
 // Only commands that take ownership of an AST need a working copy. Keep
@@ -794,6 +822,9 @@ fn assembled_text(inout r: WordReader, in b: Slice[u8]) -> ChunkSeq[u8] {
     text
 }
 
+// The root package's index in the graph.
+const ROOT_PACKAGE_INDEX: u64 = 0;
+
 // A file of the package graph: its display name and its text.
 struct GraphFile {
     found: bool,
@@ -855,6 +886,62 @@ fn graph_file(in graph: Slice[u8], file: u64) -> GraphFile {
     }
     found.found = has_display && has_text;
     found
+}
+
+// The display names of the files of the loaded package's own modules (the
+// root package's, in the graph's module order), as a count and then each
+// name's length and bytes: the files `vesper test` runs the tests of
+// (`root_package_files` of src/packages.rs).
+pub fn dh_root_files(in s: HostSession) -> ChunkSeq[u8] {
+    let graph = s.graph.as_slice();
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let input_len = read_word(in graph, inout at);
+    let input = graph[at..wrapping_add(at, input_len)];
+    at = 0;
+    let packages = read_word(in input, inout at);
+    for _ in 0..packages {
+        let _ = read_range(in input, inout at);
+        let deps = read_word(in input, inout at);
+        for _ in 0..deps {
+            let _ = read_range(in input, inout at);
+            let _ = read_word(in input, inout at);
+        }
+        let optional = read_word(in input, inout at);
+        for _ in 0..optional {
+            let _ = read_range(in input, inout at);
+        }
+    }
+    let files = read_word(in input, inout at);
+    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for _ in 0..files {
+        let (start, end) = read_range(in input, inout at);
+        let _ = read_word(in input, inout at);
+        starts.push(start);
+        ends.push(end);
+    }
+    let modules = read_word(in input, inout at);
+    let mut count: u64 = 0;
+    let mut listed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for _ in 0..modules {
+        let package = read_word(in input, inout at);
+        let segments = read_word(in input, inout at);
+        for _ in 0..segments {
+            let _ = read_range(in input, inout at);
+        }
+        let module_file = read_word(in input, inout at);
+        let _ = read_range(in input, inout at);
+        if package == ROOT_PACKAGE_INDEX {
+            let start = starts.try_get(module_file).unwrap_or(0);
+            let end = ends.try_get(module_file).unwrap_or(0);
+            put_len_bytes(inout listed, in input[start..end]);
+            count = wrapping_add(count, 1);
+        }
+    }
+    put_u64(inout names, count);
+    names.extend(in listed.as_slice());
+    names
 }
 
 // One diagnostic of the assembly, as `check_report`'s fields (a count of
@@ -1405,6 +1492,9 @@ pub fn dh_assembled(
             );
             terminal.extend(in report_text(in report.as_slice()).as_slice());
         }
+    }
+    if s.quiet {
+        return wrapping_i64(count);
     }
     if s.json {
         let mut json = package_diagnostics_json(in stream.as_slice());
