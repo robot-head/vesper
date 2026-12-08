@@ -4771,6 +4771,10 @@ fn unhandled_failure_effects_match_rust() {
 /// row tail may provide the effect through it: declined).
 const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
     (
+        "struct Shared { hits: Atomic[u64] }\neffect Log { fn log(x: u64); }\nfn body(in s: Shared, i: u64) eff [Log] { Log::log(i) }\nfn main() -> u64 { let s = Shared { hits: Atomic::new(0) }; parallel_for(in s, 8, body); 0 }",
+        false,
+    ),
+    (
         "fn effectful() eff [Fail[i64]] {} fn main() { effectful(); }",
         true,
     ),
