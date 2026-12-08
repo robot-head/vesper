@@ -875,6 +875,136 @@ const TOOL_FACTS_CASES: &[&[&str]] = &[
     &["publish", "--span", "+1..+2"],
     &["publish", "--asm", "--out"],
     &["publish", "--out", "{out}", "extra"],
+    &["top"],
+    &["top", "--out", "{out}", "--source", "{dir}/top.ves"],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top.ves",
+        "--entry",
+        "main",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top.ves",
+        "--fuel",
+        "1000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "1000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "3",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top.ves",
+        "--entry",
+        "absent",
+        "--fuel",
+        "1000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top.ves",
+        "--entry",
+        "twice",
+        "--fuel",
+        "1000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/ok.ves",
+        "--entry",
+        "run",
+        "--fuel",
+        "1000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/fails.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "1000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/broken.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "1000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/unchecked.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "1000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/ticket.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "1000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "x",
+    ],
     &["--out", "{out}"],
 ];
 /// (Reading a directory as the source is left out: WASI reports `EBADF` where
@@ -884,11 +1014,47 @@ const TOOL_FACTS_PACKAGES: &[&str] = &["@demo/corpus", "std/demo"];
 /// At least this many `tool-facts` cases must answer (not decline).
 const MIN_TOOL_FACTS_ANSWERS: usize = 1000;
 
+/// The `--fuel` of the `top` cases over the corpus, by turns: plenty, too
+/// little for most programs, and a middling amount.
+const TOP_FUELS: &[&str] = &["100000", "40", "2000"];
+/// The field of a `top` document that is a wall-clock measurement.
+const ELAPSED_FIELD: &str = "\"elapsed_ns\":";
+
+/// `facts` with the digits of its `elapsed_ns` replaced by `0`: two runs of
+/// one program never measure the same time.
+fn without_elapsed(facts: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let facts = facts?;
+    let text = String::from_utf8_lossy(&facts).into_owned();
+    let Some(at) = text.find(ELAPSED_FIELD) else {
+        return Some(facts);
+    };
+    let digits = at + ELAPSED_FIELD.len();
+    let end = text[digits..]
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(text.len(), |n| digits + n);
+    Some(format!("{}0{}", &text[..digits], &text[end..]).into_bytes())
+}
+
 /// The fixtures [`TOOL_FACTS_CASES`] name, in `dir`.
 fn tool_facts_fixtures(dir: &Path) {
     std::fs::write(
         dir.join("ok.ves"),
         "effect Tick { fn tick() -> u64; }\npub fn run() -> u64 eff [Tick] { Tick::tick() }\npub fn id(x: u64) -> u64 { x }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("top.ves"),
+        "fn main() -> u64 { let x = 20; x + 22 }\nfn twice(x: u64) -> u64 { x + x }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fails.ves"),
+        "fn main() -> u64 { let z = 0; 1 / z }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("ticket.ves"),
+        "linear struct Ticket {}\nfn main() -> Ticket { Ticket {} }\n",
     )
     .unwrap();
     std::fs::write(dir.join("broken.ves"), SYNTAX_ERROR).unwrap();
@@ -949,6 +1115,29 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             .collect(),
         ));
     }
+    // `top` runs `main` of each source, with fuel enough for most and too
+    // little for the rest.
+    for (n, (_, path)) in inputs.iter().enumerate() {
+        let fuel = TOP_FUELS[n % TOP_FUELS.len()];
+        cases.push((
+            dir,
+            [
+                "tool-facts",
+                "top",
+                "--source",
+                &path.to_string_lossy(),
+                "--entry",
+                "main",
+                "--fuel",
+                fuel,
+                "--out",
+                "{out}",
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+        ));
+    }
     let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
     let mut shown = Vec::new();
     for (cwd, template) in cases {
@@ -985,7 +1174,7 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
         if ours.code != theirs.code
             || ours.stdout != theirs.stdout
             || ours_stderr != theirs_stderr
-            || facts(&ours_out) != facts(&theirs_out)
+            || without_elapsed(facts(&ours_out)) != without_elapsed(facts(&theirs_out))
         {
             mismatches += 1;
             if shown.len() < MAX_SHOWN {
