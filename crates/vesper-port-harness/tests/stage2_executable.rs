@@ -384,6 +384,57 @@ fn stage2_executables_match_rust() {
     );
 }
 
+/// Programs of `vesper ebpf check --load`: raw instruction slots as
+/// 16 hex digits in memory byte order (`r0 = 0; exit`, and `exit` alone,
+/// which the pre-flight verifier rejects for the unset `r0`).
+const EBPF_LOAD_PROGRAMS: &[(&str, &str)] = &[
+    ("accepted.hex", "b700000000000000\n9500000000000000\n"),
+    ("rejected.hex", "9500000000000000\n"),
+    ("malformed.hex", "b7000000\n"),
+];
+/// The options after each program: the listing, a stack budget the report
+/// must honor, and the options in either order.
+const EBPF_LOAD_ARGUMENTS: &[&[&str]] = &[
+    &["--load"],
+    &["--load", "--disassemble"],
+    &["--load", "--stack-budget", "8"],
+    &["--stack-budget", "8", "--load"],
+];
+
+/// `vesper ebpf check --load` (#6620): the native Rust-free `vesper` loads
+/// into the running kernel through `@vesper/ebpf-load`, or reports that
+/// `bpf(2)` is unavailable, as the Rust compiler's `kernel_load` does.
+fn check_ebpf_load(exe: &Path, compiler: &Path, scratch: &Path) {
+    let dir = scratch.join("ebpf-load");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for (name, text) in EBPF_LOAD_PROGRAMS {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_str().unwrap().to_string();
+        for arguments in EBPF_LOAD_ARGUMENTS {
+            let mut case = vec!["ebpf".to_string(), "check".to_string(), path.clone()];
+            case.extend(arguments.iter().map(|a| a.to_string()));
+            cases.push(case);
+        }
+    }
+    cases.push(
+        ["ebpf", "check", "--load", "missing.hex"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+    );
+    for case in &cases {
+        let ours = run(Command::new(exe).args(case).current_dir(&dir)).unwrap();
+        let theirs = run(Command::new(compiler).args(case).current_dir(&dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+    }
+}
+
 /// The sources of `vesper verify --extract` (#6621): a program with a
 /// contract, a program with structs and its Lean proofs, and a source the
 /// Vesper front end faults (declined, not compared).
@@ -749,6 +800,81 @@ const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 /// The arguments both `vesper`s must answer byte for byte.
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
 
+/// What the Rust-free `vesper` prints for a command it does not answer yet.
+const SCRIPT_NOT_YET_TEXT: &str = "not yet in the Rust-free vesper";
+/// The least script cases that the Rust-free `vesper` must answer (not decline).
+const SCRIPT_MIN_COMPARED: usize = 12;
+/// Dependency-free scripts (#6624): exit status, output and the launcher's
+/// errors match the Rust compiler's.
+const SCRIPT_FIXTURES: &[(&str, &str)] = &[
+    ("seven.ves", "fn main() -> i64 { 7 }\n"),
+    ("wide.ves", "fn main() -> i64 { 300 }\n"),
+    (
+        "shebang.ves",
+        "#!/usr/bin/env -S vesper --jit\nfn main() -> i64 { 3 }\n",
+    ),
+    ("unit.ves", "fn main() -> () { }\n"),
+    ("takes.ves", "fn main(x: i64) -> i64 { x }\n"),
+    ("nomain.ves", "fn helper() -> i64 { 1 }\n"),
+    ("broken.ves", "fn main( -> i64 { 1 }\n"),
+];
+/// Launcher argument lists over `SCRIPT_FIXTURES`.
+const SCRIPT_CASES: &[&[&str]] = &[
+    &["seven.ves"],
+    &["--aot", "seven.ves"],
+    &["--jit", "seven.ves"],
+    &["--sandbox", "seven.ves"],
+    &["run", "seven.ves"],
+    &["run", "--jit", "seven.ves"],
+    &["run", "--aot", "seven.ves"],
+    &["run", "--sandbox", "seven.ves"],
+    &["run", "--jit", "seven.ves", "--", "x", "y"],
+    &["run", "--jit", "--fuel", "5", "seven.ves"],
+    &["run", "--jit", "--allow-read", "x", "seven.ves"],
+    &["run", "--jit", "--aot", "seven.ves"],
+    &["run", "--help", "--jit", "seven.ves"],
+    &["wide.ves"],
+    &["shebang.ves"],
+    &["run", "shebang.ves"],
+    &["unit.ves"],
+    &["takes.ves"],
+    &["nomain.ves"],
+    &["broken.ves"],
+    &["absent.ves"],
+    &["run", "absent.ves"],
+    &["--jit"],
+];
+
+/// `vesper [--aot|--jit|--sandbox] SCRIPT.ves` and `run|jit` of a script: the
+/// native Rust-free `vesper` answers as the Rust compiler does; the sandbox,
+/// manifest and dependency forms decline and are skipped.
+fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
+    let dir = scratch.join("script");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in SCRIPT_FIXTURES {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let mut compared = 0;
+    for case in SCRIPT_CASES {
+        let ours = run(Command::new(exe).args(*case).current_dir(&dir)).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run(Command::new(compiler).args(*case).current_dir(&dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= SCRIPT_MIN_COMPARED,
+        "only {compared} of {} script cases ran in the Rust-free vesper",
+        SCRIPT_CASES.len()
+    );
+}
+
 #[test]
 fn stage2_builds_the_rust_free_vesper() {
     let builder = env_path(stage2::EXE_BUILDER_ENV);
@@ -805,6 +931,7 @@ fn stage2_builds_the_rust_free_vesper() {
             "vesper {args:?} answers differently"
         );
     }
+    check_script(&exe, &compiler, scratch);
     let hello = fixtures().join("hello");
     for command in ["check", "run", "jit"] {
         let ours = run(Command::new(&exe).arg(command).arg(&hello)).unwrap();
@@ -819,6 +946,7 @@ fn stage2_builds_the_rust_free_vesper() {
             "vesper {command} answers differently for the hello package"
         );
     }
+    check_ebpf_load(&exe, &compiler, scratch);
     check_verify_extract(&exe, &compiler, scratch);
     let input = scratch.join("usage-mode.ves");
     let source = "fn id[T: mod copy](value: T) -> T { value }\n";
