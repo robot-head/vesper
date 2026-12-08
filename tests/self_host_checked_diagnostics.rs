@@ -523,8 +523,219 @@ fn shared_slice_loops_borrow_the_iterable() {
     );
     assert_eq!(
         vesper_fields(changes_length),
-        Err("skipped-function".into())
+        Err("ownership-loop-place".into())
     );
+}
+
+/// `for x in v` over a `ChunkSeq` place of copy elements iterates it by
+/// index without moving it. Each case is (body, Rust accepts it): an
+/// accepted source must certify, a rejected one must match Rust or decline.
+const SEQ_FOR_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(in v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); v.push(2); let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(v.len())) }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } for y in v { t = wrapping_add(t, y); } t }",
+        true,
+    ),
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let w = v; let mut t: u64 = 0; for x in w { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for _ in v { t = wrapping_add(t, 1); } t }",
+        true,
+    ),
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } let w = v; wrapping_add(t, widen_u64(w.len())) }",
+        true,
+    ),
+    // The body reads the place: Rust accepts it, the proof declines.
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, wrapping_add(x, widen_u64(v.len()))); } t }",
+        false,
+    ),
+    // The body writes, lends `inout` or moves the iterated place (E0301).
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v { v.push(x); } }",
+        false,
+    ),
+    (
+        "fn grow(sink v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { let w = v; t = wrapping_add(t, x); } t }",
+        false,
+    ),
+    (
+        "fn take(sink v: ChunkSeq[u64]) {}\nfn grow(v: ChunkSeq[u64]) { for x in v { take(v); } }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v { v.clear(); } }",
+        false,
+    ),
+    // The sequence moved before the loop (E0303).
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let w = v; let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(w.len())) }",
+        false,
+    ),
+    // The sequence moved after the loop, then used (E0303).
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } let w = v; wrapping_add(t, widen_u64(v.len()) + widen_u64(w.len())) }",
+        false,
+    ),
+    // Non-copy elements bind an element view (not typed yet).
+    (
+        "fn total(v: ChunkSeq[String]) -> u64 { let mut t: u64 = 0; for s in v { t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+    // A tuple pattern over a place of copy elements.
+    (
+        "fn total(v: ChunkSeq[(u64, u64)]) -> u64 { let mut t: u64 = 0; for (a, b) in v { t = wrapping_add(t, wrapping_add(a, b)); } t }",
+        false,
+    ),
+];
+
+const MIN_SEQ_FOR_CERTIFIED: usize = 5;
+
+/// `for x in a` over an array place or literal and `for x in v[a..b]` over a
+/// view of a sequence place, with copy elements. Each case is (source, Rust
+/// accepts it): an accepted source must certify, a rejected one must match
+/// Rust or decline.
+const ARRAY_FOR_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for x in [1u64, 2u64, 3u64] { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a { t = wrapping_add(t, x); } for y in a { t = wrapping_add(t, y); } wrapping_add(t, widen_u64(a.len())) }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for p in [(1u64, 2u64), (3u64, 4u64)] { let (a, b) = p; t = wrapping_add(t, wrapping_add(a, b)); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v[1..3] { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v[1..v.len()] { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(v.len())) }",
+        true,
+    ),
+    // The body reads the iterated place: Rust accepts it, the proof declines.
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a { t = wrapping_add(t, wrapping_add(x, widen_u64(a.len()))); } t }",
+        false,
+    ),
+    // The body writes the iterated place or a sequence it views (E0301).
+    (
+        "fn total() -> u64 { let mut a: [u64; 3] = [1, 2, 3]; for x in a { a[0] = x; } 0 }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v[0..1] { v.push(x); } }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v[0..v.len()] { v.clear(); } }",
+        false,
+    ),
+    // Unsuffixed literals take their kind from the uses (not typed yet).
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for x in [1, 2, 3] { t = wrapping_add(t, x); } t }",
+        false,
+    ),
+    // Not an array: a tuple of two types (E0213).
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for x in (1u64, true) { t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+    // An interval of an array (E1525).
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a[0..2] { t = wrapping_add(t, x); } t }",
+        false,
+    ),
+];
+
+const MIN_ARRAY_FOR_CERTIFIED: usize = 6;
+
+#[test]
+fn array_and_view_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in ARRAY_FOR_SOURCES.iter().enumerate() {
+        let name = format!("array for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("array and view for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_ARRAY_FOR_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+#[test]
+fn sequence_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in SEQ_FOR_SOURCES.iter().enumerate() {
+        let name = format!("seq for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("sequence for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(certified >= MIN_SEQ_FOR_CERTIFIED, "{certified} certified");
 }
 
 #[test]
@@ -5132,6 +5343,40 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
+/// A field with a modality beside no declaration error is the ownership
+/// walk's: a `@@linear` field makes its struct linear (E0302 when dropped),
+/// and an argument past a callee's parameters (E0207) is never typed, so it
+/// consumes nothing.
+const LINEAR_FIELD_SOURCES: &[&str] = &[
+    "copy struct OwnedFd { raw: i64 @@linear } fn main() -> i64 { let fd = OwnedFd { raw: 7 }; 0 }",
+    "copy struct OwnedFd { raw: i64 @@linear } fn main() -> i64 { let fd = OwnedFd { raw: 7 }; let OwnedFd { raw } = fd; raw }",
+    "copy struct OwnedFd { raw: i64 @@linear } fn close(sink fd: OwnedFd) -> i64 { let OwnedFd { raw } = fd; raw } fn main() -> i64 { close(OwnedFd { raw: 7 }) }",
+    "copy struct OwnedFd { raw: i64 @@linear } fn main() -> i64 { let fd = OwnedFd { raw: 7 }; let g = fd; 0 }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(x: u64) -> u64 { g(x, x) }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(sink t: Ticket) -> i64 { f(t, t) }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(sink a: Ticket, sink b: Ticket) -> i64 { f(a, b) }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(x: u64) -> u64 { let h = |y: u64| y; h(x, x) }",
+];
+
+/// The fewest of [`LINEAR_FIELD_SOURCES`] answered with Rust's rows.
+const MIN_LINEAR_FIELD_ANSWERED: usize = 5;
+
+#[test]
+fn linear_fields_and_extra_arguments_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in LINEAR_FIELD_SOURCES.iter().enumerate() {
+        tally.compare(&format!("linear field {i}"), source);
+    }
+    tally.report("linear field sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_LINEAR_FIELD_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
 /// The fewest of [`FAILING_OPERATION_SOURCES`] the chain answers with Rust's
 /// rows (all of them today).
 const MIN_FAILING_OPERATION_ANSWERED: usize = 9;
@@ -5309,6 +5554,133 @@ fn borrowed_parameter_moves_match_rust_or_decline() {
         "{} match",
         tally.matched
     );
+}
+
+/// A struct and a function that consume it, then a `main` whose body is
+/// `HANDLER_HEAD` + the line + `HANDLER_TAIL`.
+const HANDLER_PRELUDE: &str = "linear struct Token { id: i64 }
+fn spend(sink t: Token) -> i64 { let Token { id } = t; id }
+fn main() -> i64 {
+    handle Fail[ArithOverflow] in {
+";
+
+const HANDLER_TAIL: &str = "
+    } with {
+        return v => v,
+        raise(e, _) => -7,
+    }
+}";
+
+/// Bodies of the handled block of [`HANDLER_PRELUDE`]: a linear binding made
+/// inside the body is live at the overflow of `m + 1`.
+const HANDLED_BODIES: &[&str] = &[
+    "let t = Token { id: 1 }; let m = 9223372036854775807; let w = m + 1; spend(sink t) + w",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; let m = 9223372036854775807; let w = m + 1; let a = spend(sink t); let b = spend(sink u); a + b + w",
+    "let m = 9223372036854775807; let t = Token { id: 1 }; let w = m + 1; spend(sink t) + w",
+    "let m = 9223372036854775807; let w = m + 1; let t = Token { id: 1 }; spend(sink t) + w",
+    "let t = Token { id: 1 }; let a = spend(sink t); let m = 9223372036854775807; a + (m + 1)",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; spend(sink t) + spend(sink u)",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; let m = 9223372036854775807; let w = m + 1; spend(sink t) + spend(sink u) + w",
+];
+
+/// Whole programs: a clause that overflows while it holds the continuation of
+/// a linear effect (E0402), and clauses for an operation the effect does not
+/// declare (E0405).
+const HANDLER_CLAUSE_SOURCES: &[&str] = &[
+    include_str!("fixtures/lockstep/reject_abort_with_live_continuation.ves"),
+    include_str!("fixtures/lockstep/reject_unknown_operation.ves"),
+    "linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => k(1),
+        bogus(k) => k(7),
+    }
+}",
+    "linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        bogus(k) => { let t = 9223372036854775807; k(t + 1) },
+    }
+}",
+    "effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => 1,
+        other(k) => 2,
+    }
+}",
+];
+
+/// The least of the handler sources the chain answers with Rust's rows.
+const MIN_HANDLER_ANSWERED: usize = 9;
+
+#[test]
+fn handler_abort_and_unknown_operation_rows_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, body) in HANDLED_BODIES.iter().enumerate() {
+        let source = format!("{HANDLER_PRELUDE}{body}{HANDLER_TAIL}");
+        tally.compare(&format!("handled body {i}"), &source);
+    }
+    for (i, source) in HANDLER_CLAUSE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("handler clause {i}"), source);
+    }
+    tally.report("handler sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_HANDLER_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// The shared start of [`KEPT_BODIES`]: a linear struct, its consumer and an
+/// abortable function.
+const KEPT_PRELUDE: &str = "linear struct L {}
+fn eat(sink x: L) { let L {} = x; }
+fn g() -> u64 eff [Fail[u64]] { Fail::raise(1) }
+";
+
+/// The clauses of the handler of [`KEPT_BODIES`].
+const KEPT_CLAUSES: &str = "with { return v => v, raise(e, k) => 0, }";
+
+/// Functions of [`KEPT_PRELUDE`] whose handler catches an abort that crosses
+/// a linear binding made before its body: the body must not consume it (E0402
+/// at the first checkpoint), and a body that leaves it alone is valid.
+const KEPT_BODIES: &[&str] = &[
+    "let x = L {}; handle Fail[u64] in { let n = g(); eat(sink x); n } KEPT",
+    "let x = L {}; let r = handle Fail[u64] in { g() } KEPT; eat(sink x); r",
+    "let y = L {}; let x = L {}; handle Fail[u64] in { let n = g(); eat(sink x); eat(sink y); n } KEPT",
+    "let x = L {}; let r = handle Fail[u64] in { let z = L {}; let n = g(); eat(sink z); n } KEPT; eat(sink x); r",
+    "let x = L {}; handle Fail[u64] in { eat(sink x); g() } KEPT",
+    "let x = L {}; handle Fail[u64] in { handle Fail[u64] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
+    "let x = L {}; handle Fail[ArithOverflow] in { let m = 18446744073709551615; let w = m + 1; eat(sink x); w } with { return v => v, raise(e, _) => 0, }",
+];
+
+/// The least of [`KEPT_BODIES`] the chain answers with Rust's rows or as clean.
+const MIN_KEPT_ANSWERED: usize = 6;
+
+#[test]
+fn bindings_kept_by_a_catching_handler_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, body) in KEPT_BODIES.iter().enumerate() {
+        let body = body.replace("KEPT", KEPT_CLAUSES);
+        let source = format!("{KEPT_PRELUDE}fn f() -> u64 {{ {body} }}\n");
+        tally.compare(&format!("kept body {i}"), &source);
+    }
+    tally.report("kept bodies");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let answered = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(answered >= MIN_KEPT_ANSWERED, "{answered} answered");
 }
 
 /// Types that mention region handles in a mismatch: Rust's
