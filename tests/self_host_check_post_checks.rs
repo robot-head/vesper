@@ -740,7 +740,11 @@ const VALID_DECLINES: &[&str] = &[
 #[test]
 fn valid_programs_certify_on_the_cli_path() {
     let _quiet = quiet_panics();
-    let files = single_files();
+    let only = std::env::var("CHECK_HARNESS_ONLY").unwrap_or_default();
+    let files: Vec<_> = single_files()
+        .into_iter()
+        .filter(|(name, _)| name.contains(&only))
+        .collect();
     let mut declined: Vec<String> = vec![];
     let mut certified = 0usize;
     let mut differ: Vec<String> = vec![];
@@ -758,7 +762,14 @@ fn valid_programs_certify_on_the_cli_path() {
                     certified += 1;
                 }
             }
-            Ok(Ok(_)) => differ.push(format!("{name}: rust has {} rows", r.len())),
+            Ok(Ok(fields)) => {
+                eprintln!(
+                    "  ours {:?}\n  rust {:?}",
+                    String::from_utf8_lossy(&fields),
+                    String::from_utf8_lossy(&hybrid_fields(&r))
+                );
+                differ.push(format!("{name}: rust has {} rows", r.len()))
+            }
             Ok(Err(reason)) => {
                 if valid {
                     declined.push(format!("{name} | {reason}"));
@@ -785,6 +796,9 @@ fn valid_programs_certify_on_the_cli_path() {
     for d in &declined {
         eprintln!("  declined {d}");
     }
+    for d in &differ {
+        eprintln!("  differs {d}");
+    }
     assert!(differ.is_empty(), "{differ:#?}");
     let unexpected: Vec<_> = declined
         .iter()
@@ -794,7 +808,7 @@ fn valid_programs_certify_on_the_cli_path() {
         unexpected.is_empty(),
         "valid programs decline: {unexpected:#?}"
     );
-    if !sampled() {
+    if !sampled() && only.is_empty() {
         let fixed: Vec<_> = VALID_DECLINES
             .iter()
             .filter(|known| !declined.iter().any(|d| d.starts_with(**known)))
