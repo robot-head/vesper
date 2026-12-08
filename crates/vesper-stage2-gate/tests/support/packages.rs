@@ -579,7 +579,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-ebpf-load",
-        "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 declines every load)",
+        "`vesper ebpf check --load`'s kernel load over the `EbpfSys` bpf(2) shim (#2833), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES and inside the Rust-free `vesper` (vesper-cli, #6620); src-wasip2 declines every load",
     ),
     (
         "vesper-export-build",
@@ -600,6 +600,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-verified-input",
         "`vesper build --codegen verified`'s verified-codegen input from the Vesper checker (#6558), built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and compared with the shipped compiler's executables by tests/cli_front.rs",
+    ),
+    (
+        "vesper-forge-engine",
+        "`vesper forge` of the Rust-free `vesper` (#6623): the source and policy files, the configuration and the strict macro parse answered as the shipped compiler answers them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override and compared by tests/cli_front.rs",
     ),
     (
         "vesper-lint-engine",
@@ -672,6 +676,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-test-engine",
         "`vesper test` of the Rust-free `vesper` (#6606): the unit tests of a standalone file on the Vesper evaluator, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+    ),
+    (
+        "vesper-wasm-input",
+        "`vesper build --target wasm32-wasip2`'s wasm backend input from the Vesper checker (#6590), compared with the Rust encoding's by tests/self_host_wasm_input.rs; the CLI links it in a later slice of #6558",
     ),
     (
         "vesper-sundance",
