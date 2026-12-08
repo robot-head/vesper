@@ -1176,85 +1176,98 @@ fn may(x: u64) -> u64 eff [Fail[E]] {{
     );
 }
 
-/// `for b in [97, 255]`: unsuffixed elements take the kind of the loop
-/// variable's uses, else the default kind.
-const LITERAL_ARRAY_SOURCES: &[(&str, bool)] = &[
+/// `for t in ["a", "bc"]` binds a `Str` selected from the literals
+/// (`Plan::StaticText`): the body may use it like any `Str` binding.
+const STATIC_TEXT_SOURCES: &[(&str, bool)] = &[
     (
-        "fn sum() -> u64 {
+        "fn total() -> u64 {
     let mut n: u64 = 0;
-    for b in [97, 255, 195] { n = wrapping_add(n, b); }
+    for t in [\"--emit\", \"hir\", \"-o\"] { n = wrapping_add(n, t.len()); }
     n
 }",
         true,
     ),
     (
-        "fn signed() -> i64 {
-    let mut n: i64 = 0;
-    for i in [1, 0, 0, -1, 0] { n = wrapping_add(n, i); }
-    n
-}",
-        true,
-    ),
-    (
-        "fn count() -> u64 {
+        "fn width(in s: Str) -> u64 { s.len() }
+fn nested(k: u64) -> u64 {
     let mut n: u64 = 0;
-    for b in [1, 2, 3] { n = wrapping_add(n, 1); }
+    for i in 0..k {
+        for a in [\"x\", \"yz\"] {
+            let copy = a;
+            n = wrapping_add(n, wrapping_add(width(copy), i));
+        }
+    }
     n
 }",
         true,
     ),
     (
-        "fn pick(x: u8) -> u8 {
-    let mut m: u8 = 0;
-    for b in [97, 255] { if b == x { m = b; } }
-    m
+        "fn first_long() -> u64 {
+    let mut n: u64 = 0;
+    for a in [\"x\", \"yz\", \"w\"] {
+        if a.len() > 1 { break; }
+        n = wrapping_add(n, 1);
+    }
+    n
 }",
         true,
     ),
-    // A literal outside the use's kind, and a negative one for an unsigned
-    // use (Rust rejects both).
     (
-        "fn wide() -> u8 {
-    let mut m: u8 = 0;
-    for b in [97, 300] { m = b; }
-    m
+        "fn only() -> u64 {
+    let mut n: u64 = 0;
+    for a in [\"only\"] { n = wrapping_add(n, a.len()); }
+    n
+}",
+        true,
+    ),
+    // The loop variable moved twice (Rust rejects it).
+    (
+        "fn width(sink s: Str) -> u64 { s.len() }
+fn twice() -> u64 {
+    let mut n: u64 = 0;
+    for a in [\"x\", \"yz\"] {
+        n = wrapping_add(n, width(a));
+        n = wrapping_add(n, width(a));
+    }
+    n
 }",
         false,
     ),
-    (
-        "fn negative() -> u64 {
-    let mut m: u64 = 0;
-    for b in [1, -1] { m = b; }
-    m
-}",
-        false,
-    ),
-    // A linear value consumed in the body repeats (E0312).
+    // A linear value consumed in the loop body repeats (E0312).
     (
         "linear struct Token { n: u64 }
 fn take(sink t: Token) -> u64 { t.n }
 fn run() -> u64 {
     let t = Token { n: 1 };
     let mut n: u64 = 0;
-    for a in [1, 2] { n = wrapping_add(n, take(t)); }
+    for a in [\"x\", \"yz\"] { n = wrapping_add(n, take(t)); }
+    n
+}",
+        false,
+    ),
+    // Items that are not all literals are not static text.
+    (
+        "fn pick(in s: String) -> u64 {
+    let mut n: u64 = 0;
+    for a in [\"x\", s] { n = wrapping_add(n, 1); }
     n
 }",
         false,
     ),
 ];
 
-const MIN_LITERAL_ARRAY_CERTIFIED: usize = 4;
+const MIN_STATIC_TEXT_CERTIFIED: usize = 4;
 
 #[test]
-fn literal_array_for_loops_match_rust_or_decline() {
+fn static_text_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();
     let mut tally = Tally {
         clean_means_clean: true,
         ..Tally::default()
     };
     let mut certified = 0;
-    for (i, (body, valid)) in LITERAL_ARRAY_SOURCES.iter().enumerate() {
-        let name = format!("literal array for {i}");
+    for (i, (body, valid)) in STATIC_TEXT_SOURCES.iter().enumerate() {
+        let name = format!("static text for {i}");
         tally.compare(&name, body);
         let Some(rows) = rust(body) else { continue };
         let answer = vesper(body);
@@ -1271,11 +1284,11 @@ fn literal_array_for_loops_match_rust_or_decline() {
             );
         }
     }
-    tally.report("literal array for sources");
+    tally.report("static text for sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(
-        certified >= MIN_LITERAL_ARRAY_CERTIFIED,
+        certified >= MIN_STATIC_TEXT_CERTIFIED,
         "{certified} certified"
     );
 }
@@ -6376,4 +6389,281 @@ fn row_variable_words_outside_brackets_are_values() {
     // The first two are answered; an undeclared `e` inside a row declines.
     assert_eq!(tally.matched, 2);
     assert_eq!(tally.declined.values().sum::<usize>(), 2);
+}
+
+// ------------------------------------------------------------------ markers
+
+/// `@vesper/check-lower-input`'s `checked_markers_text`: the missing passing
+/// markers `vesper migrate --call-modes` writes (src/check/call_markers.rs).
+fn markers_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| {
+        Package::load("packages/vesper-check-lower-input").entry("checked_markers_text", true)
+    })
+}
+
+/// The pass number `checked_markers_text` prints for each pass.
+const PASS_INOUT: usize = 1;
+const PASS_SINK: usize = 2;
+
+/// What `migrate`'s `checked` (src/migrate_commands.rs) answers for the
+/// parsed `source`, in `checked_markers_text`'s layout, or `None` when the
+/// source does not parse cleanly.
+fn rust_markers(source: &str) -> Option<String> {
+    use vesper::ast::Pass;
+    let parsed = vesper::parser::parse_for_compilation(source, true);
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let (checked, markers) =
+        vesper::check::call_markers::collect(|| vesper::check::check(&parsed.module));
+    if let Some(d) = checked.diagnostics.first() {
+        return Some(format!("error {}: {}\n", d.code, d.message));
+    }
+    let mut text = String::from("ok");
+    for m in markers {
+        let pass = match m.pass {
+            Pass::Inout => PASS_INOUT,
+            Pass::Sink => PASS_SINK,
+            Pass::In => unreachable!(),
+        };
+        text.push_str(&format!(
+            "\nM {pass} {} {} {} {}",
+            m.argument.start, m.argument.end, m.call.start, m.call.end
+        ));
+    }
+    text.push('\n');
+    Some(text)
+}
+
+/// `source` with the `inout`/`sink` marker of each plain call argument
+/// removed: the markers a migration writes back. A marker is removed when a
+/// name or field path follows it, then `,` or `)` (not a parameter's `:`).
+fn without_markers(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let keyword = ["inout ", "sink "]
+            .into_iter()
+            .find(|k| source[at..].starts_with(k) && (at == 0 || !word(bytes[at - 1])));
+        if let Some(keyword) = keyword {
+            let mut end = at + keyword.len();
+            while end < bytes.len() && (word(bytes[end]) || bytes[end] == b'.') {
+                end += 1;
+            }
+            let named = end > at + keyword.len();
+            if named && matches!(bytes.get(end), Some(b',' | b')')) {
+                at += keyword.len();
+                continue;
+            }
+        }
+        let ch = source[at..].chars().next().unwrap();
+        out.push(ch);
+        at += ch.len_utf8();
+    }
+    out
+}
+
+/// Marker sources that name the shapes `migrate_commands`' tests pin.
+const MARKER_SOURCES: &[&str] = &[
+    "linear struct Ticket { id: u64 }
+fn close(sink ticket: Ticket) -> u64 { let Ticket { id } = ticket; id }
+fn add(inout n: u64, sink delta: u64) { n = n +% delta; }
+fn main() -> u64 {
+    let mut n = 0;
+    let one = Ticket { id: 19 };
+    let two = 2;
+    add((n), two);
+    close(/* owned */ (one)) +% close(Ticket { id: 21 }) +% n
+}",
+    "linear struct Ticket { id: u64 }
+fn main() -> u64 {
+    region r {
+        let checkpoint = r.checkpoint();
+        r.commit(checkpoint);
+        let old = r.checkpoint();
+        r.rewind(old);
+        let ticket = Ticket { id: 42 };
+        let boxed = r.box(ticket);
+        let Ticket { id } = r.take(boxed);
+        id
+    }
+}",
+    "linear struct Ticket { id: u64 }
+trait Redeem { fn redeem(sink self) -> u64; }
+impl Redeem for Ticket {
+    fn redeem(sink self) -> u64 { let Ticket { id } = self; id }
+}
+fn main() -> u64 { let ticket = Ticket { id: 42 }; ticket.redeem() }",
+    "fn fill(inout v: ChunkSeq[u8], b: u8) { v.push(b); }
+fn main() -> u64 {
+    let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    fill(v, 1);
+    v.len()
+}",
+];
+
+#[test]
+fn missing_markers_match_rust() {
+    let _quiet = std::env::var(HARNESS_VERBOSE).is_err().then(quiet_panics);
+    let mut sources: Vec<(String, String)> = MARKER_SOURCES
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (format!("marker source {i}"), (*s).to_owned()))
+        .collect();
+    for (name, source) in single_files() {
+        let stripped = without_markers(&source);
+        if stripped != source {
+            sources.push((format!("{name} (markers removed)"), stripped));
+        }
+        sources.push((name, source));
+    }
+    let (mut matched, mut with_markers, mut left_out) = (0, 0, 0);
+    let mut declined: BTreeMap<String, usize> = BTreeMap::new();
+    let mut differ = vec![];
+    for (name, source) in &sources {
+        let reference = std::panic::catch_unwind(|| rust_markers(source));
+        let Ok(Some(reference)) = reference else {
+            left_out += 1;
+            continue;
+        };
+        let answer = std::panic::catch_unwind(|| markers_entry().text(source.as_bytes()));
+        match answer {
+            Ok(text) if text == reference => {
+                matched += 1;
+                with_markers += usize::from(reference.contains("\nM "));
+            }
+            Ok(text) => match text.strip_prefix(ANSWER_DECLINED) {
+                Some(reason) => {
+                    let reason = reason.trim_end().to_owned();
+                    if std::env::var(HARNESS_VERBOSE).is_ok() {
+                        eprintln!("{name}: declined {reason}; rust {reference:?}");
+                    }
+                    *declined.entry(reason).or_default() += 1;
+                }
+                None => differ.push(format!("{name}: rust {reference:?}, vesper {text:?}")),
+            },
+            Err(_) => differ.push(format!("{name}: the Vesper chain failed")),
+        }
+    }
+    let declined_total: usize = declined.values().sum();
+    eprintln!(
+        "markers: {matched} match ({with_markers} with markers), {declined_total} declined, \
+         {} differ, {left_out} left out",
+        differ.len()
+    );
+    for (reason, n) in &declined {
+        eprintln!("  declined {reason}: {n}");
+    }
+    for d in differ.iter().take(24) {
+        eprintln!("  {d}");
+    }
+    assert!(differ.is_empty(), "{} markers differ", differ.len());
+    assert!(with_markers > 0, "no source exercised a marker");
+}
+
+/// `for b in [97, 255]`: unsuffixed elements take the kind of the loop
+/// variable's uses, else the default kind.
+const LITERAL_ARRAY_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn sum() -> u64 {
+    let mut n: u64 = 0;
+    for b in [97, 255, 195] { n = wrapping_add(n, b); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn signed() -> i64 {
+    let mut n: i64 = 0;
+    for i in [1, 0, 0, -1, 0] { n = wrapping_add(n, i); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn count() -> u64 {
+    let mut n: u64 = 0;
+    for b in [1, 2, 3] { n = wrapping_add(n, 1); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn pick(x: u8) -> u8 {
+    let mut m: u8 = 0;
+    for b in [97, 255] { if b == x { m = b; } }
+    m
+}",
+        true,
+    ),
+    // A literal outside the use's kind, and a negative one for an unsigned
+    // use (Rust rejects both).
+    (
+        "fn wide() -> u8 {
+    let mut m: u8 = 0;
+    for b in [97, 300] { m = b; }
+    m
+}",
+        false,
+    ),
+    (
+        "fn negative() -> u64 {
+    let mut m: u64 = 0;
+    for b in [1, -1] { m = b; }
+    m
+}",
+        false,
+    ),
+    // A linear value consumed in the body repeats (E0312).
+    (
+        "linear struct Token { n: u64 }
+fn take(sink t: Token) -> u64 { t.n }
+fn run() -> u64 {
+    let t = Token { n: 1 };
+    let mut n: u64 = 0;
+    for a in [1, 2] { n = wrapping_add(n, take(t)); }
+    n
+}",
+        false,
+    ),
+];
+
+const MIN_LITERAL_ARRAY_CERTIFIED: usize = 4;
+
+#[test]
+fn literal_array_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in LITERAL_ARRAY_SOURCES.iter().enumerate() {
+        let name = format!("literal array for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("literal array for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_LITERAL_ARRAY_CERTIFIED,
+        "{certified} certified"
+    );
 }
