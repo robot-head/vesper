@@ -538,13 +538,21 @@ fn operations_on_declared_capability_labels_reach_post_checks() {
         assert!(rust(&source).unwrap().is_empty());
         assert_eq!(vesper_fields(&source), Err("post-checks".into()));
     }
-    for (source, code) in [
-        (format!("{effect}\nfn tick() -> i64 eff [c: Counter] {{ c.next() }}\nfn bad() -> i64 {{ tick() }}"), "E0401"),
-        ("linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }".into(), "E0400"),
-    ] {
-        assert!(rust(&source).unwrap().iter().any(|d| d.code == code));
-        assert_eq!(vesper_fields(&source), Err("effects".into()));
-    }
+    let unhandled = format!(
+        "{effect}\nfn tick() -> i64 eff [c: Counter] {{ c.next() }}\nfn bad() -> i64 {{ tick() }}"
+    );
+    assert!(rust(&unhandled).unwrap().iter().any(|d| d.code == "E0401"));
+    assert_eq!(vesper_fields(&unhandled), Err("effects".into()));
+    // A capability with other arguments is Rust's E0400 at the call, answered.
+    let mismatch = "linear effect Counter[T] { fn get() -> T; }\nfn tick() -> u64 eff [c: Counter[u64]] { c.get() }\nfn bad() -> u64 eff [c: Counter[bool]] { tick() }";
+    let rows = rust(mismatch).unwrap();
+    assert!(
+        rows.iter().all(|d| d.code == "E0400") && !rows.is_empty(),
+        "{rows:?}"
+    );
+    let mut tally = Tally::default();
+    tally.compare("labeled capability mismatch", mismatch);
+    assert_eq!(tally.matched, 1, "{:#?}", tally.differ);
 }
 
 #[test]
@@ -1262,6 +1270,11 @@ const FUNCTION_VALUE_SOURCES: &[(&str, bool)] = &[
         "fn e() eff [Fail[i64]] {} fn accept(sink f: fn() eff [Fail[bool]]) {} fn main() { accept(e); }",
         false,
     ),
+    // One E0401 for each effect the parameter's closed row lacks.
+    (
+        "fn e() eff [Fail[i64], Fail[bool]] {} fn accept(sink f: fn()) {} fn main() { accept(e); }",
+        false,
+    ),
     // A captured capability passed to a callee that does or does not take it.
     (
         "fn accept(sink f: fn() eff [Fail[i64]]) eff [Fail[i64]] { f() } fn good(sink f: fn() eff [Fail[i64]]) eff [Fail[i64]] { accept(sink f); }",
@@ -1408,8 +1421,8 @@ fn generator_sources_match_or_decline() {
 /// effect, whose arguments must be compatible with the request's (a `copy`
 /// function where a `linear` one is declared, not the reverse); a request
 /// with closed arguments prefers the innermost capability with exactly them.
-/// The accepted ones the chain must certify, and the rejected ones (E0400)
-/// it must not.
+/// The accepted ones the chain must certify, and the rejected ones it must
+/// answer with Rust's E0400 row at the call.
 const EFFECT_ARGUMENT_SOURCES: &[(&str, bool)] = &[
     (
         "fn effectful() eff [Fail[fn @copy()]] {} fn main() eff [Fail[fn @linear()]] { effectful(); }",
@@ -1455,19 +1468,62 @@ const EFFECT_ARGUMENT_SOURCES: &[(&str, bool)] = &[
         "fn callee() eff [Fail[fn() -> i64]] {} fn main() eff [Fail[fn() -> u64]] { callee(); }",
         false,
     ),
+    // Each callee effect and each call reports its own row.
+    (
+        "fn callee() eff [Fail[u64], Fail[bool]] {} fn main() eff [Fail[i64]] { callee(); }",
+        false,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { callee(); callee(); }",
+        false,
+    ),
+    // The right operand of `false && _` and `true || _` is dead: Rust reports
+    // nothing there.
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { let a = false && { callee(); true }; }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { let a = true || { callee(); true }; }",
+        true,
+    ),
+    (
+        "fn callee() eff [Fail[u64]] {} fn main() eff [Fail[i64]] { let a = true && { callee(); true }; }",
+        false,
+    ),
 ];
+
+/// The code of a capability whose arguments differ from the request's.
+const EFFECT_ARGUMENT_CODE: &str = "E0400";
+/// How many `EFFECT_ARGUMENT_SOURCES` Rust rejects.
+const EFFECT_ARGUMENT_REJECTED: usize = 9;
 
 #[test]
 fn effect_argument_resolution_certifies_or_declines() {
     let mut tally = Tally::default();
+    let mut answered = 0;
     for (i, (source, accepted)) in EFFECT_ARGUMENT_SOURCES.iter().enumerate() {
         let name = format!("effect argument {i}");
         tally.compare(&name, source);
         let rows = rust(source).expect(source);
         assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
-        let certified = vesper(source) == Answer::Declined(CERTIFIED.into());
-        assert_eq!(certified, *accepted, "{name}: {source}");
+        let answer = vesper(source);
+        if *accepted {
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        } else {
+            assert!(matches!(answer, Answer::Rows(_)), "{name}: {answer:?}");
+            assert!(
+                rows.iter().all(|d| d.code == EFFECT_ARGUMENT_CODE),
+                "{name}: {rows:?}"
+            );
+            answered += 1;
+        }
     }
+    assert_eq!(answered, EFFECT_ARGUMENT_REJECTED, "rows answered");
     tally.report("effect argument sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
@@ -3496,7 +3552,24 @@ const LOAN_PRELUDE: &str = "struct Pair { a: u64 }
 fn pair(inout a: u64, inout b: u64) {}
 fn pair_struct(inout a: Pair, inout b: Pair) {}
 fn bump(inout a: u64) -> u64 { a }
+fn mix(inout a: u64, b: u64) {}
 ";
+
+/// `f(in x)` for an `inout` parameter: Rust reports E0308 and, for a frozen
+/// `let`, E0313 right after it. One pair answers; several interleave and
+/// decline.
+const MISMATCH_PRELUDE: &str = "fn target(inout x: i64) {}\n";
+
+const MISMATCH_FINDING_SOURCES: &[(&str, bool)] = &[
+    ("fn main() { let x = 1; target(in x); }", true),
+    ("fn main() { let mut x = 1; target(in x); }", false),
+    (
+        "fn main() { let x = 1; target(in x); target(in x); }",
+        false,
+    ),
+    ("fn main() { let x = 1; target(inout x); }", true),
+    ("fn run(inout x: i64) { target(in x); }", false),
+];
 
 const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
     ("fn run(sink a: u64) { pair(inout a, inout a); }", true),
@@ -3511,6 +3584,23 @@ const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
     ),
     (
         "fn run(sink a: u64) { pair(inout a, bump(inout a)); }",
+        false,
+    ),
+    ("fn run(sink a: u64) { mix(inout a, bump(inout a)); }", true),
+    (
+        "fn run(inout a: u64) { mix(inout a, bump(inout a)); }",
+        true,
+    ),
+    (
+        "fn run(sink a: u64, sink b: u64) { mix(inout a, bump(inout b)); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { let x = bump(inout a); mix(inout a, x); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { mix(inout a, bump(inout a)); mix(inout a, bump(inout a)); }",
         false,
     ),
 ];
@@ -3544,6 +3634,32 @@ fn loan_findings_match_rust_or_decline() {
         }
     }
     tally.report("loan finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+#[test]
+fn pass_mismatch_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in MISMATCH_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{MISMATCH_PRELUDE}{body}");
+        let name = format!("pass mismatch {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("pass mismatch sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
@@ -4414,9 +4530,8 @@ fn linear_generator_sources_match_rust_or_decline() {
 }
 
 /// The tensor shape errors in `tests/fixtures/tensor_types/reject` the chain
-/// reports exactly as Rust does; the wire layout rejects (`wire_*`) stay
-/// declined.
-const MIN_TENSOR_REJECTS_MATCHED: usize = 34;
+/// reports exactly as Rust does, the wire layout rejects (`wire_*`) included.
+const MIN_TENSOR_REJECTS_MATCHED: usize = 45;
 
 #[test]
 fn tensor_shape_errors_match_rust() {
@@ -4436,6 +4551,68 @@ fn tensor_shape_errors_match_rust() {
         "{} matched: {:?}",
         tally.matched,
         tally.declined
+    );
+}
+
+/// Region operations the region rules reject (E0792, E0793, E0794, E0798):
+/// each must match Rust's rows (message, related labels and help) or decline.
+const REGION_OPERATION_SOURCES: &[&str] = &[
+    "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.get(p) } } }",
+    "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.set(p, 6); 0 } } }",
+    "fn f() -> u64 { region a(64) { region b(64) { let m = a.checkpoint(); b.rewind(m); 0 } } }",
+    "fn f() -> u64 { region a(64) { region b(64) { let m = a.checkpoint(); b.commit(m); 0 } } }",
+    "struct P { v: u64 } fn f() -> u64 { region r(64) { let b = r.box(P { v: 1 }); r.get(b); 0 } }",
+    "fn f() -> u64 { region r(64) { let b = r.box(5); r.take(b) } }",
+    "fn f() -> u64 { region r(64) { r.get(5) } }",
+    "fn f() -> u64 { region r(64) { r.rewind(5); 0 } }",
+    "linear struct L {} fn f() -> u64 { region r(64) { let b = r.box(L {}); r.get(b); 0 } }",
+];
+
+/// How many of `REGION_OPERATION_SOURCES` answer with Rust's exact rows.
+const REGION_OPERATION_MIN_MATCHED: usize = 8;
+
+#[test]
+fn region_operation_errors_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in REGION_OPERATION_SOURCES.iter().enumerate() {
+        tally.compare(&format!("region operation {i}"), source);
+    }
+    tally.report("region operations");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= REGION_OPERATION_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// A call with more arguments than parameters: Rust reports the arity and
+/// checks only the arguments that pair with a parameter, so a `let` binding
+/// passed past them lends nothing.
+const EXTRA_ARGUMENT_SOURCES: &[&str] = &[
+    "fn one(a: u64) -> u64 { a } fn f() -> u64 { let x = 5; one(x, x) }",
+    "fn one(a: u64) -> u64 { a } fn f() -> u64 { let x = 5; one(x, inout x) }",
+    "fn one(inout a: u64) -> u64 { a } fn f() -> u64 { let x = 5; one(inout x, x) }",
+    "fn one(a: u64) -> u64 { a } fn f() -> u64 { let mut x = 5; one(x, x) }",
+];
+
+/// How many of `EXTRA_ARGUMENT_SOURCES` answer with Rust's exact rows.
+const EXTRA_ARGUMENT_MIN_MATCHED: usize = 2;
+
+#[test]
+fn extra_call_arguments_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in EXTRA_ARGUMENT_SOURCES.iter().enumerate() {
+        tally.compare(&format!("extra argument {i}"), source);
+    }
+    tally.report("extra arguments");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= EXTRA_ARGUMENT_MIN_MATCHED,
+        "{} match",
+        tally.matched
     );
 }
 
@@ -4708,6 +4885,55 @@ fn unhandled_failure_effects_match_rust() {
         );
         assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)), "{source}");
     }
+}
+
+/// Calls of a callee whose effect the checked function's closed row lacks,
+/// each with whether the chain answers Rust's E0401 row (a function with a
+/// row tail may provide the effect through it: declined).
+const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn effectful() eff [Fail[i64]] {} fn main() { effectful(); }",
+        true,
+    ),
+    (
+        "linear effect Ask { fn ask() -> i64; } fn g() -> i64 eff [Ask] { Ask::ask() } fn main() -> i64 { g() }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[i64]] {} fn other() eff [Fail[i64]] {} fn main() { effectful(); other(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[i64]] {} fn main() { let a = false && { effectful(); true }; }",
+        true,
+    ),
+    (
+        "effect Log { fn log(n: i64); } fn effectful() eff [Fail[i64], Log] {} fn main() eff [Log] { effectful(); }",
+        true,
+    ),
+    (
+        "fn effectful() eff [Fail[i64]] {} fn main() eff [Fail[i64]] { effectful(); }",
+        false,
+    ),
+];
+
+#[test]
+fn missing_effect_rows_match_rust() {
+    let mut tally = Tally::default();
+    for (i, (source, answered)) in MISSING_EFFECT_SOURCES.iter().enumerate() {
+        let name = format!("missing effect {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        let reached = matches!(vesper(source), Answer::Rows(_));
+        if rows.is_empty() {
+            assert_eq!(vesper(source), Answer::Declined(CERTIFIED.into()), "{name}");
+        } else {
+            assert_eq!(reached, *answered, "{name}: {rows:?}");
+        }
+    }
+    tally.report("missing effect sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
 /// A call on a boxed object resolves to the trait's vtable stub: the stub's
