@@ -73,6 +73,22 @@ _SELF_HOST_CODEGEN = (
     "wasm_backend",
 )
 
+# Name prefixes, after `self_host_`, of the codegen differentials that run as
+# "Self-host codegen differentials 2" (tag `self_host_codegen2`) instead of the
+# first check. On 2026-12-08 the single check took 3397 s on #6658 (its tests
+# summed to 6700 s, three at a time) and was cut off at the hour on #6661, with
+# self_host_native_walk (760 s) alone at the end. The prefixes below sum to
+# about 3300 s of test time, `codegen_` alone to 3200 s.
+_SELF_HOST_CODEGEN2 = (
+    "bounds_hoist",
+    "ebpf_backend",
+    "ffi_",
+    "freestanding",
+    "native_walk",
+    "walk_state",
+    "wasm_backend",
+)
+
 # Name prefixes, after `self_host_`, of the non-codegen differentials that
 # BuildBuddy runs as "Self-host differentials 2" (tag `self_host_part2`): on
 # one runner, three at a time, all of them neared the one-hour limit (#1882).
@@ -81,11 +97,12 @@ _SELF_HOST_CODEGEN = (
 # `proof_lens` and `verify_format` here on 2026-12-04 (balancing the summed
 # times, 3800 s and 3900 s) made this check outrun the hour on #5813:
 # self_host_check_pact shard 1 ran over 1880 s, against 633 s at most on main.
-# They stay in "Self-host differentials".
+# They stay in "Self-host differentials". The check still took 3275 s on #6658
+# (27 tests summing to 5242 s), so `ir_` (four tests, 1490 s) moved to
+# "Self-host differentials 3", which took 1330 s, on 2026-12-08.
 _SELF_HOST_PART2 = (
     "backend_checks",
     "check",
-    "ir_",
 )
 
 # Name prefixes, after `self_host_`, of the non-codegen differentials that
@@ -94,7 +111,10 @@ _SELF_HOST_PART2 = (
 # past the hour: self_host_proof_audit and self_host_proof_lens took about 30
 # minutes each, self_host_stage2_calls_input about 9, and
 # self_host_verified_codegen is the one the kernel killed at 25GB (#2418).
+# Its tests reserve _SELF_HOST_MEMORY_RAISED like part 2's, since `ir_` came
+# from there and holds 7 to 8 GiB.
 _SELF_HOST_PART3 = (
+    "ir_",
     "lean_extract",
     "proof_",
     "stage2_",
@@ -113,8 +133,8 @@ _SELF_HOST_PART4 = (
 # Bazel's memory reservation for each "Self-host differentials" test.
 _SELF_HOST_MEMORY = "resources:memory:6144"
 
-# The reservation of an untagged test in "Self-host differentials" and
-# "Self-host differentials 2", which run on a 22 GiB local budget (buildbuddy.yaml)
+# The reservation of an untagged test in "Self-host differentials", "... 2" and
+# "... 3", which run on a 22 GiB local budget (buildbuddy.yaml)
 # and, measured by the CI watcher, hold 5 to 7 GiB each (#6567). Three fit.
 _SELF_HOST_MEMORY_RAISED = "resources:memory:7168"
 
@@ -394,6 +414,8 @@ def vesper_crate(
         reservation = _SELF_HOST_MEMORY
         if self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_CODEGEN):
             self_host.append("self_host_codegen")
+            if test_name[len("self_host_"):].startswith(_SELF_HOST_CODEGEN2):
+                self_host.append("self_host_codegen2")
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART2):
             self_host.append("self_host_part2")
             reservation = _SELF_HOST_MEMORY_RAISED
@@ -401,6 +423,7 @@ def vesper_crate(
             self_host.append("self_host_part4")
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART3):
             self_host.append("self_host_part3")
+            reservation = _SELF_HOST_MEMORY_RAISED
         elif self_host:
             reservation = _SELF_HOST_MEMORY_RAISED
         if self_host and not [tag for tag in label_tags if tag.startswith("resources:memory:")]:
