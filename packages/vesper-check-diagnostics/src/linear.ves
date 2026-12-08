@@ -20,6 +20,7 @@ use @vesper/check-core-typing::exprs::{
     is_capability_effect, place_of, region_call_at
 };
 use @vesper/check-core-typing::methods::shared_view_base;
+use @vesper/check-core-typing::methods::{conversion_of, is_conversion, is_seq_or_slice};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{constructor};
@@ -455,6 +456,21 @@ pub fn lent_iter(inout ck: Ck, e: u32, pat: u32) -> bool {
 
 // Whether `e` is an array literal of copy elements: evaluated once into a
 // hidden binding the loop owns (`Plan::Array { place: false }`).
+// Whether `e` is a tuple of string literals: `for t in ["a", "bc"]` selects
+// a static text per iteration (`Plan::StaticText`) and consumes nothing.
+pub fn static_text_iter(in ck: Ck, e: u32) -> bool {
+    let iter = ck.ex(e);
+    if iter.kind != E_TUPLE || iter.n == 0 {
+        return false;
+    }
+    for i in 0..widen_u64(iter.n) {
+        if ck.ex(ck.kid(wrapping_add(widen_u64(iter.a), i))).kind != E_STRING {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn array_literal_iter(inout ck: Ck, e: u32) -> bool {
     let iter = ck.ex(e);
     if iter.kind != E_TUPLE || iter.n == 0 {
@@ -1542,6 +1558,10 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         }
         if f != NONE32 {
             effectful = abortable_call(in ck, f);
+        } else if !reported && is_seq_or_slice(in ck, receiver_ty) {
+            // A builtin method of a sequence or slice has no effect row of its
+            // own: its failures are `P` rows.
+            effectful = false;
         }
         if lent {
             by_value = true;
@@ -1574,6 +1594,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                     by_value = true;
                     effectful = false;
                 } else if wrapping_intrinsic(inout ck, callee.x)
+                    || is_conversion(conversion_of(in ck, callee.x))
                     || name_is(inout ck, callee.x, SEQ_NEW)
                     || name_is(inout ck, callee.x, SEQ_WITH_CAPACITY)
                     || name_is(inout ck, callee.x, PLACE_REPLACE)
@@ -2427,9 +2448,11 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         // run to exhaustion (no `break` or `return` leaves it early).
         let stream = streams_iter(in ck, iter.start);
         let literal = array_literal_iter(inout ck, ex.x);
+        let text = static_text_iter(in ck, ex.x);
         if !range
             && !stream
             && !literal
+            && !text
             && !copy_slice_iter(inout ck, ex.x)
             && !lent_iter(inout ck, ex.x, ex.y)
         {
@@ -2443,7 +2466,9 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             st.ok = false;
             return;
         }
-        walk(inout ck, inout st, ex.x, range || stream || literal);
+        if !text {
+            walk(inout ck, inout st, ex.x, range || stream || literal);
+        }
         loop_body(inout ck, inout st, ex, ex.z, ex.y, stream);
     } else if k == E_TRY {
         walk(inout ck, inout st, ex.x, true);
