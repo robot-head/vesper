@@ -905,6 +905,99 @@ fn rust_free_run_matches_reference() {
     }
 }
 
+/// `main`s whose shape only `build` checks (no arguments, an integer or Unit
+/// result): `emit --emit object|clif` compiles them all (#6666).
+const EMIT_MAINS: [(&str, &str); 3] = [
+    ("float", "fn main() -> f64 { 7.5 % 2.0 }\n"),
+    ("argument", "fn main(x: i64) -> i64 { x }\n"),
+    ("integer", "fn main() -> i64 { 3 }\n"),
+];
+const EMIT_FORMATS: [&str; 2] = ["object", "clif"];
+/// What `build` answers a `main` of the wrong shape.
+const BAD_MAIN_MESSAGE: &str =
+    "executable main must take no arguments and return an integer or Unit";
+
+#[test]
+fn rust_free_emit_compiles_any_main() {
+    let Some((cli, compiler)) =
+        env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
+    else {
+        assert!(
+            !bazel(),
+            "the Stage 2 CLI and reference compiler are required under Bazel"
+        );
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    std::fs::create_dir(root.join(GUEST_TEMP)).unwrap();
+    let wasmtime = stage2::wasmtime();
+    for (name, source) in EMIT_MAINS {
+        let file = format!("{name}.ves");
+        std::fs::write(root.join(&file), source).unwrap();
+        for format in EMIT_FORMATS {
+            let expected = root.join(format!("{name}.rust.{format}"));
+            let actual = root.join(format!("{name}.stage2.{format}"));
+            let reference = run(Command::new(&compiler)
+                .current_dir(root)
+                .args(["emit", &file, "--emit", format, "--target", TRIPLE, "-o"])
+                .arg(&expected))
+            .unwrap();
+            assert!(
+                reference.status.success(),
+                "Rust emit {name} {format}: {reference:?}"
+            );
+            let candidate = stage2_cli(
+                &wasmtime,
+                &cli,
+                root,
+                &[
+                    "emit",
+                    &format!("{GUEST_ROOT}/{file}"),
+                    "--emit",
+                    format,
+                    "--target",
+                    TRIPLE,
+                    "-o",
+                    &format!("{GUEST_ROOT}/{name}.stage2.{format}"),
+                ],
+            )
+            .unwrap();
+            assert!(
+                candidate.status.success(),
+                "Stage 2 emit {name} {format}: {candidate:?}"
+            );
+            assert_eq!(
+                std::fs::read(&expected).unwrap(),
+                std::fs::read(&actual).unwrap(),
+                "emit {name} {format}"
+            );
+        }
+        // `build` still refuses a `main` of the wrong shape, as Rust does.
+        if name == "integer" {
+            continue;
+        }
+        let candidate = stage2_cli(
+            &wasmtime,
+            &cli,
+            root,
+            &[
+                "build",
+                &format!("{GUEST_ROOT}/{file}"),
+                "-o",
+                &format!("{GUEST_ROOT}/{name}.out"),
+            ],
+        )
+        .unwrap();
+        assert!(!candidate.status.success(), "build {name}: {candidate:?}");
+        assert!(
+            String::from_utf8_lossy(&candidate.stderr).contains(BAD_MAIN_MESSAGE),
+            "build {name}: {candidate:?}"
+        );
+    }
+}
+
 #[test]
 fn rust_free_check_localizes_large_qualified_name_sets() {
     let Some((cli, compiler)) =
@@ -1773,6 +1866,86 @@ fn rust_free_vesper_emit_object_matches_rust() {
         failures.push(format!(
             "emit --emit object without -o: ours {ours_err:?}, Rust's {theirs_err:?}"
         ));
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    assert!(
+        failures.is_empty(),
+        "{} differences:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The bare-metal triples `emit` takes like any `--target` (Rust compiles
+/// the hosted object for the ISA; the aarch64 one has no object format and
+/// fails in the same words).
+const BARE_METAL_TRIPLES: &[&str] = &["riscv64imac-unknown-none-elf", "aarch64-unknown-none"];
+
+#[test]
+fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
+    let (Some(cli), Some(compiler)) = (
+        env_path(STAGE2_CLI_ENV),
+        env_path(vesper_port_harness::COMPILER_ENV),
+    ) else {
+        assert!(
+            !bazel(),
+            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
+            vesper_port_harness::COMPILER_ENV
+        );
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the Rust compiler");
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let scratch =
+        std::env::temp_dir().join(format!("vesper-stage2-cli-bare-{}", std::process::id()));
+    std::fs::create_dir_all(scratch.join(GUEST_TEMP)).unwrap();
+    let scratch = std::fs::canonicalize(&scratch).unwrap();
+    let name = SINGLE_FILES[0].0;
+    let (guest, host) = single_input(name, &scratch).unwrap();
+    let mut failures = Vec::new();
+    for triple in BARE_METAL_TRIPLES {
+        for emit in ["object", "clif"] {
+            let ours_path = scratch.join(name).join(format!("ours-{triple}.o"));
+            let theirs_path = scratch.join(name).join(format!("theirs-{triple}.o"));
+            let mut ours_args = vec!["emit", "--emit", emit, "--target", triple, guest.as_str()];
+            let guest_out = format!("{GUEST_ROOT}/{name}/ours-{triple}.o");
+            let mut theirs = Command::new(&compiler);
+            theirs
+                .args(["emit", "--emit", emit, "--target", triple])
+                .arg(&host);
+            if emit == "object" {
+                ours_args.extend(["-o", guest_out.as_str()]);
+                theirs.arg("-o").arg(&theirs_path);
+            }
+            let ours = stage2_cli(&wasmtime, &cli, &scratch, &ours_args).unwrap();
+            let theirs = run(&mut theirs).unwrap();
+            if ours.status.success() != theirs.status.success()
+                || ours.stdout != theirs.stdout
+                || ours.stderr != theirs.stderr
+            {
+                failures.push(format!(
+                    "{triple} {emit}: ours {} {:?} {:?}, Rust's {} {:?} {:?}",
+                    ours.status,
+                    String::from_utf8_lossy(&ours.stdout)
+                        .chars()
+                        .take(200)
+                        .collect::<String>(),
+                    String::from_utf8_lossy(&ours.stderr),
+                    theirs.status,
+                    String::from_utf8_lossy(&theirs.stdout)
+                        .chars()
+                        .take(200)
+                        .collect::<String>(),
+                    String::from_utf8_lossy(&theirs.stderr)
+                ));
+            } else if emit == "object"
+                && theirs.status.success()
+                && std::fs::read(&ours_path).unwrap_or_default()
+                    != std::fs::read(&theirs_path).unwrap_or_default()
+            {
+                failures.push(format!("{triple} object differs"));
+            }
+        }
     }
     let _ = std::fs::remove_dir_all(&scratch);
     assert!(
