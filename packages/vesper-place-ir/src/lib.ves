@@ -38,7 +38,7 @@ use @vesper/check-data::util::{
     u8_at, w
 };
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{EffNode, RowNode, TypeNode, Types, debug_type, TyKind};
+use @vesper/check-data::types::{EffNode, RowNode, TypeNode, Types, TyKind, debug_type, literal_hi};
 use @vesper/check-data::input::{Ctx, NAMES_GIVEN, Reader, read_ctx};
 pub use self::rehome::{RecordRows};
 
@@ -52,6 +52,13 @@ const WORD_BYTES: u64 = 8;
 const EXACT_READ_MIN_WORDS: u64 = 4194304;
 // `stage2_heap_mark` where Stage 2's heap is not in use (a native build).
 const NO_HEAP_MARK: u64 = 0;
+// The room an exactly read table keeps past its row count: a fixed number of
+// rows, and a share of the count (one in `EXACT_READ_ROOM_SHARE`). The passes
+// that rewrite a program in place add rows (the small-enum rewrite of
+// hybrid_driver added 7.5%), and a table with no room left doubles, GiBs on a
+// compiler-sized program (#6548).
+const EXACT_READ_ROOM_ROWS: u64 = 65536;
+const EXACT_READ_ROOM_SHARE: u64 = 8;
 // A function's trailer (`trailer`): the counts of fip_call_slots,
 // fip_join_slots, box_drops_before_inst, box_drops_after_inst and
 // box_drops_before_term, each followed by its entries.
@@ -916,20 +923,25 @@ fn count_program(inout r: Reader, in b: Slice[u8], in c: Ctx) -> TableCounts {
     counts
 }
 
+fn with_room(rows: u64) -> u64 {
+    add(add(rows, rows / EXACT_READ_ROOM_SHARE), EXACT_READ_ROOM_ROWS)
+}
+
 // The read of a program of a compiler's size, in Stage 2: every table is
-// reserved at its row count, so the read leaves no garbage and holds only
-// the rows. A smaller input, or a native build, reads as before.
+// reserved at its row count plus room to grow, so the read leaves no garbage
+// and holds little more than the rows. A smaller input, or a native build,
+// reads as before.
 fn read_program_exact(inout r: Reader, in b: Slice[u8], in c: Ctx) -> Program {
     let n = count_program(inout r, in b, in c);
     let mut p = program_new();
-    p.fns.reserve(n.fns);
-    p.blocks.reserve(n.blocks);
-    p.insts.reserve(n.insts);
-    p.ops.reserve(n.ops);
-    p.tags.reserve(n.ops);
-    p.paths.reserve(n.paths);
-    p.path_syms.reserve(n.path_syms);
-    p.pool.reserve(n.pool);
+    p.fns.reserve(with_room(n.fns));
+    p.blocks.reserve(with_room(n.blocks));
+    p.insts.reserve(with_room(n.insts));
+    p.ops.reserve(with_room(n.ops));
+    p.tags.reserve(with_room(n.ops));
+    p.paths.reserve(with_room(n.paths));
+    p.path_syms.reserve(with_room(n.path_syms));
+    p.pool.reserve(with_room(n.pool));
     read_program_at(inout r, in b, in c, sink p)
 }
 
@@ -1198,6 +1210,10 @@ fn put_row(inout o: ChunkSeq[u64], in t: Types, r: u32) {
     o.push(w(row.tail));
 }
 
+// The type word of an integer literal past 64 bits: a sign, then the
+// magnitude's low and high words (`read_types` of @vesper/check-data).
+const WIDE_LITERAL_WORD: u64 = 6;
+
 // Every type of the arena, in id order: a type's parts have smaller ids
 // (hash-consing builds them first), so id order is the post-order the
 // decoder reads, and an output type index is the type id.
@@ -1208,9 +1224,13 @@ pub fn put_types(inout o: ChunkSeq[u64], in t: Types) {
         let ty = n32(id);
         let nd = t.node(ty);
         if nd.kind == TyKind::Lit {
-            o.push(0);
+            let hi = literal_hi(nd);
+            o.push(if hi == 0 { 0 } else { WIDE_LITERAL_WORD });
             o.push(widen_u64(nd.mode));
             o.push(wrapping_u64(nd.lit));
+            if hi != 0 {
+                o.push(hi);
+            }
         } else if nd.kind == TyKind::Named || nd.kind == TyKind::Tuple {
             o.push(widen_u64(nd.kind));
             if nd.kind == TyKind::Named {

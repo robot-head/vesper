@@ -1,3 +1,4 @@
+load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:loom_legacy_aliases.bzl", "loom_legacy_aliases")
@@ -95,16 +96,44 @@ _PORT_FILES = [
     "//crates/vesper-warp-wheel:files",
 ]
 
+# Which compiler `//:vesper_shipped` is (E5, #3912, #6629). `hybrid` is the
+# default until the flip. `stage2` is the Rust-free `@vesper/cli` that
+# `:vesper_shipped_stage2` builds: `--config=shipped_stage2` (.bazelrc) runs
+# every target that depends on `//:vesper_shipped` (cli-tests, oracles, the
+# `.aspect` tasks) against it. The flip changes the default below and drops
+# the `manual` tag of `:vesper_shipped_stage2`; see
+# docs/maintenance/e5-flip-checklist.md.
+_SHIPPED_HYBRID = "hybrid"
+_SHIPPED_STAGE2 = "stage2"
+
+string_flag(
+    name = "shipped_vesper",
+    build_setting_default = _SHIPPED_HYBRID,
+    values = [_SHIPPED_HYBRID, _SHIPPED_STAGE2],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "shipped_vesper_stage2",
+    flag_values = {":shipped_vesper": _SHIPPED_STAGE2},
+)
+
+# The compiler file the two `shipped` copies below start from.
+_SHIPPED_COMPILER = select({
+    ":shipped_vesper_stage2": ":shipped-stage2/vesper",
+    "//conditions:default": _HYBRID,
+})
+
 copy_file(
     name = "vesper_shipped_unix",
-    src = _HYBRID,
+    src = _SHIPPED_COMPILER,
     out = "shipped/vesper",
     is_executable = True,
 )
 
 copy_file(
     name = "vesper_shipped_windows",
-    src = _HYBRID,
+    src = _SHIPPED_COMPILER,
     out = "shipped/vesper.exe",
     is_executable = True,
 )
@@ -592,6 +621,12 @@ vesper_crate(
             "examples/**",
             "tests/fixtures/**",
         ]) + _LOOM_FILES,
+        # #6558: @vesper/verified-input builds the verified codegen's input from
+        # source; the executables must equal the ones Rust's world gives.
+        "test/self_host_verified_input": glob([
+            "examples/**",
+            "tests/fixtures/**",
+        ]) + _LOOM_FILES,
         # #1829: @vesper/native-cold-outline against src/native_cold_outline.rs;
         # its kernels are the programs of tests/native_cold_outline.rs.
         "test/self_host_native_cold_outline": glob([
@@ -1052,8 +1087,8 @@ vesper_crate(
         "test/self_host_checked_diagnostics": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_check_loops_atomics": {"CHECK_HARNESS_STRIDE": "4"},
         "test/lean_ir_ast": {"RUST_TEST_THREADS": "1"},
-        "test/self_host_check_pact": {"RUST_TEST_THREADS": "1"},
-        "test/self_host_check_regions_seqs": {"CHECK_HARNESS_STRIDE": "4", "RUST_TEST_THREADS": "1"},
+        "test/self_host_check_pact": {"RUST_TEST_THREADS": "1", "CHECK_HARNESS_LOAD_WORKERS": "2"},
+        "test/self_host_check_regions_seqs": {"CHECK_HARNESS_STRIDE": "4", "RUST_TEST_THREADS": "1", "CHECK_HARNESS_LOAD_WORKERS": "2"},
         "test/self_host_egraph": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_front_v2": {"VESPER_FRONT_FUZZ": "1000"},
         "test/self_host_lean_extract": {"CHECK_HARNESS_STRIDE": "4"},
@@ -1142,6 +1177,10 @@ vesper_crate(
         # Peaks at 8.9 GiB locally (eight test threads). Under the 6 GiB
         # self-host default the kernel killed it on #2418 and #2448.
         "test/self_host_verified_codegen": [
+            "resources:memory:9216",
+        ],
+        # Same corpus and JIT as self_host_verified_codegen.
+        "test/self_host_verified_input": [
             "resources:memory:9216",
         ],
         # Peaks at 7.5 GiB locally (eight test threads).
@@ -1274,13 +1313,13 @@ vesper_crate(
             "resources:memory:12288",
             "resources:cpu:1",
         ],
-        # One process holds 19.7 GiB at its peak in "Self-host differentials 2"
-        # even on one test thread (PR 6576's run, sampled by the CI watcher),
-        # for about a minute of its 200 s. On four threads the kernel killed it
-        # at 23.2 GiB on #6530 and #6568. It reserves what it holds, so the
-        # tests beside it fit the 22 GiB local budget (#6567).
+        # Peaked at 19.7 GiB in "Self-host differentials 2" (PR 6576's run,
+        # sampled by the CI watcher), most of it the whole checked corpus held
+        # for the process and up to eight loader threads checking packages at
+        # once. Its tests stream the corpus now and two loaders run at a time:
+        # 8.9 GiB peak in a local release run (#6587).
         "test/self_host_check_regions_seqs": [
-            "resources:memory:20480",
+            "resources:memory:10240",
         ],
         # The corpus streams through it, one world held at a time (#3050):
         # 4.9 GiB peak RSS in a Claude cloud session. Keeping every world's
@@ -1512,6 +1551,8 @@ vesper_crate(
         "test/self_host_native_cold_outline": "eternal",
         # #1886: the verified backend lowers every corpus main.
         "test/self_host_verified_codegen": "eternal",
+        # #6558: lowers and builds every corpus main twice (Rust and Vesper).
+        "test/self_host_verified_input": "eternal",
         "test/self_host_bounds_hoist_jit": "eternal",
         # The collect differential collects every .ves source once.
         "test/self_host_check_collect": "long",

@@ -594,6 +594,22 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "the Rust-free `vesper` (#2831): crates/vesper-port-harness/tests/stage2_executable.rs `stage2_builds_the_rust_free_vesper` builds it natively with //:vesper-exe-builder.wasm and meters its refused definitions until it links (the exe builder's front end traps on it since its `build` carries the compiler, #2931); `rust_free_vesper_build_matches_rust` runs its `build` from //:vesper-cli.wasm (#2918)",
     ),
     (
+        "vesper-verified-input",
+        "`vesper build --codegen verified`'s verified-codegen input from the Vesper checker (#6558), built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and compared with the shipped compiler's executables by tests/cli_front.rs",
+    ),
+    (
+        "vesper-lint-engine",
+        "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+    ),
+    (
+        "vesper-tool-kit",
+        "@vesper/tool-kit, what the `vesper-<tool>` executables written in Vesper share (#6647): built into each of them by `vesper build`, run against the Rust tools by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-traceparent",
+        "@vesper/tool-traceparent, `vesper-traceparent` in Vesper (#6647): built by the shipped compiler and compared with the Rust tool on 38 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-msvc",
         "@vesper/msvc, Visual Studio discovery for the Windows link (#6518): built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and of @vesper/driver-passes",
     ),
@@ -636,6 +652,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-run-input",
         "@vesper/run's input built from the source, built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES",
+    ),
+    (
+        "vesper-test-engine",
+        "`vesper test` of the Rust-free `vesper` (#6606): the unit tests of a standalone file on the Vesper evaluator, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
     ),
     (
         "vesper-sundance",

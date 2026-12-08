@@ -24,7 +24,7 @@ use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
 use @vesper/stage2::{
     Lowered, called_libraries, profile_heap, put_foreign_facts, put_handler_facts,
-    stage2_lower_dir_with_discovery
+    stage2_lower_dir_tensor
 };
 use @vesper/stage2::loader::{PackageGraph};
 use self::{foreign_inputs_with_discovery, link_plan_for};
@@ -306,13 +306,16 @@ pub fn stage2_calls_input(
 ) -> CallsInput eff [Ffi[StdFs]] {
     // The comparison with Rust's calls input reads Rust's shapes; the object
     // build (`stage2_calls_input_discovered`) keeps the native emitter's.
+    let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
         in root_dir,
         in os,
+        in no_triple.as_slice(),
         in roots,
         optimize,
         optimize,
         in NO_WRAPPERS.as_bytes(),
+        in NO_TENSOR_SOURCE.as_bytes(),
         true,
         false,
         true,
@@ -323,6 +326,9 @@ pub fn stage2_calls_input(
 
 // No instance wrappers.
 const NO_WRAPPERS: Str = "";
+
+// No tensor source: the root module is parsed.
+const NO_TENSOR_SOURCE: Str = "";
 
 // `stage2_calls_input` with `wrappers` (@vesper/export-build's instance
 // wrappers, `ExportFiles.wrappers`) appended to the root module.
@@ -344,13 +350,46 @@ pub fn stage2_calls_input_discovered(
     in wrappers: Slice[u8],
     sink discovery: Option[PackageGraph]
 ) -> CallsInput eff [Ffi[StdFs]] {
+    let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
         in root_dir,
         in os,
+        in no_triple.as_slice(),
         in roots,
         optimize,
         optimize,
         in wrappers,
+        in NO_TENSOR_SOURCE.as_bytes(),
+        true,
+        false,
+        false,
+        sink discovery,
+        true
+    )
+}
+
+// `stage2_calls_input_discovered` of a library whose root module is the
+// tensor source `tensor_source` (#6563): assembled as its lowering followed by
+// the instance wrappers.
+pub fn stage2_calls_input_tensor(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in roots: Slice[u8],
+    optimize: bool,
+    in wrappers: Slice[u8],
+    in tensor_source: Slice[u8],
+    sink discovery: Option[PackageGraph]
+) -> CallsInput eff [Ffi[StdFs]] {
+    let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    calls_input_of(
+        in root_dir,
+        in os,
+        in no_triple.as_slice(),
+        in roots,
+        optimize,
+        optimize,
+        in wrappers,
+        in tensor_source,
         true,
         false,
         false,
@@ -360,13 +399,15 @@ pub fn stage2_calls_input_discovered(
 }
 
 // The calls input of the package at `root_dir` for native target OS `os`
-// whose one task is the executable entry `entry`, optimized when
+// and the target `triple` (`.vsys` imports lower and link for it) whose one
+// task is the executable entry `entry`, optimized when
 // `optimize`, as `vesper build` hands `compile_entry` (slice 4e, #2752):
 // no library flag, so the entry passes `compile_entry`'s checks instead
 // of being compiled as an export.
 pub fn stage2_entry_calls_input(
     in root_dir: Slice[u8],
     in os: Slice[u8],
+    in triple: Slice[u8],
     in entry: Slice[u8],
     optimize: bool,
     profile: bool
@@ -378,10 +419,12 @@ pub fn stage2_entry_calls_input(
     calls_input_of(
         in root_dir,
         in os,
+        in triple,
         in entry,
         false,
         optimize,
         in NO_WRAPPERS.as_bytes(),
+        in NO_TENSOR_SOURCE.as_bytes(),
         false,
         profile,
         false,
@@ -400,13 +443,16 @@ pub fn stage2_entry_calls_input_with_optimizers(
     optimize: bool,
     profile: bool
 ) -> CallsInput eff [Ffi[StdFs]] {
+    let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
     calls_input_of(
         in root_dir,
         in os,
+        in no_triple.as_slice(),
         in entry,
         ast_optimize,
         optimize,
         in NO_WRAPPERS.as_bytes(),
+        in NO_TENSOR_SOURCE.as_bytes(),
         false,
         profile,
         false,
@@ -418,10 +464,12 @@ pub fn stage2_entry_calls_input_with_optimizers(
 fn calls_input_of(
     in root_dir: Slice[u8],
     in os: Slice[u8],
+    in triple: Slice[u8],
     in roots: Slice[u8],
     ast_optimize: bool,
     optimize: bool,
     in wrappers: Slice[u8],
+    in tensor_source: Slice[u8],
     library: bool,
     profile: bool,
     rust_shape: bool,
@@ -431,7 +479,7 @@ fn calls_input_of(
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut graph = discovery;
     profile_heap(profile, in "discover_packages_and_foreign_inputs");
-    let sources = match foreign_inputs_with_discovery(in root_dir, in os, inout graph) {
+    let sources = match foreign_inputs_with_discovery(in root_dir, in os, in triple, inout graph) {
         Option::Some(s) => s,
         Option::None => {
             err.extend(in "foreign imports do not read".as_bytes());
@@ -448,11 +496,12 @@ fn calls_input_of(
             };
         },
     };
-    let mut lw = match stage2_lower_dir_with_discovery(
+    let mut lw = match stage2_lower_dir_tensor(
         in root_dir,
         in os,
         in sources,
         in wrappers,
+        in tensor_source,
         in graph,
         ast_optimize,
         profile,
@@ -491,7 +540,8 @@ fn calls_input_of(
     // the objects of the packages that provide them.
     if input.libraries.len() != 0 {
         match graph {
-            Option::Some(g) => input.links = link_plan_for(in g, in os, in input.libraries),
+            Option::Some(g) =>
+                input.links = link_plan_for(in g, in os, in triple, in input.libraries),
             Option::None => {},
         }
     }
@@ -517,7 +567,9 @@ pub fn stage2_library_calls_input_lowered(
     optimize: bool
 ) -> CallsInput {
     let err = ChunkSeq::new[u8]();
-    calls_input_from_lowered(inout program, in os, in roots, optimize, true, true, sink err)
+    // An object build: only the comparison with Rust's calls input declines
+    // an unoptimized handler (`rust_shape`), and this is not it (#6391).
+    calls_input_from_lowered(inout program, in os, in roots, optimize, true, false, sink err)
 }
 
 // The wire's length in bytes.

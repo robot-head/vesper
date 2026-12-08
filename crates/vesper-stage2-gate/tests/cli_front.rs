@@ -15,7 +15,8 @@
 //! the reference compiler when [`REFERENCE_ENV`] is absent.
 //!
 //! The cases are every single-file `.ves` source under the corpus roots
-//! (outside a package), as `check`, `check --json`, `emit --emit cst` and
+//! (outside a package), as `check`, `check --json`, `lint` (with and without
+//! `--json`), `emit --emit cst` and
 //! `emit --emit interface` (with and without `--package`),
 //! and each one with a syntax error appended. Beside them run the
 //! option and usage cases of `lint`, `forge`, `doc` and `test` ([`OPTION_CASES`],
@@ -114,6 +115,9 @@ const OPTION_CASES: &[&[&str]] = &[
     &["verify", "--refute", "x.ves"],
     &["verify", "--refute", "--help"],
     &["verify", "x.ves", "--refute", "--fuel", "10"],
+    &["check", "x.ves", "--tee"],
+    &["emit", "x.ves", "--emit", "object", "--tee"],
+    &["build", "--lib", "x.ves", "--tee"],
 ];
 /// The directories whose single-file sources are cases.
 const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
@@ -153,12 +157,17 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// extractor's 13 remaining sources answer as Rust does (#6583: or-patterns,
 /// slice intervals, and Rust's own refusals as the command's error), and
 /// 11586 since `proof-audit` and `verify --refute` route (#6603: 23 option
-/// cases). The AST
+/// cases), and 12357 measured once wide literals, region rewinds and open-row
+/// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074), and
+/// 12368 once element views do (`emit --emit lean` 1024), and 12550 since `lint`
+/// of a standalone file answers when the analysis finds nothing but the field
+/// shorthand lint (#6616: 248 of the 1,074 cases).
+/// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 11586;
+const MIN_ANSWERED: usize = 12550;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -224,8 +233,28 @@ const BPF_FIXTURES: &str = "tests/fixtures/ebpf_backend";
 const MIN_BPF_ANSWERS: usize = 3;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
+/// A package with `.vsys` imports: `build --tee` refuses it as the shipped
+/// compiler does (a link and a measurement cannot run under WASI, so the
+/// refusals are what the gate compares, #6619).
+const VSYS_PACKAGE: &str = "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout";
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
+/// The programs `build --codegen verified` compiles (#6558, slice D): the
+/// fixtures of tests/self_host_verified_codegen.rs.
+const VERIFIED_FIXTURES: &str = "tests/fixtures/verified_codegen";
+/// The programs of those fixtures the Rust-free `vesper` must build.
+const MIN_VERIFIED_ANSWERS: usize = 21;
+/// The `--codegen` flags that name no generator, or a refused combination.
+const VERIFIED_FLAG_CASES: &[&[&str]] = &[
+    &["--codegen", "bogus"],
+    &["--codegen", "verified", "--tee"],
+    &[
+        "--codegen",
+        "verified",
+        "--target",
+        "mips-unknown-linux-gnu",
+    ],
+];
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The reference compiler already built by the scheduled bootstrap job.
@@ -237,6 +266,8 @@ fn commands(path: &str) -> Vec<Vec<String>> {
     vec![
         s(&["check", path]),
         s(&["check", path, "--json"]),
+        s(&["lint", path]),
+        s(&["lint", "--json", path]),
         s(&["emit", path, "--emit", "cst"]),
         s(&["emit", path, "--emit", "hir"]),
         s(&["emit", path, "--emit", "hir", "--no-ast-opt"]),
@@ -536,9 +567,229 @@ fn check_export_refusals(cli: &Compiler, exe: &Path, dir: &Path) {
     );
 }
 
-/// `build --target bpf` of each eBPF fixture answers as the shipped compiler
-/// does, with the same object bytes, or declines.
+/// `build --tee` of a package with `.vsys` imports is refused as the shipped
+/// compiler refuses it, and builds nothing.
+fn check_tee_refusals(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let args = vec![
+        String::from("build"),
+        String::from(VSYS_PACKAGE),
+        String::from("--tee"),
+        String::from("--target"),
+        String::from(LIB_TARGET),
+        String::from("-o"),
+        dir.join("tee.out").to_string_lossy().into_owned(),
+    ];
+    let argv: Vec<_> = std::iter::once(String::from("vesper"))
+        .chain(args.iter().cloned())
+        .collect();
+    let ours = cli
+        .prepared
+        .answer(&argv, repo)
+        .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+    assert!(
+        !is_decline(&ours, &args),
+        "vesper {args:?} declined:\n{}",
+        show(&ours)
+    );
+    let theirs = reference(exe, &args, repo);
+    assert!(
+        ours == theirs,
+        "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+        show(&ours),
+        show(&theirs)
+    );
+    assert!(
+        !dir.join("tee.out").exists() && !dir.join("tee.vesper.o").exists(),
+        "a refused --tee build left files behind"
+    );
+}
+
+/// Sources `build --target bpf` rejects with diagnostics: a syntax error and
+/// a type error, each answered with the diagnostics' count and codes as the
+/// shipped compiler words them.
+const BPF_REJECTS: &[(&str, &str)] = &[
+    ("syntax.ves", "fn main( -> i64 { 0 }\n"),
+    (
+        "type.ves",
+        "fn main() -> i64 {\n    let flag: bool = 1;\n    0\n}\n",
+    ),
+];
+/// Programs outside the eBPF subset (tests/ebpf_backend.rs, one per rule):
+/// each follows `BPF_PRELUDE` and is refused with the backend's typed error.
+const BPF_PRELUDE: &str = "copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect }
+copy enum BpfMapKind { Hash, Array, PerCpuHash, PerCpuArray, LruHash }
+copy struct BpfMapSpec { kind: BpfMapKind, max_entries: u32 }
+effect Packet { fn load_u8(offset: u32) -> Option[u8]; }
+";
+/// Programs with items beyond the top level that the backend compiles
+/// (their spans reach the object's line table): each follows `BPF_PRELUDE`.
+const BPF_ACCEPTED: &[(&str, &str)] = &[(
+    "method.ves",
+    r#"copy struct Holder { n: u32 }
+impl Holder {
+    fn bump(x: u32) -> u32 { wrapping_add(x, 1) }
+}
+fn main() -> XdpAction { if Holder::bump(1) == 2 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+)];
+/// The accepted programs the Rust-free `vesper` must build.
+const MIN_BPF_ACCEPTED_ANSWERS: usize = 1;
+const BPF_OUT_OF_SUBSET: &[(&str, &str)] = &[
+    (
+        "method_generic.ves",
+        r#"copy struct Holder { n: u32 }
+impl Holder {
+    fn pick[T](sink x: T) -> T { x }
+}
+fn main() -> XdpAction { if Holder::pick(1) == 1 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "method_recursion.ves",
+        r#"copy struct Holder { n: u32 }
+impl Holder {
+    fn depth(n: u32) -> u32 { if n == 0 { 0 } else { wrapping_add(Holder::depth(wrapping_sub(n, 1)), 1) } }
+}
+fn main() -> XdpAction { if Holder::depth(3) == 3 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    ("reject_00.ves", r#"fn main() -> u64 { 0 }"#),
+    (
+        "reject_01.ves",
+        r#"fn main(x: u32) -> XdpAction { XdpAction::Pass }"#,
+    ),
+    (
+        "reject_02.ves",
+        r#"fn other() -> XdpAction { XdpAction::Pass }
+fn helper() -> u64 { 1 }"#,
+    ),
+    (
+        "reject_03.ves",
+        r#"fn depth(n: u32) -> u32 { if n == 0 { 0 } else { wrapping_add(depth(wrapping_sub(n, 1)), 1) } }
+             fn main() -> XdpAction { if depth(3) == 3 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "reject_04.ves",
+        r#"fn even(n: u32) -> bool { if n == 0 { true } else { odd(wrapping_sub(n, 1)) } }
+             fn odd(n: u32) -> bool { if n == 0 { false } else { even(wrapping_sub(n, 1)) } }
+             fn main() -> XdpAction { if even(4) { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "reject_05.ves",
+        r#"fn bump(x: u32) -> u32 eff [Fail[ArithOverflow]] { x + 1 }
+             fn main() -> XdpAction eff [Fail[ArithOverflow]] { if bump(1) == 2 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "reject_06.ves",
+        r#"fn adder(sink k: u32) -> fn @copy (u32) -> u32 { | v | wrapping_add(v, k) }
+             fn main() -> XdpAction { let f = adder(1); if f(1) == 2 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "reject_07.ves",
+        r#"effect Tick { fn tick() -> u32; }
+             fn main() -> XdpAction {
+                 let n = handle Tick in { Tick::tick() } with { return value => value, tick(resume) => resume(1), };
+                 if n == 1 { XdpAction::Pass } else { XdpAction::Drop }
+             }"#,
+    ),
+    (
+        "reject_08.ves",
+        r#"copy struct Pair { a: u32, b: u32 }
+             fn sum(p: Pair) -> u32 { wrapping_add(p.a, p.b) }
+             fn main() -> XdpAction { let p = Pair { a: 1, b: 2 }; if sum(p) == 3 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "reject_09.ves",
+        r#"effect Clock { fn tick() -> u64; fn reset(a: u32, b: u32, c: u32) -> Unit; }
+             fn main() -> XdpAction eff [Clock] { if Clock::tick() == 0 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "reject_10.ves",
+        r#"effect Seen { fn lookup(key: u32) -> Option[u64]; }
+             fn main() -> XdpAction eff [Seen] { match Seen::lookup(1) { Some(_) => XdpAction::Drop, None => XdpAction::Pass } }"#,
+    ),
+    (
+        "reject_11.ves",
+        r#"effect Hits { fn add(key: u32, delta: u8) -> Unit; }
+             fn hits_map() -> BpfMapSpec { BpfMapSpec { kind: BpfMapKind::Array, max_entries: 4 } }
+             fn main() -> XdpAction eff [Hits] { Hits::add(0, 1); XdpAction::Pass }"#,
+    ),
+    (
+        "reject_12.ves",
+        r#"fn flip(x: i64) -> i64 eff [Fail[ArithOverflow]] { x / -1 }
+             fn main() -> XdpAction eff [Fail[ArithOverflow]] { if flip(4) == -4 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "reject_13.ves",
+        r#"fn five(a: u32, b: u32, c: u32, d: u32, e: u32) -> u32 { wrapping_add(a, wrapping_add(b, wrapping_add(c, wrapping_add(d, e)))) }
+             fn main() -> XdpAction { if five(1, 2, 3, 4, 5) == 15 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "reject_14.ves",
+        r#"fn has(x: Option[u32]) -> bool { match x { Some(_) => true, None => false } }
+             fn main() -> XdpAction { if has(Some(1)) { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+    (
+        "reject_15.ves",
+        r#"fn id[T](sink x: T) -> T { x }
+             fn main() -> XdpAction { if id(1) == 1 { XdpAction::Pass } else { XdpAction::Drop } }"#,
+    ),
+];
+/// The rejected sources the Rust-free `vesper` must answer.
+const MIN_BPF_REJECT_ANSWERS: usize = 2;
+/// The out-of-subset programs the Rust-free `vesper` must answer.
+const MIN_BPF_SUBSET_ANSWERS: usize = 18;
+
+/// `build --target bpf` of the source at `path` (relative to the repository,
+/// or absolute) answers as the shipped compiler does, with the same object
+/// bytes, or declines: whether it answered.
+fn check_bpf_source(
+    cli: &Compiler,
+    exe: &Path,
+    repo: &Path,
+    dir: &Path,
+    path: &str,
+    differences: &mut Vec<String>,
+) -> bool {
+    let object = dir.join("bpf.o");
+    let args = vec![
+        String::from("build"),
+        String::from(path),
+        String::from("--target"),
+        String::from("bpf"),
+        String::from("-o"),
+        object.to_string_lossy().into_owned(),
+    ];
+    let argv: Vec<_> = std::iter::once(String::from("vesper"))
+        .chain(args.iter().cloned())
+        .collect();
+    let _ = std::fs::remove_file(&object);
+    let ours = cli
+        .prepared
+        .answer(&argv, repo)
+        .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+    if is_decline(&ours, &args) {
+        return false;
+    }
+    let our_object = std::fs::read(&object).ok();
+    let _ = std::fs::remove_file(&object);
+    let theirs = reference(exe, &args, repo);
+    let their_object = std::fs::read(&object).ok();
+    if ours != theirs {
+        differences.push(format!(
+            "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+            show(&ours),
+            show(&theirs)
+        ));
+    } else if our_object != their_object {
+        differences.push(format!(
+            "vesper {args:?} wrote another object than the shipped compiler"
+        ));
+    }
+    true
+}
+
+/// `build --target bpf` of each eBPF fixture, and of the rejected sources,
+/// answers as the shipped compiler does, or declines.
 fn check_bpf_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let mut differences = Vec::new();
     let mut answered = 0;
     for entry in fixture_entries(&repo.join(BPF_FIXTURES)) {
         let path = entry.path();
@@ -552,45 +803,79 @@ fn check_bpf_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             })
             .to_string_lossy()
             .replace('\\', "/");
-        let object = dir.join("bpf.o");
-        let args = vec![
-            String::from("build"),
-            rel.clone(),
-            String::from("--target"),
-            String::from("bpf"),
-            String::from("-o"),
-            object.to_string_lossy().into_owned(),
-        ];
-        let argv: Vec<_> = std::iter::once(String::from("vesper"))
-            .chain(args.iter().cloned())
-            .collect();
-        let _ = std::fs::remove_file(&object);
-        let ours = cli
-            .prepared
-            .answer(&argv, repo)
-            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
-        if is_decline(&ours, &args) {
-            continue;
+        if check_bpf_source(cli, exe, repo, dir, &rel, &mut differences) {
+            answered += 1;
         }
-        let our_object = std::fs::read(&object).ok();
-        let _ = std::fs::remove_file(&object);
-        answered += 1;
-        let theirs = reference(exe, &args, repo);
-        let their_object = std::fs::read(&object).ok();
-        assert!(
-            ours == theirs,
-            "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
-            show(&ours),
-            show(&theirs)
-        );
-        assert!(
-            our_object == their_object,
-            "vesper {args:?} wrote another object than the shipped compiler"
-        );
     }
     assert!(
         answered >= MIN_BPF_ANSWERS,
         "only {answered} eBPF builds answered"
+    );
+    let mut rejected = 0;
+    for (name, source) in BPF_REJECTS {
+        let path = dir.join(name);
+        std::fs::write(&path, source)
+            .unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+        if check_bpf_source(
+            cli,
+            exe,
+            repo,
+            dir,
+            &path.to_string_lossy(),
+            &mut differences,
+        ) {
+            rejected += 1;
+        }
+    }
+    assert!(
+        rejected >= MIN_BPF_REJECT_ANSWERS,
+        "only {rejected} rejected eBPF sources answered"
+    );
+    let mut accepted = 0;
+    for (name, body) in BPF_ACCEPTED {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("{BPF_PRELUDE}{body}"))
+            .unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+        if check_bpf_source(
+            cli,
+            exe,
+            repo,
+            dir,
+            &path.to_string_lossy(),
+            &mut differences,
+        ) {
+            accepted += 1;
+        }
+    }
+    assert!(
+        accepted >= MIN_BPF_ACCEPTED_ANSWERS,
+        "only {accepted} accepted eBPF sources built"
+    );
+    let mut refused = 0;
+    for (name, body) in BPF_OUT_OF_SUBSET {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("{BPF_PRELUDE}{body}"))
+            .unwrap_or_else(|err| panic!("write {}: {err}", path.display()));
+        if check_bpf_source(
+            cli,
+            exe,
+            repo,
+            dir,
+            &path.to_string_lossy(),
+            &mut differences,
+        ) {
+            refused += 1;
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{} eBPF answers differ from the shipped compiler:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+    assert!(
+        refused >= MIN_BPF_SUBSET_ANSWERS,
+        "only {refused} out-of-subset eBPF sources answered"
     );
 }
 
@@ -649,6 +934,77 @@ fn is_decline(answer: &Answer, args: &[String]) -> bool {
         })
 }
 
+/// `build --codegen verified` of each verified-codegen fixture, and of the
+/// refused flag combinations, answers as the shipped compiler does with the
+/// same executable bytes, or declines.
+fn check_verified_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let mut answered = 0;
+    let target = dir.join("verified.out");
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for entry in fixture_entries(&repo.join(VERIFIED_FIXTURES)) {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "ves") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(repo)
+            .unwrap_or_else(|err| {
+                panic!("fixture {} outside the repository: {err}", path.display())
+            })
+            .to_string_lossy()
+            .replace('\\', "/");
+        cases.push(vec![
+            String::from("build"),
+            rel,
+            String::from("--codegen"),
+            String::from("verified"),
+            String::from("--target"),
+            String::from(LIB_TARGET),
+            String::from("-o"),
+            target.to_string_lossy().into_owned(),
+        ]);
+    }
+    let first = cases[0][1].clone();
+    for flags in VERIFIED_FLAG_CASES {
+        let mut args = vec![String::from("build"), first.clone()];
+        args.extend(flags.iter().map(|flag| flag.to_string()));
+        cases.push(args);
+    }
+    for args in cases {
+        let argv: Vec<_> = std::iter::once(String::from("vesper"))
+            .chain(args.iter().cloned())
+            .collect();
+        let _ = std::fs::remove_file(&target);
+        let ours = cli
+            .prepared
+            .answer(&argv, repo)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        if is_decline(&ours, &args) {
+            continue;
+        }
+        let our_binary = std::fs::read(&target).ok();
+        let _ = std::fs::remove_file(&target);
+        answered += 1;
+        let theirs = reference(exe, &args, repo);
+        let their_binary = std::fs::read(&target).ok();
+        assert!(
+            ours == theirs,
+            "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+            show(&ours),
+            show(&theirs)
+        );
+        assert!(
+            our_binary == their_binary,
+            "vesper {args:?} wrote another executable than the shipped compiler"
+        );
+    }
+    eprintln!("verified builds answered: {answered}");
+    assert!(
+        answered >= MIN_VERIFIED_ANSWERS + VERIFIED_FLAG_CASES.len(),
+        "only {answered} verified builds answered"
+    );
+}
+
 #[test]
 fn distinguishes_refusals_from_source_diagnostics() {
     let answer = |stderr: &str| Answer {
@@ -688,6 +1044,273 @@ fn distinguishes_refusals_from_source_diagnostics() {
     ));
 }
 
+/// The `vesper tool-facts` cases that need no corpus source: each is the
+/// arguments after `tool-facts`, with `{out}` the facts file's path and
+/// `{dir}` the directory of the fixtures written by [`tool_facts_fixtures`].
+const TOOL_FACTS_CASES: &[&[&str]] = &[
+    &[],
+    &["publish"],
+    &["publish", "--out", "{out}"],
+    &["publish", "--out", "{out}", "--source", "{dir}/ok.ves"],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/missing.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/ok.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/ok.ves",
+        "--package",
+        "notapackage",
+    ],
+    &[
+        "publish",
+        "--source",
+        "{dir}/ok.ves",
+        "--package",
+        "@demo/x",
+        "--out",
+        "{out}",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/broken.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/unchecked.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{dir}/no-such-dir/facts.json",
+        "--source",
+        "{dir}/ok.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &[
+        "publish",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/not-utf8.ves",
+        "--package",
+        "@demo/x",
+    ],
+    &["bogus", "--out", "{out}", "--source", "{dir}/ok.ves"],
+    &["bogus", "--out", "{out}", "--source", "{dir}/missing.ves"],
+    &["publish", "--bogus"],
+    &["publish", "--out"],
+    &["publish", "--source"],
+    &["publish", "--package"],
+    &["publish", "--fuel", "abc"],
+    &["publish", "--fuel", ""],
+    &["publish", "--fuel", "+"],
+    &["publish", "--fuel", "-1"],
+    &["publish", "--fuel", "18446744073709551616"],
+    &["publish", "--steps", "18446744073709551615"],
+    &["publish", "--steps", "+7"],
+    &["publish", "--span", "5"],
+    &["publish", "--span", "a..b"],
+    &["publish", "--span", "1..2..3"],
+    &["publish", "--span", "..2"],
+    &["publish", "--span", "+1..+2"],
+    &["publish", "--asm", "--out"],
+    &["publish", "--out", "{out}", "extra"],
+    &["--out", "{out}"],
+];
+/// (Reading a directory as the source is left out: WASI reports `EBADF` where
+/// a native process reports `EISDIR`, so only a native run can compare it.)
+/// The packages `publish` names its interface under.
+const TOOL_FACTS_PACKAGES: &[&str] = &["@demo/corpus", "std/demo"];
+/// At least this many `tool-facts` cases must answer (not decline).
+const MIN_TOOL_FACTS_ANSWERS: usize = 1000;
+
+/// The fixtures [`TOOL_FACTS_CASES`] name, in `dir`.
+fn tool_facts_fixtures(dir: &Path) {
+    std::fs::write(
+        dir.join("ok.ves"),
+        "effect Tick { fn tick() -> u64; }\npub fn run() -> u64 eff [Tick] { Tick::tick() }\npub fn id(x: u64) -> u64 { x }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("broken.ves"), SYNTAX_ERROR).unwrap();
+    std::fs::write(dir.join("unchecked.ves"), "fn f() -> u64 { x }\n").unwrap();
+    std::fs::write(dir.join("not-utf8.ves"), [0xff, 0xfe, b'\n']).unwrap();
+}
+
+/// `vesper tool-facts` answers as the shipped compiler: the exit status,
+/// both streams and the facts file, over the argument cases and `publish`
+/// of every corpus source (and its syntax-error twin).
+fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let fixtures = dir.join("tool-facts");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    tool_facts_fixtures(&fixtures);
+    let fixtures_text = fixtures.to_string_lossy().into_owned();
+    let ours_out = dir.join("ours.json");
+    let theirs_out = dir.join("theirs.json");
+    let mut cases: Vec<(&Path, Vec<String>)> = TOOL_FACTS_CASES
+        .iter()
+        .map(|case| {
+            (
+                dir,
+                std::iter::once("tool-facts")
+                    .chain(case.iter().copied())
+                    .map(String::from)
+                    .collect(),
+            )
+        })
+        .collect();
+    let sources = corpus(repo);
+    let broken = dir.join("tool-facts-broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    let mut inputs: Vec<(String, PathBuf)> = Vec::new();
+    for (i, rel) in sources.iter().enumerate() {
+        inputs.push((rel.clone(), repo.join(rel)));
+        let mut text = std::fs::read(repo.join(rel)).unwrap();
+        text.extend_from_slice(SYNTAX_ERROR.as_bytes());
+        let twin = broken.join(format!("{i}.ves"));
+        std::fs::write(&twin, text).unwrap();
+        inputs.push((format!("broken/{i}.ves"), twin));
+    }
+    for (n, (_, path)) in inputs.iter().enumerate() {
+        let package = TOOL_FACTS_PACKAGES[n % TOOL_FACTS_PACKAGES.len()];
+        cases.push((
+            dir,
+            [
+                "tool-facts",
+                "publish",
+                "--source",
+                &path.to_string_lossy(),
+                "--package",
+                package,
+                "--out",
+                "{out}",
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+        ));
+    }
+    let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
+    let mut shown = Vec::new();
+    for (cwd, template) in cases {
+        let fill = |out: &Path| -> Vec<String> {
+            template
+                .iter()
+                .map(|a| {
+                    a.replace("{out}", &out.to_string_lossy())
+                        .replace("{dir}", &fixtures_text)
+                })
+                .collect()
+        };
+        let _ = std::fs::remove_file(&ours_out);
+        let _ = std::fs::remove_file(&theirs_out);
+        let args = fill(&ours_out);
+        let mut argv = vec!["vesper".to_string()];
+        argv.extend(args.iter().cloned());
+        let ours = cli
+            .prepared
+            .answer(&argv, cwd)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        if is_decline(&ours, &args) {
+            declined += 1;
+            continue;
+        }
+        answered += 1;
+        let theirs = reference(exe, &fill(&theirs_out), cwd);
+        // The facts file's path is in the arguments of both sides only.
+        let facts = |path: &Path| std::fs::read(path).ok();
+        let ours_stderr =
+            String::from_utf8_lossy(&ours.stderr).replace(&*ours_out.to_string_lossy(), "{out}");
+        let theirs_stderr = String::from_utf8_lossy(&theirs.stderr)
+            .replace(&*theirs_out.to_string_lossy(), "{out}");
+        if ours.code != theirs.code
+            || ours.stdout != theirs.stdout
+            || ours_stderr != theirs_stderr
+            || facts(&ours_out) != facts(&theirs_out)
+        {
+            mismatches += 1;
+            if shown.len() < MAX_SHOWN {
+                shown.push(format!(
+                    "vesper {}\n=== ours\n{}facts: {:?}\n=== shipped\n{}facts: {:?}",
+                    args.join(" "),
+                    show(&ours),
+                    facts(&ours_out).map(|b| String::from_utf8_lossy(&b).into_owned()),
+                    show(&theirs),
+                    facts(&theirs_out).map(|b| String::from_utf8_lossy(&b).into_owned()),
+                ));
+            }
+        }
+    }
+    eprintln!("tool-facts: {answered} answered ({mismatches} differ), {declined} declined");
+    assert!(
+        mismatches == 0,
+        "{mismatches} tool-facts answers differ from the shipped compiler:\n{}",
+        shown.join("\n")
+    );
+    assert!(
+        answered >= MIN_TOOL_FACTS_ANSWERS,
+        "{answered} tool-facts cases answered, fewer than {MIN_TOOL_FACTS_ANSWERS}"
+    );
+}
+
+#[test]
+fn tool_facts_answers_as_the_shipped_compiler() {
+    with_large_stack(|| {
+        let Some(exe) = std::env::var_os(REFERENCE_ENV)
+            .or_else(|| std::env::var_os(DEFAULT_COMPILER_ENV))
+            .map(PathBuf::from)
+        else {
+            assert!(
+                !bazel(),
+                "set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} under Bazel"
+            );
+            eprintln!(
+                "skipped: set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} to the shipped vesper"
+            );
+            return;
+        };
+        let exe = std::path::absolute(&exe).unwrap();
+        let repo = repo();
+        let dir = fresh("tool-facts");
+        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        check_tool_facts(&cli, &exe, &repo, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 #[test]
 fn cli_front_answers_as_the_shipped_compiler() {
     with_large_stack(|| {
@@ -717,6 +1340,8 @@ fn cli_front_answers_as_the_shipped_compiler() {
         check_tensor_programs(&cli, &exe, &repo, &dir);
         check_bpf_programs(&cli, &exe, &repo, &dir);
         check_export_refusals(&cli, &exe, &dir);
+        check_tee_refusals(&cli, &exe, &repo, &dir);
+        check_verified_programs(&cli, &exe, &repo, &dir);
 
         let sources: Vec<String> = corpus(&repo);
         let broken = dir.join("broken");
