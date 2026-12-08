@@ -86,6 +86,34 @@ const OPTION_CASES: &[&[&str]] = &[
     &["test", "x.ves", "--engines", "all", "--mutate"],
     &["test", "--fuel"],
     &["test", "--fuel", "abc"],
+    &["proof-audit", "--help"],
+    &["proof-audit", "-h"],
+    &["proof-audit"],
+    &["proof-audit", "--bogus"],
+    &["proof-audit", "--root"],
+    &["proof-audit", "--root", "a", "--root", "b"],
+    &["proof-audit", "--theorem"],
+    &["proof-audit", "--theorem", "not a name"],
+    &["proof-audit", "--allow-axiom"],
+    &["proof-audit", "--allow-axiom", "not a name"],
+    &["proof-audit", "--allow-axiom", "sorryAx"],
+    &["proof-audit", "--lean"],
+    &["proof-audit", "--lean", "a", "--lean", "b"],
+    &["proof-audit", "--timeout"],
+    &["proof-audit", "--timeout", "0"],
+    &["proof-audit", "--timeout", "abc"],
+    &["proof-audit", "--timeout", "301"],
+    &[
+        "proof-audit",
+        "--theorem",
+        "Vesper.Demo.ok",
+        "--root",
+        "no-such-dir",
+    ],
+    &["verify", "--refute"],
+    &["verify", "--refute", "x.ves"],
+    &["verify", "--refute", "--help"],
+    &["verify", "x.ves", "--refute", "--fuel", "10"],
 ];
 /// The directories whose single-file sources are cases.
 const CORPUS_ROOTS: &[&str] = &["examples", "tests/fixtures"];
@@ -123,12 +151,14 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// (#6519), and 11537 since `emit --emit lean` answers (#6558: 997 of the
 /// 1,074 sources, with and without `--no-ast-opt`), and 11563 since the
 /// extractor's 13 remaining sources answer as Rust does (#6583: or-patterns,
-/// slice intervals, and Rust's own refusals as the command's error). The AST
+/// slice intervals, and Rust's own refusals as the command's error), and
+/// 11586 since `proof-audit` and `verify --refute` route (#6603: 23 option
+/// cases). The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 11563;
+const MIN_ANSWERED: usize = 11586;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -196,6 +226,22 @@ const MIN_BPF_ANSWERS: usize = 3;
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
+/// The programs `build --codegen verified` compiles (#6558, slice D): the
+/// fixtures of tests/self_host_verified_codegen.rs.
+const VERIFIED_FIXTURES: &str = "tests/fixtures/verified_codegen";
+/// The programs of those fixtures the Rust-free `vesper` must build.
+const MIN_VERIFIED_ANSWERS: usize = 18;
+/// The `--codegen` flags that name no generator, or a refused combination.
+const VERIFIED_FLAG_CASES: &[&[&str]] = &[
+    &["--codegen", "bogus"],
+    &["--codegen", "verified", "--tee"],
+    &[
+        "--codegen",
+        "verified",
+        "--target",
+        "mips-unknown-linux-gnu",
+    ],
+];
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The reference compiler already built by the scheduled bootstrap job.
@@ -836,6 +882,77 @@ fn is_decline(answer: &Answer, args: &[String]) -> bool {
         })
 }
 
+/// `build --codegen verified` of each verified-codegen fixture, and of the
+/// refused flag combinations, answers as the shipped compiler does with the
+/// same executable bytes, or declines.
+fn check_verified_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let mut answered = 0;
+    let target = dir.join("verified.out");
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for entry in fixture_entries(&repo.join(VERIFIED_FIXTURES)) {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "ves") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(repo)
+            .unwrap_or_else(|err| {
+                panic!("fixture {} outside the repository: {err}", path.display())
+            })
+            .to_string_lossy()
+            .replace('\\', "/");
+        cases.push(vec![
+            String::from("build"),
+            rel,
+            String::from("--codegen"),
+            String::from("verified"),
+            String::from("--target"),
+            String::from(LIB_TARGET),
+            String::from("-o"),
+            target.to_string_lossy().into_owned(),
+        ]);
+    }
+    let first = cases[0][1].clone();
+    for flags in VERIFIED_FLAG_CASES {
+        let mut args = vec![String::from("build"), first.clone()];
+        args.extend(flags.iter().map(|flag| flag.to_string()));
+        cases.push(args);
+    }
+    for args in cases {
+        let argv: Vec<_> = std::iter::once(String::from("vesper"))
+            .chain(args.iter().cloned())
+            .collect();
+        let _ = std::fs::remove_file(&target);
+        let ours = cli
+            .prepared
+            .answer(&argv, repo)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        if is_decline(&ours, &args) {
+            continue;
+        }
+        let our_binary = std::fs::read(&target).ok();
+        let _ = std::fs::remove_file(&target);
+        answered += 1;
+        let theirs = reference(exe, &args, repo);
+        let their_binary = std::fs::read(&target).ok();
+        assert!(
+            ours == theirs,
+            "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+            show(&ours),
+            show(&theirs)
+        );
+        assert!(
+            our_binary == their_binary,
+            "vesper {args:?} wrote another executable than the shipped compiler"
+        );
+    }
+    eprintln!("verified builds answered: {answered}");
+    assert!(
+        answered >= MIN_VERIFIED_ANSWERS + VERIFIED_FLAG_CASES.len(),
+        "only {answered} verified builds answered"
+    );
+}
+
 #[test]
 fn distinguishes_refusals_from_source_diagnostics() {
     let answer = |stderr: &str| Answer {
@@ -904,6 +1021,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
         check_tensor_programs(&cli, &exe, &repo, &dir);
         check_bpf_programs(&cli, &exe, &repo, &dir);
         check_export_refusals(&cli, &exe, &dir);
+        check_verified_programs(&cli, &exe, &repo, &dir);
 
         let sources: Vec<String> = corpus(&repo);
         let broken = dir.join("broken");

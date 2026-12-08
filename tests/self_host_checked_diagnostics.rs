@@ -706,6 +706,61 @@ fn array_and_view_for_loops_match_rust_or_decline() {
     );
 }
 
+/// `for` over an integer place is Rust's E0213; the body is still checked.
+const NOT_ITERABLE_SOURCES: &[&str] = &[
+    "fn total(n: u64) -> u64 { let mut t: u64 = 0; for x in n { t = wrapping_add(t, 1); } t }",
+    "fn total(n: u64) -> u64 { let mut t: u64 = 0; for x in n { t = wrapping_add(t, x); } t }",
+    "fn total() -> u64 { let n: u32 = 4; let mut t: u64 = 0; for _ in n { t = wrapping_add(t, 1); } t }",
+    "fn total(n: u64) -> u64 { let mut t: u64 = 0; for x in n { let y: bool = x; } t }",
+];
+
+/// How many of `NOT_ITERABLE_SOURCES` answer with Rust's exact rows.
+const NOT_ITERABLE_MIN_MATCHED: usize = 4;
+
+#[test]
+fn integer_for_iterables_answer_e0213() {
+    let mut tally = Tally::default();
+    for (i, source) in NOT_ITERABLE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("not iterable {i}"), source);
+    }
+    tally.report("integer for iterables");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= NOT_ITERABLE_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// An owned linear stream iterated by value needs an exhaustion witness
+/// (Rust's E0302); a stream type that lacks one must never certify.
+const WITNESS_PRELUDE: &str = "linear struct Src { n: u64 }
+impl Src { fn next(inout self) -> Option[u64] { Option::None } }
+";
+
+#[test]
+fn linear_stream_without_witness_never_certifies() {
+    let _quiet = quiet_panics();
+    let source = format!(
+        "{WITNESS_PRELUDE}fn run(sink s: Src) -> u64 {{ let mut t: u64 = 0; for x in s {{ t = wrapping_add(t, x); }} t }}"
+    );
+    let rows = rust(&source).expect(&source);
+    assert!(rows.iter().any(|d| d.code == "E0302"), "{rows:?}");
+    let answer = vesper(&source);
+    assert!(
+        matches!(answer, Answer::Declined(ref why) if why.as_str() != CERTIFIED)
+            || answer == Answer::Rows(rows_of(&rows)),
+        "{answer:?}"
+    );
+    // Iterated with `inout`, the stream is consumed by the destructure.
+    let inout = format!(
+        "{WITNESS_PRELUDE}fn run(sink s: Src) -> u64 {{ let mut t: u64 = 0; for x in inout s {{ t = wrapping_add(t, x); }} let Src {{ n }} = s; t }}"
+    );
+    assert!(rust(&inout).expect(&inout).is_empty());
+    assert_eq!(vesper(&inout), Answer::Declined(CERTIFIED.into()));
+}
+
 #[test]
 fn sequence_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();
@@ -5673,10 +5728,15 @@ const KEPT_BODIES: &[&str] = &[
     "let x = L {}; handle Fail[u64] in { eat(sink x); g() } KEPT",
     "let x = L {}; handle Fail[u64] in { handle Fail[u64] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
     "let x = L {}; handle Fail[ArithOverflow] in { let m = 18446744073709551615; let w = m + 1; eat(sink x); w } with { return v => v, raise(e, _) => 0, }",
+    "let x = L {}; let r = handle Fail[u64] in { handle Fail[u64] in { g() } KEPT } with { return v => v, raise(e, k) => 1, }; eat(sink x); r",
+    "let x = L {}; handle Fail[u64] in { let y = L {}; let r = handle Fail[u64] in { let n = g(); eat(sink y); n } KEPT; eat(sink x); r } with { return v => v, raise(e, k) => 1, }",
+    "let x = L {}; handle Fail[u64] in { handle Fail[bool] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
+    "let x = L {}; handle c: Fail[u64] in { let n = g(); eat(sink x); n } KEPT",
+    "let x = L {}; handle Fail[u64] in { handle b: Fail[u64] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
 ];
 
 /// The least of [`KEPT_BODIES`] the chain answers with Rust's rows or as clean.
-const MIN_KEPT_ANSWERED: usize = 6;
+const MIN_KEPT_ANSWERED: usize = 12;
 
 #[test]
 fn bindings_kept_by_a_catching_handler_match_rust_or_decline() {
