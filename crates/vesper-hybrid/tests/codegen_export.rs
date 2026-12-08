@@ -14,10 +14,13 @@
 #[path = "../../../tests/self_host_codegen_export/ports.rs"]
 mod ports;
 
+use handlers::names_handler;
 use ports::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/handlers.rs"]
+mod handlers;
 #[path = "support/reference_encoders.rs"]
 mod reference_encoders;
 
@@ -182,7 +185,10 @@ fn compare(port: &Port, repo: &Path, scratch: &Path, default: &Path, hybrid: &Pa
         );
         out.planned += stat(&stderr, "vesper-hybrid: codegen planned ");
         out.written += stat(&stderr, "vesper-hybrid: codegen wrote ");
-        if rust != vesper {
+        // An unoptimized handler is lowered flat in Vesper (#6391): the
+        // object is not Rust's, so only its interface is compared.
+        let flat = !optimize && names_handler(&input.join("src"));
+        if rust != vesper && !flat {
             out.differ.push(format!("{library} (optimize {optimize})"));
         }
         if rust_json != vesper_json {

@@ -27,10 +27,13 @@
 #[path = "../../../tests/self_host_codegen_export/ports.rs"]
 mod ports;
 
+use handlers::{names_handler, opens_handler};
 use ports::{PORTS, Port, Source, port_input};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/handlers.rs"]
+mod handlers;
 #[path = "support/reference_encoders.rs"]
 mod reference_encoders;
 
@@ -318,31 +321,6 @@ const PROBES: &[Probe] = &[
 
 /// The flag that builds unoptimized.
 const NO_OPT_FLAG: &str = "--no-opt";
-
-/// Whether a source line opens a `handle` expression.
-fn opens_handler(line: &str) -> bool {
-    let line = line.trim_start();
-    line.starts_with("handle ") || line.contains("= handle ") || line.contains("=> handle ")
-}
-
-/// Whether any `.ves` file under `dir` opens a handler. An unoptimized
-/// handler is lowered flat in Vesper and the object is not Rust's (#6391),
-/// so only the interface, status and output of such a build are compared.
-fn names_handler(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        let path = e.path();
-        if path.is_dir() {
-            names_handler(&path)
-        } else if path.extension().is_some_and(|x| x == "ves") {
-            std::fs::read_to_string(&path).is_ok_and(|t| t.lines().any(opens_handler))
-        } else {
-            false
-        }
-    })
-}
 
 /// A set of `build --lib` options: the target (none is the host's), the
 /// flags, and the probes it applies to (all when empty).
