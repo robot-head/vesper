@@ -1128,8 +1128,6 @@ fn cli_front_answers_as_the_shipped_compiler() {
 /// fails both when a source joins it and when one leaves it without being
 /// removed.
 const CHECK_VALID_DECLINES: &[&str] = &[
-    // `yield from` lowering reads as a moved place: E0410 where Rust is clean (declined until fixed)
-    "tests/fixtures/lean_extract/failing_generator.ves",
     // by-value `for` over a linear generator (#6554)
     "tests/fixtures/lean_extract/linear_generator.ves",
     // element view (code 11)

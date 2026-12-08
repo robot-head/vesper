@@ -403,6 +403,44 @@ fn small_sources_match_rust() {
     }
 }
 
+/// `yield from` generators: the lowered `next` polls its delegate through a
+/// receiver written with a pass (`(inout $delegate).next()`). The lowering reads
+/// the call as `$delegate.next()` (`check_core` strips the marker), so the
+/// delegate is borrowed, not moved, and the IR check is clean as Rust's is.
+const YIELD_FROM_SOURCES: [&str; 3] = [
+    "gen fn values() -> u64 { yield 20; yield 21; }
+gen fn delegated() -> u64 { yield from values(); yield 100; }
+fn main() -> u64 {
+    let mut source = delegated();
+    match (inout source).next() { Option::Some(v) => v, Option::None => 0 }
+}",
+    "gen fn values() -> u64 { yield 1; }
+gen fn twice() -> u64 { yield from values(); yield from values(); }
+fn main() -> u64 {
+    let mut source = twice();
+    let first = (inout source).next();
+    let second = (inout source).next();
+    match second { Option::Some(v) => v, Option::None => 0 }
+}",
+    "gen fn values() -> u64 { yield 7; }
+gen fn nested() -> u64 { yield from values(); yield 8; }
+gen fn outer() -> u64 { yield from nested(); yield 9; }
+fn main() -> u64 {
+    let mut source = outer();
+    match (inout source).next() { Option::Some(v) => v, Option::None => 0 }
+}",
+];
+
+#[test]
+fn yield_from_generators_answer_rust_rows() {
+    let _quiet = quiet_panics();
+    for source in YIELD_FROM_SOURCES {
+        let r = rust(source).expect("parses");
+        assert!(r.is_empty(), "{source}");
+        assert_eq!(all(source), Ok(hybrid_fields(&r)), "{source}");
+    }
+}
+
 /// `use` imports outside a package: `check::check` reports each as E0110
 /// after the post-checks' own rows, so the chain answers them once the front
 /// end is clean.
@@ -726,8 +764,6 @@ fn error_world_sources_match_rust_or_decline() {
 /// cause and the lane that owns it. The test fails when a file leaves the list
 /// (delete its line) or joins it, so the list only shrinks.
 const VALID_DECLINES: &[&str] = &[
-    // `yield from` lowering reads as a moved place: E0410 where Rust is clean (declined until fixed)
-    "tests/fixtures/lean_extract/failing_generator.ves",
     // by-value `for` over a linear generator (#6554)
     "tests/fixtures/lean_extract/linear_generator.ves",
     // element view (code 11)
