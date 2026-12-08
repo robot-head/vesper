@@ -341,19 +341,27 @@ fn str_result_sources_match_rust() {
     assert_eq!(tally.matched, STR_RESULT_SOURCES.len());
 }
 
-/// `regions::check_world`'s rewind rule (E0796) is not ported: a world
-/// with the built-in `Region` effect that names `rewind` is declined rather
-/// than reported clean.
+/// The sources that exercise `regions::check_world`'s rewind rule (E0796):
+/// a use of a box after a rewind, and the valid programs that rewind.
+const REWIND_FIXTURES: [&str; 3] = [
+    "tests/fixtures/regions/reject_use_after_rewind.ves",
+    "tests/fixtures/regions/accounting.ves",
+    "tests/fixtures/regions/fault_stale.ves",
+];
+
 #[test]
-fn region_rewinds_decline() {
+fn region_rewinds_match_rust() {
     let _quiet = quiet_panics();
-    let source =
-        std::fs::read_to_string(repo().join("tests/fixtures/regions/reject_use_after_rewind.ves"))
-            .unwrap();
+    let mut tally = Tally::default();
+    for path in REWIND_FIXTURES {
+        let source = std::fs::read_to_string(repo().join(path)).unwrap();
+        tally.compare(path, &source);
+    }
+    tally.report("rewind fixtures");
+    assert_eq!(tally.matched, REWIND_FIXTURES.len(), "{:?}", tally.differ);
+    let source = std::fs::read_to_string(repo().join(REWIND_FIXTURES[0])).unwrap();
     let diagnostics = rust(&source).unwrap();
     assert!(diagnostics.iter().any(|d| d.code == "E0796"));
-    assert_eq!(front(&source), Err(REASON_CLEAN.into()));
-    assert_eq!(post(&source), Err("post-checks region rewind".into()));
 }
 
 #[test]
@@ -688,4 +696,115 @@ fn error_world_sources_match_rust_or_decline() {
     tally.report("error world sources");
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(tally.matched >= 3, "{} match", tally.matched);
+}
+
+/// The shapes Rust's check rejected in the `@vesper/cli` and
+/// `@vesper/port-builder` sources (#6695): an argument of the wrong width, a
+/// handler arm whose literal block defaulted to another width, a string view
+/// used as a receiver (E1531), and a method on a generic call's result
+/// (E0202, then E0206 for calling `_`).
+const CLI_SOURCE_ERRORS: &[(&str, &str)] = &[
+    (
+        "u32 argument for a u64 parameter",
+        "fn append_decimal(inout r#out: ChunkSeq[u8], n: u64) {}
+fn pid() -> u32 { 1 }
+fn path() -> ChunkSeq[u8] {
+    let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    append_decimal(inout p, pid());
+    p
+}",
+    ),
+    (
+        "handler arm of another width than the block",
+        "fn code() -> u32 { 1 }
+fn word() -> u64 { 2 }
+fn run() -> i64 {
+    let failed = handle Fail[ArithOverflow] in {
+        0
+    } with {
+        return v => v,
+        raise(e, _) => if code() == 1 { 0 } else { word() },
+    };
+    failed
+}",
+    ),
+    (
+        "string view as a receiver",
+        "fn dir(o: Option[String]) -> ChunkSeq[u8] {
+    let mut d: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match o {
+        Option::Some(v) => d.extend(in v.as_str().as_bytes()),
+        Option::None => d.extend(in \"x\".as_bytes()),
+    }
+    d
+}",
+    ),
+    (
+        "method on a generic call's result",
+        "fn write_path(in path: Slice[u8], in data: Slice[u8]) {}
+fn run(instances: Slice[u8]) {
+    write_path(in instances, in ChunkSeq::new[u8]().as_slice());
+}",
+    ),
+    (
+        "sequence methods on call results",
+        "fn takeb(in b: Slice[u8]) -> u64 { b.len() }
+fn mk() -> ChunkSeq[u8] { ChunkSeq::new[u8]() }
+fn f() -> u64 { takeb(in mk().as_slice()) }
+fn g() -> u64 { mk().len() }
+fn h() -> u64 { let n = ChunkSeq::new[u8]().len(); n }",
+    ),
+];
+
+#[test]
+fn cli_source_errors_match_rust() {
+    for (name, source) in CLI_SOURCE_ERRORS {
+        let rows = rust(source).expect("parses");
+        assert!(!rows.is_empty(), "{name}: Rust accepts it");
+        assert_eq!(complete(source), Ok(hybrid_fields(&rows)), "{name}");
+    }
+}
+
+/// A file with integer literals past `u64::MAX` and a core error: the world
+/// checks after the error never read a literal's value, so the answer is
+/// Rust's rows, not a decline.
+#[test]
+fn wide_literals_with_a_core_error_match_rust() {
+    let source = format!(
+        "{}\n{}\n",
+        include_str!("fixtures/wide_literals.ves"),
+        "fn mutant_arity(x: u64) -> u64 { mutant_arity(x, x) }"
+    );
+    let rows = rust(&source).expect("parses");
+    assert!(rows.iter().any(|d| d.code == "E0207"));
+    assert_eq!(complete(&source), Ok(hybrid_fields(&rows)));
+}
+
+/// A string view used as a receiver of a by-value `String` parameter: the
+/// parameter is read, not written, so Rust's E1531 rows are answered rather
+/// than declined as `ownership-shared`.
+const STRING_RECEIVER_SOURCES: &[(&str, &str)] = &[
+    ("view length", "fn f(v: String) -> u64 { v.as_str().len() }"),
+    (
+        "view bytes as an in argument",
+        "fn takeb(in b: Slice[u8]) -> u64 { b.len() }
+fn f(v: String) -> u64 { takeb(in v.as_str().as_bytes()) }",
+    ),
+    (
+        "view of an in parameter",
+        "fn f(in v: String) -> u64 { v.as_str().len() }",
+    ),
+    (
+        "view beside another read",
+        "fn f(v: String) -> u64 { let n = v.as_str().len(); n + v.len() }",
+    ),
+];
+
+#[test]
+fn string_receiver_views_match_rust() {
+    for (name, source) in STRING_RECEIVER_SOURCES {
+        let rows = rust(source).expect("parses");
+        assert!(!rows.is_empty(), "{name}: Rust accepts it");
+        assert_eq!(complete(source), Ok(hybrid_fields(&rows)), "{name}");
+    }
 }

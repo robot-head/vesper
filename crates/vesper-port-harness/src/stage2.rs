@@ -327,6 +327,26 @@ pub fn trap_message(scratch: &Path, library: &str) -> Option<String> {
 }
 
 mod cache;
+/// What `vesper-link-record` (src/bin/vesper-link-record.rs) writes, and
+/// where, for tests that read it back.
+pub mod link_record {
+    /// The environment variable that names the directory it records under.
+    pub const RECORD_DIR_ENV: &str = "VESPER_LINK_RECORD";
+    /// One line per compile, its arguments joined by [`ARGUMENT_SEPARATOR`].
+    pub const COMPILES_FILE: &str = "compiles.txt";
+    /// The link's first argument (the compiler's object), copied.
+    pub const LINK_OBJECT_FILE: &str = "link.o";
+    /// The link's arguments, one per line.
+    pub const LINK_ARGS_FILE: &str = "link.args";
+    pub const ARGUMENT_SEPARATOR: &str = "\t";
+    /// The C driver's flags the recorder tells a compile from a link by, and
+    /// finds its output by.
+    pub const COMPILE_FLAG: &str = "-c";
+    pub const OUTPUT_FLAG: &str = "-o";
+}
+/// Object comparison across `.text` sectionings (an executable's per-function
+/// sections against one `.text`).
+pub mod elf_compare;
 pub(crate) use cache::build_cached;
 
 /// The status file's two reasons.
@@ -629,6 +649,28 @@ const LINK_DYNAMIC: &str = "d";
 /// The link plan of the exe builder, with the object paths it names under
 /// [`GUEST_ROOT`] mapped back to `base`.
 fn parse_link_plan(text: &str, base: &Path) -> Result<Vec<ExeLinkInput>, String> {
+    parse_link_plan_with(text, |path| {
+        let guest = Path::new(path)
+            .strip_prefix(GUEST_ROOT)
+            .map_err(|_| format!("link plan object {path} is not under {GUEST_ROOT}"))?;
+        Ok(base.join(guest))
+    })
+}
+
+/// A link plan `vesper-port-build --stage2-object` wrote: its object paths
+/// are relative to the workspace the package came from, found under
+/// `workspace` here.
+pub fn parse_workspace_link_plan(
+    text: &str,
+    workspace: &Path,
+) -> Result<Vec<ExeLinkInput>, String> {
+    parse_link_plan_with(text, |path| Ok(workspace.join(path)))
+}
+
+fn parse_link_plan_with(
+    text: &str,
+    object_path: impl Fn(&str) -> Result<PathBuf, String>,
+) -> Result<Vec<ExeLinkInput>, String> {
     let mut plan = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(LINK_LIBRARY) {
@@ -645,10 +687,7 @@ fn parse_link_plan(text: &str, base: &Path) -> Result<Vec<ExeLinkInput>, String>
                 statically,
             });
         } else if let Some(path) = line.strip_prefix(LINK_OBJECT) {
-            let guest = Path::new(path)
-                .strip_prefix(GUEST_ROOT)
-                .map_err(|_| format!("link plan object {path} is not under {GUEST_ROOT}"))?;
-            plan.push(ExeLinkInput::Object(base.join(guest)));
+            plan.push(ExeLinkInput::Object(object_path(path)?));
         } else {
             return Err(format!("malformed link plan line {line:?}"));
         }
@@ -989,8 +1028,16 @@ pub fn link_executable(
     linked(command.arg("-lm"))
 }
 
+/// The `-L` directories and library arguments `vesper build` gives a native
+/// linker for `plan` (before the closing `-lm`); `macos` says the host's
+/// linker links a static library as `-l<name>`.
 #[cfg(any(not(windows), test))]
-fn unix_libraries(command: &mut Command, plan: &[ExeLinkInput], search: &[PathBuf], macos: bool) {
+pub fn unix_libraries(
+    command: &mut Command,
+    plan: &[ExeLinkInput],
+    search: &[PathBuf],
+    macos: bool,
+) {
     for dir in search {
         command.arg("-L").arg(dir);
     }
@@ -1167,6 +1214,33 @@ mod link_tests {
         assert_eq!(
             parse_link_plan("lib alpha x\n", base).unwrap_err(),
             "malformed link plan line \"lib alpha x\""
+        );
+    }
+
+    #[test]
+    fn workspace_link_plans_name_objects_under_the_workspace() {
+        let workspace = Path::new("/work/vesper");
+        assert_eq!(
+            parse_workspace_link_plan(
+                "lib c d\nlib vesper_cranelift_sys s\nobj packages/vesper-std/hash/sys/c/b3-glue.c\n",
+                workspace
+            )
+            .unwrap(),
+            [
+                ExeLinkInput::Library {
+                    name: "c".to_string(),
+                    statically: false,
+                },
+                ExeLinkInput::Library {
+                    name: "vesper_cranelift_sys".to_string(),
+                    statically: true,
+                },
+                ExeLinkInput::Object(workspace.join("packages/vesper-std/hash/sys/c/b3-glue.c")),
+            ]
+        );
+        assert_eq!(
+            parse_workspace_link_plan("path packages/x.c\n", workspace).unwrap_err(),
+            "malformed link plan line \"path packages/x.c\""
         );
     }
 
