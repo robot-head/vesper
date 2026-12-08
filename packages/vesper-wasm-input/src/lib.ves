@@ -31,7 +31,7 @@ use @vesper/place-ir::{
     put_program_section_by_name
 };
 use @vesper/place-ir::{put_types};
-use @vesper/place-ir::codes::{Pat, PoolKind, Tag};
+use @vesper/place-ir::codes::{Op, Pat, PoolKind, Tag};
 use @vesper/place-ir-lower::ast::{Cl, Hd, Pt, X_CLOSURE};
 use @vesper/place-ir-lower::lower::{L, NK_BODY, NK_CLAUSE, NK_CLOSURE, nested_name};
 use @vesper/wasm-backend::ir::{ExprFactKind, TRACE_DECLARED};
@@ -1125,6 +1125,100 @@ pub fn wasm_input(
     le_bytes(in words)
 }
 
+// ------------------------------------------------------------ table initializers
+
+// The callee of a use of a constant aggregate: `$table$` and the constant's
+// name (`TABLE_PREFIX` of src/arrays.rs).
+const TABLE_PREFIX: Str = "$table$";
+
+// Whether program function `fi` is a constant the lowering emitted a body for.
+fn is_constant_function(in l: L, fi: u64) -> bool {
+    let index = l.ast.fn_index(l.program.function(fi).name);
+    index != NO_ROW && l.ast.function(index).constant
+}
+
+// The index of the program's function named `sym`, if it is a constant.
+fn constant_with_name(in l: L, in constants: ChunkSeq[u8], sym: u64) -> u64 {
+    for fi in 0..constants.len() {
+        if u8_at(in constants, fi) != 0 && w(l.program.function(fi).name) == sym {
+            return fi;
+        }
+    }
+    NO_ROW
+}
+
+// What the backend reads for a constant aggregate, as Rust's lowering gives
+// it: a use calls `$table$<name>` (the Rust program has no body for the
+// constant), and the initializer bodies the program refers to are added back
+// (`include_wasm_table_initializers`), so a constant nothing refers to has no
+// function. Here the lowering emitted every constant as a function and calls
+// it by name; the calls are renamed and the unreferenced constants dropped.
+fn table_initializers(inout l: L) {
+    let n = l.program.fn_count();
+    let mut constants = ChunkSeq::new[u8]();
+    let mut any = false;
+    for fi in 0..n {
+        if is_constant_function(in l, fi) {
+            constants.push(1);
+            any = true;
+        } else {
+            constants.push(0);
+        }
+    }
+    if !any {
+        return;
+    }
+    let mut needed = ChunkSeq::new[u8]();
+    for _ in 0..n {
+        needed.push(0);
+    }
+    // The functions to scan, as a work list: every function that is not a
+    // constant, then each constant a scanned function calls.
+    let mut todo = ChunkSeq::new[u64]();
+    for fi in 0..n {
+        if u8_at(in constants, fi) == 0 {
+            todo.push(fi);
+        }
+    }
+    let mut at: u64 = 0;
+    while at < todo.len() {
+        let fi = u64_at(in todo, at);
+        at = inc(at);
+        let f = l.program.function(fi);
+        for bi in 0..f.bc {
+            let bk = l.program.block(add(f.b0, bi));
+            for k in 0..bk.ic {
+                let ii = add(bk.i0, k);
+                let inst = l.program.inst(ii);
+                if inst.op != Op::Call {
+                    continue;
+                }
+                let callee = constant_with_name(in l, in constants, l.program.op(inst.a));
+                if callee == NO_ROW {
+                    continue;
+                }
+                let name = l.program.function(callee).name;
+                let mut table = ChunkSeq::new[u8]();
+                table.extend(in TABLE_PREFIX.as_bytes());
+                table.extend(in l.ctx.names.text[l.ctx.names.start(name)..l.ctx.names.end(name)]);
+                let sym = l.ctx.names.intern(in table.as_slice());
+                let _ = l.program.ops.try_set(inst.a, w(sym));
+                if u8_at(in needed, callee) == 0 {
+                    let _ = needed.try_set(callee, 1);
+                    todo.push(callee);
+                }
+            }
+        }
+    }
+    let mut rows = ChunkSeq::new[FnRow]();
+    for fi in 0..n {
+        if u8_at(in constants, fi) == 0 || u8_at(in needed, fi) != 0 {
+            rows.push(l.program.function(fi));
+        }
+    }
+    l.program.fns = rows;
+}
+
 // The backend's input for the module `a` of `source`, lowered, optimized when
 // the options ask, and written: `WasmInputStatus::Written` with the input in
 // `input`, else the status that says why not (with the lowering's decline in
@@ -1142,6 +1236,7 @@ pub fn wasm_input_source(
         Option::Some(l) => l,
         Option::None => return WasmInputStatus::LoweringDeclined,
     };
+    table_initializers(inout l);
     if o.optimize && optimize_program(inout l) != IrStatus::Ok {
         return WasmInputStatus::OptimizerDeclined;
     }
