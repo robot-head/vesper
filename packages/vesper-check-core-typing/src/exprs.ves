@@ -663,6 +663,9 @@ pub struct Ck {
     fn_markers: ChunkSeq[u64],
     // The start of the iterable of each `for` over an owned stream.
     pub stream_iters: ChunkSeq[u64],
+    // The start of each owned linear stream iterable without an exhaustion
+    // witness (E0302): the loop does not consume it.
+    pub stream_failed: ChunkSeq[u64],
     fn_box_coercions: ChunkSeq[u64],
     // The names closure bodies may capture.
     closure_free: ChunkSeq[u32],
@@ -828,6 +831,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         markers: ChunkSeq::new[u64](),
         fn_markers: ChunkSeq::new[u64](),
         stream_iters: ChunkSeq::new[u64](),
+        stream_failed: ChunkSeq::new[u64](),
         fn_box_coercions: ChunkSeq::new[u64](),
         closure_free: ChunkSeq::new[u32](),
         moves: moves_new(),
@@ -5245,22 +5249,36 @@ fn stream_item(inout ck: Ck, iter: Ex, e: u32) -> u32 {
 
 // A `for` over an owned stream: the loop variable binds each item.
 fn for_stream(inout ck: Ck, ex: Ex, item: u32) -> u32 {
-    ck.stream_iters.push(ck.ex(ex.x).start);
+    let start = ck.ex(ex.x).start;
     let actual = expr(inout ck, ex.x);
     if !ck.skip && mode(inout ck, actual) == TyMode::Copy {
         ck.skip = true;
     }
     // An owned linear stream needs an exhaustion witness (E0302 in Rust's
-    // `for_sequence`); without one the answer is a decline.
+    // `for_sequence`): without one the loop does not consume it and its
+    // body is checked with an open loop variable.
     if !ck.skip && mode(inout ck, actual) == TyMode::Linear {
         let witness = ck.ctx.names.intern(in GENERATOR_EXHAUST_METHOD.as_bytes());
         if inherent_index(inout ck, actual, witness) == NONE32 {
-            ck.skip = true;
+            let iter = ck.ex(ex.x);
+            fail(
+                inout ck,
+                "E0302 an owned linear stream needs an exhaustion witness; iterate it with 'inout'",
+                0,
+                0,
+                0,
+                iter.start,
+                iter.end
+            );
+            ck.stream_failed.push(start);
+            let hole = ck.ctx.types.infer;
+            return for_body(inout ck, ex, hole);
         }
     }
     if ck.skip {
         return ck.ctx.types.infer;
     }
+    ck.stream_iters.push(start);
     for_body(inout ck, ex, item)
 }
 
