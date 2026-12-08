@@ -142,11 +142,10 @@ const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &[
 /// (the AST optimizer annotates a `let` with the lowered `Tensor`, which the
 /// re-check rejects, or the program has no `main`), so the answer is the
 /// optimizer-validation or entry error; `build --lib` answers the same
-/// validation error or the missing `pub fn`. All the valid fixtures answer
-/// but `wire_flags.ves`, whose flag layouts the tensor lowering does not
-/// carry yet (7 of 8, two commands each).
+/// validation error or the missing `pub fn`. Every valid fixture answers (8,
+/// two commands each).
 const TENSOR_FIXTURES: &str = "tests/fixtures/tensor_types";
-const MIN_TENSOR_ANSWERS: usize = 14;
+const MIN_TENSOR_ANSWERS: usize = 16;
 /// Libraries the export planner refuses, which `build --lib` answers before
 /// any object is built (the local harness has no object backend): each is
 /// answered in Rust's words (`ExportError`), one line per refused function in
