@@ -316,6 +316,14 @@ impl Dump {
                         d + 1,
                         &format!("arg pass={} explicit={}", pass(a.pass), b(a.explicit)),
                     );
+                    for (path, mode) in &a.projections {
+                        let fields = path
+                            .iter()
+                            .map(|field| q(field))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        self.line(d + 2, &format!("proj pass={} {fields}", pass(*mode)));
+                    }
                     self.expr(&a.expr, d + 2);
                 }
             }
@@ -1104,8 +1112,22 @@ fn ffi_corpus() -> Vec<Case> {
     out
 }
 
-/// Every `FFI_REWRITE_STEP`-th (default 1) `.ves` file of the repository,
-/// with the Bridge library.
+/// The keywords of a generator declaration, after any `pub` or `linear`.
+const GENERATOR_DECLARATION: &str = " gen fn ";
+
+/// Whether `source` declares a generator. The Rust parser and `@vesper/ast`
+/// lower a generator to different frames: they number the synthetic spans of
+/// the frame's literals differently and type its locals differently, which
+/// `tests/self_host_ast.rs` accepts and reduces away. This dump keeps both,
+/// so the repository corpus leaves those files to that test.
+fn declares_generator(source: &str) -> bool {
+    source
+        .lines()
+        .any(|line| format!(" {}", line.trim_start()).contains(GENERATOR_DECLARATION))
+}
+
+/// Every `FFI_REWRITE_STEP`-th (default 1) `.ves` file of the repository
+/// that declares no generator, with the Bridge library.
 fn repository_corpus() -> Vec<Case> {
     let pool = library_pool();
     let bridge = pool
@@ -1128,6 +1150,9 @@ fn repository_corpus() -> Vec<Case> {
         .step_by(step)
         .filter_map(|f| {
             let source = std::fs::read_to_string(f).ok()?;
+            if declares_generator(&source) {
+                return None;
+            }
             Some(Case {
                 label: f.display().to_string(),
                 source,
@@ -1247,6 +1272,72 @@ fn drops_generated_matches_rust_on_the_ffi_corpus() {
     eprintln!("drops_generated: {tested} cases with drop_import; {bad} differ");
     assert!(tested > 0, "expected at least one drop_import case");
     assert_eq!(bad, 0, "{bad} of {tested} drop_import cases differ");
+}
+
+/// The Rust text of a case for the generated declarations (VsysRun port,
+/// slice 1a, #6504): each accepted pass's rewritten module with
+/// `Generated::append` appended, dumped; and the pass-2 arities the Vesper
+/// side is given (`None` when pass 2 does not run).
+fn generated_rust_text(case: &Case) -> (String, Option<plan_probe::Arities>) {
+    let imports = case.imports().expect("corpus libraries import");
+    let mut o = String::new();
+    let generated = match plan_probe::generated(&imports) {
+        Ok(g) => g,
+        Err(e) => {
+            writeln!(o, "G err {}", err(&e)).unwrap();
+            return (o, None);
+        }
+    };
+    let module = vesper::parser::parse(&case.source).module;
+    let mut first = module.clone();
+    let r1 = plan_probe::rewrite(&mut first, &imports, &generated, None);
+    if r1.error.is_some() {
+        writeln!(o, "pass1 err").unwrap();
+        return (o, None);
+    }
+    writeln!(o, "pass1").unwrap();
+    generated.append_to(&mut first, None);
+    o.push_str(&dump_module(&first));
+    let Ok(arities) = plan_probe::arities(&module, &imports, &generated) else {
+        return (o, None);
+    };
+    let mut second = module;
+    let r2 = plan_probe::rewrite(&mut second, &imports, &generated, Some(&arities));
+    if r2.error.is_some() {
+        writeln!(o, "pass2 err").unwrap();
+        return (o, Some(arities));
+    }
+    writeln!(o, "pass2").unwrap();
+    generated.append_to(&mut second, Some(&r2.instances));
+    o.push_str(&dump_module(&second));
+    (o, Some(arities))
+}
+
+#[test]
+fn generated_declarations_match_rust_on_the_ffi_corpus() {
+    let cases = ffi_corpus();
+    let compiled = compile("ffi_generated_text", speed());
+    let mut tested = 0usize;
+    let mut bad = 0usize;
+    let mut two_passes = 0usize;
+    for case in &cases {
+        let (rust_out, arities) = generated_rust_text(case);
+        tested += 1;
+        two_passes += usize::from(rust_out.contains("\npass2\n"));
+        let bytes = input(case, arities.as_ref());
+        let vesper_out = unpack_text(&take_words(call(&compiled, &bytes, &case.source)));
+        if rust_out != vesper_out {
+            bad += 1;
+            if bad <= 3 {
+                let d = first_difference(&rust_out, &vesper_out)
+                    .unwrap_or_else(|| "texts differ in trailing bytes".into());
+                eprintln!("{} generated mismatch:\n{d}", case.label);
+            }
+        }
+    }
+    eprintln!("generated: {tested} cases ({two_passes} reach pass 2); {bad} differ");
+    assert!(two_passes > 0, "expected cases that reach pass 2");
+    assert_eq!(bad, 0, "{bad} of {tested} cases differ");
 }
 
 #[test]
