@@ -44,12 +44,6 @@ const WRITTEN: u64 = 0;
 /// Differences listed in the failure message.
 const MAX_REPORTED_DIFFS: usize = 40;
 
-/// Programs whose module differs from Rust's by a name symbol that the
-/// backend writes as a constant (the owner of a handler's non-local exit is
-/// the function name's symbol, and the checker interns names in another order
-/// than Rust's encoder). The Rust-free path numbers these as the checker does.
-const NAME_NUMBERING_DIFFS: &[&str] = &["tests/fixtures/loops/control.ves"];
-
 fn input_package() -> &'static Package {
     static P: OnceLock<Package> = OnceLock::new();
     P.get_or_init(|| Package::load("packages/vesper-wasm-input"))
@@ -248,7 +242,6 @@ struct Tally {
     cases: usize,
     compared: usize,
     identical: usize,
-    known_diffs: usize,
     declined: BTreeMap<(u64, u64), usize>,
     diffs: Vec<String>,
 }
@@ -284,10 +277,6 @@ impl Tally {
             let (rust_out, vesper_out) = (backend(&rust_input), backend(&vesper_bytes));
             match compare(&rust_out, &vesper_out) {
                 None => self.identical += 1,
-                Some(why) if NAME_NUMBERING_DIFFS.iter().any(|p| name.ends_with(p)) => {
-                    self.known_diffs += 1;
-                    eprintln!("known difference {name} [{k}]: {why}");
-                }
                 Some(why) => {
                     dump_cores(name, k, &rust_out, &vesper_out);
                     self.diffs.push(format!("{name} [{k}]: {why}"));
@@ -298,8 +287,8 @@ impl Tally {
 
     fn finish(&self) {
         eprintln!(
-            "programs {}, compared {}, identical {}, known differences {}, declined by (status, code) {:?}",
-            self.cases, self.compared, self.identical, self.known_diffs, self.declined
+            "programs {}, compared {}, identical {}, declined by (status, code) {:?}",
+            self.cases, self.compared, self.identical, self.declined
         );
         for d in self.diffs.iter().take(MAX_REPORTED_DIFFS) {
             eprintln!("DIFF {d}");

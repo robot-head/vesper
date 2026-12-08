@@ -18,15 +18,17 @@
 
 use @vesper/ast::{Ast};
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-data::input::{put_world};
-use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, Types};
-use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, u64_at, w};
-use @vesper/check-data::world::{set_by_symbol};
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::types::{EffNode, TyKind, Types, types_new};
+use @vesper/check-data::util::{add, inc, inc32, n32, put_text_words, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::world::{
+    Adt, EffectRow, Field, Generic, SpanRow, Variant, World, set_by_symbol
+};
 use @vesper/check-lower-input::{lowered_with_calls};
 use @vesper/driver-front::ir::{IrStatus, optimize_program};
 use @vesper/place-ir::{
-    PathRow, PoolRow, Program, kept_functions_by_name, put_names, put_program_section_by_name
+    FnRow, InstRow, PathRow, PoolRow, Program, kept_functions_by_name, put_names,
+    put_program_section_by_name
 };
 use @vesper/place-ir::{put_types};
 use @vesper/place-ir::codes::{Pat, PoolKind, Tag};
@@ -119,7 +121,7 @@ fn le_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
 // ------------------------------------------------------------ signatures
 
 // An effect row: its instances (label, name, argument types), then the tail.
-fn put_row(inout r#out: ChunkSeq[u64], in types: Types, row_type: u32) {
+fn put_row(inout r#out: Words, in types: Types, row_type: u32) {
     if row_type == NONE_ROW_TYPE || types.node(row_type).kind != TyKind::Row {
         r#out.push(0);
         r#out.push(NO_NAME);
@@ -131,20 +133,20 @@ fn put_row(inout r#out: ChunkSeq[u64], in types: Types, row_type: u32) {
     for k in 0..w(row.n) {
         let effect = types.effect_at(add(w(row.a), k));
         // The label and the tail are already a symbol plus one, or zero.
-        r#out.push(w(effect.label));
-        r#out.push(w(effect.name));
+        r#out.opt_name(effect.label);
+        r#out.name(effect.name);
         r#out.push(w(effect.n));
         for j in 0..w(effect.n) {
-            r#out.push(w(u32_at(in types.items, add(w(effect.a), j))));
+            r#out.ty(u32_at(in types.items, add(w(effect.a), j)));
         }
     }
-    r#out.push(w(row.tail));
+    r#out.opt_name(row.tail);
 }
 
 // A signature: generics (name, row flag), parameters (name, pass, type), the
 // result and the effect row.
 fn put_signature(
-    inout r#out: ChunkSeq[u64],
+    inout r#out: Words,
     in l: L,
     generic_start: u64,
     generic_count: u64,
@@ -157,7 +159,7 @@ fn put_signature(
     for i in 0..generic_count {
         match l.ast.gens.try_get(add(generic_start, i)) {
             Option::Some(g) => {
-                r#out.push(w(g.name));
+                r#out.name(g.name);
                 r#out.push(bool_word(g.is_row));
             },
             Option::None => {
@@ -170,9 +172,9 @@ fn put_signature(
     for i in 0..param_count {
         match l.ast.pms.try_get(add(param_start, i)) {
             Option::Some(p) => {
-                r#out.push(w(p.name));
+                r#out.name(p.name);
                 r#out.push(widen_u64(p.pass));
-                r#out.push(w(p.ty));
+                r#out.ty(p.ty);
             },
             Option::None => {
                 r#out.push(0);
@@ -181,7 +183,7 @@ fn put_signature(
             },
         }
     }
-    r#out.push(w(result));
+    r#out.ty(result);
     put_row(inout r#out, in l.ctx.types, row_type);
 }
 
@@ -238,7 +240,7 @@ fn capability_symbols(in l: L) -> ChunkSeq[u32] {
     found
 }
 
-fn put_functions(inout r#out: ChunkSeq[u64], in l: L) {
+fn put_functions(inout r#out: Words, in l: L) {
     let mut count: u64 = 0;
     for i in 0..l.ast.fns.len() {
         if is_world_function(in l, i) {
@@ -254,7 +256,7 @@ fn put_functions(inout r#out: ChunkSeq[u64], in l: L) {
             Option::Some(f) => f,
             Option::None => continue,
         };
-        r#out.push(w(f.key));
+        r#out.name(f.key);
         put_signature(
             inout r#out,
             in l,
@@ -270,18 +272,18 @@ fn put_functions(inout r#out: ChunkSeq[u64], in l: L) {
 
 // The effect declarations: name, linear flag, generic names, and per operation
 // its name and signature (no generics, no effect row of its own).
-fn put_effects(inout r#out: ChunkSeq[u64], in l: L) {
+fn put_effects(inout r#out: Words, in l: L) {
     r#out.push(l.ast.effs.len());
     for i in 0..l.ast.effs.len() {
         let effect = match l.ast.effs.try_get(i) {
             Option::Some(e) => e,
             Option::None => continue,
         };
-        r#out.push(w(effect.name));
+        r#out.name(effect.name);
         r#out.push(bool_word(effect.linear));
         r#out.push(effect.generic_count);
         for g in 0.. effect.generic_count {
-            r#out.push(w(u32_at(in l.ast.egens, add(effect.generic_start, g))));
+            r#out.name(u32_at(in l.ast.egens, add(effect.generic_start, g)));
         }
         r#out.push(effect.op_count);
         for k in 0.. effect.op_count {
@@ -289,7 +291,7 @@ fn put_effects(inout r#out: ChunkSeq[u64], in l: L) {
                 Option::Some(o) => o,
                 Option::None => continue,
             };
-            r#out.push(w(op.name));
+            r#out.name(op.name);
             put_signature(
                 inout r#out,
                 in l,
@@ -333,22 +335,49 @@ fn program_params(in p: Program, in by_sym: ChunkSeq[u32], sym: u32) -> ChunkSeq
     r#out
 }
 
-fn put_names_list(inout r#out: ChunkSeq[u64], in names: ChunkSeq[u32]) {
+fn put_names_list(inout r#out: Words, in names: ChunkSeq[u32]) {
     r#out.push(names.len());
     for i in 0..names.len() {
-        r#out.push(w(u32_at(in names, i)));
+        r#out.name(u32_at(in names, i));
+    }
+}
+
+// The call type arguments: per call its span, then (name, type) pairs
+// (`mapped_calls` of @vesper/check-lower-input).
+const CALL_HEADER_WORDS: u64 = 3;
+const CALL_PAIR_WORDS: u64 = 2;
+
+fn put_calls(inout r#out: Words, in calls: ChunkSeq[u64]) {
+    if calls.len() == 0 {
+        r#out.push(0);
+        return;
+    }
+    let rows = u64_at(in calls, 0);
+    r#out.push(rows);
+    let mut at: u64 = 1;
+    for _ in 0..rows {
+        let pairs = u64_at(in calls, add(at, CALL_HEADER_WORDS - 1));
+        for k in 0..CALL_HEADER_WORDS {
+            r#out.push(u64_at(in calls, add(at, k)));
+        }
+        at = add(at, CALL_HEADER_WORDS);
+        for _ in 0..pairs {
+            r#out.name(n32(u64_at(in calls, at)));
+            r#out.ty(n32(u64_at(in calls, inc(at))));
+            at = add(at, CALL_PAIR_WORDS);
+        }
     }
 }
 
 // A pattern in prefix order, as the backend's `copy_pattern` reads it.
 // Binding patterns count in `bindings`.
-fn put_pattern(in l: L, id: u64, inout r#out: ChunkSeq[u64], inout bindings: u64) {
+fn put_pattern(in l: L, id: u64, inout r#out: Words, inout bindings: u64) {
     let pat: Pt = l.ast.pt(id);
     r#out.push(widen_u64(pat.kind));
     r#out.push(pat.s0);
     r#out.push(pat.s1);
     if pat.kind == Pat::Bind {
-        r#out.push(pat.a);
+        r#out.name(n32(pat.a));
         bindings = inc(bindings);
     } else if pat.kind == Pat::Literal {
         r#out.push(pat.a);
@@ -363,12 +392,12 @@ fn put_pattern(in l: L, id: u64, inout r#out: ChunkSeq[u64], inout bindings: u64
             put_pattern(in l, l.ast.px(add(pat.b, i)), inout r#out, inout bindings);
         }
     } else if pat.kind == Pat::Constructor {
-        r#out.push(pat.a);
+        r#out.name(n32(pat.a));
         r#out.push(pat.c);
         r#out.push(pat.n);
         for i in 0..pat.n {
             let at = add(pat.b, wrapping_mul(i, PATTERN_FIELD_WORDS));
-            r#out.push(l.ast.px(at));
+            r#out.name(n32(l.ast.px(at)));
             put_pattern(in l, l.ast.px(inc(at)), inout r#out, inout bindings);
         }
     }
@@ -379,7 +408,7 @@ const PATTERN_FIELD_WORDS: u64 = 2;
 
 // A handler clause: its patterns, then its captures, the parameters the
 // clause function takes before the bindings of its patterns.
-fn put_clause(in l: L, clause: Cl, in params: ChunkSeq[u32], inout r#out: ChunkSeq[u64]) {
+fn put_clause(in l: L, clause: Cl, in params: ChunkSeq[u32], inout r#out: Words) {
     r#out.push(clause.pattern_count);
     let mut bindings: u64 = 0;
     for i in 0..clause.pattern_count {
@@ -392,37 +421,37 @@ fn put_clause(in l: L, clause: Cl, in params: ChunkSeq[u32], inout r#out: ChunkS
     };
     r#out.push(captures);
     for i in 0..captures {
-        r#out.push(w(u32_at(in params, i)));
+        r#out.name(u32_at(in params, i));
     }
 }
 
-fn put_handler(inout l: L, h: Hd, in by_sym: ChunkSeq[u32], inout r#out: ChunkSeq[u64]) {
+fn put_handler(inout l: L, h: Hd, in by_sym: ChunkSeq[u32], inout r#out: Words) {
     let body = l.ast.ex(h.body);
     let body_fn = nested_name(inout l, NK_BODY, body.s0, body.s1);
     let captured = program_params(in l.program, in by_sym, body_fn);
     r#out.push(ExprFactKind::Handler);
     put_names_list(inout r#out, in captured);
-    r#out.push(w(h.label));
-    r#out.push(w(h.eff_name));
+    r#out.opt_name(h.label);
+    r#out.name(h.eff_name);
     r#out.push(h.arg_ty_count);
     for i in 0..h.arg_ty_count {
-        r#out.push(l.ast.x(add(h.arg_ty_start, i)));
+        r#out.ty(n32(l.ast.x(add(h.arg_ty_start, i))));
     }
     r#out.push(bool_word(h.has_state));
-    r#out.push(w(body_fn));
+    r#out.name(body_fn);
     let ret = l.ast.clause(h.return_clause);
     let ret_body = l.ast.ex(ret.body);
     let ret_fn = nested_name(inout l, NK_CLAUSE, ret_body.s0, ret_body.s1);
-    r#out.push(w(ret_fn));
+    r#out.name(ret_fn);
     let ret_params = program_params(in l.program, in by_sym, ret_fn);
     put_clause(in l, ret, in ret_params, inout r#out);
     r#out.push(h.op_count);
     for k in 0..h.op_count {
         let clause = l.ast.clause(add(h.return_clause, inc(k)));
-        r#out.push(w(clause.name));
+        r#out.name(clause.name);
         let clause_body = l.ast.ex(clause.body);
         let clause_fn = nested_name(inout l, NK_CLAUSE, clause_body.s0, clause_body.s1);
-        r#out.push(w(clause_fn));
+        r#out.name(clause_fn);
         let clause_params = program_params(in l.program, in by_sym, clause_fn);
         put_clause(in l, clause, in clause_params, inout r#out);
     }
@@ -431,7 +460,7 @@ fn put_handler(inout l: L, h: Hd, in by_sym: ChunkSeq[u32], inout r#out: ChunkSe
 // One fact per row of the program's pool: a closure's function and captures,
 // a handler's (`put_handler`), else none. `old_of[i]` is the lowering's row
 // of the pool row `i` (`renumber_pool`).
-fn put_payloads(inout r#out: ChunkSeq[u64], inout l: L, in old_of: ChunkSeq[u64]) {
+fn put_payloads(inout r#out: Words, inout l: L, in old_of: ChunkSeq[u64]) {
     let pool = l.program.pool.len();
     let old_pool = l.ast.pool_count;
     let mut closure_of = ChunkSeq::with_capacity[u64](old_pool);
@@ -479,12 +508,12 @@ fn put_payloads(inout r#out: ChunkSeq[u64], inout l: L, in old_of: ChunkSeq[u64]
                 continue;
             }
             r#out.push(ExprFactKind::Closure);
-            r#out.push(w(function));
+            r#out.name(function);
             // The captures come first: all but the closure's own parameters.
             let captures = wrapping_sub(params.len(), e.n);
             r#out.push(captures);
             for k in 0..captures {
-                r#out.push(w(u32_at(in params, k)));
+                r#out.name(u32_at(in params, k));
             }
         } else if handler != NO_ROW {
             match l.ast.hds.try_get(handler) {
@@ -570,7 +599,7 @@ fn renumber_words(
 // effects, the signatures, the call type arguments (`calls`, as
 // `lowered_with_calls` gives them) and the payload facts.
 fn put_section(
-    inout r#out: ChunkSeq[u64],
+    inout r#out: Words,
     inout l: L,
     in calls: ChunkSeq[u64],
     entry: u32,
@@ -582,17 +611,13 @@ fn put_section(
     r#out.push(o.max_pages);
     r#out.push(o.max_functions);
     r#out.push(o.max_instructions);
-    r#out.push(w(entry));
+    r#out.name(entry);
     r#out.push(TRACE_DECLARED);
     let capabilities = capability_symbols(in l);
     put_names_list(inout r#out, in capabilities);
     put_functions(inout r#out, in l);
     put_effects(inout r#out, in l);
-    if calls.len() == 0 {
-        r#out.push(0);
-    } else {
-        r#out.extend(in calls.as_slice());
-    }
+    put_calls(inout r#out, in calls);
     put_payloads(inout r#out, inout l, in old_of);
 }
 
@@ -689,6 +714,378 @@ fn intern_path(
     at
 }
 
+// ------------------------------------------------------------ tagged words
+
+// What a word of the section or the world is: a plain number, a name symbol,
+// an optional name (symbol plus one, zero for none) or a type id. The checker
+// interns names and types in its own order, and the backend reads a symbol's
+// place in the names table as a number (the owner of a handler's non-local
+// exit), so the input numbers them as Rust's encoder does: in order of first
+// use. The words are written with the checker's ids, and `resolve` numbers
+// them as it reads them in order.
+const KIND_RAW: u8 = 0;
+const KIND_NAME: u8 = 1;
+const KIND_OPT_NAME: u8 = 2;
+const KIND_TYPE: u8 = 3;
+
+// The id of a type that names none (`NONE_ROW_TYPE`).
+const NO_TYPE: u32 = 4294967295;
+
+struct Words {
+    words: ChunkSeq[u64],
+    kinds: ChunkSeq[u8],
+}
+
+fn words_new() -> Words {
+    Words { words: ChunkSeq::new[u64](), kinds: ChunkSeq::new[u8]() }
+}
+
+impl Words {
+    fn push(inout self, x: u64) {
+        self.words.push(x);
+        self.kinds.push(KIND_RAW);
+    }
+
+    fn name(inout self, sym: u32) {
+        self.words.push(w(sym));
+        self.kinds.push(KIND_NAME);
+    }
+
+    // `x` is already a symbol plus one, or zero.
+    fn opt_name(inout self, x: u32) {
+        self.words.push(w(x));
+        self.kinds.push(KIND_OPT_NAME);
+    }
+
+    fn ty(inout self, id: u32) {
+        self.words.push(w(id));
+        self.kinds.push(KIND_TYPE);
+    }
+}
+
+// ------------------------------------------------------------ numbering
+
+// The names and types of the input, numbered in order of first use, and the
+// checker's id of each as it is met. A map holds the new id plus one, zero for
+// an id not met yet.
+struct Canon {
+    names: Names,
+    types: Types,
+    name_of: ChunkSeq[u32],
+    type_of: ChunkSeq[u32],
+}
+
+fn canon_new() -> Canon {
+    // The types table interns a few names of its own; they are not the input's.
+    let mut scratch = names_new();
+    let types = types_new(inout scratch);
+    Canon {
+        names: names_new(),
+        types: types,
+        name_of: ChunkSeq::new[u32](),
+        type_of: ChunkSeq::new[u32]()
+    }
+}
+
+fn mapped(in map: ChunkSeq[u32], old: u32) -> u32 {
+    u32_at(in map, w(old))
+}
+
+fn remember(inout map: ChunkSeq[u32], old: u32, id: u32) {
+    while map.len() <= w(old) {
+        map.push(0);
+    }
+    let _ = map.try_set(w(old), inc32(id));
+}
+
+impl Canon {
+    fn name(inout self, in names: Names, old: u32) -> u32 {
+        let have = mapped(in self.name_of, old);
+        if have != 0 {
+            return wrapping_sub(have, 1);
+        }
+        let id = self.names.intern_from(in names, old);
+        remember(inout self.name_of, old, id);
+        id
+    }
+
+    fn opt_name(inout self, in names: Names, old: u32) -> u32 {
+        if old == 0 {
+            return 0;
+        }
+        inc32(self.name(in names, wrapping_sub(old, 1)))
+    }
+
+    // An effect row as `Enc::row` interns it: each instance's arguments, then
+    // its label and name, and the tail last.
+    fn row(inout self, in names: Names, in types: Types, row_id: u32) -> u32 {
+        let row = types.row(row_id);
+        let mut effs = ChunkSeq::new[EffNode]();
+        let mut args = ChunkSeq::new[u32]();
+        for k in 0..w(row.n) {
+            let effect = types.effect_at(add(w(row.a), k));
+            let start = args.len();
+            for j in 0..w(effect.n) {
+                let arg = self.ty(in names, in types, u32_at(in types.items, add(w(effect.a), j)));
+                args.push(arg);
+            }
+            let label = self.opt_name(in names, effect.label);
+            let name = self.name(in names, effect.name);
+            effs.push(EffNode { label: label, name: name, a: n32(start), n: effect.n });
+        }
+        let tail = self.opt_name(in names, row.tail);
+        self.types.mk_row(in effs, in args, tail)
+    }
+
+    // A type as `Enc::ty` interns it: its parts first.
+    fn ty(inout self, in names: Names, in types: Types, old: u32) -> u32 {
+        if old == NO_TYPE {
+            return old;
+        }
+        let have = mapped(in self.type_of, old);
+        if have != 0 {
+            return wrapping_sub(have, 1);
+        }
+        let node = types.node(old);
+        let mut args = ChunkSeq::new[u32]();
+        let mut passes = ChunkSeq::new[u8]();
+        let mut name: u32 = 0;
+        let mut result: u32 = 0;
+        let mut row: u32 = 0;
+        if node.kind == TyKind::Lit {
+            // A literal's magnitude words ride in the result and row fields.
+            result = node.r;
+            row = node.r2;
+        }
+        if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+            for i in 0..w(node.n) {
+                let arg = self.ty(in names, in types, types.arg(old, i));
+                args.push(arg);
+            }
+            if node.kind == TyKind::Named {
+                name = self.name(in names, node.name);
+            }
+        } else if node.kind == TyKind::Fn {
+            for i in 0..w(node.n) {
+                let arg = self.ty(in names, in types, types.arg(old, i));
+                args.push(arg);
+                passes.push(types.param_pass(old, i));
+            }
+            result = self.ty(in names, in types, node.r);
+            row = self.row(in names, in types, node.r2);
+        } else if node.kind == TyKind::Row {
+            row = self.row(in names, in types, node.r2);
+        }
+        let id = self.types
+            .mk_with(node.kind, node.mode, name, in args, in passes, result, row, node.lit);
+        remember(inout self.type_of, old, id);
+        id
+    }
+}
+
+// The words as numbered by `c`, in order.
+fn resolve(in words: Words, inout c: Canon, in names: Names, in types: Types) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](words.words.len());
+    for i in 0..words.words.len() {
+        let x = u64_at(in words.words, i);
+        let kind = u8_at(in words.kinds, i);
+        if kind == KIND_NAME {
+            r#out.push(w(c.name(in names, n32(x))));
+        } else if kind == KIND_OPT_NAME {
+            r#out.push(w(c.opt_name(in names, n32(x))));
+        } else if kind == KIND_TYPE {
+            r#out.push(w(c.ty(in names, in types, n32(x))));
+        } else {
+            r#out.push(x);
+        }
+    }
+    r#out
+}
+
+// Meets every name and type of the program in the order Rust's `Tables`
+// interns them (a function's name, its header, then each block: the block's
+// header, each instruction's type before its operands, the terminator; then
+// the trailer, and the pool's labels last), and with `rewrite` renumbers the
+// program's words, rows and paths to the new ids.
+fn canon_program(
+    inout p: Program,
+    inout c: Canon,
+    in names: Names,
+    in types: Types,
+    rewrite: bool
+) {
+    let order = kept_functions_by_name(in p, in names);
+    for at in 0..order.len() {
+        let index = u64_at(in order, at);
+        let f = p.function(index);
+        let name = c.name(in names, f.name);
+        if rewrite {
+            let _ = p.fns.try_set(
+                index,
+                FnRow { name: name, ha: f.ha, hn: f.hn, b0: f.b0, bc: f.bc, ta: f.ta, tn: f.tn }
+            );
+        }
+        canon_words(inout p, inout c, in names, in types, f.ha, f.hn, rewrite);
+        for bi in 0..f.bc {
+            let bk = p.block(add(f.b0, bi));
+            canon_words(inout p, inout c, in names, in types, bk.ha, bk.hn, rewrite);
+            for k in 0..bk.ic {
+                let ii = add(bk.i0, k);
+                let i = p.inst(ii);
+                let ty = c.ty(in names, in types, i.ty);
+                if rewrite {
+                    let _ = p.insts.try_set(
+                        ii,
+                        InstRow {
+                            dest: i.dest,
+                            ty: ty,
+                            s0: i.s0,
+                            s1: i.s1,
+                            has_token: i.has_token,
+                            tin: i.tin,
+                            tout: i.tout,
+                            fallible: i.fallible,
+                            op: i.op,
+                            a: i.a,
+                            n: i.n
+                        }
+                    );
+                }
+                canon_words(inout p, inout c, in names, in types, i.a, i.n, rewrite);
+            }
+            canon_words(inout p, inout c, in names, in types, bk.ta, bk.tn, rewrite);
+        }
+        canon_words(inout p, inout c, in names, in types, f.ta, f.tn, rewrite);
+    }
+    for i in 0..p.pool.len() {
+        let row = p.pool_row(i);
+        let label = c.name(in names, row.label);
+        if rewrite {
+            let _ = p.pool.try_set(i, PoolRow { kind: row.kind, label: label });
+        }
+    }
+    if rewrite {
+        for i in 0..p.path_syms.len() {
+            let sym = c.name(in names, u32_at(in p.path_syms, i));
+            let _ = p.path_syms.try_set(i, sym);
+        }
+    }
+}
+
+fn canon_words(
+    inout p: Program,
+    inout c: Canon,
+    in names: Names,
+    in types: Types,
+    from: u64,
+    count: u64,
+    rewrite: bool
+) {
+    for at in from..add(from, count) {
+        let tag = match p.tags.try_get(at) {
+            Option::Some(t) => t,
+            Option::None => continue,
+        };
+        let old = u64_at(in p.ops, at);
+        let mut id = old;
+        if tag == Tag::Name {
+            id = w(c.name(in names, n32(old)));
+        } else if tag == Tag::OptName {
+            id = w(c.opt_name(in names, n32(old)));
+        } else if tag == Tag::Type {
+            id = w(c.ty(in names, in types, n32(old)));
+        } else if tag == Tag::Path {
+            // A path's names are met where the path is first used.
+            let row = p.path(old);
+            for k in 0..row.n {
+                let _ = c.name(in names, u32_at(in p.path_syms, add(row.a, k)));
+            }
+        }
+        if rewrite {
+            let _ = p.ops.try_set(at, id);
+        }
+    }
+}
+
+// ------------------------------------------------------------ world
+
+// `put_world` of @vesper/check-data with tagged words: the ADTs, the effects,
+// the expression types and the span sets.
+fn put_world_words(in world: World, inout r#out: Words) {
+    r#out.push(bool_word(world.box_active));
+    r#out.push(world.adts.len());
+    for i in 0..world.adts.len() {
+        let adt = match world.adts.try_get(i) {
+            Option::Some(a) => a,
+            Option::None => break,
+        };
+        r#out.name(adt.name);
+        r#out.push(widen_u64(adt.mode));
+        r#out.push(widen_u64(adt.gn));
+        for j in 0..widen_u64(adt.gn) {
+            let g = match world.generics.try_get(add(widen_u64(adt.ga), j)) {
+                Option::Some(g) => g,
+                Option::None => Generic { name: 0, bound: 0, row: false },
+            };
+            r#out.name(g.name);
+            r#out.push(widen_u64(g.bound));
+            r#out.push(bool_word(g.row));
+        }
+        r#out.push(bool_word(adt.is_enum));
+        r#out.push(widen_u64(adt.tile));
+        r#out.push(bool_word(adt.span_zero));
+        r#out.push(widen_u64(adt.vn));
+        for j in 0..widen_u64(adt.vn) {
+            let v = match world.variants.try_get(add(widen_u64(adt.va), j)) {
+                Option::Some(v) => v,
+                Option::None => Variant { name: 0, fa: 0, fc: 0, named: false },
+            };
+            r#out.name(v.name);
+            r#out.push(bool_word(v.named));
+            r#out.push(widen_u64(v.fc));
+            for k in 0..widen_u64(v.fc) {
+                let f = match world.fields.try_get(add(widen_u64(v.fa), k)) {
+                    Option::Some(f) => f,
+                    Option::None => Field { name: 0, ty: 0, modality: 0 },
+                };
+                r#out.name(f.name);
+                r#out.ty(f.ty);
+                r#out.push(widen_u64(f.modality));
+            }
+        }
+    }
+    r#out.push(world.effects.len());
+    for i in 0..world.effects.len() {
+        let e = match world.effects.try_get(i) {
+            Option::Some(e) => e,
+            Option::None => EffectRow { name: 0, linear: false },
+        };
+        r#out.name(e.name);
+        r#out.push(bool_word(e.linear));
+    }
+    r#out.push(world.expr_types.len());
+    for i in 0..world.expr_types.len() {
+        let row = world.expr_type_span(i);
+        r#out.push(row.start);
+        r#out.push(row.end);
+        r#out.ty(row.ty);
+    }
+    put_span_words(in world.partial_ops, inout r#out);
+    put_span_words(in world.overflow_ops, inout r#out);
+}
+
+fn put_span_words(in rows: ChunkSeq[SpanRow], inout r#out: Words) {
+    r#out.push(rows.len());
+    for i in 0..rows.len() {
+        let row = match rows.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => SpanRow { start: 0, end: 0, ty: 0 },
+        };
+        r#out.push(row.start);
+        r#out.push(row.end);
+    }
+}
+
 // The backend's input for the lowered module `l`: names, types, world and
 // program, then the section. `entry` is interned first: the section's facts
 // name functions of the module, and the names are written after them.
@@ -701,14 +1098,23 @@ pub fn wasm_input(
     let entry_sym = l.ctx.names.intern(in entry.as_bytes());
     compact_paths(inout l.program, in l.ctx.names);
     let old_of = renumber_pool(inout l.program, in l.ctx.names);
-    let mut section = ChunkSeq::new[u64]();
+    // Rust's encoder numbers the names and types in order of first use: the
+    // program, the world, then the section.
+    let mut c = canon_new();
+    canon_program(inout l.program, inout c, in l.ctx.names, in l.ctx.types, false);
+    let mut world = words_new();
+    put_world_words(in l.ctx.world, inout world);
+    let mut section = words_new();
     put_section(inout section, inout l, in calls, entry_sym, in o, in old_of);
+    let world_words = resolve(in world, inout c, in l.ctx.names, in l.ctx.types);
+    let section_words = resolve(in section, inout c, in l.ctx.names, in l.ctx.types);
+    canon_program(inout l.program, inout c, in l.ctx.names, in l.ctx.types, true);
     let mut words = ChunkSeq::new[u64]();
-    put_names(inout words, in l.ctx.names);
-    put_types(inout words, in l.ctx.types);
-    put_world(in l.ctx.world, inout words);
-    put_program_section_by_name(in l.program, in l.ctx.names, inout words);
-    words.extend(in section.as_slice());
+    put_names(inout words, in c.names);
+    put_types(inout words, in c.types);
+    words.extend(in world_words.as_slice());
+    put_program_section_by_name(in l.program, in c.names, inout words);
+    words.extend(in section_words.as_slice());
     le_bytes(in words)
 }
 
