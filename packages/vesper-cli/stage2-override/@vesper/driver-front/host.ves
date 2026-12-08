@@ -13,7 +13,7 @@ use @vesper/check-lower-input::{
     TensorModule, checked_all, checked_all_of, emit_ir_input_words_of, lean_lower_input_words_of,
     optimizer_types, run_lower_input_words_of, tensor_diagnostics_debug, tensor_module_of
 };
-use @vesper/check-collect::{decls_bytes_of};
+use @vesper/check-collect::{decls_bytes_of, has_generator};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
@@ -249,6 +249,11 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     if arg.len() == 0 {
         return not_yet(inout s);
     }
+    // Rust lowers generator frames differently: the check answers a module
+    // with generators, the world the lowering passes read does not.
+    if session_has_generator(in s) {
+        return not_yet(inout s);
+    }
     s.text.clear();
     s.text.extend(in arg);
     PASS_DONE
@@ -274,6 +279,19 @@ const SUGAR_PLACE_SPAN_WORDS: u64 = 2;
 const SUGAR_PASS_BASE: u64 = 1;
 const SUGAR_NO_EMITS: u64 = 0;
 const SUGAR_SPAN_WORDS: u64 = 4;
+
+// Whether the session's module holds a generator (`has_generator`); a
+// source that does not parse or is not text counts as one, so it declines.
+fn session_has_generator(in s: HostSession) -> bool {
+    let text = match session_text(in s) {
+        Option::Some(t) => t,
+        Option::None => return true,
+    };
+    match session_ast(in s, in text.as_str()) {
+        Option::Some(a) => has_generator(in a),
+        Option::None => true,
+    }
+}
 
 // The parse of `text` after the AST optimizer (`optimize::optimize`:
 // checked arithmetic rewritten and folded, `let` types inferred), or None
@@ -326,6 +344,11 @@ fn hir_input(inout s: HostSession) -> i64 {
         Option::Some(a) => a,
         Option::None => return not_yet(inout s),
     };
+    if has_generator(in parsed) {
+        // Rust lowers generator frames differently: the check answers such a
+        // module, the lowering passes decline it.
+        return not_yet(inout s);
+    }
     let ast = if s.ast_optimize {
         let (a, changed) = match optimized_ast(in text.as_str(), sink parsed) {
             Option::Some(result) => result,
@@ -448,6 +471,9 @@ fn lowering_module(in s: HostSession) -> Lowering {
         Option::Some(a) => a,
         Option::None => return Lowering::LowerDeclined,
     };
+    if has_generator(in parsed) {
+        return Lowering::LowerDeclined;
+    }
     let mut rewritten = false;
     let parsed = if s.ast_optimize {
         let (optimized, changed) = match optimized_ast(in text.as_str(), sink parsed) {
