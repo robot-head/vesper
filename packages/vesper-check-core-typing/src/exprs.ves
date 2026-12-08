@@ -14,7 +14,7 @@
 // here; the clean corpus needs none of them for its expression types.
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::names::{Names, OR_PATTERN, REGION_DEREF_WORD};
+use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, REGION_DEREF_WORD};
 use @vesper/check-data::types::{
     EffNode, Types, Vars, debug_type, default_type, substitute, vars_new, TyKind, TyMode
 };
@@ -44,8 +44,8 @@ use self::report::{
 };
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
-    callee_rows_unported, closure_observed, failure_here, open_row, resolved, undeclared, unhandled,
-    unhandled_at, unported_argument
+    callee_rows_unported, cannot_infer_row, closure_observed, failure_here, open_row, resolved,
+    undeclared, unhandled, unhandled_at, unported_argument
 };
 use self::moves::{Moves, closure_moves, moves_clear, moves_new};
 use self::opfacts::{
@@ -4995,6 +4995,35 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
 // The read-only slice arm of Checker::for_sequence. Restrict this proof
 // to an `in Slice[T]` parameter or an interval of one: the sequence cannot
 // change during the loop and each element can be copied into its pattern.
+// A `for` over a field path of a binding: the sequence or array field is
+// iterated in place by index (`Plan::Seq`/`Plan::Array { place: true }`).
+fn for_field_place(inout ck: Ck, ex: Ex) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, ex.x, inout path);
+    if root == NONE32 || lookup(in ck, root) == NONE32 {
+        ck.skip = true;
+        return hole;
+    }
+    let actual = expr(inout ck, ex.x);
+    if ck.skip {
+        return hole;
+    }
+    let element = if is_seq(in ck, actual) {
+        seq_elem(in ck, actual)
+    } else {
+        array_element(in ck, actual)
+    };
+    if element == NONE32
+        || unresolved(in ck.ctx.types, element)
+        || mode(inout ck, element) != TyMode::Copy
+    {
+        ck.skip = true;
+        return hole;
+    }
+    for_body(inout ck, ex, element)
+}
+
 fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let base = if iter.kind == E_INDEX && iter.y != 0 {
@@ -5020,6 +5049,10 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
             return hole;
         }
         return for_body(inout ck, ex, element);
+    }
+    // A field path of a binding (`g.operations`) is a place too.
+    if iter.kind == E_FIELD {
+        return for_field_place(inout ck, ex);
     }
     let slot = if base.kind == E_NAME {
         lookup(in ck, base.x)
@@ -5125,6 +5158,14 @@ fn for_stream(inout ck: Ck, ex: Ex, item: u32) -> u32 {
     let actual = expr(inout ck, ex.x);
     if !ck.skip && mode(inout ck, actual) == TyMode::Copy {
         ck.skip = true;
+    }
+    // An owned linear stream needs an exhaustion witness (E0302 in Rust's
+    // `for_sequence`); without one the answer is a decline.
+    if !ck.skip && mode(inout ck, actual) == TyMode::Linear {
+        let witness = ck.ctx.names.intern(in GENERATOR_EXHAUST_METHOD.as_bytes());
+        if inherent_index(inout ck, actual, witness) == NONE32 {
+            ck.skip = true;
+        }
     }
     if ck.skip {
         return ck.ctx.types.infer;
@@ -5586,7 +5627,7 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         // handler: Rust accepts it where it is the checked function's own
         // row's tail (`allowed.tail`), and reports E0406 elsewhere.
         if !followed && row.tail != 0 && row.tail != ck.fsig(ck.current).row_tail {
-            unported_argument(inout ck);
+            cannot_infer_row(inout ck, row.tail, ex.start, ex.end);
         }
         for i in 0..w(row.n) {
             let eff = ck.ctx.types.effect_at(add(w(row.a), i));
