@@ -5132,6 +5132,149 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
+/// The fewest of [`FAILING_OPERATION_SOURCES`] the chain answers with Rust's
+/// rows (all of them today).
+const MIN_FAILING_OPERATION_ANSWERED: usize = 9;
+
+/// Failing operations (checked arithmetic, division, indexing) of a function
+/// that declares no `Fail`, beside other errors: Rust reports each E0401 where
+/// it types the operation, between the rows of its operands and the row of
+/// its result.
+const FAILING_OPERATION_SOURCES: &[&str] = &[
+    "fn f() -> u64 { 1u32 + 2u64 }",
+    "fn f() -> u64 { true + 1 }",
+    "fn f(a: u64, b: u64) -> u64 { let x: bool = a + b; 0 }",
+    "fn f(a: u64, b: u64) -> u64 { wrapping_add(a + b, missing) }",
+    "fn f(a: u64, b: u64) -> u64 { let x = a + b; let y = x * b; false }",
+    "fn f(a: u64, b: u64) -> u64 { a / b + true }",
+    "fn f(a: i64, b: i64) -> i64 { missing + a / b }",
+    "fn f(a: u64, b: u64) -> bool { a + b }",
+    "fn f(a: f64, b: u64) -> f64 { a + b }",
+    "fn f(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] { a + b + true }",
+    "fn f(a: u64) -> u64 { let g = |x: u64| x + a; g(1) + true }",
+];
+
+#[test]
+fn failing_operations_beside_errors_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in FAILING_OPERATION_SOURCES.iter().enumerate() {
+        tally.compare(&format!("failing operation {i}"), source);
+    }
+    tally.report("failing operation sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_FAILING_OPERATION_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
+const STREAM_PRELUDE: &str = "gen fn nums() -> u64 { yield 1; yield 2; }
+linear struct Ticket { amount: u64 }
+fn consume(sink ticket: Ticket) -> u64 { let Ticket { amount } = ticket; amount }
+linear gen fn tickets(sink last: Ticket) -> Ticket {
+    yield Ticket { amount: 20 };
+    yield last;
+}
+";
+
+/// `for x in source` over an owned generator: `true` sources are valid (Rust
+/// reports nothing and the chain certifies); the others break an ownership
+/// rule and must match Rust or decline, never certify.
+const STREAM_FOR_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); break; } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in inout source { t = n; } for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in source { t = n; } for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut t: u64 = 0; for n in nums() { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = wrapping_add(t, consume(sink k)); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in inout source { t = consume(sink k); break; } for k in source { t = wrapping_add(t, consume(sink k)); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = 1; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = consume(sink k); break; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = consume(sink k); } for k in source { t = consume(sink k); } t }",
+        false,
+    ),
+    (
+        "linear gen fn relay(sink last: Ticket) -> Ticket { yield from tickets(sink last); } fn main() -> u64 { 0 }",
+        true,
+    ),
+];
+
+#[test]
+fn stream_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in STREAM_FOR_SOURCES.iter().enumerate() {
+        let source = format!("{STREAM_PRELUDE}{body}");
+        let name = format!("stream for {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    let fixture = include_str!("fixtures/lean_extract/linear_generator.ves");
+    tally.compare("linear_generator fixture", fixture);
+    assert_eq!(vesper(fixture), Answer::Declined(CERTIFIED.into()));
+    tally.report("stream for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_STREAM_FOR_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+/// The valid sources of [`STREAM_FOR_SOURCES`].
+const MIN_STREAM_FOR_CERTIFIED: usize = 6;
 
 /// Moves out of a borrowed parameter (E0305): Rust records the place moved
 /// without a cause, so a later use is E0303 with only the binding label and a
@@ -5293,4 +5436,52 @@ fn bindings_kept_by_a_catching_handler_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     let answered = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
     assert!(answered >= MIN_KEPT_ANSWERED, "{answered} answered");
+}
+
+/// Types that mention region handles in a mismatch: Rust's
+/// `regions::mismatch` message, E0792 across regions and E0200 within one.
+const REGION_MISMATCH_SOURCES: &[&str] = &[
+    "fn f() -> i64 { region a { let p = a.box(1); let q: i64 = p; 0 } }",
+    "fn f() -> i64 { region a { region b { let p = a.box(1); let q: RegionBox[b, i64] = p; 0 } } }",
+    "fn f() -> i64 { region a { let p = a.box(1); let q: RegionBox[a, bool] = p; 0 } }",
+    "fn f() -> i64 { region a { let p = a.box(1); let q: (i64, RegionBox[a, i64]) = (1, p); let r: RegionBox[a, i64] = q; 0 } }",
+    "fn f() -> i64 { region a { region b { let m = a.checkpoint(); let n: Watermark[b] = m; 0 } } }",
+    "fn f() -> i64 { region a { let m = a.checkpoint(); let n: RegionBox[a, i64] = m; 0 } }",
+];
+
+#[test]
+fn region_type_mismatches_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in REGION_MISMATCH_SOURCES.iter().enumerate() {
+        tally.compare(&format!("region mismatch {i}"), source);
+    }
+    tally.report("region mismatch sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// A row variable's word is a value elsewhere: a parameter or a scrutinee named
+/// like a generic of another function neither makes it unscoped nor hides a
+/// real unscoped row.
+const ROW_NAME_SOURCES: &[&str] = &[
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } enum Mutant { A, B } fn m(e: Mutant) -> u64 { match e { Mutant::A => 1 } }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(e: u64) -> u64 { true }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(e: u64) -> u64 eff [e] { 1 }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(sink g: fn(u64) -> u64 eff [e]) -> u64 { 1 }",
+];
+
+#[test]
+fn row_variable_words_outside_brackets_are_values() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in ROW_NAME_SOURCES.iter().enumerate() {
+        tally.compare(&format!("row name {i}"), source);
+    }
+    tally.report("row name sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    // The first two are answered; an undeclared `e` inside a row declines.
+    assert_eq!(tally.matched, 2);
+    assert_eq!(tally.declined.values().sum::<usize>(), 2);
 }
