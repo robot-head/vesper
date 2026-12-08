@@ -264,26 +264,6 @@ fn codes(text: &str, into: &mut BTreeMap<String, usize>) {
     }
 }
 
-#[test]
-fn type_rules_match_rust() {
-    let f = package().entry("regions_seqs_types", true);
-    let mut fired = BTreeMap::new();
-    let bad = differential_streamed(
-        "regions-seqs types",
-        |c| {
-            let t = types_text(&c.world, &task_types(&c.world));
-            codes(&t, &mut fired);
-            t
-        },
-        |c| f.text(&types_input(&c.world, &task_types(&c.world))),
-    );
-    eprintln!("regions-seqs types: diagnostics {fired:?}");
-    assert_eq!(bad, 0);
-    for code in ["E0200", "E0792", "E0797", "E1404"] {
-        assert!(fired.contains_key(code), "{code} never fired");
-    }
-}
-
 // ------------------------------------------------------------------ world
 
 /// The world mutants: 0 is the world itself; 1 moves `Slice[T]` into
@@ -385,19 +365,40 @@ fn world_input(w: &World) -> Vec<u8> {
     })
 }
 
+// ------------------------------------------------------------------ corpus
+
+/// The type, world and Isa rules over every corpus world, and the JIT with
+/// the optimizer off against it on for the largest, in one stream of the
+/// corpus. Each of these once streamed the corpus on its own (four loads,
+/// about 15 minutes on BuildBuddy) or held it whole (20 GiB); one stream keeps
+/// the time of one load and a few worlds alive at a time (#6587).
 #[test]
-fn world_rules_match_rust() {
-    let f = package().entry("regions_seqs_world", true);
-    let mut fired = BTreeMap::new();
-    // One stream of the corpus for the four mutants: each stream checks every
-    // program again, and the corpus held whole took most of this process's
-    // 20 GiB (#6587).
-    let mut bad = [0usize; WORLD_MUTANTS];
+fn corpus_rules_match_rust() {
+    let types = package().entry("regions_seqs_types", true);
+    let world = package().entry("regions_seqs_world", true);
+    let (mut types_fired, mut world_fired) = (BTreeMap::new(), BTreeMap::new());
+    let (mut types_bad, mut types_lines, mut worlds) = (0usize, 0usize, 0usize);
+    let mut world_bad = [0usize; WORLD_MUTANTS];
+    let mut isa_files = vec![];
+    let mut largest: Option<Case> = None;
     for_each_corpus_case(|_, c| {
-        for (m, bad) in bad.iter_mut().enumerate() {
+        worlds += 1;
+        // Types.
+        let rust = types_text(&c.world, &task_types(&c.world));
+        codes(&rust, &mut types_fired);
+        let vesper = types.text(&types_input(&c.world, &task_types(&c.world)));
+        types_lines += rust.lines().count();
+        if let Some(d) = first_difference(&rust, &vesper) {
+            types_bad += 1;
+            if types_bad <= 5 {
+                eprintln!("regions-seqs types: {} differs at {d}", c.name);
+            }
+        }
+        // World, with each mutant.
+        for (m, bad) in world_bad.iter_mut().enumerate() {
             let rust = world_text(&world_mutant(&c.world, m));
-            codes(&rust, &mut fired);
-            let vesper = f.text(&world_input(&world_mutant(&c.world, m)));
+            codes(&rust, &mut world_fired);
+            let vesper = world.text(&world_input(&world_mutant(&c.world, m)));
             if let Some(d) = first_difference(&rust, &vesper) {
                 *bad += 1;
                 if *bad <= 5 {
@@ -405,14 +406,49 @@ fn world_rules_match_rust() {
                 }
             }
         }
+        // Kept for the Isa walk and the JIT check.
+        isa_files.extend(isa::single_file(&c));
+        let size = |c: &Case| c.world.adts.len() + c.world.functions.len();
+        if largest.as_ref().is_none_or(|best| size(&c) >= size(best)) {
+            largest = Some(c);
+        }
     });
-    for (m, bad) in bad.iter().enumerate() {
+    eprintln!("regions-seqs types: {types_bad} of {worlds} worlds differ ({types_lines} lines)");
+    eprintln!("regions-seqs types: diagnostics {types_fired:?}");
+    assert_eq!(types_bad, 0);
+    for code in ["E0200", "E0792", "E0797", "E1404"] {
+        assert!(types_fired.contains_key(code), "{code} never fired");
+    }
+    for (m, bad) in world_bad.iter().enumerate() {
         assert_eq!(*bad, 0, "mutant {m}");
     }
-    eprintln!("regions-seqs world: diagnostics {fired:?}");
+    eprintln!("regions-seqs world: diagnostics {world_fired:?}");
     for code in ["E1501", "E1502", "E1503", "E1520"] {
-        assert!(fired.contains_key(code), "{code} never fired");
+        assert!(world_fired.contains_key(code), "{code} never fired");
     }
+
+    // The JIT with the optimizer off agrees with it on (the largest world,
+    // each task).
+    let pkg = package();
+    let case = largest.unwrap();
+    for (name, input) in [
+        (
+            "regions_seqs_types",
+            types_input(&case.world, &task_types(&case.world)),
+        ),
+        (
+            "regions_seqs_world",
+            world_input(&world_mutant(&case.world, 1)),
+        ),
+        ("regions_seqs_resolve", resolve_input()),
+    ] {
+        let on = pkg.entry(name, true).text(&input);
+        let off = pkg.entry(name, false).text(&input);
+        assert_eq!(on, off, "{name}");
+    }
+    drop(case);
+
+    isa::walk_matches_rust(isa_files);
 }
 
 // ------------------------------------------------------------------ resolve
@@ -584,36 +620,6 @@ fn resolve_matches_rust() {
         panic!("resolve differs at {d}");
     }
     assert!(rust.lines().filter(|l| *l != "-").count() > 100);
-}
-
-/// The JIT with the optimizer off agrees with it on (one world each task).
-#[test]
-fn unoptimized_jit_agrees() {
-    let pkg = package();
-    // The largest world, streamed so the rest of the corpus is not held.
-    let mut largest: Option<Case> = None;
-    for_each_corpus_case(|_, c| {
-        let size = |c: &Case| c.world.adts.len() + c.world.functions.len();
-        if largest.as_ref().is_none_or(|best| size(&c) >= size(best)) {
-            largest = Some(c);
-        }
-    });
-    let case = largest.unwrap();
-    for (name, input) in [
-        (
-            "regions_seqs_types",
-            types_input(&case.world, &task_types(&case.world)),
-        ),
-        (
-            "regions_seqs_world",
-            world_input(&world_mutant(&case.world, 1)),
-        ),
-        ("regions_seqs_resolve", resolve_input()),
-    ] {
-        let on = pkg.entry(name, true).text(&input);
-        let off = pkg.entry(name, false).text(&input);
-        assert_eq!(on, off, "{name}");
-    }
 }
 
 // ------------------------------------------------------------------ speed
@@ -917,20 +923,27 @@ mod isa {
         "fn f(a: Vec[u32, 8], b: bool) -> u32 { match b { true => Vec::reduce_add(a), false => 0 } }",
     ];
 
-    /// Corpus files (packages span several sources), every vector test's
-    /// source that parses, and [`HAND`].
-    fn cases() -> Vec<(String, String, World)> {
+    /// A single-file corpus world with its source (packages span several
+    /// sources, so they are skipped).
+    pub fn single_file(c: &Case) -> Option<(String, String, World)> {
+        if c.name.ends_with('/') {
+            return None;
+        }
+        let src = std::fs::read_to_string(&c.name).ok()?;
+        Some((c.name.clone(), src, c.world.clone()))
+    }
+
+    /// The single-file corpus worlds (streamed: the packages' worlds are not
+    /// kept), every vector test's source that parses, and [`HAND`].
+    fn corpus_cases() -> Vec<(String, String, World)> {
         let mut out = Vec::new();
-        // Streamed: only the single-file worlds are kept, not the packages'.
-        for_each_corpus_case(|_, c| {
-            if c.name.ends_with('/') {
-                return;
-            }
-            let Ok(src) = std::fs::read_to_string(&c.name) else {
-                return;
-            };
-            out.push((c.name, src, c.world));
-        });
+        for_each_corpus_case(|_, c| out.extend(single_file(&c)));
+        cases(out)
+    }
+
+    /// `out` (corpus files), every vector test's source that parses, and
+    /// [`HAND`].
+    fn cases(mut out: Vec<(String, String, World)>) -> Vec<(String, String, World)> {
         for file in [
             "tests/vector.rs",
             "tests/vector_f32.rs",
@@ -968,11 +981,12 @@ mod isa {
         out
     }
 
-    #[test]
-    fn isa_walk_matches_rust() {
+    /// The Isa walk differential over `corpus_files` and the extra sources
+    /// (one stream of the corpus serves it and the other corpus checks).
+    pub fn walk_matches_rust(corpus_files: Vec<(String, String, World)>) {
         let f = package().entry("regions_seqs_isa", true).0;
         let quiet = quiet_panics();
-        let cases = cases();
+        let cases = cases(corpus_files);
         drop(quiet);
         let (mut bad, mut diags, mut missing) = (0, 0, 0);
         let mut codes = BTreeMap::<String, usize>::new();
@@ -1010,7 +1024,7 @@ mod isa {
     fn isa_walk_cost() {
         let f = package().entry("regions_seqs_isa", true).0;
         let quiet = quiet_panics();
-        let cases = cases();
+        let cases = corpus_cases();
         drop(quiet);
         let inputs: Vec<Vec<u8>> = cases.iter().map(|(_, _, w)| input(w)).collect();
         // Rust's side with its parse, like the Vesper entry's.
