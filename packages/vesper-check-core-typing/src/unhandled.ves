@@ -10,8 +10,9 @@ use self::exprs::{
     Ck, Ex, FnSig, Inst, cap_at, function_capability, is_capability_effect, is_latent_request,
     open_type, request_label, same_inst_args
 };
+use self::opfacts::{op_fails};
 use self::relations::{compatible};
-use self::report::{fail};
+use self::report::{error as report_error, fail};
 
 const ROW_UNHANDLED: Str = "U ";
 // `Checker::require_effect`'s E0401 without and with a labeled request.
@@ -30,6 +31,7 @@ const NEWLINE: u8 = 10;
 // The failures of `primitive_failure` and `overflow_failure` (keep equal
 // to exprs.ves).
 const FAIL_NAME: Str = "Fail";
+const UNHANDLED_FAIL: Str = "E0401 unhandled effect 'Fail'; add it to the effect row or install a lexical handler";
 const RUNTIME_ERROR: Str = "RuntimeError";
 const ARITH_OVERFLOW: Str = "ArithOverflow";
 // `Fail[E]` takes one type argument.
@@ -422,7 +424,7 @@ fn row_outcome(inout ck: Ck, request: Inst) -> u8 {
 }
 
 // Whether the function's row declares `Fail[error]`.
-fn declares_fail(inout ck: Ck, in error: Str) -> bool {
+pub fn declares_fail(inout ck: Ck, in error: Str) -> bool {
     // Lookups, not interns: a name the world does not hold is declared by
     // no row, and adding one would shift every later name's id in the
     // context the lowering reads.
@@ -447,7 +449,7 @@ fn declares_fail(inout ck: Ck, in error: Str) -> bool {
 
 // Whether the span `start..end` is inside a closure or the body of a
 // handler, where `failure_effects` requires its failure.
-fn followed(in ck: Ck, start: u64, end: u64) -> bool {
+pub fn followed(in ck: Ck, start: u64, end: u64) -> bool {
     for i in 0..ck.exs.len() {
         let ex = ck.ex(n32(i));
         let around = if ex.kind == E_CLOSURE {
@@ -512,22 +514,51 @@ fn collect_ops(
     }
 }
 
+// Whether a failing operation of the walk's `rows` (start and end pairs, of
+// `P` rows when `partial`, else of `O` rows) is unhandled at the top of the
+// function: its `Fail` is declared by no row and it is outside every closure
+// and handler. Rust reports each one where it types the operation
+// (`failure_here`), so a function with other errors is checked again to
+// order the rows.
+pub fn failure_pending(inout ck: Ck, in rows: ChunkSeq[u64], partial: bool) -> bool {
+    let mut ops: ChunkSeq[FailingOp] = ChunkSeq::new[FailingOp]();
+    collect_ops(inout ck, in rows, !partial, inout ops);
+    ops.len() != 0
+}
+
+// `primitive_failure` and `overflow_failure` at the top of a function: Rust's
+// E0401 at the operation `ex`, where it types it.
+pub fn failure_here(inout ck: Ck, ex: Ex) {
+    for pass in 0..2 {
+        let partial = pass == 0;
+        let error = if partial {
+            RUNTIME_ERROR
+        } else {
+            ARITH_OVERFLOW
+        };
+        if op_fails(inout ck.facts, ex.start, ex.end, partial)
+            && !declares_fail(inout ck, error)
+            && !followed(in ck, ex.start, ex.end)
+        {
+            report_error(inout ck, UNHANDLED_FAIL, ex.start, ex.end);
+        }
+    }
+}
+
 // The function's failing operations (`partial` and `overflow`, start and end
 // pairs of the `P` and `O` rows): each requires `Fail[RuntimeError]` or
 // `Fail[ArithOverflow]`, which core typing follows only inside a closure or
-// a handler. Rust reports each as the walk reaches it, so the rows go in
-// that order; after any row core typing wrote before (whose place among
-// them is not known) they stay a `U` row.
+// a handler, and at the top of a function with other errors, which is
+// checked again to report them as it types them (`failure_here`). Rust
+// reports each as the walk reaches it, so the rest go in that order.
 pub fn failure_rows(inout ck: Ck, in partial: ChunkSeq[u64], in overflow: ChunkSeq[u64]) {
+    if ck.inline_failures {
+        return;
+    }
     let mut ops: ChunkSeq[FailingOp] = ChunkSeq::new[FailingOp]();
     collect_ops(inout ck, in partial, false, inout ops);
     collect_ops(inout ck, in overflow, true, inout ops);
     if ops.len() == 0 {
-        return;
-    }
-    if ck.errors != 0 {
-        let fail = ck.ctx.names.intern(in FAIL_NAME.as_bytes());
-        put_row(inout ck, fail);
         return;
     }
     // Each operation's rank is how many come before it (a function has few

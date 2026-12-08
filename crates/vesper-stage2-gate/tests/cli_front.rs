@@ -120,12 +120,15 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// the expanded text as the compiler's do, and 9543 since `emit hir` writes
 /// the parse as it is without the AST optimizer (untyped `let`s included) and
 /// the optimizer's `let` annotations spell function and effect-row types
-/// (#6519). The AST
+/// (#6519), and 11537 since `emit --emit lean` answers (#6558: 997 of the
+/// 1,074 sources, with and without `--no-ast-opt`), and 11563 since the
+/// extractor's 13 remaining sources answer as Rust does (#6583: or-patterns,
+/// slice intervals, and Rust's own refusals as the command's error). The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 9543;
+const MIN_ANSWERED: usize = 11563;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -168,6 +171,14 @@ const EXPORT_REFUSALS: &[(&str, &str)] = &[
         "labeled",
         "pub fn f() -> u64 eff [Fail[ArithOverflow]] { 1 }\neffect Tick { fn tick() -> u64; }\npub fn g() -> u64 eff [Tick] { Tick::tick() }",
     ),
+    (
+        "tensor_effect",
+        "pub fn scale(t: Tensor[F32, [4]], u: Tensor[F32, [4]]) -> Tensor[F32, [4]] eff [Tensor] {\n    Tensor::add(t, u)\n}",
+    ),
+    (
+        "tensor_generic",
+        "pub fn project[M: dim, K: dim, N: dim](\n    x: Tensor[F32, [M, K]],\n    w: Tensor[F32, [K, N]]\n) -> Tensor[F32, [M, N]] eff [Tensor] {\n    Tensor::matmul(x, w)\n}",
+    ),
     ("fn_param", "pub fn f(g: fn(u64) -> u64) -> u64 { 1 }"),
     (
         "fn_params",
@@ -175,7 +186,7 @@ const EXPORT_REFUSALS: &[(&str, &str)] = &[
     ),
 ];
 /// Every refusal above answers.
-const MIN_EXPORT_REFUSALS: usize = 7;
+const MIN_EXPORT_REFUSALS: usize = 9;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// The package an `emit --emit interface` case exports under.
@@ -197,6 +208,8 @@ fn commands(path: &str) -> Vec<Vec<String>> {
         s(&["emit", path, "--emit", "ir"]),
         s(&["emit", path, "--emit", "ir", "--no-ast-opt"]),
         s(&["emit", path, "--emit", "ir", "--no-opt"]),
+        s(&["emit", path, "--emit", "lean"]),
+        s(&["emit", path, "--emit", "lean", "--no-ast-opt"]),
         s(&["emit", path, "--emit", "interface"]),
         s(&[
             "emit",
