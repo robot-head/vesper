@@ -34,8 +34,8 @@ use self::methods::{
     inherent_index, is_qualified, is_str, is_string, peek_type, receiver_type, seq_method, seq_new,
     view_place, index_expr, string_comparison, string_literal, string_method, text_operand,
     byte_string_type, conversion_call, conversion_expr, conversion_of, is_conversion,
-    element_view_scrutinee, seq_finish, is_seq, is_seq_or_slice, slice_of, seq_elem, is_slice,
-    shared_sequence_view, sequence_view_pass, str_bytes_view
+    element_view_scrutinee, seq_finish, is_seq, is_seq_or_slice, shared_view_base, slice_of,
+    seq_elem, is_slice, shared_sequence_view, sequence_view_pass, str_bytes_view
 };
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
@@ -44,8 +44,8 @@ use self::report::{
 };
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
-    callee_rows_unported, cannot_infer_row, closure_observed, failure_here, open_row, resolved,
-    undeclared, unhandled, unhandled_at, unported_argument
+    callee_rows_unported, cannot_infer_row, declared_effect_rows, closure_observed, failure_here,
+    open_row, resolved, undeclared, unhandled, unhandled_at, unported_argument
 };
 use self::moves::{Moves, closure_moves, moves_clear, moves_new};
 use self::opfacts::{
@@ -614,6 +614,8 @@ pub struct Ck {
     // A resolved shared operand or the initializer of a bounded shared
     // byte view.
     shared_view_args: ChunkSeq[bool],
+    // The next `for` binds its loop variable as an `in` element view.
+    lent_loop: bool,
     skip: bool,
     // The start of the `s[i]` argument lent to an `in` parameter being
     // checked (`Usage::Borrow(In)`), or NONE64.
@@ -702,6 +704,9 @@ pub struct Ck {
     pub queries: ChunkSeq[u64],
     // The failing operations' facts (opfacts.ves).
     facts: OpFacts,
+    // The element view `match` scrutinees (`world.element_views`): per call
+    // its span start, span end and pass (`P_IN` or `P_INOUT`).
+    pub views: ChunkSeq[u64],
 }
 
 pub fn put(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -789,6 +794,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_sites: ChunkSeq::new[u64](),
         region_ops: ChunkSeq::new[u64](),
         shared_view_args: ChunkSeq::new[bool](),
+        lent_loop: false,
         skip: false,
         lent_element: NONE64,
         frames: ChunkSeq::new[Frame](),
@@ -832,6 +838,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         answer_text: ChunkSeq::new[u8](),
         queries: ChunkSeq::new[u64](),
         facts: facts_new(),
+        views: ChunkSeq::new[u64](),
     };
     let pats = pats_new(inout ck.ctx.names);
     ck.pats = pats;
@@ -4950,8 +4957,11 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
         values_mark: ck.loop_values.len(),
     });
     if pat != NONE32 {
-        bind_mode(inout ck, pat, element, P_SINK);
+        // A lent element view is an `in` binding (`Plan::Seq { lend }`).
+        let pass = if ck.lent_loop { P_IN } else { P_SINK };
+        bind_mode(inout ck, pat, element, pass);
     }
+    ck.lent_loop = false;
     let body_ty = expr(inout ck, body);
     ck.env.truncate(mark);
     let frame = match ck.loops.pop() {
@@ -4995,6 +5005,24 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
 // The read-only slice arm of Checker::for_sequence. Restrict this proof
 // to an `in Slice[T]` parameter or an interval of one: the sequence cannot
 // change during the loop and each element can be copied into its pattern.
+// Whether a sequence element can be iterated: copy elements are bound by
+// value; an affine one is lent to a name or `_` as an `in` element view.
+fn lendable_element(inout ck: Ck, ex: Ex, element: u32) -> bool {
+    if element == NONE32 || unresolved(in ck.ctx.types, element) {
+        return false;
+    }
+    let element_mode = mode(inout ck, element);
+    if element_mode == TyMode::Copy {
+        return true;
+    }
+    let kind = ck.pats.pat(ex.y).kind;
+    if element_mode == TyMode::Affine && (kind == P_BIND || kind == P_WILD) {
+        ck.lent_loop = true;
+        return true;
+    }
+    false
+}
+
 // A `for` over a field path of a binding: the sequence or array field is
 // iterated in place by index (`Plan::Seq`/`Plan::Array { place: true }`).
 fn for_field_place(inout ck: Ck, ex: Ex) -> u32 {
@@ -5009,18 +5037,54 @@ fn for_field_place(inout ck: Ck, ex: Ex) -> u32 {
     if ck.skip {
         return hole;
     }
-    let element = if is_seq(in ck, actual) {
+    let seq = is_seq(in ck, actual);
+    let element = if seq {
         seq_elem(in ck, actual)
     } else {
         array_element(in ck, actual)
     };
-    if element == NONE32
-        || unresolved(in ck.ctx.types, element)
-        || mode(inout ck, element) != TyMode::Copy
-    {
+    // Only a sequence lends non-copy elements; an array's must be copy.
+    let ok = if seq {
+        lendable_element(inout ck, ex, element)
+    } else {
+        element != NONE32
+            && !unresolved(in ck.ctx.types, element)
+            && mode(inout ck, element) == TyMode::Copy
+    };
+    if !ok {
         ck.skip = true;
         return hole;
     }
+    for_body(inout ck, ex, element)
+}
+
+// A `for` over a shared whole view of a place: the view's copy elements
+// are read by index (`Plan::View`); the place is lent for the loop.
+fn for_view(inout ck: Ck, ex: Ex) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let base = shared_view_base(in ck, ex.x);
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = if base == NONE32 {
+        NONE32
+    } else {
+        place_of(in ck, base, inout path)
+    };
+    if root == NONE32 || lookup(in ck, root) == NONE32 {
+        ck.skip = true;
+        return hole;
+    }
+    let actual = expr(inout ck, ex.x);
+    if ck.skip || !is_slice(in ck, actual) {
+        ck.skip = true;
+        return hole;
+    }
+    let element = seq_elem(in ck, actual);
+    if unresolved(in ck.ctx.types, element) || mode(inout ck, element) != TyMode::Copy {
+        ck.skip = true;
+        return hole;
+    }
+    // The view reads its receiver (a shared loan, not a write).
+    let set = ck.shared_view_args.try_set(w(ex.x), true);
     for_body(inout ck, ex, element)
 }
 
@@ -5053,6 +5117,10 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     // A field path of a binding (`g.operations`) is a place too.
     if iter.kind == E_FIELD {
         return for_field_place(inout ck, ex);
+    }
+    // A whole view of a place (`v.as_slice()`, `s.as_bytes()`).
+    if iter.kind == E_CALL {
+        return for_view(inout ck, ex);
     }
     let slot = if base.kind == E_NAME {
         lookup(in ck, base.x)
@@ -5097,7 +5165,13 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     } else {
         seq_elem(in ck, b.ty)
     };
-    if mode(inout ck, element) != TyMode::Copy || unresolved(in ck.ctx.types, element) {
+    let lent_whole_seq = seq_place && iter.kind == E_NAME && is_seq(in ck, b.ty);
+    let element_ok = if lent_whole_seq {
+        lendable_element(inout ck, ex, element)
+    } else {
+        mode(inout ck, element) == TyMode::Copy && !unresolved(in ck.ctx.types, element)
+    };
+    if !element_ok {
         ck.skip = true;
         return hole;
     }
@@ -5109,6 +5183,7 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     };
     if ck.skip || actual != expected {
         ck.skip = true;
+        ck.lent_loop = false;
         return hole;
     }
     for_body(inout ck, ex, element)
@@ -7147,6 +7222,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     ck.r#out.push(32);
     put_u64(inout ck.r#out, end);
     ck.r#out.push(10);
+    declared_effect_rows(inout ck, sig, start, end);
     ck.inline_failures = false;
     let body_mark = ck.r#out.len();
     let mut no_hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
