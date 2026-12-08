@@ -84,6 +84,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-ffi-lowering/drops",
     "packages/vesper-ffi-lowering/emit",
     "packages/vesper-ffi-lowering/rewrite",
+    "packages/vesper-forge-engine",
     "packages/vesper-front",
     "packages/vesper-ir-check",
     "packages/vesper-ir-inline",
@@ -182,5 +183,6 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-verify-source/kernel-audit",
     "packages/vesper-vsys",
     "packages/vesper-wasm-backend",
+    "packages/vesper-wasm-input",
     "packages/vesper-wit-component",
 ]
