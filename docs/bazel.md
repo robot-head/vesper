@@ -232,6 +232,17 @@ touches (`AGENTS.md`).
 | [BuildBuddy Workflows](https://www.buildbuddy.io/docs/workflows-config) (`buildbuddy.yaml`) | Linux: `bazel test //...` (all tests, Clippy, rustfmt), Lean models, AArch64 QEMU checks, native executables, every acceptance script |
 | GitHub Actions (`.github/workflows/platforms.yml`) | macOS: `bazel test //...`, Lean models, acceptance scripts. Windows: `cargo clippy`, `cargo test`, Lean models (see above). BuildBuddy's hosted workflows are Linux-only |
 
+### Self-hosted executors
+
+Every `buildbuddy.yaml` action sets `self_hosted: true` and `pool: "workflows"`
+(#6759), so the workflow runs execute on our own BuildBuddy executors, not on
+BuildBuddy's hosted runners. The hosted tier ran out of runner quota
+(`quota exceeded for "remote_runners.execute.fixed_compute_nanos"`, every check
+`Failed to start`) and capped a run at 1h. The executors must be registered with
+`MY_POOL=workflows`. Each run reserves what its `resource_requests` ask for (8 CPU,
+25 to 32 GB, 60 GB disk), and a push starts 15 of them, so the hosts need room
+for several at once. The per-action `timeout` is 120m, a backstop.
+
 On BuildBuddy, compile actions and audited hermetic tests run on remote
 executors (`--config=rbe_build`). Host-dependent tests run in the workflow VM,
 which has Lean and QEMU installed. BuildBuddy adds its API key to workflow
