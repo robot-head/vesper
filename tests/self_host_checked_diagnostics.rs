@@ -873,6 +873,92 @@ fn field_place_for_loops_match_rust_or_decline() {
     );
 }
 
+/// `for x in v.as_slice()` / `for b in s.as_bytes()`: a shared whole view of a
+/// place, with copy elements. Each case is (source, Rust accepts it).
+const VIEW_METHOD_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(in s: Str) -> u64 { let mut t: u64 = 0; for b in s.as_bytes() { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn total(s: String) -> u64 { let mut t: u64 = 0; for b in s.as_bytes() { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(v.len())) }",
+        true,
+    ),
+    (
+        "struct G { ops: ChunkSeq[u64], name: u64 }\nfn total(g: G) -> u64 { let mut t: u64 = 0; for x in g.ops.as_slice() { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    // The body reads the viewed place: Rust accepts it, the proof declines.
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, widen_u64(v.len())); } t }",
+        false,
+    ),
+    // The body writes the viewed place (E0301).
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v.as_slice() { v.push(x); } }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v.as_slice() { v.clear(); } }",
+        false,
+    ),
+    // A mutable view is a loan, not a view.
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v.as_slice_mut() { } }",
+        false,
+    ),
+    // Non-copy elements cannot be viewed yet (E0213).
+    (
+        "fn total(v: ChunkSeq[String]) -> u64 { let mut t: u64 = 0; for s in v.as_slice() { t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+];
+
+const MIN_VIEW_METHOD_CERTIFIED: usize = 4;
+
+#[test]
+fn view_method_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in VIEW_METHOD_SOURCES.iter().enumerate() {
+        let name = format!("view method for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("view method for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_VIEW_METHOD_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
 #[test]
 fn sequence_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();
@@ -5390,6 +5476,25 @@ fn overlapping_canonical_impls_match_rust_or_decline() {
 /// each with whether the chain answers Rust's E0401 row (a function with a
 /// row tail may provide the effect through it: declined).
 const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
+    // An undeclared effect, or one given no type arguments, in a checked
+    // function's row: Rust's E0400 at the function, before the body's rows.
+    ("fn bad() -> u64 eff [Ghost] { true }", true),
+    ("fn bad() eff [Ghost] {}", true),
+    (
+        "effect G[T] { fn g() -> u64; } fn bad() -> u64 eff [G] { true }",
+        true,
+    ),
+    ("fn bad(a: u64, b: u64) -> u64 eff [Ghost] { a + b }", true),
+    (
+        "effect G[T] { fn g() -> u64; } fn bad() eff [Ghost, G] {}",
+        true,
+    ),
+    ("fn bad() eff [Fail[u64], Ghost] { Fail::raise(1) }", true),
+    // Arguments of the wrong count keep their own checks: declined.
+    (
+        "effect G[T] { fn g() -> u64; } fn bad() eff [G[u64, u64]] {}",
+        false,
+    ),
     (
         "struct Shared { hits: Atomic[u64] }\neffect Log { fn log(x: u64); }\nfn body(in s: Shared, i: u64) eff [Log] { Log::log(i) }\nfn main() -> u64 { let s = Shared { hits: Atomic::new(0) }; parallel_for(in s, 8, body); 0 }",
         false,
