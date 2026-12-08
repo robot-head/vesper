@@ -16,14 +16,37 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// One way of running a tool.
+/// One way of running a tool: in a fresh directory holding `files`, with
+/// these arguments and standard input. The bytes of every file in `outputs`
+/// afterwards (or that it is missing) are compared too.
 struct Case {
     args: &'static [&'static str],
     stdin: &'static [u8],
+    files: &'static [(&'static str, &'static [u8])],
+    outputs: &'static [&'static str],
 }
 
 const fn args(args: &'static [&'static str]) -> Case {
-    Case { args, stdin: b"" }
+    Case {
+        args,
+        stdin: b"",
+        files: &[],
+        outputs: &[],
+    }
+}
+
+/// A run of `args` over `files`, reading back `outputs`.
+const fn with_files(
+    args: &'static [&'static str],
+    files: &'static [(&'static str, &'static [u8])],
+    outputs: &'static [&'static str],
+) -> Case {
+    Case {
+        args,
+        stdin: b"",
+        files,
+        outputs,
+    }
 }
 
 /// A tool with a Vesper package: its name, the Rust binary, the package
@@ -92,12 +115,150 @@ const TRACEPARENT_CASES: &[Case] = &[
     args(&["--json", "--json", VALID]),
 ];
 
-const TOOLS: &[Tool] = &[Tool {
-    name: "traceparent",
-    rust: env!("CARGO_BIN_EXE_vesper-traceparent"),
-    package: "vesper-tool-traceparent",
-    cases: TRACEPARENT_CASES,
-}];
+const EXECUTABLE_BYTES: &[u8] = b"vesper";
+const ARTIFACT: &str = "artifact";
+const ARTIFACT_REPORT: &str = "artifact.tee.json";
+/// More than two BLAKE3 chunks of 1024 bytes, so the tree has an interior
+/// node (the SHA-384 and SHA-512 inputs are 96 and 128 bytes whatever the
+/// file holds).
+const MULTI_CHUNK_BYTES: &[u8] = &[0xa5; 3000];
+
+const TEE_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--help", "measure"]),
+    args(&[]),
+    args(&["measure"]),
+    args(&["measure", "a", "b"]),
+    args(&["other", "a"]),
+    args(&["bogus"]),
+    with_files(
+        &["measure", ARTIFACT],
+        &[(ARTIFACT, EXECUTABLE_BYTES)],
+        &[ARTIFACT_REPORT],
+    ),
+    with_files(
+        &["measure", ARTIFACT],
+        &[(ARTIFACT, b"")],
+        &[ARTIFACT_REPORT],
+    ),
+    with_files(
+        &["measure", ARTIFACT],
+        &[(ARTIFACT, MULTI_CHUNK_BYTES)],
+        &[ARTIFACT_REPORT],
+    ),
+    with_files(
+        &["measure", "./artifact"],
+        &[(ARTIFACT, EXECUTABLE_BYTES)],
+        &[ARTIFACT_REPORT],
+    ),
+    with_files(
+        &["measure", "dir/artifact"],
+        &[("dir/artifact", EXECUTABLE_BYTES)],
+        &["dir/artifact.tee.json"],
+    ),
+    with_files(
+        &["measure", "quote\"name"],
+        &[("quote\"name", EXECUTABLE_BYTES)],
+        &["quote\"name.tee.json"],
+    ),
+    with_files(&["measure", "missing"], &[], &["missing.tee.json"]),
+    with_files(
+        &["measure", "dir"],
+        &[("dir/file", b"x")],
+        &["dir.tee.json"],
+    ),
+];
+
+const JSON_INPUT: &str = "input.json";
+/// One byte past the CLI's 1 MiB bound.
+const OVER_LIMIT_JSON: &[u8] = &[b' '; 1_048_577];
+/// Exactly 1 MiB, so the size check passes and the parse fails.
+const AT_LIMIT_JSON: &[u8] = &[b' '; 1_048_576];
+/// Nesting of 64 arrays (the parser's depth budget) and of 65.
+const DEPTH_64_JSON: &[u8] = &json_nested::<128>(64);
+const DEPTH_65_JSON: &[u8] = &json_nested::<130>(65);
+
+/// `depth` opening brackets then as many closing ones.
+const fn json_nested<const N: usize>(depth: usize) -> [u8; N] {
+    let mut bytes = [b']'; N];
+    let mut at = 0;
+    while at < depth {
+        bytes[at] = b'[';
+        at += 1;
+    }
+    bytes
+}
+
+/// A run of `args` over `input.json` holding `contents`.
+macro_rules! json_case {
+    ($args:expr, $contents:expr $(,)?) => {
+        with_files($args, &[(JSON_INPUT, $contents)], &[])
+    };
+}
+
+const JSON_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["check", "--help"]),
+    args(&[]),
+    args(&["check"]),
+    args(&["check", "--json"]),
+    args(&["check", JSON_INPUT, "extra"]),
+    args(&["check", JSON_INPUT, "--bogus"]),
+    args(&["bogus", JSON_INPUT]),
+    args(&["check", "missing.json"]),
+    args(&["check", "missing.json", "--json"]),
+    with_files(&["check", "dir"], &[("dir/file", b"1")], &[]),
+    json_case!(&["check", JSON_INPUT], b"{\"a\":[1,2,{\"b\":null}]}"),
+    json_case!(
+        &["check", JSON_INPUT, "--json"],
+        b"{\"a\":[1,2,{\"b\":null}]}",
+    ),
+    json_case!(&["check", "--json", JSON_INPUT], b"[true]"),
+    json_case!(&["check", JSON_INPUT], b"\"text\""),
+    json_case!(&["check", JSON_INPUT], b"-1.5e3"),
+    json_case!(&["check", JSON_INPUT], b"null"),
+    json_case!(&["check", JSON_INPUT], b"  \n true \n"),
+    json_case!(&["check", JSON_INPUT], b""),
+    json_case!(&["check", JSON_INPUT, "--json"], b""),
+    json_case!(&["check", JSON_INPUT], b"[1,2"),
+    json_case!(&["check", JSON_INPUT, "--json"], b"[1,2"),
+    json_case!(&["check", JSON_INPUT], b"{\"a\":1,\"a\":2}"),
+    json_case!(&["check", JSON_INPUT, "--json"], b"{\"a\":1,\"a\":2}"),
+    json_case!(&["check", JSON_INPUT], b"{} x"),
+    json_case!(&["check", JSON_INPUT], b"[01]"),
+    json_case!(&["check", JSON_INPUT], b"\"\xff\""),
+    json_case!(&["check", JSON_INPUT], b"\"\\q\""),
+    json_case!(&["check", JSON_INPUT], b"\"\\ud800\""),
+    json_case!(&["check", JSON_INPUT], OVER_LIMIT_JSON),
+    json_case!(&["check", JSON_INPUT, "--json"], OVER_LIMIT_JSON),
+    json_case!(&["check", JSON_INPUT], AT_LIMIT_JSON),
+    json_case!(&["check", JSON_INPUT], DEPTH_64_JSON),
+    json_case!(&["check", JSON_INPUT, "--json"], DEPTH_64_JSON),
+    json_case!(&["check", JSON_INPUT], DEPTH_65_JSON),
+];
+
+const TOOLS: &[Tool] = &[
+    Tool {
+        name: "traceparent",
+        rust: env!("CARGO_BIN_EXE_vesper-traceparent"),
+        package: "vesper-tool-traceparent",
+        cases: TRACEPARENT_CASES,
+    },
+    Tool {
+        name: "tee",
+        rust: env!("CARGO_BIN_EXE_vesper-tee"),
+        package: "vesper-tool-tee",
+        cases: TEE_CASES,
+    },
+    Tool {
+        name: "json",
+        rust: env!("CARGO_BIN_EXE_vesper-json"),
+        package: "vesper-tool-json",
+        cases: JSON_CASES,
+    },
+];
 
 /// Where `packages/` is: beside the crate under Cargo, in the runfiles under
 /// Bazel.
@@ -121,16 +282,45 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn run(exe: &Path, case: &Case) -> std::process::Output {
+/// What a run left behind: its output and the bytes of each file in
+/// `outputs` (`None` when missing).
+#[derive(PartialEq, Debug)]
+struct Outcome {
+    status: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    outputs: Vec<Option<Vec<u8>>>,
+}
+
+/// Run `exe` on `case` inside the fresh directory `dir`.
+fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+    for (name, bytes) in case.files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
     let mut child = Command::new(exe)
         .args(case.args)
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
     child.stdin.take().unwrap().write_all(case.stdin).unwrap();
-    child.wait_with_output().unwrap()
+    let output = child.wait_with_output().unwrap();
+    Outcome {
+        status: output.status.code(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        outputs: case
+            .outputs
+            .iter()
+            .map(|name| fs::read(dir.join(name)).ok())
+            .collect(),
+    }
 }
 
 #[test]
@@ -169,19 +359,12 @@ fn vesper_tools_match_their_rust_twins() {
             String::from_utf8_lossy(&built.stderr)
         );
         for case in tool.cases {
-            let rust = run(Path::new(tool.rust), case);
-            let vesper = run(&exe, case);
+            let rust = run(Path::new(tool.rust), case, &dir.join("rust"));
+            let vesper = run(&exe, case, &dir.join("vesper"));
             if rust != vesper {
                 differences.push(format!(
-                    "vesper-{} {:?}\n  rust:   {:?} {:?} {:?}\n  vesper: {:?} {:?} {:?}",
-                    tool.name,
-                    case.args,
-                    rust.status.code(),
-                    String::from_utf8_lossy(&rust.stdout),
-                    String::from_utf8_lossy(&rust.stderr),
-                    vesper.status.code(),
-                    String::from_utf8_lossy(&vesper.stdout),
-                    String::from_utf8_lossy(&vesper.stderr),
+                    "vesper-{} {:?}\n  rust:   {rust:?}\n  vesper: {vesper:?}",
+                    tool.name, case.args,
                 ));
             }
         }
