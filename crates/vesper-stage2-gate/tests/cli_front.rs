@@ -1231,6 +1231,385 @@ fn tool_facts_answers_as_the_shipped_compiler() {
     });
 }
 
+/// The `--fuel` of the two `fuzz-serve` runs over each source: plenty, and
+/// too little for most evaluations.
+const FUZZ_FUELS: &[&str] = &["3000", "60"];
+/// The values the `eval` requests pass, by turns.
+const FUZZ_ARGUMENT_VALUES: &[u64] = &[0, 1, 7, 255, u64::MAX];
+/// The parameter types a fuzz target may take, as the carriers' names.
+const FUZZ_CARRIERS: &[&str] = &["i64", "u64", "u32", "u8", "bool"];
+/// The functions of one source the requests name.
+const FUZZ_FUNCTIONS_PER_SOURCE: usize = 3;
+/// The requests every run also sends, whatever the source.
+const FUZZ_FIXED_REQUESTS: &[&str] = &[
+    r#"{"op":"target","name":"no_such_function","role":"target"}"#,
+    r#"{"op":"tail","name":"no_such_function"}"#,
+    r#"{"op":"eval","name":"no_such_function","args":[]}"#,
+    r#"{"op":"eval","args":[]}"#,
+    r#"{"op":"eval","name":"x","args":[7]}"#,
+    r#"{"op":"eval","name":"x","args":[{"carrier":"f32","value":1}]}"#,
+    r#"{"op":"target","name":"x"}"#,
+    r#"{"op":"check"}"#,
+    r#"{"op":"bogus"}"#,
+    r#"{"name":"x"}"#,
+];
+/// At least this many `fuzz-serve` runs must answer (not decline).
+const MIN_FUZZ_SERVE_ANSWERS: usize = 100;
+
+/// `text` as a JSON string.
+fn json_text(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The functions of `source` that a fuzz campaign could target: their names
+/// and parameter carriers (no generics, every parameter a carrier).
+fn fuzz_functions(source: &str) -> Vec<(String, Vec<&'static str>)> {
+    let mut found = Vec::new();
+    for (at, _) in source.match_indices("fn ") {
+        if source[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let rest = &source[at + 3..];
+        let Some(open) = rest.find('(') else { continue };
+        let name = rest[..open].trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let Some(close) = rest[open..].find(')') else {
+            continue;
+        };
+        let params = &rest[open + 1..open + close];
+        let mut carriers = Vec::new();
+        let mut usable = true;
+        for param in params.split(',').filter(|p| !p.trim().is_empty()) {
+            let ty = param.rsplit(':').next().unwrap_or("").trim();
+            match FUZZ_CARRIERS.iter().find(|c| **c == ty) {
+                Some(carrier) => carriers.push(*carrier),
+                None => usable = false,
+            }
+        }
+        if usable {
+            found.push((name.to_string(), carriers));
+        }
+    }
+    found.truncate(FUZZ_FUNCTIONS_PER_SOURCE);
+    found
+}
+
+/// The request lines for the source `text`.
+fn fuzz_requests(text: &str) -> String {
+    let mut lines = vec![format!("{{\"op\":\"check\",\"text\":{}}}", json_text(text))];
+    for (n, (name, carriers)) in fuzz_functions(text).iter().enumerate() {
+        let quoted = json_text(name);
+        lines.push(format!(
+            "{{\"op\":\"target\",\"name\":{quoted},\"role\":\"target\"}}"
+        ));
+        lines.push(format!("{{\"op\":\"tail\",\"name\":{quoted}}}"));
+        for turn in 0..2 {
+            let args: Vec<String> = carriers
+                .iter()
+                .enumerate()
+                .map(|(i, carrier)| {
+                    let value =
+                        FUZZ_ARGUMENT_VALUES[(n + i + turn * 2) % FUZZ_ARGUMENT_VALUES.len()];
+                    let value = if *carrier == "bool" { value & 1 } else { value };
+                    format!("{{\"carrier\":\"{carrier}\",\"value\":{value}}}")
+                })
+                .collect();
+            lines.push(format!(
+                "{{\"op\":\"eval\",\"name\":{quoted},\"args\":[{}]}}",
+                args.join(",")
+            ));
+        }
+    }
+    lines.extend(FUZZ_FIXED_REQUESTS.iter().map(|r| r.to_string()));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+fn reference_with_stdin(exe: &Path, args: &[String], cwd: &Path, stdin: &[u8]) -> Answer {
+    use std::io::Write;
+    let mut child = Command::new(exe)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("run {}: {e}", exe.display()));
+    let mut input = child.stdin.take().expect("piped stdin");
+    let bytes = stdin.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = input.write_all(&bytes);
+    });
+    let out = child.wait_with_output().expect("wait");
+    writer.join().unwrap();
+    Answer {
+        code: out.status.code().map_or(u64::MAX, |c| c as u64),
+        stdout: out.stdout,
+        stderr: normalize_host_stderr(out.stderr),
+    }
+}
+
+/// `vesper tool-facts fuzz-serve` answers as the shipped compiler: the exit
+/// status, both streams, over the argument cases and a batch of requests to
+/// every corpus source at two fuel limits.
+fn check_fuzz_serve(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let fixtures = dir.join("fuzz-serve");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    let ok = fixtures.join("ok.ves");
+    std::fs::write(
+        &ok,
+        "pub fn add(a: u64, b: u64) -> u64 { a + b }\npub fn neg(x: i64, flip: bool) -> i64 { if flip { 0 - x } else { x } }\npub fn small(x: u8) -> u8 { x }\nfn spin(n: u64) -> u64 { if n == 0 { 0 } else { spin(n - 1) } }\nfn boom(x: u64) -> u64 { 1 / (x - x) }\nfn generic[T](x: T) -> T { x }\n",
+    )
+    .unwrap();
+    let broken = fixtures.join("broken.ves");
+    std::fs::write(&broken, SYNTAX_ERROR).unwrap();
+    let ok_text = std::fs::read_to_string(&ok).unwrap();
+    let ok_requests = format!(
+        "{}{{\"op\":\"eval\",\"name\":\"spin\",\"args\":[{{\"carrier\":\"u64\",\"value\":100000}}]}}\n{{\"op\":\"eval\",\"name\":\"boom\",\"args\":[{{\"carrier\":\"u64\",\"value\":3}}]}}\n{{\"op\":\"target\",\"name\":\"generic\",\"role\":\"shadow\"}}\n{{\"op\":\"target\",\"name\":\"spin\",\"role\":\"target\"}}\n",
+        fuzz_requests(&ok_text)
+    );
+    let ok_path = ok.to_string_lossy().into_owned();
+    let broken_path = broken.to_string_lossy().into_owned();
+    let missing_path = fixtures.join("missing.ves").to_string_lossy().into_owned();
+    let mut cases: Vec<(Vec<String>, String)> = vec![
+        (vec!["tool-facts", "fuzz-serve"], String::new()),
+        (vec!["tool-facts", "fuzz-serve", "--source"], String::new()),
+        (
+            vec!["tool-facts", "fuzz-serve", "--source", &ok_path],
+            String::new(),
+        ),
+        (
+            vec!["tool-facts", "fuzz-serve", "--fuel", "100"],
+            String::new(),
+        ),
+        (
+            vec![
+                "tool-facts",
+                "fuzz-serve",
+                "--source",
+                &ok_path,
+                "--fuel",
+                "x",
+            ],
+            String::new(),
+        ),
+        (
+            vec![
+                "tool-facts",
+                "fuzz-serve",
+                "--source",
+                &ok_path,
+                "--bogus",
+                "1",
+            ],
+            String::new(),
+        ),
+        (
+            vec![
+                "tool-facts",
+                "fuzz-serve",
+                "--source",
+                &missing_path,
+                "--fuel",
+                "100",
+            ],
+            String::new(),
+        ),
+        (
+            vec![
+                "tool-facts",
+                "fuzz-serve",
+                "--source",
+                &broken_path,
+                "--fuel",
+                "100",
+            ],
+            String::new(),
+        ),
+        (
+            vec![
+                "tool-facts",
+                "fuzz-serve",
+                "--source",
+                &ok_path,
+                "--fuel",
+                "100",
+            ],
+            String::new(),
+        ),
+        (
+            vec![
+                "tool-facts",
+                "fuzz-serve",
+                "--source",
+                &ok_path,
+                "--fuel",
+                "100",
+            ],
+            "not json\n".to_string(),
+        ),
+        (
+            vec![
+                "tool-facts",
+                "fuzz-serve",
+                "--source",
+                &ok_path,
+                "--fuel",
+                "100",
+            ],
+            ok_requests.replace('\n', "\r\n"),
+        ),
+        (
+            vec![
+                "tool-facts",
+                "fuzz-serve",
+                "--source",
+                &ok_path,
+                "--fuel",
+                "100",
+            ],
+            ok_requests.trim_end().to_string(),
+        ),
+    ]
+    .into_iter()
+    .map(|(args, stdin)| (args.into_iter().map(String::from).collect(), stdin))
+    .collect();
+    for fuel in FUZZ_FUELS {
+        cases.push((
+            [
+                "tool-facts",
+                "fuzz-serve",
+                "--source",
+                &ok_path,
+                "--fuel",
+                fuel,
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+            ok_requests.clone(),
+        ));
+    }
+    for rel in corpus(repo) {
+        let path = repo.join(&rel);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let requests = fuzz_requests(&text);
+        for fuel in FUZZ_FUELS {
+            cases.push((
+                [
+                    "tool-facts",
+                    "fuzz-serve",
+                    "--source",
+                    &path.to_string_lossy(),
+                    "--fuel",
+                    fuel,
+                ]
+                .iter()
+                .map(|a| a.to_string())
+                .collect(),
+                requests.clone(),
+            ));
+        }
+    }
+    let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
+    let mut shown = Vec::new();
+    for (args, stdin) in cases {
+        // The wasm build has no standard-input read: hand it the requests
+        // as a file.
+        let mut argv = vec!["vesper".to_string()];
+        argv.extend(args.iter().cloned());
+        if !stdin.is_empty() {
+            let requests = fixtures.join("requests.jsonl");
+            std::fs::write(&requests, &stdin).unwrap();
+            argv.push("--requests".to_string());
+            argv.push(requests.to_string_lossy().into_owned());
+        }
+        let ours = cli
+            .prepared
+            .answer_with_stdin(&argv, dir, &[])
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        if is_decline(&ours, &args) {
+            declined += 1;
+            continue;
+        }
+        answered += 1;
+        let theirs = reference_with_stdin(exe, &args, dir, stdin.as_bytes());
+        if ours != theirs {
+            mismatches += 1;
+            if shown.len() < MAX_SHOWN {
+                shown.push(format!(
+                    "vesper {}\nstdin:\n{}\n=== ours\n{}=== shipped\n{}",
+                    args.join(" "),
+                    stdin.chars().take(600).collect::<String>(),
+                    show(&ours),
+                    show(&theirs),
+                ));
+            }
+        }
+    }
+    eprintln!("fuzz-serve: {answered} answered ({mismatches} differ), {declined} declined");
+    assert!(
+        mismatches == 0,
+        "{mismatches} fuzz-serve answers differ from the shipped compiler:\n{}",
+        shown.join("\n")
+    );
+    assert!(
+        answered >= MIN_FUZZ_SERVE_ANSWERS,
+        "{answered} fuzz-serve runs answered, fewer than {MIN_FUZZ_SERVE_ANSWERS}"
+    );
+}
+
+#[test]
+fn fuzz_serve_answers_as_the_shipped_compiler() {
+    with_large_stack(|| {
+        let Some(exe) = std::env::var_os(REFERENCE_ENV)
+            .or_else(|| std::env::var_os(DEFAULT_COMPILER_ENV))
+            .map(PathBuf::from)
+        else {
+            assert!(
+                !bazel(),
+                "set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} under Bazel"
+            );
+            eprintln!(
+                "skipped: set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} to the shipped vesper"
+            );
+            return;
+        };
+        let exe = std::path::absolute(&exe).unwrap();
+        let repo = repo();
+        let dir = fresh("fuzz-serve");
+        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        check_fuzz_serve(&cli, &exe, &repo, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
 #[test]
 fn cli_front_answers_as_the_shipped_compiler() {
     with_large_stack(|| {

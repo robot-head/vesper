@@ -1,0 +1,800 @@
+// `vesper tool-facts fuzz-serve --source FILE --fuel STEPS` in the Rust-free
+// vesper (#6650, part of #6604): the compiler half of `vesper fuzz` and
+// `vesper verify --refute`, as src/tool_facts_fuzz.rs serves it. One process
+// checks the module once, then answers one JSON request per standard input
+// line with one JSON response per output line until the input closes.
+//
+// Requests answered: `target`, `tail`, `eval` and `check`. `native`,
+// `coverage` and `coverage_run` need the native batch backend and its
+// coverage instrumentation, which Vesper does not have yet: they answer an
+// error of their own kind (`compile_error` for `native`, else `error`), so a
+// campaign without `--native` or `--native-coverage` runs as it does on the
+// shipped compiler. A module that does not parse or check is declined before
+// the first response (the shipped compiler answers the diagnostics' count
+// and first message).
+use @vesper/driver::{Args, args_count, eq};
+use @vesper/driver-front::{error_word, is_failure, text, world_decls};
+use @vesper/driver-front::check::{check};
+use @vesper/driver-front::front::{diagnostic_count, parse_for};
+use @vesper/driver-front::host::{dh_close, dh_open, dh_parsed, host_session_new};
+use @vesper/driver-front::world::{
+    World, function, function_names_json, has_effects, is_none, world_of
+};
+use @vesper/cli-commands::{arg, byte_at, delegate, fail, io_error_text, json_string, utf8};
+use @vesper/json-doc::json::{
+    Doc, OBJECT, STRING, failed, field, item, items, kind, parse, put_error, put_str_of, root,
+    str_is, u64_value
+};
+use @vesper/ast::{Ast, FnNode, ItemNode, ParamNode, list_len, list_at, expr_at, type_name};
+use @vesper/ast::lower::{lower_source};
+use @vesper/run::{
+    CARRIER_BOOL, CARRIER_I64, CARRIER_U32, CARRIER_U64, CARRIER_U8, RUN_DECLINED, RUN_ERROR,
+    WIRE_BOOL, WIRE_INT, run_wire
+};
+use @vesper/run-input::{run_input_bytes};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/fs::{IoError, read_path, read_stdin_some, write_stdout};
+use @vesper-std/intern::{symbol_from_id};
+use super::tool_facts::{Parsed, append_decimal, message_of, parse_u64};
+
+// The kind, as the tools spell it, and its options.
+const OPTION_SOURCE: Str = "--source";
+const OPTION_FUEL: Str = "--fuel";
+// Not in the Rust loop: read the requests from this file instead of standard
+// input (the gate harness's wasm build has no standard-input read).
+const OPTION_REQUESTS: Str = "--requests";
+// The command's own arguments follow its name and the kind.
+const ARG_KIND: u64 = 1;
+const ARG_FIRST_OPTION: u64 = 2;
+const KIND_FUZZ_SERVE: Str = "fuzz-serve";
+// What this build answers where the shipped compiler runs native code.
+const NATIVE_NOT_YET: Str = "not yet in the Rust-free vesper (#6650)";
+// `Item`'s kind of a function, and a name that is no node.
+const ITEM_FUNCTION: u8 = 2;
+const NONE: u32 = 4294967295;
+// The request pipe is read this many bytes at a time.
+const READ_CHUNK: u64 = 65536;
+// A failed read or write, as the loop's result.
+const IO_FAILED: u64 = 18446744073709551615;
+// `Pass::In` of `ParamNode`.
+const PASS_IN: u8 = 0;
+// Bytes of source text.
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const CLOSE_BRACE: u8 = 125;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const VERTICAL_TAB: u8 = 11;
+const FORM_FEED: u8 = 12;
+
+// The module the campaign targets and what the loop keeps between requests:
+// the evaluator inputs loaded so far, each function's name ending at its
+// entry of `name_ends` in `names` and its input at its entry of `input_ends`
+// in `inputs`.
+struct Served {
+    source: ChunkSeq[u8],
+    ast: Ast,
+    world: World,
+    fuel: u64,
+    names: ChunkSeq[u8],
+    name_ends: ChunkSeq[u64],
+    inputs: ChunkSeq[u8],
+    input_ends: ChunkSeq[u64],
+}
+
+// A module after the parse and check: its world, or that this build does not
+// answer it.
+enum Loaded {
+    LoadedWorld(World),
+    LoadRefused,
+}
+
+// The checked world of `source`, or `LoadRefused` for a module with
+// diagnostics (or one the Vesper checker declines).
+fn load(in source: ChunkSeq[u8]) -> Loaded eff [Ffi[StdEnv], Ffi[HybridDriver]] {
+    let source_text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Loaded::LoadRefused,
+    };
+    let words = parse_for(in source_text.as_str(), false);
+    if diagnostic_count(in words) != 0 {
+        return Loaded::LoadRefused;
+    }
+    let mut s = host_session_new();
+    if !dh_open(inout s, in "".as_bytes()) {
+        return Loaded::LoadRefused;
+    }
+    let parsed = dh_parsed(inout s, in words.as_slice(), in source.as_slice());
+    if is_failure(parsed) {
+        return Loaded::LoadRefused;
+    }
+    let checked = check(inout s);
+    if is_failure(checked) || checked != 0 {
+        return Loaded::LoadRefused;
+    }
+    let decls = world_decls(inout s, in source.as_slice(), true);
+    if is_failure(decls) {
+        return Loaded::LoadRefused;
+    }
+    let world = world_of(text(in s));
+    dh_close(inout s);
+    Loaded::LoadedWorld(world)
+}
+
+// `{"error":<message>}` appended to `answer`.
+fn put_error_answer(inout answer: ChunkSeq[u8], in message: Slice[u8]) {
+    answer.extend(in "{\"error\":".as_bytes());
+    json_string(inout answer, in message);
+    answer.extend(in "}".as_bytes());
+}
+
+// The text of name `sym` of `ast`.
+fn name_text(in ast: Ast, sym: u32) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if sym == NONE {
+        return r#out;
+    }
+    let (start, end) = ast.names.span(symbol_from_id(sym));
+    for i in start..end {
+        r#out.push(ast.names.text_byte(i).unwrap_or(0));
+    }
+    r#out
+}
+
+// The function item `name` of the module: its node, or `NONE`.
+fn find_function(in ast: Ast, in name: Slice[u8]) -> u32 {
+    let symbol = match ast.names.lookup_view(in name) {
+        Option::Some(sym) => sym,
+        Option::None => return NONE,
+    };
+    for i in 0..ast.m_items.len() {
+        let item_id = ast.m_items.try_get(i).unwrap_or(NONE);
+        let node = ast.items
+            .get_or(idx_from_raw[ItemNode](item_id), ItemNode { kind: 0, node: NONE });
+        if node.kind != ITEM_FUNCTION {
+            continue;
+        }
+        let f = fn_node(in ast, node.node);
+        if f.name == symbol.id() {
+            return node.node;
+        }
+    }
+    NONE
+}
+
+fn fn_node(in ast: Ast, f: u32) -> FnNode {
+    ast.fns.get_or(
+        idx_from_raw[FnNode](f),
+        FnNode {
+            name: NONE,
+            fip: false,
+            generics: 0,
+            params: 0,
+            result: NONE,
+            effects: NONE,
+            body: NONE,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn param_node(in ast: Ast, p: u32) -> ParamNode {
+    ast.params.get_or(
+        idx_from_raw[ParamNode](p),
+        ParamNode {
+            name: NONE,
+            pass: 0,
+            projections: 0,
+            projection_passes: 0,
+            ty: NONE,
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+// The carrier of an argument type name: its code, or `NONE_CARRIER`.
+const NONE_CARRIER: u8 = 255;
+
+fn carrier_code(in name: Slice[u8]) -> u8 {
+    if eq(in name, in "i64") {
+        CARRIER_I64
+    } else if eq(in name, in "u64") {
+        CARRIER_U64
+    } else if eq(in name, in "u32") {
+        CARRIER_U32
+    } else if eq(in name, in "u8") {
+        CARRIER_U8
+    } else if eq(in name, in "bool") {
+        CARRIER_BOOL
+    } else {
+        NONE_CARRIER
+    }
+}
+
+// A `bool` as JSON writes it.
+fn truth(value: bool) -> Str {
+    if value { "true" } else { "false" }
+}
+
+// `<role> '<name>' ` as the start of a message.
+fn subject(in role: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in role);
+    r#out.extend(in " '".as_bytes());
+    r#out.extend(in name);
+    r#out.extend(in "' ".as_bytes());
+    r#out
+}
+
+// `target` of src/tool_facts_fuzz.rs: the function's parameter carriers, its
+// result type and whether it declares effects, or why it cannot be a target.
+fn target(in served: Served, in name: Slice[u8], in role: Slice[u8], inout answer: ChunkSeq[u8]) {
+    let at = function(in served.world, in name);
+    let node = find_function(in served.ast, in name);
+    if is_none(at) || node == NONE {
+        let mut message = subject(in role, in name);
+        message.extend(in "is not a function of the module".as_bytes());
+        // The shipped text has no quote before the colon.
+        put_error_answer(inout answer, in message.as_slice());
+        return;
+    }
+    let f = fn_node(in served.ast, node);
+    if list_len(in served.ast, f.generics) != 0 {
+        let mut message = subject(in role, in name);
+        message.extend(in "is generic; fuzz a concrete instance".as_bytes());
+        put_error_answer(inout answer, in message.as_slice());
+        return;
+    }
+    let mut carriers: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    carriers.extend(in "[".as_bytes());
+    for i in 0..list_len(in served.ast, f.params) {
+        let p = param_node(in served.ast, list_at(in served.ast, f.params, i));
+        let parameter = name_text(in served.ast, p.name);
+        if p.pass != PASS_IN {
+            let mut message = subject(in role, in name);
+            message.extend(in "parameter '".as_bytes());
+            message.extend(in parameter.as_slice());
+            message.extend(in "' is not passed by value".as_bytes());
+            put_error_answer(inout answer, in message.as_slice());
+            return;
+        }
+        let carrier = name_text(in served.ast, type_name(in served.ast, p.ty));
+        if carrier_code(in carrier.as_slice()) == NONE_CARRIER {
+            let mut message = subject(in role, in name);
+            message.extend(in "parameter '".as_bytes());
+            message.extend(in parameter.as_slice());
+            message.extend(in "' has type ".as_bytes());
+            message.extend(in carrier.as_slice());
+            message.extend(in "; supported: i64, u64, u32, u8, bool".as_bytes());
+            put_error_answer(inout answer, in message.as_slice());
+            return;
+        }
+        if i != 0 {
+            carriers.extend(in ",".as_bytes());
+        }
+        json_string(inout carriers, in carrier.as_slice());
+    }
+    carriers.extend(in "]".as_bytes());
+    if f.body == NONE {
+        let mut message = subject(in role, in name);
+        message.extend(in "has no body".as_bytes());
+        put_error_answer(inout answer, in message.as_slice());
+        return;
+    }
+    answer.extend(in "{\"carriers\":".as_bytes());
+    answer.extend(in carriers.as_slice());
+    answer.extend(in ",\"effectful\":".as_bytes());
+    answer.extend(in truth(has_effects(in served.world, at)).as_bytes());
+    answer.extend(in ",\"result\":".as_bytes());
+    let result = name_text(in served.ast, type_name(in served.ast, f.result));
+    json_string(inout answer, in result.as_slice());
+    answer.extend(in "}".as_bytes());
+}
+
+fn is_space(byte: u8) -> bool {
+    byte == SPACE
+        || byte == TAB
+        || byte == LINE_FEED
+        || byte == VERTICAL_TAB
+        || byte == FORM_FEED
+        || byte == CARRIAGE_RETURN
+}
+
+// `tail` of src/tool_facts_fuzz.rs: the signature text after the parameter
+// list, taken from the source.
+fn tail(in served: Served, in name: Slice[u8], inout answer: ChunkSeq[u8]) {
+    let at = function(in served.world, in name);
+    let node = find_function(in served.ast, in name);
+    if is_none(at) || node == NONE {
+        put_error_answer(inout answer, in "target is not a function of the module".as_bytes());
+        return;
+    }
+    let f = fn_node(in served.ast, node);
+    if f.body == NONE {
+        put_error_answer(inout answer, in "target has no body".as_bytes());
+        return;
+    }
+    let body_start = widen_u64(expr_at(in served.ast, f.body).start);
+    let start = widen_u64(f.start);
+    if start > body_start || body_start > served.source.len() {
+        put_error_answer(inout answer, in "target span is outside the source".as_bytes());
+        return;
+    }
+    let source = served.source.as_slice();
+    let mut open = body_start;
+    for i in start..body_start {
+        if byte_at(in source, i) == OPEN_PAREN {
+            open = i;
+            break;
+        }
+    }
+    if open >= body_start {
+        put_error_answer(inout answer, in "target header has no parameter list".as_bytes());
+        return;
+    }
+    let mut depth: u64 = 0;
+    let mut close = body_start;
+    for i in open..body_start {
+        let byte = byte_at(in source, i);
+        if byte == OPEN_PAREN {
+            depth = wrapping_add(depth, 1);
+        } else if byte == CLOSE_PAREN {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                close = i;
+                break;
+            }
+        }
+    }
+    if close >= body_start {
+        put_error_answer(inout answer, in "unbalanced target parameter list".as_bytes());
+        return;
+    }
+    let mut from = wrapping_add(close, 1);
+    let mut to = body_start;
+    for _ in start..body_start {
+        if from < to && is_space(byte_at(in source, from)) {
+            from = wrapping_add(from, 1);
+        }
+    }
+    for _ in start..body_start {
+        if from < to && is_space(byte_at(in source, wrapping_sub(to, 1))) {
+            to = wrapping_sub(to, 1);
+        }
+    }
+    answer.extend(in "{\"tail\":".as_bytes());
+    json_string(inout answer, in source[from..to]);
+    answer.extend(in "}".as_bytes());
+}
+
+// The end of the range `i` of `ends` (ranges are laid end to end).
+fn range_end(in ends: ChunkSeq[u64], i: u64) -> u64 {
+    ends.try_get(i).unwrap_or(0)
+}
+
+fn range_start(in ends: ChunkSeq[u64], i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        range_end(in ends, wrapping_sub(i, 1))
+    }
+}
+
+// The evaluator's input for the function `name`, loaded once and kept: its
+// index among the inputs.
+fn input_of(inout served: Served, in name: Slice[u8]) -> Option[u64] {
+    for i in 0..served.name_ends.len() {
+        let start = range_start(in served.name_ends, i);
+        let end = range_end(in served.name_ends, i);
+        if eq(in served.names.as_slice()[start..end], in name) {
+            return Option::Some(i);
+        }
+    }
+    let source_text = String::from_utf8(in served.source.as_slice())?;
+    let entry_text = String::from_utf8(in name)?;
+    let input = run_input_bytes(in source_text.as_str(), in entry_text.as_str(), served.fuel)?;
+    served.names.extend(in name);
+    served.name_ends.push(served.names.len());
+    served.inputs.extend(in input.as_slice());
+    served.input_ends.push(served.inputs.len());
+    Option::Some(wrapping_sub(served.name_ends.len(), 1))
+}
+
+// The `{carrier, value}` arguments of a request: their carrier codes and
+// machine values, or the error the shipped compiler answers.
+fn wire_arguments(
+    in doc: Doc,
+    request: u64,
+    inout carriers: ChunkSeq[u8],
+    inout values: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
+    let mut refusal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let args = field(in doc, request, "args");
+    for i in 0..items(in doc, args) {
+        let argument = item(in doc, args, i);
+        let carrier = field(in doc, argument, "carrier");
+        if kind(in doc, argument) != OBJECT || kind(in doc, carrier) != STRING {
+            refusal.extend(in "fuzz-serve: argument without a carrier".as_bytes());
+            return refusal;
+        }
+        let mut text_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_str_of(inout text_bytes, in doc, carrier);
+        let code = carrier_code(in text_bytes.as_slice());
+        if code == NONE_CARRIER {
+            refusal = message_of("fuzz-serve: unknown carrier '", in text_bytes.as_slice(), "'");
+            return refusal;
+        }
+        carriers.push(code);
+        values.push(u64_value(in doc, field(in doc, argument, "value")).unwrap_or(0));
+    }
+    refusal
+}
+
+// `eval`: one evaluator call, the fuel reset first.
+fn eval(inout served: Served, in doc: Doc, request: u64, inout answer: ChunkSeq[u8]) {
+    let mut carriers: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let refused = wire_arguments(in doc, request, inout carriers, inout values);
+    if refused.len() != 0 {
+        put_error_answer(inout answer, in refused.as_slice());
+        return;
+    }
+    let name_node = field(in doc, request, "name");
+    if kind(in doc, name_node) != STRING {
+        put_error_answer(inout answer, in "fuzz-serve request without 'name'".as_bytes());
+        return;
+    }
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout name, in doc, name_node);
+    if is_none(function(in served.world, in name.as_slice())) {
+        let message = message_of("unknown function '", in name.as_slice(), "'");
+        answer.extend(in "{\"err\":".as_bytes());
+        json_string(inout answer, in message.as_slice());
+        answer.extend(in "}".as_bytes());
+        return;
+    }
+    let slot = match input_of(inout served, in name.as_slice()) {
+        Option::Some(i) => i,
+        Option::None => {
+            put_error_answer(inout answer, in NATIVE_NOT_YET.as_bytes());
+            return;
+        },
+    };
+    let input_start = range_start(in served.input_ends, slot);
+    let input_end = range_end(in served.input_ends, slot);
+    let run = run_wire(
+        in served.inputs.as_slice()[input_start..input_end],
+        in carriers.as_slice(),
+        in values.as_slice()
+    );
+    if run.status == RUN_DECLINED {
+        put_error_answer(inout answer, in run.message.as_slice());
+        return;
+    }
+    if run.status == RUN_ERROR {
+        answer.extend(in "{\"err\":".as_bytes());
+        json_string(inout answer, in run.message.as_slice());
+        answer.extend(in "}".as_bytes());
+        return;
+    }
+    answer.extend(in "{\"ok\":".as_bytes());
+    json_string(inout answer, in run.message.as_slice());
+    if run.kind == WIRE_INT || run.kind == WIRE_BOOL {
+        answer.extend(in ",\"machine\":".as_bytes());
+        append_decimal(inout answer, run.machine);
+    }
+    if run.kind == WIRE_BOOL {
+        answer.extend(in ",\"bool\":".as_bytes());
+        answer.extend(in truth(run.machine != 0).as_bytes());
+    }
+    answer.extend(in "}".as_bytes());
+}
+
+// `check`: the function names of a module, or why this build cannot say.
+fn check_text(
+    in doc: Doc,
+    request: u64,
+    inout answer: ChunkSeq[u8]
+) eff [Ffi[StdEnv], Ffi[HybridDriver]] {
+    let text_node = field(in doc, request, "text");
+    if kind(in doc, text_node) != STRING {
+        put_error_answer(inout answer, in "fuzz-serve request without 'text'".as_bytes());
+        return;
+    }
+    let mut module_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_str_of(inout module_text, in doc, text_node);
+    match load(in module_text) {
+        Loaded::LoadedWorld(world) => {
+            answer.extend(in "{\"functions\":".as_bytes());
+            function_names_json(in world, inout answer);
+            answer.extend(in "}".as_bytes());
+        },
+        Loaded::LoadRefused => put_error_answer(inout answer, in NATIVE_NOT_YET.as_bytes()),
+    }
+}
+
+// The name of a request's string field (`name`, `role`).
+fn string_field(in doc: Doc, request: u64, in key: Str, inout r#out: ChunkSeq[u8]) -> bool {
+    let node = field(in doc, request, key);
+    if kind(in doc, node) != STRING {
+        return false;
+    }
+    put_str_of(inout r#out, in doc, node);
+    true
+}
+
+// One request line's response, appended to `answer`: false when the line is
+// not JSON, with the process's error in `answer`.
+fn answer_line(
+    inout served: Served,
+    in line: Slice[u8],
+    inout answer: ChunkSeq[u8]
+) -> bool eff [Ffi[StdEnv], Ffi[HybridDriver]] {
+    let doc = parse(in line);
+    if failed(in doc) {
+        answer.extend(in "fuzz-serve: ".as_bytes());
+        put_error(inout answer, in doc, in line);
+        return false;
+    }
+    let request = root(in doc);
+    let mut op: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !string_field(in doc, request, "op", inout op) {
+        // The shipped loop reads each line straight into its request
+        // shape: a request without `op` ends the loop with serde's error,
+        // positioned just past the closing brace.
+        let mut past = line.len();
+        while past > 0 && byte_at(in line, wrapping_sub(past, 1)) != CLOSE_BRACE {
+            past = wrapping_sub(past, 1);
+        }
+        answer.extend(in "fuzz-serve: missing field `op` at line 1 column ".as_bytes());
+        append_decimal(inout answer, past);
+        return false;
+    }
+    let op_name = op.as_slice();
+    if eq(in op_name, in "eval") {
+        eval(inout served, in doc, request, inout answer);
+    } else if eq(in op_name, in "native") {
+        answer.extend(in "{\"compile_error\":".as_bytes());
+        json_string(inout answer, in NATIVE_NOT_YET.as_bytes());
+        answer.extend(in "}".as_bytes());
+    } else if eq(in op_name, in "target") || eq(in op_name, in "tail") {
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut role: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !string_field(in doc, request, "name", inout name) {
+            put_error_answer(inout answer, in "fuzz-serve request without 'name'".as_bytes());
+        } else if eq(in op_name, in "tail") {
+            tail(in served, in name.as_slice(), inout answer);
+        } else if !string_field(in doc, request, "role", inout role) {
+            put_error_answer(inout answer, in "fuzz-serve request without 'role'".as_bytes());
+        } else {
+            target(in served, in name.as_slice(), in role.as_slice(), inout answer);
+        }
+    } else if eq(in op_name, in "check") {
+        check_text(in doc, request, inout answer);
+    } else if eq(in op_name, in "coverage") || eq(in op_name, in "coverage_run") {
+        put_error_answer(inout answer, in NATIVE_NOT_YET.as_bytes());
+    } else {
+        let message = message_of("fuzz-serve: unknown request '", in op_name, "'");
+        put_error_answer(inout answer, in message.as_slice());
+    }
+    true
+}
+
+// A response and its newline on standard output: 0, or the error word.
+fn respond(in answer: Slice[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in answer);
+    line.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stdout(in line.as_slice());
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    }
+}
+
+// The exit status after a last response: 0, or the write's failure.
+fn finished(in answer: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+    if respond(in answer) != 0 {
+        return fail(in "failed writing the response".as_bytes());
+    }
+    0
+}
+
+// More bytes of standard input appended to `pending`: how many came (0 at the
+// end of input), or `IO_FAILED`.
+fn fill(inout pending: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs]] {
+    let at = pending.len();
+    pending.resize(wrapping_add(at, READ_CHUNK), 0);
+    let got = handle Fail[IoError] in {
+        read_stdin_some(inout pending, at)
+    } with {
+        return v => v,
+        raise(_e, _) => IO_FAILED,
+    };
+    if got == IO_FAILED {
+        pending.truncate(at);
+        return IO_FAILED;
+    }
+    pending.truncate(wrapping_add(at, got));
+    got
+}
+
+// The campaign: the source and fuel options, the module's check, then the
+// request loop. `delegate()` for a module this build does not check.
+pub fn run_fuzz_serve(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let n = args_count(in args);
+    let mut source_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut has_source = false;
+    let mut fuel: u64 = 0;
+    let mut has_fuel = false;
+    let mut requests_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut has_requests = false;
+    let mut i = ARG_FIRST_OPTION;
+    loop {
+        if i >= n {
+            break;
+        }
+        let option = arg(in args, i);
+        let name = option.as_slice();
+        i = wrapping_add(i, 1);
+        if !eq(in name, in OPTION_SOURCE)
+            && !eq(in name, in OPTION_FUEL)
+            && !eq(in name, in OPTION_REQUESTS)
+        {
+            let line = message_of("unknown fuzz-serve option '", in name, "'");
+            return fail(in line.as_slice());
+        }
+        if i >= n {
+            let line = message_of("", in name, " requires a value");
+            return fail(in line.as_slice());
+        }
+        let value = arg(in args, i);
+        i = wrapping_add(i, 1);
+        if eq(in name, in OPTION_SOURCE) {
+            source_path = value;
+            has_source = true;
+        } else if eq(in name, in OPTION_REQUESTS) {
+            requests_path = value;
+            has_requests = true;
+        } else {
+            let parsed = parse_u64(in value.as_slice());
+            if parsed.message.len() != 0 {
+                let line = message_of("--fuel: ", in parsed.message.as_bytes(), "");
+                return fail(in line.as_slice());
+            }
+            fuel = parsed.value;
+            has_fuel = true;
+        }
+    }
+    if !has_source {
+        return fail(in "fuzz-serve requires --source <path>".as_bytes());
+    }
+    if !has_fuel {
+        return fail(in "fuzz-serve requires --fuel <steps>".as_bytes());
+    }
+    let mut answer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let read_error = handle Fail[IoError] in {
+        source = read_path(in source_path.as_slice());
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if read_error != 0 {
+        let detail = io_error_text(wrapping_sub(read_error, 2));
+        put_error_answer(inout answer, in detail.as_slice());
+        return finished(in answer.as_slice());
+    }
+    if !utf8(in source.as_slice()) {
+        put_error_answer(inout answer, in "stream did not contain valid UTF-8".as_bytes());
+        return finished(in answer.as_slice());
+    }
+    let world = match load(in source) {
+        Loaded::LoadedWorld(w) => w,
+        Loaded::LoadRefused => return delegate(),
+    };
+    let source_text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return delegate(),
+    };
+    let ast = lower_source(in source_text.as_str()).ast;
+    let mut served = Served {
+        source: source,
+        ast: ast,
+        world: world,
+        fuel: fuel,
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        inputs: ChunkSeq::new[u8](),
+        input_ends: ChunkSeq::new[u64](),
+    };
+    if respond(in "{\"ready\":true}".as_bytes()) != 0 {
+        return fail(in "failed writing the response".as_bytes());
+    }
+    let mut pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut consumed: u64 = 0;
+    let mut ended = false;
+    if has_requests {
+        let read_failed = handle Fail[IoError] in {
+            pending = read_path(in requests_path.as_slice());
+            false
+        } with {
+            return v => v,
+            raise(_e, _) => true,
+        };
+        if read_failed {
+            return fail(in "failed reading the requests".as_bytes());
+        }
+        ended = true;
+    }
+    loop {
+        // The next line of `pending[consumed..]`.
+        let mut line_end = pending.len();
+        let mut found = false;
+        for k in consumed..pending.len() {
+            if byte_at(in pending.as_slice(), k) == LINE_FEED {
+                line_end = k;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            if ended {
+                if consumed >= pending.len() {
+                    break;
+                }
+            } else {
+                let got = fill(inout pending);
+                if got == IO_FAILED {
+                    return fail(in "failed reading the requests".as_bytes());
+                }
+                if got == 0 {
+                    ended = true;
+                }
+                continue;
+            }
+        }
+        let mut stop = line_end;
+        if stop > consumed
+            && byte_at(in pending.as_slice(), wrapping_sub(stop, 1)) == CARRIAGE_RETURN
+        {
+            stop = wrapping_sub(stop, 1);
+        }
+        let mut response: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let proceed = answer_line(
+            inout served,
+            in pending.as_slice()[consumed..stop],
+            inout response
+        );
+        if !proceed {
+            return fail(in response.as_slice());
+        }
+        if respond(in response.as_slice()) != 0 {
+            return fail(in "failed writing the response".as_bytes());
+        }
+        consumed = wrapping_add(line_end, 1);
+        // Keep the unread tail small.
+        if consumed >= pending.len() {
+            pending.clear();
+            consumed = 0;
+        }
+    }
+    0
+}
+
+// Whether `vesper tool-facts ...` (`args`: the command, then the kind) asks
+// for the request loop rather than one document.
+pub fn is_fuzz_serve(in args: Args) -> bool {
+    if args_count(in args) <= ARG_KIND {
+        return false;
+    }
+    let kind_name = arg(in args, ARG_KIND);
+    eq(in kind_name.as_slice(), in KIND_FUZZ_SERVE)
+}
