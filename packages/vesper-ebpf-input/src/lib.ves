@@ -10,7 +10,9 @@
 // whose types are ids of the lowered context) and the spans of the
 // declarations, which the lowering does not keep and the parsed module does.
 
-use @vesper/ast::{AdtNode, Ast, EffectDeclNode, FnNode, ItemNode, list_at, list_len, none};
+use @vesper/ast::{
+    AdtNode, Ast, EffectDeclNode, FnNode, ImplNode, ItemNode, list_at, list_len, none, type_name
+};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind};
@@ -27,6 +29,10 @@ use @vesper-std/intern::{symbol_from_id};
 const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_EFFECT: u8 = 3;
+const ITEM_IMPL: u8 = 4;
+
+// The `:` of a method's `<type>::<name>` key.
+const COLON: u8 = 58;
 
 // A span the parsed module does not give (a declaration it does not name).
 const NO_SPAN: u64 = 0;
@@ -74,6 +80,10 @@ fn fn_node(in a: Ast, i: u32) -> FnNode {
     )
 }
 
+fn impl_node(in a: Ast, i: u32) -> ImplNode {
+    a.impls.get_or(idx_from_raw[ImplNode](i), ImplNode { ty: none(), generics: none(), methods: none() })
+}
+
 fn effect_decl_node(in a: Ast, i: u32) -> EffectDeclNode {
     a.effect_decls.get_or(
         idx_from_raw[EffectDeclNode](i),
@@ -101,6 +111,62 @@ fn same_name(in a: Ast, id: u32, in names: Names, sym: u32) -> bool {
         }
     }
     true
+}
+
+// Whether the parsed module's name `id` spells the bytes of `names`' `sym` from
+// byte `at` on, for its own length.
+fn spells_at(in a: Ast, id: u32, in names: Names, sym: u32, at: u64) -> bool {
+    let (from, to) = a.names.span(symbol_from_id(id));
+    for i in 0..wrapping_sub(to, from) {
+        if a.names.text_byte(wrapping_add(from, i)).unwrap_or(0)
+            != names.byte(sym, wrapping_add(at, i))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn name_len(in a: Ast, id: u32) -> u64 {
+    let (from, to) = a.names.span(symbol_from_id(id));
+    wrapping_sub(to, from)
+}
+
+// Whether `sym` is the key `<type>::<method>` (`check-collect`'s) of the
+// method `method` of an `impl` block for the type named `ty`.
+fn same_method(in a: Ast, ty: u32, method: u32, in names: Names, sym: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let ty_len = name_len(in a, ty);
+    let at = wrapping_add(ty_len, 2);
+    if wrapping_add(at, name_len(in a, method)) != names.size(sym) {
+        return false;
+    }
+    names.byte(sym, ty_len) == COLON
+        && names.byte(sym, wrapping_add(ty_len, 1)) == COLON
+        && spells_at(in a, ty, in names, sym, 0)
+        && spells_at(in a, method, in names, sym, at)
+}
+
+// The span of the method `sym` (`<type>::<name>`) of an `impl` block of the
+// module: (start, end), or no span.
+fn method_span(in a: Ast, in names: Names, sym: u32) -> (u64, u64) {
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind != ITEM_IMPL {
+            continue;
+        }
+        let block = impl_node(in a, item.node);
+        let ty = type_name(in a, block.ty);
+        for k in 0..list_len(in a, block.methods) {
+            let f = fn_node(in a, list_at(in a, block.methods, k));
+            if same_method(in a, ty, f.name, in names, sym) {
+                return (widen_u64(f.start), widen_u64(f.end));
+            }
+        }
+    }
+    (NO_SPAN, NO_SPAN)
 }
 
 // The span of the module item of `kind` named `sym`: (start, end), or no span.
@@ -187,7 +253,12 @@ fn extra_of(inout l: L, in a: Ast, in source: Str, in entry: Str, in file: Str) 
             Option::Some(v) => v,
             Option::None => continue,
         };
-        let (s0, s1) = item_span(in a, ITEM_FUNCTION, in l.ctx.names, f.key);
+        let (item_s0, item_s1) = item_span(in a, ITEM_FUNCTION, in l.ctx.names, f.key);
+        let (s0, s1) = if item_s0 == NO_SPAN && item_s1 == NO_SPAN {
+            method_span(in a, in l.ctx.names, f.key)
+        } else {
+            (item_s0, item_s1)
+        };
         let param_start = extra.params.len();
         for k in 0..f.param_count {
             let p = match l.ast.pms.try_get(wrapping_add(f.param_start, k)) {
