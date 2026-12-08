@@ -205,6 +205,9 @@ struct Proof {
     // count of bindings bound outside the body (its `outer`), and an id.
     frame_effect: ChunkSeq[u32],
     frame_labeled: ChunkSeq[bool],
+    // Where the handler's type arguments start in `targs`, and how many.
+    frame_targ_start: ChunkSeq[u64],
+    frame_targ_count: ChunkSeq[u64],
     frame_floor: ChunkSeq[u64],
     frame_id: ChunkSeq[u64],
     next_frame: u64,
@@ -608,12 +611,36 @@ fn catching_frame(inout ck: Ck, in st: Proof, effect: u32) -> u64 {
         if !same {
             continue;
         }
-        if found != NO_FRAME || bool_at(in st.frame_labeled, i) {
+        if bool_at(in st.frame_labeled, i) {
+            return UNSURE_FRAME;
+        }
+        // Several handlers of one effect: Rust picks the innermost, unless
+        // the request names type arguments that an outer one has exactly.
+        // Handlers with the same arguments cannot be told apart that way.
+        if found != NO_FRAME && !same_targs(in ck, in st, found, i) {
             return UNSURE_FRAME;
         }
         found = i;
     }
     found
+}
+
+// Whether the handler frames `a` and `b` have the same type arguments.
+fn same_targs(in ck: Ck, in st: Proof, a: u64, b: u64) -> bool {
+    let count = u64_at(in st.frame_targ_count, a);
+    if count != u64_at(in st.frame_targ_count, b) {
+        return false;
+    }
+    let start_a = u64_at(in st.frame_targ_start, a);
+    let start_b = u64_at(in st.frame_targ_start, b);
+    for k in 0..count {
+        if u32_at(in ck.targs, wrapping_add(start_a, k))
+            != u32_at(in ck.targs, wrapping_add(start_b, k))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // The count of bindings bound outside the innermost handled body.
@@ -2002,6 +2029,8 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     // holds: its checkpoints report every live binding.
     let frame_effect = replace(inout st.frame_effect, ChunkSeq::new[u32]());
     let frame_labeled = replace(inout st.frame_labeled, ChunkSeq::new[bool]());
+    let frame_targ_start = replace(inout st.frame_targ_start, ChunkSeq::new[u64]());
+    let frame_targ_count = replace(inout st.frame_targ_count, ChunkSeq::new[u64]());
     let frame_floor = replace(inout st.frame_floor, ChunkSeq::new[u64]());
     let frame_id = replace(inout st.frame_id, ChunkSeq::new[u64]());
     for i in 0..widen_u64(cl.pat_count) {
@@ -2034,6 +2063,8 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     st.binds = outer;
     st.frame_effect = frame_effect;
     st.frame_labeled = frame_labeled;
+    st.frame_targ_start = frame_targ_start;
+    st.frame_targ_count = frame_targ_count;
     st.frame_floor = frame_floor;
     st.frame_id = frame_id;
 }
@@ -2068,12 +2099,16 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.next_frame = wrapping_add(id, 1);
     st.frame_effect.push(ex.y);
     st.frame_labeled.push(u32_at(in ck.targs, wrapping_add(widen_u64(ex.b), widen_u64(ex.m))) != 0);
+    st.frame_targ_start.push(widen_u64(ex.b));
+    st.frame_targ_count.push(widen_u64(ex.m));
     st.frame_floor.push(st.binds.len());
     st.frame_id.push(id);
     walk(inout ck, inout st, ex.x, true);
     let depth = wrapping_sub(st.frame_effect.len(), 1);
     st.frame_effect.truncate(depth);
     st.frame_labeled.truncate(depth);
+    st.frame_targ_start.truncate(depth);
+    st.frame_targ_count.truncate(depth);
     st.frame_floor.truncate(depth);
     st.frame_id.truncate(depth);
     kept_report(inout ck, inout st, id);
@@ -2333,6 +2368,8 @@ pub fn linear_proof(
         unwinds: ChunkSeq::new[FailUnwind](),
         frame_effect: ChunkSeq::new[u32](),
         frame_labeled: ChunkSeq::new[bool](),
+        frame_targ_start: ChunkSeq::new[u64](),
+        frame_targ_count: ChunkSeq::new[u64](),
         frame_floor: ChunkSeq::new[u64](),
         frame_id: ChunkSeq::new[u64](),
         next_frame: 0,
