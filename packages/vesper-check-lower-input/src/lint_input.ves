@@ -150,6 +150,18 @@ struct Out {
     too_deep: bool
 }
 
+// The bytes `from..to` of `b`, as an owned sequence.
+fn sub_bytes(in b: Slice[u8], from: u64, to: u64) -> ChunkSeq[u8] {
+    let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r.extend(in b[from..to]);
+    r
+}
+
+// The symbol of the bytes `from..to` of `b`.
+fn lookup_range(in names: Names, in b: Slice[u8], from: u64, to: u64) -> u32 {
+    names.lookup(in b[from..to])
+}
+
 fn put_text(inout o: Out, in text: Slice[u8]) {
     o.words.push(o.blob.len());
     o.words.push(text.len());
@@ -158,7 +170,7 @@ fn put_text(inout o: Out, in text: Slice[u8]) {
 
 fn put_parse_name(inout o: Out, in a: Ast, id: u32) {
     let t = name_text(in a, id);
-    put_text(inout o, in t.as_str().as_bytes());
+    put_text(inout o, in t.as_bytes());
 }
 
 fn put_ctx_name(inout o: Out, in names: Names, sym: u32) {
@@ -443,7 +455,7 @@ fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
             let right = lint_fn_node(in a, ids.try_get(j).unwrap_or(none()));
             let lt = name_text(in a, left.name);
             let rt = name_text(in a, right.name);
-            if text_less(in rt.as_str().as_bytes(), in lt.as_str().as_bytes()) {
+            if text_less(in rt.as_bytes(), in lt.as_bytes()) {
                 let swapped = ids.try_get(j).unwrap_or(none());
                 let _ = ids.try_set(j, ids.try_get(wrapping_sub(j, 1)).unwrap_or(none()));
                 let _ = ids.try_set(wrapping_sub(j, 1), swapped);
@@ -481,7 +493,7 @@ fn effect_decl(in a: Ast, in text: Slice[u8]) -> u32 {
         if item.kind == ITEM_EFFECT {
             let decl = lint_effect_decl_node(in a, item.node);
             let t = name_text(in a, decl.name);
-            if lint_bytes_eq(in t.as_str().as_bytes(), in text) {
+            if lint_bytes_eq(in t.as_bytes(), in text) {
                 return item.node;
             }
         }
@@ -496,7 +508,7 @@ fn effect_op(in a: Ast, decl: u32, in text: Slice[u8]) -> u32 {
         let id = list_at(in a, d.ops, j);
         let op = lint_fn_node(in a, id);
         let t = name_text(in a, op.name);
-        if lint_bytes_eq(in t.as_str().as_bytes(), in text) {
+        if lint_bytes_eq(in t.as_bytes(), in text) {
             return id;
         }
     }
@@ -784,20 +796,24 @@ fn put_actions(
                     if split == NONE64 {
                         put_opaque(inout f, OPAQUE_DIRECT);
                     } else {
-                        let left = text.as_slice()[0..split];
-                        let right = text.as_slice()[wrapping_add(split, 2)..text.len()];
-                        let left_sym = l.ctx.names.lookup(in left);
+                        let left = sub_bytes(in text.as_slice(), 0, split);
+                        let right = sub_bytes(
+                            in text.as_slice(),
+                            wrapping_add(split, 2),
+                            text.len()
+                        );
+                        let left_sym = l.ctx.names.lookup(in left.as_slice());
                         let in_world = left_sym != NONE32
                             && l.ctx.world.effect_index(left_sym) != NONE32;
                         if !in_world {
                             put_opaque(inout f, OPAQUE_QUALIFIED);
                         } else {
-                            let decl = effect_decl(in a, in left);
+                            let decl = effect_decl(in a, in left.as_slice());
                             if decl == none() {
                                 // A prelude effect: its operations are not modeled.
                                 return false;
                             }
-                            let op_id = effect_op(in a, decl, in right);
+                            let op_id = effect_op(in a, decl, in right.as_slice());
                             if op_id == none() {
                                 put_opaque(inout f, OPAQUE_OPERATION_MISSING);
                             } else {
@@ -883,7 +899,7 @@ fn put_actions(
                 if dot == 0 {
                     put_opaque(inout f, OPAQUE_PLACE);
                 } else {
-                    let root = l.ctx.names.lookup(in place.as_slice()[0..dot]);
+                    let root = lookup_range(in l.ctx.names, in place.as_slice(), 0, dot);
                     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
                     let mut start = wrapping_add(dot, 1);
                     let mut more = dot < place.len();
@@ -892,7 +908,12 @@ fn put_actions(
                             break;
                         }
                         let piece_end = next_dot(in place.as_slice(), start);
-                        path.push(l.ctx.names.lookup(in place.as_slice()[start..piece_end]));
+                        path.push(lookup_range(
+                            in l.ctx.names,
+                            in place.as_slice(),
+                            start,
+                            piece_end
+                        ));
                         if piece_end >= place.len() {
                             more = false;
                         } else {
@@ -913,13 +934,11 @@ fn put_actions(
                 let value = l.program.op(at);
                 let ty = header.value_types.try_get(value).unwrap_or(NONE32);
                 let node = l.ctx.types.node(ty);
+                let node_name = ctx_text(in l.ctx.names, node.name);
                 let is_result = ty != NONE32
                     && node.kind == TyKind::Named
                     && node.n == 2
-                    && lint_bytes_eq(
-                        in ctx_text(in l.ctx.names, node.name).as_slice(),
-                        in RESULT_NAME.as_bytes()
-                    );
+                    && lint_bytes_eq(in node_name.as_slice(), in RESULT_NAME.as_bytes());
                 if is_result {
                     let arg = l.ctx.types.arg(ty, RESULT_ERROR_ARG);
                     f.acts.words.push(ACTION_PERFORM);
@@ -986,7 +1005,7 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     for i in 0..ids.len() {
         let f = lint_fn_node(in a, ids.try_get(i).unwrap_or(none()));
         let t = name_text(in a, f.name);
-        user_names.extend(in t.as_str().as_bytes());
+        user_names.extend(in t.as_bytes());
         user_names.push(0);
     }
     let mut named: u64 = 0;
@@ -1034,7 +1053,7 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
             return declined(LINT_DECLINED_TYPE);
         }
         let text = name_text(in a, node.name);
-        let fi = ir_function(in w.l, in text.as_str().as_bytes());
+        let fi = ir_function(in w.l, in text.as_bytes());
         if fi == NONE64 {
             return declined(LINT_DECLINED_BODY);
         }
@@ -1098,7 +1117,7 @@ fn put_struct_fields(inout o: Out, in a: Ast, in l: L, id: u32) {
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     if n.kind == TYPE_NAMED {
         let text = name_text(in a, n.a);
-        let sym = l.ctx.names.lookup(in text.as_str().as_bytes());
+        let sym = l.ctx.names.lookup(in text.as_bytes());
         if sym != NONE32 {
             let at = l.ctx.world.lookup(sym);
             if at != NONE32 {
