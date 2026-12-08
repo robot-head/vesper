@@ -1623,6 +1623,97 @@ fn name_and_declaration_rows_match_rust() {
     );
 }
 
+/// Programs whose declared types name an unknown type (E0101), a region
+/// handle without a capability (E0797) or handle a capability effect
+/// (E0701). Each is `(source, answered)`: an answered one comes back as
+/// Rust's rows; an unanswered one must match Rust or decline, because the
+/// name is also written where `valid_type` checks a type the declared sites
+/// do not model, or the order of the rows needs more than one function.
+const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
+    ("fn main(x: Absent) {}", true),
+    (
+        "fn f(x: Absent, y: Missing) {} fn main() -> i64 { 0 }",
+        true,
+    ),
+    ("fn f(x: Absent) -> Gone {} fn main() -> i64 { 0 }", false),
+    (
+        "copy struct Bad { a: Missing, b: Gone } fn main() -> i64 { 0 }",
+        true,
+    ),
+    (
+        "copy struct Zed { a: Q } copy struct Alpha { b: R } fn main() -> i64 { 0 }",
+        true,
+    ),
+    ("copy struct Bad { f: Missing } fn bad(x: Absent) {}", true),
+    ("fn main(x: (Absent, i64)) {}", true),
+    ("fn main(f: fn(Missing) -> Gone) {}", true),
+    ("fn main(sink cb: fn() eff [Fail[Unknown]]) {}", true),
+    ("fn main(x: ChunkSeq[Absent]) {}", true),
+    (
+        "effect E { fn op(x: Nope) -> u64; fn two(y: u64) -> Nope2; } fn main() -> i64 { 0 }",
+        true,
+    ),
+    (
+        "fn leak() -> RegionBox[r, i64] { leak() } fn main() -> i64 { 0 }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { handle Realtime in { 1 } with { return value => value, } }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { handle ConstDenorm in { 1 } with { return v => v, } }",
+        true,
+    ),
+    // The name is also written at a site the declared types do not model.
+    ("fn main() { let x: Absent = 1; }", false),
+    ("fn main() { let f = |q: Absent| 1; }", false),
+    ("fn main() -> i64 { let x = Absent { a: 1 }; 0 }", false),
+    ("fn main(y: Absent) -> i64 { let z: Absent = y; 0 }", false),
+    // A generic of another declaration, a wrong arity or shape.
+    ("fn id[T](x: T) -> T { x } fn main(y: T) {}", false),
+    ("fn main(x: ChunkSeq[Absent, i64]) {}", false),
+    ("fn main(x: i64[u8]) {}", false),
+    ("fn main(x: Vec[u8, 3]) {}", false),
+    // Rows of several functions come in name order.
+    ("fn f(x: Absent) {} fn g(y: Absent2) {}", false),
+    // An unknown type has no mode of its own: Rust treats it as linear.
+    (
+        "fn f(x: Absent) -> i64 { let y = x; 0 } fn main() -> i64 { 0 }",
+        false,
+    ),
+    ("fn f(sink s: Absent) {} fn main() -> i64 { 0 }", false),
+];
+
+/// The least of [`UNKNOWN_TYPE_SOURCES`] the chain answers.
+const MIN_UNKNOWN_TYPE_ANSWERED: usize = 14;
+
+#[test]
+fn unknown_type_rows_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, (source, answered)) in UNKNOWN_TYPE_SOURCES.iter().enumerate() {
+        let name = format!("unknown type {i}");
+        tally.compare(&name, source);
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        if *answered {
+            assert!(
+                matches!(vesper(source), Answer::Rows(_)),
+                "{name}: not answered: {source}"
+            );
+        }
+    }
+    tally.report("unknown type sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_UNKNOWN_TYPE_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// `break`, `continue` and `return` that leave a closure, a handled body or a
 /// handler clause (E0213): each must match Rust or decline, and the first
 /// [`MIN_CONTROL_ANSWERED`] must be answered.
@@ -3552,7 +3643,24 @@ const LOAN_PRELUDE: &str = "struct Pair { a: u64 }
 fn pair(inout a: u64, inout b: u64) {}
 fn pair_struct(inout a: Pair, inout b: Pair) {}
 fn bump(inout a: u64) -> u64 { a }
+fn mix(inout a: u64, b: u64) {}
 ";
+
+/// `f(in x)` for an `inout` parameter: Rust reports E0308 and, for a frozen
+/// `let`, E0313 right after it. One pair answers; several interleave and
+/// decline.
+const MISMATCH_PRELUDE: &str = "fn target(inout x: i64) {}\n";
+
+const MISMATCH_FINDING_SOURCES: &[(&str, bool)] = &[
+    ("fn main() { let x = 1; target(in x); }", true),
+    ("fn main() { let mut x = 1; target(in x); }", false),
+    (
+        "fn main() { let x = 1; target(in x); target(in x); }",
+        false,
+    ),
+    ("fn main() { let x = 1; target(inout x); }", true),
+    ("fn run(inout x: i64) { target(in x); }", false),
+];
 
 const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
     ("fn run(sink a: u64) { pair(inout a, inout a); }", true),
@@ -3567,6 +3675,23 @@ const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
     ),
     (
         "fn run(sink a: u64) { pair(inout a, bump(inout a)); }",
+        false,
+    ),
+    ("fn run(sink a: u64) { mix(inout a, bump(inout a)); }", true),
+    (
+        "fn run(inout a: u64) { mix(inout a, bump(inout a)); }",
+        true,
+    ),
+    (
+        "fn run(sink a: u64, sink b: u64) { mix(inout a, bump(inout b)); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { let x = bump(inout a); mix(inout a, x); }",
+        false,
+    ),
+    (
+        "fn run(sink a: u64) { mix(inout a, bump(inout a)); mix(inout a, bump(inout a)); }",
         false,
     ),
 ];
@@ -3600,6 +3725,32 @@ fn loan_findings_match_rust_or_decline() {
         }
     }
     tally.report("loan finding sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+#[test]
+fn pass_mismatch_findings_match_rust_or_decline() {
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, answered)) in MISMATCH_FINDING_SOURCES.iter().enumerate() {
+        let source = format!("{MISMATCH_PRELUDE}{body}");
+        let name = format!("pass mismatch {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *answered {
+            assert_eq!(answer, Answer::Rows(rows_of(&rows)), "{name}: {source}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("pass mismatch sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
@@ -4470,9 +4621,8 @@ fn linear_generator_sources_match_rust_or_decline() {
 }
 
 /// The tensor shape errors in `tests/fixtures/tensor_types/reject` the chain
-/// reports exactly as Rust does; the wire layout rejects (`wire_*`) stay
-/// declined.
-const MIN_TENSOR_REJECTS_MATCHED: usize = 34;
+/// reports exactly as Rust does, the wire layout rejects (`wire_*`) included.
+const MIN_TENSOR_REJECTS_MATCHED: usize = 45;
 
 #[test]
 fn tensor_shape_errors_match_rust() {
@@ -4492,6 +4642,68 @@ fn tensor_shape_errors_match_rust() {
         "{} matched: {:?}",
         tally.matched,
         tally.declined
+    );
+}
+
+/// Region operations the region rules reject (E0792, E0793, E0794, E0798):
+/// each must match Rust's rows (message, related labels and help) or decline.
+const REGION_OPERATION_SOURCES: &[&str] = &[
+    "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.get(p) } } }",
+    "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.set(p, 6); 0 } } }",
+    "fn f() -> u64 { region a(64) { region b(64) { let m = a.checkpoint(); b.rewind(m); 0 } } }",
+    "fn f() -> u64 { region a(64) { region b(64) { let m = a.checkpoint(); b.commit(m); 0 } } }",
+    "struct P { v: u64 } fn f() -> u64 { region r(64) { let b = r.box(P { v: 1 }); r.get(b); 0 } }",
+    "fn f() -> u64 { region r(64) { let b = r.box(5); r.take(b) } }",
+    "fn f() -> u64 { region r(64) { r.get(5) } }",
+    "fn f() -> u64 { region r(64) { r.rewind(5); 0 } }",
+    "linear struct L {} fn f() -> u64 { region r(64) { let b = r.box(L {}); r.get(b); 0 } }",
+];
+
+/// How many of `REGION_OPERATION_SOURCES` answer with Rust's exact rows.
+const REGION_OPERATION_MIN_MATCHED: usize = 8;
+
+#[test]
+fn region_operation_errors_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in REGION_OPERATION_SOURCES.iter().enumerate() {
+        tally.compare(&format!("region operation {i}"), source);
+    }
+    tally.report("region operations");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= REGION_OPERATION_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// A call with more arguments than parameters: Rust reports the arity and
+/// checks only the arguments that pair with a parameter, so a `let` binding
+/// passed past them lends nothing.
+const EXTRA_ARGUMENT_SOURCES: &[&str] = &[
+    "fn one(a: u64) -> u64 { a } fn f() -> u64 { let x = 5; one(x, x) }",
+    "fn one(a: u64) -> u64 { a } fn f() -> u64 { let x = 5; one(x, inout x) }",
+    "fn one(inout a: u64) -> u64 { a } fn f() -> u64 { let x = 5; one(inout x, x) }",
+    "fn one(a: u64) -> u64 { a } fn f() -> u64 { let mut x = 5; one(x, x) }",
+];
+
+/// How many of `EXTRA_ARGUMENT_SOURCES` answer with Rust's exact rows.
+const EXTRA_ARGUMENT_MIN_MATCHED: usize = 2;
+
+#[test]
+fn extra_call_arguments_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in EXTRA_ARGUMENT_SOURCES.iter().enumerate() {
+        tally.compare(&format!("extra argument {i}"), source);
+    }
+    tally.report("extra arguments");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= EXTRA_ARGUMENT_MIN_MATCHED,
+        "{} match",
+        tally.matched
     );
 }
 
@@ -4766,6 +4978,35 @@ fn unhandled_failure_effects_match_rust() {
     }
 }
 
+/// Overlapping canonical impls (PACT0102, E0605 from the Pact session) and
+/// near misses: each must match Rust's rows or decline.
+const OVERLAP_SOURCES: &[&str] = &[
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } impl Show for Box[i64] { fn show(in self) -> i64 { 2 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl Show for Box[i64] { fn show(in self) -> i64 { 2 } } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } impl [U: mod copy] Show for Box[U] { fn show(in self) -> i64 { 2 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl Show for Box[i64] { fn show(in self) -> i64 { 1 } } impl Show for Box[bool] { fn show(in self) -> i64 { 2 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } fn main() -> i64 { 0 }",
+];
+
+/// How many of `OVERLAP_SOURCES` answer with Rust's exact rows.
+const OVERLAP_MIN_MATCHED: usize = 3;
+
+#[test]
+fn overlapping_canonical_impls_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in OVERLAP_SOURCES.iter().enumerate() {
+        tally.compare(&format!("overlap {i}"), source);
+    }
+    tally.report("overlapping impls");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= OVERLAP_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// Calls of a callee whose effect the checked function's closed row lacks,
 /// each with whether the chain answers Rust's E0401 row (a function with a
 /// row tail may provide the effect through it: declined).
@@ -4900,4 +5141,39 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert!(!rust(&source).unwrap().is_empty(), "{source}");
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
+}
+
+/// Moves out of a borrowed parameter (E0305): Rust records the place moved
+/// without a cause, so a later use is E0303 with only the binding label and a
+/// later move is refused again. Each must match Rust's rows or decline.
+const BORROWED_MOVE_SOURCES: &[&str] = &[
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; let b = v; 0 }",
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; 0 }",
+    "struct L { a: u64 } fn f(inout v: L) -> u64 { let a = v; 0 }",
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; let b = v; let c = v; 0 }",
+    "struct L { a: u64 } fn read(x: L) -> u64 { 0 } fn f(v: L) -> u64 { let a = v; read(v) }",
+    "struct L { a: u64 } fn read(x: L) -> u64 { 0 } fn f(v: L) -> u64 { read(v); let a = v; 0 }",
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; v.a }",
+    "struct L { a: u64 } fn f(v: L, c: bool) -> u64 { if c { let a = v; } 0 }",
+    "struct L { a: u64 } fn f(sink v: L) -> u64 { let a = v; 0 }",
+    "struct L { a: u64 } fn f(sink v: L) -> u64 { let a = v; let b = v; 0 }",
+];
+
+/// How many of `BORROWED_MOVE_SOURCES` answer with Rust's exact rows.
+const BORROWED_MOVE_MIN_MATCHED: usize = 8;
+
+#[test]
+fn borrowed_parameter_moves_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in BORROWED_MOVE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("borrowed move {i}"), source);
+    }
+    tally.report("borrowed parameter moves");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= BORROWED_MOVE_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
 }
