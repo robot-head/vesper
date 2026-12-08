@@ -111,8 +111,11 @@ _SELF_HOST_PART2 = (
 # past the hour: self_host_proof_audit and self_host_proof_lens took about 30
 # minutes each, self_host_stage2_calls_input about 9, and
 # self_host_verified_codegen is the one the kernel killed at 25GB (#2418).
-# Its tests reserve _SELF_HOST_MEMORY_RAISED like part 2's, since `ir_` came
-# from there and holds 7 to 8 GiB.
+# `ir_` came from part 2 on 2026-12-08 with explicit reservations (BUILD.bazel)
+# for the ones over the 6 GiB default; this check keeps ci_tests' 18 GiB budget:
+# at 22 GiB the kernel killed self_host_ir_lower and a `vesper build` of
+# self_host_stage2_calls_input on #6692, the compiles of the other tests holding
+# 20 GiB beside the tests' budget.
 _SELF_HOST_PART3 = (
     "ir_",
     "lean_extract",
@@ -133,8 +136,8 @@ _SELF_HOST_PART4 = (
 # Bazel's memory reservation for each "Self-host differentials" test.
 _SELF_HOST_MEMORY = "resources:memory:6144"
 
-# The reservation of an untagged test in "Self-host differentials", "... 2" and
-# "... 3", which run on a 22 GiB local budget (buildbuddy.yaml)
+# The reservation of an untagged test in "Self-host differentials" and
+# "Self-host differentials 2", which run on a 22 GiB local budget (buildbuddy.yaml)
 # and, measured by the CI watcher, hold 5 to 7 GiB each (#6567). Three fit.
 _SELF_HOST_MEMORY_RAISED = "resources:memory:7168"
 
@@ -423,7 +426,6 @@ def vesper_crate(
             self_host.append("self_host_part4")
         elif self_host and test_name[len("self_host_"):].startswith(_SELF_HOST_PART3):
             self_host.append("self_host_part3")
-            reservation = _SELF_HOST_MEMORY_RAISED
         elif self_host:
             reservation = _SELF_HOST_MEMORY_RAISED
         if self_host and not [tag for tag in label_tags if tag.startswith("resources:memory:")]:
