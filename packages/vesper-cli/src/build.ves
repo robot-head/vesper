@@ -27,15 +27,20 @@
 // the request's triple so Cranelift detects the host CPU, as Rust does
 // (@vesper/export-build `request_isa`).
 //
+// `--tee` measures the linked executable as `src/main.rs`'s `measure_tee`
+// does (`vesper-tee measure <path>`, @vesper/cli-commands), once `built
+// <path>` is printed. A package with `.vsys` imports refuses it as the Rust
+// CLI does (`vsys_commands::run`).
+//
 // Everything else `build` takes says it is not here yet: `--target bpf`,
 // `wasm32-wasip2` and the freestanding triples
 // (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), the verifier
-// flags, `--tee` and `--codegen`.
+// flags and `--codegen`.
 use @vesper/driver::{
-    Args, Options, cmd_build, eq, exclusive, format_windows_linker_failed, has, item_count,
-    lib_default_name, lib_instance_directives, lib_job_checks, lib_mode, list_instance,
-    list_link_search, parse, parsed_help, parsed_ok, slot_entry, slot_input, slot_interface,
-    slot_lib_name, slot_linker, slot_output, slot_rust_binding, slot_rust_types, slot_target,
+    Args, Options, cmd_build, eq, format_windows_linker_failed, has, item_count, lib_default_name,
+    lib_instance_directives, lib_job_checks, lib_mode, list_instance, list_link_search, parse,
+    parsed_help, parsed_ok, slot_codegen, slot_entry, slot_input, slot_interface, slot_lib_name,
+    slot_linker, slot_output, slot_policy, slot_rust_binding, slot_rust_types, slot_target,
     slot_target_features, value_end, value_start, windows_link_args_nul, windows_linker_flavor,
     with_extension
 };
@@ -58,9 +63,10 @@ use @vesper/export-build::request_isa::{
 };
 use @vesper/port-builder::steps::{
     EXPORT_IO, OBJECT_NO_CALLS, export_step, object_step, parked_interface, parked_refusal,
-    request_step, request_step_shared
+    request_step_tensor, request_step_shared
 };
 use @vesper/driver::cli::cli_help;
+use @vesper/cli-commands::tool::{measure_tee};
 use @vesper/driver::triple::{is_freestanding, is_windows};
 use @vesper/exe-builder::object::{
     LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request_optimized,
@@ -170,6 +176,7 @@ const WINDOWS_C_COMPILER: Str = "clang";
 const WINDOWS_TARGET_FLAG: Str = "--target=x86_64-pc-windows-msvc";
 const NO_TARGET_FLAG: Str = "";
 const MASM_SUFFIX: Str = ".asm";
+const MASM_UNIX_REFUSED: Str = ": MASM source (.asm) assembles only for Windows targets; use a per-target path for the others";
 const MSVC_ML64: Str = "\\ml64.exe";
 const LLVM_ML: Str = "llvm-ml";
 const MASM_LLVM_M64: Str = "--m64";
@@ -224,7 +231,10 @@ const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
-const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen";
+const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy and --codegen";
+// `vsys_commands::run`'s refusal of the options `exclusive` names for a
+// package with `.vsys` imports.
+const VSYS_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen do not apply to packages with .vsys imports yet";
 const NOT_YET_NO_OPT: Str = "--no-opt";
 // The parked request could not be rewritten for the ISA options (`--target-features`).
 const NOT_YET_FEATURES: Str = "--target-features: the parked request did not read back";
@@ -232,6 +242,7 @@ const NOT_YET_TARGET: Str = "--target ";
 const NOT_YET_COMMAND: Str = "of another command";
 const NOT_YET_FILE: Str = "of a single source file";
 const NOT_YET_HOST: Str = "for this host";
+const NOT_YET_TEE_PACKAGE: Str = "--tee of a build whose request is not parked";
 
 fn str_bytes(in s: Str) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -552,6 +563,15 @@ fn package_object(
     run_package_assembler(sink command, in linker, in file, sink path)
 }
 
+// `<file>: MASM source (.asm) assembles only for Windows targets; ...`, the
+// answer of a package build for another target that names a `.asm` object.
+fn masm_refused(in file: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    m.extend(in file);
+    m.extend(in MASM_UNIX_REFUSED.as_bytes());
+    error(in m.as_slice())
+}
+
 // `could not invoke assembler '<linker>': <error>`.
 fn assembler_not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -643,13 +663,13 @@ fn link(
         }
         let file_at = PLAN_OBJECT.len();
         let file = line[file_at..line.len()];
-        let (status, made, ours) = package_object(
-            in linker,
-            in object,
-            in file,
-            in NO_TARGET_FLAG.as_bytes(),
-            index
-        );
+        // `cc -c` passes an unknown suffix to the linker without writing
+        // the object, so a MASM source is refused here, as Rust does.
+        let (status, made, ours) = if ends_with(in file, in MASM_SUFFIX) {
+            (masm_refused(in file), ChunkSeq::new[u8](), false)
+        } else {
+            package_object(in linker, in object, in file, in NO_TARGET_FLAG.as_bytes(), index)
+        };
         index = wrapping_add(index, 1);
         if ours {
             let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1002,12 +1022,19 @@ pub fn apply_target_features(
     }
 }
 
+// The options that make `build` not take the command yet: the verifier
+// flags, the verifier policy and `--codegen` (`exclusive` of @vesper/driver
+// without `--tee`, which `build_executable` routes).
+fn untee_exclusive(in o: Options) -> bool {
+    o.verifiers != 0 || has(in o, slot_policy()) || has(in o, slot_codegen())
+}
+
 // What `build` (and `emit --emit object|clif`) does not take here yet, or
 // empty. `--no-ast-opt` and `--no-ir-opt` alone are `emit`'s: `build`
 // refuses them while the options are parsed, and the object path reads
 // only `optimize` (the IR optimizer), as it never runs the AST optimizer.
 pub fn declined(in o: Options) -> ChunkSeq[u8] {
-    if exclusive(in o) {
+    if untee_exclusive(in o) {
         return str_bytes(in NOT_YET_EXCLUSIVE);
     }
     if has(in o, slot_target()) {
@@ -1058,7 +1085,7 @@ pub fn run_build(
         // `build_single` builds it.
         return not_yet_str(in NOT_YET_FILE);
     }
-    build_executable(in o, in input.as_slice(), has_schema_steps(in input.as_slice()))
+    build_executable(in o, in input.as_slice(), has_schema_steps(in input.as_slice()), true)
 }
 
 // Whether `args` are a `vesper build` of one readable source file (not a
@@ -1093,17 +1120,19 @@ pub fn build_single(
         Option::Some(r) => r,
         Option::None => return not_yet_str(in NOT_YET_FILE),
     };
-    let status = build_executable(in o, in root.as_slice(), false);
+    let status = build_executable(in o, in root.as_slice(), false, false);
     package_remove(in root.as_slice());
     status
 }
 
 // The executable of the package at `root` for the parsed options `o`
-// (`schema`: it has schema codegen steps). The exit status.
+// (`schema`: it has schema codegen steps; `package`: it is the package the
+// user named, not the one module of a source file). The exit status.
 fn build_executable(
     in o: Options,
     in root: Slice[u8],
-    schema: bool
+    schema: bool,
+    package: bool
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[IoError]] {
     let entry = value(in o, slot_entry());
     if !eq(in entry.as_slice(), in ENTRY) {
@@ -1137,6 +1166,15 @@ fn build_executable(
     } else {
         park_request_optimized(in root, in triple.as_slice(), in object.as_slice(), optimized)
     };
+    // `--tee` of a package: the Rust CLI refuses it before any check when the
+    // package has `.vsys` imports, which only the link plan (parked with the
+    // request) tells here, so a build that stops before the request is not
+    // answered.
+    let tee_package = o.tee && package;
+    if tee_package && reason != OBJECT_BUILT {
+        remove_quietly(in object.as_slice());
+        return not_yet_str(in NOT_YET_TEE_PACKAGE);
+    }
     if reason == STEP_IO {
         let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
         m.extend(in object.as_slice());
@@ -1148,6 +1186,18 @@ fn build_executable(
         let text = parked_text(in object.as_slice());
         remove_quietly(in object.as_slice());
         return error(in text.as_slice());
+    }
+    let plan = read_plan(in object.as_slice());
+    let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
+    if o.tee && plan.len() != 0 {
+        // Package `.vsys` imports, or `.vsys` imports of a source file the
+        // Rust CLI treats otherwise.
+        remove_quietly(in object.as_slice());
+        remove_quietly(in plan_path.as_slice());
+        if package {
+            return error(in VSYS_EXCLUSIVE.as_bytes());
+        }
+        return not_yet_str(in NOT_YET_TEE_PACKAGE);
     }
     if !apply_target_features(in o, in triple.as_slice(), in object.as_slice()) {
         remove_quietly(in object.as_slice());
@@ -1164,8 +1214,6 @@ fn build_executable(
         }
         return error(in built.error.as_slice());
     }
-    let plan = read_plan(in object.as_slice());
-    let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
     let os = target_os(in triple.as_slice());
     let macos = eq(in os.as_slice(), in OS_MACOS_NAME);
     let windows_target = is_windows(in triple.as_slice());
@@ -1211,6 +1259,11 @@ fn build_executable(
     line.extend(in path.as_slice());
     line.push(NEWLINE);
     write_stdout(in line.as_slice());
+    if o.tee {
+        // `build --tee`: the executable's measurement, with this process's
+        // standard streams.
+        return wrapping_u64(measure_tee(in path.as_slice()));
+    }
     EXIT_OK
 }
 
@@ -1345,8 +1398,8 @@ pub fn lib_tensor_declined() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 // rewrote is checked again (`native_export::compile_package_module`): an
 // annotation it wrote can fail there (E0761), which is the answer. A source
 // that then has no `pub fn` is `lib_no_exports`; a tensor library with one is
-// built from the lowered module (#6563). `--instance` and a mixed optimizer
-// setting are not built.
+// built from the lowered module (#6563), instance wrappers included. A mixed
+// optimizer setting is not built.
 pub fn lib_tensor(
     in o: Options,
     in text: Str,
@@ -1354,13 +1407,13 @@ pub fn lib_tensor(
     instances: bool,
     in scratch: Slice[u8]
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
-    if instances || o.optimize != o.ast_optimize {
+    if o.optimize != o.ast_optimize {
         return lib_tensor_declined();
     }
     let parsed = lower_source(in text).ast;
     if !o.optimize {
         // `--no-opt`: no optimizer runs, so there is no recheck either.
-        return lib_tensor_unoptimized(in o, in text, in input, in scratch, sink parsed);
+        return lib_tensor_unoptimized(in o, in text, instances, in scratch, sink parsed);
     }
     let typed = match optimizer_types(in text, sink parsed) {
         Option::Some(t) => t,
@@ -1370,6 +1423,10 @@ pub fn lib_tensor(
     if changed {
         match tensor_module_of(in optimized) {
             TensorModule::TensorInvalid(found) => {
+                // Rust refuses a bad instance before it checks the module.
+                if instances {
+                    return lib_tensor_declined();
+                }
                 let lines = tensor_diagnostics_lines(in found, in input);
                 return error(in lines.as_slice());
             },
@@ -1379,6 +1436,9 @@ pub fn lib_tensor(
         }
     }
     if !source_has_pub_fn(in text) {
+        if instances {
+            return lib_tensor_declined();
+        }
         return lib_no_exports();
     }
     // The library's front assembles the root module as the lowering of the
@@ -1400,7 +1460,7 @@ pub fn lib_tensor(
 fn lib_tensor_unoptimized(
     in o: Options,
     in text: Str,
-    in input: Slice[u8],
+    instances: bool,
     in scratch: Slice[u8],
     sink parsed: Ast
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[IoError]] {
@@ -1411,6 +1471,9 @@ fn lib_tensor_unoptimized(
         TensorModule::NotTensor => return lib_tensor_declined(),
     }
     if !source_has_pub_fn(in text) {
+        if instances {
+            return lib_tensor_declined();
+        }
         return lib_no_exports();
     }
     build_lib_single_with(in o, in text.as_bytes(), in scratch, in text.as_bytes())
@@ -1554,12 +1617,13 @@ fn build_lib_at(
             Option::None => OBJECT_NO_CALLS,
         }
     } else {
-        request_step(
+        request_step_tensor(
             in input,
             in triple.as_slice(),
             in object.as_slice(),
             false,
             in object.as_slice(),
+            in tensor_source,
             sink discovery,
             optimized
         )
