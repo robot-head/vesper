@@ -27,6 +27,7 @@ use @vesper/place-ir::codes::{Pat, PoolKind};
 use @vesper/place-ir-lower::ast::{Cl, Hd};
 use @vesper/place-ir-lower::lower::{L, expression_free_names};
 use @vesper/verified-codegen::{compile_bytes};
+use self::target::{starts_with};
 
 // What `verified_input_source` answers: the input is in `out`, or why not.
 pub const INPUT_BUILT: u64 = 0;
@@ -38,8 +39,11 @@ pub const INPUT_OPTIMIZER_DECLINED: u64 = 2;
 pub const INPUT_EXPRESSIONS: u64 = 3;
 // The program holds a generic function.
 pub const INPUT_GENERICS: u64 = 4;
-// `Entry` errors (`verified_codegen::optimized`): the message is in `out`.
-pub const INPUT_ENTRY_ERROR: u64 = 5;
+// `verified_executable` only: the code generator refused the program (an
+// entry, limit or unsupported construct); its message is in `summary`.
+pub const INPUT_CODEGEN_ERROR: u64 = 5;
+// `verified_executable` only: the generator answered without a code size.
+pub const INPUT_NO_CODE_SIZE: u64 = 6;
 
 // `verified::Options::new`'s limits.
 const MAX_FUNCTIONS: u64 = 4096;
@@ -327,6 +331,85 @@ pub fn verified_input_source(
 
 fn n32_of(value: u64) -> u32 {
     wrapping_u32(value)
+}
+
+// The packed text at word `at` of `words` (`pack_text`): its bytes go to
+// `out`; the answer is the word after it.
+fn unpack(in words: ChunkSeq[u64], at: u64, inout r#out: ChunkSeq[u8]) -> u64 {
+    let len = match words.try_get(at) {
+        Option::Some(n) => n,
+        Option::None => 0,
+    };
+    let n = wrapping_add(len, WORD_BYTES - 1) / WORD_BYTES;
+    for i in 0..n {
+        let word = match words.try_get(wrapping_add(wrapping_add(at, 1), i)) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        for k in 0..WORD_BYTES {
+            if wrapping_add(wrapping_mul(i, WORD_BYTES), k) < len {
+                r#out.push(wrapping_u8(
+                    wrapping_shr_u64(word, wrapping_u32(wrapping_mul(k, 8))) & BYTE_MASK
+                ));
+            }
+        }
+    }
+    wrapping_add(wrapping_add(at, 1), n)
+}
+
+// The size line's prefix in the generator's summary (`code <bytes>`).
+const CODE_PREFIX: Str = "code ";
+const SUMMARY_NEWLINE: u8 = 10;
+
+// The executable `--codegen verified` builds for the source: `INPUT_BUILT`
+// with its bytes in `object` and the code size's digits in `code_size`,
+// `INPUT_CODEGEN_ERROR` with the generator's `error: ...` summary in
+// `summary`, or a decline of `verified_input_source`.
+pub fn verified_executable(
+    in source: Str,
+    in entry: Str,
+    arch: u64,
+    os: u64,
+    optimize_first: bool,
+    inout summary: ChunkSeq[u8],
+    inout object: ChunkSeq[u8],
+    inout code_size: ChunkSeq[u8],
+    inout code: u64
+) -> u64 {
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = verified_input_source(
+        in source,
+        in entry,
+        arch,
+        os,
+        optimize_first,
+        inout input,
+        inout code
+    );
+    if status != INPUT_BUILT {
+        return status;
+    }
+    let words = compile_bytes(in input.as_slice());
+    let at = unpack(in words, 0, inout summary);
+    if starts_with(in summary.as_slice(), in "error: ".as_bytes()) {
+        return INPUT_CODEGEN_ERROR;
+    }
+    let _ = unpack(in words, at, inout object);
+    let prefix = CODE_PREFIX.as_bytes();
+    if !starts_with(in summary.as_slice(), in prefix) {
+        return INPUT_NO_CODE_SIZE;
+    }
+    for i in prefix.len()..summary.len() {
+        let c = match summary.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => SUMMARY_NEWLINE,
+        };
+        if c == SUMMARY_NEWLINE {
+            break;
+        }
+        code_size.push(c);
+    }
+    INPUT_BUILT
 }
 
 // The differential's entry (tests/self_host_verified_input.rs): the input is
