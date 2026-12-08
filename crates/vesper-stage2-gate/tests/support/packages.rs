@@ -598,6 +598,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper build --codegen verified`'s verified-codegen input from the Vesper checker (#6558), built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and compared with the shipped compiler's executables by tests/cli_front.rs",
     ),
     (
+        "vesper-lint-engine",
+        "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+    ),
+    (
         "vesper-msvc",
         "@vesper/msvc, Visual Studio discovery for the Windows link (#6518): built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and of @vesper/driver-passes",
     ),
