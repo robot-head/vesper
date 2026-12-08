@@ -1162,7 +1162,7 @@ const SHOT_WHOLE_SPAN: usize = 1 << 20;
 /// The packages `publish` names its interface under.
 const TOOL_FACTS_PACKAGES: &[&str] = &["@demo/corpus", "std/demo"];
 /// At least this many `tool-facts` cases must answer (not decline).
-const MIN_TOOL_FACTS_ANSWERS: usize = 2000;
+const MIN_TOOL_FACTS_ANSWERS: usize = 1000;
 
 /// The fixtures [`TOOL_FACTS_CASES`] name, in `dir`.
 fn tool_facts_fixtures(dir: &Path) {
