@@ -726,26 +726,12 @@ fn error_world_sources_match_rust_or_decline() {
 /// cause and the lane that owns it. The test fails when a file leaves the list
 /// (delete its line) or joins it, so the list only shrinks.
 const VALID_DECLINES: &[&str] = &[
-    // open-row call (code 10)
-    "tests/fixtures/contextual_eff.ves",
     // `yield from` lowering reads as a moved place: E0410 where Rust is clean (declined until fixed)
     "tests/fixtures/lean_extract/failing_generator.ves",
-    // open-row call (code 10)
-    "tests/fixtures/lean_extract/generator_captured_callback.ves",
-    // open-row call (code 10)
-    "tests/fixtures/lean_extract/generator_open_row.ves",
-    // open-row call (code 10)
-    "tests/fixtures/lean_extract/generator_residual_callback.ves",
     // by-value `for` over a linear generator (#6554)
     "tests/fixtures/lean_extract/linear_generator.ves",
-    // region rewind (E0796 port)
-    "tests/fixtures/regions/accounting.ves",
-    // region rewind (E0796 port)
-    "tests/fixtures/regions/fault_stale.ves",
     // element view (code 11)
     "tests/fixtures/scoped_workers/parallel_sum.ves",
-    // wide literal (code 8)
-    "tests/fixtures/wide_literals.ves",
 ];
 
 /// Every valid program (Rust finds no diagnostic) certifies on the path the
