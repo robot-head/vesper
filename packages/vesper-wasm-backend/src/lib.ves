@@ -37,16 +37,39 @@ const VTABLE_PREFIX: Str = "vtable$";
 const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
 // The Stage 2 heap that keeps every defined function body (site 93 when it
-// runs out): 320 MiB. The CLI's own build keeps 254 MiB of bodies (266845496
-// bytes, measured with the Lean extractor, the eBPF input and the verified
-// code generator in it), so 320 MiB leaves about 25% of headroom. The heap
-// was 192 MiB until #6558, then 256 MiB, and 128 MiB before Stage 2 outgrew
-// that (#1996).
-const DEFINE_PERM_BYTES: u64 = 335544320;
+// runs out) is sized from the plan (`define_perm_bytes`), not fixed: the
+// bodies take about 180 bytes per IR value of the instances (the CLI's build
+// measured 266872424 bytes over 1482608 values in 18572 instances, Stage 2's
+// own 115692392 over 692844 in 8411: 180 and 167), so the reserve is 224
+// bytes a value (25% of headroom) and 128 a function, over a 1 MiB floor.
+// The heap was a fixed 128 MiB until Stage 2 outgrew it (#1996), then 192,
+// 256 and 320 MiB as the CLI grew (#6558, #6575): a new package linked into it
+// no longer needs a bump (#6613).
+const DEFINE_PERM_BYTES_PER_VALUE: u64 = 224;
+const DEFINE_PERM_BYTES_PER_INSTANCE: u64 = 128;
+const DEFINE_PERM_BYTES_MIN: u64 = 1048576;
 // The most 64 KiB pages a 32-bit Wasm memory can have (4 GiB).
 const MAX_MEMORY_PAGES: u64 = 65536;
 // The most pages a wide (64-bit) heap may ask for: 16 GiB.
 const WIDE_MAX_PAGES: u64 = 262144;
+
+// The bytes the define loop reserves for the bodies of `lowerer`'s instances
+// (`DEFINE_PERM_BYTES_PER_VALUE`).
+fn define_perm_bytes(in lowerer: L) -> u64 {
+    let mut bytes = DEFINE_PERM_BYTES_MIN;
+    for i in 0..lowerer.plan.insts.len() {
+        let inst = lowerer.plan.inst(i);
+        let values = lowerer.ctx.ir.info(inst.fn_index).value_count;
+        bytes = wrapping_add(
+            bytes,
+            wrapping_add(
+                DEFINE_PERM_BYTES_PER_INSTANCE,
+                wrapping_mul(values, DEFINE_PERM_BYTES_PER_VALUE)
+            )
+        );
+    }
+    bytes
+}
 
 // `wasm_backend::compile` up to the core module: the core bytes and the
 // WIT text, or the error. Component encoding stays in Rust.
@@ -152,11 +175,14 @@ fn compile_with_facts_core(
             lowerer.builder.define(func, in body);
         }
     } else {
+        let perm_mark = stage2_heap_mark();
+        let perm_bytes = define_perm_bytes(in lowerer);
+        stage2_heap_reset(perm_mark);
         let mut reserve_limits = lowerer.pre_reserve_define_all();
         let mut d_perm_buf = ChunkSeq::new[u8]();
-        d_perm_buf.reserve(DEFINE_PERM_BYTES);
+        d_perm_buf.reserve(perm_bytes);
         let d_perm_end = stage2_heap_mark();
-        let mut d_perm = wrapping_sub(d_perm_end, DEFINE_PERM_BYTES);
+        let mut d_perm = wrapping_sub(d_perm_end, perm_bytes);
         let mut d_mark = d_perm_end;
         for i in 0..lowerer.plan.insts.len() {
             let n_mask = lowerer.ctx.names.mask_val();
@@ -176,7 +202,9 @@ fn compile_with_facts_core(
             lowerer.builder.define(func, in body);
             d_perm = stage2_heap_swap(heap_before_define);
             if d_perm >= d_perm_end {
-                Fail::raise(werr_syms(K_LIMIT, 0, 93, inst.key, 0));
+                Fail::raise(
+                    werr_syms(K_LIMIT, 0, 93, inst.key, wrapping_u32(wrapping_shr_u64(perm_bytes, 20)))
+                );
             }
             if lowerer.ctx.types.nodes.len() == n_tnodes
                 && lowerer.ctx.types.rows.len() == n_trows

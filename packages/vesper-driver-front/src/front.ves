@@ -444,6 +444,21 @@ pub fn macro_start(in source: Slice[u8], include_tests: bool) -> Option[u64] {
     Option::None
 }
 
+// `push_diag_fields` of the one `macro` diagnostic at `start`, with their count.
+fn macro_fields(start: u64) -> ChunkSeq[u8] {
+    let mut fields = ChunkSeq::new[u8]();
+    put_u64_le(inout fields, 1);
+    put_u64_le(inout fields, MACRO_CODE.len());
+    fields.extend(in MACRO_CODE.as_bytes());
+    put_u64_le(inout fields, MACRO_MESSAGE.len());
+    fields.extend(in MACRO_MESSAGE.as_bytes());
+    put_u64_le(inout fields, start);
+    put_u64_le(inout fields, wrapping_add(start, MACRO_KEYWORD.len()));
+    put_u64_le(inout fields, 0);
+    put_u64_le(inout fields, 0);
+    fields
+}
+
 fn macro_error(
     in text: Str,
     in file: Slice[u8],
@@ -451,27 +466,76 @@ fn macro_error(
     in map: ChunkSeq[u64],
     json: bool
 ) -> FrontParse {
-    let mut fields = ChunkSeq::new[u8]();
-    put_u64_le(inout fields, 1);
-    put_u64_le(inout fields, MACRO_CODE.len());
-    fields.extend(in MACRO_CODE.as_bytes());
-    put_u64_le(inout fields, MACRO_MESSAGE.len());
-    fields.extend(in MACRO_MESSAGE.as_bytes());
+    let fields = macro_fields(start);
     let message = {
         let bytes = fields.as_slice();
         let code_start = WORD_BYTES;
         expansion_diagnostic_message(in bytes[code_start..])
     };
-    put_u64_le(inout fields, start);
-    put_u64_le(inout fields, wrapping_add(start, MACRO_KEYWORD.len()));
-    put_u64_le(inout fields, 0);
-    put_u64_le(inout fields, 0);
     let mapped = if map.len() == 0 {
         fields
     } else {
         remap_diagnostics_stream(in map.as_slice(), in fields.as_slice())
     };
     FrontParse::ExpansionError(report_of(in text, in file, in mapped, json), message)
+}
+
+// What `source_diagnostics` answers.
+pub enum SourceDiagnostics {
+    // The source parses clean: it is the module.
+    SourceClean,
+    // The source's sugar expansion parses clean: the module is the expansion.
+    SourceExpanded,
+    // The diagnostics, with their count first, in `push_diag_fields`' layout
+    // (`report_of`'s `fields`).
+    SourceFields(ChunkSeq[u8]),
+    // The source is not text, or the expansion is not one the driver reads.
+    SourceInvalid
+}
+
+// The parse diagnostics `parse_compiler_source(source, false)` of
+// src/forge_frontend/sugar.rs gives a standalone source (what `parse_front`
+// reports, as fields instead of a rendered report), for the commands that
+// print only each diagnostic's code and message.
+pub fn source_diagnostics(in source: ChunkSeq[u8]) -> SourceDiagnostics {
+    let bytes = source.as_slice();
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(t) => t,
+        Option::None => return SourceDiagnostics::SourceInvalid,
+    };
+    let words = parse_for(in text, false);
+    if diagnostic_count(in words) == 0 {
+        return SourceDiagnostics::SourceClean;
+    }
+    if let Option::Some(start) = macro_start(in bytes, false) {
+        return SourceDiagnostics::SourceFields(macro_fields(start));
+    }
+    let expanded = expand_words(in source, in imports_none(), false);
+    let outcome = word_at(in expanded, 0);
+    if outcome == SUGAR_NONE {
+        return SourceDiagnostics::SourceFields(syntax_fields(in words));
+    }
+    if outcome == SUGAR_EXPANDED {
+        let mut at: u64 = 1;
+        let mut expansion: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_word_bytes(inout expansion, in expanded, inout at);
+        let expanded_text = match String::from_utf8(in expansion.as_slice()) {
+            Option::Some(t) => t,
+            Option::None => return SourceDiagnostics::SourceInvalid,
+        };
+        let expanded_words = parse_for(in expanded_text, false);
+        if diagnostic_count(in expanded_words) == 0 {
+            return SourceDiagnostics::SourceExpanded;
+        }
+        if let Option::Some(start) = macro_start(in expansion.as_slice(), false) {
+            return SourceDiagnostics::SourceFields(macro_fields(start));
+        }
+        return SourceDiagnostics::SourceFields(syntax_fields(in expanded_words));
+    }
+    if outcome != SUGAR_ERROR {
+        return SourceDiagnostics::SourceInvalid;
+    }
+    SourceDiagnostics::SourceFields(expansion_fields(in expanded))
 }
 
 // Whether `needle` occurs in `hay`.

@@ -130,6 +130,8 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024;
 /// Appended to a source for its syntax-error case: an item that does not
 /// parse.
 const SYNTAX_ERROR: &str = "\nfn broken( {\n";
+/// A function whose body is not its result type: one checker diagnostic.
+const TYPE_ERROR: &str = "\nfn broken_result() -> u64 { true }\n";
 /// The progress meter: at least this many cases must be answered (not
 /// declined), all of them as the shipped compiler answers. Raise it as the
 /// front end grows. It was 3463 until #3029 (checked diagnostics) made the
@@ -222,6 +224,8 @@ const MIN_EXPORT_REFUSALS: usize = 9;
 const BPF_FIXTURES: &str = "tests/fixtures/ebpf_backend";
 /// The programs of those fixtures the Rust-free `vesper` must build.
 const MIN_BPF_ANSWERS: usize = 3;
+/// The programs of `BPF_CASES` the Rust-free `vesper` must answer.
+const MIN_BPF_CASE_ANSWERS: usize = 7;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// The package an `emit --emit interface` case exports under.
@@ -552,10 +556,92 @@ fn check_export_refusals(cli: &Compiler, exe: &Path, dir: &Path) {
     );
 }
 
-/// `build --target bpf` of each eBPF fixture answers as the shipped compiler
-/// does, with the same object bytes, or declines.
+/// The declarations every eBPF case below starts with
+/// (`PRELUDE` of tests/self_host_ebpf_backend.rs).
+const BPF_PRELUDE: &str = "copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect }
+copy enum BpfMapKind { Hash, Array, PerCpuHash, PerCpuArray, LruHash }
+copy struct BpfMapSpec { kind: BpfMapKind, max_entries: u32 }
+effect Packet { fn load_u8(offset: u32) -> Option[u8]; }
+";
+
+/// Programs whose object depends on the spans of functions the module
+/// declares outside its top level (`impl` methods; #6612), and refusals of
+/// the eBPF subset: each is built or refused as the shipped compiler does.
+const BPF_CASES: &[&str] = &[
+    "copy enum Verdict { Allow, Deny }
+     impl Verdict {
+         fn flip(self) -> Verdict { match self { Verdict::Allow => Verdict::Deny, Verdict::Deny => Verdict::Allow } }
+         fn passes(self) -> bool { match self { Verdict::Allow => true, Verdict::Deny => false } }
+     }
+     fn main() -> XdpAction { let v = Verdict::Deny; if v.flip().passes() { XdpAction::Pass } else { XdpAction::Drop } }",
+    "copy enum Mode { Fast, Slow }
+     impl Mode {
+         fn limit(self, base: u32) -> u32 { match self { Mode::Fast => wrapping_add(base, 1), Mode::Slow => wrapping_sub(base, 1) } }
+         fn fastest() -> Mode { Mode::Fast }
+     }
+     fn helper(x: u32) -> u32 { Mode::fastest().limit(x) }
+     fn main() -> XdpAction { if helper(4) == 5 { XdpAction::Pass } else { XdpAction::Drop } }",
+    "copy enum Mode { Fast, Slow }
+     impl Mode {
+         fn spin(self, n: u32) -> u32 { if n == 0 { 0 } else { self.spin(wrapping_sub(n, 1)) } }
+     }
+     fn main() -> XdpAction { if Mode::Fast.spin(3) == 0 { XdpAction::Pass } else { XdpAction::Drop } }",
+    "fn adder(sink k: u32) -> fn @copy (u32) -> u32 { | v | wrapping_add(v, k) }
+     fn main() -> XdpAction { let f = adder(1); if f(1) == 2 { XdpAction::Pass } else { XdpAction::Drop } }",
+    "fn depth(n: u32) -> u32 { if n == 0 { 0 } else { wrapping_add(depth(wrapping_sub(n, 1)), 1) } }
+     fn main() -> XdpAction { if depth(3) == 3 { XdpAction::Pass } else { XdpAction::Drop } }",
+    "fn id[T](sink x: T) -> T { x }
+     fn main() -> XdpAction { if id(1) == 1 { XdpAction::Pass } else { XdpAction::Drop } }",
+    "effect Clock { fn tick() -> u64; fn reset(a: u32, b: u32, c: u32) -> Unit; }
+     fn main() -> XdpAction eff [Clock] { if Clock::tick() == 0 { XdpAction::Pass } else { XdpAction::Drop } }",
+    "fn main() -> u64 { 0 }",
+];
+
+/// `build --target bpf` of `rel` (under `cwd`) answers as the shipped
+/// compiler does, with the same object bytes, or declines: whether it
+/// answered.
+fn check_bpf_source(cli: &Compiler, exe: &Path, cwd: &Path, rel: &str, object: &Path) -> bool {
+    let args = vec![
+        String::from("build"),
+        rel.to_owned(),
+        String::from("--target"),
+        String::from("bpf"),
+        String::from("-o"),
+        object.to_string_lossy().into_owned(),
+    ];
+    let argv: Vec<_> = std::iter::once(String::from("vesper"))
+        .chain(args.iter().cloned())
+        .collect();
+    let _ = std::fs::remove_file(object);
+    let ours = cli
+        .prepared
+        .answer(&argv, cwd)
+        .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+    if is_decline(&ours, &args) {
+        return false;
+    }
+    let our_object = std::fs::read(object).ok();
+    let _ = std::fs::remove_file(object);
+    let theirs = reference(exe, &args, cwd);
+    let their_object = std::fs::read(object).ok();
+    assert!(
+        ours == theirs,
+        "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+        show(&ours),
+        show(&theirs)
+    );
+    assert!(
+        our_object == their_object,
+        "vesper {args:?} wrote another object than the shipped compiler"
+    );
+    true
+}
+
+/// `build --target bpf` of each eBPF fixture and of `BPF_CASES` answers as
+/// the shipped compiler does, with the same object bytes, or declines.
 fn check_bpf_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
     let mut answered = 0;
+    let object = dir.join("bpf.o");
     for entry in fixture_entries(&repo.join(BPF_FIXTURES)) {
         let path = entry.path();
         if path.extension().is_none_or(|x| x != "ves") {
@@ -568,45 +654,28 @@ fn check_bpf_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             })
             .to_string_lossy()
             .replace('\\', "/");
-        let object = dir.join("bpf.o");
-        let args = vec![
-            String::from("build"),
-            rel.clone(),
-            String::from("--target"),
-            String::from("bpf"),
-            String::from("-o"),
-            object.to_string_lossy().into_owned(),
-        ];
-        let argv: Vec<_> = std::iter::once(String::from("vesper"))
-            .chain(args.iter().cloned())
-            .collect();
-        let _ = std::fs::remove_file(&object);
-        let ours = cli
-            .prepared
-            .answer(&argv, repo)
-            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
-        if is_decline(&ours, &args) {
-            continue;
+        if check_bpf_source(cli, exe, repo, &rel, &object) {
+            answered += 1;
         }
-        let our_object = std::fs::read(&object).ok();
-        let _ = std::fs::remove_file(&object);
-        answered += 1;
-        let theirs = reference(exe, &args, repo);
-        let their_object = std::fs::read(&object).ok();
-        assert!(
-            ours == theirs,
-            "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
-            show(&ours),
-            show(&theirs)
-        );
-        assert!(
-            our_object == their_object,
-            "vesper {args:?} wrote another object than the shipped compiler"
-        );
     }
     assert!(
         answered >= MIN_BPF_ANSWERS,
         "only {answered} eBPF builds answered"
+    );
+    let cases = dir.join("bpf-cases");
+    std::fs::create_dir_all(&cases).unwrap();
+    let mut answered_cases = 0;
+    for (i, body) in BPF_CASES.iter().enumerate() {
+        let rel = format!("bpf-cases/{i}.ves");
+        std::fs::write(dir.join(&rel), format!("{BPF_PRELUDE}{body}\n")).unwrap();
+        if check_bpf_source(cli, exe, dir, &rel, &object) {
+            answered_cases += 1;
+        }
+    }
+    assert!(
+        answered_cases >= MIN_BPF_CASE_ANSWERS,
+        "only {answered_cases} of {} eBPF cases answered",
+        BPF_CASES.len()
     );
 }
 
@@ -817,6 +886,16 @@ fn cli_front_answers_as_the_shipped_compiler() {
             std::fs::write(dir.join(&rel_broken), text).unwrap();
             malformed.push(rel_broken);
         }
+        let typed_dir = dir.join("typed");
+        std::fs::create_dir_all(&typed_dir).unwrap();
+        let mut mistyped = Vec::with_capacity(sources.len());
+        for (i, rel) in sources.iter().enumerate() {
+            let mut text = std::fs::read(repo.join(rel)).unwrap();
+            text.extend_from_slice(TYPE_ERROR.as_bytes());
+            let rel_typed = format!("typed/{i}.ves");
+            std::fs::write(dir.join(&rel_typed), text).unwrap();
+            mistyped.push(rel_typed);
+        }
         let source_count = sources.len() + malformed.len();
 
         let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
@@ -831,6 +910,12 @@ fn cli_front_answers_as_the_shipped_compiler() {
                 .iter()
                 .flat_map(|s| commands(s).into_iter().map(|c| (dir.as_path(), c))),
         );
+        // `build --target bpf` of a source with a parse or check diagnostic
+        // reports them as the shipped compiler does.
+        cases.extend(malformed.iter().chain(mistyped.iter()).map(|s| {
+            let args = ["build", s.as_str(), "--target", "bpf"];
+            (dir.as_path(), args.iter().map(|a| a.to_string()).collect())
+        }));
         let packages = package_dirs(&repo);
         cases.extend(
             packages
