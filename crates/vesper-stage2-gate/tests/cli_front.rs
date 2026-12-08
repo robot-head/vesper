@@ -117,12 +117,15 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// the post-checks run over it too, and 7859 since `emit hir` and `emit ir`
 /// answer packages (and the gate runs those cases), and 7863 since a graph
 /// with sugar regions answers, and 7869 since its diagnostics print against
-/// the expanded text as the compiler's do. The AST
+/// the expanded text as the compiler's do, and 9543 since `emit hir` writes
+/// the parse as it is without the AST optimizer (untyped `let`s included) and
+/// the optimizer's `let` annotations spell function and effect-row types
+/// (#6519). The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 7869;
+const MIN_ANSWERED: usize = 9543;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -135,6 +138,46 @@ const OPTIMIZE_EQUAL_COST_TIES: &[&str] = &[
     "tests/fixtures/native_handlers/shared_locals.ves",
     "tests/fixtures/wide_literals.ves",
 ];
+/// The tensor programs `run` answers as the shipped compiler does: none runs
+/// (the AST optimizer annotates a `let` with the lowered `Tensor`, which the
+/// re-check rejects, or the program has no `main`), so the answer is the
+/// optimizer-validation or entry error; `build --lib` answers the same
+/// validation error or the missing `pub fn`. Every valid fixture answers (8,
+/// two commands each).
+const TENSOR_FIXTURES: &str = "tests/fixtures/tensor_types";
+const MIN_TENSOR_ANSWERS: usize = 16;
+/// Libraries the export planner refuses, which `build --lib` answers before
+/// any object is built (the local harness has no object backend): each is
+/// answered in Rust's words (`ExportError`), one line per refused function in
+/// name order.
+const EXPORT_REFUSALS: &[(&str, &str)] = &[
+    ("generic", "pub fn ident[T](in x: T) -> u64 { 1 }"),
+    (
+        "effect",
+        "effect Tick { fn tick() -> u64; }\npub fn run() -> u64 eff [Tick] { Tick::tick() }",
+    ),
+    (
+        "effect_two",
+        "effect Tick { fn tick() -> u64; }\npub fn run() -> u64 eff [Tick] { Tick::tick() }\npub fn again() -> u64 eff [Tick] { Tick::tick() }",
+    ),
+    (
+        "mixed",
+        "effect Tick { fn tick() -> u64; }\npub fn a[T](in x: T) -> u64 { 1 }\npub fn b() -> u64 eff [Tick] { Tick::tick() }\npub fn c(g: fn(u64) -> u64) -> u64 { 1 }\nfn d() -> u64 { 1 }",
+    ),
+    (
+        "labeled",
+        "pub fn f() -> u64 eff [Fail[ArithOverflow]] { 1 }\neffect Tick { fn tick() -> u64; }\npub fn g() -> u64 eff [Tick] { Tick::tick() }",
+    ),
+    ("fn_param", "pub fn f(g: fn(u64) -> u64) -> u64 { 1 }"),
+    (
+        "fn_params",
+        "pub fn f(g: fn(u64) -> u64, h: fn() -> u64) -> u64 { 1 }",
+    ),
+];
+/// Every refusal above answers.
+const MIN_EXPORT_REFUSALS: usize = 7;
+/// The target a library build names (the host triple is empty under WASI).
+const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// The package an `emit --emit interface` case exports under.
 const INTERFACE_PACKAGE: &str = "@demo/corpus";
 /// Differing answers printed in full before the rest are only counted.
@@ -348,6 +391,103 @@ fn check_rewritten_ir(cli: &Compiler, exe: &Path, _repo: &Path, dir: &Path) {
     assert_ne!(optimized.stdout, original.stdout, "expected an AST rewrite");
 }
 
+/// `run` and `build --lib` of each valid tensor fixture answer as the shipped
+/// compiler or decline.
+fn check_tensor_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let mut answered = 0;
+    for entry in fixture_entries(&repo.join(TENSOR_FIXTURES)) {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "ves") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(repo)
+            .unwrap_or_else(|err| {
+                panic!("fixture {} outside the repository: {err}", path.display())
+            })
+            .to_string_lossy()
+            .replace('\\', "/");
+        let object = dir.join("tensor.o").to_string_lossy().into_owned();
+        let commands = [
+            vec![String::from("run"), rel.clone()],
+            vec![
+                String::from("build"),
+                String::from("--lib"),
+                rel.clone(),
+                String::from("--target"),
+                String::from(LIB_TARGET),
+                String::from("-o"),
+                object,
+            ],
+        ];
+        for args in commands {
+            let argv: Vec<_> = std::iter::once(String::from("vesper"))
+                .chain(args.iter().cloned())
+                .collect();
+            let ours = cli
+                .prepared
+                .answer(&argv, repo)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            if is_decline(&ours, &args) {
+                continue;
+            }
+            answered += 1;
+            let theirs = reference(exe, &args, repo);
+            assert!(
+                ours == theirs,
+                "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+                show(&ours),
+                show(&theirs)
+            );
+        }
+    }
+    assert!(
+        answered >= MIN_TENSOR_ANSWERS,
+        "only {answered} tensor commands answered"
+    );
+}
+
+/// `build --lib` of each [`EXPORT_REFUSALS`] library answers as the shipped
+/// compiler does.
+fn check_export_refusals(cli: &Compiler, exe: &Path, dir: &Path) {
+    let mut answered = 0;
+    for (name, source) in EXPORT_REFUSALS {
+        let file = format!("{name}.ves");
+        std::fs::write(dir.join(&file), format!("{source}\n")).unwrap();
+        let args = vec![
+            String::from("build"),
+            String::from("--lib"),
+            file,
+            String::from("--target"),
+            String::from(LIB_TARGET),
+            String::from("-o"),
+            dir.join(format!("{name}.o")).to_string_lossy().into_owned(),
+        ];
+        let argv: Vec<_> = std::iter::once(String::from("vesper"))
+            .chain(args.iter().cloned())
+            .collect();
+        let ours = cli
+            .prepared
+            .answer(&argv, dir)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        if is_decline(&ours, &args) {
+            continue;
+        }
+        answered += 1;
+        let theirs = reference(exe, &args, dir);
+        assert!(
+            ours == theirs,
+            "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+            show(&ours),
+            show(&theirs)
+        );
+    }
+    assert!(
+        answered >= MIN_EXPORT_REFUSALS,
+        "only {answered} export refusals answered"
+    );
+}
+
 fn assert_emitted_ir(
     cli: &Compiler,
     exe: &Path,
@@ -468,6 +608,8 @@ fn cli_front_answers_as_the_shipped_compiler() {
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         check_rewritten_ir(&cli, &exe, &repo, &dir);
+        check_tensor_programs(&cli, &exe, &repo, &dir);
+        check_export_refusals(&cli, &exe, &dir);
 
         let sources: Vec<String> = corpus(&repo);
         let broken = dir.join("broken");
