@@ -766,8 +766,6 @@ fn error_world_sources_match_rust_or_decline() {
 const VALID_DECLINES: &[&str] = &[
     // by-value `for` over a linear generator (#6554)
     "tests/fixtures/lean_extract/linear_generator.ves",
-    // element view (code 11)
-    "tests/fixtures/scoped_workers/parallel_sum.ves",
 ];
 
 /// Every valid program (Rust finds no diagnostic) certifies on the path the
@@ -854,4 +852,19 @@ fn valid_programs_certify_on_the_cli_path() {
             "now certify, remove from VALID_DECLINES: {fixed:#?}"
         );
     }
+}
+
+/// A file with integer literals past `u64::MAX` and a core error: the world
+/// checks after the error never read a literal's value, so the answer is
+/// Rust's rows, not a decline.
+#[test]
+fn wide_literals_with_a_core_error_match_rust() {
+    let source = format!(
+        "{}\n{}\n",
+        include_str!("fixtures/wide_literals.ves"),
+        "fn mutant_arity(x: u64) -> u64 { mutant_arity(x, x) }"
+    );
+    let rows = rust(&source).expect("parses");
+    assert!(rows.iter().any(|d| d.code == "E0207"));
+    assert_eq!(complete(&source), Ok(hybrid_fields(&rows)));
 }
