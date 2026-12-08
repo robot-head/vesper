@@ -523,8 +523,386 @@ fn shared_slice_loops_borrow_the_iterable() {
     );
     assert_eq!(
         vesper_fields(changes_length),
-        Err("skipped-function".into())
+        Err("ownership-loop-place".into())
     );
+}
+
+/// `for x in v` over a `ChunkSeq` place of copy elements iterates it by
+/// index without moving it. Each case is (body, Rust accepts it): an
+/// accepted source must certify, a rejected one must match Rust or decline.
+const SEQ_FOR_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(in v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); v.push(2); let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(v.len())) }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } for y in v { t = wrapping_add(t, y); } t }",
+        true,
+    ),
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let w = v; let mut t: u64 = 0; for x in w { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for _ in v { t = wrapping_add(t, 1); } t }",
+        true,
+    ),
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } let w = v; wrapping_add(t, widen_u64(w.len())) }",
+        true,
+    ),
+    // The body reads the place: Rust accepts it, the proof declines.
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, wrapping_add(x, widen_u64(v.len()))); } t }",
+        false,
+    ),
+    // The body writes, lends `inout` or moves the iterated place (E0301).
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v { v.push(x); } }",
+        false,
+    ),
+    (
+        "fn grow(sink v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { let w = v; t = wrapping_add(t, x); } t }",
+        false,
+    ),
+    (
+        "fn take(sink v: ChunkSeq[u64]) {}\nfn grow(v: ChunkSeq[u64]) { for x in v { take(v); } }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v { v.clear(); } }",
+        false,
+    ),
+    // The sequence moved before the loop (E0303).
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let w = v; let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(w.len())) }",
+        false,
+    ),
+    // The sequence moved after the loop, then used (E0303).
+    (
+        "fn total(sink v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } let w = v; wrapping_add(t, widen_u64(v.len()) + widen_u64(w.len())) }",
+        false,
+    ),
+    // Non-copy elements bind an element view (not typed yet).
+    (
+        "fn total(v: ChunkSeq[String]) -> u64 { let mut t: u64 = 0; for s in v { t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+    // A tuple pattern over a place of copy elements.
+    (
+        "fn total(v: ChunkSeq[(u64, u64)]) -> u64 { let mut t: u64 = 0; for (a, b) in v { t = wrapping_add(t, wrapping_add(a, b)); } t }",
+        false,
+    ),
+];
+
+const MIN_SEQ_FOR_CERTIFIED: usize = 5;
+
+/// `for x in a` over an array place or literal and `for x in v[a..b]` over a
+/// view of a sequence place, with copy elements. Each case is (source, Rust
+/// accepts it): an accepted source must certify, a rejected one must match
+/// Rust or decline.
+const ARRAY_FOR_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for x in [1u64, 2u64, 3u64] { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a { t = wrapping_add(t, x); } for y in a { t = wrapping_add(t, y); } wrapping_add(t, widen_u64(a.len())) }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for p in [(1u64, 2u64), (3u64, 4u64)] { let (a, b) = p; t = wrapping_add(t, wrapping_add(a, b)); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v[1..3] { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v[1..v.len()] { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(v.len())) }",
+        true,
+    ),
+    // The body reads the iterated place: Rust accepts it, the proof declines.
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a { t = wrapping_add(t, wrapping_add(x, widen_u64(a.len()))); } t }",
+        false,
+    ),
+    // The body writes the iterated place or a sequence it views (E0301).
+    (
+        "fn total() -> u64 { let mut a: [u64; 3] = [1, 2, 3]; for x in a { a[0] = x; } 0 }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v[0..1] { v.push(x); } }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v[0..v.len()] { v.clear(); } }",
+        false,
+    ),
+    // Unsuffixed literals take their kind from the uses (not typed yet).
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for x in [1, 2, 3] { t = wrapping_add(t, x); } t }",
+        false,
+    ),
+    // Not an array: a tuple of two types (E0213).
+    (
+        "fn total() -> u64 { let mut t: u64 = 0; for x in (1u64, true) { t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+    // An interval of an array (E1525).
+    (
+        "fn total() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut t: u64 = 0; for x in a[0..2] { t = wrapping_add(t, x); } t }",
+        false,
+    ),
+];
+
+const MIN_ARRAY_FOR_CERTIFIED: usize = 6;
+
+#[test]
+fn array_and_view_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in ARRAY_FOR_SOURCES.iter().enumerate() {
+        let name = format!("array for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("array and view for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_ARRAY_FOR_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+/// `for` over an integer place is Rust's E0213; the body is still checked.
+const NOT_ITERABLE_SOURCES: &[&str] = &[
+    "fn total(n: u64) -> u64 { let mut t: u64 = 0; for x in n { t = wrapping_add(t, 1); } t }",
+    "fn total(n: u64) -> u64 { let mut t: u64 = 0; for x in n { t = wrapping_add(t, x); } t }",
+    "fn total() -> u64 { let n: u32 = 4; let mut t: u64 = 0; for _ in n { t = wrapping_add(t, 1); } t }",
+    "fn total(n: u64) -> u64 { let mut t: u64 = 0; for x in n { let y: bool = x; } t }",
+];
+
+/// How many of `NOT_ITERABLE_SOURCES` answer with Rust's exact rows.
+const NOT_ITERABLE_MIN_MATCHED: usize = 4;
+
+#[test]
+fn integer_for_iterables_answer_e0213() {
+    let mut tally = Tally::default();
+    for (i, source) in NOT_ITERABLE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("not iterable {i}"), source);
+    }
+    tally.report("integer for iterables");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= NOT_ITERABLE_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// An owned linear stream iterated by value needs an exhaustion witness
+/// (Rust's E0302); a stream type that lacks one must never certify.
+const WITNESS_PRELUDE: &str = "linear struct Src { n: u64 }
+impl Src { fn next(inout self) -> Option[u64] { Option::None } }
+";
+
+#[test]
+fn linear_stream_without_witness_never_certifies() {
+    let _quiet = quiet_panics();
+    let source = format!(
+        "{WITNESS_PRELUDE}fn run(sink s: Src) -> u64 {{ let mut t: u64 = 0; for x in s {{ t = wrapping_add(t, x); }} t }}"
+    );
+    let rows = rust(&source).expect(&source);
+    assert!(rows.iter().any(|d| d.code == "E0302"), "{rows:?}");
+    let answer = vesper(&source);
+    assert!(
+        matches!(answer, Answer::Declined(ref why) if why.as_str() != CERTIFIED)
+            || answer == Answer::Rows(rows_of(&rows)),
+        "{answer:?}"
+    );
+    // Iterated with `inout`, the stream is consumed by the destructure.
+    let inout = format!(
+        "{WITNESS_PRELUDE}fn run(sink s: Src) -> u64 {{ let mut t: u64 = 0; for x in inout s {{ t = wrapping_add(t, x); }} let Src {{ n }} = s; t }}"
+    );
+    assert!(rust(&inout).expect(&inout).is_empty());
+    assert_eq!(vesper(&inout), Answer::Declined(CERTIFIED.into()));
+}
+
+/// `for x in g.ops` over a field path of a binding: the field is iterated in
+/// place, and the body may touch other fields but not the iterated one.
+const FIELD_PLACE_PRELUDE: &str = "struct G { ops: ChunkSeq[u64], extra: ChunkSeq[u64], name: u64 }
+struct H { g: G }
+impl G { fn bump(inout self) { self.name = wrapping_add(self.name, 1); } }
+fn grow(inout g: G) { g.name = 0; }
+";
+
+const FIELD_PLACE_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn sum(g: G) -> u64 { let mut t: u64 = 0; for x in g.ops { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn sum(g: G) -> u64 { let mut t: u64 = 0; for x in g.ops { t = wrapping_add(t, wrapping_add(x, g.name)); } t }",
+        true,
+    ),
+    (
+        "fn run(inout g: G) { for x in g.ops { g.name = x; } }",
+        true,
+    ),
+    (
+        "fn run(inout g: G) { for x in g.ops { g.extra.push(x); } }",
+        true,
+    ),
+    (
+        "fn sum(h: H) -> u64 { let mut t: u64 = 0; for x in h.g.ops { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { h.g.name = x; } }",
+        true,
+    ),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { h.g.extra.push(x); } }",
+        true,
+    ),
+    // The body reads the iterated field: Rust accepts it, the proof declines.
+    (
+        "fn sum(g: G) -> u64 { let mut t: u64 = 0; for x in g.ops { t = wrapping_add(t, wrapping_add(x, widen_u64(g.ops.len()))); } t }",
+        false,
+    ),
+    // The body writes, lends or moves the iterated field or its owner (E0301).
+    (
+        "fn run(inout g: G) { for x in g.ops { g.ops.push(x); } }",
+        false,
+    ),
+    (
+        "fn run(inout g: G) { for x in g.ops { grow(inout g); } }",
+        false,
+    ),
+    ("fn run(inout g: G) { for x in g.ops { g.bump(); } }", false),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { h.g.ops.push(x); } }",
+        false,
+    ),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { h.g.bump(); } }",
+        false,
+    ),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { grow(inout h.g); } }",
+        false,
+    ),
+    (
+        "fn run(inout g: G) { for x in g.ops { g.ops.clear(); } }",
+        false,
+    ),
+];
+
+const MIN_FIELD_PLACE_CERTIFIED: usize = 5;
+
+#[test]
+fn field_place_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in FIELD_PLACE_SOURCES.iter().enumerate() {
+        let source = format!("{FIELD_PLACE_PRELUDE}{body}");
+        let name = format!("field place for {i}");
+        tally.compare(&name, &source);
+        let Some(rows) = rust(&source) else { continue };
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("field place for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_FIELD_PLACE_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+#[test]
+fn sequence_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in SEQ_FOR_SOURCES.iter().enumerate() {
+        let name = format!("seq for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("sequence for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(certified >= MIN_SEQ_FOR_CERTIFIED, "{certified} certified");
 }
 
 #[test]
@@ -5012,6 +5390,10 @@ fn overlapping_canonical_impls_match_rust_or_decline() {
 /// row tail may provide the effect through it: declined).
 const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
     (
+        "struct Shared { hits: Atomic[u64] }\neffect Log { fn log(x: u64); }\nfn body(in s: Shared, i: u64) eff [Log] { Log::log(i) }\nfn main() -> u64 { let s = Shared { hits: Atomic::new(0) }; parallel_for(in s, 8, body); 0 }",
+        false,
+    ),
+    (
         "fn effectful() eff [Fail[i64]] {} fn main() { effectful(); }",
         true,
     ),
@@ -5035,6 +5417,13 @@ const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
         "fn effectful() eff [Fail[i64]] {} fn main() eff [Fail[i64]] { effectful(); }",
         false,
     ),
+    // Failing operations report in the order of Rust's walk.
+    ("fn f(a: i64, b: i64) -> i64 { let c = a + b; c + a }", true),
+    ("fn f(a: u64, b: u64) -> u64 { a / b + a + b }", true),
+    ("fn f(a: u64, b: u64) -> u64 { (a + b) / (a - b) }", true),
+    // With another error the function is checked again, and each failing
+    // operation reports where it is typed (`failure_here`).
+    ("fn f(a: u64, b: u64) -> bool { a / b }", true),
 ];
 
 #[test]
@@ -5132,6 +5521,183 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
+/// A field with a modality beside no declaration error is the ownership
+/// walk's: a `@@linear` field makes its struct linear (E0302 when dropped),
+/// and an argument past a callee's parameters (E0207) is never typed, so it
+/// consumes nothing.
+const LINEAR_FIELD_SOURCES: &[&str] = &[
+    "copy struct OwnedFd { raw: i64 @@linear } fn main() -> i64 { let fd = OwnedFd { raw: 7 }; 0 }",
+    "copy struct OwnedFd { raw: i64 @@linear } fn main() -> i64 { let fd = OwnedFd { raw: 7 }; let OwnedFd { raw } = fd; raw }",
+    "copy struct OwnedFd { raw: i64 @@linear } fn close(sink fd: OwnedFd) -> i64 { let OwnedFd { raw } = fd; raw } fn main() -> i64 { close(OwnedFd { raw: 7 }) }",
+    "copy struct OwnedFd { raw: i64 @@linear } fn main() -> i64 { let fd = OwnedFd { raw: 7 }; let g = fd; 0 }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(x: u64) -> u64 { g(x, x) }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(sink t: Ticket) -> i64 { f(t, t) }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(sink a: Ticket, sink b: Ticket) -> i64 { f(a, b) }",
+    "linear enum Ticket { Empty, Full(i64) } fn f(sink t: Ticket) -> i64 { match t { Ticket::Empty => 0, Ticket::Full(id) => id } } fn g(x: u64) -> u64 { let h = |y: u64| y; h(x, x) }",
+];
+
+/// The fewest of [`LINEAR_FIELD_SOURCES`] answered with Rust's rows.
+const MIN_LINEAR_FIELD_ANSWERED: usize = 5;
+
+#[test]
+fn linear_fields_and_extra_arguments_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in LINEAR_FIELD_SOURCES.iter().enumerate() {
+        tally.compare(&format!("linear field {i}"), source);
+    }
+    tally.report("linear field sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_LINEAR_FIELD_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+/// The fewest of [`FAILING_OPERATION_SOURCES`] the chain answers with Rust's
+/// rows (all of them today).
+const MIN_FAILING_OPERATION_ANSWERED: usize = 9;
+
+/// Failing operations (checked arithmetic, division, indexing) of a function
+/// that declares no `Fail`, beside other errors: Rust reports each E0401 where
+/// it types the operation, between the rows of its operands and the row of
+/// its result.
+const FAILING_OPERATION_SOURCES: &[&str] = &[
+    "fn f() -> u64 { 1u32 + 2u64 }",
+    "fn f() -> u64 { true + 1 }",
+    "fn f(a: u64, b: u64) -> u64 { let x: bool = a + b; 0 }",
+    "fn f(a: u64, b: u64) -> u64 { wrapping_add(a + b, missing) }",
+    "fn f(a: u64, b: u64) -> u64 { let x = a + b; let y = x * b; false }",
+    "fn f(a: u64, b: u64) -> u64 { a / b + true }",
+    "fn f(a: i64, b: i64) -> i64 { missing + a / b }",
+    "fn f(a: u64, b: u64) -> bool { a + b }",
+    "fn f(a: f64, b: u64) -> f64 { a + b }",
+    "fn f(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] { a + b + true }",
+    "fn f(a: u64) -> u64 { let g = |x: u64| x + a; g(1) + true }",
+];
+
+#[test]
+fn failing_operations_beside_errors_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in FAILING_OPERATION_SOURCES.iter().enumerate() {
+        tally.compare(&format!("failing operation {i}"), source);
+    }
+    tally.report("failing operation sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_FAILING_OPERATION_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
+const STREAM_PRELUDE: &str = "gen fn nums() -> u64 { yield 1; yield 2; }
+linear struct Ticket { amount: u64 }
+fn consume(sink ticket: Ticket) -> u64 { let Ticket { amount } = ticket; amount }
+linear gen fn tickets(sink last: Ticket) -> Ticket {
+    yield Ticket { amount: 20 };
+    yield last;
+}
+";
+
+/// `for x in source` over an owned generator: `true` sources are valid (Rust
+/// reports nothing and the chain certifies); the others break an ownership
+/// rule and must match Rust or decline, never certify.
+const STREAM_FOR_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); break; } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in inout source { t = n; } for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = nums(); let mut t: u64 = 0; for n in source { t = n; } for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut t: u64 = 0; for n in nums() { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = wrapping_add(t, consume(sink k)); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in inout source { t = consume(sink k); break; } for k in source { t = wrapping_add(t, consume(sink k)); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = 1; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = consume(sink k); break; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let mut source = tickets(sink Ticket { amount: 22 }); let mut t: u64 = 0; for k in source { t = consume(sink k); } for k in source { t = consume(sink k); } t }",
+        false,
+    ),
+    (
+        "linear gen fn relay(sink last: Ticket) -> Ticket { yield from tickets(sink last); } fn main() -> u64 { 0 }",
+        true,
+    ),
+];
+
+#[test]
+fn stream_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in STREAM_FOR_SOURCES.iter().enumerate() {
+        let source = format!("{STREAM_PRELUDE}{body}");
+        let name = format!("stream for {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    let fixture = include_str!("fixtures/lean_extract/linear_generator.ves");
+    tally.compare("linear_generator fixture", fixture);
+    assert_eq!(vesper(fixture), Answer::Declined(CERTIFIED.into()));
+    tally.report("stream for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_STREAM_FOR_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+/// The valid sources of [`STREAM_FOR_SOURCES`].
+const MIN_STREAM_FOR_CERTIFIED: usize = 6;
 
 /// Moves out of a borrowed parameter (E0305): Rust records the place moved
 /// without a cause, so a later use is E0303 with only the binding label and a
@@ -5166,4 +5732,184 @@ fn borrowed_parameter_moves_match_rust_or_decline() {
         "{} match",
         tally.matched
     );
+}
+
+/// A struct and a function that consume it, then a `main` whose body is
+/// `HANDLER_HEAD` + the line + `HANDLER_TAIL`.
+const HANDLER_PRELUDE: &str = "linear struct Token { id: i64 }
+fn spend(sink t: Token) -> i64 { let Token { id } = t; id }
+fn main() -> i64 {
+    handle Fail[ArithOverflow] in {
+";
+
+const HANDLER_TAIL: &str = "
+    } with {
+        return v => v,
+        raise(e, _) => -7,
+    }
+}";
+
+/// Bodies of the handled block of [`HANDLER_PRELUDE`]: a linear binding made
+/// inside the body is live at the overflow of `m + 1`.
+const HANDLED_BODIES: &[&str] = &[
+    "let t = Token { id: 1 }; let m = 9223372036854775807; let w = m + 1; spend(sink t) + w",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; let m = 9223372036854775807; let w = m + 1; let a = spend(sink t); let b = spend(sink u); a + b + w",
+    "let m = 9223372036854775807; let t = Token { id: 1 }; let w = m + 1; spend(sink t) + w",
+    "let m = 9223372036854775807; let w = m + 1; let t = Token { id: 1 }; spend(sink t) + w",
+    "let t = Token { id: 1 }; let a = spend(sink t); let m = 9223372036854775807; a + (m + 1)",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; spend(sink t) + spend(sink u)",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; let m = 9223372036854775807; let w = m + 1; spend(sink t) + spend(sink u) + w",
+];
+
+/// Whole programs: a clause that overflows while it holds the continuation of
+/// a linear effect (E0402), and clauses for an operation the effect does not
+/// declare (E0405).
+const HANDLER_CLAUSE_SOURCES: &[&str] = &[
+    include_str!("fixtures/lockstep/reject_abort_with_live_continuation.ves"),
+    include_str!("fixtures/lockstep/reject_unknown_operation.ves"),
+    "linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => k(1),
+        bogus(k) => k(7),
+    }
+}",
+    "linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        bogus(k) => { let t = 9223372036854775807; k(t + 1) },
+    }
+}",
+    "effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => 1,
+        other(k) => 2,
+    }
+}",
+];
+
+/// The least of the handler sources the chain answers with Rust's rows.
+const MIN_HANDLER_ANSWERED: usize = 9;
+
+#[test]
+fn handler_abort_and_unknown_operation_rows_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, body) in HANDLED_BODIES.iter().enumerate() {
+        let source = format!("{HANDLER_PRELUDE}{body}{HANDLER_TAIL}");
+        tally.compare(&format!("handled body {i}"), &source);
+    }
+    for (i, source) in HANDLER_CLAUSE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("handler clause {i}"), source);
+    }
+    tally.report("handler sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_HANDLER_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// The shared start of [`KEPT_BODIES`]: a linear struct, its consumer and an
+/// abortable function.
+const KEPT_PRELUDE: &str = "linear struct L {}
+fn eat(sink x: L) { let L {} = x; }
+fn g() -> u64 eff [Fail[u64]] { Fail::raise(1) }
+";
+
+/// The clauses of the handler of [`KEPT_BODIES`].
+const KEPT_CLAUSES: &str = "with { return v => v, raise(e, k) => 0, }";
+
+/// Functions of [`KEPT_PRELUDE`] whose handler catches an abort that crosses
+/// a linear binding made before its body: the body must not consume it (E0402
+/// at the first checkpoint), and a body that leaves it alone is valid.
+const KEPT_BODIES: &[&str] = &[
+    "let x = L {}; handle Fail[u64] in { let n = g(); eat(sink x); n } KEPT",
+    "let x = L {}; let r = handle Fail[u64] in { g() } KEPT; eat(sink x); r",
+    "let y = L {}; let x = L {}; handle Fail[u64] in { let n = g(); eat(sink x); eat(sink y); n } KEPT",
+    "let x = L {}; let r = handle Fail[u64] in { let z = L {}; let n = g(); eat(sink z); n } KEPT; eat(sink x); r",
+    "let x = L {}; handle Fail[u64] in { eat(sink x); g() } KEPT",
+    "let x = L {}; handle Fail[u64] in { handle Fail[u64] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
+    "let x = L {}; handle Fail[ArithOverflow] in { let m = 18446744073709551615; let w = m + 1; eat(sink x); w } with { return v => v, raise(e, _) => 0, }",
+    "let x = L {}; let r = handle Fail[u64] in { handle Fail[u64] in { g() } KEPT } with { return v => v, raise(e, k) => 1, }; eat(sink x); r",
+    "let x = L {}; handle Fail[u64] in { let y = L {}; let r = handle Fail[u64] in { let n = g(); eat(sink y); n } KEPT; eat(sink x); r } with { return v => v, raise(e, k) => 1, }",
+    "let x = L {}; handle Fail[u64] in { handle Fail[bool] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
+    "let x = L {}; handle c: Fail[u64] in { let n = g(); eat(sink x); n } KEPT",
+    "let x = L {}; handle Fail[u64] in { handle b: Fail[u64] in { let n = g(); eat(sink x); n } KEPT } with { return v => v, raise(e, k) => 1, }",
+];
+
+/// The least of [`KEPT_BODIES`] the chain answers with Rust's rows or as clean.
+const MIN_KEPT_ANSWERED: usize = 12;
+
+#[test]
+fn bindings_kept_by_a_catching_handler_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, body) in KEPT_BODIES.iter().enumerate() {
+        let body = body.replace("KEPT", KEPT_CLAUSES);
+        let source = format!("{KEPT_PRELUDE}fn f() -> u64 {{ {body} }}\n");
+        tally.compare(&format!("kept body {i}"), &source);
+    }
+    tally.report("kept bodies");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    let answered = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
+    assert!(answered >= MIN_KEPT_ANSWERED, "{answered} answered");
+}
+
+/// Types that mention region handles in a mismatch: Rust's
+/// `regions::mismatch` message, E0792 across regions and E0200 within one.
+const REGION_MISMATCH_SOURCES: &[&str] = &[
+    "fn f() -> i64 { region a { let p = a.box(1); let q: i64 = p; 0 } }",
+    "fn f() -> i64 { region a { region b { let p = a.box(1); let q: RegionBox[b, i64] = p; 0 } } }",
+    "fn f() -> i64 { region a { let p = a.box(1); let q: RegionBox[a, bool] = p; 0 } }",
+    "fn f() -> i64 { region a { let p = a.box(1); let q: (i64, RegionBox[a, i64]) = (1, p); let r: RegionBox[a, i64] = q; 0 } }",
+    "fn f() -> i64 { region a { region b { let m = a.checkpoint(); let n: Watermark[b] = m; 0 } } }",
+    "fn f() -> i64 { region a { let m = a.checkpoint(); let n: RegionBox[a, i64] = m; 0 } }",
+];
+
+#[test]
+fn region_type_mismatches_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in REGION_MISMATCH_SOURCES.iter().enumerate() {
+        tally.compare(&format!("region mismatch {i}"), source);
+    }
+    tally.report("region mismatch sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// A row variable's word is a value elsewhere: a parameter or a scrutinee named
+/// like a generic of another function neither makes it unscoped nor hides a
+/// real unscoped row.
+const ROW_NAME_SOURCES: &[&str] = &[
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } enum Mutant { A, B } fn m(e: Mutant) -> u64 { match e { Mutant::A => 1 } }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(e: u64) -> u64 { true }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(e: u64) -> u64 eff [e] { 1 }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(sink g: fn(u64) -> u64 eff [e]) -> u64 { 1 }",
+];
+
+#[test]
+fn row_variable_words_outside_brackets_are_values() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in ROW_NAME_SOURCES.iter().enumerate() {
+        tally.compare(&format!("row name {i}"), source);
+    }
+    tally.report("row name sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    // The first two are answered; an undeclared `e` inside a row declines.
+    assert_eq!(tally.matched, 2);
+    assert_eq!(tally.declined.values().sum::<usize>(), 2);
 }
