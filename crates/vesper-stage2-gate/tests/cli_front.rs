@@ -171,6 +171,14 @@ const EXPORT_REFUSALS: &[(&str, &str)] = &[
         "labeled",
         "pub fn f() -> u64 eff [Fail[ArithOverflow]] { 1 }\neffect Tick { fn tick() -> u64; }\npub fn g() -> u64 eff [Tick] { Tick::tick() }",
     ),
+    (
+        "tensor_effect",
+        "pub fn scale(t: Tensor[F32, [4]], u: Tensor[F32, [4]]) -> Tensor[F32, [4]] eff [Tensor] {\n    Tensor::add(t, u)\n}",
+    ),
+    (
+        "tensor_generic",
+        "pub fn project[M: dim, K: dim, N: dim](\n    x: Tensor[F32, [M, K]],\n    w: Tensor[F32, [K, N]]\n) -> Tensor[F32, [M, N]] eff [Tensor] {\n    Tensor::matmul(x, w)\n}",
+    ),
     ("fn_param", "pub fn f(g: fn(u64) -> u64) -> u64 { 1 }"),
     (
         "fn_params",
@@ -178,7 +186,12 @@ const EXPORT_REFUSALS: &[(&str, &str)] = &[
     ),
 ];
 /// Every refusal above answers.
-const MIN_EXPORT_REFUSALS: usize = 7;
+const MIN_EXPORT_REFUSALS: usize = 9;
+/// The eBPF programs `build --target bpf` compiles (#6558, slice C): the
+/// fixtures of tests/self_host_ebpf_backend.rs.
+const BPF_FIXTURES: &str = "tests/fixtures/ebpf_backend";
+/// The programs of those fixtures the Rust-free `vesper` must build.
+const MIN_BPF_ANSWERS: usize = 3;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// The package an `emit --emit interface` case exports under.
@@ -509,6 +522,64 @@ fn check_export_refusals(cli: &Compiler, exe: &Path, dir: &Path) {
     );
 }
 
+/// `build --target bpf` of each eBPF fixture answers as the shipped compiler
+/// does, with the same object bytes, or declines.
+fn check_bpf_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let mut answered = 0;
+    for entry in fixture_entries(&repo.join(BPF_FIXTURES)) {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "ves") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(repo)
+            .unwrap_or_else(|err| {
+                panic!("fixture {} outside the repository: {err}", path.display())
+            })
+            .to_string_lossy()
+            .replace('\\', "/");
+        let object = dir.join("bpf.o");
+        let args = vec![
+            String::from("build"),
+            rel.clone(),
+            String::from("--target"),
+            String::from("bpf"),
+            String::from("-o"),
+            object.to_string_lossy().into_owned(),
+        ];
+        let argv: Vec<_> = std::iter::once(String::from("vesper"))
+            .chain(args.iter().cloned())
+            .collect();
+        let _ = std::fs::remove_file(&object);
+        let ours = cli
+            .prepared
+            .answer(&argv, repo)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        if is_decline(&ours, &args) {
+            continue;
+        }
+        let our_object = std::fs::read(&object).ok();
+        let _ = std::fs::remove_file(&object);
+        answered += 1;
+        let theirs = reference(exe, &args, repo);
+        let their_object = std::fs::read(&object).ok();
+        assert!(
+            ours == theirs,
+            "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
+            show(&ours),
+            show(&theirs)
+        );
+        assert!(
+            our_object == their_object,
+            "vesper {args:?} wrote another object than the shipped compiler"
+        );
+    }
+    assert!(
+        answered >= MIN_BPF_ANSWERS,
+        "only {answered} eBPF builds answered"
+    );
+}
+
 fn assert_emitted_ir(
     cli: &Compiler,
     exe: &Path,
@@ -701,6 +772,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         check_rewritten_ir(&cli, &exe, &repo, &dir);
         check_tensor_programs(&cli, &exe, &repo, &dir);
+        check_bpf_programs(&cli, &exe, &repo, &dir);
         check_export_refusals(&cli, &exe, &dir);
         check_verified_programs(&cli, &exe, &repo, &dir);
 
