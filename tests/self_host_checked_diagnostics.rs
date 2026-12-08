@@ -1123,15 +1123,9 @@ const LINEAR_BUILTIN_BODIES: &[(&str, bool)] = &[
         true,
     ),
     // A failing call still discards the handle (E0402): Rust rejects it.
-    (
-        "let y = may(p);",
-        false,
-    ),
+    ("let y = may(p);", false),
     // The handle moved before the builtin call: E0303 or a decline.
-    (
-        "let moved = d; let k = bytes.len();",
-        false,
-    ),
+    ("let moved = d; let k = bytes.len();", false),
 ];
 
 const MIN_LINEAR_BUILTIN_CERTIFIED: usize = 10;
