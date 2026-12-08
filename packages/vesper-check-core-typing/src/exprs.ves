@@ -34,8 +34,8 @@ use self::methods::{
     inherent_index, is_qualified, is_str, is_string, peek_type, receiver_type, seq_method, seq_new,
     view_place, index_expr, string_comparison, string_literal, string_method, text_operand,
     byte_string_type, conversion_call, conversion_expr, conversion_of, is_conversion,
-    element_view_scrutinee, seq_finish, is_seq, is_seq_or_slice, slice_of, seq_elem, is_slice,
-    shared_sequence_view, sequence_view_pass, str_bytes_view
+    element_view_scrutinee, seq_finish, is_seq, is_seq_or_slice, shared_view_base, slice_of,
+    seq_elem, is_slice, shared_sequence_view, sequence_view_pass, str_bytes_view
 };
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
@@ -44,8 +44,8 @@ use self::report::{
 };
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
-    callee_rows_unported, cannot_infer_row, closure_observed, failure_here, open_row, resolved,
-    undeclared, unhandled, unhandled_at, unported_argument
+    callee_rows_unported, cannot_infer_row, declared_effect_rows, closure_observed, failure_here,
+    open_row, resolved, undeclared, unhandled, unhandled_at, unported_argument
 };
 use self::moves::{Moves, closure_moves, moves_clear, moves_new};
 use self::opfacts::{
@@ -708,6 +708,9 @@ pub struct Ck {
     pub queries: ChunkSeq[u64],
     // The failing operations' facts (opfacts.ves).
     facts: OpFacts,
+    // The element view `match` scrutinees (`world.element_views`): per call
+    // its span start, span end and pass (`P_IN` or `P_INOUT`).
+    pub views: ChunkSeq[u64],
 }
 
 pub fn put(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -840,6 +843,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         answer_text: ChunkSeq::new[u8](),
         queries: ChunkSeq::new[u64](),
         facts: facts_new(),
+        views: ChunkSeq::new[u64](),
     };
     let pats = pats_new(inout ck.ctx.names);
     ck.pats = pats;
@@ -5032,6 +5036,36 @@ fn for_field_place(inout ck: Ck, ex: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
+// A `for` over a shared whole view of a place: the view's copy elements
+// are read by index (`Plan::View`); the place is lent for the loop.
+fn for_view(inout ck: Ck, ex: Ex) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let base = shared_view_base(in ck, ex.x);
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = if base == NONE32 {
+        NONE32
+    } else {
+        place_of(in ck, base, inout path)
+    };
+    if root == NONE32 || lookup(in ck, root) == NONE32 {
+        ck.skip = true;
+        return hole;
+    }
+    let actual = expr(inout ck, ex.x);
+    if ck.skip || !is_slice(in ck, actual) {
+        ck.skip = true;
+        return hole;
+    }
+    let element = seq_elem(in ck, actual);
+    if unresolved(in ck.ctx.types, element) || mode(inout ck, element) != TyMode::Copy {
+        ck.skip = true;
+        return hole;
+    }
+    // The view reads its receiver (a shared loan, not a write).
+    let set = ck.shared_view_args.try_set(w(ex.x), true);
+    for_body(inout ck, ex, element)
+}
+
 fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let base = if iter.kind == E_INDEX && iter.y != 0 {
@@ -5061,6 +5095,10 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     // A field path of a binding (`g.operations`) is a place too.
     if iter.kind == E_FIELD {
         return for_field_place(inout ck, ex);
+    }
+    // A whole view of a place (`v.as_slice()`, `s.as_bytes()`).
+    if iter.kind == E_CALL {
+        return for_view(inout ck, ex);
     }
     let slot = if base.kind == E_NAME {
         lookup(in ck, base.x)
@@ -7204,6 +7242,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     ck.r#out.push(32);
     put_u64(inout ck.r#out, end);
     ck.r#out.push(10);
+    declared_effect_rows(inout ck, sig, start, end);
     ck.inline_failures = false;
     let body_mark = ck.r#out.len();
     let mut no_hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
