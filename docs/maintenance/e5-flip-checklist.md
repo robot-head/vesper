@@ -17,12 +17,12 @@ To revert the flip, set `build_setting_default` back to `_SHIPPED_HYBRID`.
 
 Taken from `stage2-deletion/ship-blockers-2026-12-08.md`; re-measure before relying on a line.
 
-- [ ] `.vsys` packages in the Stage 2 host: `check`, `run`, `jit`, `emit` of a package that uses `@vesper-std/fs`, `env`, `process` or `hash` (#6504). Today `vesper check packages/vesper-cli` says "not yet".
+- [ ] `.vsys` packages in the Stage 2 host: `check`, `run`, `jit`, `emit` of a package that uses `@vesper-std/fs`, `env`, `process` or `hash` (#6504). Partly landed 2026-12-08: `.vsys` libraries run in the Vesper evaluator over a dlopen host (#6674), `.vsys` programs build for every supported target (#6668). Not re-measured: `vesper check packages/vesper-cli` and `jit` of a `.vsys` package (the E5 ABBA workload `check packages/vesper-driver` needs it).
 - [ ] `crates/vesper-cli-tests` (82 files) against the Stage 2 binary with a recorded pass/fail table (#6602).
 - [ ] The E5 speed gate has a recorded ABBA number (#6615, `scripts/ci/flip-gate/vesper-shipped.json`). Speed is recorded, not enforced (AGENTS.md).
-- [ ] Engines that still answer "not yet": `test` (#6606), `doc`, `lint`, `forge`, `verify --extract`, `ebpf check --load`, `lsp`, `sim-host`, `tool-facts`, the script entry (`vesper SCRIPT.ves`, `--sandbox`).
-- [ ] Build targets and flags: `--target bpf` (#6565), `wasm32-wasip2` (#6590), freestanding triples (#6601), `--codegen verified` (#6558), `--verify*`, `--tee`, `--no-ast-opt`/`--no-ir-opt`.
-- [ ] Windows: the Vesper-built `vesper.exe` links and runs (#6595). Linux ships first; macOS and Windows may trail.
+- [ ] Engines that still answer "not yet": `test` (#6606), `doc`, `forge`, `ebpf check --load`, `lsp`, `sim-host`, the script entry (`vesper SCRIPT.ves`, `--sandbox`). Landed 2026-12-08: `verify --extract` (#6711), `lint` in part (#6684, #6710, #6731, of #6616; re-check what it still declines), `tool-facts` publish (#6640) and chroma/shot (#6694; bench, fuzz-serve, top, lint kinds not re-checked), `vesper-tee` as a Vesper package (#6696).
+- [ ] Build targets and flags: `--target bpf` (#6565), `wasm32-wasip2` (#6590), freestanding triples (#6601), `--codegen verified` (#6558, slice D1 landed in #6605), `--verify*`, `--no-ast-opt`/`--no-ir-opt`. `--tee` is routed (#6642).
+- [ ] Windows: the Vesper-built `vesper.exe` links and runs (#6595). Evidence workflows landed: `windows-vesper-cli.yml` (#6596; CI gate waits on it, #6681) and `macos-vesper-cli.yml` (#6709): a Linux job builds the target object with the Stage 2 exe builder, the host job links and runs it. Their results are not recorded here. Linux ships first; macOS and Windows may trail.
 - [ ] Checker declines that make `check` and `run` say "not yet" for valid programs (#6558, #6580).
 - [ ] Install story decided by the owner (section 3, docs).
 
@@ -43,7 +43,7 @@ Follow the BUILD change with no edit of their own, but check each only uses comm
 - [ ] `.aspect/port-regression-test.axl` drives `build --verify-policy`/`--verify-realtime`, which are "not yet" in the Rust-free CLI: gated on the `--verify*` lane.
 - [ ] `.aspect/native-verifier-acceptance.axl`, `.aspect/native-verifier-sugar.axl`: use `bazel-bin/vesper-cli.wasm` (Stage 2 already); check which commands they run.
 - [ ] `crates/vesper-cli-tests/BUILD.bazel` (`extra_test_path_binaries`, tag `hybrid_tests`, the comments that say it links the hybrid driver) and `src/lib.rs`/`tests/support/mod.rs` doc comments: the tests run `$VESPER`, else the Cargo-built hybrid, else `vesper` on PATH. Update the prose; keep the Cargo-hybrid fallback until E6.
-- [x] `crates/vesper-oracles/BUILD.bazel`: `extra_test_path_binaries` from `//:bin/vesper` (Rust compiler) to `//:vesper_shipped`.
+- [x] `crates/vesper-oracles/BUILD.bazel`: already `//:vesper_shipped` on main (#6717, #6643); the merge here took main's side.
 - [ ] `buildbuddy.yaml`: the "Hybrid driver tests" check (tag `hybrid_tests`, 28 GB, 60 minutes) and the acceptance checks (`BAZEL_FLAGS` with `--//tools/bazel:stage2_default_objects=false`) build `//:vesper_shipped`; with Stage 2 they wait on a 48-minute build, so plan the prebuilt-artifact path or raise the cap, and update the comments at lines ~435 and ~653.
 - [ ] `.aspect/flip-gate.axl` and `scripts/ci/flip-gate/vesper-shipped.json` (config done, first real run left): the `rust` side is `bazel-bin/shipped/vesper`, which becomes Stage 2 after the flip. The `rust` side is already the hybrid built with `--//:shipped_vesper=hybrid` and copied to `target/flip-gate/hybrid` (the selector pull request), so the ABBA keeps a reference; record the number in the flip PR body and `.aspect/rust-census.axl` STATUS, keep one speed follow-up issue open.
 - [ ] `.aspect/shipped-differential.axl`: reference vs candidate paths are arguments; no change.
@@ -60,7 +60,7 @@ Follow the BUILD change with no edit of their own, but check each only uses comm
 
 ## 5. Windows scripts
 
-- [ ] `scripts/windows/test-hybrid-cli.ps1`, `scripts/windows/test-native-executables.ps1`, `scripts/windows/bootstrap-stage2.ps1`: use the Cargo-built hybrid; point the shipped checks at the Vesper-built `vesper.exe` (#6595).
+- [ ] `scripts/windows/test-hybrid-cli.ps1`, `scripts/windows/test-native-executables.ps1`, `scripts/windows/bootstrap-stage2.ps1`: use the Cargo-built hybrid (`link-vesper-exe.ps1` and `test-native-executables.ps1` now also run the Vesper-linked `vesper.exe` for `windows-vesper-cli.yml`); point the shipped checks at the Vesper-built `vesper.exe` (#6595).
 
 ## 6. Docs
 
