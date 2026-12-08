@@ -6,11 +6,13 @@
 // is not here yet (`delegate`).
 //
 // Kinds answered: `publish` (the parse and check error counts, every
-// function's effect instances and the interface JSON the release records).
+// function's effect instances and the interface JSON the release records),
+// and `chroma` and `shot` for a snippet that does not parse (Chroma's
+// fallback).
 use @vesper/driver::{Args, args_count, eq};
 use @vesper/driver-front::{error_word, is_failure, text, world_decls};
 use @vesper/driver-front::check::{check};
-use @vesper/driver-front::front::{diagnostic_count, parse_for};
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
 use @vesper/driver-front::host::{HostSession, dh_close, dh_open, dh_parsed, host_session_new};
 use @vesper/driver-front::interface::{interface_json};
 use @vesper/driver-front::world::{effect_instances_json, interface_stream, world_of};
@@ -65,17 +67,18 @@ const DOT: u8 = 46;
 // when the text is a number.
 struct Parsed {
     message: Str,
+    value: u64,
 }
 
 // Whether `source` is a number `str::parse::<u64>` accepts; else its error.
 fn parse_u64(in source: Slice[u8]) -> Parsed {
     if source.len() == 0 {
-        return Parsed { message: PARSE_EMPTY };
+        return Parsed { message: PARSE_EMPTY, value: 0 };
     }
     let mut start: u64 = 0;
     if byte_at(in source, 0) == SIGN_PLUS {
         if source.len() == 1 {
-            return Parsed { message: PARSE_INVALID_DIGIT };
+            return Parsed { message: PARSE_INVALID_DIGIT, value: 0 };
         }
         start = 1;
     }
@@ -83,15 +86,15 @@ fn parse_u64(in source: Slice[u8]) -> Parsed {
     for i in start..source.len() {
         let byte = byte_at(in source, i);
         if byte < DIGIT_ZERO || byte > DIGIT_NINE {
-            return Parsed { message: PARSE_INVALID_DIGIT };
+            return Parsed { message: PARSE_INVALID_DIGIT, value: 0 };
         }
         let digit = widen_u64(wrapping_sub(byte, DIGIT_ZERO));
         if value > U64_MAX_TENTH || (value == U64_MAX_TENTH && digit > U64_MAX_LAST_DIGIT) {
-            return Parsed { message: PARSE_OVERFLOW };
+            return Parsed { message: PARSE_OVERFLOW, value: 0 };
         }
         value = wrapping_add(wrapping_mul(value, DECIMAL_BASE), digit);
     }
-    Parsed { message: "" }
+    Parsed { message: "", value: value }
 }
 
 // `head`, `middle` and `tail`, as one message.
@@ -127,15 +130,25 @@ fn span_separator(in text: Slice[u8]) -> u64 {
     }
 }
 
-// Whether `text` is `<start>..<end>`: two `usize`s.
-fn span_valid(in text: Slice[u8]) -> bool {
+// A span of the source: `<start>..<end>`, two `usize`s.
+struct Span {
+    valid: bool,
+    start: u64,
+    end: u64,
+}
+
+fn parse_span(in text: Slice[u8]) -> Span {
     let at = span_separator(in text);
     if at >= text.len() {
-        return false;
+        return Span { valid: false, start: 0, end: 0 };
     }
     let start = parse_u64(in text[0..at]);
     let end = parse_u64(in text[wrapping_add(at, SPAN_SEPARATOR.len())..text.len()]);
-    start.message.len() == 0 && end.message.len() == 0
+    Span {
+        valid: start.message.len() == 0 && end.message.len() == 0,
+        start: start.value,
+        end: end.value,
+    }
 }
 
 // The source `path` names, bounded by `MAX_SOURCE_BYTES` as the Rust
@@ -288,6 +301,8 @@ pub fn run_tool_facts(
     let mut has_source = false;
     let mut package: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_package = false;
+    let mut has_doctest = false;
+    let mut span_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut i = ARG_FIRST_OPTION;
     loop {
         if i >= n {
@@ -331,13 +346,17 @@ pub fn run_tool_facts(
                 line.extend(in parsed.message.as_bytes());
                 return fail(in line.as_slice());
             }
+        } else if eq(in name, in OPTION_DOCTEST) {
+            has_doctest = true;
         } else if eq(in name, in OPTION_SPAN) {
-            if !span_valid(in value.as_slice()) {
+            let span = parse_span(in value.as_slice());
+            if !span.valid {
                 return fail(
                     in message_of("--span takes <start>..<end>, not '", in value.as_slice(), "'")
                         .as_slice()
                 );
             }
+            span_starts.push(span.start);
         }
     }
     if !has_out {
@@ -356,6 +375,14 @@ pub fn run_tool_facts(
             return fail(in "publish facts require --package".as_bytes());
         }
         publish(in source, in package.as_slice())
+    } else if eq(in kind.as_slice(), in KIND_CHROMA) {
+        chroma(in source)
+    } else if eq(in kind.as_slice(), in KIND_SHOT) {
+        // The doctest sandbox verdict is not in Vesper yet.
+        if has_doctest {
+            return delegate();
+        }
+        shot(in source, in span_starts)
     } else if known_kind(in kind.as_slice()) {
         // A kind whose engine is not in Vesper yet.
         return delegate();
@@ -383,9 +410,220 @@ pub fn run_tool_facts(
 // Whether `kind` is one the Rust command answers (and this build does not
 // yet).
 fn known_kind(in kind: Slice[u8]) -> bool {
-    eq(in kind, in KIND_TOP)
-        || eq(in kind, in KIND_BENCH)
-        || eq(in kind, in KIND_LINT)
-        || eq(in kind, in KIND_CHROMA)
-        || eq(in kind, in KIND_SHOT)
+    eq(in kind, in KIND_TOP) || eq(in kind, in KIND_BENCH) || eq(in kind, in KIND_LINT)
+}
+
+// Chroma's Tier 1 facts of a snippet that does not parse: the fallback Rust
+// reports (`chroma_facts` of src/tool_facts.rs, the first syntax error), and
+// no checker answer for any callout span (`hover`). A snippet that parses is
+// not answered yet: its facts need the checker's expression types, and its
+// check errors are Rust's only past the guarded front end's inference budgets
+// (`editor_ast_guard` of src/tooling/frontend.rs: generic, tuple and closure
+// growth), neither of which this build has.
+//
+// The guarded front end's hard maximum source size (`CHROMA_LIMITS`).
+const CHROMA_MAX_SOURCE_BYTES: u64 = 262144;
+// Its diagnostic budget: a failure with more is a budget fallback.
+const CHROMA_MAX_DIAGNOSTICS: u64 = 256;
+// A source this small cannot trip the front end's other budgets (a token is a
+// byte at least, and the lexical budget is 16,384 tokens); a larger one is
+// not answered.
+const CHROMA_SMALL_BYTES: u64 = 16384;
+const BUDGET_SOURCE_MESSAGE: Str = "analysis source byte budget exceeded";
+const FALLBACK_SYNTAX: Str = "syntax";
+const FALLBACK_BUDGET: Str = "budget";
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+
+// What the guarded analysis of a snippet found.
+enum Analysis {
+    // Syntax errors: their `push_diag_fields` bytes.
+    AnalysisSyntax(ChunkSeq[u8]),
+    // The source is past the byte budget.
+    AnalysisBudget,
+    // The snippet checks, or this build does not tell.
+    AnalysisUnanswered,
+}
+
+// One diagnostic of `push_diag_fields`' bytes: code, message, span, and the
+// related labels' position.
+struct Diagnostic {
+    code_at: u64,
+    code_len: u64,
+    message_at: u64,
+    message_len: u64,
+    start: u64,
+    end: u64,
+    related_at: u64,
+    related: u64,
+    next: u64,
+}
+
+fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        value = value
+            | wrapping_shl_u64(
+                widen_u64(byte_at(in f, wrapping_add(pos, k))),
+                wrapping_u32(k * BYTE_BITS)
+            );
+    }
+    pos = wrapping_add(pos, WORD_BYTES);
+    value
+}
+
+// A text's start; `pos` moves past it, and `len` is its length.
+fn read_text_at(in f: Slice[u8], inout pos: u64, inout len: u64) -> u64 {
+    len = read_word(in f, inout pos);
+    let at = pos;
+    pos = wrapping_add(pos, len);
+    at
+}
+
+// The diagnostic that starts at `pos`.
+fn diagnostic_at(in f: Slice[u8], pos: u64) -> Diagnostic {
+    let mut p = pos;
+    let mut code_len: u64 = 0;
+    let code_at = read_text_at(in f, inout p, inout code_len);
+    let mut message_len: u64 = 0;
+    let message_at = read_text_at(in f, inout p, inout message_len);
+    let start = read_word(in f, inout p);
+    let end = read_word(in f, inout p);
+    let related = read_word(in f, inout p);
+    let related_at = p;
+    for _ in 0..related {
+        read_word(in f, inout p);
+        read_word(in f, inout p);
+        let mut label_len: u64 = 0;
+        read_text_at(in f, inout p, inout label_len);
+    }
+    if read_word(in f, inout p) != 0 {
+        let mut help_len: u64 = 0;
+        read_text_at(in f, inout p, inout help_len);
+    }
+    Diagnostic {
+        code_at: code_at,
+        code_len: code_len,
+        message_at: message_at,
+        message_len: message_len,
+        start: start,
+        end: end,
+        related_at: related_at,
+        related: related,
+        next: p,
+    }
+}
+
+fn analyze(in source: ChunkSeq[u8]) -> Analysis {
+    if source.len() > CHROMA_MAX_SOURCE_BYTES {
+        return Analysis::AnalysisBudget;
+    }
+    if source.len() > CHROMA_SMALL_BYTES {
+        return Analysis::AnalysisUnanswered;
+    }
+    let text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Analysis::AnalysisUnanswered,
+    };
+    let words = parse_for(in text.as_str(), false);
+    let syntax = diagnostic_count(in words);
+    if syntax > CHROMA_MAX_DIAGNOSTICS {
+        return Analysis::AnalysisUnanswered;
+    }
+    if syntax != 0 {
+        return Analysis::AnalysisSyntax(syntax_fields(in words));
+    }
+    // The snippet parses: its check errors are Rust's only after the guarded
+    // front end's budgets (generic, tuple and closure inference), which this
+    // build does not have, and its facts need the checker's expression types.
+    Analysis::AnalysisUnanswered
+}
+
+// `{"fallback":{...}}`, the first diagnostic's code, message and span under
+// `kind`.
+fn put_fallback(inout r#out: ChunkSeq[u8], in kind: Str, in fields: Slice[u8], d: Diagnostic) {
+    r#out.extend(in "{\"fallback\":{\"code\":".as_bytes());
+    json_string(inout r#out, in fields[d.code_at..wrapping_add(d.code_at, d.code_len)]);
+    r#out.extend(in ",\"kind\":".as_bytes());
+    json_string(inout r#out, in kind.as_bytes());
+    r#out.extend(in ",\"message\":".as_bytes());
+    json_string(inout r#out, in fields[d.message_at..wrapping_add(d.message_at, d.message_len)]);
+    r#out.extend(in ",\"span\":{\"end\":".as_bytes());
+    append_decimal(inout r#out, d.end);
+    r#out.extend(in ",\"start\":".as_bytes());
+    append_decimal(inout r#out, d.start);
+    r#out.extend(in "}}}".as_bytes());
+}
+
+// The `budget` fallback: no code, no span.
+fn put_budget_fallback(inout r#out: ChunkSeq[u8]) {
+    r#out.extend(in "{\"fallback\":{\"code\":\"\",\"kind\":".as_bytes());
+    json_string(inout r#out, in FALLBACK_BUDGET.as_bytes());
+    r#out.extend(in ",\"message\":".as_bytes());
+    json_string(inout r#out, in BUDGET_SOURCE_MESSAGE.as_bytes());
+    r#out.extend(in ",\"span\":null}}".as_bytes());
+}
+
+// `put_fallback` for the first of the diagnostics `fields` (their count
+// first).
+fn put_first(inout r#out: ChunkSeq[u8], in kind: Str, in fields: Slice[u8]) {
+    let mut p: u64 = 0;
+    read_word(in fields, inout p);
+    put_fallback(inout r#out, in kind, in fields, diagnostic_at(in fields, p));
+}
+
+fn facts_header(inout r#out: ChunkSeq[u8], in kind: Str) {
+    r#out.extend(in ",\"kind\":".as_bytes());
+    json_string(inout r#out, in kind.as_bytes());
+    r#out.extend(in ",\"schema\":".as_bytes());
+    json_string(inout r#out, in SCHEMA.as_bytes());
+    r#out.extend(in "}".as_bytes());
+}
+
+// `vesper tool-facts chroma`: the fallback of a snippet that does not parse
+// or check.
+fn chroma(in source: ChunkSeq[u8]) -> Facts {
+    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match analyze(in source) {
+        Analysis::AnalysisSyntax(fields) => {
+            put_first(inout document, in FALLBACK_SYNTAX, in fields.as_slice());
+        },
+        Analysis::AnalysisBudget => put_budget_fallback(inout document),
+        Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
+    }
+    // The fallback object is closed; the document continues.
+    document.truncate(wrapping_sub(document.len(), 1));
+    facts_header(inout document, in KIND_CHROMA);
+    Facts::FactsDocument(document)
+}
+
+// `vesper tool-facts shot` without a doctest: the Chroma facts and the
+// checker's answer for each callout span, in order (`null` when it has none).
+fn shot(in source: ChunkSeq[u8], in span_starts: ChunkSeq[u64]) -> Facts {
+    let mut chroma_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut answers: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    answers.extend(in "[".as_bytes());
+    match analyze(in source) {
+        Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
+        // The hover's own budgets are the default profile's.
+        Analysis::AnalysisBudget => return Facts::FactsDeclined,
+        // The checker has no answer for a snippet that does not parse.
+        Analysis::AnalysisSyntax(fields) => {
+            put_first(inout chroma_json, in FALLBACK_SYNTAX, in fields.as_slice());
+            for i in 0..span_starts.len() {
+                if i != 0 {
+                    answers.extend(in ",".as_bytes());
+                }
+                answers.extend(in "null".as_bytes());
+            }
+        },
+    }
+    answers.extend(in "]".as_bytes());
+    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    document.extend(in "{\"answers\":".as_bytes());
+    document.extend(in answers.as_slice());
+    document.extend(in ",\"chroma\":".as_bytes());
+    document.extend(in chroma_json.as_slice());
+    facts_header(inout document, in KIND_SHOT);
+    Facts::FactsDocument(document)
 }
