@@ -24,6 +24,9 @@ use vesper::{arrays, regions, seq, strings, tiled, vector};
 
 const PACKAGE: &str = "packages/vesper-check-regions-seqs";
 
+/// The world mutants `world_rules_match_rust` runs (see [`world_mutant`]).
+const WORLD_MUTANTS: usize = 4;
+
 fn package() -> &'static Package {
     static P: OnceLock<Package> = OnceLock::new();
     P.get_or_init(|| Package::load(PACKAGE))
@@ -265,7 +268,7 @@ fn codes(text: &str, into: &mut BTreeMap<String, usize>) {
 fn type_rules_match_rust() {
     let f = package().entry("regions_seqs_types", true);
     let mut fired = BTreeMap::new();
-    let bad = differential(
+    let bad = differential_streamed(
         "regions-seqs types",
         |c| {
             let t = types_text(&c.world, &task_types(&c.world));
@@ -386,17 +389,25 @@ fn world_input(w: &World) -> Vec<u8> {
 fn world_rules_match_rust() {
     let f = package().entry("regions_seqs_world", true);
     let mut fired = BTreeMap::new();
-    for m in 0..4 {
-        let bad = differential(
-            &format!("regions-seqs world m{m}"),
-            |c| {
-                let t = world_text(&world_mutant(&c.world, m));
-                codes(&t, &mut fired);
-                t
-            },
-            |c| f.text(&world_input(&world_mutant(&c.world, m))),
-        );
-        assert_eq!(bad, 0, "mutant {m}");
+    // One stream of the corpus for the four mutants: each stream checks every
+    // program again, and the corpus held whole took most of this process's
+    // 20 GiB (#6587).
+    let mut bad = [0usize; WORLD_MUTANTS];
+    for_each_corpus_case(|_, c| {
+        for (m, bad) in bad.iter_mut().enumerate() {
+            let rust = world_text(&world_mutant(&c.world, m));
+            codes(&rust, &mut fired);
+            let vesper = f.text(&world_input(&world_mutant(&c.world, m)));
+            if let Some(d) = first_difference(&rust, &vesper) {
+                *bad += 1;
+                if *bad <= 5 {
+                    eprintln!("regions-seqs world m{m}: {} differs at {d}", c.name);
+                }
+            }
+        }
+    });
+    for (m, bad) in bad.iter().enumerate() {
+        assert_eq!(*bad, 0, "mutant {m}");
     }
     eprintln!("regions-seqs world: diagnostics {fired:?}");
     for code in ["E1501", "E1502", "E1503", "E1520"] {
@@ -579,10 +590,15 @@ fn resolve_matches_rust() {
 #[test]
 fn unoptimized_jit_agrees() {
     let pkg = package();
-    let case = corpus()
-        .iter()
-        .max_by_key(|c| c.world.adts.len() + c.world.functions.len())
-        .unwrap();
+    // The largest world, streamed so the rest of the corpus is not held.
+    let mut largest: Option<Case> = None;
+    for_each_corpus_case(|_, c| {
+        let size = |c: &Case| c.world.adts.len() + c.world.functions.len();
+        if largest.as_ref().is_none_or(|best| size(&c) >= size(best)) {
+            largest = Some(c);
+        }
+    });
+    let case = largest.unwrap();
     for (name, input) in [
         (
             "regions_seqs_types",
@@ -905,15 +921,16 @@ mod isa {
     /// source that parses, and [`HAND`].
     fn cases() -> Vec<(String, String, World)> {
         let mut out = Vec::new();
-        for c in corpus() {
+        // Streamed: only the single-file worlds are kept, not the packages'.
+        for_each_corpus_case(|_, c| {
             if c.name.ends_with('/') {
-                continue;
+                return;
             }
             let Ok(src) = std::fs::read_to_string(&c.name) else {
-                continue;
+                return;
             };
-            out.push((c.name.clone(), src, c.world.clone()));
-        }
+            out.push((c.name, src, c.world));
+        });
         for file in [
             "tests/vector.rs",
             "tests/vector_f32.rs",
