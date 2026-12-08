@@ -13,10 +13,10 @@
 // by the compile commands' front, then built as a one-module package,
 // #5726) and `check`, `run`, `jit` and `emit` through the compile
 // commands' front (front.ves, #2922), which answers what its Vesper host
-// runs and says the rest is not here yet. `fmt`, `graph`, `ebpf check`
-// (without `--load`) and the hand-off to `vesper-<tool>` programs run in
-// Vesper end to end through @vesper/cli-commands, as the hybrid's driver
-// runs them (#2906); the verified build and the `lsp`
+// runs and says the rest is not here yet. `fmt`, `graph`, `ebpf check` (with
+// `--load`, ebpf.ves, #6620) and the hand-off to `vesper-<tool>` programs
+// run in Vesper end to end through @vesper/cli-commands, as the hybrid's
+// driver runs them (#2906); the verified build and the `lsp`
 // loop join as they leave the Rust engines.
 use @vesper/driver::{Args, args_new, args_push, eq};
 use @vesper/driver::cli::{cli_help, version_banner};
@@ -25,9 +25,11 @@ use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
 use self::build::{is_single_file_build, run_build};
 use self::front::front_command;
 use self::migrate::{CallFile, migrate_call_file, migrate_usage_file};
+use self::script::{Launched, launch};
+use self::verify_extract::{run_extract};
 use self::tool_facts::run_tool_facts;
 use @vesper/cli-commands::{Ascii, PrintFailed, byte_at, delegate, print_panic};
-use @vesper/cli-commands::ebpf::{run_ebpf};
+use self::ebpf::{run_ebpf};
 use @vesper/cli-commands::fmt::{run_fmt};
 use @vesper/cli-commands::graph::{run_graph};
 use @vesper/cli-commands::proof_audit::{run_proof_audit};
@@ -241,7 +243,15 @@ fn run_refute(
 // CLI (`delegate`, as for an argument that is not UTF-8) is not here yet.
 fn shared_command(
     in name: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Fail[IoError]] {
+) -> u64 eff [
+    Ffi[StdFs],
+    Ffi[StdEnv],
+    Ffi[StdProcess],
+    Ffi[Blake3],
+    Ffi[EbpfSys],
+    Ffi[HybridDriver],
+    Fail[IoError]
+] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         if eq(in name, in FMT) {
@@ -252,7 +262,14 @@ fn shared_command(
             if has_arg(in args, in REFUTE_OPTION) {
                 run_refute(in args)
             } else {
-                run_verify(in args)
+                let verified = run_verify(in args);
+                // `--extract` is the one mode `run_verify` leaves to its
+                // engine.
+                if verified == delegate() {
+                    run_extract(in args)
+                } else {
+                    verified
+                }
             }
         } else if eq(in name, in PROOF_AUDIT) {
             run_proof_audit(in args)
@@ -311,6 +328,7 @@ fn route()
         Ffi[StdEnv],
         Ffi[StdProcess],
         Ffi[Blake3],
+        Ffi[EbpfSys],
         Ffi[Cranelift],
         Ffi[HybridDriver],
         Ffi[HybridCommands],
@@ -330,6 +348,14 @@ fn route()
         let banner = version_banner(in arch_name(), in os_name());
         write_stdout(in banner.as_slice());
         return EXIT_OK;
+    }
+    // A script (`vesper SCRIPT.ves`, `run --jit SCRIPT.ves`) exits with its
+    // `main`'s value (script.ves).
+    let launch_args = command_args();
+    match launch(in launch_args) {
+        Launched::LaunchStatus(code) => return code,
+        Launched::LaunchDeclined => return not_yet(in name),
+        Launched::LaunchNone => (),
     }
     if eq(in name, in BUILD) {
         let args = command_args();
@@ -378,6 +404,7 @@ pub fn main()
         Ffi[StdEnv],
         Ffi[StdProcess],
         Ffi[Blake3],
+        Ffi[EbpfSys],
         Ffi[Cranelift],
         Ffi[HybridDriver],
         Ffi[HybridCommands]
