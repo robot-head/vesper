@@ -34,8 +34,8 @@ use self::methods::{
     inherent_index, is_qualified, is_str, is_string, peek_type, receiver_type, seq_method, seq_new,
     view_place, index_expr, string_comparison, string_literal, string_method, text_operand,
     byte_string_type, conversion_call, conversion_expr, conversion_of, is_conversion,
-    element_view_scrutinee, seq_finish, is_seq, is_seq_or_slice, slice_of, seq_elem, is_slice,
-    shared_sequence_view, sequence_view_pass, str_bytes_view
+    element_view_scrutinee, seq_finish, is_seq, is_seq_or_slice, shared_view_base, slice_of,
+    seq_elem, is_slice, shared_sequence_view, sequence_view_pass, str_bytes_view
 };
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
@@ -4995,6 +4995,36 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
 // The read-only slice arm of Checker::for_sequence. Restrict this proof
 // to an `in Slice[T]` parameter or an interval of one: the sequence cannot
 // change during the loop and each element can be copied into its pattern.
+// A `for` over a shared whole view of a place: the view's copy elements
+// are read by index (`Plan::View`); the place is lent for the loop.
+fn for_view(inout ck: Ck, ex: Ex) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let base = shared_view_base(in ck, ex.x);
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = if base == NONE32 {
+        NONE32
+    } else {
+        place_of(in ck, base, inout path)
+    };
+    if root == NONE32 || lookup(in ck, root) == NONE32 {
+        ck.skip = true;
+        return hole;
+    }
+    let actual = expr(inout ck, ex.x);
+    if ck.skip || !is_slice(in ck, actual) {
+        ck.skip = true;
+        return hole;
+    }
+    let element = seq_elem(in ck, actual);
+    if unresolved(in ck.ctx.types, element) || mode(inout ck, element) != TyMode::Copy {
+        ck.skip = true;
+        return hole;
+    }
+    // The view reads its receiver (a shared loan, not a write).
+    let set = ck.shared_view_args.try_set(w(ex.x), true);
+    for_body(inout ck, ex, element)
+}
+
 fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let base = if iter.kind == E_INDEX && iter.y != 0 {
@@ -5020,6 +5050,10 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
             return hole;
         }
         return for_body(inout ck, ex, element);
+    }
+    // A whole view of a place (`v.as_slice()`, `s.as_bytes()`).
+    if iter.kind == E_CALL {
+        return for_view(inout ck, ex);
     }
     let slot = if base.kind == E_NAME {
         lookup(in ck, base.x)
