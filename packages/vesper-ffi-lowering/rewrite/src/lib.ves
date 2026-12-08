@@ -23,6 +23,8 @@
 
 use self::drops::{append_drops};
 use self::generated::{append_generated};
+use @vesper/vsys::{parse_and_encode};
+use @vesper/vsys::lexer::{VsysError};
 use self::buffers::{W, w_new, check_buffers};
 use @vesper/ast::{
     Ast, Lit, ExprNode, PatNode, TypeNode, StmtNode, ArgNode, ClauseNode, ParamNode, EffectsNode,
@@ -34,7 +36,8 @@ use @vesper/ast::dump::{dump_ast};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/ffi-lowering::{
-    S, Err, Sh, Sp, ConstRow, Reader, Inst, s_new, read_library, generate, slice_count, put_op_name
+    S, Err, Sh, Sp, ConstRow, Reader, Inst, Item, s_new, read_library, generate, slice_count,
+    put_op_name, check_collisions, has_unported_checks, H_DIRECT
 };
 
 const NONE: u32 = 4294967295;
@@ -1405,6 +1408,137 @@ fn run_generated(in bytes: Slice[u8], in source: Str) -> S {
 pub fn ffi_generated_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
     let state = run_generated(in input.as_bytes(), in source);
     pack(in state.r#out)
+}
+
+// The names and spans of the module's ADTs and effects, in the state's
+// symbols (`check_collisions`'s items).
+fn collision_items(in ast: Ast, inout state: S) -> ChunkSeq[Item] {
+    let mut items = ChunkSeq::new[Item]();
+    for i in 0..ast.m_items.len() {
+        let item_id = ast.m_items.try_get(i).unwrap_or(NONE);
+        let item = match ast.items.get(idx_from_raw[ItemNode](item_id)) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let mut name = NONE;
+        let mut start: u32 = 0;
+        let mut end: u32 = 0;
+        if item.kind == I_ADT {
+            match ast.adts.get(idx_from_raw[AdtNode](item.node)) {
+                Option::Some(adt) => {
+                    name = adt.name;
+                    start = adt.start;
+                    end = adt.end;
+                },
+                Option::None => continue,
+            }
+        } else if item.kind == I_EFFECT {
+            match ast.effect_decls.get(idx_from_raw[EffectDeclNode](item.node)) {
+                Option::Some(decl) => {
+                    name = decl.name;
+                    start = decl.start;
+                    end = decl.end;
+                },
+                Option::None => continue,
+            }
+        } else {
+            continue;
+        }
+        if name == NONE {
+            continue;
+        }
+        let (lo, hi) = ast.names.span(symbol_from_id(name));
+        let mut bytes = ChunkSeq::new[u8]();
+        for k in lo..hi {
+            match ast.names.text_byte(k) {
+                Option::Some(byte) => bytes.push(byte),
+                Option::None => {},
+            }
+        }
+        items.push(Item { name: state.intern(in bytes.as_slice()), start: w(start), end: w(end) });
+    }
+    items
+}
+
+// The reasons `bridge_lower` hands a package back.
+const DECLINE_NONE: Str = "";
+const DECLINE_PARSE: Str = "library-parse";
+const DECLINE_GENERATE: Str = "generate";
+const DECLINE_UNPORTED: Str = "unported-checks";
+const DECLINE_COLLISION: Str = "collision";
+const DECLINE_REWRITE: Str = "rewrite";
+
+// The state of the libraries of `texts`, or why the Vesper port cannot check
+// a package that imports them.
+fn bridge_state(in texts: ChunkSeq[ChunkSeq[u8]]) -> (S, Str) {
+    let mut state = s_new();
+    for i in 0..texts.len() {
+        let text = match texts.try_get(i) {
+            Option::Some(t) => t,
+            Option::None => continue,
+        };
+        let encoded = handle Fail[VsysError] in {
+            Option::Some(parse_and_encode(in text.as_slice()))
+        } with {
+            return v => v,
+            raise(_e, _) => Option::None,
+        };
+        match encoded {
+            Option::Some(bytes) =>
+                read_library(in bytes.as_slice(), 0, bytes.len(), H_DIRECT, inout state),
+            Option::None => return (state, DECLINE_PARSE),
+        }
+    }
+    if generate(inout state).msg != NONE {
+        return (state, DECLINE_GENERATE);
+    }
+    if has_unported_checks(in state) {
+        return (state, DECLINE_UNPORTED);
+    }
+    (state, DECLINE_NONE)
+}
+
+// The reason the libraries of `texts` cannot be checked by the Vesper port,
+// or "" for libraries it can (the module is not looked at yet, so a caller
+// can decline before it copies one).
+pub fn bridge_declined(in texts: ChunkSeq[ChunkSeq[u8]]) -> Str {
+    let (_state, reason) = bridge_state(in texts);
+    reason
+}
+
+// What `bridge_lower` answers: the module the checker gets, or why the Vesper
+// port does not give it.
+pub enum BridgeLowered {
+    BridgeModule(Ast),
+    BridgeDeclined(Str),
+}
+
+// The module the checker gets for a package that imports the libraries of
+// `texts` (each a `.vsys` source with its target filled in), or the reason
+// the Vesper port cannot give it: a library that does not parse, a
+// collision, a rewrite error, or an import whose checks are not ported
+// (`has_unported_checks`). The libraries are `Direct`, as `check` loads them.
+// With no slice parameter the rewrite is the one pass `check_module` runs.
+pub fn bridge_lower(in texts: ChunkSeq[ChunkSeq[u8]], sink ast: Ast) -> BridgeLowered {
+    let (built, reason) = bridge_state(in texts);
+    let mut state = built;
+    if reason.len() != 0 {
+        return BridgeLowered::BridgeDeclined(reason);
+    }
+    let items = collision_items(in ast, inout state);
+    if check_collisions(inout state, in items).msg != NONE {
+        return BridgeLowered::BridgeDeclined(DECLINE_COLLISION);
+    }
+    let mut r = r_new(sink state, sink ast, true, in ChunkSeq::new[u64](), in ChunkSeq::new[u64]());
+    module(inout r);
+    if r.has_err {
+        return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+    }
+    let insts = used_instances(in r);
+    let inst_lens = r.inst_lens;
+    append_generated(inout r.ast, inout r.state, true, in insts, in inst_lens);
+    let lowered = r.ast;
+    BridgeLowered::BridgeModule(lowered)
 }
 
 // The same work without the text: its length, for timing.
