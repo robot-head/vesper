@@ -384,6 +384,214 @@ fn stage2_executables_match_rust() {
     );
 }
 
+/// Programs of `vesper ebpf check --load`: raw instruction slots as
+/// 16 hex digits in memory byte order (`r0 = 0; exit`, and `exit` alone,
+/// which the pre-flight verifier rejects for the unset `r0`).
+const EBPF_LOAD_PROGRAMS: &[(&str, &str)] = &[
+    ("accepted.hex", "b700000000000000\n9500000000000000\n"),
+    ("rejected.hex", "9500000000000000\n"),
+    ("malformed.hex", "b7000000\n"),
+];
+/// The options after each program: the listing, a stack budget the report
+/// must honor, and the options in either order.
+const EBPF_LOAD_ARGUMENTS: &[&[&str]] = &[
+    &["--load"],
+    &["--load", "--disassemble"],
+    &["--load", "--stack-budget", "8"],
+    &["--stack-budget", "8", "--load"],
+];
+
+/// `vesper ebpf check --load` (#6620): the native Rust-free `vesper` loads
+/// into the running kernel through `@vesper/ebpf-load`, or reports that
+/// `bpf(2)` is unavailable, as the Rust compiler's `kernel_load` does.
+fn check_ebpf_load(exe: &Path, compiler: &Path, scratch: &Path) {
+    let dir = scratch.join("ebpf-load");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for (name, text) in EBPF_LOAD_PROGRAMS {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_str().unwrap().to_string();
+        for arguments in EBPF_LOAD_ARGUMENTS {
+            let mut case = vec!["ebpf".to_string(), "check".to_string(), path.clone()];
+            case.extend(arguments.iter().map(|a| a.to_string()));
+            cases.push(case);
+        }
+    }
+    cases.push(
+        ["ebpf", "check", "--load", "missing.hex"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+    );
+    for case in &cases {
+        let ours = run(Command::new(exe).args(case).current_dir(&dir)).unwrap();
+        let theirs = run(Command::new(compiler).args(case).current_dir(&dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+    }
+}
+
+/// The sources of `vesper verify --extract` (#6621): a program with a
+/// contract, a program with structs and its Lean proofs, and a source the
+/// Vesper front end faults (declined, not compared).
+const EXTRACT_CONTRACT: &str = "fn answer() -> u64 { 7 }\nfn ensures_answer(r: u64) -> bool { r == 7 }\nfn main() -> u64 { answer() }\n";
+const EXTRACT_STRUCTS: &str = include_str!("../../../tests/fixtures/lean_extract/structs.ves");
+const EXTRACT_STRUCTS_PROOFS: &str =
+    include_str!("../../../tests/fixtures/lean_extract/structs.proofs.lean");
+const EXTRACT_CONTRACT_PROOFS: &str = "theorem answer_ok : True := trivial\ntheorem answer_input : Vesper.\u{ab}answer$admissible\u{bb} := trivial\n";
+/// What a build that declines a program answers on stderr.
+const NOT_YET_TEXT: &str = ": not yet in the Rust-free vesper";
+/// The Lean the extraction replays through: `VESPER_LEAN`, else `lean`.
+const LEAN_ENV: &str = "VESPER_LEAN";
+const LEAN_VERSION_TEXT: &str = "version 4.35.0,";
+
+/// The Lean 4.35.0 binary to hand `--lean`, when one is installed.
+fn extract_lean() -> Option<String> {
+    let selected = std::env::var(LEAN_ENV).unwrap_or_else(|_| "lean".to_string());
+    let out = Command::new(&selected).arg("--version").output().ok()?;
+    (out.status.success() && String::from_utf8_lossy(&out.stdout).contains(LEAN_VERSION_TEXT))
+        .then_some(selected)
+}
+
+/// `vesper verify SOURCE --extract` (#6621): the native Rust-free `vesper`
+/// extracts, compiles, replays and audits through Lean as the Rust compiler
+/// does, in text, `--json` and `--emit-lean`, with proofs, selected theorems
+/// and contract bindings; the failures that need no Lean always compare.
+fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
+    let dir = scratch.join("verify-extract");
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, text: &str| -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let contract = write("contract.ves", EXTRACT_CONTRACT);
+    let structs = write("structs.ves", EXTRACT_STRUCTS);
+    let faulty = write("faulty.ves", "fn main( -> u64 { 1 }\n");
+    let structs_proofs = write("structs.proofs.lean", EXTRACT_STRUCTS_PROOFS);
+    let contract_proofs = write("contract.proofs.lean", EXTRACT_CONTRACT_PROOFS);
+    let strs = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    let missing_lean = ["--lean", "missing-lean"];
+    for json in [None, Some("--json")] {
+        let mut tail: Vec<&str> = missing_lean.to_vec();
+        tail.extend(json);
+        for source in [&contract, &structs, &faulty] {
+            let mut case = strs(&["verify", source, "--extract"]);
+            case.extend(strs(&tail));
+            cases.push(case);
+        }
+    }
+    cases.push(strs(&["verify", "absent.ves", "--extract", "--json"]));
+    cases.push(strs(&[
+        "verify",
+        &contract,
+        "--extract",
+        "--proofs",
+        "absent.lean",
+        "--json",
+    ]));
+    cases.push(strs(&[
+        "verify",
+        &contract,
+        "--extract",
+        "--contract-proof",
+        "missing=Proof.ok",
+        "--lean",
+        "missing-lean",
+        "--json",
+    ]));
+    cases.push(strs(&[
+        "verify",
+        &contract,
+        "--extract",
+        "--contract-proof",
+        "answer=Proof.ok",
+        "--lean",
+        "missing-lean",
+        "--json",
+    ]));
+    if let Some(lean) = extract_lean() {
+        let lean = lean.as_str();
+        for json in [&[][..], &["--json"][..], &["--emit-lean"][..]] {
+            let mut witness = strs(&["verify", &contract, "--extract", "--lean", lean]);
+            witness.extend(strs(json));
+            cases.push(witness);
+            let mut proofs = strs(&[
+                "verify",
+                &structs,
+                "--extract",
+                "--proofs",
+                &structs_proofs,
+                "--lean",
+                lean,
+            ]);
+            proofs.extend(strs(json));
+            cases.push(proofs);
+            let mut selected = strs(&[
+                "verify",
+                &structs,
+                "--extract",
+                "--proofs",
+                &structs_proofs,
+                "--theorem",
+                "VesperProofs.Structs.main_value",
+                "--lean",
+                lean,
+            ]);
+            selected.extend(strs(json));
+            cases.push(selected);
+            let mut bound = strs(&[
+                "verify",
+                &contract,
+                "--extract",
+                "--proofs",
+                &contract_proofs,
+                "--contract-proof",
+                "answer=answer_ok",
+                "--contract-witness",
+                "answer=answer_input",
+                "--allow-axiom",
+                "propext",
+                "--allow-axiom",
+                "Classical.choice",
+                "--allow-axiom",
+                "Quot.sound",
+                "--lean",
+                lean,
+            ]);
+            bound.extend(strs(json));
+            cases.push(bound);
+        }
+    }
+    let mut compared = 0;
+    for case in &cases {
+        let ours = run(Command::new(exe).args(case).current_dir(&dir)).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run(Command::new(compiler).args(case).current_dir(&dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= VERIFY_EXTRACT_MIN_COMPARED,
+        "only {compared} of {} verify --extract cases ran in the Rust-free vesper",
+        cases.len()
+    );
+}
+/// The least cases of `check_verify_extract` that need no Lean and that the
+/// Rust-free `vesper` must answer (not decline).
+const VERIFY_EXTRACT_MIN_COMPARED: usize = 4;
+
 /// Targets `.vsys` libraries support (Rust `VSYS_TARGETS`), built with the
 /// recording linker instead of the host's, which cannot link the others:
 /// the Linux x86-64 host's own (so the fixtures also compare there) and the
@@ -592,6 +800,81 @@ const CLI_PACKAGE: &str = "../../packages/vesper-cli";
 /// The arguments both `vesper`s must answer byte for byte.
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
 
+/// What the Rust-free `vesper` prints for a command it does not answer yet.
+const SCRIPT_NOT_YET_TEXT: &str = "not yet in the Rust-free vesper";
+/// The least script cases that the Rust-free `vesper` must answer (not decline).
+const SCRIPT_MIN_COMPARED: usize = 12;
+/// Dependency-free scripts (#6624): exit status, output and the launcher's
+/// errors match the Rust compiler's.
+const SCRIPT_FIXTURES: &[(&str, &str)] = &[
+    ("seven.ves", "fn main() -> i64 { 7 }\n"),
+    ("wide.ves", "fn main() -> i64 { 300 }\n"),
+    (
+        "shebang.ves",
+        "#!/usr/bin/env -S vesper --jit\nfn main() -> i64 { 3 }\n",
+    ),
+    ("unit.ves", "fn main() -> () { }\n"),
+    ("takes.ves", "fn main(x: i64) -> i64 { x }\n"),
+    ("nomain.ves", "fn helper() -> i64 { 1 }\n"),
+    ("broken.ves", "fn main( -> i64 { 1 }\n"),
+];
+/// Launcher argument lists over `SCRIPT_FIXTURES`.
+const SCRIPT_CASES: &[&[&str]] = &[
+    &["seven.ves"],
+    &["--aot", "seven.ves"],
+    &["--jit", "seven.ves"],
+    &["--sandbox", "seven.ves"],
+    &["run", "seven.ves"],
+    &["run", "--jit", "seven.ves"],
+    &["run", "--aot", "seven.ves"],
+    &["run", "--sandbox", "seven.ves"],
+    &["run", "--jit", "seven.ves", "--", "x", "y"],
+    &["run", "--jit", "--fuel", "5", "seven.ves"],
+    &["run", "--jit", "--allow-read", "x", "seven.ves"],
+    &["run", "--jit", "--aot", "seven.ves"],
+    &["run", "--help", "--jit", "seven.ves"],
+    &["wide.ves"],
+    &["shebang.ves"],
+    &["run", "shebang.ves"],
+    &["unit.ves"],
+    &["takes.ves"],
+    &["nomain.ves"],
+    &["broken.ves"],
+    &["absent.ves"],
+    &["run", "absent.ves"],
+    &["--jit"],
+];
+
+/// `vesper [--aot|--jit|--sandbox] SCRIPT.ves` and `run|jit` of a script: the
+/// native Rust-free `vesper` answers as the Rust compiler does; the sandbox,
+/// manifest and dependency forms decline and are skipped.
+fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
+    let dir = scratch.join("script");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in SCRIPT_FIXTURES {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let mut compared = 0;
+    for case in SCRIPT_CASES {
+        let ours = run(Command::new(exe).args(*case).current_dir(&dir)).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run(Command::new(compiler).args(*case).current_dir(&dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= SCRIPT_MIN_COMPARED,
+        "only {compared} of {} script cases ran in the Rust-free vesper",
+        SCRIPT_CASES.len()
+    );
+}
+
 #[test]
 fn stage2_builds_the_rust_free_vesper() {
     let builder = env_path(stage2::EXE_BUILDER_ENV);
@@ -648,6 +931,7 @@ fn stage2_builds_the_rust_free_vesper() {
             "vesper {args:?} answers differently"
         );
     }
+    check_script(&exe, &compiler, scratch);
     let hello = fixtures().join("hello");
     for command in ["check", "run", "jit"] {
         let ours = run(Command::new(&exe).arg(command).arg(&hello)).unwrap();
@@ -662,6 +946,8 @@ fn stage2_builds_the_rust_free_vesper() {
             "vesper {command} answers differently for the hello package"
         );
     }
+    check_ebpf_load(&exe, &compiler, scratch);
+    check_verify_extract(&exe, &compiler, scratch);
     let input = scratch.join("usage-mode.ves");
     let source = "fn id[T: mod copy](value: T) -> T { value }\n";
     std::fs::write(&input, source).unwrap();
@@ -849,6 +1135,99 @@ fn rust_free_run_matches_reference() {
             (candidate.stdout, candidate.stderr),
             (expected_stdout, reference.stderr),
             "run {input} {options:?}"
+        );
+    }
+}
+
+/// `main`s whose shape only `build` checks (no arguments, an integer or Unit
+/// result): `emit --emit object|clif` compiles them all (#6666).
+const EMIT_MAINS: [(&str, &str); 3] = [
+    ("float", "fn main() -> f64 { 7.5 % 2.0 }\n"),
+    ("argument", "fn main(x: i64) -> i64 { x }\n"),
+    ("integer", "fn main() -> i64 { 3 }\n"),
+];
+const EMIT_FORMATS: [&str; 2] = ["object", "clif"];
+/// What `build` answers a `main` of the wrong shape.
+const BAD_MAIN_MESSAGE: &str =
+    "executable main must take no arguments and return an integer or Unit";
+
+#[test]
+fn rust_free_emit_compiles_any_main() {
+    let Some((cli, compiler)) =
+        env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
+    else {
+        assert!(
+            !bazel(),
+            "the Stage 2 CLI and reference compiler are required under Bazel"
+        );
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    std::fs::create_dir(root.join(GUEST_TEMP)).unwrap();
+    let wasmtime = stage2::wasmtime();
+    for (name, source) in EMIT_MAINS {
+        let file = format!("{name}.ves");
+        std::fs::write(root.join(&file), source).unwrap();
+        for format in EMIT_FORMATS {
+            let expected = root.join(format!("{name}.rust.{format}"));
+            let actual = root.join(format!("{name}.stage2.{format}"));
+            let reference = run(Command::new(&compiler)
+                .current_dir(root)
+                .args(["emit", &file, "--emit", format, "--target", TRIPLE, "-o"])
+                .arg(&expected))
+            .unwrap();
+            assert!(
+                reference.status.success(),
+                "Rust emit {name} {format}: {reference:?}"
+            );
+            let candidate = stage2_cli(
+                &wasmtime,
+                &cli,
+                root,
+                &[
+                    "emit",
+                    &format!("{GUEST_ROOT}/{file}"),
+                    "--emit",
+                    format,
+                    "--target",
+                    TRIPLE,
+                    "-o",
+                    &format!("{GUEST_ROOT}/{name}.stage2.{format}"),
+                ],
+            )
+            .unwrap();
+            assert!(
+                candidate.status.success(),
+                "Stage 2 emit {name} {format}: {candidate:?}"
+            );
+            assert_eq!(
+                std::fs::read(&expected).unwrap(),
+                std::fs::read(&actual).unwrap(),
+                "emit {name} {format}"
+            );
+        }
+        // `build` still refuses a `main` of the wrong shape, as Rust does.
+        if name == "integer" {
+            continue;
+        }
+        let candidate = stage2_cli(
+            &wasmtime,
+            &cli,
+            root,
+            &[
+                "build",
+                &format!("{GUEST_ROOT}/{file}"),
+                "-o",
+                &format!("{GUEST_ROOT}/{name}.out"),
+            ],
+        )
+        .unwrap();
+        assert!(!candidate.status.success(), "build {name}: {candidate:?}");
+        assert!(
+            String::from_utf8_lossy(&candidate.stderr).contains(BAD_MAIN_MESSAGE),
+            "build {name}: {candidate:?}"
         );
     }
 }
