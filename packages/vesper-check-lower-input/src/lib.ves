@@ -62,8 +62,15 @@ use @vesper/check-data::util::{copy_seq, push_decimal};
 use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
-use @vesper/check-diagnostics::{CheckedFields, source_params};
-use @vesper/check-diagnostics::trace::{TRACE_BEACON_ONLY, trace_rows};
+use @vesper/check-diagnostics::{
+    CheckedFields, InjectedModule, injected_answers, names_beacon_types, source_params,
+    telemetry_injected_module
+};
+use @vesper/check-diagnostics::telemetry::{telemetry_rows};
+use @vesper/check-data::diag::{diags_new};
+use @vesper/check-diagnostics::trace::{
+    TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, merge_diags, trace_rows
+};
 use @vesper/check-diagnostics::generators::{ShellLowering, lowered_standalone};
 use @vesper/check-effects::{check_effects_bytes};
 use @vesper/check-fip::{check_fip_bytes};
@@ -75,7 +82,8 @@ use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
 use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
-    typing_input_words, typing_input_words_of, verification_typing_input_words
+    checked_typing_input_words_of, plain_conformance_input_words_of, typing_input_words,
+    typing_input_words_of, verification_typing_input_words
 };
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
@@ -332,7 +340,17 @@ fn typed_for_lowering(
     // The world `check::check` collects, as check-world's typing input
     // does: with the Beacon prelude when the module names `Trace`.
     let w = checked_collected(in source);
-    typed_from(sink w, in typing, verification, verification_regions, inout code)
+    let answers = ChunkSeq::new[u64]();
+    let answer_texts = ChunkSeq::new[u8]();
+    typed_from(
+        sink w,
+        in typing,
+        verification,
+        verification_regions,
+        in answers,
+        in answer_texts,
+        inout code
+    )
 }
 
 // `typed` over the module `a` the caller lowered (a package graph's merged
@@ -344,7 +362,9 @@ fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
         return Option::None;
     }
     let w = checked_collected_of(in a);
-    typed_from(sink w, in typing, false, false, inout code)
+    let answers = ChunkSeq::new[u64]();
+    let answer_texts = ChunkSeq::new[u8]();
+    typed_from(sink w, in typing, false, false, in answers, in answer_texts, inout code)
 }
 
 // The typed world of the collected world `w` and its typing input
@@ -354,6 +374,8 @@ fn typed_from(
     in typing: ChunkSeq[u64],
     verification: bool,
     verification_regions: bool,
+    in answers: ChunkSeq[u64],
+    in answer_texts: ChunkSeq[u8],
     inout code: u64
 ) -> Option[Typed] {
     if w.c.diags.len() != 0 {
@@ -365,6 +387,8 @@ fn typed_from(
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes);
     let mut ck = ck_new(sink ctx);
+    ck.answers.extend(in answers.as_slice());
+    ck.answer_text.extend(in answer_texts.as_slice());
     ck.verification_scalar_handlers = verification;
     ck.verification_region_returns = verification_regions && lexical_regions_only(in w);
     check_exprs(inout reader, in bytes, inout ck);
@@ -1039,6 +1063,10 @@ fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
 // The caller (@vesper/cli's front end) asks only when the front end found
 // no diagnostics (`checked_fields`' "post-checks" decline).
 pub fn post_checks_from_source(in source: Str) -> CheckedFields {
+    match telemetry_injected_module(in source) {
+        Option::Some(m) => return post_checks_injected(in m),
+        Option::None => {},
+    }
     match lowered_standalone(in source) {
         ShellLowering::Lowered(a) => match elaborate_module(in a) {
             TensorStage::TensorLowered(lowered) => lowered_post_checks(in source, in lowered),
@@ -1070,10 +1098,54 @@ fn lowered_post_checks(in source: Str, in lowered: Elaborated) -> CheckedFields 
 // package graph's merged module), `source` being the text its spans index.
 pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
     let mut code = PRODUCED;
-    let mut t = match typed_of(in source, in a, inout code) {
+    let t = match typed_of(in source, in a, inout code) {
         Option::Some(t) => t,
         Option::None => return post_declined_code(code),
     };
+    post_checks_typed(in source, in a, in a, sink t, false)
+}
+
+// The typed world of the module a `Telemetrable` source's front end typed
+// (`telemetry_injected_module`), or None with the decline code in `code`.
+fn typed_injected(in m: InjectedModule, inout code: u64) -> Option[Typed] {
+    let typing = if m.plain {
+        plain_conformance_input_words_of(in m.text.as_str(), in m.module)
+    } else {
+        checked_typing_input_words_of(in m.text.as_str(), in m.module)
+    };
+    if word_at(in typing, 0) != PRODUCED {
+        code = DECLINED_WORLD;
+        return Option::None;
+    }
+    let w = checked_collected_of(in m.module);
+    let (answers, answer_texts) = injected_answers(in m, in typing);
+    typed_from(sink w, in typing, false, false, in answers, in answer_texts, inout code)
+}
+
+// The post-checks of a source the `Telemetrable` prelude is appended to: the
+// checks over the typed module of its front end, then the rules E0756-E0758
+// (`telemetry_rows`) once every other check is clean.
+fn post_checks_injected(in m: InjectedModule) -> CheckedFields {
+    let mut code = PRODUCED;
+    let t = match typed_injected(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return post_declined_code(code),
+    };
+    post_checks_typed(in m.text.as_str(), in m.module, in m.original, sink t, true)
+}
+
+// `post_checks_of` over the typed world `t` of `a` (`injected`: `a` is the typed
+// module of a source the `Telemetrable` prelude was appended to, `original` the
+// injected module as lowered, whose conformances the rules read).
+fn post_checks_typed(
+    in source: Str,
+    in a: Ast,
+    in original: Ast,
+    sink typed: Typed,
+    injected: bool
+) -> CheckedFields {
+    let mut t = typed;
+    let mut code = PRODUCED;
     let mut post = post_new();
     let effects = effects_check(inout t);
     let effects_first = word_at(in effects, 0);
@@ -1147,12 +1219,37 @@ pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
         post.add_ir_words(in checked, 1);
         post.add_lines(in split.program.as_slice());
     }
-    // `BeaconModule::check`: the `Trace` rules add their diagnostics to an
-    // otherwise clean result.
-    if post.len() == 0 && trace_prelude(in a) == TRACE_BEACON_ONLY {
+    // `BeaconModule::check`: the `Trace` rules, then the `Telemetrable` rules,
+    // add their diagnostics to an otherwise clean result, in one list sorted by
+    // (start, end, code).
+    if post.len() == 0 && !injected && trace_prelude(in a) == TRACE_BEACON_ONLY {
         let user = source_params(in t.ck, in a);
-        match trace_rows(in t.ck, in user) {
+        match trace_rows(in t.ck, in a, in user) {
             Option::Some(rows) => post.add_diags(in rows),
+            Option::None => return post_declined(REASON_TRACE),
+        }
+    }
+    if post.len() == 0 && injected {
+        let beacon = trace_prelude(in a);
+        let mut trace = diags_new();
+        if beacon != 0 || names_beacon_types(in source) {
+            if beacon != TRACE_BEACON_TELEMETRABLE {
+                return post_declined(REASON_TRACE);
+            }
+            let user = source_params(in t.ck, in a);
+            match trace_rows(in t.ck, in a, in user) {
+                Option::Some(rows) => trace = rows,
+                // The walk needs the `Trace` operations in the module; one
+                // that names a Beacon type without them is not followed.
+                Option::None => {
+                    if names_beacon_types(in source) {
+                        return post_declined(REASON_TRACE);
+                    }
+                },
+            }
+        }
+        match telemetry_rows(in t.ck, in original) {
+            Option::Some(rows) => post.add_diags(in merge_diags(in trace, in rows)),
             Option::None => return post_declined(REASON_TRACE),
         }
     }
@@ -1240,6 +1337,7 @@ pub const OPTIMIZER_ROW_WORDS: u64 = 3;
 const AST_TYPE_NAMED: u8 = 1;
 const AST_TYPE_TUPLE: u8 = 2;
 const AST_TYPE_FUNCTION: u8 = 3;
+const AST_TYPE_ROW: u8 = 4;
 // `@vesper/ast` statement kind of a `let` and type kind of an inferred type.
 const AST_STMT_LET: u8 = 1;
 // `@vesper/ast` expression kinds, and the reserved wrapping intrinsics.
@@ -1299,84 +1397,96 @@ fn ast_list(inout ast: Ast, in words: ChunkSeq[u32]) -> u32 {
     list.raw()
 }
 
-// The AST name of checker symbol `symbol`, or `none()` when it is not text.
-fn ast_symbol(in ctx: Ctx, inout ast: Ast, symbol: u32) -> u32 {
+// The AST name spelled like checker symbol `sym`, or `none()` for a symbol
+// that is not UTF-8.
+fn ast_name(in ctx: Ctx, inout ast: Ast, sym: u32) -> u32 {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    ctx.names.write(symbol, inout text);
+    ctx.names.write(sym, inout text);
     match String::from_utf8(in text.as_slice()) {
         Option::Some(t) => ast.names.intern(in t.as_str()).id(),
         Option::None => none(),
     }
 }
 
-// The AST function type of checker function type `ty` (`default_type` keeps
-// its parameters, result, effects and mode), or `none()` for one with an open
-// effect row or a part the AST cannot spell.
-fn ast_function_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
-    let node = ctx.types.node(ty);
-    let row = ctx.types.row(node.r2);
-    if row.tail != 0 {
-        return none();
-    }
-    let mut pairs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for i in 0..widen_u64(node.n) {
-        let param = ast_type(in ctx, inout ast, ctx.types.arg(ty, i));
-        if param == none() {
-            return none();
+// The AST effects of checker row `row_id` (the instances with their labels
+// and arguments, and the tail), or `none()` for a row with a type the AST
+// cannot spell.
+fn ast_effects(in ctx: Ctx, inout ast: Ast, row_id: u32) -> u32 {
+    let row = ctx.types.row(row_id);
+    let mut ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..widen_u64(row.n) {
+        let eff = ctx.types.effect_at(wrapping_add(widen_u64(row.a), i));
+        let mut label = none();
+        if eff.label != 0 {
+            label = ast_name(in ctx, inout ast, wrapping_sub(eff.label, 1));
+            if label == none() {
+                return none();
+            }
         }
-        pairs.push(widen_u32(ctx.types.param_pass(ty, i)));
-        pairs.push(param);
-    }
-    let params = ast_list(inout ast, in pairs);
-    let result = ast_type(in ctx, inout ast, node.r);
-    if result == none() {
-        return none();
-    }
-    let mut instances: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    for j in 0..widen_u64(row.n) {
-        let effect = ctx.types.effect_at(wrapping_add(widen_u64(row.a), j));
-        // The label is stored as its symbol plus one, 0 for none.
-        let label = if effect.label == 0 {
-            none()
-        } else {
-            ast_symbol(in ctx, inout ast, wrapping_sub(effect.label, 1))
-        };
-        let name = ast_symbol(in ctx, inout ast, effect.name);
+        let name = ast_name(in ctx, inout ast, eff.name);
         if name == none() {
             return none();
         }
         let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for k in 0..widen_u64(effect.n) {
-            let item = ctx.types.items.try_get(wrapping_add(widen_u64(effect.a), k)).unwrap_or(0);
+        for j in 0..widen_u64(eff.n) {
+            let item = ctx.types.items.try_get(wrapping_add(widen_u64(eff.a), j)).unwrap_or(none());
             let arg = ast_type(in ctx, inout ast, item);
             if arg == none() {
                 return none();
             }
             args.push(arg);
         }
-        let args = ast_list(inout ast, in args);
-        let id = ast.effect_nodes.alloc(EffectNode { label: label, name: name, args: args });
-        instances.push(id.raw());
+        let args_list = ast_list(inout ast, in args);
+        let id = ast.effect_nodes.alloc(EffectNode { label: label, name: name, args: args_list });
+        ids.push(id.raw());
     }
-    let instances = ast_list(inout ast, in instances);
-    let effects = ast.effects.alloc(EffectsNode { instances: instances, tail: none() });
-    let id = ast.types.alloc(TypeNode {
-        kind: AST_TYPE_FUNCTION,
-        a: params,
-        b: result,
-        c: effects.raw(),
-        d: widen_u32(node.mode)
-    });
-    id.raw()
+    let instances = ast_list(inout ast, in ids);
+    let mut tail = none();
+    if row.tail != 0 {
+        tail = ast_name(in ctx, inout ast, wrapping_sub(row.tail, 1));
+        if tail == none() {
+            return none();
+        }
+    }
+    ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
 }
 
 // The AST type of checker type `ty`, or `none()` for one the optimizer's
-// `let` annotations do not write yet (rows, literals, inferred, and a
-// function type with an open effect row).
+// `let` annotations do not write yet (literals, inferred).
 fn ast_type(in ctx: Ctx, inout ast: Ast, ty: u32) -> u32 {
     let node = ctx.types.node(ty);
     if node.kind == TyKind::Fn {
-        return ast_function_type(in ctx, inout ast, ty);
+        let mut words: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for i in 0..widen_u64(node.n) {
+            let param = ast_type(in ctx, inout ast, ctx.types.arg(ty, i));
+            if param == none() {
+                return none();
+            }
+            words.push(wrapping_u32(widen_u64(ctx.types.param_pass(ty, i))));
+            words.push(param);
+        }
+        let params = ast_list(inout ast, in words);
+        let result = ast_type(in ctx, inout ast, node.r);
+        let effects = ast_effects(in ctx, inout ast, node.r2);
+        if result == none() || effects == none() {
+            return none();
+        }
+        let id = ast.types.alloc(TypeNode {
+            kind: AST_TYPE_FUNCTION,
+            a: params,
+            b: result,
+            c: effects,
+            d: wrapping_u32(widen_u64(node.mode))
+        });
+        return id.raw();
+    }
+    if node.kind == TyKind::Row {
+        let effects = ast_effects(in ctx, inout ast, node.r2);
+        if effects == none() {
+            return none();
+        }
+        let id = ast.types.alloc(TypeNode { kind: AST_TYPE_ROW, a: effects, b: 0, c: 0, d: 0 });
+        return id.raw();
     }
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return none();
