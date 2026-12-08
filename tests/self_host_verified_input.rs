@@ -213,7 +213,7 @@ fn corpus_mains_build_the_same_executables() {
     let step = stride();
     for_each_main_case(|case| {
         seen += 1;
-        if seen % step != 0 || case.name.ends_with('/') {
+        if !seen.is_multiple_of(step) || case.name.ends_with('/') {
             return;
         }
         let Ok(source) = std::fs::read_to_string(repo().join(&case.name)) else {
