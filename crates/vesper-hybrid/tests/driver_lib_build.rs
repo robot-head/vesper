@@ -283,8 +283,8 @@ struct Probe {
 
 /// Sources whose objects depend on the options below: a generic function
 /// for `--instance`, `floor` and `trunc` (SSE4.1 rounds), a loop, a
-/// private call, and a stateful handler (an unoptimized one is left to
-/// Rust, #6391).
+/// private call, and a stateful handler (unoptimized, Vesper lowers it flat
+/// and its object is not Rust's, #6391).
 const PROBES: &[Probe] = &[
     Probe {
         name: "scalar",
@@ -315,6 +315,34 @@ const PROBES: &[Probe] = &[
         source: "pub linear effect Counter {\n    fn next() -> i64;\n}\n\nfn tick(n: i64) -> i64 eff [c: Counter] {\n    wrapping_add(c.next(), n)\n}\n\npub fn count_once() -> i64 {\n    handle c: Counter state k = 0 in {\n        tick(5)\n    } with {\n        return (value, k) => wrapping_add(value, k),\n        next(k, resume) => resume(k, wrapping_add(k, 1)),\n    }\n}\n",
     },
 ];
+
+/// The flag that builds unoptimized.
+const NO_OPT_FLAG: &str = "--no-opt";
+
+/// Whether a source line opens a `handle` expression.
+fn opens_handler(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("handle ") || line.contains("= handle ") || line.contains("=> handle ")
+}
+
+/// Whether any `.ves` file under `dir` opens a handler. An unoptimized
+/// handler is lowered flat in Vesper and the object is not Rust's (#6391),
+/// so only the interface, status and output of such a build are compared.
+fn names_handler(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        if path.is_dir() {
+            names_handler(&path)
+        } else if path.extension().is_some_and(|x| x == "ves") {
+            std::fs::read_to_string(&path).is_ok_and(|t| t.lines().any(opens_handler))
+        } else {
+            false
+        }
+    })
+}
 
 /// A set of `build --lib` options: the target (none is the host's), the
 /// flags, and the probes it applies to (all when empty).
@@ -447,8 +475,8 @@ fn build_probe(
 /// by `vesper-hybrid` must be byte-identical (the exit status, stdout, the
 /// object and the interface), whichever side built them. The driver builds
 /// the host's target, `--target-features`, `--no-opt` and `--instance`
-/// builds in Vesper too (`lib_build_vesper`); an unoptimized handler is
-/// left to Rust.
+/// builds in Vesper too (`lib_build_vesper`); the object of an unoptimized
+/// handler is not compared (Vesper lowers it flat, #6391).
 #[test]
 fn package_lib_option_builds_match_the_default_compiler() {
     let hybrid = hybrid();
@@ -491,6 +519,15 @@ fn package_lib_option_builds_match_the_default_compiler() {
                 variant,
                 &[RUST_PRODUCER],
             );
+            let flat =
+                variant.flags.contains(&NO_OPT_FLAG) && probe.source.lines().any(opens_handler);
+            if flat {
+                assert!(
+                    ours.stats.ends_with(BUILT_IN_VESPER) && !ours.object.is_empty(),
+                    "{id}: an unoptimized handler is built in Vesper: {}",
+                    ours.stats
+                );
+            }
             for (what, a, b) in [
                 ("object", &rust.object, &ours.object),
                 ("interface", &rust.interface, &ours.interface),
@@ -501,7 +538,7 @@ fn package_lib_option_builds_match_the_default_compiler() {
                     &ours.stdout.as_bytes().to_vec(),
                 ),
             ] {
-                if a != b {
+                if a != b && !(flat && what == "object") {
                     differ.push(format!("{id} {what}"));
                 }
             }
@@ -555,8 +592,9 @@ const PORT_OPTION_SETS: &[(&str, PortOptions)] = &[
 ];
 
 /// The port libraries built with `--no-opt` and for the host must match the
-/// default compiler's, whichever side built them (a library with a stateful
-/// handler is left to Rust under `--no-opt`).
+/// default compiler's, whichever side built them (the object of a library
+/// with a handler is not compared under `--no-opt`: Vesper lowers it flat,
+/// #6391).
 #[test]
 fn package_lib_option_builds_match_on_ports() {
     let repo = repository();
@@ -604,6 +642,7 @@ fn package_lib_option_builds_match_on_ports() {
                 &[RUST_PRODUCER],
                 options,
             );
+            let flat = options.flags.contains(&NO_OPT_FLAG) && names_handler(&input.join("src"));
             for (what, a, b) in [
                 ("object", &rust.object, &ours.object),
                 ("interface", &rust.interface, &ours.interface),
@@ -614,7 +653,7 @@ fn package_lib_option_builds_match_on_ports() {
                     &ours.stdout.as_bytes().to_vec(),
                 ),
             ] {
-                if a != b {
+                if a != b && !(flat && what == "object") {
                     differ.push(format!("{library} ({name}) {what}"));
                 }
             }
