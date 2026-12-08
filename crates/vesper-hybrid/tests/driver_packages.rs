@@ -594,6 +594,9 @@ fn manifest_syntax_errors_match_the_default_compiler() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The files of a package: relative path and text.
+type Files = Vec<(&'static str, String)>;
+
 /// A legacy `macro` in a module whose parse failed: `vesper check` prints only
 /// the migration error over the macro's keyword (`ModuleSugar::discover`) and
 /// expands none of the module's sugar, as the default compiler does, with the
@@ -625,7 +628,7 @@ fn legacy_macros_match_the_default_compiler() {
     );
     let own_sugar = format!("{SUGAR}\n{MACRO}\nfn main() -> u64 {{\n    twice!(21)\n}}\n");
     // (name, root files, dependency files)
-    let cases: [(&str, Vec<(&str, String)>, Vec<(&str, String)>); 5] = [
+    let cases: [(&str, Files, Files); 5] = [
         ("plain", vec![("src/main.ves", main.clone())], vec![]),
         (
             "imported_sugar",
