@@ -6,7 +6,8 @@
 //   -> @vesper/check-world (the core typing input)
 //   -> @vesper/check-core-typing (the expression checker's `D` rows)
 //
-// and adds the E0110 rows of `use` imports outside a package. An input that
+// and adds the E0110 rows of `use` imports outside a package (after the
+// post-checks, once the world is clean: `use_spans`). An input that
 // needs a part of `check::check` the chain does not compute yet is
 // declined with the reason (`REASON_*` below): the elaborating frontends,
 // a function core typing skips, a rewrite `check_core` checks again (`?` on
@@ -87,10 +88,10 @@ use self::effects::{isa_profile_nodes, maybe_invalid_rows};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
-    FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_LOAN,
-    FINDING_LOOP_MOVE, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHADOW, FINDING_SHARED_WRITE,
-    FINDING_UNCONSUMED, FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start,
-    wrapping_intrinsic
+    FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
+    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHADOW,
+    FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index, push_span, span_count,
+    span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -158,9 +159,9 @@ const HELP_SEPARATOR: Str = " | ";
 const NO_HELP: Str = "-";
 
 // `check::USE_OUTSIDE_PACKAGE` and its message and help in `check::check`.
-const USE_OUTSIDE_PACKAGE: Str = "E0110";
-const USE_MESSAGE: Str = "`use` imports need a package; check the package directory instead of one file";
-const USE_HELP: Str = "a package is a directory with a Loom.toml and src/**/*.ves";
+pub const USE_OUTSIDE_PACKAGE: Str = "E0110";
+pub const USE_MESSAGE: Str = "`use` imports need a package; check the package directory instead of one file";
+pub const USE_HELP: Str = "a package is a directory with a Loom.toml and src/**/*.ves";
 
 const ABORT_CODE: Str = "E0402";
 const FAIL_UNWIND_MESSAGE: Str = "potentially abortable effect 'Fail' may discard live linear value '";
@@ -168,6 +169,9 @@ const ABORT_EFFECT_START: Str = "potentially abortable effect '";
 const ABORT_EFFECT_END: Str = "' may discard live linear value '";
 const NAME_QUOTE: Str = "'";
 const LIVE_BINDING: Str = "live linear binding introduced here";
+const KEPT_MESSAGE_START: Str = "linear value '";
+const KEPT_MESSAGE_END: Str = "' is consumed inside a handled body that may abort before consuming it";
+const KEPT_HELP: Str = "Consume the linear value after the handle expression, where the normal and the abort paths join.";
 const ABORT_HELP: Str = "An abortable checkpoint may discard a continuation that still owns this linear binding.";
 const MOVED_CODE: Str = "E0303";
 const MOVED_MESSAGE: Str = "use of moved place '";
@@ -269,9 +273,6 @@ const REASON_MONOMORPHIZE: Str = "pact-monomorphization";
 const REASON_DYN_FORWARD: Str = "dyn-forward";
 // The code of a forwarded `dyn` argument that reaches no `dyn` parameter.
 const DYN_FORWARD_CODE: Str = "E0631";
-// A clean world with `use` imports: `check::check` adds their E0110 after
-// the post-checks, which this chain leaves to its caller.
-const REASON_USE: Str = "use-outside-package";
 // A clean world with a declaration rule core typing does not write
 // (declarations.ves).
 const REASON_DECLARATION: Str = "declarations";
@@ -1512,6 +1513,19 @@ pub fn source_params(in ck: Ck, in a: Ast) -> ChunkSeq[u8] {
     r#out
 }
 
+// The spans of the module's `use` imports (start, end pairs): `check::check`
+// reports each as E0110 after the post-checks, since imports resolve only
+// through the package loader.
+pub fn use_spans(in a: Ast) -> ChunkSeq[u64] {
+    let mut spans = ChunkSeq::new[u64]();
+    for i in 0..a.m_uses.len() {
+        let u = use_node(in a, word32(in a.m_uses, i));
+        spans.push(widen_u64(u.start));
+        spans.push(widen_u64(u.end));
+    }
+    spans
+}
+
 fn use_node(in a: Ast, i: u32) -> UseNode {
     a.uses.get_or(
         idx_from_raw[UseNode](i),
@@ -1781,6 +1795,29 @@ fn report_declaration(inout d: Diags, in a: Ast, row: DeclRow) {
     d.rows.push(diag);
 }
 
+// A binding a handler kept across an abort that its handled body consumed.
+fn report_kept(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in KEPT_MESSAGE_START.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    message.extend(in KEPT_MESSAGE_END.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in ABORT_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (a, b) = add_text(inout d, in LIVE_BINDING.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
+    row.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in KEPT_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
         report_flow(inout d, in ck, unwind);
@@ -1788,6 +1825,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     }
     if unwind.kind == FINDING_LOAN {
         report_loan(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_KEPT {
+        report_kept(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_NESTED_LOAN {
@@ -2932,7 +2973,7 @@ fn checked_typed(
         if type_rows || maybe_declaration_error(in a) {
             match declaration_rows(in a, inout ck, type_rows) {
                 Option::Some(found) => {
-                    if found.len() == 0 || unwinds.len() != 0 {
+                    if unwinds.len() != 0 && found.len() != 0 {
                         return reason_text(in REASON_DECLARATION);
                     }
                     for i in 0..found.len() {
@@ -2983,9 +3024,8 @@ fn checked_typed(
                 }
             }
         }
-        if a.m_uses.len() != 0 {
-            return reason_text(in REASON_USE);
-        }
+        // The E0110 rows of `use` imports come after the post-checks' rows
+        // (`use_spans`, asked for by @vesper/check-lower-input).
         if unwinds.len() == 0 && d.rows.len() == 0 {
             // The post-checks run over the module typed here.
             let mut scratch = String::new();

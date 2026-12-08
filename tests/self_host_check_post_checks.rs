@@ -365,19 +365,27 @@ fn str_result_sources_match_rust() {
     assert_eq!(tally.matched, STR_RESULT_SOURCES.len());
 }
 
-/// `regions::check_world`'s rewind rule (E0796) is not ported: a world
-/// with the built-in `Region` effect that names `rewind` is declined rather
-/// than reported clean.
+/// The sources that exercise `regions::check_world`'s rewind rule (E0796):
+/// a use of a box after a rewind, and the valid programs that rewind.
+const REWIND_FIXTURES: [&str; 3] = [
+    "tests/fixtures/regions/reject_use_after_rewind.ves",
+    "tests/fixtures/regions/accounting.ves",
+    "tests/fixtures/regions/fault_stale.ves",
+];
+
 #[test]
-fn region_rewinds_decline() {
+fn region_rewinds_match_rust() {
     let _quiet = quiet_panics();
-    let source =
-        std::fs::read_to_string(repo().join("tests/fixtures/regions/reject_use_after_rewind.ves"))
-            .unwrap();
+    let mut tally = Tally::default();
+    for path in REWIND_FIXTURES {
+        let source = std::fs::read_to_string(repo().join(path)).unwrap();
+        tally.compare(path, &source);
+    }
+    tally.report("rewind fixtures");
+    assert_eq!(tally.matched, REWIND_FIXTURES.len(), "{:?}", tally.differ);
+    let source = std::fs::read_to_string(repo().join(REWIND_FIXTURES[0])).unwrap();
     let diagnostics = rust(&source).unwrap();
     assert!(diagnostics.iter().any(|d| d.code == "E0796"));
-    assert_eq!(front(&source), Err(REASON_CLEAN.into()));
-    assert_eq!(post(&source), Err("post-checks region rewind".into()));
 }
 
 #[test]
@@ -390,6 +398,33 @@ fn small_sources_match_rust() {
     ];
     for source in sources {
         let r = rust(source).expect("parses");
+        assert_eq!(front(source), Err(REASON_CLEAN.into()), "{source}");
+        assert_eq!(post(source), Ok(hybrid_fields(&r)), "{source}");
+    }
+}
+
+/// `use` imports outside a package: `check::check` reports each as E0110
+/// after the post-checks' own rows, so the chain answers them once the front
+/// end is clean.
+const USE_IMPORT: &str = "use self::util::abs;\n";
+
+#[test]
+fn use_imports_answer_e0110_after_the_post_checks() {
+    let _quiet = quiet_panics();
+    let fixture =
+        std::fs::read_to_string(repo().join("tests/fixtures/packages/use_outside_package.ves"))
+            .expect("fixture");
+    let sources = [
+        fixture,
+        format!("{USE_IMPORT}fn f(x: u64) -> u64 {{ x }}"),
+        format!("{USE_IMPORT}use self::util::max;\nfn f(x: u64) -> u64 {{ x }}"),
+        format!("{USE_IMPORT}{}", MUTANTS[1]),
+        format!("{USE_IMPORT}{}\n{}", MUTANTS[4], MUTANTS[8]),
+        format!("{}\n{USE_IMPORT}", MUTANTS[12]),
+    ];
+    for source in &sources {
+        let r = rust(source).expect("parses");
+        assert!(r.iter().any(|d| d.code == "E0110"), "{source}");
         assert_eq!(front(source), Err(REASON_CLEAN.into()), "{source}");
         assert_eq!(post(source), Ok(hybrid_fields(&r)), "{source}");
     }
