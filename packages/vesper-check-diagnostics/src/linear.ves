@@ -17,7 +17,7 @@
 
 use @vesper/check-core-typing::exprs::{
     Ck, Ex, answered_diagnostic, answered_function, checked_mode_at, effect_decl, ex_site, fn_index,
-    region_call_at
+    is_capability_effect, region_call_at
 };
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
@@ -116,6 +116,9 @@ const SEQ_LEN: Str = "len";
 // Builtin sequence constructors, which cannot abort.
 const SEQ_NEW: Str = "ChunkSeq::new";
 const SEQ_WITH_CAPACITY: Str = "ChunkSeq::with_capacity";
+// The place primitives: they move values between places and never abort.
+const PLACE_REPLACE: Str = "replace";
+const PLACE_SWAP: Str = "swap";
 
 // A binding in scope: its name, whether it is linear, whether the
 // function owns it (a `sink` parameter or a binding of an owned value),
@@ -150,6 +153,9 @@ pub const FINDING_BRANCH: u8 = 3;
 // new binding shadowing an unconsumed linear one (E0302).
 pub const FINDING_LOOP_MOVE: u8 = 9;
 pub const FINDING_SHADOW: u8 = 10;
+// An `inout` argument of a nested call against a reserved argument loan of
+// the enclosing call (E0301, one row).
+pub const FINDING_NESTED_LOAN: u8 = 11;
 // A mutation of a `let` binding without `mut` (E0313).
 pub const FINDING_FROZEN: u8 = 4;
 // Two `inout` arguments naming one binding (two E0301 rows).
@@ -482,7 +488,9 @@ fn exhaust_rows(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64, 
             if find(in st, b.name) != i {
                 continue;
             }
-            if b.lin == LIN_UNKNOWN {
+            // A binding spanning the whole function is a lowered generator's
+            // frame binding: Rust's spans for it differ.
+            if b.lin == LIN_UNKNOWN || b.start == st.scope {
                 st.ok = false;
                 return;
             }
@@ -553,7 +561,7 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             if !owes(b) {
                 continue;
             }
-            if b.lin == LIN_UNKNOWN {
+            if b.lin == LIN_UNKNOWN || b.start == st.scope {
                 st.ok = false;
                 return;
             }
@@ -1185,6 +1193,8 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                 } else if wrapping_intrinsic(inout ck, callee.x)
                     || name_is(inout ck, callee.x, SEQ_NEW)
                     || name_is(inout ck, callee.x, SEQ_WITH_CAPACITY)
+                    || name_is(inout ck, callee.x, PLACE_REPLACE)
+                    || name_is(inout ck, callee.x, PLACE_SWAP)
                 {
                     effectful = false;
                 }
@@ -1979,8 +1989,13 @@ pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
         if ex.start < lo || ex.end > hi {
             continue;
         }
-        // A handler binds its continuation, linear for a linear effect.
+        // A handler binds its continuation, linear for a linear effect. A
+        // capability effect has none: `Checker::handle` rejects it (E0701)
+        // before it types the body or the clauses.
         if ex.kind == E_HANDLE {
+            if ex.m == 0 && is_capability_effect(in ck, ex.y) {
+                continue;
+            }
             return true;
         }
         let ty = ex_type(in ck, wrapping_u32(i));

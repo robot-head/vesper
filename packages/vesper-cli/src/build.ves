@@ -31,9 +31,15 @@ use @vesper/driver::{
     lib_default_name, lib_job_checks, lib_mode, list_instance, list_link_search, parse, parsed_help,
     parsed_ok, slot_entry, slot_input, slot_interface, slot_lib_name, slot_linker, slot_output,
     slot_rust_binding, slot_rust_types, slot_target, slot_target_features, value_end, value_start,
-    windows_link_args_nul, windows_lld_link_candidates_nul, windows_linker_flavor, with_extension
+    windows_link_args_nul, windows_linker_flavor, with_extension
 };
+use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-lower-input::{
+    TensorModule, optimizer_types, tensor_diagnostics_lines, tensor_module_of
+};
+use @vesper/driver-front::front::{source_has_pub_fn};
+use @vesper/optimize::{optimize_checked};
 use @vesper/codegen-export::iface::{
     ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG, Iface, read_iface
 };
@@ -47,16 +53,16 @@ use @vesper/driver::triple::{is_freestanding, is_windows};
 use @vesper/exe-builder::object::{
     LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, object_from_request, park_request, parked_text
 };
-use @vesper-std/env::{os_name, var_bytes};
-use self::msvc::{MsvcTools, find_msvc_if};
+use @vesper-std/env::os_name;
+use @vesper/msvc::{MsvcTools, apply_library_environment, find_lld_link, find_msvc_if, has_lib_env};
 use self::single::{package_new, package_new_lib, package_remove};
 use @vesper-std/fs::{
     IoError, arch_name, error_text, is_file_path, read_path, remove_file, write_path, write_stderr,
     write_stdout
 };
 use @vesper-std/process::{
-    ProcCommand, arg_bytes, capture, command_path, env_bytes, release, spawn,
-    stderr as child_stderr, stderr_stream, stdio, stdout_stream, success, wait
+    ProcCommand, arg_bytes, capture, command_path, release, spawn, stderr as child_stderr,
+    stderr_stream, stdio, stdout_stream, success, wait
 };
 use self::schema_build::{has_schema_steps, park_schema_request};
 
@@ -150,9 +156,6 @@ const LINKER_FAILED: Str = "native linker failed";
 // variable.
 const DEFAULT_C_DRIVER: Str = "cc";
 const MSVC_LINKER: Str = "link.exe";
-const PATH_VARIABLE: Str = "PATH";
-const LIB_VARIABLE: Str = "LIB";
-const PATH_SEPARATOR: u8 = 59;
 const IMPORT_LIBRARY_SUFFIX: Str = ".lib";
 // A Windows package object's compile: clang on `PATH` for the MSVC target,
 // as `native_windows::assemble` falls back to (cl.exe and MASM are not
@@ -781,24 +784,7 @@ fn windows_linker(
         r#out.extend(in linker);
         return r#out;
     }
-    let path_env = match var_bytes(in PATH_VARIABLE) {
-        Option::Some(v) => v,
-        Option::None => ChunkSeq::new[u8](),
-    };
-    let candidates = windows_lld_link_candidates_nul(in path_env.as_slice(), windows_host);
-    let all = candidates.as_slice();
-    let mut start: u64 = 0;
-    for i in 0..wrapping_add(all.len(), 1) {
-        if i == all.len() || byte_of(in all, i) == NUL {
-            let candidate = all[start..i];
-            start = wrapping_add(i, 1);
-            if candidate.len() != 0 && is_file_path(in candidate) {
-                r#out.extend(in candidate);
-                return r#out;
-            }
-        }
-    }
-    r#out
+    find_lld_link(windows_host)
 }
 
 // `native_windows::link` for the one object: the MSVC-style link of
@@ -815,10 +801,7 @@ fn link_windows(
     let mut program = windows_linker(in linker, windows_host);
     // Outside a developer shell `LIB` is unset: borrow the installed Visual
     // Studio's library paths, and its `link.exe` when no linker was found.
-    let lib_set = match var_bytes(in LIB_VARIABLE) {
-        Option::Some(_) => true,
-        Option::None => false,
-    };
+    let lib_set = has_lib_env();
     let need_msvc = windows_host && (!lib_set || program.len() == 0 || plan_has_masm(in plan));
     let tools = find_msvc_if(need_msvc);
     if program.len() == 0 {
@@ -881,17 +864,7 @@ fn link_windows(
         }
     }
     if tools.found && !lib_set {
-        env_bytes(inout command, in LIB_VARIABLE, in tools.lib.as_slice());
-        let mut search: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        search.extend(in tools.bin.as_slice());
-        match var_bytes(in PATH_VARIABLE) {
-            Option::Some(old) => {
-                search.push(PATH_SEPARATOR);
-                search.extend(in old.as_slice());
-            },
-            Option::None => {},
-        }
-        env_bytes(inout command, in PATH_VARIABLE, in search.as_slice());
+        apply_library_environment(inout command, in tools);
     }
     // Each dynamic or static `.vsys` library (`<name>.lib`), skipping `c`/`m`
     // which are already provided by the static MSVC runtime.
@@ -1528,6 +1501,45 @@ fn build_lib(in o: Options) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift],
 // `vesper build --lib` of a source that writes tensor types.
 pub fn lib_tensor_declined() -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     not_yet_str(in NOT_YET_LIB_TENSOR)
+}
+
+// `vesper build --lib` of a source that writes tensor types. The AST
+// optimizer runs over the module `tensor_types` lowers it to and the module it
+// rewrote is checked again (`native_export::compile_package_module`): an
+// annotation it wrote can fail there (E0761), which is the answer. A source
+// that then has no `pub fn` is `lib_no_exports`; a tensor library with one is
+// compiled from the lowered world, which this build does not do yet.
+pub fn lib_tensor(
+    in o: Options,
+    in text: Str,
+    in input: Slice[u8],
+    instances: bool
+) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    if !o.optimize || !o.ast_optimize || instances {
+        return lib_tensor_declined();
+    }
+    let parsed = lower_source(in text).ast;
+    let typed = match optimizer_types(in text, sink parsed) {
+        Option::Some(t) => t,
+        Option::None => return lib_tensor_declined(),
+    };
+    let (optimized, changed) = optimize_checked(sink typed.ast, in typed.codes, in typed.inferred);
+    if changed {
+        match tensor_module_of(in optimized) {
+            TensorModule::TensorInvalid(found) => {
+                let lines = tensor_diagnostics_lines(in found, in input);
+                return error(in lines.as_slice());
+            },
+            TensorModule::TensorUnsupported => return lib_tensor_declined(),
+            TensorModule::NotTensor => {},
+            TensorModule::TensorElaborated(_) => {},
+        }
+    }
+    if source_has_pub_fn(in text) {
+        lib_tensor_declined()
+    } else {
+        lib_no_exports()
+    }
 }
 
 // `vesper build --lib` of a source that declares no `pub fn`.
