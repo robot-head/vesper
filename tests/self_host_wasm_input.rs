@@ -266,6 +266,9 @@ impl Tally {
             let vesper_bytes = match vesper_input(source, o) {
                 Ok(bytes) => bytes,
                 Err(status) => {
+                    if std::env::var_os("WASM_INPUT_LIST").is_some() {
+                        eprintln!("declined {name} {status:?}");
+                    }
                     *self.declined.entry(status).or_default() += 1;
                     continue;
                 }
