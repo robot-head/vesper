@@ -238,8 +238,9 @@ fn rust_answer(
 fn host_entry() -> &'static Entry {
     static E: OnceLock<Entry> = OnceLock::new();
     E.get_or_init(|| {
-        let assembled =
-            vesper::packages::load(&repo().join("tests/fixtures/run_vsys_host")).unwrap();
+        // Outside tests/fixtures: the corpus differentials walk every package
+        // there, and a new one shifts their sampling.
+        let assembled = vesper::packages::load(&repo().join("tests/run_vsys_host")).unwrap();
         assert!(
             assembled.ok(),
             "{:?} {:?}",
