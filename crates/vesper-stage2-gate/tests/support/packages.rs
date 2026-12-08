@@ -598,8 +598,16 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper build --codegen verified`'s verified-codegen input from the Vesper checker (#6558), built under Stage 2 as a dependency of the Rust-free `vesper` (vesper-cli above) and compared with the shipped compiler's executables by tests/cli_front.rs",
     ),
     (
+        "vesper-lint-engine",
+        "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+    ),
+    (
         "vesper-tool-kit",
         "@vesper/tool-kit, what the `vesper-<tool>` executables written in Vesper share (#6647): built into each of them by `vesper build`, run against the Rust tools by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-tee",
+        "@vesper/tool-tee, `vesper-tee` in Vesper (#6647): BLAKE3 from @vesper-std/hash, SHA-384 and SHA-512 in its src/sha512.ves; built by the shipped compiler and compared with the Rust tool on 16 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-traceparent",
