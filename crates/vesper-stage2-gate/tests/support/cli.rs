@@ -22,12 +22,23 @@ impl PreparedComponent {
     /// `.` and `/` preopened as itself, so relative and absolute paths both
     /// resolve as they do for a native process.
     pub fn answer(&self, args: &[String], cwd: &std::path::Path) -> Result<Answer, String> {
+        self.answer_with_stdin(args, cwd, &[])
+    }
+
+    /// As [`Self::answer`], with `stdin` as the whole of standard input.
+    pub fn answer_with_stdin(
+        &self,
+        args: &[String],
+        cwd: &std::path::Path,
+        stdin: &[u8],
+    ) -> Result<Answer, String> {
         use wasmtime::component::Val;
-        use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
+        use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
         let stdout = MemoryOutputPipe::new(MAX_STREAM_BYTES);
         let stderr = MemoryOutputPipe::new(MAX_STREAM_BYTES);
         let mut b = wasmtime_wasi::WasiCtxBuilder::new();
         b.args(args);
+        b.stdin(MemoryInputPipe::new(stdin.to_vec()));
         b.stdout(stdout.clone());
         b.stderr(stderr.clone());
         for (host, guest) in [(cwd.to_path_buf(), "."), (PathBuf::from("/"), "/")] {
