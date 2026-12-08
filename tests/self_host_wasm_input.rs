@@ -230,7 +230,13 @@ fn wasm_input_from_source_matches_rust_input() {
 fn on_compiler_stack(run: fn()) {
     std::thread::Builder::new()
         .stack_size(COMPILER_STACK_BYTES)
-        .spawn(run)
+        .spawn(move || {
+            // Loaded before panics go quiet, so a package that does not load
+            // reports why.
+            input_package();
+            backend_package();
+            run();
+        })
         .unwrap()
         .join()
         .unwrap();
