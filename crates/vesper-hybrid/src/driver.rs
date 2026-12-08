@@ -352,14 +352,15 @@ enum Step {
     // (`VESPER_HYBRID_ASSEMBLE=0` and `VESPER_HYBRID_LOAD=0` no longer
     // exist). 16 (`WasmBuild`, the Rust wasm backend behind the Vesper
     // driver's own build) is gone: a program the Vesper backend cannot
-    // lower is an error of the driver's own (#3195).
+    // lower is an error of the driver's own (#3195). 20 (`WindowsLink`, the Windows linker search and link)
+    // moved to the Vesper driver's own `windows_link` over @vesper/msvc
+    // (#6518).
     VsysRun = 8,
     LibBuild = 10,
     Optimize = 12,
     Run = 13,
     Jit = 14,
     NativeObject = 18,
-    WindowsLink = 20,
     EmitIr = 23,
     EmitLean = 24,
     EmitClif = 26,
@@ -386,14 +387,13 @@ enum Step {
     HirInput = 82,
 }
 
-const STEPS: [Step; 22] = [
+const STEPS: [Step; 21] = [
     Step::VsysRun,
     Step::LibBuild,
     Step::Optimize,
     Step::Run,
     Step::Jit,
     Step::NativeObject,
-    Step::WindowsLink,
     Step::HirInput,
     Step::EmitIr,
     Step::EmitLean,
@@ -541,7 +541,6 @@ impl Session {
             | Step::EmitClif
             | Step::EmitLean
             | Step::NativeObject
-            | Step::WindowsLink
             | Step::Run
             | Step::Jit => self.native_step(step, arg),
             Step::WasmInput | Step::EbpfInput | Step::VerifiedInput => {
