@@ -182,6 +182,10 @@ struct Proof {
     binds: ChunkSeq[Bound],
     unwinds: ChunkSeq[FailUnwind],
     in_handler: bool,
+    // While `in_handler`, the bindings below this index were bound outside
+    // the innermost handled body: an abort caught by a handler of the body
+    // can keep them, so a checkpoint over one is not followed.
+    handler_floor: u64,
     ok: bool,
     // The bindings below this index were bound outside the innermost loop
     // being walked (NONE64 outside loops).
@@ -521,6 +525,15 @@ fn exhaust_rows(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64, 
     }
 }
 
+// `exhaust` of the bindings below index `to` (E0302).
+fn exhaust_below(inout st: Proof, to: u64) {
+    for i in 0..to {
+        if owes(bound_at(in st, i)) {
+            st.ok = false;
+        }
+    }
+}
+
 // An abortable checkpoint (E0402): no owned linear binding may be live.
 fn checkpoint(inout st: Proof) {
     exhaust_from(inout st, 0);
@@ -543,12 +556,17 @@ fn name_before(in ck: Ck, a: u32, b: u32) -> bool {
 
 // An abortable checkpoint of `effect` (NONE32: `Fail`) spanning `start..end`:
 // every live owned linear binding is reported (E0402) in lexical name order.
-// An intervening handler can preserve its outer bindings, so retain the
-// conservative check there.
+// An intervening handler can preserve its outer bindings, so a checkpoint
+// over a binding bound before the innermost handled body keeps the
+// conservative check.
 fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32) {
+    // A binding made inside the handled body is not in any handler's outer
+    // environment: only the ones bound before it can be kept.
     if st.in_handler {
-        checkpoint(inout st);
-        return;
+        exhaust_below(inout st, st.handler_floor);
+        if !st.ok {
+            return;
+        }
     }
     let mut previous = NONE32;
     loop {
@@ -1702,6 +1720,17 @@ fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
     (NONE8, NONE32, true)
 }
 
+// Whether the handled effect declares an operation named `op`.
+fn declares_operation(inout ck: Ck, ex: Ex, op: u32) -> bool {
+    for f in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(f));
+        if sig.effect == ex.y && names_method(inout ck, sig.name, op) {
+            return true;
+        }
+    }
+    false
+}
+
 // `ty`, a type of the handled effect's declaration, with the handler's type
 // arguments in place of the effect's generics (`handle_checked`).
 fn handled_type(inout ck: Ck, ex: Ex, ty: u32) -> u32 {
@@ -1772,6 +1801,11 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
             return;
         }
     }
+    // A clause (but the return clause) for an operation the effect does not
+    // declare is reported (E0405) and skipped: Rust never walks its body.
+    if c != 0 && !declares_operation(inout ck, ex, cl.name) {
+        return;
+    }
     let outer = copy_binds(in st.binds);
     st.binds = ChunkSeq::new[Bound]();
     for i in 0..widen_u64(cl.pat_count) {
@@ -1831,9 +1865,14 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
         st.args = wrapping_add(st.args, 1);
     }
     let in_handler = st.in_handler;
+    let handler_floor = st.handler_floor;
     st.in_handler = true;
+    st.handler_floor = st.binds.len();
     walk(inout ck, inout st, ex.x, true);
-    // No jump leaves a clause.
+    // No jump leaves a clause. A clause has its own environment, which no
+    // handler's outer environment holds: its checkpoints report every live
+    // binding.
+    st.in_handler = false;
     st.loop_floor = NONE64;
     st.args = wrapping_add(args, 1);
     for c in 0..widen_u64(ex.n) {
@@ -1845,6 +1884,7 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.loop_floor = floor;
     st.args = args;
     st.in_handler = in_handler;
+    st.handler_floor = handler_floor;
 }
 
 // Walks `e`, a value the context owns (`Usage::Own`) when `own`, else a
@@ -2069,6 +2109,7 @@ pub fn linear_proof(
         binds: ChunkSeq::new[Bound](),
         unwinds: ChunkSeq::new[FailUnwind](),
         in_handler: false,
+        handler_floor: 0,
         ok: true,
         loop_floor: NONE64,
         loop_entry: ChunkSeq::new[Bound](),

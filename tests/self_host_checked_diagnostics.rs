@@ -4786,3 +4786,86 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
+
+/// A struct and a function that consume it, then a `main` whose body is
+/// `HANDLER_HEAD` + the line + `HANDLER_TAIL`.
+const HANDLER_PRELUDE: &str = "linear struct Token { id: i64 }
+fn spend(sink t: Token) -> i64 { let Token { id } = t; id }
+fn main() -> i64 {
+    handle Fail[ArithOverflow] in {
+";
+
+const HANDLER_TAIL: &str = "
+    } with {
+        return v => v,
+        raise(e, _) => -7,
+    }
+}";
+
+/// Bodies of the handled block of [`HANDLER_PRELUDE`]: a linear binding made
+/// inside the body is live at the overflow of `m + 1`.
+const HANDLED_BODIES: &[&str] = &[
+    "let t = Token { id: 1 }; let m = 9223372036854775807; let w = m + 1; spend(sink t) + w",
+    "let t = Token { id: 1 }; let u = Token { id: 2 }; let m = 9223372036854775807; let w = m + 1; let a = spend(sink t); let b = spend(sink u); a + b + w",
+    "let m = 9223372036854775807; let t = Token { id: 1 }; let w = m + 1; spend(sink t) + w",
+    "let m = 9223372036854775807; let w = m + 1; let t = Token { id: 1 }; spend(sink t) + w",
+    "let t = Token { id: 1 }; let a = spend(sink t); let m = 9223372036854775807; a + (m + 1)",
+];
+
+/// Whole programs: a clause that overflows while it holds the continuation of
+/// a linear effect (E0402), and clauses for an operation the effect does not
+/// declare (E0405).
+const HANDLER_CLAUSE_SOURCES: &[&str] = &[
+    include_str!("fixtures/lockstep/reject_abort_with_live_continuation.ves"),
+    include_str!("fixtures/lockstep/reject_unknown_operation.ves"),
+    "linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => k(1),
+        bogus(k) => k(7),
+    }
+}",
+    "linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        bogus(k) => { let t = 9223372036854775807; k(t + 1) },
+    }
+}",
+    "effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => 1,
+        other(k) => 2,
+    }
+}",
+];
+
+/// The least of the handler sources the chain answers with Rust's rows.
+const MIN_HANDLER_ANSWERED: usize = 8;
+
+#[test]
+fn handler_abort_and_unknown_operation_rows_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, body) in HANDLED_BODIES.iter().enumerate() {
+        let source = format!("{HANDLER_PRELUDE}{body}{HANDLER_TAIL}");
+        tally.compare(&format!("handled body {i}"), &source);
+    }
+    for (i, source) in HANDLER_CLAUSE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("handler clause {i}"), source);
+    }
+    tally.report("handler sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_HANDLER_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
