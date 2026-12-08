@@ -53,6 +53,7 @@ pub mod clif_words;
 pub mod extras;
 #[cfg(all(not(target_family = "wasm"), feature = "fiber-codegen"))]
 pub mod fiber_codegen;
+pub mod host_isa;
 #[cfg(not(target_family = "wasm"))]
 pub mod host_jit;
 pub mod lend;
@@ -521,9 +522,11 @@ impl Builder {
         }
         let Some(f) = self.func else { return };
         // SAFETY: a finalized builder owns its function and nothing borrows it.
-        let Ok(mut bytes) = postcard::to_allocvec(unsafe { f.as_ref() }) else {
+        let Ok(raw) = postcard::to_allocvec(unsafe { f.as_ref() }) else {
             return;
         };
+        let mut bytes = lz4_flex::block::compress_prepend_size(&raw);
+        drop(raw);
         bytes.shrink_to_fit();
         self.words = seam::Words::default();
         self.func = None;
@@ -535,8 +538,10 @@ impl Builder {
     /// Bring a parked function back.
     fn unpark(&mut self) -> Result<(), String> {
         if let Some(bytes) = self.parked.take() {
+            let raw = lz4_flex::block::decompress_size_prepended(&bytes)
+                .map_err(|e| format!("parked function: {e}"))?;
             let func: Function =
-                postcard::from_bytes(&bytes).map_err(|e| format!("parked function: {e}"))?;
+                postcard::from_bytes(&raw).map_err(|e| format!("parked function: {e}"))?;
             self.func = Some(NonNull::from(Box::leak(Box::new(func))));
         }
         Ok(())
@@ -995,7 +1000,7 @@ fn isa_for<'a>(
 ) -> Result<cranelift_codegen::isa::OwnedTargetIsa, String> {
     let mut fb = settings::builder();
     let mut isa_builder = if triple.is_empty() {
-        host_isa_builder()?
+        host_isa::host_isa_builder()?
     } else {
         let t: target_lexicon::Triple = triple.parse().map_err(|e| format!("triple: {e}"))?;
         cranelift_codegen::isa::lookup(t).map_err(|e| e.to_string())?
@@ -1022,22 +1027,6 @@ fn isa_for<'a>(
     }
     let flags = settings::Flags::new(fb);
     isa_builder.finish(flags).map_err(|e| e.to_string())
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn host_isa_builder() -> Result<cranelift_codegen::isa::Builder, String> {
-    cranelift_native::builder().map_err(str::to_string)
-}
-/// A Wasm sandbox has no host machine to detect. The embedder names the
-/// target an empty triple means in `VESPER_CRANELIFT_HOST` (a triple; its
-/// baseline ISA, with no detected CPU features, so the output does not
-/// depend on the machine Stage 2 runs on).
-#[cfg(target_family = "wasm")]
-fn host_isa_builder() -> Result<cranelift_codegen::isa::Builder, String> {
-    let triple = std::env::var("VESPER_CRANELIFT_HOST")
-        .map_err(|_| "no host ISA under Wasm: set VESPER_CRANELIFT_HOST or name the triple")?;
-    let t: target_lexicon::Triple = triple.parse().map_err(|e| format!("triple: {e}"))?;
-    cranelift_codegen::isa::lookup(t).map_err(|e| e.to_string())
 }
 
 fn new_module(triple: &str, flags: &str, name: &str) -> Result<Module, String> {
