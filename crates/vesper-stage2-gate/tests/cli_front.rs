@@ -235,14 +235,36 @@ const MIN_BPF_ANSWERS: usize = 3;
 /// The wasm backend's own fixtures and the target `build` compiles them for
 /// (#6558, slice E).
 const WASM_FIXTURES: &str = "tests/fixtures/wasm_backend";
-/// The tail of the Rust wasm backend's refusal of an operation it lacks.
-const RUST_WASM_UNKNOWN_OPERATION: &str = "IR operation unknown to the Wasm backend";
+/// The Rust wasm backend's refusal of a construct it does not lower (an IR
+/// operation, an integer `bit_xor`, `usize`, `u128`, ...), which the Vesper
+/// backend does.
+const RUST_WASM_UNSUPPORTED_OPERATION: &str = "wasm32-wasip2: unsupported ";
+/// Sources whose component is run-equal, not byte-equal, to the Rust
+/// backend's: the Vesper backend reclaims region memory and lowers runtime
+/// sequence operations differently (tests/self_host_wasm_backend.rs compares
+/// those modules by running them). The build must still succeed with the
+/// same output text.
+const WASM_RUN_EQUAL_SOURCES: &[&str] = &[
+    "tests/fixtures/regions/accounting.ves",
+    "tests/fixtures/regions/aggregates.ves",
+    "tests/fixtures/regions/commit_reclaim.ves",
+    "tests/fixtures/regions/fault_bound.ves",
+    "tests/fixtures/regions/fault_stale.ves",
+    "tests/fixtures/regions/linear_take.ves",
+    "tests/fixtures/regions/nested_functions.ves",
+    "tests/fixtures/regions/recursion.ves",
+    "tests/fixtures/scoped_workers/parallel_sum.ves",
+    "tests/fixtures/verified_codegen/region_exhausted.ves",
+    "tests/fixtures/verified_codegen/region_fail.ves",
+    "tests/fixtures/verified_codegen/regions.ves",
+    "tests/fixtures/verified_codegen/syntax_pages.ves",
+];
 const WASM_TARGET: &str = "wasm32-wasip2";
 /// Every this many corpus sources are built for wasm: the Vesper lowering
 /// and component encoding run on the Stage 2 interpreter.
-const WASM_CORPUS_STRIDE: usize = 3;
+const WASM_CORPUS_STRIDE: usize = 1;
 /// Fewest wasm builds the Vesper CLI must answer (not decline).
-const MIN_WASM_ANSWERS: usize = 40;
+const MIN_WASM_ANSWERS: usize = 400;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// A package with `.vsys` imports: `build --tee` refuses it as the shipped
@@ -770,7 +792,7 @@ fn check_bpf_source(
 fn refused_by_rust_wasm_backend(answer: &Answer) -> bool {
     answer.code == 1
         && std::str::from_utf8(&answer.stderr)
-            .is_ok_and(|stderr| stderr.contains(RUST_WASM_UNKNOWN_OPERATION))
+            .is_ok_and(|stderr| stderr.contains(RUST_WASM_UNSUPPORTED_OPERATION))
 }
 
 /// `build --target <target>` of the source at `path` answers as the shipped
@@ -821,7 +843,9 @@ fn check_target_source(
             show(&ours),
             show(&theirs)
         ));
-    } else if our_object != their_object {
+    } else if our_object != their_object
+        && !(target == WASM_TARGET && WASM_RUN_EQUAL_SOURCES.contains(&path))
+    {
         if let Ok(keep) = std::env::var(DUMP_ENV) {
             let stem = path.replace(['/', '.'], "_");
             let keep = Path::new(&keep);
