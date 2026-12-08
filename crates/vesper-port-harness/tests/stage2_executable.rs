@@ -388,14 +388,22 @@ fn stage2_executables_match_rust() {
 /// recording linker instead of the host's, which cannot link the others:
 /// the Linux x86-64 host's own (so the fixtures also compare there) and the
 /// targets that are not the host's, with the fixtures built for each. riscv64
-/// has only the fixture that needs neither a per-target `std` descriptor
-/// (none exist for it) nor `umul_overflow` (native-lib's Cranelift has no
-/// riscv64 lowering for it, #6635).
+/// has the fixtures that need no per-target `std` descriptor (none exist for
+/// it: Rust refuses `vsys_argc` and `vsys_stdout` there too).
 const CROSS_TARGETS: &[(&str, &[&str])] = &[
     (TRIPLE, ALL_FOREIGN_FIXTURES),
     ("aarch64-unknown-linux-gnu", ALL_FOREIGN_FIXTURES),
     ("aarch64-apple-darwin", ALL_FOREIGN_FIXTURES),
-    ("riscv64gc-unknown-linux-gnu", &["vsys_wire_enum"]),
+    ("riscv64gc-unknown-linux-gnu", RISCV64_FIXTURES),
+];
+/// The `.vsys` fixtures that do not import `std`'s fs or env.
+const RISCV64_FIXTURES: &[&str] = &[
+    "vsys_blake3",
+    "vsys_wide_result",
+    "vsys_cstr_list",
+    "vsys_cwstr",
+    "vsys_pinned",
+    "vsys_wire_enum",
 ];
 /// Every `.vsys` fixture, by name.
 const ALL_FOREIGN_FIXTURES: &[&str] = &[
