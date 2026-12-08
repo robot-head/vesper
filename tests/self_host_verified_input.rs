@@ -53,7 +53,7 @@ fn rust_build(
     verified::rust_build(world, "main", options).ok()
 }
 
-fn case_input(options: &verified::Options, source: &str) -> Vec<u8> {
+fn case_input(options: &verified::Options, ast_optimize: bool, source: &str) -> Vec<u8> {
     let arch = match options.target.arch {
         verified::Arch::X86_64 => 0,
         verified::Arch::Aarch64 => 1,
@@ -64,7 +64,13 @@ fn case_input(options: &verified::Options, source: &str) -> Vec<u8> {
         verified::Os::MacOs => 1,
         verified::Os::Windows => 2,
     };
-    let mut bytes = word_bytes(&[arch, os, u64::from(options.optimize), "main".len() as u64]);
+    let mut bytes = word_bytes(&[
+        arch,
+        os,
+        u64::from(options.optimize),
+        u64::from(ast_optimize),
+        "main".len() as u64,
+    ]);
     bytes.extend(b"main");
     bytes.extend(source.as_bytes());
     bytes
@@ -80,6 +86,22 @@ struct Tally {
     names: BTreeMap<u64, Vec<String>>,
 }
 
+/// The world the driver lowers after its AST optimizer (`main.rs`): the
+/// checked world again when the optimizer rewrote the module.
+fn optimized_world(source: &str) -> Option<vesper::check::World> {
+    let parsed = vesper::parser::parse(source);
+    let mut module = parsed.module;
+    let checked = vesper::check::check(&module);
+    if !checked.diagnostics.is_empty() {
+        return None;
+    }
+    if vesper::optimize::optimize(&mut module, &checked.expression_types) {
+        let again = vesper::check::check(&module);
+        return again.diagnostics.is_empty().then_some(again.world);
+    }
+    Some(checked.world)
+}
+
 fn compare(
     entry: &Entry,
     name: &str,
@@ -87,12 +109,26 @@ fn compare(
     world: &vesper::check::World,
     tally: &mut Tally,
 ) {
+    compare_with(entry, name, source, world, false, tally);
+    if let Some(optimized) = optimized_world(source) {
+        compare_with(entry, name, source, &optimized, true, tally);
+    }
+}
+
+fn compare_with(
+    entry: &Entry,
+    name: &str,
+    source: &str,
+    world: &vesper::check::World,
+    ast_optimize: bool,
+    tally: &mut Tally,
+) {
     let target = verified::Target::from_triple("x86_64-unknown-linux-gnu").unwrap();
     let options = verified::Options::new(target);
     let Some(rust) = rust_build(world, &options) else {
         return;
     };
-    let words = entry.words(&case_input(&options, source));
+    let words = entry.words(&case_input(&options, ast_optimize, source));
     if words[0] != INPUT_BUILT {
         *tally.declined.entry(words[0]).or_default() += 1;
         tally

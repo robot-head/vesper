@@ -15,7 +15,7 @@ use @vesper/verified-input::target::{
 use @vesper-std/env::{os, os_linux, os_macos, os_windows};
 use @vesper-std/fmt::{fmt, write_bytes, write_str};
 use @vesper-std/fs::{
-    IoError, arch, arch_aarch64, arch_x86_64, is_dir_path, set_permissions, write_path
+    IoError, arch, arch_aarch64, arch_x86_64, is_dir_path, set_permissions, unsupported, write_path
 };
 
 // The generator Rust names in `--codegen`.
@@ -39,7 +39,8 @@ fn path_error(
 }
 
 // The target of `--target`, or the host's (`Target::host`) without one: its
-// code, or `NO_TARGET` with the error's display in `message`.
+// code, or `NO_TARGET` with the error's display in `message` (none when the
+// host is not one the generator knows).
 fn target_of(in o: Options, inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdEnv]] {
     if has(in o, slot_target()) {
         let triple = value(in o, slot_target());
@@ -63,6 +64,11 @@ fn target_of(in o: Options, inout message: ChunkSeq[u8]) -> u64 eff [Ffi[StdEnv]
     } else {
         0
     };
+    // A host the generator does not know (WASI, under the gate) is the
+    // caller's to answer.
+    if host_arch == 0 || host_os == 0 {
+        return NO_TARGET;
+    }
     host_target(host_arch, host_os, inout message)
 }
 
@@ -87,6 +93,9 @@ pub fn build_verified(
     let mut target_message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let target = target_of(in o, inout target_message);
     if target == NO_TARGET {
+        if target_message.len() == 0 {
+            return Option::None;
+        }
         return Option::Some(error(in target_message.as_slice()));
     }
     let target_arch = target / TARGET_ARCH_STRIDE;
@@ -110,8 +119,9 @@ pub fn build_verified(
     let status = verified_executable(
         in text.as_str(),
         in entry.as_str(),
-        target_arch,
-        target_os,
+        wrapping_sub(target_arch, 1),
+        wrapping_sub(target_os, 1),
+        o.ast_optimize,
         o.optimize,
         inout summary,
         inout object,
@@ -154,7 +164,12 @@ pub fn build_verified(
             0
         } with {
             return v => v,
-            raise(e, _) => error_word(e),
+            // A host without permission bits (WASI) has nothing to set.
+            raise(e, _) => if e.kind == unsupported() {
+                0
+            } else {
+                error_word(e)
+            },
         };
         if failed != 0 {
             let message = io_error_text(wrapping_sub(failed, 2));
