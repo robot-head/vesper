@@ -4978,6 +4978,35 @@ fn unhandled_failure_effects_match_rust() {
     }
 }
 
+/// Overlapping canonical impls (PACT0102, E0605 from the Pact session) and
+/// near misses: each must match Rust's rows or decline.
+const OVERLAP_SOURCES: &[&str] = &[
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } impl Show for Box[i64] { fn show(in self) -> i64 { 2 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl Show for Box[i64] { fn show(in self) -> i64 { 2 } } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } impl [U: mod copy] Show for Box[U] { fn show(in self) -> i64 { 2 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl Show for Box[i64] { fn show(in self) -> i64 { 1 } } impl Show for Box[bool] { fn show(in self) -> i64 { 2 } } fn main() -> i64 { 0 }",
+    "copy struct Box[T: mod copy] { v: T } trait Show { fn show(in self) -> i64; } impl [T: mod copy] Show for Box[T] { fn show(in self) -> i64 { 1 } } fn main() -> i64 { 0 }",
+];
+
+/// How many of `OVERLAP_SOURCES` answer with Rust's exact rows.
+const OVERLAP_MIN_MATCHED: usize = 3;
+
+#[test]
+fn overlapping_canonical_impls_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in OVERLAP_SOURCES.iter().enumerate() {
+        tally.compare(&format!("overlap {i}"), source);
+    }
+    tally.report("overlapping impls");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= OVERLAP_MIN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// Calls of a callee whose effect the checked function's closed row lacks,
 /// each with whether the chain answers Rust's E0401 row (a function with a
 /// row tail may provide the effect through it: declined).
@@ -5137,6 +5166,41 @@ fn failing_operations_beside_errors_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(
         tally.matched >= MIN_FAILING_OPERATION_ANSWERED,
+        "{} match",
+        tally.matched
+    );
+}
+
+/// Moves out of a borrowed parameter (E0305): Rust records the place moved
+/// without a cause, so a later use is E0303 with only the binding label and a
+/// later move is refused again. Each must match Rust's rows or decline.
+const BORROWED_MOVE_SOURCES: &[&str] = &[
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; let b = v; 0 }",
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; 0 }",
+    "struct L { a: u64 } fn f(inout v: L) -> u64 { let a = v; 0 }",
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; let b = v; let c = v; 0 }",
+    "struct L { a: u64 } fn read(x: L) -> u64 { 0 } fn f(v: L) -> u64 { let a = v; read(v) }",
+    "struct L { a: u64 } fn read(x: L) -> u64 { 0 } fn f(v: L) -> u64 { read(v); let a = v; 0 }",
+    "struct L { a: u64 } fn f(v: L) -> u64 { let a = v; v.a }",
+    "struct L { a: u64 } fn f(v: L, c: bool) -> u64 { if c { let a = v; } 0 }",
+    "struct L { a: u64 } fn f(sink v: L) -> u64 { let a = v; 0 }",
+    "struct L { a: u64 } fn f(sink v: L) -> u64 { let a = v; let b = v; 0 }",
+];
+
+/// How many of `BORROWED_MOVE_SOURCES` answer with Rust's exact rows.
+const BORROWED_MOVE_MIN_MATCHED: usize = 8;
+
+#[test]
+fn borrowed_parameter_moves_match_rust_or_decline() {
+    let mut tally = Tally::default();
+    for (i, source) in BORROWED_MOVE_SOURCES.iter().enumerate() {
+        tally.compare(&format!("borrowed move {i}"), source);
+    }
+    tally.report("borrowed parameter moves");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= BORROWED_MOVE_MIN_MATCHED,
         "{} match",
         tally.matched
     );
