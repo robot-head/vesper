@@ -7,25 +7,29 @@
 // build.ves (`build_single`); a command it leaves to a backend is not here
 // yet.
 use @vesper/driver::{
-    Options, cmd_build, cmd_emit, cmd_jit, cmd_run, has, is, lib_has_instances, slot_entry,
-    slot_format, slot_input, slot_output, slot_target
+    Options, cmd_build, cmd_emit, cmd_jit, cmd_run, has, is, lib_has_instances, slot_codegen,
+    slot_entry, slot_format, slot_input, slot_output, slot_target
 };
 use @vesper/driver-front::{
     FrontEnd, IrEmit, Opened, delegate, drive_front, emit_hir, emit_ir_lowered, error, is_failure,
-    open_compile, pass, pass_failed, print, stdout_stream, step_run, text, value, world_decls,
-    write_output
+    open_compile, pass, pass_failed, print, stdout_stream, step_emit_lean, step_run, step_with,
+    text, value, world_decls, write_output
 };
+use @vesper/lean-extract::extract_text_bytes_from_lowering;
 use @vesper/driver-front::world::{function, is_none, main_result, param_count, world_of};
 use @vesper/driver-front::front::{source_has_pub_fn, source_names_tensor};
 use @vesper/driver-front::host::{HostSession, dh_close};
 use @vesper/exe-builder::object::{
     LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, clif_from_request, jit_package, object_from_request,
-    park_request, park_request_clif, parked_text
+    park_request_clif, park_request_optimized, parked_text
 };
 use @vesper-std/fs::{IoError, is_dir_path, process_id, read_path, remove_file};
 use super::build::{
-    build_lib_single, build_single, declined, host_triple, lib_no_exports, lib_tensor
+    apply_target_features, build_lib_single, build_single, declined, emit_host_triple, host_triple,
+    lib_no_exports, lib_tensor
 };
+use super::bpf::{build_bpf};
+use super::verified::{build_verified};
 use super::single::{package_new, package_remove, scratch_directory};
 
 // The entry `vesper build` requires, and the Rust CLI's messages for a
@@ -41,6 +45,12 @@ const BUILD_IO_FAILED: u64 = 101;
 
 // A command the front leaves to a backend.
 const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
+const FORMAT_LEAN: Str = "lean";
+// `EmitLean`'s request byte for the lowering input and the return code of a
+// session that holds it (`EMIT_LEAN_LOWER_INPUT` and `EMIT_LEAN_LOWER_RESULT`
+// of @vesper/driver-passes).
+const EMIT_LEAN_LOWER_INPUT: u8 = 1;
+const EMIT_LEAN_LOWER_RESULT: i64 = 1;
 const FORMAT_OBJECT: Str = "object";
 const FORMAT_CLIF: Str = "clif";
 const OBJECT_OUTPUT_REQUIRED: Str = "object output requires -o <path>";
@@ -124,7 +134,7 @@ fn emit_native_from_root(
     let reason = if clif {
         park_request_clif(in root, in triple, in request_path)
     } else {
-        park_request(in root, in triple, in request_path)
+        park_request_optimized(in root, in triple, in request_path, o.optimize)
     };
     let plan_path = beside(in request_path, in LINK_SUFFIX);
     remove_file_quietly(in plan_path.as_slice());
@@ -149,6 +159,11 @@ fn emit_native_from_root(
             return error(in CLIF_FAILED.as_bytes());
         }
         return write_output(inout s, in o, in built.error.as_slice());
+    }
+    // `--target-features`, and the host CPU for no `--target`.
+    if !apply_target_features(in o, in triple, in request_path) {
+        remove_file_quietly(in request_path);
+        return error(in BACKEND_NOT_YET.as_bytes());
     }
     let built = object_from_request(in request_path);
     if built.reason != OBJECT_BUILT {
@@ -175,10 +190,15 @@ fn emit_native_checked(
     if what.len() != 0 {
         return error(in BACKEND_NOT_YET.as_bytes());
     }
+    // The CLIF text is the optimized build's (`--no-ast-opt` alone does not
+    // change it: the object path never runs the AST optimizer).
+    if clif && !o.optimize {
+        return error(in BACKEND_NOT_YET.as_bytes());
+    }
     let triple = if has(in o, slot_target()) {
         value(in o, slot_target())
     } else {
-        host_triple()
+        emit_host_triple()
     };
     if triple.len() == 0 {
         return error(in BACKEND_NOT_YET.as_bytes());
@@ -234,6 +254,14 @@ fn build_checked(
     in source: Slice[u8],
     held: bool
 ) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver], Ffi[Cranelift]] {
+    if has(in o, slot_codegen()) {
+        // `--codegen verified` builds before `main` is looked up: the
+        // generator reports a missing entry itself.
+        return match build_verified(in o, in source) {
+            Option::Some(code) => code,
+            Option::None => error(in BACKEND_NOT_YET.as_bytes()),
+        };
+    }
     let main_status = check_main(inout s, in o, in source, held);
     if main_status != 0 {
         return main_status;
@@ -265,7 +293,13 @@ fn lib_checked(
         match String::from_utf8(in source.as_slice()) {
             Option::Some(text) => {
                 if source_names_tensor(in text.as_str()) {
-                    lib_tensor(in o, in text.as_str(), in input.as_slice(), lib_has_instances(in o))
+                    lib_tensor(
+                        in o,
+                        in text.as_str(),
+                        in input.as_slice(),
+                        lib_has_instances(in o),
+                        in scratch.as_slice()
+                    )
                 } else if lib_has_instances(in o) || source_has_pub_fn(in text.as_str()) {
                     build_lib_single(in o, in source.as_slice(), in scratch.as_slice())
                 } else {
@@ -279,6 +313,34 @@ fn lib_checked(
         raise(_e, _k) => BUILD_IO_FAILED,
     };
     wrapping_i64(status)
+}
+
+// `vesper emit --emit lean`: the host's lowering input of the checked
+// module, then the Lean extraction in Vesper (@vesper/lean-extract). A module
+// the host does not lower is a not-yet; the extractor's refusals are Rust's
+// own (a string `len`, a SIMD load, a `bit_xor` operator, ...).
+fn emit_lean_checked(
+    inout s: HostSession,
+    in o: Options
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    flags.push(EMIT_LEAN_LOWER_INPUT);
+    let r = step_with(inout s, step_emit_lean(), in flags.as_slice());
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    if r != EMIT_LEAN_LOWER_RESULT {
+        return error(in BACKEND_NOT_YET.as_bytes());
+    }
+    let input = text(in s);
+    let (ok, extracted) = extract_text_bytes_from_lowering(in input.as_slice());
+    if !ok {
+        // The extractor refuses as Rust's `lean::extract` does (Rust's own
+        // message, the first error in Rust's order), so its message is the
+        // command's error.
+        return error(in extracted.as_slice());
+    }
+    write_output(inout s, in o, in extracted.as_slice())
 }
 
 // A command on a checked input, including a JIT entry executed in this process.
@@ -334,6 +396,9 @@ fn checked_command(
             IrEmit::IrUnfinished => error(in BACKEND_NOT_YET.as_bytes()),
         };
     }
+    if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_LEAN) {
+        return emit_lean_checked(inout s, in o);
+    }
     if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_OBJECT) {
         return emit_native_checked(inout s, in o, in source, held, false);
     }
@@ -354,7 +419,10 @@ pub fn front_command()
             let mut s = s0;
             let code = match drive_front(inout s, in o) {
                 FrontEnd::FrontDone(c) => c,
-                FrontEnd::FrontBpf(_) => error(in BACKEND_NOT_YET.as_bytes()),
+                FrontEnd::FrontBpf(source) => match build_bpf(in o, in source.as_slice()) {
+                    Option::Some(c) => c,
+                    Option::None => error(in BACKEND_NOT_YET.as_bytes()),
+                },
                 FrontEnd::FrontLib(package) => if package {
                     error(in BACKEND_NOT_YET.as_bytes())
                 } else {

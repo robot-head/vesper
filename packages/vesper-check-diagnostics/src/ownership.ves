@@ -25,9 +25,10 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    FINDING_LOAN, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHARED_WRITE, FailUnwind,
-    builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked, mode_at,
-    names_inside, names_method, place_root, row_spans, span_count, span_end, span_start
+    FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHARED_WRITE,
+    FailUnwind, builtin_receiver, copy_slice_iter, ex_type, linear_function, linear_proof, marked,
+    mode_at, names_inside, names_method, place_root, row_spans, seq_place_iter, span_count,
+    span_end, span_start
 };
 
 const NONE32: u32 = 4294967295;
@@ -74,6 +75,7 @@ const OWNERSHIP_CAPTURE: Str = "ownership-capture";
 const OWNERSHIP_MOVE: Str = "ownership-move";
 const OWNERSHIP_SHARED: Str = "ownership-shared";
 const OWNERSHIP_MATCH: Str = "ownership-match";
+const OWNERSHIP_LOOP_PLACE: Str = "ownership-loop-place";
 
 // Core typing's `F start end` rows.
 const ROW_FUNCTION: u8 = 70;
@@ -1001,8 +1003,23 @@ fn root_site(in ck: Ck, e: u32) -> u64 {
 // Whether no execution runs both expressions: they lie in the two branches of
 // one `if` or in different arms of one `match`.
 fn exclusive(in ck: Ck, a: Ex, b: Ex) -> bool {
+    // A construct reaching outside the function holding both is generated
+    // code whose span is not its own.
+    let mut scope: u64 = 0;
+    let mut scope_end: u64 = NONE64;
+    for k in 0..ck.checked_functions.len() {
+        if let Option::Some(f) = ck.checked_functions.try_get(k) {
+            if f.start <= a.start && a.end <= f.end {
+                scope = f.start;
+                scope_end = f.end;
+            }
+        }
+    }
     for i in 0..ck.exs.len() {
         let around = ck.ex(wrapping_u32(i));
+        if around.start < scope || around.end > scope_end {
+            continue;
+        }
         if around.kind == E_IF && around.z != NONE32 {
             let then = ck.ex(around.y);
             let other = ck.ex(around.z);
@@ -1079,13 +1096,14 @@ fn move_conflicts(
     if !terminal && names_binding(in ck, root, site, moved.end, end, moved) {
         return true;
     }
-    move_blocked(inout ck, e, root, terminal)
+    let (scope, _) = function_at(in spans, moved.start);
+    move_blocked(inout ck, e, root, terminal, scope)
 }
 
 // The conflicts of a move other than a later access of the binding: an
 // earlier access in a call around it, or a loop or closure the binding is
 // not bound in.
-fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool) -> bool {
+fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool, scope: u64) -> bool {
     let moved = ck.ex(e);
     let site = root_site(in ck, e);
     for i in 0..ck.exs.len() {
@@ -1093,12 +1111,18 @@ fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool) -> bool {
         if around.start > moved.start || around.end < moved.end || wrapping_u32(i) == e {
             continue;
         }
+        // A call starting before the function is generated code whose span
+        // reaches into it.
         if around.kind == E_CALL
+            && around.start >= scope
             && names_binding(in ck, root, site, around.start, moved.start, moved)
         {
             return true;
         }
+        // The iterable of a `for` is evaluated once, before the loop.
+        let iterable = around.kind == E_FOR && around.x == e;
         if !terminal
+            && !iterable
             && (around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE)
         {
             if !bound_inside(in ck, root, site, around.start, around.end)
@@ -1296,6 +1320,22 @@ fn place_operand(in ck: Ck, e: u32) -> bool {
     false
 }
 
+// The E0305 finding of moving the place `at` of the borrowed parameter
+// `root`, declared at `binding_start..binding_end`.
+fn borrowed_move_finding(at: Ex, root: u32, binding_start: u64, binding_end: u64) -> FailUnwind {
+    FailUnwind {
+        kind: FINDING_BORROWED_MOVE,
+        effect: NONE32,
+        start: at.start,
+        end: at.end,
+        name: root,
+        binding_start: binding_start,
+        binding_end: binding_end,
+        use_start: at.start,
+        use_end: at.end
+    }
+}
+
 // The straight-line use after a move (E0303), when that is all the move
 // conflicts with: the first move of the binding at `e`'s site, then every
 // later use of it, in one run of the function (no branch, loop, closure or
@@ -1392,9 +1432,13 @@ fn affine_findings(
         return false;
     }
     let moved = ck.ex(first);
-    if borrowed_param(inout ck, in user, in spans, moved.start, root, true, false)
-        || move_blocked(inout ck, first, root, false)
-    {
+    let (scope, _) = function_at(in spans, moved.start);
+    // A move out of a borrowed parameter is refused (E0305); Rust still
+    // records the place as moved, but without a cause, so a later use is
+    // E0303 with no "earlier ownership-taking use" label, and a later move
+    // is refused again.
+    let refused = borrowed_param(inout ck, in user, in spans, moved.start, root, true, false);
+    if move_blocked(inout ck, first, root, false, scope) {
         return false;
     }
     let (binding_start, binding_end) = binder_span(in ck, root, site);
@@ -1402,6 +1446,9 @@ fn affine_findings(
         return false;
     }
     let mut later: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    if refused {
+        later.push(borrowed_move_finding(moved, root, binding_start, binding_end));
+    }
     for k in 0..ordered.len() {
         let u = match ordered.try_get(k) {
             Option::Some(x) => x,
@@ -1412,6 +1459,9 @@ fn affine_findings(
             continue;
         }
         if exclusive(in ck, moved, use_ex) {
+            return false;
+        }
+        if refused && marked(in callees, u) {
             return false;
         }
         for i in 0..ck.exs.len() {
@@ -1439,9 +1489,12 @@ fn affine_findings(
             name: root,
             binding_start: binding_start,
             binding_end: binding_end,
-            use_start: moved.start,
-            use_end: moved.end
+            use_start: if refused { NONE64 } else { moved.start },
+            use_end: if refused { NONE64 } else { moved.end }
         });
+        if refused && !marked(in borrowed, u) {
+            later.push(borrowed_move_finding(use_ex, root, binding_start, binding_end));
+        }
     }
     if later.len() == 0 {
         return false;
@@ -1575,6 +1628,12 @@ pub fn maybe_ownership_error(
                 mark(inout borrowed, ex.z);
             }
         } else if ex.kind == E_FOR && copy_slice_iter(inout ck, ex.x) {
+            if seq_place_iter(inout ck, ex.x) {
+                let body = ck.ex(ex.z);
+                if names_inside(in ck, place_root(in ck, ex.x), body.start, body.end) {
+                    return OWNERSHIP_LOOP_PLACE;
+                }
+            }
             mark(inout borrowed, ex.x);
         } else if ex.kind == E_INDEX {
             mark(inout borrowed, ex.x);
@@ -1678,17 +1737,9 @@ pub fn maybe_ownership_error(
         {
             return OWNERSHIP_MOVE;
         }
-        // A linear move out of a borrowed parameter is E0305, a finding of
-        // the linear proof above.
-        let proven = linear && borrowed_param(
-            inout ck,
-            in user,
-            in spans,
-            ex.start,
-            root,
-            false,
-            false
-        );
+        // A move out of a borrowed parameter is E0305, a finding of the
+        // linear proof above or of `affine_findings`.
+        let proven = borrowed_param(inout ck, in user, in spans, ex.start, root, false, false);
         if !matched && !proven {
             writes.push(Write { root: root, start: ex.start, end: ex.end });
         }

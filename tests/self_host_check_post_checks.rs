@@ -88,6 +88,22 @@ fn front(source: &str) -> Result<Vec<u8>, String> {
     unpacked(&front_entry().words(source.as_bytes()))
 }
 
+fn complete_entry() -> &'static Entry {
+    static PACKAGE: OnceLock<Package> = OnceLock::new();
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| {
+        PACKAGE
+            .get_or_init(|| Package::load("packages/vesper-check-lower-input"))
+            .entry("checked_complete_packed", true)
+    })
+}
+
+/// `checked_complete_of`'s answer for `source`: the front end's rows and
+/// the world checks' rows after the errors.
+fn complete(source: &str) -> Result<Vec<u8>, String> {
+    unpacked(&complete_entry().words(source.as_bytes()))
+}
+
 fn post(source: &str) -> Result<Vec<u8>, String> {
     unpacked(&post_entry().words(source.as_bytes()))
 }
@@ -355,6 +371,33 @@ fn small_sources_match_rust() {
     }
 }
 
+/// `use` imports outside a package: `check::check` reports each as E0110
+/// after the post-checks' own rows, so the chain answers them once the front
+/// end is clean.
+const USE_IMPORT: &str = "use self::util::abs;\n";
+
+#[test]
+fn use_imports_answer_e0110_after_the_post_checks() {
+    let _quiet = quiet_panics();
+    let fixture =
+        std::fs::read_to_string(repo().join("tests/fixtures/packages/use_outside_package.ves"))
+            .expect("fixture");
+    let sources = [
+        fixture,
+        format!("{USE_IMPORT}fn f(x: u64) -> u64 {{ x }}"),
+        format!("{USE_IMPORT}use self::util::max;\nfn f(x: u64) -> u64 {{ x }}"),
+        format!("{USE_IMPORT}{}", MUTANTS[1]),
+        format!("{USE_IMPORT}{}\n{}", MUTANTS[4], MUTANTS[8]),
+        format!("{}\n{USE_IMPORT}", MUTANTS[12]),
+    ];
+    for source in &sources {
+        let r = rust(source).expect("parses");
+        assert!(r.iter().any(|d| d.code == "E0110"), "{source}");
+        assert_eq!(front(source), Err(REASON_CLEAN.into()), "{source}");
+        assert_eq!(post(source), Ok(hybrid_fields(&r)), "{source}");
+    }
+}
+
 /// Sources for the vector rules (`vector::check_world`): dispatch, closures,
 /// function values, methods, widening, aggregates holding vectors and a
 /// reserved ADT name.
@@ -376,11 +419,10 @@ const VECTOR_SOURCES: &[&str] = &[
 ];
 
 /// A vector source Rust rejects with E0305 (a non-`copy` aggregate moved
-/// through an `in` parameter): the ownership rule the front end declines on.
-const OWNERSHIP_DECLINED_VECTOR_SOURCES: &[(&str, &str)] = &[(
-    "ownership-move",
-    "struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }",
-)];
+/// through an `in` parameter): the front end answers Rust's rows instead of
+/// declining on the ownership rule, and never as "type-validity".
+const OWNERSHIP_REJECTED_VECTOR_SOURCES: &[&str] =
+    &["struct P[T] { v: T }\nfn f(a: P[Vec[u32, 4]], b: P[Vec[u32, 4]]) -> bool { a == b }"];
 
 #[test]
 fn vector_sources_match_rust() {
@@ -399,10 +441,11 @@ fn vector_sources_match_rust() {
 }
 
 #[test]
-fn vector_ownership_declines_are_not_type_validity() {
+fn vector_ownership_errors_answer_rust_rows() {
     let _quiet = quiet_panics();
-    for (reason, source) in OWNERSHIP_DECLINED_VECTOR_SOURCES {
-        assert_eq!(front(source), Err((*reason).into()), "{source}");
+    for source in OWNERSHIP_REJECTED_VECTOR_SOURCES {
+        let rows = rust(source).expect("Rust rejects the source");
+        assert_eq!(front(source), Ok(hybrid_fields(&rows)), "{source}");
     }
 }
 
@@ -545,3 +588,104 @@ fn trace_rules_match_rust_after_the_front_end() {
 }
 
 const INJECTED_TRACE_DECLINES: usize = 0;
+
+/// Core errors appended to a clean file, one per file in turn: the front end
+/// reports them and `check_core` still runs the world checks.
+const CORE_ERRORS: &[&str] = &[
+    "fn mutant_bool() -> u64 { true }",
+    "fn mutant_arity(x: u64) -> u64 { mutant_arity(x, x) }",
+    "enum MutantE { A, B } fn mutant_match(e: MutantE) -> u64 { match e { MutantE::A => 1 } }",
+    "fn mutant_widths() -> u64 { 1u32 + 2u64 }",
+];
+
+/// How many sources the error path answers with Rust's exact rows.
+const MIN_ERROR_PATH_MATCHED: usize = 30;
+
+#[test]
+fn world_checks_after_errors_match_rust() {
+    let _quiet = quiet_panics();
+    let files = single_files();
+    let mut tally = Tally::default();
+    for (i, (name, source)) in files.iter().enumerate() {
+        let clean = std::panic::catch_unwind(|| front(source));
+        if !matches!(&clean, Ok(Err(reason)) if reason == REASON_CLEAN) {
+            continue;
+        }
+        let error = CORE_ERRORS[i % CORE_ERRORS.len()];
+        let post_mutant = MUTANTS[i % MUTANTS.len()];
+        for source in [
+            format!("{source}\n{error}\n"),
+            format!("{source}\n{error}\n{post_mutant}\n"),
+        ] {
+            let Ok(Some(r)) = std::panic::catch_unwind(|| rust(&source)) else {
+                tally.left_out += 1;
+                continue;
+            };
+            match std::panic::catch_unwind(|| complete(&source)) {
+                Ok(Ok(fields)) if fields == hybrid_fields(&r) => {
+                    tally.matched += 1;
+                    tally.rows += r.len();
+                    tally.with_help += r.iter().filter(|d| d.help.is_some()).count();
+                }
+                Ok(Ok(_)) => {
+                    let codes: Vec<_> = r
+                        .iter()
+                        .map(|d| {
+                            format!("{} {}..{} {}", d.code, d.span.start, d.span.end, d.message)
+                        })
+                        .collect();
+                    tally
+                        .differ
+                        .push(format!("{name} + {error} + {post_mutant}: rust {codes:?}"));
+                }
+                Ok(Err(reason)) => *tally.declined.entry(reason).or_default() += 1,
+                Err(_) => tally
+                    .differ
+                    .push(format!("{name}: the Vesper chain failed")),
+            }
+        }
+    }
+    tally.report("files with a core error and a post-check mutant");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    if !sampled() {
+        assert!(
+            tally.matched >= MIN_ERROR_PATH_MATCHED,
+            "{} match, fewer than {MIN_ERROR_PATH_MATCHED}",
+            tally.matched
+        );
+    }
+}
+
+/// Programs with a core error and a rule the world checks after it report
+/// too (`Str` and `Slice` placement, constants, atomics): the answer is
+/// Rust's rows, in its order, or a decline.
+const ERROR_WORLD_SOURCES: &[&str] = &[
+    "fn bad() -> u64 { true } fn takes(s: Str) -> u64 { 0 } fn main() -> u64 { 0 }",
+    "fn bad(s: Str) -> u64 { s } fn main() -> u64 { 0 }",
+    "fn bad() -> u64 { true } fn takes(in s: (Slice[u64], u64)) -> u64 { 0 } fn main() -> u64 { 0 }",
+    "const A: u64 = 1; fn bad() -> u64 { true } fn main() -> u64 { A }",
+    "fn bad() -> u64 { true } struct S { s: Str } fn main() -> u64 { 0 }",
+    "fn bad(x: u64) -> u64 { x(1) } fn takes(inout s: Str) -> u64 { 0 } fn main() -> u64 { 0 }",
+    "fn takes(s: Str) -> u64 { 0 } fn bad() -> u64 { true } const A: u64 = 2; fn main() -> u64 { 0 }",
+];
+
+#[test]
+fn error_world_sources_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in ERROR_WORLD_SOURCES.iter().enumerate() {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            tally.left_out += 1;
+            continue;
+        };
+        match std::panic::catch_unwind(|| complete(source)) {
+            Ok(Ok(fields)) if fields == hybrid_fields(&r) => tally.matched += 1,
+            Ok(Ok(_)) => tally.differ.push(format!("{i}: rust {:?}", r)),
+            Ok(Err(reason)) => *tally.declined.entry(reason).or_default() += 1,
+            Err(_) => tally.differ.push(format!("{i}: the Vesper chain failed")),
+        }
+    }
+    tally.report("error world sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(tally.matched >= 3, "{} match", tally.matched);
+}
