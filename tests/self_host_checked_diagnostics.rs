@@ -733,6 +733,232 @@ fn integer_for_iterables_answer_e0213() {
     );
 }
 
+/// An owned linear stream iterated by value needs an exhaustion witness
+/// (Rust's E0302); a stream type that lacks one must never certify.
+const WITNESS_PRELUDE: &str = "linear struct Src { n: u64 }
+impl Src { fn next(inout self) -> Option[u64] { Option::None } }
+";
+
+#[test]
+fn linear_stream_without_witness_never_certifies() {
+    let _quiet = quiet_panics();
+    let source = format!(
+        "{WITNESS_PRELUDE}fn run(sink s: Src) -> u64 {{ let mut t: u64 = 0; for x in s {{ t = wrapping_add(t, x); }} t }}"
+    );
+    let rows = rust(&source).expect(&source);
+    assert!(rows.iter().any(|d| d.code == "E0302"), "{rows:?}");
+    let answer = vesper(&source);
+    assert!(
+        matches!(answer, Answer::Declined(ref why) if why.as_str() != CERTIFIED)
+            || answer == Answer::Rows(rows_of(&rows)),
+        "{answer:?}"
+    );
+    // Iterated with `inout`, the stream is consumed by the destructure.
+    let inout = format!(
+        "{WITNESS_PRELUDE}fn run(sink s: Src) -> u64 {{ let mut t: u64 = 0; for x in inout s {{ t = wrapping_add(t, x); }} let Src {{ n }} = s; t }}"
+    );
+    assert!(rust(&inout).expect(&inout).is_empty());
+    assert_eq!(vesper(&inout), Answer::Declined(CERTIFIED.into()));
+}
+
+/// `for x in g.ops` over a field path of a binding: the field is iterated in
+/// place, and the body may touch other fields but not the iterated one.
+const FIELD_PLACE_PRELUDE: &str = "struct G { ops: ChunkSeq[u64], extra: ChunkSeq[u64], name: u64 }
+struct H { g: G }
+impl G { fn bump(inout self) { self.name = wrapping_add(self.name, 1); } }
+fn grow(inout g: G) { g.name = 0; }
+";
+
+const FIELD_PLACE_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn sum(g: G) -> u64 { let mut t: u64 = 0; for x in g.ops { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn sum(g: G) -> u64 { let mut t: u64 = 0; for x in g.ops { t = wrapping_add(t, wrapping_add(x, g.name)); } t }",
+        true,
+    ),
+    (
+        "fn run(inout g: G) { for x in g.ops { g.name = x; } }",
+        true,
+    ),
+    (
+        "fn run(inout g: G) { for x in g.ops { g.extra.push(x); } }",
+        true,
+    ),
+    (
+        "fn sum(h: H) -> u64 { let mut t: u64 = 0; for x in h.g.ops { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { h.g.name = x; } }",
+        true,
+    ),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { h.g.extra.push(x); } }",
+        true,
+    ),
+    // The body reads the iterated field: Rust accepts it, the proof declines.
+    (
+        "fn sum(g: G) -> u64 { let mut t: u64 = 0; for x in g.ops { t = wrapping_add(t, wrapping_add(x, widen_u64(g.ops.len()))); } t }",
+        false,
+    ),
+    // The body writes, lends or moves the iterated field or its owner (E0301).
+    (
+        "fn run(inout g: G) { for x in g.ops { g.ops.push(x); } }",
+        false,
+    ),
+    (
+        "fn run(inout g: G) { for x in g.ops { grow(inout g); } }",
+        false,
+    ),
+    ("fn run(inout g: G) { for x in g.ops { g.bump(); } }", false),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { h.g.ops.push(x); } }",
+        false,
+    ),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { h.g.bump(); } }",
+        false,
+    ),
+    (
+        "fn run(inout h: H) { for x in h.g.ops { grow(inout h.g); } }",
+        false,
+    ),
+    (
+        "fn run(inout g: G) { for x in g.ops { g.ops.clear(); } }",
+        false,
+    ),
+];
+
+const MIN_FIELD_PLACE_CERTIFIED: usize = 5;
+
+#[test]
+fn field_place_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in FIELD_PLACE_SOURCES.iter().enumerate() {
+        let source = format!("{FIELD_PLACE_PRELUDE}{body}");
+        let name = format!("field place for {i}");
+        tally.compare(&name, &source);
+        let Some(rows) = rust(&source) else { continue };
+        let answer = vesper(&source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("field place for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_FIELD_PLACE_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+/// `for x in v.as_slice()` / `for b in s.as_bytes()`: a shared whole view of a
+/// place, with copy elements. Each case is (source, Rust accepts it).
+const VIEW_METHOD_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    (
+        "fn total(in s: Str) -> u64 { let mut t: u64 = 0; for b in s.as_bytes() { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn total(s: String) -> u64 { let mut t: u64 = 0; for b in s.as_bytes() { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn total() -> u64 { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, x); } wrapping_add(t, widen_u64(v.len())) }",
+        true,
+    ),
+    (
+        "struct G { ops: ChunkSeq[u64], name: u64 }\nfn total(g: G) -> u64 { let mut t: u64 = 0; for x in g.ops.as_slice() { t = wrapping_add(t, x); } t }",
+        true,
+    ),
+    // The body reads the viewed place: Rust accepts it, the proof declines.
+    (
+        "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, widen_u64(v.len())); } t }",
+        false,
+    ),
+    // The body writes the viewed place (E0301).
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v.as_slice() { v.push(x); } }",
+        false,
+    ),
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v.as_slice() { v.clear(); } }",
+        false,
+    ),
+    // A mutable view is a loan, not a view.
+    (
+        "fn grow(inout v: ChunkSeq[u64]) { for x in v.as_slice_mut() { } }",
+        false,
+    ),
+    // Non-copy elements cannot be viewed yet (E0213).
+    (
+        "fn total(v: ChunkSeq[String]) -> u64 { let mut t: u64 = 0; for s in v.as_slice() { t = wrapping_add(t, 1); } t }",
+        false,
+    ),
+];
+
+const MIN_VIEW_METHOD_CERTIFIED: usize = 4;
+
+#[test]
+fn view_method_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in VIEW_METHOD_SOURCES.iter().enumerate() {
+        let name = format!("view method for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("view method for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_VIEW_METHOD_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
 #[test]
 fn sequence_for_loops_match_rust_or_decline() {
     let _quiet = quiet_panics();
@@ -5249,6 +5475,25 @@ fn overlapping_canonical_impls_match_rust_or_decline() {
 /// each with whether the chain answers Rust's E0401 row (a function with a
 /// row tail may provide the effect through it: declined).
 const MISSING_EFFECT_SOURCES: &[(&str, bool)] = &[
+    // An undeclared effect, or one given no type arguments, in a checked
+    // function's row: Rust's E0400 at the function, before the body's rows.
+    ("fn bad() -> u64 eff [Ghost] { true }", true),
+    ("fn bad() eff [Ghost] {}", true),
+    (
+        "effect G[T] { fn g() -> u64; } fn bad() -> u64 eff [G] { true }",
+        true,
+    ),
+    ("fn bad(a: u64, b: u64) -> u64 eff [Ghost] { a + b }", true),
+    (
+        "effect G[T] { fn g() -> u64; } fn bad() eff [Ghost, G] {}",
+        true,
+    ),
+    ("fn bad() eff [Fail[u64], Ghost] { Fail::raise(1) }", true),
+    // Arguments of the wrong count keep their own checks: declined.
+    (
+        "effect G[T] { fn g() -> u64; } fn bad() eff [G[u64, u64]] {}",
+        false,
+    ),
     (
         "struct Shared { hits: Atomic[u64] }\neffect Log { fn log(x: u64); }\nfn body(in s: Shared, i: u64) eff [Log] { Log::log(i) }\nfn main() -> u64 { let s = Shared { hits: Atomic::new(0) }; parallel_for(in s, 8, body); 0 }",
         false,
