@@ -13,8 +13,8 @@ use self::machine_cfg::{machine_answer};
 use self::clif_apply::{EDIT_APPLIED, apply_edits};
 use self::clif_codes::clif_type;
 use self::clif_outline::outline_cold;
-use self::types::TY_I64;
 use self::clif_words::{NO_POINTER_TYPE, clif_function_words};
+use self::types::TY_I64;
 use self::words::{function_words};
 
 pub const REPLAYED: u64 = 0;
@@ -196,17 +196,15 @@ pub fn replay(in trace: Slice[u8]) -> ChunkSeq[u64] {
 // function's machine program for the `target` bits (machine_cfg.ves)
 // instead of its words.
 pub fn replay_with(in trace: Slice[u8], nwords: u64, machine: bool, target: u64) -> ChunkSeq[u64] {
-    let mut rest = ChunkSeq::new[u64]();
-    let mut f = empty_func();
-    let status = replay_core(in trace, nwords, inout rest, inout f);
-    if status != REPLAYED {
-        return done(status, in rest);
+    let built = replay_built(in trace, nwords);
+    if built.status != REPLAYED {
+        return done(built.status, in built.rest);
     }
     if machine {
-        let answer = machine_answer(in f, target);
+        let answer = machine_answer(in built.func, target);
         return done(REPLAYED, in answer);
     }
-    let fw = function_words(in f);
+    let fw = function_words(in built.func);
     done(REPLAYED, in fw)
 }
 
@@ -214,12 +212,11 @@ pub fn replay_with(in trace: Slice[u8], nwords: u64, machine: bool, target: u64)
 // the words of the function for the Vesper CLIF passes (clif_words.ves),
 // with the function words' `flags` and the pointer type `ptr_ty`.
 pub fn replay_clif(in trace: Slice[u8], nwords: u64, flags: u32, ptr_ty: u32) -> ChunkSeq[u64] {
-    let mut rest = ChunkSeq::new[u64]();
-    let mut f = empty_func();
-    let status = replay_core(in trace, nwords, inout rest, inout f);
-    if status != REPLAYED {
-        return done(status, in rest);
+    let built = replay_built(in trace, nwords);
+    if built.status != REPLAYED {
+        return done(built.status, in built.rest);
     }
+    let mut f = built.func;
     let bytes = clif_function_words(in f, flags, ptr_ty);
     let view = bytes.as_slice();
     let mut words = ChunkSeq::new[u64]();
@@ -248,12 +245,11 @@ pub fn replay_clif_edits(in input: Slice[u8]) -> ChunkSeq[u64] {
     if to > input.len() {
         return done(MALFORMED, in none);
     }
-    let mut rest = ChunkSeq::new[u64]();
-    let mut f = empty_func();
-    let status = replay_core(in input[from..to], trace_words, inout rest, inout f);
-    if status != REPLAYED {
-        return done(status, in rest);
+    let built = replay_built(in input[from..to], trace_words);
+    if built.status != REPLAYED {
+        return done(built.status, in built.rest);
     }
+    let mut f = built.func;
     let flags = wrapping_u32(setting & LOW_WORD_MASK);
     let ptr_ty = wrapping_u32(wrapping_shr_u64(setting, PTR_TYPE_SHIFT));
     let mut at = wrapping_add(1, trace_words);
@@ -365,12 +361,11 @@ pub fn replay_clif_outline(in input: Slice[u8]) -> ChunkSeq[u64] {
     if to > input.len() {
         return done(MALFORMED, in none);
     }
-    let mut rest = ChunkSeq::new[u64]();
-    let mut f = empty_func();
-    let status = replay_core(in input[from..to], trace_words, inout rest, inout f);
-    if status != REPLAYED {
-        return done(status, in rest);
+    let built = replay_built(in input[from..to], trace_words);
+    if built.status != REPLAYED {
+        return done(built.status, in built.rest);
     }
+    let mut f = built.func;
     let flags = wrapping_u32(setting & LOW_WORD_MASK);
     let mut at = wrapping_add(1, trace_words);
     let count = word_at(in input, at);
@@ -418,22 +413,28 @@ pub fn replay_clif_outline(in input: Slice[u8]) -> ChunkSeq[u64] {
     done(REPLAYED, in answer)
 }
 
-// A function with no signature and no entities, for the replay's answer
-// to be moved into.
-pub fn empty_func() -> Func {
-    let abi = ChunkSeq::new[AbiParam]();
-    new_func(SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 0 }, in abi.as_slice())
+// What replaying a trace made: `REPLAYED` and the function, or the
+// failure's status and its words (`func` is then empty).
+pub struct Built {
+    status: u64,
+    rest: ChunkSeq[u64],
+    func: Func,
 }
 
-// Replays the first `nwords` words of `trace` on the Vesper builder and
-// finalizes it: `REPLAYED` and the function in `fout`, or the replay's
-// failure (`DIVERGED`, `REFUSED`, `MALFORMED`) with its words in `rest`.
-pub fn replay_core(
-    in trace: Slice[u8],
-    nwords: u64,
-    inout rest: ChunkSeq[u64],
-    inout fout: Func
-) -> u64 {
+fn failed(status: u64, in rest: ChunkSeq[u64]) -> Built {
+    let none = ChunkSeq::new[AbiParam]();
+    let sig = SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 0 };
+    Built { status: status, rest: copy_words(in rest), func: new_func(sig, in none.as_slice()) }
+}
+
+fn copy_words(in words: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut copy = ChunkSeq::new[u64]();
+    copy.extend(in words.as_slice());
+    copy
+}
+
+// Replays the first `nwords` words and keeps the function built.
+pub fn replay_built(in trace: Slice[u8], nwords: u64) -> Built {
     let mut pos: u64 = 0;
     let mut args = ChunkSeq::new[u64]();
     let mut params = ChunkSeq::new[AbiParam]();
@@ -446,10 +447,11 @@ pub fn replay_core(
         words: ChunkSeq::new[u64](),
         bytes: ChunkSeq::new[u8]()
     };
+    let mut rest = ChunkSeq::new[u64]();
     // The first call makes the builder.
     let code0 = word_at(in trace, 0);
     if code0 != BUILDER_NEW {
-        return MALFORMED;
+        return failed(MALFORMED, in rest);
     }
     let n0 = word_at(in trace, 1);
     for k in 0..n0 {
@@ -507,14 +509,14 @@ pub fn replay_core(
         if got == UNKNOWN_CALL {
             rest.push(index);
             rest.push(code);
-            return MALFORMED;
+            return failed(MALFORMED, in rest);
         }
         if got != NO_ANSWER && got != expected {
             rest.push(index);
             rest.push(code);
             rest.push(expected);
             rest.push(got);
-            return DIVERGED;
+            return failed(DIVERGED, in rest);
         }
         if !b.ok() {
             rest.push(index);
@@ -522,7 +524,7 @@ pub fn replay_core(
             for k in 0..e.len() {
                 rest.push(widen_u64(e.try_get(k).unwrap_or(0)));
             }
-            return REFUSED;
+            return failed(REFUSED, in rest);
         }
         index = wrapping_add(index, 1);
     }
@@ -532,10 +534,9 @@ pub fn replay_core(
         for k in 0..e.len() {
             rest.push(widen_u64(e.try_get(k).unwrap_or(0)));
         }
-        return REFUSED;
+        return failed(REFUSED, in rest);
     }
-    fout = b.into_func();
-    REPLAYED
+    Built { status: REPLAYED, rest: ChunkSeq::new[u64](), func: b.into_func() }
 }
 
 fn step_0(

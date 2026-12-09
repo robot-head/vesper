@@ -621,12 +621,28 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
     ),
     (
+        "vesper-sim-host",
+        "`vesper sim-host` of the Rust-free `vesper` (#6622): the JSON line protocol of src/sim_host.rs (`load` as the Rust host answers it, the requests that need no machine), built under Stage 2 inside @vesper/cli and compared with src/sim_host.rs's `serve` by tests/self_host_sim_host.rs; its machine requests wait for the evaluator's suspension at external operations (#2053)",
+    ),
+    (
+        "vesper-tool-grammar",
+        "@vesper/tool-grammar, `vesper-grammar` in Vesper (#6805, part of #6647): Protobuf, DER and Arrow IPC checks over @vesper/grammar and @vesper/serde, built by the shipped compiler and compared with the Rust tool on every invocation of GRAMMAR_CASES in crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-tool-audit",
+        "@vesper/tool-audit, `vesper-audit` in Vesper (#6647, #6810): the offline dependency audit over @vesper/loom-audit with serde_json-exact readers, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-json",
         "@vesper/tool-json, `vesper-json` in Vesper (#6647): the bounded JSON check over @vesper/serde's Doc, built by the shipped compiler and compared with the Rust tool on 36 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-kit",
         "@vesper/tool-kit, what the `vesper-<tool>` executables written in Vesper share (#6647): built into each of them by `vesper build`, run against the Rust tools by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-replay",
+        "@vesper/tool-replay, `vesper-replay` in Vesper (#6804, #6647): the bundle reader, timeline and lineage of @vesper/chrono with the Rust tool's output texts, built by the shipped compiler and compared with the Rust tool on generated bundles by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-semver",
@@ -643,6 +659,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-tool-cas",
         "@vesper/tool-cas, `vesper-cas` in Vesper (#6808, #6647): put-blob, put-tree, verify and materialize over @vesper/cas-store; built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-tool-resolve",
+        "@vesper/tool-resolve, `vesper-resolve` in Vesper (#6807): offline Loom resolution and locked validation over @vesper/loom-calculus and @vesper/loom-solver, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-tee",
