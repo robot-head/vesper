@@ -14,9 +14,12 @@ carries, so a tool never depends on itself.
 
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
-# The directory every tool's output sits in. The test launcher puts the
-# directory of each path binary on PATH, so the tools share one.
-VESPER_TOOLS_DIR = "vesper-tools"
+# The directory every tool's output sits in: beside `//:vesper_shipped`'s
+# compiler (`shipped/vesper`, BUILD.bazel), where `vesper <tool>` looks first
+# (src/tool_commands.rs `locate`, packages/vesper-cli-commands/src/tool.ves),
+# in the output tree and in runfiles alike. The test launcher also puts it on
+# PATH, as the directory of each path binary.
+VESPER_TOOLS_DIR = "shipped"
 
 def _vesper_tool_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
