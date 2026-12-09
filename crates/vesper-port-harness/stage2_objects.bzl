@@ -4,13 +4,14 @@ Each name is a port library (the `library` of a `vesper_port_object`: the
 second field of tests/self_host_codegen_export/ports.rs, or `hybrid_native_backend`,
 the machine encoders of packages/vesper-native-backend that
 crates/vesper-native-encoder-tests links, #2902) whose object, interface
-and binding the Stage 2 port builder writes byte-identical with
-`vesper build --lib` for x86_64-unknown-linux-gnu. tools/bazel/vesper_port.bzl
+and binding the Stage 2 port builder writes for x86_64-unknown-linux-gnu
+(since S5 of #6801 the test checks that the builds reproduce, not that they
+equal Rust's). tools/bazel/vesper_port.bzl
 builds these with `//:vesper-port-builder.wasm` on x86_64 Linux without
 `--config=stage2-ports`, still falling back to `//:bin/vesper` if the
 builder declines. crates/vesper-port-harness/tests/stage2_builder.rs fails if
-a listed library's Stage 2 object is declined or differs, so add a library
-here in the PR that makes its object identical (and raise `MIN_OBJECTS`).
+a listed library's Stage 2 object is declined or does not reproduce, so add a
+library here in the PR that makes its object build (and raise `MIN_OBJECTS`).
 
 Keep one quoted name per line: the differential reads this file.
 """
@@ -68,7 +69,7 @@ STAGE2_OBJECTS = [
     "resonance",
 ]
 
-# Libraries whose Stage 2 object is byte-identical with the Rust compiler's but
+# Libraries whose Stage 2 object builds and reproduces but
 # that Bazel does NOT build with the builder by default: vesper_port.bzl reads
 # only STAGE2_OBJECTS. The list is empty since the hybrid's `hybrid_driver`
 # (about 94 minutes and 9 GB through the builder) went with the hybrid (#6798).
