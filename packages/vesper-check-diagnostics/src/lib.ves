@@ -52,10 +52,11 @@ use @vesper/check-collect::prelude::{needs_workers, uses_of};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
-    ANSWER_DIAGNOSTIC, ANSWER_FUNCTION, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD,
-    QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, answered_diagnostic, answered_function,
-    check_exprs, ck_new, ex_site, fn_index, frozen_fact, FROZEN_CAPABILITY_CALLEE,
-    FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE, place_of
+    ANSWER_DIAGNOSTIC, ANSWER_END, ANSWER_FUNCTION, ANSWER_START, ANSWER_WIDTH, Arg, Ck, Ex,
+    QUERY_ENCLOSING, QUERY_END, QUERY_METHOD, QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH,
+    answered_diagnostic, answered_function, stream_query, check_exprs, ck_new, ex_site, fn_index,
+    frozen_fact, FROZEN_CAPABILITY_CALLEE, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE,
+    FROZEN_UNTYPED_CALLEE, place_of
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -93,9 +94,9 @@ use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
-    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MOVED, FINDING_NESTED_LOAN,
-    FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index,
-    push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
+    FINDING_NESTED_LOAN, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind,
+    ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -224,6 +225,10 @@ const LOAN_ACTIVE_BINDING: Str = "accessed binding introduced here";
 const LOAN_ACTIVE_HELP: Str = "An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.";
 const LOOP_PLACE_MIDDLE: Str = "' conflicts with the 'for' loop that iterates '";
 const LOOP_PLACE_ORIGIN: Str = "this loop reads the elements of the place";
+const MATCH_BORROW_MIDDLE: Str = "' conflicts with the borrow of '";
+const MATCH_BORROW_END: Str = "' by an enclosing match";
+const MATCH_BORROW_ORIGIN: Str = "this match lends the place to its arms";
+const MATCH_BORROW_HELP: Str = "The bindings of a match on a borrowed place borrow its payloads; the place cannot be written, lent `inout` or moved until the match ends.";
 const LOOP_PLACE_HELP: Str = "A 'for' loop over a sequence reads its length once; its body may read the sequence but not write, lend `inout` or move it. Iterate the indices instead.";
 const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 
@@ -887,6 +892,18 @@ pub fn option_try_module(in source: Str, in a: Ast) -> Option[Ast] {
     }
     let after = option_try_after(in a, in ck);
     Option::Some(desugar_option_tries(in a, in ck.option_tries, after))
+}
+
+// The first span past every function and typed expression of `a`, where the
+// spans of Rust's `for_sequences::desugar` start, for a module whose loops
+// are lowered before any other rewrite. NONE64 for a module with a rewrite
+// that comes first or that this chain applies itself, whose spans would
+// shift them.
+fn lent_loop_after(in a: Ast, in ck: Ck) -> u64 {
+    if ck.option_tries.len() != 0 || ck.view_rewrite || ck.box_coercions.len() != 0 {
+        return NONE64;
+    }
+    option_try_after(in a, in ck)
 }
 
 // Whether Rust rewrites the `?` core typing recorded: a view rewrite comes
@@ -1881,6 +1898,32 @@ fn write_place(in ck: Ck, e: u32, inout text: ChunkSeq[u8]) {
     }
 }
 
+// The row for an access that conflicts with the match a lent `for` loop
+// lowers to.
+fn report_match_borrow(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in LOAN_ACTIVE_START.as_bytes());
+    write_place(in ck, unwind.name, inout text);
+    text.extend(in MATCH_BORROW_MIDDLE.as_bytes());
+    write_place(in ck, unwind.effect, inout text);
+    text.extend(in MATCH_BORROW_END.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in text.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (origin_a, origin_b) = add_text(inout d, in MATCH_BORROW_ORIGIN.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: origin_a, b: origin_b });
+    row.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in MATCH_BORROW_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // The row for an access that conflicts with an active argument loan.
 fn report_active_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut active = ChunkSeq::new[u8]();
@@ -2264,6 +2307,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     }
     if unwind.kind == FINDING_LOOP_PLACE {
         report_loop_place(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_MATCH_BORROW {
+        report_match_borrow(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_BORROWED_MOVE || unwind.kind == FINDING_SHARED_WRITE {
@@ -3196,6 +3243,18 @@ fn answer_queries(
             grown = true;
             continue;
         }
+        if outcome.status != ST_OK && stream_query(start, end) {
+            // No such method for a stream: Rust's `stream_plan` takes it as
+            // not a stream, with no row. A diagnostic answer without a text
+            // tells core typing exactly that.
+            answers.push(start);
+            answers.push(end);
+            answers.push(ANSWER_DIAGNOSTIC);
+            answers.push(texts.len());
+            answers.push(0);
+            grown = true;
+            continue;
+        }
         if outcome.status != ST_OK {
             continue;
         }
@@ -3209,6 +3268,43 @@ fn answer_queries(
         answers.push(w(function));
         answers.push(0);
         grown = true;
+    }
+    grown
+}
+
+// Whether `answers` has a row for the span `start..end`.
+fn answered_query(in answers: ChunkSeq[u64], start: u64, end: u64) -> bool {
+    for a in 0..answers.len() / ANSWER_WIDTH {
+        let row = wrapping_mul(a, ANSWER_WIDTH);
+        if u64_at(in answers, add(row, ANSWER_START)) == start
+            && u64_at(in answers, add(row, ANSWER_END)) == end
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// A diagnostic answer without a text for each stream query of `ck` (the
+// absence of the method); whether there was any.
+fn silent_stream_answers(
+    in ck: Ck,
+    inout answers: ChunkSeq[u64],
+    inout texts: ChunkSeq[u8]
+) -> bool {
+    let mut grown = false;
+    for q in 0..ck.queries.len() / QUERY_WIDTH {
+        let row = wrapping_mul(q, QUERY_WIDTH);
+        let start = u64_at(in ck.queries, add(row, QUERY_START));
+        let end = u64_at(in ck.queries, add(row, QUERY_END));
+        if stream_query(start, end) && !answered_query(in answers, start, end) {
+            answers.push(start);
+            answers.push(end);
+            answers.push(ANSWER_DIAGNOSTIC);
+            answers.push(texts.len());
+            answers.push(0);
+            grown = true;
+        }
     }
     grown
 }
@@ -3250,6 +3346,18 @@ fn checked_typed(
     let mut texts = ChunkSeq::new[u8]();
     let (first, input_types) = typed_run(in bytes, in answers, in texts);
     let mut ck = first;
+    if plain && !resolving {
+        // Every conformance is an inherent method here, so a stream method
+        // the type lacks has no conformance either: Rust's `stream_plan`
+        // takes the iterable as not a stream, with no row.
+        for _ in 0..MAX_RESOLVE_RUNS {
+            if !silent_stream_answers(in ck, inout answers, inout texts) {
+                break;
+            }
+            let (next, _) = typed_run(in bytes, in answers, in texts);
+            ck = next;
+        }
+    }
     if resolving {
         for _ in 0..MAX_RESOLVE_RUNS {
             if ck.queries.len() == 0
@@ -3405,12 +3513,14 @@ fn checked_typed(
     };
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
+    let loop_after = lent_loop_after(in a, in ck);
     let ownership = maybe_ownership_error(
         inout ck,
         in user,
         inout unwinds,
         in proj,
-        generated_from
+        generated_from,
+        loop_after
     );
     if ownership.len() != 0 {
         return reason_text(in ownership);
@@ -3636,12 +3746,14 @@ fn pass1_ownership_rows(
     let user = source_params(in ck, in a);
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
+    let loop_after = lent_loop_after(in a, in ck);
     let ownership = maybe_ownership_error(
         inout ck,
         in user,
         inout unwinds,
         in proj,
-        widen_u64(source.len())
+        widen_u64(source.len()),
+        loop_after
     );
     if ownership.len() != 0 || unwinds.len() == 0 {
         return false;

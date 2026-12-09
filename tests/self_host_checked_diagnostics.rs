@@ -7171,12 +7171,13 @@ fn for_body_writes_of_the_iterated_sequence_match_rust_or_decline() {
     );
 }
 
-const LOOP_PLACE_PRELUDE: &str = "pub struct G { pub ops: ChunkSeq[u64], pub n: u64 }
+const LOOP_PLACE_PRELUDE: &str =
+    "pub struct G { pub ops: ChunkSeq[u64], pub names: ChunkSeq[String], pub n: u64 }
 fn grow(inout w: ChunkSeq[u64]) { w.push(1); }
 fn bump(inout g: G) { g.n = 1; }
 fn peek(in g: G) -> u64 { g.n }
 fn fresh() -> ChunkSeq[u64] { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); v }
-fn mk() -> G { G { ops: fresh(), n: 0 } }
+fn mk() -> G { G { ops: fresh(), names: ChunkSeq::new[String](), n: 0 } }
 ";
 
 /// A `for` over a field path, a view or an array place whose body writes,
@@ -7256,11 +7257,59 @@ const LOOP_PLACE_SOURCES: &[(&str, bool)] = &[
         "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for s in names { names.push(String::new()); t = 1; } t }",
         false,
     ),
+    (
+        "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for s in names { names.push(String::new()); names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for s in names { t = widen_u64(names.len()); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for s in g.names { g.names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for s in g.names { g.n = 1; t = widen_u64(g.names.len()); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let v = fresh(); let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } for s in names { names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let v = fresh(); let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for x in v { for s in names { names.push(String::new()); } t = wrapping_add(t, x); } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let v = fresh(); let mut t: u64 = 0; for s in names { names.push(String::new()); t = 1; } for x in v { t = wrapping_add(t, x); } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for i in 0..3 { t = wrapping_add(t, i); } for s in names { names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let a = [1_u64, 2_u64]; let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for y in a { t = wrapping_add(t, y); } for s in names { names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for x in g.ops { t = wrapping_add(t, x); } for s in g.names { g.names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for s in names { names.push(String::new()); } for u in names { names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn g(inout names: ChunkSeq[String]) -> u64 { let v = fresh(); let mut t: u64 = 0; for x in v { t = wrapping_add(t, x); } for s in names { names.push(String::new()); } t }\nfn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for s in names { names.push(String::new()); t = 1; } t }",
+        false,
+    ),
 ];
 
 /// The valid sources of [`LOOP_PLACE_SOURCES`] and how many answer Rust's rows.
-const MIN_LOOP_PLACE_CERTIFIED: usize = 5;
-const MIN_LOOP_PLACE_MATCHED: usize = 8;
+const MIN_LOOP_PLACE_CERTIFIED: usize = 7;
+const MIN_LOOP_PLACE_MATCHED: usize = 12;
 
 #[test]
 fn for_body_writes_of_iterated_field_and_view_places_match_rust_or_decline() {
@@ -7404,4 +7453,214 @@ fn array_element_writes_match_rust_or_decline() {
         "{} match",
         tally.matched
     );
+}
+
+const TRAIT_STREAM_PRELUDE: &str = "trait Pull { fn next(inout self) -> Option[u64]; }
+trait Convert { fn into_stream(sink self) -> Tape; }
+affine struct Tape { value: u64 }
+impl Pull for Tape {
+    fn next(inout self) -> Option[u64] {
+        let value = self.value;
+        self.value = 0;
+        if value == 0 { Option::None } else { Option::Some(value) }
+    }
+}
+affine struct Reel { value: u64 }
+impl Convert for Reel {
+    fn into_stream(sink self) -> Tape { Tape { value: self.value } }
+}
+fn make() -> Reel { Reel { value: 4 } }
+affine struct Idle { value: u64 }
+trait Peek { fn next(in self) -> Option[u64]; }
+impl Peek for Idle {
+    fn next(in self) -> Option[u64] { Option::None }
+}
+affine struct Bare { value: u64 }
+";
+
+/// `for x in source` where the stream's `next(inout self)` or the
+/// iterable's `into_stream(sink self)` comes from a trait: `true` sources
+/// are valid; the others must match Rust or decline, never certify.
+const TRAIT_STREAM_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn main() -> u64 { let source = Tape { value: 5 }; let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let source = Reel { value: 5 }; let mut t: u64 = 0; for n in source { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let mut t: u64 = 0; for n in make() { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let source = Tape { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Reel { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Tape { value: 5 }; let mut t: u64 = 0; for n in source { let m: bool = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Idle { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let source = Bare { value: 5 }; let mut t: u64 = 0; for n in source { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let v: ChunkSeq[u64] = ChunkSeq::new[u64](); let mut t: u64 = 0; for n in v { t = n; } t }",
+        true,
+    ),
+];
+
+#[test]
+fn trait_stream_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in TRAIT_STREAM_SOURCES.iter().enumerate() {
+        let source = format!("{TRAIT_STREAM_PRELUDE}{body}");
+        let name = format!("trait stream for {i}");
+        tally.compare(&name, &source);
+        let Some(rows) = rust(&source) else { continue };
+        let answer = vesper(&source);
+        eprintln!("{name}: {answer:?} rust {rows:?}");
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("trait stream for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_TRAIT_STREAM_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+/// The valid sources of [`TRAIT_STREAM_SOURCES`].
+const MIN_TRAIT_STREAM_CERTIFIED: usize = 4;
+
+/// `for x in v` over a slice local bound by an immutable `let` of a view
+/// (`let v = s.as_slice();`, `s.as_bytes()`, `s[a..b]`, `g.ops.as_slice()`).
+/// `true` sources are valid; the others must match Rust or decline, never
+/// certify: Rust's E1531 rejects a write or move of the viewed place while
+/// the view is in scope.
+const LET_VIEW_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn f(in s: String) -> u64 { let v = s.as_bytes(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn f(in s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn f(in s: ChunkSeq[u8]) -> u64 { let v = s[1..s.len()]; let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let s = ChunkSeq::new[u8](); let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }",
+        true,
+    ),
+    (
+        "pub struct G { pub ops: ChunkSeq[u64] } fn f(in g: G) -> u64 { let v = g.ops.as_slice(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, b); } t }",
+        true,
+    ),
+    (
+        "fn f(in s: ChunkSeq[u8]) -> u64 { let v = s[0..2]; let mut t: u64 = 0; for b in v { for c in v { t = wrapping_add(t, widen_u64(wrapping_add(b, c))); } } t }",
+        true,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let k = { let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = wrapping_add(t, widen_u64(b)); } t }; s.push(1); k }",
+        true,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let mut t: u64 = 0; for b in v { s.push(b); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s[0..1]; s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let n = v.len(); s.push(1); n }",
+        false,
+    ),
+    (
+        "fn f(in s: ChunkSeq[ChunkSeq[u8]]) -> u64 { let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = 1; } t }",
+        false,
+    ),
+];
+
+/// The valid sources of [`LET_VIEW_SOURCES`].
+const MIN_LET_VIEW_CERTIFIED: usize = 7;
+
+#[test]
+fn let_bound_view_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (source, valid)) in LET_VIEW_SOURCES.iter().enumerate() {
+        let name = format!("let view {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+            assert_ne!(answer, Answer::Declined(CERTIFIED.into()), "{name}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+            assert_ne!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("let view sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(certified >= MIN_LET_VIEW_CERTIFIED, "{certified} certified");
 }
