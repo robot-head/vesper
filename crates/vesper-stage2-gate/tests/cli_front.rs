@@ -128,6 +128,9 @@ const PACKAGE_ROOTS: &[&str] = &[
     "tests/fixtures/packages/reject",
     "tests/fixtures/packages/accept",
 ];
+/// Repository packages that import `.vsys` libraries: their `check` must be
+/// answered, not declined, and as the shipped compiler answers it (#6504).
+const VSYS_PACKAGES: &[&str] = &["packages/vesper-driver-engines", "packages/vesper-std/fs"];
 /// Sources past this size are left out (the front end's display profile
 /// prints them raw, which the syntax cases already cover).
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
@@ -159,17 +162,18 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// 11586 since `proof-audit` and `verify --refute` route (#6603: 23 option
 /// cases), and 12357 measured once wide literals, region rewinds and open-row
 /// calls certify in the post-checks (#6589; `emit --emit lean` 1023 of 1074), and
-/// 12368 once element views do (`emit --emit lean` 1024), and 12550 since `lint`
-/// of a standalone file answers when the analysis finds nothing but the field
-/// shorthand lint (#6616: 248 of the 1,074 cases), and 15199 since `forge`
-/// answers the input stages and the strict macro parse (#6623: 2,580 of the
-/// 4,296 corpus cases, with every `forge` option case).
+/// 12368 once element views do (`emit --emit lean` 1024), 12413 once an
+/// element of a sequence or slice place is lent `inout` (#6699), and 12550
+/// since `lint` of a standalone file answers when the analysis finds nothing
+/// but the field shorthand lint (#6616: 248 of the 1,074 cases), and 15199
+/// since `forge` answers the input stages and the strict macro parse (#6623:
+/// 2,580 of the 4,296 corpus cases, with every `forge` option case).
 /// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 15199;
+const MIN_ANSWERED: usize = 16430;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -233,6 +237,40 @@ const MIN_EXPORT_REFUSALS: usize = 9;
 const BPF_FIXTURES: &str = "tests/fixtures/ebpf_backend";
 /// The programs of those fixtures the Rust-free `vesper` must build.
 const MIN_BPF_ANSWERS: usize = 3;
+
+/// The wasm backend's own fixtures and the target `build` compiles them for
+/// (#6558, slice E).
+const WASM_FIXTURES: &str = "tests/fixtures/wasm_backend";
+/// The Rust wasm backend's refusal of a construct it does not lower (an IR
+/// operation, an integer `bit_xor`, `usize`, `u128`, ...), which the Vesper
+/// backend does.
+const RUST_WASM_UNSUPPORTED_OPERATION: &str = "wasm32-wasip2: unsupported ";
+/// Sources whose component is run-equal, not byte-equal, to the Rust
+/// backend's: the Vesper backend reclaims region memory and lowers runtime
+/// sequence operations differently (tests/self_host_wasm_backend.rs compares
+/// those modules by running them). The build must still succeed with the
+/// same output text.
+const WASM_RUN_EQUAL_SOURCES: &[&str] = &[
+    "tests/fixtures/regions/accounting.ves",
+    "tests/fixtures/regions/aggregates.ves",
+    "tests/fixtures/regions/commit_reclaim.ves",
+    "tests/fixtures/regions/fault_bound.ves",
+    "tests/fixtures/regions/fault_stale.ves",
+    "tests/fixtures/regions/linear_take.ves",
+    "tests/fixtures/regions/nested_functions.ves",
+    "tests/fixtures/regions/recursion.ves",
+    "tests/fixtures/scoped_workers/parallel_sum.ves",
+    "tests/fixtures/verified_codegen/region_exhausted.ves",
+    "tests/fixtures/verified_codegen/region_fail.ves",
+    "tests/fixtures/verified_codegen/regions.ves",
+    "tests/fixtures/verified_codegen/syntax_pages.ves",
+];
+const WASM_TARGET: &str = "wasm32-wasip2";
+/// Every this many corpus sources are built for wasm: the Vesper lowering
+/// and component encoding run on the Stage 2 interpreter.
+const WASM_CORPUS_STRIDE: usize = 1;
+/// Fewest wasm builds the Vesper CLI must answer (not decline).
+const MIN_WASM_ANSWERS: usize = 400;
 /// The target a library build names (the host triple is empty under WASI).
 const LIB_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// A package with `.vsys` imports: `build --tee` refuses it as the shipped
@@ -257,6 +295,45 @@ const VERIFIED_FLAG_CASES: &[&[&str]] = &[
         "mips-unknown-linux-gnu",
     ],
 ];
+/// The sources `migrate --call-modes` rewrites (#6659): the corpus files that
+/// name plain call arguments, with their `inout` and `sink` markers removed,
+/// and the shapes of src/migrate_commands.rs' own tests.
+const CALL_MODE_SOURCES: &[&str] = &[
+    "linear struct Ticket { id: u64 }
+fn close(sink ticket: Ticket) -> u64 { let Ticket { id } = ticket; id }
+fn add(inout n: u64, sink delta: u64) { n = n +% delta; }
+fn main() -> u64 {
+    let mut n = 0;
+    let one = Ticket { id: 19 };
+    let two = 2;
+    add((n), two);
+    close(/* owned */ (one)) +% close(Ticket { id: 21 }) +% n
+}",
+    "linear struct Ticket { id: u64 }
+fn main() -> u64 {
+    region r {
+        let checkpoint = r.checkpoint();
+        r.commit(checkpoint);
+        let old = r.checkpoint();
+        r.rewind(old);
+        let ticket = Ticket { id: 42 };
+        let boxed = r.box(ticket);
+        let Ticket { id } = r.take(boxed);
+        id
+    }
+}",
+    "linear struct Ticket { id: u64 }
+trait Redeem { fn redeem(sink self) -> u64; }
+impl Redeem for Ticket {
+    fn redeem(sink self) -> u64 { let Ticket { id } = self; id }
+}
+fn main() -> u64 { let ticket = Ticket { id: 42 }; ticket.redeem() }",
+    "fn broken( {",
+    "fn bad() -> u64 { true }",
+];
+/// At least this many call-mode cases answer as the shipped compiler does and
+/// change their source (a decline is not counted).
+const MIN_CALL_MODE_REWRITES: usize = 20;
 /// The source a `forge` input case reads: a valid macro source, so only the
 /// input stages decide the answer.
 const FORGE_SOURCE: &str = "tests/fixtures/source_macros/keep.ves";
@@ -268,11 +345,109 @@ const FORGE_LONG_IDENTIFIER: usize = 300;
 /// The most bytes a source or policy file may hold, and one more.
 const FORGE_MAX_SOURCE_BYTES: usize = 131072;
 const FORGE_MAX_POLICY_BYTES: usize = 65536;
+/// Sources with no macro that `forge` binds, checks and derives itself (#6623
+/// slice 2): each outcome of the stages after the macro parse, by name.
+const FORGE_PLAIN_SOURCES: &[(&str, &str)] = &[
+    ("plain_ok", "fn main() -> i64 { 42 }\n"),
+    ("plain_blank", "\n\n  \n"),
+    (
+        "plain_types",
+        "struct Point { x: i64, y: i64 }\nenum Shape { Dot, Line(i64) }\neffect Log { fn note(n: i64); }\nfn norm(p: Point) -> i64 { wrapping_add(p.x, p.y) }\nfn main() -> i64 eff [Log] { Log::note(1); norm(Point { x: 1, y: 2 }) }\n",
+    ),
+    (
+        "plain_overflow",
+        "fn add(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] { a + b }\nfn main() -> i64 eff [Fail[ArithOverflow]] { add(1, 2) }\n",
+    ),
+    (
+        "plain_quote",
+        "fn main() -> String { \"a\\\"b\\n\\tc\\\\\" }\n",
+    ),
+    (
+        "bind_reserved_fn",
+        "fn Option() -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_reserved_wrapping",
+        "fn wrapping_add(a: i64, b: i64) -> i64 { a }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_duplicate_fn",
+        "fn twice() -> i64 { 1 }\nfn twice() -> i64 { 2 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_type_fn",
+        "struct taken { x: i64 }\nfn taken() -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_reserved_type",
+        "struct u64 { x: i64 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_duplicate_type",
+        "struct Twin { x: i64 }\nstruct Twin { y: i64 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_reserved_effect",
+        "effect Option { fn f(); }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_effect_type",
+        "struct Same { x: i64 }\neffect Same { fn f(); }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_effect_fn",
+        "effect same { fn f(); }\nfn same() -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "bind_duplicate_op",
+        "effect E { fn f(); fn f(); }\nfn main() -> i64 { 1 }\n",
+    ),
+    ("check_unknown_type", "fn main(x: Absent) {}\n"),
+    (
+        "check_moved",
+        "fn take(x: i64) {}\nfn bad(sink f: fn() -> i64) {\n    take(f());\n    take(f());\n}\n",
+    ),
+    (
+        "check_two",
+        "fn main() -> i64 { missing_one() + missing_two() }\n",
+    ),
+    ("syntax_body", "fn main() -> i64 { 1 + }\n"),
+    (
+        "derive_generic_data",
+        "struct Pair[T] { a: T, b: T }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "derive_generic_fn",
+        "fn same[T](sink x: T) -> T { x }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "derive_higher_order",
+        "fn apply(sink f: fn @copy(i64) -> i64) -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "derive_try",
+        "fn first() -> Result[i64, i64] { Ok(1) }\nfn second() -> Result[i64, i64] { Ok(first()? + 1) }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "derive_handler",
+        "fn risky(a: i64) -> i64 eff [Fail[i64]] { Fail::raise(a) }\nfn main() -> i64 {\n    handle Fail[i64] in { risky(1) } with {\n        return value => value,\n        raise(error, resume) => error,\n    }\n}\n",
+    ),
+    (
+        "derive_closure",
+        "fn apply(sink f: fn @copy(i64) -> i64, x: i64) -> i64 { f(x) }\nfn main() -> i64 { apply(|v| v, 1) }\n",
+    ),
+    (
+        "derive_order",
+        "fn zeta() -> i64 { Ok(1)? }\nfn alpha(sink f: fn @copy(i64) -> i64) -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
+    ),
+];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 150;
+const MIN_FORGE_INPUT_ANSWERS: usize = 290;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The reference compiler already built by the scheduled bootstrap job.
+/// `CLI_FRONT_DUMP=<dir>` keeps both outputs of a build whose bytes differ.
+const DUMP_ENV: &str = "CLI_FRONT_DUMP";
 const DEFAULT_COMPILER_ENV: &str = "VESPER_DEFAULT_COMPILER";
 
 /// The arguments of each case over one source path.
@@ -703,6 +878,10 @@ fn forge_input_cases(repo: &Path, dir: &Path) -> Vec<Vec<String>> {
         "sugar.ves",
         b"sugar s: call { rule (s!()) => {1} }\nfn main() -> i64 { 1 }\n",
     );
+    let plain: Vec<String> = FORGE_PLAIN_SOURCES
+        .iter()
+        .map(|(name, text)| write(&format!("{name}.ves"), text.as_bytes()))
+        .collect();
     let directory = dir.to_string_lossy().into_owned();
     let missing = dir.join("missing.ves").to_string_lossy().into_owned();
     let link = dir.join("link.ves");
@@ -731,6 +910,10 @@ fn forge_input_cases(repo: &Path, dir: &Path) -> Vec<Vec<String>> {
             &source,
         ] {
             add(action, &[input]);
+        }
+        for input in &plain {
+            add(action, &[input]);
+            add(action, &[input, "--package", "@demo/forged"]);
         }
         add(action, &[&source, "--package", ""]);
         add(action, &[&unsupported, "--package", ""]);
@@ -971,12 +1154,35 @@ fn check_bpf_source(
     path: &str,
     differences: &mut Vec<String>,
 ) -> bool {
-    let object = dir.join("bpf.o");
+    check_target_source(cli, exe, repo, dir, path, "bpf", differences)
+}
+
+/// Whether the shipped compiler's answer is the Rust wasm backend's refusal of
+/// an IR operation it does not lower.
+fn refused_by_rust_wasm_backend(answer: &Answer) -> bool {
+    answer.code == 1
+        && std::str::from_utf8(&answer.stderr)
+            .is_ok_and(|stderr| stderr.contains(RUST_WASM_UNSUPPORTED_OPERATION))
+}
+
+/// `build --target <target>` of the source at `path` answers as the shipped
+/// compiler does, with the same output bytes, or declines: whether it
+/// answered.
+fn check_target_source(
+    cli: &Compiler,
+    exe: &Path,
+    repo: &Path,
+    dir: &Path,
+    path: &str,
+    target: &str,
+    differences: &mut Vec<String>,
+) -> bool {
+    let object = dir.join(format!("{target}.out"));
     let args = vec![
         String::from("build"),
         String::from(path),
         String::from("--target"),
-        String::from("bpf"),
+        String::from(target),
         String::from("-o"),
         object.to_string_lossy().into_owned(),
     ];
@@ -995,18 +1201,158 @@ fn check_bpf_source(
     let _ = std::fs::remove_file(&object);
     let theirs = reference(exe, &args, repo);
     let their_object = std::fs::read(&object).ok();
+    if target == WASM_TARGET && ours.code == 0 && refused_by_rust_wasm_backend(&theirs) {
+        // The Vesper wasm backend lowers an operation the Rust backend
+        // refuses (a gap of the Rust backend, not a difference of the port).
+        eprintln!("wasm build of {path} succeeds where the shipped Rust backend refuses");
+        return true;
+    }
     if ours != theirs {
         differences.push(format!(
             "vesper {args:?} differs from the shipped compiler:\n=== ours\n{}=== shipped\n{}",
             show(&ours),
             show(&theirs)
         ));
-    } else if our_object != their_object {
+    } else if our_object != their_object
+        && !(target == WASM_TARGET && WASM_RUN_EQUAL_SOURCES.contains(&path))
+    {
+        if let Ok(keep) = std::env::var(DUMP_ENV) {
+            let stem = path.replace(['/', '.'], "_");
+            let keep = Path::new(&keep);
+            let _ = std::fs::create_dir_all(keep);
+            let _ = std::fs::write(
+                keep.join(format!("{stem}.ours")),
+                our_object.as_deref().unwrap_or_default(),
+            );
+            let _ = std::fs::write(
+                keep.join(format!("{stem}.shipped")),
+                their_object.as_deref().unwrap_or_default(),
+            );
+        }
         differences.push(format!(
-            "vesper {args:?} wrote another object than the shipped compiler"
+            "vesper {args:?} wrote another output than the shipped compiler"
         ));
     }
     true
+}
+
+/// `source` with the `inout`/`sink` marker of each plain call argument
+/// removed: a name or field path after the keyword, then `,` or `)` (a
+/// parameter's `:` keeps its qualifier).
+fn without_markers(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let keyword = ["inout ", "sink "]
+            .into_iter()
+            .find(|k| source[at..].starts_with(k) && (at == 0 || !word(bytes[at - 1])));
+        if let Some(keyword) = keyword {
+            let mut end = at + keyword.len();
+            while end < bytes.len() && (word(bytes[end]) || bytes[end] == b'.') {
+                end += 1;
+            }
+            if end > at + keyword.len() && matches!(bytes.get(end), Some(b',' | b')')) {
+                at += keyword.len();
+                continue;
+            }
+        }
+        let ch = source[at..].chars().next().unwrap();
+        out.push(ch);
+        at += ch.len_utf8();
+    }
+    out
+}
+
+/// Whether `answer` is the hand-off of a declined `migrate`: the Rust-free
+/// `vesper` runs `vesper-migrate` for what it does not migrate yet, which the
+/// local harness cannot find.
+fn is_migrate_hand_off(answer: &Answer) -> bool {
+    String::from_utf8_lossy(&answer.stderr).contains("is provided by the `vesper-migrate` tool")
+}
+
+/// Whether `answer` is the Wasmtime host's refusal to replace a file: it
+/// cannot read a source's permissions, so a native build replaces the file
+/// (the migrated text itself is compared through the printing cases).
+fn is_unwritable_host(answer: &Answer) -> bool {
+    String::from_utf8_lossy(&answer.stderr)
+        .contains("cannot preserve source permissions on this host")
+}
+
+/// `migrate --call-modes FILE` (printing, and with `--write`) of each
+/// [`CALL_MODE_SOURCES`] source and of each corpus file with its markers
+/// removed answers as the shipped compiler does, with the same rewritten
+/// file, or hands the file off.
+fn check_call_modes(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let calls = dir.join("calls");
+    std::fs::create_dir_all(&calls).unwrap();
+    let mut sources: Vec<String> = CALL_MODE_SOURCES.iter().map(|s| s.to_string()).collect();
+    for rel in corpus(repo) {
+        let text = std::fs::read_to_string(repo.join(&rel)).unwrap_or_default();
+        let stripped = without_markers(&text);
+        if stripped != text {
+            sources.push(stripped);
+        }
+    }
+    let (mut rewrites, mut handed_off, mut mismatches) = (0, 0, 0);
+    let mut shown = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        for write in [false, true] {
+            let name = format!("calls/{i}{}.ves", if write { "w" } else { "" });
+            let mut args = vec![
+                String::from("migrate"),
+                String::from("--call-modes"),
+                name.clone(),
+            ];
+            if write {
+                args.push(String::from("--write"));
+            }
+            let argv: Vec<_> = std::iter::once(String::from("vesper"))
+                .chain(args.iter().cloned())
+                .collect();
+            let file = dir.join(&name);
+            std::fs::write(&file, source).unwrap();
+            let ours = cli
+                .prepared
+                .answer(&argv, dir)
+                .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+            let written = std::fs::read(&file).unwrap();
+            std::fs::write(&file, source).unwrap();
+            if is_migrate_hand_off(&ours) || (write && is_unwritable_host(&ours)) {
+                handed_off += 1;
+                continue;
+            }
+            let theirs = reference(exe, &args, dir);
+            let reference_written = std::fs::read(&file).unwrap();
+            if ours == theirs && written == reference_written {
+                let changed = if write {
+                    reference_written != source.as_bytes()
+                } else {
+                    theirs.stdout != source.as_bytes()
+                };
+                rewrites += usize::from(theirs.code == 0 && changed);
+            } else {
+                mismatches += 1;
+                if shown.len() < MAX_SHOWN {
+                    shown.push(format!(
+                        "vesper {args:?}\n=== ours\n{}=== shipped\n{}",
+                        show(&ours),
+                        show(&theirs)
+                    ));
+                }
+            }
+        }
+    }
+    eprintln!(
+        "migrate --call-modes: {rewrites} rewrites match the shipped compiler, {handed_off} \
+         handed off, {mismatches} differ"
+    );
+    assert!(mismatches == 0, "{}", shown.join("\n"));
+    assert!(
+        rewrites >= MIN_CALL_MODE_REWRITES,
+        "only {rewrites} call-mode cases rewrote a source"
+    );
 }
 
 /// `build --target bpf` of each eBPF fixture, and of the rejected sources,
@@ -1155,6 +1501,45 @@ fn is_decline(answer: &Answer, args: &[String]) -> bool {
                     .and_then(|rest| rest.strip_suffix(ENGINE_REFUSED))
                     == Some(command.as_str())
         })
+}
+
+/// `build --target wasm32-wasip2` of the wasm backend's fixtures and of every
+/// `WASM_CORPUS_STRIDE`th corpus source answers as the shipped compiler does,
+/// with the same component bytes, or declines.
+fn check_wasm_programs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let mut differences = Vec::new();
+    let mut answered = 0;
+    let mut paths: Vec<String> = Vec::new();
+    for entry in fixture_entries(&repo.join(WASM_FIXTURES)) {
+        let path = entry.path();
+        if path.extension().is_some_and(|x| x == "ves") {
+            let rel = path
+                .strip_prefix(repo)
+                .unwrap_or_else(|err| {
+                    panic!("fixture {} outside the repository: {err}", path.display())
+                })
+                .to_string_lossy()
+                .replace('\\', "/");
+            paths.push(rel);
+        }
+    }
+    paths.extend(corpus(repo).into_iter().step_by(WASM_CORPUS_STRIDE));
+    for rel in &paths {
+        if check_target_source(cli, exe, repo, dir, rel, WASM_TARGET, &mut differences) {
+            answered += 1;
+        }
+    }
+    eprintln!("wasm builds answered: {answered} of {}", paths.len());
+    assert!(
+        differences.is_empty(),
+        "{} wasm build(s) differ from the shipped compiler:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+    assert!(
+        answered >= MIN_WASM_ANSWERS,
+        "only {answered} wasm builds answered"
+    );
 }
 
 /// `build --codegen verified` of each verified-codegen fixture, and of the
@@ -1449,6 +1834,134 @@ fn tool_facts_fixtures(dir: &Path) {
     std::fs::write(dir.join("not-utf8.ves"), [0xff, 0xfe, b'\n']).unwrap();
 }
 
+/// The bindings of the doubling sources: a few under the type budget of the
+/// editor profile (2048 nodes), some between it and the hard maximum (32768)
+/// and some far above.
+/// The `kind` of a budget fallback in a facts document.
+const GROWTH_REFUSAL_KIND: &str = "\"budget\"";
+const GROWTH_BINDINGS: &[usize] = &[3, 9, 10, 11, 12, 14, 15, 16, 25];
+
+/// Sources of the tuple growth envelope (`tuple_growth.rs`): each name and
+/// text. Those the shipped compiler refuses with a `budget` fallback must be
+/// answered by the Rust-free `chroma`, not declined.
+fn growth_fixtures() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for &n in GROWTH_BINDINGS {
+        let mut join = "fn f(c: bool) -> bool { let a = 0;".to_owned();
+        let mut pair = "copy struct P[A, B] { l: A, r: B } fn f() -> u64 { let a = 0;".to_owned();
+        let mut chain = "fn f() -> u64 { let a = 0;".to_owned();
+        let mut tuple = "fn f() -> u64 { let a = (0, 0);".to_owned();
+        for _ in 0..n {
+            join.push_str("let a = if c { Ok(a) } else { Err(a) };");
+            pair.push_str("let a = P { l: a, r: a };");
+            chain.push_str("let a = Some(a);");
+            tuple.push_str("let a = (a, a);");
+        }
+        join.push_str("c }");
+        pair.push_str("0 }");
+        chain.push_str("0 }");
+        tuple.push_str("0 }");
+        out.push((format!("grow-join-{n}"), join));
+        out.push((format!("grow-pair-{n}"), pair));
+        out.push((format!("grow-chain-{n}"), chain));
+        out.push((format!("grow-tuple-{n}"), tuple));
+    }
+    let mut nested = "copy struct P[A, B] { l: A, r: B } copy struct D[T] { x: P[T, T] }
+        fn f() -> u64 { let v: Option["
+        .to_owned();
+    for _ in 0..12 {
+        nested.push_str("D[");
+    }
+    nested.push_str("u64");
+    nested.push_str(&"]".repeat(12));
+    nested.push_str("] = None; 0 }");
+    out.push(("grow-nested".into(), nested));
+    for (name, source) in [
+        (
+            "grow-admitted",
+            "fn f(x: u64) -> Option[u64] { if x > 1 { Some(x) } else { None } }
+             fn g(r: Result[u64, u32]) -> u64 { match r { Ok(n) => n, Err(_) => 0 } }
+             fn h() -> Result[u64, u32] { Result::Ok[u64, u32](4) }",
+        ),
+        (
+            "grow-struct",
+            "copy struct Pair[A, B] { left: A, right: B }
+             fn f(x: u64) -> u64 { let p = Pair { left: x, right: Some(x) }; p.left }",
+        ),
+        (
+            "grow-handler",
+            "copy enum E { Bad(u64) }
+             fn g(x: u64) -> Result[u64, E] { if x > 9 { Err(Bad(x)) } else { Ok(x) } }
+             fn f(x: u64) -> Result[u64, E] eff [Fail[E]] { let y = g(x)?; Ok(y) }
+             fn h(x: u64) -> Result[u64, E] {
+                 handle Fail[E] in { f(x) } with {
+                     return value => value,
+                     raise(error, resume) => Err(error),
+                 }
+             }",
+        ),
+        (
+            "grow-resume",
+            "copy enum E { Bad(u64) }
+             fn f(x: u64) -> Result[u64, E] eff [Fail[E]] { Ok(x) }
+             fn h(x: u64) -> Result[u64, E] {
+                 handle Fail[E] in { f(x) } with {
+                     return value => value,
+                     raise(error, resume) => { let k = resume; Err(error) },
+                 }
+             }",
+        ),
+        (
+            "grow-shadow",
+            "copy enum Option[T] { Some(T), None } fn f() -> Option[u64] { Some(1) }",
+        ),
+        (
+            "grow-spelled",
+            "copy enum M { Some(u64) } fn f() -> M { Some(1) }",
+        ),
+        (
+            "grow-unused",
+            "linear struct Callback[T] { f: fn() -> T }
+             fn main() -> i64 { let p = (1, 2); let (a, b) = p; a }",
+        ),
+        (
+            "grow-unbounded",
+            "linear struct Callback[T] { f: fn() -> T }
+             linear struct Holder[T] { c: Callback[T] }
+             fn main() -> i64 { let p = (1, 2); let (a, b) = p; a }
+             fn g(h: Holder[i64]) -> i64 { 0 }",
+        ),
+        (
+            "grow-nullary",
+            "copy enum E[T] { A, B(fn() -> T) }
+             fn main() -> i64 { let e: E[i64] = A; let p = (1, 2); let (a, b) = p; a }",
+        ),
+        (
+            "grow-closure",
+            "fn f() -> u64 { let t = (1, 2); let g = |x: u64| x; 0 }",
+        ),
+        (
+            "grow-loop",
+            "fn f() -> u64 { let t = (1, 2); let mut i = 0; while i < 3 { i += 1; } 0 }",
+        ),
+        (
+            "grow-index",
+            "fn f(xs: Slice[u64]) -> u64 { let t = (1, 2); xs[0] }",
+        ),
+        (
+            "grow-trait",
+            "trait Show { fn show(in self) -> u64; } fn f() -> u64 { let t = (1, 2); 0 }",
+        ),
+        (
+            "grow-generic-fn",
+            "fn id[T](x: T) -> T { x } fn f() -> u64 { let t = (1, 2); id(3) }",
+        ),
+    ] {
+        out.push((name.into(), source.into()));
+    }
+    out
+}
+
 /// The span of the fallback in a `chroma` facts document: the `start` and
 /// `end` of its `"span":{"end":E,"start":S}`.
 fn fallback_span(json: &str) -> Option<(usize, usize)> {
@@ -1511,7 +2024,19 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             .collect(),
         ));
     }
-    for (_, path) in &inputs {
+    // The growth fixtures run through `chroma` and `shot` only: `publish` has
+    // no guard, and checking a doubled type is the checker's own budget.
+    let growth_dir = fixtures.join("growth");
+    std::fs::create_dir_all(&growth_dir).unwrap();
+    for (name, source) in growth_fixtures() {
+        let path = growth_dir.join(format!("{name}.ves"));
+        std::fs::write(&path, source).unwrap();
+        inputs.push((name, path));
+    }
+    // The `chroma` cases the shipped compiler answers with a `budget` fallback
+    // for a growth fixture: declining them would hide a refusal this port misses.
+    let mut refusals: std::collections::BTreeSet<Vec<String>> = Default::default();
+    for (label, path) in &inputs {
         let path = path.to_string_lossy().into_owned();
         let chroma = |kind: &str, spans: &[(usize, usize)]| -> Vec<String> {
             let mut args = vec![
@@ -1543,6 +2068,11 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
         ]
         .map(String::from);
         reference(exe, &probe_args, dir);
+        if label.starts_with("grow-")
+            && std::fs::read_to_string(&probe).is_ok_and(|json| json.contains(GROWTH_REFUSAL_KIND))
+        {
+            refusals.insert(chroma("chroma", &[]));
+        }
         if let Some((start, end)) = std::fs::read_to_string(&probe)
             .ok()
             .and_then(|json| fallback_span(&json))
@@ -1577,6 +2107,10 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             .answer(&argv, cwd)
             .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
         if is_decline(&ours, &args) {
+            assert!(
+                !refusals.contains(&args),
+                "vesper {args:?} declined a refusal the shipped compiler answers"
+            );
             declined += 1;
             continue;
         }
@@ -1686,9 +2220,11 @@ fn cli_front_answers_as_the_shipped_compiler() {
         check_rewritten_ir(&cli, &exe, &repo, &dir);
         check_tensor_programs(&cli, &exe, &repo, &dir);
         check_bpf_programs(&cli, &exe, &repo, &dir);
+        check_wasm_programs(&cli, &exe, &repo, &dir);
         check_export_refusals(&cli, &exe, &dir);
         check_tee_refusals(&cli, &exe, &repo, &dir);
         check_verified_programs(&cli, &exe, &repo, &dir);
+        check_call_modes(&cli, &exe, &repo, &dir);
         check_forge_inputs(&cli, &exe, &repo, &dir);
 
         let sources: Vec<String> = corpus(&repo);
@@ -1722,11 +2258,17 @@ fn cli_front_answers_as_the_shipped_compiler() {
                 .iter()
                 .flat_map(|p| package_commands(p).into_iter().map(|c| (repo.as_path(), c))),
         );
+        cases.extend(VSYS_PACKAGES.iter().flat_map(|p| {
+            [vec!["check", *p], vec!["check", *p, "--json"]]
+                .into_iter()
+                .map(|c| (repo.as_path(), c.iter().map(|a| a.to_string()).collect()))
+        }));
         cases.extend(
             OPTION_CASES
                 .iter()
                 .map(|c| (repo.as_path(), c.iter().map(|a| a.to_string()).collect())),
         );
+        let mut vsys_declined = Vec::new();
         for (cwd, args) in cases {
             let mut argv = vec!["vesper".to_string()];
             argv.extend(args.iter().cloned());
@@ -1744,6 +2286,9 @@ fn cli_front_answers_as_the_shipped_compiler() {
             if is_decline(&ours, &args) {
                 declined += 1;
                 row.1 += 1;
+                if VSYS_PACKAGES.iter().any(|p| args.iter().any(|a| a == *p)) {
+                    vsys_declined.push(args.join(" "));
+                }
                 continue;
             }
             answered += 1;
@@ -1779,6 +2324,10 @@ fn cli_front_answers_as_the_shipped_compiler() {
             mismatches == 0,
             "{mismatches} answers differ from the shipped compiler:\n{}",
             shown.join("\n")
+        );
+        assert!(
+            vsys_declined.is_empty(),
+            "the Rust-free check declined packages with .vsys libraries: {vsys_declined:?}"
         );
         assert!(
             answered >= MIN_ANSWERED,
