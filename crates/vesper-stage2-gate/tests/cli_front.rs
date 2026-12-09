@@ -2619,19 +2619,20 @@ const LEAN_GENERATOR_ANSWERS: &[&str] = &[
     "generator_overflow",
     "generator_saturating_casts",
     "generator_try",
+    "owned_effect_branch",
+    "owned_effect_nested",
+    "owned_effect_trace",
 ];
 
 /// The fixtures with generators it still declines: callbacks that the
 /// extraction has no model for yet, a trait-bound generator that needs the
-/// Pact front end, and linear generators whose frames hold owned captures.
+/// Pact front end, and a by-value `for` over a linear generator that the
+/// checker declines (#6554).
 const LEAN_GENERATOR_DECLINES: &[&str] = &[
     "generator_captured_callback",
     "generator_residual_callback",
     "generator_residual_helper",
     "linear_generator",
-    "owned_effect_branch",
-    "owned_effect_nested",
-    "owned_effect_trace",
 ];
 
 /// The first line of every Lean module the extraction writes.
