@@ -13,9 +13,15 @@
 //! and [`vesper_port_harness::COMPILER_ENV`] (the Rust compiler). Bazel
 //! passes all three. Without the builder or the compiler, the test says so
 //! and passes, unless it runs under Bazel.
+//!
+//! `VESPER_STAGE2_BACKEND=sh7` (the SH7 switch gate, #6826) drops the
+//! byte comparison of `stage2_executables_match_rust`' objects, which the
+//! Vesper backend can never reproduce, and keeps the behaviour comparison
+//! of the linked executables; see [`Backend`].
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use vesper_port_harness::stage2::backend::Backend;
 use vesper_port_harness::stage2::link_record::{
     ARGUMENT_SEPARATOR, COMPILE_FLAG, COMPILES_FILE, LINK_ARGS_FILE, LINK_OBJECT_FILE, OUTPUT_FLAG,
     RECORD_DIR_ENV,
@@ -294,6 +300,10 @@ fn compare(
         }
     }
     let rust_object = dir.join("rust.o");
+    // The SH7 backend's objects differ from Cranelift's by design: the two
+    // executables' exit status and output are the check (#6826).
+    let backend = Backend::from_environment()?;
+    let compare_objects = compare_objects && backend.objects_equal_rust();
     if compare_objects {
         checked(
             Command::new(compiler)
@@ -803,7 +813,7 @@ const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["
 /// What the Rust-free `vesper` prints for a command it does not answer yet.
 const SCRIPT_NOT_YET_TEXT: &str = "not yet in the Rust-free vesper";
 /// The least script cases that the Rust-free `vesper` must answer (not decline).
-const SCRIPT_MIN_COMPARED: usize = 28;
+const SCRIPT_MIN_COMPARED: usize = 35;
 /// Dependency-free scripts (#6624): exit status, output and the launcher's
 /// errors match the Rust compiler's.
 const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
@@ -872,6 +882,54 @@ const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
     ("not_utf8.ves", b"fn main() -> i64 { 6 }\n// \xff\n"),
     ("lock.ves", b"fn main() -> i64 { 2 }\n"),
     ("lock.ves.lock", b"x"),
+    // Path dependencies (slice 3): a chain of two libraries, one with a
+    // capability ceiling, and scripts that use them.
+    (
+        "deps/lib1/Loom.toml",
+        b"[package]\nname = \"@x/one\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@x/two\" = { version = \"0.1.0\", path = \"../lib2\" }\n",
+    ),
+    (
+        "deps/lib1/src/lib.ves",
+        b"use @x/two::{two};\npub fn one() -> i64 { two() }\n",
+    ),
+    (
+        "deps/lib2/Loom.toml",
+        b"[package]\nname = \"@x/two\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    ),
+    ("deps/lib2/src/lib.ves", b"pub fn two() -> i64 { 42 }\n"),
+    (
+        "deps/ceil/Loom.toml",
+        b"[package]\nname = \"@x/ceil\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\"]\n",
+    ),
+    ("deps/ceil/src/lib.ves", b"pub fn c() -> i64 { 1 }\n"),
+    (
+        "dep1.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "dep_unused.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"0.1.0\", path = \"deps/lib2\" }\n//! ```\nfn main() -> i64 { 4 }\n",
+    ),
+    (
+        "sub/dep_sub.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"^0.1\", path = \"../deps/lib2\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 { two() }\n",
+    ),
+    (
+        "dep_ceil.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/ceil\" = { version = \"0.1.0\", path = \"deps/ceil\" }\n//! ```\nuse @x/ceil::{c};\nfn main() -> i64 { c() }\n",
+    ),
+    (
+        "dep_missing.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/none\" = { version = \"0.1.0\", path = \"none\" }\n//! ```\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "dep_undeclared.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 { two() }\n",
+    ),
+    (
+        "dep_effect.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"0.1.0\", path = \"deps/lib2\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 eff [Alloc] { two() }\n",
+    ),
 ];
 /// Launcher argument lists over `SCRIPT_FIXTURES`.
 const SCRIPT_CASES: &[&[&str]] = &[
@@ -931,6 +989,20 @@ const SCRIPT_CASES: &[&[&str]] = &[
     &["doc_header.ves"],
     &["not_utf8.ves"],
     &["lock.ves"],
+    &["run", "--locked", "seven.ves"],
+    &["dep1.ves"],
+    &["run", "--jit", "dep1.ves"],
+    &["--aot", "dep1.ves"],
+    &["--jit", "dep1.ves"],
+    &["run", "dep1.ves", "--", "x"],
+    &["run", "--locked", "dep1.ves"],
+    &["dep_unused.ves"],
+    &["sub/dep_sub.ves"],
+    &["dep_ceil.ves"],
+    &["dep_missing.ves"],
+    &["dep_undeclared.ves"],
+    &["run", "--locked", "dep_undeclared.ves"],
+    &["dep_effect.ves"],
 ];
 
 /// Sources for `vesper jit FILE` (#6757): `main` values of each kind, an entry
@@ -1006,7 +1078,9 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
     let dir = scratch.join("script");
     std::fs::create_dir_all(&dir).unwrap();
     for (name, text) in SCRIPT_FIXTURES {
-        std::fs::write(dir.join(name), text).unwrap();
+        let file = dir.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
     }
     let mut compared = 0;
     for case in SCRIPT_CASES {
@@ -1026,6 +1100,66 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
         compared >= SCRIPT_MIN_COMPARED,
         "only {compared} of {} script cases ran in the Rust-free vesper",
         SCRIPT_CASES.len()
+    );
+}
+
+/// The request streams `vesper sim-host` serves in `check_sim_host`: a
+/// program, the protocol's errors, malformed lines and framing.
+const SIM_HOST_STREAMS: &[&str] = &[
+    "{\"load\":{\"source\":\"linear effect Net { fn fill(inout slot: u64) -> bool; }\\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }\"}}\n",
+    "{\"load\":{\"source\":\"fn main() -> u64 { nope }\"}}\n{\"load\":{\"source\":\"fn main() -> u64 { 7 }\"}}\n",
+    "{\"load\":{\"source\":\"fn main( {\"}}\n",
+    "{\"begin\":{\"machine\":1,\"entry\":\"main\",\"arguments\":[]}}\n{\"zz\":1}\n[]\n{}\n",
+    "\n  \n{\"drop\":{\"machine\":1}}\r\n{\"write\":{\"machine\":1,\"index\":0,\"value\":{\"u\":[1,64]}}}\r\n",
+    "{\"resume\":{\"machine\":1,\"value\":{\"d\":[\"T\",\"C\",{},true]}}}\n{\"resume\":{\"machine\":1,\"value\":{\"q\":1}}}",
+    "{\"zz\":1}\nnot json\n{\"zz\":2}\n",
+    "",
+];
+/// The fewest streams the Rust-free `vesper sim-host` must answer.
+const SIM_HOST_MIN_COMPARED: usize = 6;
+
+/// Runs `command` with `stream` on its standard input.
+fn run_with_input(command: &mut Command, stream: &str) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{command:?}: {e}"))?;
+    let mut input = child.stdin.take().ok_or("no standard input")?;
+    input
+        .write_all(stream.as_bytes())
+        .map_err(|e| format!("{command:?}: {e}"))?;
+    drop(input);
+    child
+        .wait_with_output()
+        .map_err(|e| format!("{command:?}: {e}"))
+}
+
+/// `vesper sim-host` (#6622): the native Rust-free `vesper` reads its
+/// requests from standard input and answers each as the Rust compiler's host
+/// does; a stream it declines (a request that needs a machine) is skipped.
+fn check_sim_host(exe: &Path, compiler: &Path) {
+    let mut compared = 0;
+    for stream in SIM_HOST_STREAMS {
+        let ours = run_with_input(Command::new(exe).arg("sim-host"), stream).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run_with_input(Command::new(compiler).arg("sim-host"), stream).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper sim-host answers {stream:?} differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= SIM_HOST_MIN_COMPARED,
+        "only {compared} of {} sim-host streams ran in the Rust-free vesper",
+        SIM_HOST_STREAMS.len()
     );
 }
 
@@ -1103,6 +1237,7 @@ fn stage2_builds_the_rust_free_vesper() {
     }
     check_ebpf_load(&exe, &compiler, scratch);
     check_verify_extract(&exe, &compiler, scratch);
+    check_sim_host(&exe, &compiler);
     let input = scratch.join("usage-mode.ves");
     let source = "fn id[T: mod copy](value: T) -> T { value }\n";
     std::fs::write(&input, source).unwrap();
