@@ -8,11 +8,12 @@ use crate::ElfTarget;
 
 #[rustfmt::skip]
 mod bytes;
-pub use bytes::{AARCH64_CODE, AARCH64_OBJECT, X86_64_CODE, X86_64_OBJECT};
+pub use bytes::{AARCH64_CODE, AARCH64_OBJECT, X86_64_CODE, X86_64_OBJECT, X86_64_WINDOWS_CODE};
 
 /// The target numbers `scanner_code` takes (`vesper/src/scanner.ves`).
 pub const TARGET_X86_64: u64 = 0;
 pub const TARGET_AARCH64: u64 = 1;
+pub const TARGET_X86_64_WINDOWS: u64 = 2;
 
 /// The scanner for the host it was compiled for.
 pub(crate) struct HostCode {
@@ -27,6 +28,8 @@ const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
 const HOST_TARGET: &str = "x86_64-unknown-linux-musl";
 #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
 const HOST_TARGET: &str = "x86_64-apple-darwin";
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+const HOST_TARGET: &str = "x86_64-pc-windows-msvc";
 #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))]
 const HOST_TARGET: &str = "aarch64-unknown-linux-gnu";
 #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "musl"))]
@@ -34,10 +37,15 @@ const HOST_TARGET: &str = "aarch64-unknown-linux-musl";
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const HOST_TARGET: &str = "aarch64-apple-darwin";
 
-/// The code for this host: System V x86-64 (Linux, macOS) or AArch64 (Linux,
-/// macOS). Any other host has none; the backend declines vectors in a Windows
-/// x64 frame, so Windows has no native scanner yet.
+/// The code for this host: System V x86-64 (Linux, macOS), Windows x64, or
+/// AArch64 (Linux, macOS). Any other host has none.
 pub(crate) fn host() -> Option<HostCode> {
+    #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+    return Some(HostCode {
+        code: X86_64_WINDOWS_CODE,
+        target: HOST_TARGET,
+        x86: true,
+    });
     #[cfg(all(
         target_arch = "x86_64",
         any(

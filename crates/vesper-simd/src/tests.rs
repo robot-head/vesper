@@ -278,6 +278,10 @@ fn embedded_code_is_the_vesper_backends() {
     let fresh = [
         ("X86_64_CODE", port::scanner_code(code::TARGET_X86_64)),
         ("AARCH64_CODE", port::scanner_code(code::TARGET_AARCH64)),
+        (
+            "X86_64_WINDOWS_CODE",
+            port::scanner_code(code::TARGET_X86_64_WINDOWS),
+        ),
         ("X86_64_OBJECT", port::scanner_object(0)),
         ("AARCH64_OBJECT", port::scanner_object(1)),
     ];
@@ -292,6 +296,7 @@ fn embedded_code_is_the_vesper_backends() {
     let embedded = [
         code::X86_64_CODE,
         code::AARCH64_CODE,
+        code::X86_64_WINDOWS_CODE,
         code::X86_64_OBJECT,
         code::AARCH64_OBJECT,
     ];
@@ -358,6 +363,133 @@ fn vesper_port_profile_decisions_match_rust() {
                     "{profile:?} {features} {bits}"
                 );
             }
+        }
+    }
+}
+
+/// The Windows x64 code run under its own calling convention on any x86-64
+/// Unix host: arguments in rcx, rdx, r8 and r9 with shadow space, and
+/// xmm6-xmm15 non-volatile.
+#[cfg(all(target_arch = "x86_64", unix))]
+mod windows_code {
+    use super::reference;
+    use crate::{CODE_ALIGNMENT, SCANNER, ScanResult, code};
+    use std::arch::x86_64::{__m128i, _mm_set1_epi8};
+    use vesper_native_link::{Declaration, Executable, Function, Linkage};
+
+    const SHADOW_BYTES: usize = 32;
+    const RED_ZONE_BYTES: usize = 128;
+    type WinEntry = unsafe extern "win64" fn(*const u8, u64, u8, *mut u8) -> u64;
+
+    fn load() -> Option<(Executable, WinEntry)> {
+        profile_ok()?;
+        let declarations = [Declaration {
+            symbol: SCANNER.to_string(),
+            linkage: Linkage::Export,
+        }];
+        let functions = [Function {
+            func_id: 0,
+            alignment: CODE_ALIGNMENT,
+            code: code::X86_64_WINDOWS_CODE.to_vec(),
+            relocs: Vec::new(),
+        }];
+        let memory = Executable::link(&declarations, &functions).unwrap();
+        let pointer = memory.function(0).unwrap();
+        // SAFETY: the code is the scanner with the Windows x64 C ABI.
+        let entry = unsafe { std::mem::transmute::<*const u8, WinEntry>(pointer) };
+        Some((memory, entry))
+    }
+
+    fn profile_ok() -> Option<()> {
+        crate::profile_support(crate::IsaProfileKind::Baseline128)
+            .ok()
+            .map(|_| ())
+    }
+
+    #[test]
+    fn matches_the_reference_on_every_tail() {
+        let _guard = crate::port_test_lock();
+        let Some((_memory, entry)) = load() else {
+            return;
+        };
+        let data: Vec<u8> = (0..300u32).map(|i| (i * 131 + 7) as u8).collect();
+        for delimiter in [0u8, 7, 255] {
+            for offset in 0..17 {
+                for len in 0..100 {
+                    let slice = &data[offset..offset + len];
+                    let mut xor = 0u8;
+                    // SAFETY: `slice` is readable and `xor` writable.
+                    let matches = unsafe { entry(slice.as_ptr(), len as u64, delimiter, &mut xor) };
+                    assert_eq!(
+                        ScanResult { matches, xor },
+                        reference(slice, delimiter),
+                        "offset {offset} len {len} delimiter {delimiter}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_xmm6_to_xmm15() {
+        let _guard = crate::port_test_lock();
+        let Some((_memory, entry)) = load() else {
+            return;
+        };
+        let data = [7u8; 100];
+        let mut xor = 0u8;
+        // SAFETY: the vectors are plain values.
+        let before: [__m128i; 10] = std::array::from_fn(|i| unsafe { _mm_set1_epi8(i as i8 + 1) });
+        let mut after = before;
+        let matches: u64;
+        let [
+            mut x6,
+            mut x7,
+            mut x8,
+            mut x9,
+            mut x10,
+            mut x11,
+            mut x12,
+            mut x13,
+            mut x14,
+            mut x15,
+        ] = before;
+        // SAFETY: the call follows the Windows x64 convention: shadow space,
+        // 16-byte alignment, arguments in rcx, rdx, r8, r9; the red zone is
+        // skipped and rsp restored from r12, which the callee preserves.
+        unsafe {
+            std::arch::asm!(
+                "mov r12, rsp",
+                "sub rsp, {red}",
+                "and rsp, -16",
+                "sub rsp, {shadow}",
+                "call {entry}",
+                "mov rsp, r12",
+                red = const RED_ZONE_BYTES,
+                shadow = const SHADOW_BYTES,
+                entry = in(reg) entry,
+                inout("rcx") data.as_ptr() => _,
+                inout("rdx") data.len() as u64 => _,
+                inout("r8") 7u64 => _,
+                inout("r9") &mut xor as *mut u8 => _,
+                lateout("rax") matches,
+                out("r12") _,
+                inout("xmm6") x6, inout("xmm7") x7, inout("xmm8") x8, inout("xmm9") x9,
+                inout("xmm10") x10, inout("xmm11") x11, inout("xmm12") x12,
+                inout("xmm13") x13, inout("xmm14") x14, inout("xmm15") x15,
+                clobber_abi("C"),
+            );
+        }
+        after.copy_from_slice(&[x6, x7, x8, x9, x10, x11, x12, x13, x14, x15]);
+        assert_eq!(matches, 100);
+        for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+            let (a, b) = unsafe {
+                (
+                    std::mem::transmute::<__m128i, [u8; 16]>(*a),
+                    std::mem::transmute::<__m128i, [u8; 16]>(*b),
+                )
+            };
+            assert_eq!(a, b, "xmm{} changed", i + 6);
         }
     }
 }

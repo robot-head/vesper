@@ -39,23 +39,22 @@ impl Drop for Fixture {
 fn baseline_support() -> Result<(), &'static str> {
     const UNSUPPORTED_HOST: &str =
         "SIMD JIT requires an x86_64 or AArch64 host with 64-bit pointers";
-    // The Vesper backend has no Windows x64 frames with vectors yet.
-    if !cfg!(target_pointer_width = "64") || cfg!(all(windows, target_arch = "x86_64")) {
+    if !cfg!(target_pointer_width = "64") {
         return Err(UNSUPPORTED_HOST);
     }
-    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    #[cfg(target_arch = "x86_64")]
     let supported = std::is_x86_feature_detected!("sse3")
         && std::is_x86_feature_detected!("ssse3")
         && std::is_x86_feature_detected!("sse4.1")
         && std::is_x86_feature_detected!("sse4.2");
     #[cfg(target_arch = "aarch64")]
     let supported = std::arch::is_aarch64_feature_detected!("neon");
-    #[cfg(any(all(target_arch = "x86_64", not(windows)), target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         const MISSING_FEATURES: &str = "host lacks the Baseline128 CPU features";
         supported.then_some(()).ok_or(MISSING_FEATURES)
     }
-    #[cfg(not(any(all(target_arch = "x86_64", not(windows)), target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     Err(UNSUPPORTED_HOST)
 }
 

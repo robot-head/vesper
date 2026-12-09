@@ -127,9 +127,7 @@ fn check_features_code(features: Features) -> u64 {
 // Keep all variants compiled so discovery decisions can be tested without
 // constructing a capability for a simulated CPU.
 fn host_features() -> Features {
-    // The Vesper backend declines vectors in a Windows x64 frame, so a
-    // Windows x86-64 host has no native scanner (code.rs).
-    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    #[cfg(target_arch = "x86_64")]
     {
         Features::X86 {
             sse3: std::is_x86_feature_detected!("sse3"),
@@ -144,7 +142,7 @@ fn host_features() -> Features {
             neon: std::arch::is_aarch64_feature_detected!("neon"),
         }
     }
-    #[cfg(not(any(all(target_arch = "x86_64", not(windows)), target_arch = "aarch64")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         Features::Other
     }
