@@ -14260,6 +14260,111 @@ fn vesper_local_closures_match() {
     });
 }
 
+/// A function that returns a closure, expanded in its caller (#6716): the
+/// closure's capture is the callee's own parameter.
+const RETURNED_CLOSURE_SOURCE: &str = "
+fn make(sink a: i64) -> fn @copy(i64) -> i64 {
+    |v| wrapping_add(v, a)
+}
+fn main() -> i64 {
+    let f = make(3);
+    f(41)
+}
+";
+
+#[test]
+fn vesper_returned_closures_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(RETURNED_CLOSURE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("returned_closures", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("returned_closures: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == "main"),
+            "main should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The optimized build's object bytes and run, which the hook's plan must
+/// match; its CLIF text and the `--no-opt` build are not compared. The hook
+/// selects the captures of a closure made more than once by its tag where the
+/// walk binds the one it statically knows, and does not give a function-valued
+/// parameter the walk's empty home slot, so both builds' CLIF text carries
+/// extra values and the unoptimized object differs (#6716).
+fn optimized_object_only(name: &str, world: &vesper::check::World) -> Diff {
+    PLAN.with(|p| *p.borrow_mut() = None);
+    let mut total = compare(name, world, "main", hooks(), true, true);
+    total.clif.clear();
+    total
+}
+
+/// A closure that captures function values, called through them (#6716): the
+/// captured `first` and `second` are tags, each bound to the closure `offset`
+/// returned (made twice, so each call picks its creation's capture).
+const COMPOSED_CLOSURE_SOURCE: &str = "
+fn offset(sink amount: i64) -> fn @copy(i64) -> i64 {
+    |value| wrapping_add(value, amount)
+}
+fn compose(
+    sink first: fn @copy(i64) -> i64,
+    sink second: fn @copy(i64) -> i64,
+) -> fn @copy(i64) -> i64 {
+    |value| first(second(value))
+}
+fn main() -> i64 {
+    let transform = compose(offset(20), offset(3));
+    transform(2)
+}
+";
+
+#[test]
+fn vesper_composed_closures_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(COMPOSED_CLOSURE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = optimized_object_only("composed_closures", &checked.world);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("composed_closures: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == "main"),
+            "main should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `examples/closures.ves`: checked arithmetic in the closures, which raise to
+/// the handler around the call (#6716).
+#[test]
+fn vesper_examples_closures_match() {
+    big_stack(|| {
+        let src = std::fs::read_to_string(check_harness::repo().join("examples/closures.ves"))
+            .expect("read examples/closures.ves");
+        let parsed = vesper::parser::parse(&src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = optimized_object_only("examples_closures", &checked.world);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("examples_closures: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == "main"),
+            "main should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Never` local, as the `guard` sugar binds (`let rejected: Never`, lowered
 /// by Stage 2 since #5844), is a register: `first` is planned from Vesper.
 const GUARD_NEVER_SOURCE: &str = "
