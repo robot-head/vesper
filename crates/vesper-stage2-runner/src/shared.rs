@@ -10,6 +10,12 @@ use wasmtime::{Engine, Module, SharedMemory};
 pub const ENV_MODULE: &str = "env";
 /// The import name of the world memory (memory 0).
 pub const MEM_WORLD: &str = "mem_world";
+/// The import name of a threaded module's single shared memory (the wasm
+/// backend's layout, #6877): the runner treats it as the world memory.
+pub const MEM_SINGLE: &str = "memory";
+/// The export thread 0 calls after its entry returns, to stop the module's
+/// own worker pool.
+pub const POOL_STOP_EXPORT: &str = "vesper_pool_stop";
 /// The import name of the slab memory (memory 1).
 pub const MEM_SLABS: &str = "mem_slabs";
 /// The import that bulk-releases a page range of a shared memory.

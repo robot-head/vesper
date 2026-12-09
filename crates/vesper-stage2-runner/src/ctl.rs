@@ -36,6 +36,13 @@ pub const CTL_JOB_FN_ELEM: usize = 320;
 pub const CTL_JOB_DATA_PTR: usize = 324;
 /// u64: a job's iteration count.
 pub const CTL_JOB_TOTAL_N: usize = 328;
+/// Words the wasm backend's own worker pool uses (#6877): the job callable,
+/// the job data pointer, whether the pool started, and the stop request.
+/// The host does not touch them.
+pub const CTL_POOL_JOB_CALLABLE: usize = 384;
+pub const CTL_POOL_JOB_DATA: usize = 392;
+pub const CTL_POOL_STARTED: usize = 400;
+pub const CTL_POOL_STOP: usize = 408;
 /// u32: where the packed source table starts in the world memory.
 pub const CTL_SOURCE_DIR_OFF: usize = 336;
 /// u32: how many source files are packed.

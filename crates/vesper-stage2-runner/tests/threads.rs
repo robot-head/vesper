@@ -333,3 +333,54 @@ fn decommit_zeroes_pages_and_returns_them() {
     assert!(env.decommit(DECOMMIT_SLABS, 0, u32::MAX - 0xffff).is_err());
     assert!(env.decommit(7, 0, 0).is_err());
 }
+
+/// A module with one imported shared memory named `memory` and a pool-stop
+/// export that traps, so the test can see that thread 0 calls it.
+fn single_memory_module() -> Vec<u8> {
+    let mut types = TypeSection::new();
+    types.ty().function([], [ValType::I32]);
+    types.ty().function([], []);
+    let mut imports = ImportSection::new();
+    imports.import(
+        "env",
+        "memory",
+        EntityType::Memory(MemoryType {
+            minimum: WORLD_MIN_PAGES,
+            maximum: Some(WORLD_MAX_PAGES),
+            memory64: false,
+            shared: true,
+            page_size_log2: None,
+        }),
+    );
+    let mut funcs = FunctionSection::new();
+    funcs.function(0);
+    funcs.function(1);
+    let mut exports = ExportSection::new();
+    exports.export("run", ExportKind::Func, 0);
+    exports.export("vesper_pool_stop", ExportKind::Func, 1);
+    let mut code = CodeSection::new();
+    let mut run = Function::new([]);
+    run.instruction(&Instruction::I32Const(0));
+    run.instruction(&Instruction::I32Const(MARK));
+    run.instruction(&Instruction::I32Store(mem(WORLD)));
+    run.instruction(&Instruction::I32Const(0));
+    run.instruction(&Instruction::I32Load(mem(WORLD)));
+    run.instruction(&Instruction::End);
+    code.function(&run);
+    let mut stop = Function::new([]);
+    stop.instruction(&Instruction::Unreachable);
+    stop.instruction(&Instruction::End);
+    code.function(&stop);
+    let mut m = Module::new();
+    m.section(&types).section(&imports).section(&funcs);
+    m.section(&exports).section(&code);
+    m.finish()
+}
+
+#[test]
+fn a_single_shared_memory_is_the_world_and_the_pool_is_stopped() {
+    let e = run_with_timeout(single_memory_module(), options()).unwrap_err();
+    // `run` got past the shared-memory store and load; the trap is the
+    // pool-stop export the host called after it.
+    assert!(e.contains("unreachable"), "{e}");
+}
