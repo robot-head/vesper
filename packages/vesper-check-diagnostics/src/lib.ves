@@ -40,9 +40,10 @@
 
 use @vesper/ast::{
     Ast, ArgNode, ExprNode, ItemNode, ParamNode, PatNode, StmtNode, TraitNode, UseNode,
-    ast_clone_in_heap, expr_at, list_at, list_len, none
+    ast_clone_in_heap, ast_new, expr_at, list_at, list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
+use @vesper/ast::try_option::{desugar_option_tries, functions_end};
 use @vesper/check-collect::{
     collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
 };
@@ -54,7 +55,7 @@ use @vesper/check-core-typing::exprs::{
     ANSWER_DIAGNOSTIC, ANSWER_FUNCTION, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD,
     QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, answered_diagnostic, answered_function,
     check_exprs, ck_new, ex_site, fn_index, frozen_fact, FROZEN_CAPABILITY_CALLEE,
-    FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE
+    FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -80,18 +81,21 @@ use self::builtin_prelude::{
 };
 use self::declarations::{
     DECL_DUP_FIELD, DECL_DUP_PARAM, DECL_DUP_VARIANT, DECL_RELAX, DECL_REGION_ARITY,
-    DECL_REGION_LABEL, DECL_UNKNOWN_TYPE, DeclRow, declaration_rows, maybe_declaration_error
+    DECL_REGION_LABEL, DECL_UNKNOWN_EFFECT, DECL_UNKNOWN_TYPE, DeclRow, NO_OWNER, declaration_rows,
+    maybe_declaration_error
 };
 use self::dyn_lower::{DynStage, ForwardFailure, forward_failures, lower_dyn_module};
-use self::generators::{ShellLowering, lowered_standalone, marked_receivers_supported};
-use self::effects::{isa_profile_nodes, maybe_invalid_rows};
+use self::generators::{
+    ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported
+};
+use self::effects::{isa_profile_nodes, maybe_invalid_rows, unknown_signature_effects};
 use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
-    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_SHADOW,
-    FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index, push_span, span_count,
-    span_end, span_start, wrapping_intrinsic
+    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MOVED, FINDING_NESTED_LOAN,
+    FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index,
+    push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -107,7 +111,7 @@ use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::telemetry::{telemetry_rows};
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, trait_scope};
-use self::unknown_types::{unknown_names};
+use self::unknown_types::{slice_placement_sound, unknown_names};
 
 const NONE32: u32 = 4294967295;
 // The type arguments of the region handles (`regions::validate_type`).
@@ -149,6 +153,8 @@ const ROW_DIAGNOSTIC: u8 = 68;
 const ROW_RELATED: u8 = 76;
 const ROW_HELP: u8 = 78;
 const ROW_SKIPPED: u8 = 83;
+// `F start end`: a checked function's rows follow.
+const ROW_FUNCTION: u8 = 70;
 const ROW_UNHANDLED: u8 = 85;
 
 // The dump lines of check-collect (`diag CODE start..end message | help`).
@@ -212,6 +218,9 @@ const LOAN_ACTIVE_MIDDLE: Str = "' conflicts with active argument loan '";
 const LOAN_ACTIVE_ORIGIN: Str = "conflicting argument access requested here";
 const LOAN_ACTIVE_BINDING: Str = "accessed binding introduced here";
 const LOAN_ACTIVE_HELP: Str = "An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.";
+const LOOP_PLACE_MIDDLE: Str = "' conflicts with the 'for' loop that iterates '";
+const LOOP_PLACE_ORIGIN: Str = "this loop reads the elements of the place";
+const LOOP_PLACE_HELP: Str = "A 'for' loop over a sequence reads its length once; its body may read the sequence but not write, lend `inout` or move it. Iterate the indices instead.";
 const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 
 // Expression kinds of core typing (`E_*` in exprs.ves).
@@ -219,11 +228,10 @@ const E_NAME: u8 = 5;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_ASSIGN: u8 = 16;
-const E_TRY: u8 = 23;
 const E_ARRAY_WRITE: u8 = 25;
 const E_INDEX: u8 = 40;
-
-const OPTION_NAME: Str = "Option";
+// `Ex.y` of an index expression that is not an interval `base[lo..hi]`.
+const NO_INTERVAL: u32 = 0;
 
 // `pass_word(Pass::Inout)` of the stream.
 const PASS_IN: u8 = 0;
@@ -232,6 +240,7 @@ const PASS_INOUT: u8 = 1;
 // pass-mode mismatch (E0308): Rust's row for it comes first.
 const FROZEN_AFTER_MISMATCH: u64 = 1;
 const MISMATCH_CODE: Str = "E0308";
+const WITNESS_MESSAGE: Str = "an owned linear stream needs an exhaustion witness; iterate it with 'inout'";
 
 // The method separator of world function names (`Type::method`).
 const METHOD_SEPARATOR: Str = "::";
@@ -281,6 +290,7 @@ const CODE_DUPLICATE: Str = "E0100";
 const CODE_RELAX: Str = "E0105";
 const CODE_UNKNOWN_TYPE: Str = "E0101";
 const CODE_REGION: Str = "E0797";
+const CODE_EFFECT: Str = "E0400";
 const HELP_REGION_LABEL: Str = "bind one with `region r { ... }` or declare `eff [r: Region]`";
 const HELP_REGION_BOX: Str = "write RegionBox[r, T] for a T allocated in region r";
 const HELP_WATERMARK: Str = "write Watermark[r] for a checkpoint of region r";
@@ -336,10 +346,19 @@ copy struct Rel {
     b: u64
 }
 
+// Where a checked function's rows start in `Diags::rows`: its span's start
+// and the index of its first row.
+copy struct FnMark {
+    start: u64,
+    end: u64,
+    at: u64
+}
+
 struct Diags {
     text: ChunkSeq[u8],
     rows: ChunkSeq[Diag],
     rels: ChunkSeq[Rel],
+    marks: ChunkSeq[FnMark],
     // A core typing row whose message is not ported yet.
     unported: bool,
     // A `U` row: an effect requirement core typing did not follow.
@@ -353,6 +372,11 @@ struct Diags {
     // chain would otherwise decline.
     defer_world: bool,
     world_pending: ChunkSeq[u8],
+    // The module a clean front end typed last (at most one), for the post-checks
+    // to run over: `checked_typed` leaves it when it answers "post-checks".
+    clean: ChunkSeq[InjectedModule],
+    // The module core typing sees is the one `tensor_types` lowered.
+    tensor_lowered: bool,
     // The missing passing markers core typing recorded, as `Ck::markers`
     // rows (`MARKER_WIDTH` words each), over every run of the chain.
     markers: ChunkSeq[u64]
@@ -363,11 +387,14 @@ fn diags_new() -> Diags {
         text: ChunkSeq::new[u8](),
         rows: ChunkSeq::new[Diag](),
         rels: ChunkSeq::new[Rel](),
+        marks: ChunkSeq::new[FnMark](),
         unported: false,
         unhandled: false,
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
         world_pending: ChunkSeq::new[u8](),
+        clean: ChunkSeq::new[InjectedModule](),
+        tensor_lowered: false,
         markers: ChunkSeq::new[u64]()
     }
 }
@@ -514,6 +541,52 @@ fn mismatch_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
     true
 }
 
+// Whether the typing rows are all E0302 rows of owned linear streams lacking
+// an exhaustion witness, inside the span of the one finding, that the stream
+// binding is never consumed (the loop does not consume it). Both come from
+// one function, the finding after the rows, as in Rust's evaluation order.
+fn witness_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    if d.rows.len() == 0 || unwinds.len() != 1 {
+        return false;
+    }
+    let want = UNCONSUMED_CODE.as_bytes();
+    let unwind = match unwinds.try_get(0) {
+        Option::Some(u) => u,
+        Option::None => return false,
+    };
+    if unwind.kind != FINDING_UNCONSUMED {
+        return false;
+    }
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows, i);
+        if row.start < unwind.start
+            || row.end > unwind.end
+            || wrapping_sub(row.code_b, row.code_a) != want.len()
+        {
+            return false;
+        }
+        for k in 0..want.len() {
+            if d.text.try_get(wrapping_add(row.code_a, k)).unwrap_or(0)
+                != want.try_get(k).unwrap_or(1)
+            {
+                return false;
+            }
+        }
+        let message = WITNESS_MESSAGE.as_bytes();
+        if wrapping_sub(row.msg_b, row.msg_a) != message.len() {
+            return false;
+        }
+        for k in 0..message.len() {
+            if d.text.try_get(wrapping_add(row.msg_a, k)).unwrap_or(0)
+                != message.try_get(k).unwrap_or(1)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn byte_at(in s: Slice[u8], i: u64) -> u8 {
     match s.try_get(i) {
         Option::Some(c) => c,
@@ -611,6 +684,14 @@ fn typing_rows(in text: Slice[u8], source_len: u64, inout d: Diags) -> bool {
         }
         if tag == ROW_SKIPPED {
             skipped = true;
+        } else if tag == ROW_FUNCTION {
+            if open {
+                d.rows.push(pending);
+                open = false;
+            }
+            let (start, past_start) = number_at(in text, body);
+            let (end, past_end) = number_at(in text, wrapping_add(past_start, 1));
+            d.marks.push(FnMark { start: start, end: end, at: d.rows.len() });
         } else if tag == ROW_UNHANDLED {
             d.unhandled = true;
         } else if tag == ROW_DIAGNOSTIC {
@@ -737,19 +818,74 @@ fn ex_at(in ck: Ck, i: u64) -> Ex {
     ck.ex(wrapping_u32(i))
 }
 
-fn named_option(inout ck: Ck, ty: u32) -> bool {
-    if ty == NONE32 {
-        return false;
+// The `Try` expression kind of `@vesper/ast`.
+const AST_EX_TRY: u8 = 9;
+
+// Whether `a` has a `?` anywhere.
+fn has_try(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        match a.exprs.at(i) {
+            Option::Some(node) => {
+                if node.kind == AST_EX_TRY {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
     }
-    let option = ck.ctx.names.intern(in OPTION_NAME.as_bytes());
-    let node = ck.ctx.types.node(ty);
-    node.kind == TyKind::Named && node.name == option
+    false
+}
+
+// The module Rust checks in place of `a`, where `a` has a `?` on `Option` that
+// returns early (`try_option::desugar`): every such `?` as a match and return.
+// None when there is none, or when the rewrite is not taken (a module with
+// bounds or boxed objects, a view rewrite first, or a violation of the
+// original expansion).
+pub fn option_try_module(in source: Str, in a: Ast) -> Option[Ast] {
+    if !has_try(in a) || a.m_bounds.len() != 0 {
+        return Option::None;
+    }
+    let words = checked_typing_input_words_of(in source, in a);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return Option::None;
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let answers = ChunkSeq::new[u64]();
+    let texts = ChunkSeq::new[u8]();
+    let (ck, _) = typed_run(in bytes, in answers, in texts);
+    if ck.option_tries.len() == 0 || !option_try_rewritable(in ck) {
+        return Option::None;
+    }
+    let after = option_try_after(in a, in ck);
+    Option::Some(desugar_option_tries(in a, in ck.option_tries, after))
+}
+
+// Whether Rust rewrites the `?` core typing recorded: a view rewrite comes
+// first, and E0143/E0144 end the check before it.
+fn option_try_rewritable(in ck: Ck) -> bool {
+    !ck.view_rewrite
+        && ck.box_coercions.len() == 0
+        && !has_word(in ck.r#out.as_slice(), "E0143")
+        && !has_word(in ck.r#out.as_slice(), "E0144")
+}
+
+// The first span past every function and typed expression of `a`, the
+// `after` of Rust's `try_option::desugar`.
+fn option_try_after(in a: Ast, in ck: Ck) -> u64 {
+    let mut end = functions_end(in a);
+    for i in 0..ck.exs.len() {
+        let e = ex_at(in ck, i).end;
+        if e > end {
+            end = e;
+        }
+    }
+    wrapping_add(end, 1)
 }
 
 // The rewrite `check_core` checks again after the core checker, if the
 // checked bodies hold one: `?` on `Option` (`try_option`), or a field
-// path through a sequence element
-// (`element_paths`, any field of an index expression).
+// path through a sequence element (`element_paths`, any field of an element
+// index; an interval `base[lo..hi]` ends Rust's chain, `bottom`).
 fn rewrite_reason(inout ck: Ck) -> Str {
     if ck.view_rewrite {
         return REASON_VIEW_ARGS;
@@ -757,15 +893,17 @@ fn rewrite_reason(inout ck: Ck) -> Str {
     if ck.early_try {
         return REASON_EARLY_TRY;
     }
+    // A `?` on `Option` that returns early is rewritten before this
+    // (`checked_typed`); one left is in a module the rewrite does not take.
+    if ck.option_tries.len() != 0 {
+        return REASON_OPTION_TRY;
+    }
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
-        if ex.kind == E_TRY {
-            let operand = u32_at(in ck.ex_types, widen_u64(ex.x));
-            if named_option(inout ck, operand) {
-                return REASON_OPTION_TRY;
-            }
-        } else if ex.kind == E_FIELD && widen_u64(ex.x) < ck.exs.len() {
-            if ex_at(in ck, widen_u64(ex.x)).kind == E_INDEX {
+        if ex.kind == E_FIELD && widen_u64(ex.x) < ck.exs.len() {
+            // A slice interval (`xs[a..b].f`) is no element (`interval`).
+            let base = ex_at(in ck, widen_u64(ex.x));
+            if base.kind == E_INDEX && base.y == NO_INTERVAL {
                 return REASON_ELEMENT_PATH;
             }
         }
@@ -777,13 +915,15 @@ fn rewrite_reason(inout ck: Ck) -> Str {
 // does not compute: `atomics::check_world` (with the atomics or workers
 // prelude), `seq::check_world` and `strings::check_world` (`Slice` and
 // `Str` placement) and `arrays::check_world` (constants).
-fn world_check_reason(in source: Str, in a: Ast) -> Str {
+fn world_check_reason(in source: Str, in a: Ast, in ck: Ck) -> Str {
     let uses = uses_of(in a);
     if needs_atomics(in a) || needs_workers(in uses, in a) {
         return REASON_ATOMICS;
     }
     let b = source.as_bytes();
-    if has_word(in b, "Str") || has_word(in b, "Slice") {
+    if has_word(in b, "Str")
+        || (has_word(in b, "Slice") && !slice_placement_sound(in source, in a, in ck))
+    {
         return REASON_STR_SLICE;
     }
     if has_word(in b, "const") {
@@ -977,7 +1117,7 @@ fn maybe_invalid_type(
         {
             continue;
         }
-        if node.n == 0 && contains32(in explained, node.name) {
+        if contains32(in explained, node.name) {
             continue;
         }
         // A lane count the source writes only where its shape is checked.
@@ -1314,7 +1454,9 @@ fn seq_method_may_lend(in ck: Ck, callee: Ex) -> bool {
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
-    if frozen_fact(in ck, ex.x) == FROZEN_OWNED_CALLEE {
+    if frozen_fact(in ck, ex.x) == FROZEN_OWNED_CALLEE
+        || frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE
+    {
         return false;
     }
     if answered_diagnostic(in ck, ex.start, ex.end) {
@@ -1672,6 +1814,32 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     report_active_loan(inout d, in ck, unwind);
 }
 
+// The row for a write, `inout` loan or move of a sequence in the body of the
+// `for` loop that iterates it (`use_start..use_end` is the iterable).
+fn report_loop_place(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in LOAN_ACTIVE_START.as_bytes());
+    ck.ctx.names.write(unwind.name, inout text);
+    text.extend(in LOOP_PLACE_MIDDLE.as_bytes());
+    ck.ctx.names.write(unwind.name, inout text);
+    text.extend(in NAME_QUOTE.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in text.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (origin_a, origin_b) = add_text(inout d, in LOOP_PLACE_ORIGIN.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: origin_a, b: origin_b });
+    row.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in LOOP_PLACE_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // The row for an access that conflicts with an active argument loan.
 fn report_active_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut active = ChunkSeq::new[u8]();
@@ -1713,7 +1881,8 @@ fn no_decl_row() -> DeclRow {
         from: 0,
         to: 0,
         other: none(),
-        count: 0
+        count: 0,
+        owner: NO_OWNER
     }
 }
 
@@ -1729,7 +1898,7 @@ fn mode_word(mode: u8) -> Str {
 }
 
 // One row of `declaration_rows`: E0100 for a repeat, E0105 for a relaxed field.
-fn report_declaration(inout d: Diags, in a: Ast, row: DeclRow) {
+fn declaration_diag(inout d: Diags, in a: Ast, row: DeclRow) -> Diag {
     let mut message = ChunkSeq::new[u8]();
     if row.kind == DECL_DUP_VARIANT {
         message.extend(in "duplicate variant".as_bytes());
@@ -1740,6 +1909,11 @@ fn report_declaration(inout d: Diags, in a: Ast, row: DeclRow) {
     } else if row.kind == DECL_UNKNOWN_TYPE {
         let unknown = name_text(in a, row.name);
         message.extend(in "unknown type '".as_bytes());
+        message.extend(in unknown.as_bytes());
+        message.extend(in "'".as_bytes());
+    } else if row.kind == DECL_UNKNOWN_EFFECT {
+        let unknown = name_text(in a, row.name);
+        message.extend(in "unknown effect '".as_bytes());
         message.extend(in unknown.as_bytes());
         message.extend(in "'".as_bytes());
     } else if row.kind == DECL_REGION_ARITY {
@@ -1769,6 +1943,8 @@ fn report_declaration(inout d: Diags, in a: Ast, row: DeclRow) {
         CODE_RELAX
     } else if row.kind == DECL_UNKNOWN_TYPE {
         CODE_UNKNOWN_TYPE
+    } else if row.kind == DECL_UNKNOWN_EFFECT {
+        CODE_EFFECT
     } else if row.kind == DECL_REGION_ARITY || row.kind == DECL_REGION_LABEL {
         CODE_REGION
     } else {
@@ -1789,7 +1965,197 @@ fn report_declaration(inout d: Diags, in a: Ast, row: DeclRow) {
         diag.help_a = help_a;
         diag.help_b = help_b;
     }
-    d.rows.push(diag);
+    diag
+}
+
+// Whether the row's code is `want`.
+fn code_is(in d: Diags, row: Diag, in want: Str) -> bool {
+    let bytes = want.as_bytes();
+    if wrapping_sub(row.code_b, row.code_a) != bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if d.text.try_get(wrapping_add(row.code_a, i)) != bytes.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The codes of rows a function writes before the scopes inside it close: the
+// signature checks and a `match`'s coverage, which precede its arms.
+const CODE_COVERAGE_ROW: Str = "E0212";
+
+// Whether a row that encloses a scope was written before the scope closed.
+fn opens_scope(in d: Diags, row: Diag) -> bool {
+    code_is(in d, row, CODE_EFFECT)
+        || code_is(in d, row, CODE_UNKNOWN_TYPE)
+        || code_is(in d, row, CODE_COVERAGE_ROW)
+}
+
+// The rows in the order `check::check` writes them: the world's own rows
+// (`collect_end` of them), the declaration rows of no function, then, for each
+// checked function in the order core typing walked them, its declaration
+// rows, then its typing rows with the ownership proof's rows (`unwinds`) where
+// the scope they close ends. False when a row has no known place: a function
+// core typing did not check, or a row that encloses a closing scope and may
+// be written after it.
+fn assemble_rows(
+    inout d: Diags,
+    in a: Ast,
+    in ck: Ck,
+    in found: ChunkSeq[DeclRow],
+    in unwinds: ChunkSeq[FailUnwind],
+    collect_end: u64
+) -> bool {
+    let mut merged: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
+    for i in 0..collect_end {
+        merged.push(d.rows.try_get(i).unwrap_or(no_diag()));
+    }
+    let mut owned = 0;
+    for i in 0..found.len() {
+        let row = found.try_get(i).unwrap_or(no_decl_row());
+        if row.owner == NO_OWNER {
+            merged.push(declaration_diag(inout d, in a, row));
+        } else {
+            owned = wrapping_add(owned, 1);
+        }
+    }
+    let first_typed = if d.marks.len() == 0 {
+        d.rows.len()
+    } else {
+        d.marks.try_get(0).unwrap_or(no_mark()).at
+    };
+    for i in collect_end..first_typed {
+        merged.push(d.rows.try_get(i).unwrap_or(no_diag()));
+    }
+    let mut placed = 0;
+    let mut proven = 0;
+    let closing = ordered_by_end(in unwinds);
+    for m in 0..d.marks.len() {
+        let mark = d.marks.try_get(m).unwrap_or(no_mark());
+        let mut group: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
+        for i in 0..found.len() {
+            let row = found.try_get(i).unwrap_or(no_decl_row());
+            if row.owner == mark.start {
+                group.push(declaration_diag(inout d, in a, row));
+                placed = wrapping_add(placed, 1);
+            }
+        }
+        let until = if wrapping_add(m, 1) < d.marks.len() {
+            d.marks.try_get(wrapping_add(m, 1)).unwrap_or(mark).at
+        } else {
+            d.rows.len()
+        };
+        for i in mark.at..until {
+            group.push(d.rows.try_get(i).unwrap_or(no_diag()));
+        }
+        for u in 0..closing.len() {
+            let unwind = match closing.try_get(u) {
+                Option::Some(unwind) => unwind,
+                Option::None => continue,
+            };
+            if unwind.start < mark.start || unwind.end > mark.end {
+                continue;
+            }
+            proven = wrapping_add(proven, 1);
+            let before = d.rows.len();
+            report_unwind(inout d, in ck, unwind);
+            let mut written: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
+            for i in before..d.rows.len() {
+                written.push(d.rows.try_get(i).unwrap_or(no_diag()));
+            }
+            d.rows.truncate(before);
+            // After the last row that starts before the scope ends; a moved use
+            // is reported as its operand is read, so before the first row
+            // that starts after the use or belongs to the expression around it.
+            let mut at: u64 = 0;
+            for i in 0..group.len() {
+                let row = group.try_get(i).unwrap_or(no_diag());
+                if unwind.kind == FINDING_MOVED {
+                    let around = row.start <= unwind.start
+                        && row.end >= unwind.end
+                        && !opens_scope(in d, row);
+                    if row.start >= unwind.end || around {
+                        break;
+                    }
+                    at = wrapping_add(i, 1);
+                    continue;
+                }
+                if row.start >= unwind.end {
+                    continue;
+                }
+                if row.end > unwind.end && !opens_scope(in d, row) {
+                    return false;
+                }
+                at = wrapping_add(i, 1);
+            }
+            let mut spliced: ChunkSeq[Diag] = ChunkSeq::new[Diag]();
+            for i in 0..at {
+                spliced.push(group.try_get(i).unwrap_or(no_diag()));
+            }
+            spliced.extend(in written.as_slice());
+            for i in at..group.len() {
+                spliced.push(group.try_get(i).unwrap_or(no_diag()));
+            }
+            group = spliced;
+        }
+        merged.extend(in group.as_slice());
+    }
+    if placed != owned || proven != unwinds.len() {
+        return false;
+    }
+    d.rows = merged;
+    true
+}
+
+// The findings in the order their scopes close (`end` ascending, ties in the
+// order found): a finding at a loop or block closes after those inside it.
+fn ordered_by_end(in unwinds: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
+    let mut r#out: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    for i in 0..unwinds.len() {
+        let unwind = match unwinds.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        let mut at = r#out.len();
+        for j in 0..r#out.len() {
+            let other = match r#out.try_get(j) {
+                Option::Some(x) => x,
+                Option::None => continue,
+            };
+            if other.end > unwind.end {
+                at = j;
+                break;
+            }
+        }
+        let mut spliced: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+        for j in 0..at {
+            match r#out.try_get(j) {
+                Option::Some(x) => spliced.push(x),
+                Option::None => {},
+            }
+        }
+        spliced.push(unwind);
+        for j in at..r#out.len() {
+            match r#out.try_get(j) {
+                Option::Some(x) => spliced.push(x),
+                Option::None => {},
+            }
+        }
+        r#out = spliced;
+    }
+    r#out
+}
+
+fn copy_unwinds(in unwinds: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
+    let mut copy = ChunkSeq::new[FailUnwind]();
+    copy.extend(in unwinds.as_slice());
+    copy
+}
+
+fn no_mark() -> FnMark {
+    FnMark { start: 0, end: 0, at: 0 }
 }
 
 // A binding a handler kept across an abort that its handled body consumed.
@@ -1830,6 +2196,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     }
     if unwind.kind == FINDING_NESTED_LOAN {
         report_active_loan(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_LOOP_PLACE {
+        report_loop_place(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_BORROWED_MOVE || unwind.kind == FINDING_SHARED_WRITE {
@@ -2021,7 +2391,15 @@ pub struct InjectedModule {
     original: Ast,
     plain: bool,
     // Trait calls are answered by the Pact session of `original` (the pass 1 module).
-    resolving: bool
+    resolving: bool,
+    // The module a `Telemetrable` prelude was appended to: the rules E0756-E0758
+    // run once the other checks are clean.
+    injected: bool,
+    // The module is pass 2's: instances in place of the bounded functions, its
+    // text the source with each instance's copy of its origin.
+    second: bool,
+    // The module is the one `tensor_types` lowers the source to.
+    tensor: bool
 }
 
 // What a `Telemetrable` source's post-checks need, or None for a source that is
@@ -2058,7 +2436,10 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
                 module: plain,
                 original: a,
                 plain: true,
-                resolving: false
+                resolving: false,
+                injected: true,
+                second: false,
+                tensor: false
             }),
         Option::None => (),
     }
@@ -2069,7 +2450,10 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
                 module: first,
                 original: a,
                 plain: true,
-                resolving: true
+                resolving: true,
+                injected: true,
+                second: false,
+                tensor: false
             }),
         Option::None => (),
     }
@@ -2081,7 +2465,10 @@ pub fn telemetry_injected_module(in source: Str) -> Option[InjectedModule] {
         module: copy,
         original: a,
         plain: false,
-        resolving: false
+        resolving: false,
+        injected: true,
+        second: false,
+        tensor: false
     })
 }
 
@@ -2218,6 +2605,7 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
     if standalone {
         match elaborate_module(in a) {
             TensorStage::TensorLowered(lowered) => {
+                d.tensor_lowered = true;
                 let reason = checked_core(
                     in source,
                     in lowered.ast,
@@ -2809,12 +3197,31 @@ fn checked_typed(
             ck = next;
         }
     }
+    if ck.option_tries.len() != 0 && option_try_rewritable(in ck) {
+        // Rust checks the module again with each early-returning `?` as a
+        // match and return; its first round's diagnostics are dropped.
+        if !plain && !resolving && !second {
+            let after = option_try_after(in a, in ck);
+            let rewritten = desugar_option_tries(in a, in ck.option_tries, after);
+            return checked_typed(
+                in source,
+                in rewritten,
+                false,
+                in rewritten,
+                false,
+                scan_len,
+                false,
+                inout d
+            );
+        }
+    }
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
     // `World::collect`'s diagnostics come first: they seed the checker's.
     let world = collected_of(in a);
     collect_rows(in world.c.diags.as_slice(), inout d);
+    let collect_end = d.rows.len();
     if typing_rows(in ck.r#out.as_slice(), source.len(), inout d) {
         return reason_text(in REASON_SKIPPED);
     }
@@ -2872,17 +3279,21 @@ fn checked_typed(
     let numeric_ok = !stray_numeric_type(in a);
     let mut explained = ChunkSeq::new[u32]();
     let mut type_rows = false;
-    if maybe_invalid_type(inout ck, input_types, numeric_ok, in explained) {
-        if clean {
-            match unknown_names(in source, in a, inout ck) {
-                Option::Some(names) => {
-                    explained = names;
-                    type_rows = true;
-                },
-                Option::None => {},
-            }
+    // An effect no declaration holds, in a function's row (the foreign
+    // libraries' `Ffi[Lib]` when their `.vsys` is not loaded).
+    let unknown_effects = unknown_signature_effects(inout ck);
+    if maybe_invalid_type(inout ck, input_types, numeric_ok, in explained) || unknown_effects != 0 {
+        match unknown_names(in source, in a, inout ck) {
+            Option::Some(names) => {
+                explained = names;
+                type_rows = true;
+            },
+            Option::None => {},
         }
-        if !type_rows || maybe_invalid_type(inout ck, input_types, numeric_ok, in explained) {
+        if !type_rows {
+            return reason_text(in REASON_UNKNOWN_TYPE);
+        }
+        if maybe_invalid_type(inout ck, input_types, numeric_ok, in explained) {
             return reason_text(in REASON_UNKNOWN_TYPE);
         }
     }
@@ -2919,7 +3330,7 @@ fn checked_typed(
             return reason_text(in REASON_UNKNOWN_TYPE);
         }
     }
-    if d.unhandled || maybe_invalid_rows(inout ck, input_types) {
+    if d.unhandled || maybe_invalid_rows(inout ck, input_types, type_rows) {
         return reason_text(in REASON_EFFECTS);
     }
     let user = source_params(in ck, in a);
@@ -2955,28 +3366,63 @@ fn checked_typed(
         let ordered = sorted_by_start(in frozen_found);
         unwinds.extend(in ordered.as_slice());
     }
-    if !clean && maybe_declaration_error(in a) {
-        // The declarations' rows come before the typing rows this world has.
+    let mut found = ChunkSeq::new[DeclRow]();
+    if type_rows || maybe_declaration_error(in a) {
+        match declaration_rows(in a, inout ck, type_rows) {
+            Option::Some(rows) => {
+                // A clean world's declaration check may find nothing; the ownership
+                // proof's rows then stand alone, but not beside declaration rows.
+                if (rows.len() == 0 && !clean) || (clean && rows.len() != 0 && unwinds.len() != 0) {
+                    return reason_text(in REASON_DECLARATION);
+                }
+                found = rows;
+            },
+            Option::None => return reason_text(in REASON_DECLARATION),
+        }
+    }
+    // Each unknown effect of a function's row has its E0400.
+    let mut effect_rows = 0;
+    for i in 0..found.len() {
+        if found.try_get(i).unwrap_or(no_decl_row()).kind == DECL_UNKNOWN_EFFECT {
+            effect_rows = wrapping_add(effect_rows, 1);
+        }
+    }
+    if found.len() != 0 && effect_rows != unknown_effects {
         return reason_text(in REASON_DECLARATION);
     }
-    if clean {
-        if type_rows || maybe_declaration_error(in a) {
-            match declaration_rows(in a, inout ck, type_rows) {
-                Option::Some(found) => {
-                    if unwinds.len() != 0 && found.len() != 0 {
-                        return reason_text(in REASON_DECLARATION);
-                    }
-                    for i in 0..found.len() {
-                        report_declaration(
-                            inout d,
-                            in a,
-                            found.try_get(i).unwrap_or(no_decl_row())
-                        );
-                    }
-                },
-                Option::None => return reason_text(in REASON_DECLARATION),
-            }
+    // The rows of the functions' declarations and of the ownership proof
+    // go where `check::check` writes them among core typing's.
+    let mut placed_unwinds = false;
+    let mut telemetry_module = false;
+    if !clean
+        && found.len() == 0
+        && unwinds.len() != 0
+        && !mismatch_precedes(in d, in unwinds)
+        && !witness_precedes(in d, in unwinds)
+    {
+        // The ownership walk runs separately from core typing. Mixed diagnostics
+        // need their original evaluation order before the driver can print them.
+        return reason_text(in REASON_UNWIND_ORDER);
+    }
+    if found.len() != 0 {
+        let no_unwinds = ChunkSeq::new[FailUnwind]();
+        let proof = if clean {
+            no_unwinds
+        } else {
+            copy_unwinds(in unwinds)
+        };
+        if !assemble_rows(inout d, in a, in ck, in found, in proof, collect_end) {
+            return reason_text(
+                in if found.len() != 0 {
+                    REASON_DECLARATION
+                } else {
+                    REASON_UNWIND_ORDER
+                }
+            );
         }
+        placed_unwinds = !clean;
+    }
+    if clean {
         // The trace rules run only under the built-in Beacon prelude; a
         // module that declares its own `Trace` stays declined.
         // The rules' diagnostics join the world's once the post-checks
@@ -2994,6 +3440,7 @@ fn checked_typed(
             if beacon != TRACE_BEACON_ONLY && !telemetrable {
                 return reason_text(in REASON_TRACE);
             }
+            telemetry_module = telemetrable;
             match trace_rows(in ck, in a, in user) {
                 Option::Some(_) => {},
                 // The walk needs the `Trace` operations in the module; one that
@@ -3016,14 +3463,28 @@ fn checked_typed(
         // The E0110 rows of `use` imports come after the post-checks' rows
         // (`use_spans`, asked for by @vesper/check-lower-input).
         if unwinds.len() == 0 && d.rows.len() == 0 {
+            // The post-checks run over the module typed here.
+            let mut scratch = String::new();
+            let typed = ast_clone_in_heap(in a, inout scratch);
+            // The first pass's module: its `use` imports and the injected
+            // prelude's tail are read from it.
+            let first = ast_clone_in_heap(in original, inout scratch);
+            let mut text_copy = String::new();
+            text_copy.push_str(in source);
+            d.clean.push(InjectedModule {
+                text: text_copy,
+                module: typed,
+                original: first,
+                plain: plain,
+                resolving: resolving,
+                injected: telemetry_module,
+                second: second,
+                tensor: d.tensor_lowered
+            });
             return reason_text(in REASON_CLEAN);
         }
-    } else if unwinds.len() != 0 && !mismatch_precedes(in d, in unwinds) {
-        // The ownership walk runs separately from core typing. Mixed diagnostics
-        // need their original evaluation order before the driver can print them.
-        return reason_text(in REASON_UNWIND_ORDER);
     }
-    let unported = world_check_reason(in source, in a);
+    let unported = world_check_reason(in source, in a, in ck);
     if unported.len() != 0 {
         // Pact's passes check the module with the trait resolver, which runs
         // no world check; only a module without one is `check_core`'s.
@@ -3035,14 +3496,23 @@ fn checked_typed(
     if d.unported {
         return reason_text(in REASON_MESSAGE);
     }
-    finish_rows(inout d, in ck, in unwinds, in a);
+    finish_rows(inout d, in ck, in unwinds, in a, placed_unwinds);
     ChunkSeq::new[u8]()
 }
 
 // The rows of the ownership walk after the typing rows, deduplicated as
 // `finish_check` does, then the E0110 rows of the module's `use` imports.
-fn finish_rows(inout d: Diags, in ck: Ck, in unwinds: ChunkSeq[FailUnwind], in a: Ast) {
+fn finish_rows(
+    inout d: Diags,
+    in ck: Ck,
+    in unwinds: ChunkSeq[FailUnwind],
+    in a: Ast,
+    placed_unwinds: bool
+) {
     for i in 0..unwinds.len() {
+        if placed_unwinds {
+            break;
+        }
         match unwinds.try_get(i) {
             Option::Some(unwind) => report_unwind(inout d, in ck, unwind),
             Option::None => {},
@@ -3087,7 +3557,7 @@ fn pass1_ownership_rows(
     if d.unhandled || d.unported || d.rows.len() != 0 {
         return false;
     }
-    if rewrite_reason(inout ck).len() != 0 || maybe_invalid_rows(inout ck, input_types) {
+    if rewrite_reason(inout ck).len() != 0 || maybe_invalid_rows(inout ck, input_types, false) {
         return false;
     }
     let explained = ChunkSeq::new[u32]();
@@ -3097,7 +3567,7 @@ fn pass1_ownership_rows(
     {
         return false;
     }
-    if maybe_declaration_error(in a) || world_check_reason(in source, in a).len() != 0 {
+    if maybe_declaration_error(in a) || world_check_reason(in source, in a, in ck).len() != 0 {
         return false;
     }
     if trace_prelude(in a) != 0 || has_word(in source.as_bytes(), TRACE_EFFECT) {
@@ -3124,7 +3594,7 @@ fn pass1_ownership_rows(
     {
         return false;
     }
-    finish_rows(inout d, in ck, in unwinds, in a);
+    finish_rows(inout d, in ck, in unwinds, in a, false);
     true
 }
 
@@ -3256,7 +3726,10 @@ pub enum DeferredFields {
     // The rows before the world checks (count and bytes, as `Fields`), and
     // the reason `checked_fields` declines with: the caller appends the rows
     // of `seq`, `strings`, `atomics` and `arrays` `check_world`, or declines.
-    WorldPending(u64, ChunkSeq[u8], ChunkSeq[u8])
+    WorldPending(u64, ChunkSeq[u8], ChunkSeq[u8]),
+    // The front end found nothing: the module it typed last, whose post-checks
+    // decide (`checked_fields`' "post-checks" decline, with the module).
+    CleanModule(InjectedModule)
 }
 
 // `checked_fields`, but a source whose world checks may add rows after the
@@ -3389,8 +3862,16 @@ fn deferred_of(sink reason: ChunkSeq[u8], sink d: Diags) -> DeferredFields {
                 DeferredFields::Complete(CheckedFields::Fields(count, bytes))
             }
         },
-        CheckedFields::Declined(why_not) =>
-            DeferredFields::Complete(CheckedFields::Declined(why_not)),
+        CheckedFields::Declined(why_not) => {
+            if is_clean_decline(in why_not.as_slice()) {
+                let mut owned = d;
+                match owned.clean.pop() {
+                    Option::Some(module) => return DeferredFields::CleanModule(module),
+                    Option::None => {},
+                }
+            }
+            DeferredFields::Complete(CheckedFields::Declined(why_not))
+        },
     }
 }
 
@@ -3444,7 +3925,7 @@ fn checked_package_injected(
     inout d: Diags
 ) -> ChunkSeq[u8] {
     let text = injection.text.as_str();
-    match lowered_standalone(in injection.padded.as_str()) {
+    match lowered_standalone_with_limit(in injection.padded.as_str(), injection.padded.len()) {
         ShellLowering::Lowered(lowered) => {
             let (extra, extra_from) = lowered_injection(sink lowered, in injection.spans);
             let mut scratch = String::new();
