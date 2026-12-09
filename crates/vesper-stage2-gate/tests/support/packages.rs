@@ -629,6 +629,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-kit, what the `vesper-<tool>` executables written in Vesper share (#6647): built into each of them by `vesper build`, run against the Rust tools by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
+        "vesper-cas-store",
+        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are src/cfs.ves over @vesper-std/fs and the C library, so no Rust library is linked; run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-cas",
+        "@vesper/tool-cas, `vesper-cas` in Vesper (#6808, #6647): put-blob, put-tree, verify and materialize over @vesper/cas-store; built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-tee",
         "@vesper/tool-tee, `vesper-tee` in Vesper (#6647): BLAKE3 from @vesper-std/hash, SHA-384 and SHA-512 in its src/sha512.ves; built by the shipped compiler and compared with the Rust tool on 16 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
