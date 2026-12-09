@@ -50,6 +50,7 @@ const E_IF: u8 = 13;
 const E_MATCH: u8 = 14;
 const E_RETURN: u8 = 15;
 const E_FOR: u8 = 17;
+const E_RANGE: u8 = 18;
 const E_LOOP: u8 = 19;
 const E_BREAK: u8 = 20;
 const E_CONTINUE: u8 = 21;
@@ -83,6 +84,14 @@ const OWNERSHIP_MATCH: Str = "ownership-match";
 // the iterable's copy come the length callee and call, the index name and
 // the element callee.
 const LENT_SCRUTINEE_STEPS: u64 = 4;
+// The spans a lowered loop takes besides its iterable's copy: the length call
+// (2), the index (1), the element access (the call, 2, or an index, 1), a
+// lent loop's pattern, name, wildcard, arm, skip and match nodes (6; 7 with
+// the copied element's pattern), then the range, its start, the body and the
+// index pattern (4).
+const LENT_LOOP_SPANS: u64 = 15;
+const SEQ_LOOP_SPANS: u64 = 16;
+const ARRAY_LOOP_SPANS: u64 = 8;
 // `Rewriter::fresh` hands out one-byte spans two apart.
 const FRESH_STRIDE: u64 = 2;
 const FRESH_WIDTH: u64 = 1;
@@ -1129,11 +1138,14 @@ fn push_loop_place(
     true
 }
 
-// The span Rust's `for_sequences::desugar` gives the scrutinee of the match a
-// lent loop over `place` lowers to: spans are handed out from `after`, two
-// apart, as the iterable is copied (a node per field step), the length and
-// element calls are built and the index named. NONE64 when `after` is unknown.
-fn lent_origin(inout ck: Ck, place: u32, after: u64) -> u64 {
+// The span Rust's `for_sequences::desugar` gives the scrutinee of the match the
+// lent loop `at` over `place` lowers to. Spans are handed out from `after`,
+// two apart, loop by loop in the order the rewrite finishes them (inner loops
+// and earlier ones first, which is the order of their ends), and inside this
+// loop as the iterable is copied (a node per field step), the length and
+// element calls are built and the index named. NONE64 when `after` is unknown
+// or an earlier loop is of a form whose spans are not counted.
+fn lent_origin(inout ck: Ck, at: u32, place: u32, after: u64) -> u64 {
     if after == NONE64 {
         return NONE64;
     }
@@ -1141,8 +1153,53 @@ fn lent_origin(inout ck: Ck, place: u32, after: u64) -> u64 {
     if place_of(in ck, place, inout path) == NONE32 {
         return NONE64;
     }
+    let this = ck.ex(at);
+    let mut taken: u64 = 0;
+    for i in 0..ck.exs.len() {
+        let other = ck.ex(wrapping_u32(i));
+        if other.kind != E_FOR || other.end >= this.end {
+            continue;
+        }
+        let spans = loop_spans(inout ck, wrapping_u32(i));
+        if spans == NONE64 {
+            return NONE64;
+        }
+        taken = wrapping_add(taken, spans);
+    }
     let nodes = wrapping_add(path.len(), 1);
-    wrapping_add(after, wrapping_mul(FRESH_STRIDE, wrapping_add(nodes, LENT_SCRUTINEE_STEPS)))
+    let own = wrapping_add(nodes, LENT_SCRUTINEE_STEPS);
+    wrapping_add(after, wrapping_mul(FRESH_STRIDE, wrapping_add(taken, own)))
+}
+
+// How many spans `for_sequences::desugar` takes lowering the loop `e`: none
+// for a range, else by plan. NONE64 for a loop whose plan is not classified.
+fn loop_spans(inout ck: Ck, e: u32) -> u64 {
+    let ex = ck.ex(e);
+    let iter = ck.ex(ex.x);
+    if iter.kind == E_RANGE {
+        return 0;
+    }
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if (iter.kind != E_NAME && iter.kind != E_FIELD)
+        || place_of(in ck, ex.x, inout path) == NONE32
+    {
+        return NONE64;
+    }
+    // The iterable's copy takes a span per node.
+    let nodes = wrapping_add(path.len(), 1);
+    if lent_iter(inout ck, ex.x, ex.y) {
+        return wrapping_add(nodes, LENT_LOOP_SPANS);
+    }
+    if !copy_slice_iter(inout ck, ex.x) || !seq_place_iter(inout ck, ex.x) {
+        return NONE64;
+    }
+    if is_chunk_seq(inout ck, ex_type(in ck, ex.x)) {
+        return wrapping_add(nodes, SEQ_LOOP_SPANS);
+    }
+    if ck.ctx.types.node(ex_type(in ck, ex.x)).kind == TyKind::Tuple {
+        return wrapping_add(nodes, ARRAY_LOOP_SPANS);
+    }
+    NONE64
 }
 
 // The writes, `inout` loans and moves of a sequence place in the body of the
@@ -1999,7 +2056,7 @@ pub fn maybe_ownership_error(
             // The loop lends each element as an `in` view of the place.
             let body = ck.ex(ex.z);
             if loop_place_touched(in ck, ex.x, body.start, body.end) {
-                let origin = lent_origin(inout ck, ex.x, after);
+                let origin = lent_origin(inout ck, wrapping_u32(i), ex.x, after);
                 if origin == NONE64
                     || !push_loop_place(inout ck, ex.x, body, origin, inout loop_places)
                 {
@@ -2151,8 +2208,27 @@ pub fn maybe_ownership_error(
                 return OWNERSHIP_LOOP_PLACE;
             }
         }
+        let before = found.len();
         if !loop_place_findings(inout ck, in place, in writes, in borrowed, inout found) {
             return OWNERSHIP_LOOP_PLACE;
+        }
+        // Rust checks functions in name order, which the rows of loops in two
+        // functions would follow instead of their position: not modelled.
+        if found.len() != before {
+            let (here, _) = function_at(in spans, place.body_start);
+            for k in 0..before {
+                let earlier = match found.try_get(k) {
+                    Option::Some(x) => x,
+                    Option::None => continue,
+                };
+                if earlier.kind != FINDING_LOOP_PLACE && earlier.kind != FINDING_MATCH_BORROW {
+                    continue;
+                }
+                let (elsewhere, _) = function_at(in spans, earlier.start);
+                if elsewhere != here {
+                    return OWNERSHIP_LOOP_PLACE;
+                }
+            }
         }
     }
     // `inout` writes of shared parameters (E0307) and of places an
