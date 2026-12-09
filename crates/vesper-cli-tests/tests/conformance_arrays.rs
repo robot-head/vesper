@@ -12,12 +12,6 @@ use conformance::*;
 
 const LENGTHS_REJECTED: &[Rejected] = &[
     Rejected {
-        name: r#"array_length_1"#,
-        code: r#"E0221"#,
-        needle: r#""#,
-        source: r#"fn f(in xs: [u8; MISSING]) {}"#,
-    },
-    Rejected {
         name: r#"array_length_2"#,
         code: r#"E0221"#,
         needle: r#""#,

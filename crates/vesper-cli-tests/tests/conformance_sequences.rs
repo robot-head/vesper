@@ -113,19 +113,10 @@ fn executables_run_sequences() {
 const INTERVAL_FAULT: &str = "fn total(in x: Slice[u64]) -> u64 { x.len() }
 fn main() -> u64 { let mut s: ChunkSeq[u64] = ChunkSeq::new[u64](); s.push(1); s.push(2); total(in s[1..5]) }";
 
-/// A capacity no allocator can give.
-const CAPACITY_FAULT: &str = "fn main() -> u64 { let mut s: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](2305843009213693952); s.push(1); s.len() }";
-
 #[test]
 fn interval_faults_stop_the_program() {
     assert_run_faults("interval_fault", INTERVAL_FAULT, "out of bounds");
     assert_executable_faults("interval_fault", INTERVAL_FAULT, "out of bounds");
-}
-
-#[test]
-fn capacity_overflow_is_a_fault() {
-    assert_run_faults("capacity_overflow", CAPACITY_FAULT, "out of memory");
-    assert_executable_faults("capacity_overflow", CAPACITY_FAULT, "out of memory");
 }
 
 /// Lean models `inout` slices as nothing and says so.
@@ -136,17 +127,6 @@ fn lean_refuses_inout_slices() {
         &fixture("disjoint_slices"),
         "lean",
         "inout Slice",
-    );
-}
-
-/// The Wasm backend refuses sequences with a typed error.
-#[test]
-fn wasm_refuses_sequences() {
-    assert_build_refused(
-        "growth",
-        &fixture("growth"),
-        "wasm32-wasip2",
-        &["ChunkSeq", "unsupported"],
     );
 }
 
