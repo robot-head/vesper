@@ -25,6 +25,8 @@
 //! still refuses (also a decline). The reference compiler is
 //! [`REFERENCE_ENV`]; without it the test says so and passes, unless it
 //! runs under Bazel.
+#[path = "support/goldens.rs"]
+mod goldens;
 mod support;
 
 use std::collections::BTreeMap;
@@ -479,6 +481,13 @@ const MAX_SHOWN: usize = 8;
 /// `CLI_FRONT_DUMP=<dir>` keeps both outputs of a build whose bytes differ.
 const DUMP_ENV: &str = "CLI_FRONT_DUMP";
 const DEFAULT_COMPILER_ENV: &str = "VESPER_DEFAULT_COMPILER";
+/// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/
+/// cli_front), the families that are not a command shape, and the directory
+/// under the scratch directory that holds the syntax-error copies.
+const GOLDEN_SUITE: &str = "cli_front";
+const OPTIONS_FAMILY: &str = "options";
+const VSYS_FAMILY: &str = "vsys-packages";
+const BROKEN_DIR: &str = "broken";
 
 /// The arguments of each case over one source path.
 fn commands(path: &str) -> Vec<Vec<String>> {
@@ -2320,23 +2329,110 @@ fn tool_facts_answers_as_the_shipped_compiler() {
     });
 }
 
+/// One command of the main corpus loop: where it runs, its arguments, and
+/// the answers family it belongs to.
+struct Case {
+    cwd: PathBuf,
+    args: Vec<String>,
+    family: String,
+}
+
+/// The answers family of a command: its arguments without the source or
+/// package path, each token without its leading dashes, joined by `-`
+/// (`emit --emit hir --no-ast-opt` is `emit-emit-hir-no-ast-opt`), any other
+/// character replaced by `_` so the family is a file name.
+fn family_of(args: &[String], packages: &[String]) -> String {
+    args.iter()
+        .filter(|a| a.starts_with('-') || !(a.contains(".ves") || packages.contains(a)))
+        .map(|a| a.trim_start_matches('-'))
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Every case of the main loop: the corpus sources, their syntax-error
+/// copies (written to `dir/broken/<source>`, so a case's key does not depend
+/// on the corpus order), the package directories, the `.vsys` packages and
+/// the option cases.
+fn main_cases(repo: &Path, dir: &Path) -> Vec<Case> {
+    let sources = corpus(repo);
+    let packages = package_dirs(repo);
+    let case = |cwd: &Path, args: Vec<String>| Case {
+        family: family_of(&args, &packages),
+        cwd: cwd.to_path_buf(),
+        args,
+    };
+    let mut cases: Vec<Case> = sources
+        .iter()
+        .flat_map(|s| commands(s).into_iter().map(|c| case(repo, c)))
+        .collect();
+    for rel in &sources {
+        let mut text = std::fs::read(repo.join(rel)).unwrap();
+        text.extend_from_slice(SYNTAX_ERROR.as_bytes());
+        let broken = dir.join(BROKEN_DIR).join(rel);
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(&broken, text).unwrap();
+        cases.extend(
+            commands(&format!("{BROKEN_DIR}/{rel}"))
+                .into_iter()
+                .map(|c| case(dir, c)),
+        );
+    }
+    cases.extend(
+        packages
+            .iter()
+            .flat_map(|p| package_commands(p).into_iter().map(|c| case(repo, c))),
+    );
+    cases.extend(VSYS_PACKAGES.iter().flat_map(|p| {
+        [vec!["check", *p], vec!["check", *p, "--json"]]
+            .into_iter()
+            .map(|c| c.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+            .map(|c| Case {
+                cwd: repo.to_path_buf(),
+                family: VSYS_FAMILY.to_string(),
+                args: c,
+            })
+    }));
+    cases.extend(OPTION_CASES.iter().map(|c| Case {
+        cwd: repo.to_path_buf(),
+        family: OPTIONS_FAMILY.to_string(),
+        args: c.iter().map(|a| a.to_string()).collect(),
+    }));
+    cases
+}
+
+/// The answers of each family, opened on first use.
+struct Families(BTreeMap<String, goldens::Goldens>);
+
+impl Families {
+    fn of(&mut self, family: &str) -> &mut goldens::Goldens {
+        self.0
+            .entry(family.to_string())
+            .or_insert_with(|| goldens::Goldens::open(GOLDEN_SUITE, family))
+    }
+}
+
 #[test]
-fn cli_front_answers_as_the_shipped_compiler() {
+fn cli_front_answers_as_recorded() {
+    if std::env::var_os(goldens::RECORD_ENV).is_some() {
+        eprintln!("skipped: recording");
+        return;
+    }
     with_large_stack(|| {
-        let Some(exe) = std::env::var_os(REFERENCE_ENV)
+        // The helper checks below still compare with the shipped compiler
+        // (they move to answers files in the next slices of #6801); without
+        // it only the corpus runs.
+        let exe = std::env::var_os(REFERENCE_ENV)
             .or_else(|| std::env::var_os(DEFAULT_COMPILER_ENV))
-            .map(PathBuf::from)
-        else {
-            assert!(
-                !bazel(),
-                "set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} under Bazel"
-            );
-            eprintln!(
-                "skipped: set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} to the shipped vesper"
-            );
-            return;
-        };
-        let exe = std::path::absolute(&exe).unwrap();
+            .map(|exe| std::path::absolute(exe).unwrap());
         let repo = repo();
         let dir = fresh("cli-front");
         let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
@@ -2345,75 +2441,42 @@ fn cli_front_answers_as_the_shipped_compiler() {
             .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
-        check_rewritten_ir(&cli, &exe, &repo, &dir);
-        check_tensor_programs(&cli, &exe, &repo, &dir);
-        check_bpf_programs(&cli, &exe, &repo, &dir);
-        check_wasm_programs(&cli, &exe, &repo, &dir);
-        check_export_refusals(&cli, &exe, &dir);
-        check_tee_refusals(&cli, &exe, &repo, &dir);
-        check_verified_programs(&cli, &exe, &repo, &dir);
-        check_call_modes(&cli, &exe, &repo, &dir);
-        check_forge_inputs(&cli, &exe, &repo, &dir);
-
-        let sources: Vec<String> = corpus(&repo);
-        let broken = dir.join("broken");
-        std::fs::create_dir_all(&broken).unwrap();
-        let mut malformed = Vec::with_capacity(sources.len());
-        for (i, rel) in sources.iter().enumerate() {
-            let mut text = std::fs::read(repo.join(rel)).unwrap();
-            text.extend_from_slice(SYNTAX_ERROR.as_bytes());
-            let rel_broken = format!("broken/{i}.ves");
-            std::fs::write(dir.join(&rel_broken), text).unwrap();
-            malformed.push(rel_broken);
+        if let Some(exe) = &exe {
+            check_rewritten_ir(&cli, exe, &repo, &dir);
+            check_tensor_programs(&cli, exe, &repo, &dir);
+            check_bpf_programs(&cli, exe, &repo, &dir);
+            check_wasm_programs(&cli, exe, &repo, &dir);
+            check_export_refusals(&cli, exe, &dir);
+            check_tee_refusals(&cli, exe, &repo, &dir);
+            check_verified_programs(&cli, exe, &repo, &dir);
+            check_call_modes(&cli, exe, &repo, &dir);
+            check_forge_inputs(&cli, exe, &repo, &dir);
+        } else {
+            eprintln!(
+                "the helper checks are skipped: set {REFERENCE_ENV} or {DEFAULT_COMPILER_ENV} to the shipped vesper"
+            );
         }
-        let source_count = sources.len() + malformed.len();
 
+        let source_count = corpus(&repo).len() * 2;
         let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
         let mut shown = Vec::new();
         let mut by_command: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        let mut cases: Vec<(&Path, Vec<String>)> = sources
-            .iter()
-            .flat_map(|s| commands(s).into_iter().map(|c| (repo.as_path(), c)))
-            .collect();
-        cases.extend(
-            malformed
-                .iter()
-                .flat_map(|s| commands(s).into_iter().map(|c| (dir.as_path(), c))),
-        );
-        let packages = package_dirs(&repo);
-        cases.extend(
-            packages
-                .iter()
-                .flat_map(|p| package_commands(p).into_iter().map(|c| (repo.as_path(), c))),
-        );
-        cases.extend(VSYS_PACKAGES.iter().flat_map(|p| {
-            [vec!["check", *p], vec!["check", *p, "--json"]]
-                .into_iter()
-                .map(|c| (repo.as_path(), c.iter().map(|a| a.to_string()).collect()))
-        }));
-        cases.extend(
-            OPTION_CASES
-                .iter()
-                .map(|c| (repo.as_path(), c.iter().map(|a| a.to_string()).collect())),
-        );
+        let mut families = Families(BTreeMap::new());
         let mut vsys_declined = Vec::new();
-        for (cwd, args) in cases {
+        for Case { cwd, args, family } in main_cases(&repo, &dir) {
             let mut argv = vec!["vesper".to_string()];
             argv.extend(args.iter().cloned());
             let ours = cli
                 .prepared
-                .answer(&argv, cwd)
+                .answer(&argv, &cwd)
                 .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
-            let key = args
-                .iter()
-                .filter(|a| a.starts_with('-') || !(a.contains(".ves") || packages.contains(a)))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let row = by_command.entry(key).or_default();
+            let row = by_command.entry(family.clone()).or_default();
+            let key = args.join(" ");
+            let goldens = families.of(&family);
             if is_decline(&ours, &args) {
                 declined += 1;
                 row.1 += 1;
+                goldens.declined(&key);
                 if VSYS_PACKAGES.iter().any(|p| args.iter().any(|a| a == *p)) {
                     vsys_declined.push(args.join(" "));
                 }
@@ -2421,23 +2484,21 @@ fn cli_front_answers_as_the_shipped_compiler() {
             }
             answered += 1;
             row.0 += 1;
-            let theirs = reference(&exe, &args, cwd);
             let tie = args.iter().any(|a| a == "hir")
                 && !args.iter().any(|a| a == "--no-ast-opt")
                 && OPTIMIZE_EQUAL_COST_TIES
                     .iter()
                     .any(|t| args.iter().any(|a| a == t));
             // A tie may differ in the HIR on stdout only.
-            let same_status = ours.code == theirs.code && ours.stderr == theirs.stderr;
-            if ours != theirs && !(tie && same_status) {
+            let compare = if tie {
+                goldens::Compare::StatusAndStderr
+            } else {
+                goldens::Compare::Whole
+            };
+            if let Some(report) = goldens.expect_as(&key, &ours, compare) {
                 mismatches += 1;
                 if shown.len() < MAX_SHOWN {
-                    shown.push(format!(
-                        "vesper {}\n=== ours\n{}=== shipped\n{}",
-                        args.join(" "),
-                        show(&ours),
-                        show(&theirs)
-                    ));
+                    shown.push(format!("vesper {report}\n=== ours\n{}", show(&ours)));
                 }
             }
         }
@@ -2450,9 +2511,12 @@ fn cli_front_answers_as_the_shipped_compiler() {
         );
         assert!(
             mismatches == 0,
-            "{mismatches} answers differ from the shipped compiler:\n{}",
+            "{mismatches} answers differ from the recorded ones:\n{}",
             shown.join("\n")
         );
+        for goldens in families.0.values_mut() {
+            goldens.finish();
+        }
         assert!(
             vsys_declined.is_empty(),
             "the Rust-free check declined packages with .vsys libraries: {vsys_declined:?}"
@@ -2462,6 +2526,39 @@ fn cli_front_answers_as_the_shipped_compiler() {
             "{answered} cases answered, fewer than {MIN_ANSWERED}"
         );
     });
+}
+
+/// Records the Rust compiler's answers to every case of the main loop, answered
+/// or declined by the Rust-free `vesper`: `VESPER_GOLDEN_RECORD=<its vesper>`
+/// and `VESPER_GOLDEN_PROVENANCE`. Runs every case a second time in another
+/// scratch directory and requires the same answers, so no recorded answer
+/// holds a path or a time. Does nothing without the variable.
+#[test]
+fn record_cli_front_goldens() {
+    let Some(exe) = std::env::var_os(goldens::RECORD_ENV).map(PathBuf::from) else {
+        eprintln!("skipped: set {} to record", goldens::RECORD_ENV);
+        return;
+    };
+    let exe = std::path::absolute(&exe).unwrap();
+    let repo = repo();
+    let mut families = Families(BTreeMap::new());
+    for round in 0..2 {
+        let dir = fresh("cli-front-record");
+        for Case { cwd, args, family } in main_cases(&repo, &dir) {
+            let answer = reference(&exe, &args, &cwd);
+            let key = args.join(" ");
+            let goldens = families.of(&family);
+            if round == 0 {
+                goldens.record(&key, &answer);
+            } else if let Some(report) = goldens.expect(&key, &answer) {
+                panic!("the answer is not repeatable: {report}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    for goldens in families.0.values_mut() {
+        goldens.finish();
+    }
 }
 
 /// The valid corpus sources (the shipped compiler's `check` exits 0) whose
