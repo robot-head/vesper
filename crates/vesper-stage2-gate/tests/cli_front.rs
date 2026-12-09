@@ -1005,6 +1005,85 @@ fn check_forge_inputs(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
     );
 }
 
+/// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
+/// functions over scalars, tuples, slices and type parameters, rows of
+/// `Fail`, handlers, and bodies of the forms the may-use walk follows. The
+/// last two are outside it (a type, a doc comment) and are declined.
+const DOC_JSON_SOURCES: &[(&str, &str)] = &[
+    (
+        "scalars",
+        "fn zeta(x: u64, unused: u32) -> u64 {\n    let x = wrapping_add(x, 1);\n    x ^ 3\n}\nfn alpha(a: i32, b: i32) -> bool {\n    if a < b { true } else { a == b }\n}\nfn mid(flag: bool, n: u8) -> u8 {\n    match n {\n        0 => 1,\n        k => if flag { k & 1 } else { k | 2 },\n    }\n}\nfn caller(a: u64) -> u64 {\n    zeta(a, 1) ^ zeta(a, 2)\n}\nfn looped(a: u32) -> u32 {\n    let mut t = a;\n    loop {\n        if t > 10 { break t; }\n        t = wrapping_add(t, 1);\n    }\n}\nfn floats(a: f64, b: f64) -> bool {\n    a < b\n}\n",
+    ),
+    ("identity", "fn id(x: u8) -> u8 { x }\n"),
+    (
+        "checked",
+        "fn add(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] {\n    a + b\n}\nfn bump(inout n: u64) -> u64 eff [Fail[ArithOverflow]] {\n    n += 1;\n    n\n}\nfn twice(inout n: u64) -> u64 eff [Fail[ArithOverflow]] {\n    bump(inout n);\n    bump(inout n)\n}\nfn take(sink x: u64) -> u64 {\n    x\n}\nfn pass_on(sink x: u64) -> u64 {\n    take(x)\n}\nfn unit() {}\nfn pick[T: mod copy](a: T, b: T, first: bool) -> T {\n    if first { a } else { b }\n}\nfn keep[T: mod affine](sink a: T) -> T {\n    a\n}\nfn len_of(s: Slice[u8]) -> u64 {\n    1\n}\nfn seq(s: ChunkSeq[u32]) -> u64 {\n    2\n}\nfn neg(a: i64) -> i64 eff [Fail[ArithOverflow]] {\n    -a\n}\nfn quiet() -> u64 eff [Fail[RuntimeError]] {\n    1\n}\nfn pairs(p: (u32, bool), q: ()) -> (u32, bool) {\n    p\n}\nfn raising(a: u64) -> u64 eff [Fail[RuntimeError]] {\n    Fail::raise(RuntimeError::DivisionByZero)\n}\n",
+    ),
+    (
+        "callers",
+        "fn a(x: u64) -> u64 { x }\nfn b(x: u64) -> u64 { a(x) }\nfn c(x: u64) -> u64 eff [Fail[ArithOverflow]] { b(x) + a(x) }\nfn d(x: u64) -> u64 eff [Fail[ArithOverflow]] { a(x) }\n",
+    ),
+    (
+        "handled",
+        "fn divide(divisor: i64) -> i64 eff [Fail[RuntimeError]] {\n    84 / divisor\n}\n\nfn main() -> i64 {\n    handle Fail[RuntimeError] in {\n        divide(0)\n    } with {\n        return value => value,\n        raise(error, _) => match error {\n            RuntimeError::DivisionByZero => 42,\n            RuntimeError::IndexOutOfBounds => 0,\n        },\n    }\n}\n",
+    ),
+    (
+        "with_struct",
+        "struct Point { x: i64, y: i64 }\nfn origin() -> i64 { 0 }\n",
+    ),
+    ("docs", "/// The answer.\nfn answer() -> i64 { 42 }\n"),
+];
+/// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
+const MIN_DOC_JSON_ANSWERS: usize = 5;
+
+/// `doc --json` of [`DOC_JSON_SOURCES`] answers as the shipped compiler does,
+/// byte for byte, or declines.
+fn check_doc_json(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
+    let work = dir.join("doc-json");
+    std::fs::create_dir_all(&work).unwrap();
+    let (mut answered, mut declined, mut shown) = (0usize, 0usize, Vec::new());
+    for (name, text) in DOC_JSON_SOURCES {
+        let path = work.join(format!("{name}.ves"));
+        std::fs::write(&path, text).unwrap();
+        let args = vec![
+            String::from("doc"),
+            String::from("--json"),
+            path.to_string_lossy().into_owned(),
+        ];
+        let argv: Vec<_> = std::iter::once(String::from("vesper"))
+            .chain(args.iter().cloned())
+            .collect();
+        let ours = cli
+            .prepared
+            .answer(&argv, repo)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        if is_decline(&ours, &args) {
+            declined += 1;
+            continue;
+        }
+        answered += 1;
+        let theirs = reference(exe, &args, repo);
+        if ours != theirs && shown.len() < MAX_SHOWN {
+            shown.push(format!(
+                "vesper {}\n=== ours\n{}=== shipped\n{}",
+                args.join(" "),
+                show(&ours),
+                show(&theirs)
+            ));
+        }
+    }
+    eprintln!("doc json: {answered} answered, {declined} declined");
+    assert!(
+        shown.is_empty(),
+        "doc --json answers differ from the shipped compiler:\n{}",
+        shown.join("\n")
+    );
+    assert!(
+        answered >= MIN_DOC_JSON_ANSWERS,
+        "only {answered} doc --json cases answered"
+    );
+}
+
 /// `build --tee` of a package with `.vsys` imports is refused as the shipped
 /// compiler refuses it, and builds nothing.
 fn check_tee_refusals(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
@@ -2354,6 +2433,7 @@ fn cli_front_answers_as_the_shipped_compiler() {
         check_verified_programs(&cli, &exe, &repo, &dir);
         check_call_modes(&cli, &exe, &repo, &dir);
         check_forge_inputs(&cli, &exe, &repo, &dir);
+        check_doc_json(&cli, &exe, &repo, &dir);
 
         let sources: Vec<String> = corpus(&repo);
         let broken = dir.join("broken");
