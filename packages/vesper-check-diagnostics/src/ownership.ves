@@ -25,11 +25,11 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_LOOP_PLACE, FINDING_MOVED, FINDING_NESTED_LOAN,
-    FINDING_SHARED_WRITE, FailUnwind, builtin_receiver, copy_slice_iter, ex_type, iterated_place,
-    lent_iter, linear_function, linear_proof, loop_place_touched, marked, mention_place, mode_at,
-    names_inside, names_method, paths_overlap, place_root, row_spans, seq_place_iter, span_count,
-    span_end, span_start, streams_iter
+    FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
+    FINDING_NESTED_LOAN, FINDING_SHARED_WRITE, FailUnwind, builtin_receiver, copy_slice_iter,
+    ex_type, iterated_place, lent_iter, linear_function, linear_proof, loop_place_touched, marked,
+    mention_place, mode_at, names_inside, names_method, paths_overlap, place_root, row_spans,
+    seq_place_iter, span_count, span_end, span_start, streams_iter
 };
 
 const NONE32: u32 = 4294967295;
@@ -79,6 +79,13 @@ const OWNERSHIP_CAPTURE: Str = "ownership-capture";
 const OWNERSHIP_MOVE: Str = "ownership-move";
 const OWNERSHIP_SHARED: Str = "ownership-shared";
 const OWNERSHIP_MATCH: Str = "ownership-match";
+// Spans the desugared loop takes before its element call's scrutinee: after
+// the iterable's copy come the length callee and call, the index name and
+// the element callee.
+const LENT_SCRUTINEE_STEPS: u64 = 4;
+// `Rewriter::fresh` hands out one-byte spans two apart.
+const FRESH_STRIDE: u64 = 2;
+const FRESH_WIDTH: u64 = 1;
 const OWNERSHIP_LOOP_PLACE: Str = "ownership-loop-place";
 const OWNERSHIP_LENT: Str = "ownership-lent-view";
 
@@ -103,7 +110,10 @@ copy struct LoopPlace {
     iter_start: u64,
     iter_end: u64,
     body_start: u64,
-    body_end: u64
+    body_end: u64,
+    // The span the loop's lowered match scrutinee gets when the loop lends
+    // its elements, or NONE64.
+    origin: u64
 }
 
 fn arg_at(in ck: Ck, i: u64) -> Arg {
@@ -1094,6 +1104,7 @@ fn push_loop_place(
     inout ck: Ck,
     place: u32,
     body: Ex,
+    origin: u64,
     inout loop_places: ChunkSeq[LoopPlace]
 ) -> bool {
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -1112,9 +1123,26 @@ fn push_loop_place(
         iter_start: iter.start,
         iter_end: iter.end,
         body_start: body.start,
-        body_end: body.end
+        body_end: body.end,
+        origin: origin
     });
     true
+}
+
+// The span Rust's `for_sequences::desugar` gives the scrutinee of the match a
+// lent loop over `place` lowers to: spans are handed out from `after`, two
+// apart, as the iterable is copied (a node per field step), the length and
+// element calls are built and the index named. NONE64 when `after` is unknown.
+fn lent_origin(inout ck: Ck, place: u32, after: u64) -> u64 {
+    if after == NONE64 {
+        return NONE64;
+    }
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if place_of(in ck, place, inout path) == NONE32 {
+        return NONE64;
+    }
+    let nodes = wrapping_add(path.len(), 1);
+    wrapping_add(after, wrapping_mul(FRESH_STRIDE, wrapping_add(nodes, LENT_SCRUTINEE_STEPS)))
 }
 
 // The writes, `inout` loans and moves of a sequence place in the body of the
@@ -1198,6 +1226,7 @@ fn loop_place_findings(
     for k in 0..accessed.len() {
         let start = spans.try_get(wrapping_mul(k, 2)).unwrap_or(NONE64);
         let end = spans.try_get(wrapping_add(wrapping_mul(k, 2), 1)).unwrap_or(NONE64);
+        let lent = place.origin != NONE64;
         found.push(FailUnwind {
             kind: FINDING_LOOP_PLACE,
             // The place the loop iterates; the place accessed is `name`.
@@ -1210,6 +1239,20 @@ fn loop_place_findings(
             use_start: place.iter_start,
             use_end: place.iter_end
         });
+        if lent {
+            // The access also conflicts with the match the loop lowers to.
+            found.push(FailUnwind {
+                kind: FINDING_MATCH_BORROW,
+                effect: place.place,
+                start: start,
+                end: end,
+                name: u32_at(in accessed, k),
+                binding_start: place.iter_start,
+                binding_end: place.iter_end,
+                use_start: place.origin,
+                use_end: wrapping_add(place.origin, FRESH_WIDTH)
+            });
+        }
     }
     true
 }
@@ -1845,7 +1888,8 @@ pub fn maybe_ownership_error(
     in user: ChunkSeq[u8],
     inout unwinds: ChunkSeq[FailUnwind],
     in proj: Projections,
-    generated: u64
+    generated: u64,
+    after: u64
 ) -> Str {
     let count = ck.exs.len();
     let mut borrowed: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1954,10 +1998,13 @@ pub fn maybe_ownership_error(
         } else if ex.kind == E_FOR && lent_iter(inout ck, ex.x, ex.y) {
             // The loop lends each element as an `in` view of the place.
             let body = ck.ex(ex.z);
-            // Rust lends the place to a hidden match as well, which adds a
-            // second E0301 row at a span past the source: not modelled.
             if loop_place_touched(in ck, ex.x, body.start, body.end) {
-                return OWNERSHIP_LOOP_PLACE;
+                let origin = lent_origin(inout ck, ex.x, after);
+                if origin == NONE64
+                    || !push_loop_place(inout ck, ex.x, body, origin, inout loop_places)
+                {
+                    return OWNERSHIP_LOOP_PLACE;
+                }
             }
             if !lent_uses_ok(inout ck, ex, body) {
                 return OWNERSHIP_LENT;
@@ -1968,7 +2015,7 @@ pub fn maybe_ownership_error(
                 let body = ck.ex(ex.z);
                 let place = iterated_place(in ck, ex.x);
                 if loop_place_touched(in ck, place, body.start, body.end)
-                    && !push_loop_place(inout ck, place, body, inout loop_places)
+                    && !push_loop_place(inout ck, place, body, NONE64, inout loop_places)
                 {
                     return OWNERSHIP_LOOP_PLACE;
                 }

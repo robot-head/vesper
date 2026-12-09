@@ -93,9 +93,9 @@ use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
-    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MOVED, FINDING_NESTED_LOAN,
-    FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind, ex_type, op_index,
-    push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
+    FINDING_NESTED_LOAN, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind,
+    ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -222,6 +222,10 @@ const LOAN_ACTIVE_BINDING: Str = "accessed binding introduced here";
 const LOAN_ACTIVE_HELP: Str = "An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.";
 const LOOP_PLACE_MIDDLE: Str = "' conflicts with the 'for' loop that iterates '";
 const LOOP_PLACE_ORIGIN: Str = "this loop reads the elements of the place";
+const MATCH_BORROW_MIDDLE: Str = "' conflicts with the borrow of '";
+const MATCH_BORROW_END: Str = "' by an enclosing match";
+const MATCH_BORROW_ORIGIN: Str = "this match lends the place to its arms";
+const MATCH_BORROW_HELP: Str = "The bindings of a match on a borrowed place borrow its payloads; the place cannot be written, lent `inout` or moved until the match ends.";
 const LOOP_PLACE_HELP: Str = "A 'for' loop over a sequence reads its length once; its body may read the sequence but not write, lend `inout` or move it. Iterate the indices instead.";
 const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 
@@ -230,6 +234,8 @@ const E_NAME: u8 = 5;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_ASSIGN: u8 = 16;
+const E_FOR: u8 = 17;
+const E_RANGE: u8 = 18;
 const E_ARRAY_WRITE: u8 = 25;
 const E_INDEX: u8 = 40;
 // `Ex.y` of an index expression that is not an interval `base[lo..hi]`.
@@ -860,6 +866,27 @@ pub fn option_try_module(in source: Str, in a: Ast) -> Option[Ast] {
     }
     let after = option_try_after(in a, in ck);
     Option::Some(desugar_option_tries(in a, in ck.option_tries, after))
+}
+
+// The first span past every function and typed expression of `a` when the
+// module's only `for` over a sequence is one Rust lowers (`for_sequences`):
+// the spans of its lowered match then start there. NONE64 for any other
+// module, whose loops and earlier rewrites would shift them.
+fn lent_loop_after(in a: Ast, in ck: Ck, user_len: u64) -> u64 {
+    if ck.option_tries.len() != 0 || ck.view_rewrite || ck.box_coercions.len() != 0 {
+        return NONE64;
+    }
+    let mut loops: u64 = 0;
+    for i in 0..ck.exs.len() {
+        let e = ex_at(in ck, i);
+        if e.kind == E_FOR && e.start < user_len && ex_at(in ck, widen_u64(e.x)).kind != E_RANGE {
+            loops = wrapping_add(loops, 1);
+        }
+    }
+    if loops != 1 {
+        return NONE64;
+    }
+    option_try_after(in a, in ck)
 }
 
 // Whether Rust rewrites the `?` core typing recorded: a view rewrite comes
@@ -1854,6 +1881,32 @@ fn write_place(in ck: Ck, e: u32, inout text: ChunkSeq[u8]) {
     }
 }
 
+// The row for an access that conflicts with the match a lent `for` loop
+// lowers to.
+fn report_match_borrow(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in LOAN_ACTIVE_START.as_bytes());
+    write_place(in ck, unwind.name, inout text);
+    text.extend(in MATCH_BORROW_MIDDLE.as_bytes());
+    write_place(in ck, unwind.effect, inout text);
+    text.extend(in MATCH_BORROW_END.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in text.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (origin_a, origin_b) = add_text(inout d, in MATCH_BORROW_ORIGIN.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: origin_a, b: origin_b });
+    row.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in MATCH_BORROW_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // The row for an access that conflicts with an active argument loan.
 fn report_active_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut active = ChunkSeq::new[u8]();
@@ -2214,6 +2267,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     }
     if unwind.kind == FINDING_LOOP_PLACE {
         report_loop_place(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_MATCH_BORROW {
+        report_match_borrow(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_BORROWED_MOVE || unwind.kind == FINDING_SHARED_WRITE {
@@ -3355,12 +3412,14 @@ fn checked_typed(
     };
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
+    let loop_after = lent_loop_after(in a, in ck, widen_u64(source.len()));
     let ownership = maybe_ownership_error(
         inout ck,
         in user,
         inout unwinds,
         in proj,
-        generated_from
+        generated_from,
+        loop_after
     );
     if ownership.len() != 0 {
         return reason_text(in ownership);
@@ -3590,12 +3649,14 @@ fn pass1_ownership_rows(
     let user = source_params(in ck, in a);
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
+    let loop_after = lent_loop_after(in a, in ck, widen_u64(source.len()));
     let ownership = maybe_ownership_error(
         inout ck,
         in user,
         inout unwinds,
         in proj,
-        widen_u64(source.len())
+        widen_u64(source.len()),
+        loop_after
     );
     if ownership.len() != 0 || unwinds.len() == 0 {
         return false;

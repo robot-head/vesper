@@ -7156,12 +7156,13 @@ fn for_body_writes_of_the_iterated_sequence_match_rust_or_decline() {
     );
 }
 
-const LOOP_PLACE_PRELUDE: &str = "pub struct G { pub ops: ChunkSeq[u64], pub n: u64 }
+const LOOP_PLACE_PRELUDE: &str =
+    "pub struct G { pub ops: ChunkSeq[u64], pub names: ChunkSeq[String], pub n: u64 }
 fn grow(inout w: ChunkSeq[u64]) { w.push(1); }
 fn bump(inout g: G) { g.n = 1; }
 fn peek(in g: G) -> u64 { g.n }
 fn fresh() -> ChunkSeq[u64] { let mut v: ChunkSeq[u64] = ChunkSeq::new[u64](); v.push(1); v }
-fn mk() -> G { G { ops: fresh(), n: 0 } }
+fn mk() -> G { G { ops: fresh(), names: ChunkSeq::new[String](), n: 0 } }
 ";
 
 /// A `for` over a field path, a view or an array place whose body writes,
@@ -7241,11 +7242,27 @@ const LOOP_PLACE_SOURCES: &[(&str, bool)] = &[
         "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for s in names { names.push(String::new()); t = 1; } t }",
         false,
     ),
+    (
+        "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for s in names { names.push(String::new()); names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut names: ChunkSeq[String] = ChunkSeq::new[String](); let mut t: u64 = 0; for s in names { t = widen_u64(names.len()); } t }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for s in g.names { g.names.push(String::new()); t = 1; } t }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut g = mk(); let mut t: u64 = 0; for s in g.names { g.n = 1; t = widen_u64(g.names.len()); } t }",
+        true,
+    ),
 ];
 
 /// The valid sources of [`LOOP_PLACE_SOURCES`] and how many answer Rust's rows.
-const MIN_LOOP_PLACE_CERTIFIED: usize = 5;
-const MIN_LOOP_PLACE_MATCHED: usize = 8;
+const MIN_LOOP_PLACE_CERTIFIED: usize = 7;
+const MIN_LOOP_PLACE_MATCHED: usize = 10;
 
 #[test]
 fn for_body_writes_of_iterated_field_and_view_places_match_rust_or_decline() {
