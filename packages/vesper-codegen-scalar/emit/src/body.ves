@@ -265,6 +265,9 @@ const INST_INDIRECT: u64 = 141;
 // `INST_CLOSURE` and `INST_CLOSURE_CALL` (#5717): a closure literal's tag with
 // its captured words kept, and an indirect call that expands the closure's
 // graph (@vesper/codegen-scalar).
+// A closure record in `closures` starts with its instruction, its capture
+// count and its tag.
+const CLOSURE_RECORD_HEAD: u64 = 3;
 const INST_CLOSURE: u64 = 142;
 const INST_CLOSURE_CALL: u64 = 143;
 // `dispatch_trap`'s code at the end of `invoke_tag`'s chain.
@@ -1652,9 +1655,12 @@ pub struct Body {
     // The closure ids made so far in the body (function tags, closures and
     // bound continuations): the next one's id less one.
     tags: u64,
-    // The closures made so far, each as its instruction, its capture count
-    // and the variable of each captured word.
+    // The closures made so far, each as its instruction, its capture count,
+    // its tag and the variable of each captured word.
     closures: ChunkSeq[u64],
+    // The callee value of the indirect call being emitted (`INST_INDIRECT`):
+    // the tag of the closure it calls.
+    callee: u32,
     field_trees: ChunkSeq[u64],
     // The sequence runtime's argument words, empty when the request gave
     // none (`emit_body_words`).
@@ -6552,8 +6558,10 @@ impl Body {
             // variable of its own, then the value is the next closure's id.
             let site = w.next();
             let captured = w.next();
+            self.tags = wrapping_add(self.tags, 1);
             self.closures.push(site);
             self.closures.push(captured);
+            self.closures.push(self.tags);
             for _ in 0..captured {
                 let word = self.use_local(inout b, w.next());
                 let ty = value_type(inout b, word);
@@ -6561,7 +6569,6 @@ impl Body {
                 def_var(inout b, var, word);
                 self.closures.push(widen_u64(var.id));
             }
-            self.tags = wrapping_add(self.tags, 1);
             ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags))
         } else if kind == INST_CLOSURE_CALL {
             // `invoke_closure_body`: the captured words and the arguments
@@ -6590,8 +6597,7 @@ impl Body {
             swap(inout outer_names, inout self.snames);
             swap(inout outer_slots, inout self.sslots);
             for k in 0..captured {
-                let var = Var { id: wrapping_u32(at64(in self.closures, wrapping_add(wrapping_add(record, 2), k))) };
-                let word = use_var(inout b, var);
+                let word = self.closure_capture(inout b, site, record, k);
                 self.bind_param(inout b, at64(in names, k), word);
             }
             for k in 0..nargs {
@@ -6608,6 +6614,9 @@ impl Body {
         } else if kind == INST_INDIRECT {
             let lane = w.next();
             let reread_from = w.next();
+            // The closure the call expands is the one this tag names, which
+            // matters when its literal was made more than once.
+            self.callee = if ops.len() == 0 { 0 } else { at32(in self.values, at64(in ops, 0)) };
             // Each argument is kept in a variable (`$closure_arg`) the call
             // reads again in its own block.
             let mut kept: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -8282,9 +8291,35 @@ impl Body {
             if at64(in self.closures, at) == site {
                 found = at;
             }
-            at = wrapping_add(wrapping_add(at, 2), at64(in self.closures, wrapping_add(at, 1)));
+            at = wrapping_add(wrapping_add(at, CLOSURE_RECORD_HEAD), at64(in self.closures, wrapping_add(at, 1)));
         }
         found
+    }
+
+    // The word captured `k`-th by the closure made at instruction `site`
+    // whose latest record is `latest`: its variable's value, and when the
+    // literal was made more than once the earlier creations' words selected
+    // by the callee's tag (`invoke_tag`'s target; the walk binds the
+    // creation's own captures).
+    fn closure_capture(inout self, inout b: Builder, site: u64, latest: u64, k: u64) -> Value eff [Ffi[Cranelift]] {
+        let var = Var { id: wrapping_u32(at64(in self.closures, wrapping_add(wrapping_add(latest, CLOSURE_RECORD_HEAD), k))) };
+        let mut word = use_var(inout b, var);
+        let mut at: u64 = 0;
+        loop {
+            if at >= latest {
+                break;
+            }
+            if at64(in self.closures, at) == site {
+                let tag = at64(in self.closures, wrapping_add(at, 2));
+                let earlier = Var { id: wrapping_u32(at64(in self.closures, wrapping_add(wrapping_add(at, CLOSURE_RECORD_HEAD), k))) };
+                let stored = use_var(inout b, earlier);
+                let here = Value { id: self.callee };
+                let chosen = ins_icmp_imm(inout b, cc_eq(), here, wrapping_i64(tag));
+                word = ins_select(inout b, chosen, stored, word);
+            }
+            at = wrapping_add(wrapping_add(at, CLOSURE_RECORD_HEAD), at64(in self.closures, wrapping_add(at, 1)));
+        }
+        word
     }
 
     // A new local slot (#2657).
@@ -9945,6 +9980,7 @@ fn emit_body_words_why_divs(
         early_temps: ChunkSeq::new[u32](),
         tags: 0,
         closures: ChunkSeq::new[u64](),
+        callee: 0,
         field_trees: ChunkSeq::new[u64](),
         runtime: ChunkSeq::new[u64](),
         fused: ChunkSeq::new[u64](),
