@@ -24,8 +24,8 @@ use @vesper/driver-front::{
 use @vesper/driver-front::check::{check};
 use @vesper/driver-front::front::{FrontParse, parse_front};
 use @vesper/driver-front::host::{
-    HostSession, dh_close, dh_front_begin, dh_open_args, dh_parsed, dh_run_pure_value, dh_run_value,
-    host_session_new
+    HostSession, dh_close, dh_front_begin, dh_interface_projections, dh_open_args, dh_parsed,
+    dh_run_pure_value, dh_run_value, host_session_new
 };
 use @vesper/driver-front::world::{
     any_effects, function, is_none, main_result, param_count, world_of
@@ -35,7 +35,9 @@ use self::frontmatter::{
     trim, valid_utf8
 };
 use self::script_deps::{plain_graph, scratch_manifest, script_directory};
-use self::script_lock::{LockCheck, closure_digests, needs_digests, verify_lock};
+use self::script_lock::{
+    LockCheck, closure_digests, interface_deps, interface_digests, needs_digests, verify_lock
+};
 use @vesper/driver-front::load::{closure_inputs};
 use self::single::{package_new_with, package_remove, scratch_directory};
 use @vesper-std/env::{var_bytes};
@@ -60,6 +62,8 @@ const TIER_PATH: Str = "a direct tier flag must be followed by a script path";
 const GRANTS_NEED_SANDBOX: Str = "--allow-read, --allow-write, --allow-env and --fuel require --sandbox for a script";
 const MAIN_MISSING: Str = "missing main function";
 const MAIN_INVALID: Str = "script main must take no arguments and return an integer or Unit";
+// The synthetic package name of a script (src/packages/script.rs).
+const SCRIPT_PACKAGE: Str = "@script/root";
 const ENTRY: Str = "main";
 const ERROR_COLON: Str = ": ";
 const NOT_UTF8: Str = "stream did not contain valid UTF-8";
@@ -498,7 +502,7 @@ fn run_in_session(
         _ => return Launched::LaunchDeclined,
     }
     // A script with no dependency has an empty closure.
-    let ended = lock_ends_run(in path, in front, locked, in "".as_bytes());
+    let ended = lock_ends_run(in path, in front, locked, in "".as_bytes(), in "".as_bytes(), true);
     if !is_none_launch(in ended) {
         return ended;
     }
@@ -523,12 +527,14 @@ fn lock_ends_run(
     in path: Slice[u8],
     in front: Front,
     locked: bool,
-    in digests: Slice[u8]
+    in digests: Slice[u8],
+    in interfaces: Slice[u8],
+    interfaces_known: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
     if !needs_digests(in path, in front, locked) {
         return Launched::LaunchNone;
     }
-    match verify_lock(in path, in front, locked, in digests) {
+    match verify_lock(in path, in front, locked, in digests, in interfaces, interfaces_known) {
         LockCheck::LockOk => Launched::LaunchNone,
         LockCheck::LockError(message) => io_text_failed(in path, in message.as_slice()),
         LockCheck::LockDeclined => Launched::LaunchDeclined,
@@ -656,7 +662,26 @@ fn run_package_session(
             Option::Some(d) => d,
             Option::None => return Launched::LaunchDeclined,
         };
-        let ended = lock_ends_run(in path, in front, locked, in digests.as_slice());
+        // The interface digests of the script's world, for the entries that
+        // carry an `interface_mif`.
+        let deps = interface_deps(in digests.as_slice());
+        let mut interfaces: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut interfaces_known = false;
+        match dh_interface_projections(in s, in SCRIPT_PACKAGE, in deps.as_slice()) {
+            Option::Some(projections) => {
+                interfaces = interface_digests(in projections.as_slice());
+                interfaces_known = true;
+            },
+            Option::None => {},
+        }
+        let ended = lock_ends_run(
+            in path,
+            in front,
+            locked,
+            in digests.as_slice(),
+            in interfaces.as_slice(),
+            interfaces_known
+        );
         if !is_none_launch(in ended) {
             return ended;
         }

@@ -2,8 +2,8 @@
 // #6624): the digests of the dependency closure the loader reads, the lock
 // the script carries (inline in its fence, or the companion `PATH.lock`) and
 // the comparison, with the loader's own error texts. An `interface_mif`
-// entry needs the script's checked interface and is left to the Rust
-// launcher.
+// entry is compared with the digest of the script world's interface
+// projection (`world_interface_inputs`), which the caller computes.
 use @vesper-std/fs::{IoError, is_file_path, read_path};
 use @vesper-std/hash::blake3::{Blake3, blake3_new_derive_key, digest_hex};
 use @vesper-std/toml::{Doc, parse};
@@ -12,6 +12,14 @@ use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
 use self::frontmatter::{Front, front_new, front_none, lock_entries, table_len, valid_utf8};
 
 const DEPENDENCY_CONTEXT: Str = "vesper.script.dependency.v1";
+const INTERFACE_CONTEXT: Str = "vesper.script.interface.v1";
+const MIF_PREFIX: Str = "mif:blake3:";
+const INTERFACE_MISMATCH: Str = "E0115: interface lock mismatch for ";
+const ESCAPE_UNDERSCORE: Str = "_1";
+const ESCAPE_HYPHEN: Str = "_2";
+const SCOPE_MARK: u8 = 64;
+const UNDERSCORE: u8 = 95;
+const HYPHEN: u8 = 45;
 const MANIFEST_FILE: Str = "/Loom.toml";
 const COMPANION_SUFFIX: Str = ".lock";
 const INLINE_LOCK: Str = "inline";
@@ -148,6 +156,87 @@ pub fn closure_digests(in inputs: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[St
     }
 }
 
+// `escape_component` of src/packages.rs: `_` as `_1`, `-` as `_2`.
+fn push_escaped(inout target: ChunkSeq[u8], in part: Slice[u8]) {
+    for i in 0..part.len() {
+        let c = part.try_get(i).unwrap_or(NUL);
+        if c == UNDERSCORE {
+            target.extend(in ESCAPE_UNDERSCORE.as_bytes());
+        } else if c == HYPHEN {
+            target.extend(in ESCAPE_HYPHEN.as_bytes());
+        } else {
+            target.push(c);
+        }
+    }
+}
+
+// The interface projections' dependencies for the packages of `digests`:
+// `name NUL prefix NUL`, the prefix being the mangled package name every
+// item of the package starts with (`@demo/geometry` is `demo__geometry__`).
+pub fn interface_deps(in digests: Slice[u8]) -> ChunkSeq[u8] {
+    let mut records: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= digests.len() {
+            return records;
+        }
+        let (name_start, name_end) = field(in digests, inout at);
+        let _hex = field(in digests, inout at);
+        let name = digests[name_start..name_end];
+        let mut scope_start = name_start;
+        if name.len() > 0 && name.try_get(0).unwrap_or(NUL) == SCOPE_MARK {
+            scope_start = wrapping_add(name_start, 1);
+        }
+        let mut cut = name_end;
+        for i in scope_start..name_end {
+            if cut == name_end && digests.try_get(i).unwrap_or(NUL) == SLASH {
+                cut = i;
+            }
+        }
+        records.extend(in name);
+        records.push(NUL);
+        if cut == name_end {
+            push_escaped(inout records, in digests[scope_start..scope_start]);
+        } else {
+            push_escaped(inout records, in digests[scope_start..cut]);
+        }
+        records.push(UNDERSCORE);
+        records.push(UNDERSCORE);
+        let pkg_start = if cut == name_end {
+            scope_start
+        } else {
+            wrapping_add(cut, 1)
+        };
+        push_escaped(inout records, in digests[pkg_start..name_end]);
+        records.push(UNDERSCORE);
+        records.push(UNDERSCORE);
+        records.push(NUL);
+    }
+}
+
+// The interface digests of `projections` (`name NUL json NUL` per
+// dependency): `name NUL mif:blake3:HEX NUL`.
+pub fn interface_digests(in projections: Slice[u8]) -> ChunkSeq[u8] {
+    let mut records: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    loop {
+        if at >= projections.len() {
+            return records;
+        }
+        let (name_start, name_end) = field(in projections, inout at);
+        let (json_start, json_end) = field(in projections, inout at);
+        let mut h = blake3_new_derive_key(in INTERFACE_CONTEXT);
+        h.update(in projections[json_start..json_end]);
+        let mut hex = String::new();
+        digest_hex(h.finalize(), inout hex);
+        records.extend(in projections[name_start..name_end]);
+        records.push(NUL);
+        records.extend(in MIF_PREFIX.as_bytes());
+        records.extend(in hex.as_str().as_bytes());
+        records.push(NUL);
+    }
+}
+
 // The file name of `path`.
 fn base_name(in path: Slice[u8]) -> Slice[u8] {
     let mut start: u64 = 0;
@@ -277,7 +366,9 @@ pub fn verify_lock(
     in path: Slice[u8],
     in front: Front,
     locked: bool,
-    in digests: Slice[u8]
+    in digests: Slice[u8],
+    in interfaces: Slice[u8],
+    interfaces_known: bool
 ) -> LockCheck eff [Ffi[StdFs]] {
     let mut entries = front_new(front_none());
     entries.lock_count = front.lock_count;
@@ -351,9 +442,20 @@ pub fn verify_lock(
             return LockCheck::LockError(message);
         }
         if records.try_get(mif_start).unwrap_or(0) == FLAG_SET {
-            // The interface's digest needs the script's checked interface.
-            let _ = mif_end;
-            return LockCheck::LockDeclined;
+            if !interfaces_known {
+                return LockCheck::LockDeclined;
+            }
+            let found = digest_of(in interfaces, in records[name_start..name_end]);
+            let agrees = found.found
+                && same_bytes(
+                    in interfaces[found.start..found.end],
+                    in records[wrapping_add(mif_start, 1)..mif_end]
+                );
+            if !agrees {
+                let mut message = copy_text(in INTERFACE_MISMATCH);
+                message.extend(in records[name_start..name_end]);
+                return LockCheck::LockError(message);
+            }
         }
     }
     LockCheck::LockOk
