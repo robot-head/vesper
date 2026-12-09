@@ -344,6 +344,46 @@ const MIN_CALL_MODE_PACKAGE_REWRITES: usize = 2;
 /// A package whose modules call each other with their markers missing.
 const CALL_MODE_PACKAGE_MANIFEST: &str =
     "[package]\nname = \"@test/call-modes\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+/// Packages the loader or the checker refuses, as (manifest, modules): the
+/// error the file's migration prints is the shipped compiler's.
+const CALL_MODE_BROKEN_PACKAGES: &[(&str, &[(&str, &str)])] = &[
+    // A manifest without a version.
+    (
+        "[package]\nname = \"@test/broken\"\nedition = \"2026\"\n",
+        &[("src/main.ves", "fn main() -> u64 { 1 }")],
+    ),
+    // A manifest that is not TOML.
+    (
+        "[package\nname =",
+        &[("src/main.ves", "fn main() -> u64 { 1 }")],
+    ),
+    // A dependency that is not there.
+    (
+        "[package]\nname = \"@test/broken\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@test/absent\" = { path = \"../absent\" }\n",
+        &[("src/main.ves", "fn main() -> u64 { 1 }")],
+    ),
+    // Another module does not parse.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[
+            ("src/main.ves", "fn main() -> u64 { 1 }"),
+            ("src/broken.ves", "fn broken( -> u64 { 1 }"),
+        ],
+    ),
+    // The checker refuses the merged module.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[
+            ("src/main.ves", "fn main() -> u64 { missing() }"),
+            ("src/util.ves", "pub fn bump(inout n: u64) { n = n +% 1; }"),
+        ],
+    ),
+    // The file itself does not parse.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[("src/main.ves", "fn main() -> u64 { 1 +")],
+    ),
+];
 const CALL_MODE_PACKAGE_MODULES: &[(&str, &str)] = &[
     (
         "src/main.ves",
@@ -1318,6 +1358,7 @@ fn is_unwritable_host(answer: &Answer) -> bool {
 struct CallModeTally {
     rewrites: usize,
     handed_off: usize,
+    errors: usize,
     mismatches: usize,
     shown: Vec<String>,
 }
@@ -1358,7 +1399,13 @@ impl CallModeTally {
             self.handed_off += 1;
             return;
         }
-        let theirs = reference(exe, &args, dir);
+        let mut theirs = reference(exe, &args, dir);
+        // The shipped loader names a manifest by its absolute path (spelled
+        // `//dir/..`); the sandboxed host knows the package only by the
+        // path it was given.
+        let absolute = format!("/{}/", dir.display());
+        let shown = String::from_utf8_lossy(&theirs.stderr).replace(&absolute, "");
+        theirs.stderr = shown.into_bytes();
         let reference_written = std::fs::read(&file).unwrap();
         std::fs::write(&file, source).unwrap();
         if ours == theirs && written == reference_written {
@@ -1368,6 +1415,7 @@ impl CallModeTally {
                 theirs.stdout != source.as_bytes()
             };
             self.rewrites += usize::from(theirs.code == 0 && changed);
+            self.errors += usize::from(theirs.code != 0);
         } else {
             self.mismatches += 1;
             if self.shown.len() < MAX_SHOWN {
@@ -1466,16 +1514,42 @@ fn check_call_modes(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             tally.case(cli, exe, dir, &format!("call-handmade/{rel}"), text, write);
         }
     }
+    let errors_before = tally.errors;
+    for (i, (manifest, modules)) in CALL_MODE_BROKEN_PACKAGES.iter().enumerate() {
+        let broken = dir.join(format!("call-broken-{i}"));
+        std::fs::create_dir_all(broken.join("src")).unwrap();
+        std::fs::write(broken.join("Loom.toml"), manifest).unwrap();
+        for (rel, text) in *modules {
+            std::fs::write(broken.join(rel), text).unwrap();
+        }
+        for (rel, text) in *modules {
+            for write in [false, true] {
+                tally.case(
+                    cli,
+                    exe,
+                    dir,
+                    &format!("call-broken-{i}/{rel}"),
+                    text,
+                    write,
+                );
+            }
+        }
+    }
+    let broken_errors = tally.errors - errors_before;
     let in_packages = tally.rewrites - standalone;
     eprintln!(
         "migrate --call-modes: {} rewrites match the shipped compiler ({in_packages} in packages), \
-         {} handed off, {} differ",
-        tally.rewrites, tally.handed_off, tally.mismatches
+         {} handed off, {} error texts match, {} differ",
+        tally.rewrites, tally.handed_off, tally.errors, tally.mismatches
     );
     assert!(tally.mismatches == 0, "{}", tally.shown.join("\n"));
     assert!(
         standalone >= MIN_CALL_MODE_REWRITES,
         "only {standalone} call-mode cases rewrote a source"
+    );
+    assert!(
+        broken_errors >= 2 * CALL_MODE_BROKEN_PACKAGES.len(),
+        "only {broken_errors} call-mode cases answered a package error"
     );
     assert!(
         in_packages >= MIN_CALL_MODE_PACKAGE_REWRITES,
