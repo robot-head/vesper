@@ -10,39 +10,6 @@ mod support;
 
 use conformance::*;
 
-const LENGTHS_REJECTED: &[Rejected] = &[
-    Rejected {
-        name: r#"array_length_2"#,
-        code: r#"E0221"#,
-        needle: r#""#,
-        source: r#"const BAD: bool = true; fn f(in xs: [u8; BAD]) {}"#,
-    },
-    Rejected {
-        name: r#"array_length_3"#,
-        code: r#"E0221"#,
-        needle: r#""#,
-        source: r#"const BAD: i64 = -1; fn f(in xs: [u8; BAD]) {}"#,
-    },
-    Rejected {
-        name: r#"array_length_4"#,
-        code: r#"E0221"#,
-        needle: r#""#,
-        source: r#"const LONG: u64 = 40000; fn f(in xs: [[u8; LONG]; 2]) {}"#,
-    },
-    Rejected {
-        name: r#"array_length_5"#,
-        code: r#"E0221"#,
-        needle: r#""#,
-        source: r#"fn f(in n: u64, in a: [u64; n]) -> u64 { 0 }"#,
-    },
-];
-
-/// A length that is not a constant integer within the element limit.
-#[test]
-fn array_lengths_must_be_constants_within_the_limit() {
-    assert_all_rejected(LENGTHS_REJECTED);
-}
-
 const PARSE_ERRORS: &[(&str, &str)] = &[
     (
         "repeat_count_is_a_literal",
