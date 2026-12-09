@@ -30,6 +30,7 @@ use super::build::{
 };
 use super::bpf::{build_bpf};
 use super::verified::{build_verified};
+use super::wasm::{build_wasm};
 use super::single::{package_new, package_remove, scratch_directory};
 
 // The entry `vesper build` requires, and the Rust CLI's messages for a
@@ -45,6 +46,7 @@ const BUILD_IO_FAILED: u64 = 101;
 
 // A command the front leaves to a backend.
 const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
+const TARGET_WASI: Str = "wasm32-wasip2";
 const FORMAT_LEAN: Str = "lean";
 // `EmitLean`'s request byte for the lowering input and the return code of a
 // session that holds it (`EMIT_LEAN_LOWER_INPUT` and `EMIT_LEAN_LOWER_RESULT`
@@ -53,6 +55,7 @@ const EMIT_LEAN_LOWER_INPUT: u8 = 1;
 const EMIT_LEAN_LOWER_RESULT: i64 = 1;
 const FORMAT_OBJECT: Str = "object";
 const FORMAT_CLIF: Str = "clif";
+const JIT_ENTRY_ARGUMENTS: Str = "JIT entry must take no arguments";
 const OBJECT_OUTPUT_REQUIRED: Str = "object output requires -o <path>";
 const OBJECT_NOT_WRITTEN: Str = ": could not write object";
 const CLIF_FAILED: Str = "Stage 2 could not emit CLIF text for this program";
@@ -265,6 +268,15 @@ fn build_checked(
             Option::None => error(in BACKEND_NOT_YET.as_bytes()),
         };
     }
+    if held && is(in o, slot_target(), in TARGET_WASI) {
+        // A standalone file's component build lowers the source in Vesper
+        // itself (and reports a missing or invalid entry itself); a source
+        // the Vesper lowering does not cover, and a package, stay a not-yet.
+        return match build_wasm(in o, in source) {
+            Option::Some(code) => code,
+            Option::None => error(in BACKEND_NOT_YET.as_bytes()),
+        };
+    }
     let main_status = check_main(inout s, in o, in source, held, true);
     if main_status != 0 {
         return main_status;
@@ -364,8 +376,21 @@ fn checked_command(
             return error(in "Stage 2 JIT does not support test blocks".as_bytes());
         }
         let path = value(in o, slot_input());
+        // A source file runs on the evaluator, as `run` does (Matt: the
+        // evaluator is the JIT's engine for a source).
         if !is_dir_path(in path.as_slice()) {
-            return error(in "Stage 2 JIT currently requires a package directory".as_bytes());
+            // The JIT's own answer for an entry that takes arguments.
+            let entry = value(in o, slot_entry());
+            let r = world_decls(inout s, in source, held);
+            if is_failure(r) {
+                return pass_failed(in s, r);
+            }
+            let world = world_of(text(in s));
+            let main = function(in world, in entry.as_slice());
+            if !is_none(main) && param_count(in world, main) != 0 {
+                return error(in JIT_ENTRY_ARGUMENTS.as_bytes());
+            }
+            return pass(inout s, step_run());
         }
         let triple = host_triple();
         if triple.len() == 0 {

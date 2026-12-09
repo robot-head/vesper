@@ -102,6 +102,12 @@ const DECIMAL_BASE: u64 = 10;
 const ASCII_ZERO: u8 = 48;
 const FUNCTION_ORIGIN: u8 = 102;
 const COLON: u8 = 58;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
 const DOLLAR: u8 = 36;
 const UNDERSCORE: u8 = 95;
 // `relabel` modes.
@@ -222,6 +228,7 @@ const SWAP: Str = "swap";
 const REPLACE: Str = "replace";
 // The stream protocol of a `for`: `next(inout self) -> Option[T]`.
 const STREAM_NEXT: Str = "next";
+const STREAM_INTO: Str = "into_stream";
 const STREAM_OPTION: Str = "Option";
 // `ChunkSeq::finish(s)`: consumes an empty sequence.
 const SEQ_FINISH: Str = "ChunkSeq::finish";
@@ -231,6 +238,12 @@ const BOX_NEW_IN_CALLER: Str = "Box::new_in_caller";
 // The prefix of a `dyn` parameter's hidden type parameter
 // (`dyn_trait::DYN_GENERIC`).
 const DYN_GENERIC: Str = "__dyn__";
+
+// The heads of the intrinsic paths `tiled_call`, `seq_call` and the fip
+// prelude answer.
+const TILED_SEQ_HEAD: Str = "TiledSeq";
+const SEQ_HEAD: Str = "ChunkSeq";
+const BOX_HEAD: Str = "Box";
 
 // The length of `::` in an `Eff::op` name.
 const PATH_SEPARATOR_LEN: u64 = 2;
@@ -591,6 +604,13 @@ pub struct Ck {
     // Set when a `?` on `Result` returns the error early (`EarlyTry::Result`):
     // Rust rewrites the module to a match and checks that again.
     early_try: bool,
+    // The spans (start, end) of each `?` on `Option` that returns `None`
+    // early (`EarlyTry::Option`): Rust rewrites the module to a match and
+    // checks that again.
+    option_tries: ChunkSeq[u64],
+    // `inout` arguments of the calls being checked whose loans are open: a
+    // `return` (the rewrite of `?`) inside a later argument crosses one (E0402).
+    inout_loans: u64,
     // Loops entered before the innermost handler: a `break` or `continue`
     // that would leave a handler is not ported.
     loop_floor: u64,
@@ -663,6 +683,9 @@ pub struct Ck {
     fn_markers: ChunkSeq[u64],
     // The start of the iterable of each `for` over an owned stream.
     pub stream_iters: ChunkSeq[u64],
+    // The start of each owned linear stream iterable without an exhaustion
+    // witness (E0302): the loop does not consume it.
+    pub stream_failed: ChunkSeq[u64],
     fn_box_coercions: ChunkSeq[u64],
     // The names closure bodies may capture.
     closure_free: ChunkSeq[u32],
@@ -796,6 +819,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         view_base_start: NONE64,
         view_base_end: NONE64,
         early_try: false,
+        option_tries: ChunkSeq::new[u64](),
+        inout_loans: 0,
         loop_floor: 0,
         floor_kind: FLOOR_CLOSURE,
         fn_floor: 0,
@@ -828,6 +853,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         markers: ChunkSeq::new[u64](),
         fn_markers: ChunkSeq::new[u64](),
         stream_iters: ChunkSeq::new[u64](),
+        stream_failed: ChunkSeq::new[u64](),
         fn_box_coercions: ChunkSeq::new[u64](),
         closure_free: ChunkSeq::new[u32](),
         moves: moves_new(),
@@ -1675,6 +1701,9 @@ pub const FROZEN_OWNED_CALLEE: u8 = 2;
 // The callee `label.op` of an effect operation call: its base is a capability,
 // not a place.
 pub const FROZEN_CAPABILITY_CALLEE: u8 = 3;
+// The callee of a call that no rule answered (E0201, E0206): the call keeps no
+// argument, takes none and cannot abort.
+pub const FROZEN_UNTYPED_CALLEE: u8 = 4;
 
 pub fn frozen_fact(in ck: Ck, e: u32) -> u8 {
     ck.frozen_facts.try_get(w(e)).unwrap_or(FROZEN_UNKNOWN)
@@ -1875,7 +1904,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
     } else if ex.kind == E_BLOCK {
         block_expr(inout ck, e, ex, expected)
     } else if ex.kind == E_CALL {
-        call_expr(inout ck, ex, expected)
+        call_expr(inout ck, e, ex, expected)
     } else if ex.kind == E_UNARY {
         unary_expr(inout ck, ex, expected)
     } else if ex.kind == E_BINARY {
@@ -3337,6 +3366,13 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
     let extra = ck.patx(pat_id);
     let known = ck.ctx.world.k;
     if pat.kind == P_WILD {
+        // `Checker::bind_mode`: a wildcard cannot discard a linear value.
+        if pass == P_SINK
+            && ck.ctx.types.kind(ty) != TyKind::Infer
+            && mode(inout ck, ty) == TyMode::Linear
+        {
+            error(inout ck, "E0302 wildcard cannot discard a linear value", extra.start, extra.end);
+        }
         return;
     }
     if pat.kind == P_BIND {
@@ -4716,7 +4752,48 @@ fn try_option(inout ck: Ck, ex: Ex, payload: u32) -> u32 {
         );
         return hole;
     }
+    if !option_try_rewrite_is_clean(inout ck, result) {
+        ck.skip = true;
+        return hole;
+    }
+    ck.option_tries.push(ex.start);
+    ck.option_tries.push(ex.end);
     payload
+}
+
+// Whether the `return None` Rust's rewrite of this `?` (`try_option::desugar`,
+// checked again as ordinary code) adds no diagnostic this port does not
+// compute: the result is declared (an inferred one joins every return), no
+// clause, region, handled body or closure sits between the `?` and its
+// function (E0213, E0402, the closure's own result), no `inout` argument loan
+// is open (E0402 'return' crosses an active inout argument loan), and no
+// owned linear binding is live (E0302: it must be consumed on every
+// returning path).
+fn option_try_rewrite_is_clean(inout ck: Ck, result: u32) -> bool {
+    let hole = ck.ctx.types.infer;
+    if result == hole || result == NONE32 {
+        return false;
+    }
+    if ck.no_return != 0 || ck.handlers != 0 || ck.frames.len() != 0 || ck.inout_loans != 0 {
+        return false;
+    }
+    let barrier = match ck.barriers.try_get(wrapping_sub(ck.barriers.len(), 1)) {
+        Option::Some(kind) => kind,
+        Option::None => BARRIER_FUNCTION,
+    };
+    if barrier != BARRIER_FUNCTION {
+        return false;
+    }
+    for i in 0..ck.env.len() {
+        let local = binding(in ck, n32(i));
+        if local.pass != P_IN
+            && local.pass != P_INOUT
+            && mode(inout ck, local.ty) == TyMode::Linear
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // `Checker::constrain_literals`.
@@ -5113,6 +5190,33 @@ fn for_view(inout ck: Ck, ex: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
+// Whether every item of the tuple literal `iter` is an unsuffixed integer
+// literal (its recorded type is a literal range).
+fn literal_tuple(in ck: Ck, iter: Ex) -> bool {
+    for i in 0..w(iter.n) {
+        let ty = u32_at(in ck.ex_types, w(ck.kid(add(w(iter.a), i))));
+        if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Lit {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether a resolved binding type is certainly not iterable
+// (`Checker::for_sequence`'s E0213): not a sequence, slice or array, with no
+// `next` or `into_stream` for a stream, inherent or declared by any trait.
+fn not_iterable(inout ck: Ck, ty: u32) -> bool {
+    if is_seq(in ck, ty) || is_slice(in ck, ty) || array_element(in ck, ty) != NONE32 {
+        return false;
+    }
+    let next = ck.ctx.names.intern(in STREAM_NEXT.as_bytes());
+    let into = ck.ctx.names.intern(in STREAM_INTO.as_bytes());
+    if trait_method(in ck, next) || trait_method(in ck, into) {
+        return false;
+    }
+    inherent_index(inout ck, ty, next) == NONE32 && inherent_index(inout ck, ty, into) == NONE32
+}
+
 // Whether the tuple literal `iter` holds only string literals
 // (`Plan::StaticText`: literals only, so selecting one per iteration delays
 // no effect).
@@ -5123,6 +5227,39 @@ fn static_text_items(in ck: Ck, iter: Ex) -> bool {
         }
     }
     true
+}
+
+// `for b in [97, 255]`: unsuffixed elements take the kind of the loop
+// variable's uses (`literal_element`), as a range's bounds do, else their
+// default kind (`Checker::for_sequence`).
+fn for_literal_array(inout ck: Ck, ex: Ex, iter: Ex, actual: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let first = u32_at(in ck.ex_types, w(ck.kid(w(iter.a))));
+    let hinted = literal_element(in ck, ex.y);
+    if hinted == NONE32 {
+        open_literal_bindings(inout ck, ex.y, first);
+    }
+    let element = if hinted != NONE32 {
+        hinted
+    } else {
+        default_type(inout ck.ctx.types, first)
+    };
+    if int_kind(in ck, element) == NONE32 || unresolved(in ck.ctx.types, element) {
+        ck.skip = true;
+        return hole;
+    }
+    let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..w(iter.n) {
+        parts.push(element);
+    }
+    let array_ty = ck.ctx.types.tuple(in parts);
+    // The whole literal is checked against the array of that kind.
+    expect_type(inout ck, array_ty, actual, iter.start, iter.end);
+    for i in 0..w(iter.n) {
+        constrain_literals(inout ck, ck.kid(add(w(iter.a), i)), element);
+    }
+    record(inout ck, ex.x, array_ty);
+    for_body(inout ck, ex, element)
 }
 
 // `for t in ["a", "bc"]`: the loop variable is `Str`, each item a static
@@ -5150,6 +5287,9 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     }
     if iter.kind == E_TUPLE && iter.n > 0 {
         let actual = expr(inout ck, ex.x);
+        if !ck.skip && literal_tuple(in ck, iter) {
+            return for_literal_array(inout ck, ex, iter, actual);
+        }
         let element = if ck.skip {
             NONE32
         } else {
@@ -5185,8 +5325,8 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     // An integer place is not iterable (`Checker::for_sequence`'s E0213);
     // the body is then checked with an open loop variable.
     if iter.kind == E_NAME
-        && int_kind(in ck, b.ty) != NONE32
         && !unresolved(in ck.ctx.types, b.ty)
+        && (int_kind(in ck, b.ty) != NONE32 || not_iterable(inout ck, b.ty))
     {
         fail(
             inout ck,
@@ -5239,15 +5379,9 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
-// The item type of a stream: the iterable is a bare binding whose type has
-// the inherent method `next(inout self) -> Option[T]` (a generator frame), or
-// NONE32 for any other iterable (`Checker::stream_plan` without the
-// `into_stream` conversion).
-fn stream_item(inout ck: Ck, iter: Ex, e: u32) -> u32 {
-    if iter.kind != E_NAME || iter.y != 0 {
-        return NONE32;
-    }
-    let ty = peek_type(inout ck, e);
+// The item type of a stream type: it has the inherent method
+// `next(inout self) -> Option[T]` (a generator frame), or NONE32.
+fn next_item(inout ck: Ck, ty: u32) -> u32 {
     if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Named {
         return NONE32;
     }
@@ -5277,24 +5411,105 @@ fn stream_item(inout ck: Ck, iter: Ex, e: u32) -> u32 {
     ck.ctx.types.arg(result, 0)
 }
 
+// The stream an iterable of type `ty` converts to: its inherent
+// `into_stream(sink self) -> S`, or NONE32 (`Checker::stream_plan`'s
+// conversion).
+fn stream_conversion(inout ck: Ck, ty: u32) -> u32 {
+    if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Named {
+        return NONE32;
+    }
+    let into = ck.ctx.names.intern(in STREAM_INTO.as_bytes());
+    let f = inherent_index(inout ck, ty, into);
+    if f == NONE32 {
+        return NONE32;
+    }
+    let sig = ck.fsig(f);
+    if sig.param_count != 1 || sig.generic_count != 0 {
+        return NONE32;
+    }
+    let sink_self = match ck.params.try_get(w(sig.param_start)) {
+        Option::Some(p) => p.pass == P_SINK,
+        Option::None => false,
+    };
+    if !sink_self || ck.ctx.types.kind(sig.result) != TyKind::Named {
+        return NONE32;
+    }
+    sig.result
+}
+
+// The item type of a stream: the iterable is a bare binding whose type is a
+// stream, or converts to one with `into_stream`; NONE32 for any other
+// iterable.
+fn stream_item(inout ck: Ck, iter: Ex, e: u32) -> u32 {
+    if iter.kind != E_NAME || iter.y != 0 {
+        return NONE32;
+    }
+    let ty = peek_type(inout ck, e);
+    let item = next_item(inout ck, ty);
+    if item != NONE32 {
+        return item;
+    }
+    let source = stream_conversion(inout ck, ty);
+    next_item(inout ck, source)
+}
+
 // A `for` over an owned stream: the loop variable binds each item.
-fn for_stream(inout ck: Ck, ex: Ex, item: u32) -> u32 {
-    ck.stream_iters.push(ck.ex(ex.x).start);
+// An iterable that is a call is typed first: only a call whose result
+// converts with `into_stream` is followed (item NONE32 before typing).
+fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
+    let start = ck.ex(ex.x).start;
     let actual = expr(inout ck, ex.x);
+    let mut item = known_item;
+    if known_item == NONE32 && !ck.skip {
+        let converted = stream_conversion(inout ck, actual);
+        item = if next_item(inout ck, actual) == NONE32 {
+            next_item(inout ck, converted)
+        } else {
+            NONE32
+        };
+        if item == NONE32 {
+            ck.skip = true;
+        }
+    }
     if !ck.skip && mode(inout ck, actual) == TyMode::Copy {
         ck.skip = true;
     }
+    // A converted stream (`into_stream`) must itself be a plain affine value:
+    // a linear one needs the witness rows below, a linear iterable moves
+    // into the conversion.
+    let source = stream_conversion(inout ck, actual);
+    if !ck.skip
+        && source != NONE32
+        && next_item(inout ck, actual) == NONE32
+        && (mode(inout ck, source) != TyMode::Affine || mode(inout ck, actual) != TyMode::Affine)
+    {
+        ck.skip = true;
+    }
     // An owned linear stream needs an exhaustion witness (E0302 in Rust's
-    // `for_sequence`); without one the answer is a decline.
+    // `for_sequence`): without one the loop does not consume it and its
+    // body is checked with an open loop variable.
     if !ck.skip && mode(inout ck, actual) == TyMode::Linear {
         let witness = ck.ctx.names.intern(in GENERATOR_EXHAUST_METHOD.as_bytes());
         if inherent_index(inout ck, actual, witness) == NONE32 {
-            ck.skip = true;
+            let iter = ck.ex(ex.x);
+            fail(
+                inout ck,
+                "E0302 an owned linear stream needs an exhaustion witness; iterate it with 'inout'",
+                0,
+                0,
+                0,
+                iter.start,
+                iter.end
+            );
+            ck.stream_failed.push(start);
+            let hole = ck.ctx.types.infer;
+            return for_body(inout ck, ex, hole);
         }
     }
     if ck.skip {
         return ck.ctx.types.infer;
     }
+    ck.stream_iters.push(start);
     for_body(inout ck, ex, item)
 }
 
@@ -5303,6 +5518,9 @@ fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let iter = ck.ex(ex.x);
+    if iter.kind == E_CALL && shared_view_base(in ck, ex.x) == NONE32 {
+        return for_stream(inout ck, ex, NONE32);
+    }
     if iter.kind != E_RANGE {
         let item = stream_item(inout ck, iter, ex.x);
         if item != NONE32 {
@@ -5645,7 +5863,7 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
 // round recorded for `e`, which Rust's fixed-point loop reaches. Here `e`
 // is checked once ahead of its real check, and that check's diagnostics
 // are dropped (the real check reports them).
-fn previous_pass_type(inout ck: Ck, e: u32) -> u32 {
+pub fn previous_pass_type(inout ck: Ck, e: u32) -> u32 {
     let out_mark = ck.r#out.len();
     let errors = ck.errors;
     let ty = expr(inout ck, e);
@@ -5963,6 +6181,79 @@ fn table_function(inout ck: Ck, name: u32) -> u32 {
     fn_index(in ck, constant)
 }
 
+// Whether `name` is a callee no call rule of `Checker::dispatch_call` can
+// know: a plain identifier (every intrinsic the checker answers has been
+// tried by now), or a path `Head::rest` whose head is a capitalized name that
+// is no declared effect and none of the intrinsic namespaces. Such a call
+// types its callee as a name (E0201) and then finds no function to call
+// (E0206): a foreign library's `Lib::op` when its `.vsys` is not loaded.
+fn unknown_callee(inout ck: Ck, name: u32) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout text);
+    let mut head = ChunkSeq::new[u8]();
+    let mut separated = false;
+    let mut previous_colon = false;
+    for i in 0..text.len() {
+        let byte = u8_at(in text, i);
+        if byte == COLON {
+            if previous_colon {
+                separated = true;
+                break;
+            }
+            previous_colon = true;
+        } else {
+            if previous_colon {
+                return false;
+            }
+            head.push(byte);
+        }
+    }
+    if head.len() == 0 {
+        return false;
+    }
+    let first = u8_at(in head, 0);
+    for i in 0..head.len() {
+        let byte = u8_at(in head, i);
+        let alnum = (byte >= UPPER_A && byte <= UPPER_Z)
+            || (byte >= LOWER_A && byte <= LOWER_Z)
+            || (byte >= DIGIT_ZERO && byte <= DIGIT_NINE)
+            || byte == UNDERSCORE;
+        if !alnum {
+            return false;
+        }
+    }
+    if !separated {
+        // The whole text is one identifier.
+        return head.len() == text.len() && (first < DIGIT_ZERO || first > DIGIT_NINE);
+    }
+    if first < UPPER_A || first > UPPER_Z {
+        return false;
+    }
+    let known = ck.ctx.names.lookup(in head.as_slice());
+    if known != NONE32 && effect_decl(in ck, known).name != NONE32 {
+        return false;
+    }
+    // `Trait::method(..)`: a trait method the driver answers (or queries).
+    let mut rest = ChunkSeq::new[u8]();
+    let mut last = 0;
+    for i in 0..text.len() {
+        if u8_at(in text, i) == COLON {
+            last = wrapping_add(i, 1);
+        }
+    }
+    for i in last..text.len() {
+        rest.push(u8_at(in text, i));
+    }
+    let method = ck.ctx.names.lookup(in rest.as_slice());
+    if method != NONE32 && trait_method(in ck, method) {
+        return false;
+    }
+    ! text_is(in head, REGION_EFFECT)
+        && !text_is(in head, TILED_SEQ_HEAD)
+        && !text_is(in head, SEQ_HEAD)
+        && !text_is(in head, BOX_HEAD)
+}
+
 // Whether the path `name` has `REGION_EFFECT` before its first `::`.
 fn is_region_path(inout ck: Ck, name: u32) -> bool {
     let mut text = ChunkSeq::new[u8]();
@@ -5970,11 +6261,106 @@ fn is_region_path(inout ck: Ck, name: u32) -> bool {
     starts_with(in text, REGION_PATH)
 }
 
-fn call_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+// The arguments of a call whose callee has no type are never checked: every
+// expression inside them becomes `E_OTHER`, so no walk over the whole
+// expression table reads them as part of the function.
+fn drop_unchecked_arguments(inout ck: Ck, ex: Ex) {
+    for k in 0..w(ex.n) {
+        let arg = ck.arg(add(w(ex.a), k));
+        drop_unchecked_expr(inout ck, arg.expr);
+    }
+}
+
+// Every expression inside `e` becomes `E_OTHER` (see above).
+pub fn drop_unchecked_expr(inout ck: Ck, e: u32) {
+    let inner = ck.ex(e);
+    for j in 0..ck.exs.len() {
+        let node = ck.ex(n32(j));
+        if node.start >= inner.start && node.end <= inner.end && node.kind != E_OTHER {
+            let mut gone = node;
+            gone.kind = E_OTHER;
+            let dropped = ck.exs.try_set(j, gone);
+        }
+    }
+}
+
+// A call the checker cannot resolve: the callee is checked as a value (an
+// unknown name or field, E0201 or E0202) and is not callable (E0206). The
+// arguments are never checked, so the ownership walks must not see them
+// either: the call keeps none.
+fn untyped_call(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let callee = ck.ex(ex.x);
     if callee.kind == E_FIELD {
-        return method_call(inout ck, ex, callee, expected);
+        // A view of a value of no type is a receiver, not a call argument
+        // (`Checker::slice_view`).
+        let view = ck.ex(callee.x);
+        if view.kind == E_INDEX && view.y != 0 {
+            error(
+                inout ck,
+                "E1521 a slice is a second-class borrow: write it directly as an 'in' or 'inout' call argument",
+                view.start,
+                view.end
+            );
+        }
+    }
+    let callee_ty = expr(inout ck, ex.x);
+    if ck.skip {
+        return hole;
+    }
+    drop_unchecked_arguments(inout ck, ex);
+    let mut unchecked = ex;
+    unchecked.n = 0;
+    let kept = ck.exs.try_set(w(e), unchecked);
+    let owned = ck.frozen_facts.try_set(w(ex.x), FROZEN_UNTYPED_CALLEE);
+    error(inout ck, "E0206 _ is not callable", ex.start, ex.end);
+    hole
+}
+
+// Whether the callee of the method call `ex` is a place of a bound root
+// whose field path (the method included) names no field of a named type: a
+// method of no trait, so the checker reads the callee as an unknown field.
+fn unknown_place_method(inout ck: Ck, ex: Ex) -> bool {
+    let callee = ck.ex(ex.x);
+    if trait_method(in ck, callee.y) {
+        return false;
+    }
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, ex.x, inout path);
+    if root == NONE32 {
+        // A view `x[a..b]` of a binding of no type: the checker reads the
+        // callee as an unknown field of the view.
+        let view = ck.ex(callee.x);
+        if view.kind != E_INDEX || view.y == 0 {
+            return false;
+        }
+        let base = ck.ex(view.x);
+        if base.kind != E_NAME || base.y != 0 {
+            return false;
+        }
+        let at = lookup(in ck, base.x);
+        return at != NONE32 && binding(in ck, at).ty == ck.ctx.types.infer;
+    }
+    if path.len() == 0 {
+        return false;
+    }
+    let bind = lookup(in ck, root);
+    if bind == NONE32 {
+        return false;
+    }
+    let root_ty = binding(in ck, bind).ty;
+    let root_kind = ck.ctx.types.kind(root_ty);
+    if root_kind != TyKind::Named && root_kind != TyKind::Infer {
+        return false;
+    }
+    field_path(inout ck, root_ty, in path) == NONE32
+}
+
+fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let callee = ck.ex(ex.x);
+    if callee.kind == E_FIELD {
+        return method_call(inout ck, e, ex, callee, expected);
     }
     if callee.kind == E_NAME
         && lookup(in ck, callee.x) == NONE32
@@ -6135,6 +6521,12 @@ fn call_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 }
             }
         }
+        if unknown_callee(inout ck, callee.x) {
+            // The callee is typed as a name (E0201) and has no type to call
+            // (E0206); the arguments are never checked, so the ownership
+            // walks must not see them either: the call keeps none.
+            return untyped_call(inout ck, e, ex);
+        }
         // Other intrinsics, effect operations and unanswered trait calls.
         ck.skip = true;
         return hole;
@@ -6276,7 +6668,7 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
 // the place's, or for a literal or call receiver `receiver_type`.
 // Region and capability operations, the sequence, tiled and array methods
 // and trait methods are not ported yet and skip the function.
-fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
+fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let root = place_of(in ck, callee.x, inout path);
@@ -6347,6 +6739,9 @@ fn method_call(inout ck: Ck, ex: Ex, callee: Ex, expected: u32) -> u32 {
             || (receiver_ty == hole && root == NONE32))
     {
         return to_bits_method(inout ck, ex, callee);
+    }
+    if !ck.skip && receiver_ty == hole && unknown_place_method(inout ck, ex) {
+        return untyped_call(inout ck, e, ex);
     }
     // Rust resolves a method on a receiver that is not a place only through
     // `receiver_type`'s declared type; a call's result it cannot name (a
@@ -6519,21 +6914,26 @@ fn array_len_call(inout ck: Ck, callee: Ex) -> bool {
     true
 }
 
-// `Checker::boxed_element_place` for an `inout` lend: a boxed object
-// (§7.3) element `s[i]` of a place, lent to an object parameter (a vtable
-// stub's receiver `$Self` or a `dyn` parameter).
+// `Checker::boxed_element_place` for an `inout` lend: an element `s[i]` of
+// a sequence or slice place. A boxed object (§7.3) element is lent only to
+// an object parameter (a vtable stub's receiver `$Self` or a `dyn`
+// parameter); any other element is lent in place.
 fn boxed_element_place(inout ck: Ck, arg: u32, param: ParamSig) -> bool {
     let arg_ex = ck.ex(arg);
     let base_ty = peek_type(inout ck, arg_ex.x);
     if ck.skip || !is_seq_or_slice(in ck, base_ty) {
         return false;
     }
-    if boxed_object(in ck, seq_elem(in ck, base_ty)) == NONE32 {
-        return false;
-    }
+    let elem_ty = seq_elem(in ck, base_ty);
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     if place_of(in ck, arg_ex.x, inout path) == NONE32 {
         return false;
+    }
+    if boxed_object(in ck, elem_ty) == NONE32 {
+        // Any other element of a sequence or slice place is lent `inout`
+        // in place (`Place::element`): the call borrows that element of
+        // the sequence. An element of unknown type is not.
+        return elem_ty != ck.ctx.types.infer;
     }
     let param_node = ck.ctx.types.node(param.ty);
     if param_node.kind != TyKind::Named || param_node.n != 0 {
@@ -6868,6 +7268,21 @@ fn apply_args(
     in types: ChunkSeq[u32],
     inout vars: Vars
 ) -> u32 {
+    // The loans this call's `inout` arguments open end with the call.
+    let loans = ck.inout_loans;
+    let result = apply_args_loaned(inout ck, sig, ex, receiver, in types, inout vars);
+    ck.inout_loans = loans;
+    result
+}
+
+fn apply_args_loaned(
+    inout ck: Ck,
+    sig: FnSig,
+    ex: Ex,
+    receiver: u32,
+    in types: ChunkSeq[u32],
+    inout vars: Vars
+) -> u32 {
     // This call's own flag: calls in the arguments are not value calls.
     let value_callee = ck.value_callee;
     ck.value_callee = false;
@@ -6969,9 +7384,12 @@ fn apply_args(
                 ck.skip = true;
                 return hole;
             }
-            // `boxed_element_place`: the boxed object element of a place
-            // is lent in place (`Place::element`).
+            // `boxed_element_place`: the element of a place is lent in
+            // place (`Place::element`), borrowing the sequence `inout`.
             place = 0;
+            let mut base_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let root = place_of(in ck, arg_ex.x, inout base_path);
+            mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
         }
         if param.pass == P_INOUT && place == NONE32 {
             error(inout ck, "E0300 inout argument requires a place", arg_ex.start, arg_ex.end);
@@ -7020,7 +7438,7 @@ fn apply_args(
             return hole;
         }
         ck.lent_closure = NONE64;
-        if receiver == NONE32 && !value_callee && param.pass == P_IN && !projected {
+        if !value_callee && param.pass == P_IN && !projected {
             mark_shared_view_operand(inout ck, arg.expr, checked_arg);
         }
         let checked = if lent {
@@ -7064,6 +7482,9 @@ fn apply_args(
             );
         }
         actuals.push(actual);
+        if param.pass == P_INOUT {
+            ck.inout_loans = inc(ck.inout_loans);
+        }
         let want = if has_row_type(in ck, param.ty) {
             capability_target(inout ck, sig, param.ty, in vars)
         } else {
@@ -7259,6 +7680,7 @@ fn run_body(
     probe: bool
 ) {
     ck.skip = sig_index == NONE32;
+    ck.inout_loans = 0;
     begin_run(inout ck.facts, body);
     ck.env.truncate(0);
     ck.r#out.truncate(body_mark);
