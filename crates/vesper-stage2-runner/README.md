@@ -32,6 +32,10 @@ yet.
   then the packed sources (`sources::preload`) and frozen tables.
 - memory 1 (`env.mem_slabs`, shared): the slab pool; `env.vesper_mem_decommit`
   releases a page range back to the OS (zero on the next touch).
+- A module with a single shared memory imports it as `env.memory`: the runner
+  treats it as the world memory (the wasm backend's layout, #6877). After
+  thread 0's entry returns, the runner calls the module's `vesper_pool_stop`
+  export, if any, before it shuts the workers down.
 - A module-local, non-shared memory is fresh in every thread's instance:
   lock-free per-thread scratch.
 - `wasi.thread-spawn(start_arg) -> tid` starts a worker: a new `Store` and a

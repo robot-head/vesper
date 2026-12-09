@@ -11,9 +11,9 @@
 use crate::ctl::{CTL_SHUTDOWN, WASM_PAGE_BYTES};
 use crate::shared::{
     ABORT_NUDGE_MS, DECOMMIT_IMPORT, DEFAULT_MAX_THREADS, ENV_MODULE, EPOCH_TRAP_TICKS,
-    FIRST_WORKER_TID, MEM_SLABS, MEM_WORLD, SHUTDOWN_GRACE_MS, SPAWN_FAILED, SharedEnv,
-    THREAD_SPAWN_IMPORT, THREAD_SPAWN_MODULE, THREAD_STACK_BYTES, THREAD_START_EXPORT,
-    shared_memory_for,
+    FIRST_WORKER_TID, MEM_SINGLE, MEM_SLABS, MEM_WORLD, POOL_STOP_EXPORT, SHUTDOWN_GRACE_MS,
+    SPAWN_FAILED, SharedEnv, THREAD_SPAWN_IMPORT, THREAD_SPAWN_MODULE, THREAD_STACK_BYTES,
+    THREAD_START_EXPORT, shared_memory_for,
 };
 use crate::wasi::WasiHost;
 use std::path::PathBuf;
@@ -114,7 +114,11 @@ pub fn run(module_bytes: &[u8], opts: &RunOptions) -> Result<RunReport, String> 
     let started = Instant::now();
     let engine = build_engine(opts).map_err(|e| format!("engine: {e:?}"))?;
     let module = Module::new(&engine, module_bytes).map_err(|e| format!("module: {e:?}"))?;
-    let mem_world = shared_memory_for(&engine, &module, MEM_WORLD).map_err(|e| format!("{e:?}"))?;
+    let mem_world = match shared_memory_for(&engine, &module, MEM_WORLD) {
+        Ok(None) => shared_memory_for(&engine, &module, MEM_SINGLE),
+        other => other,
+    }
+    .map_err(|e| format!("{e:?}"))?;
     let mem_slabs = shared_memory_for(&engine, &module, MEM_SLABS).map_err(|e| format!("{e:?}"))?;
     let shared = Arc::new(SharedEnv {
         engine: engine.clone(),
@@ -188,6 +192,7 @@ fn build_linker(
     );
     for (name, mem) in [
         (MEM_WORLD, &shared.mem_world),
+        (MEM_SINGLE, &shared.mem_world),
         (MEM_SLABS, &shared.mem_slabs),
     ] {
         if let Some(m) = mem {
@@ -247,6 +252,11 @@ fn run_thread(rt: &Arc<Runtime>, tid: i32, entry: Entry<'_>) -> Result<i64, Stri
                 let mut results: Vec<Val> =
                     func.ty(&store).results().map(|_| Val::I32(0)).collect();
                 func.call(&mut store, &[], &mut results)?;
+                // A module with its own worker pool stops it before the
+                // host shuts the threads down.
+                if let Some(stop) = instance.get_func(&mut store, POOL_STOP_EXPORT) {
+                    stop.call(&mut store, &[], &mut [])?;
+                }
                 Ok(match results.first() {
                     Some(Val::I32(v)) => i64::from(*v),
                     Some(Val::I64(v)) => *v,
