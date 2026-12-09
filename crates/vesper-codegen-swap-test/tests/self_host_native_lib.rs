@@ -980,7 +980,7 @@ fn clif_pass_scripts(
     schedule: &[u64],
     steps: &check_harness::Entry,
     vectorize: &check_harness::Entry,
-) -> Result<Vec<EditStage>, String> {
+) -> Result<(Vec<EditStage>, ir::Function), String> {
     use vesper_cranelift_sys::clif_words;
     let mut g = func.clone();
     let mut stages = vec![];
@@ -1020,7 +1020,7 @@ fn clif_pass_scripts(
         script: script.to_vec(),
         words: le_words(&clif_words::encode(&g, true)),
     });
-    Ok(stages)
+    Ok((stages, g))
 }
 
 /// The edit scripts of the CLIF passes (SH7 step 4, #6825): for every
@@ -1057,7 +1057,7 @@ fn cranelift_native_applies_the_same_clif_edits() {
             let fail = |why: String| format!("{library} function {n}: {why}");
             functions += 1;
             let stages = match clif_pass_scripts(&t.func, &schedule, &steps, &vectorize) {
-                Ok(stages) => stages,
+                Ok((stages, _)) => stages,
                 Err(why) => {
                     failures.push(fail(format!("Cranelift's replay of the scripts: {why}")));
                     continue;
@@ -1117,6 +1117,195 @@ fn cranelift_native_applies_the_same_clif_edits() {
     );
     failures.truncate(EDITS_REPORTED);
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+/// The index the first helper of the cold outliner differential gets: the
+/// functions the module has declared before it.
+const FIRST_HELPER_INDEX: u64 = 3;
+
+/// What the function words leave out of `func`, as
+/// packages/vesper-cranelift-native/src/replay.ves `entity_summary` writes
+/// it: the name's index, the signatures, the external functions and the
+/// user names.
+fn entity_summary(func: &ir::Function) -> Vec<u64> {
+    use vesper_cranelift_sys::clif_words::type_code;
+    let mut s = vec![match &func.name {
+        ir::UserFuncName::User(u) => u64::from(u.index),
+        _ => 0,
+    }];
+    let sigs: Vec<_> = func.dfg.signatures.values().collect();
+    s.push(sigs.len() as u64);
+    for sig in sigs {
+        s.push(sig.params.len() as u64);
+        s.extend(sig.params.iter().map(|p| type_code(p.value_type)));
+        s.push(sig.returns.len() as u64);
+        s.extend(sig.returns.iter().map(|p| type_code(p.value_type)));
+    }
+    let exts: Vec<_> = func.dfg.ext_funcs.values().collect();
+    s.push(exts.len() as u64);
+    for e in exts {
+        match &e.name {
+            ir::ExternalName::User(r) => {
+                let n = &func.params.user_named_funcs()[*r];
+                s.extend([0, u64::from(n.namespace), u64::from(n.index)]);
+            }
+            _ => s.extend([1, 0, 0]),
+        }
+        s.push(u64::from(e.signature.as_u32()));
+        s.push(u64::from(e.colocated));
+    }
+    let names: Vec<_> = func.params.user_named_funcs().values().collect();
+    s.push(names.len() as u64);
+    s.extend(
+        names
+            .iter()
+            .map(|n| u64::from(n.namespace) << 32 | u64::from(n.index)),
+    );
+    s
+}
+
+/// `[len, words..., len, summary...]` of `func`, as the replay writes it.
+fn function_block(func: &ir::Function) -> Vec<u64> {
+    use vesper_cranelift_sys::clif_words;
+    let words = le_words(&clif_words::encode(func, true));
+    let summary = entity_summary(func);
+    let mut block = vec![words.len() as u64];
+    block.extend(words);
+    block.push(summary.len() as u64);
+    block.extend(summary);
+    block
+}
+
+/// The cold outliner (SH7 step 4, #6825): for every function the driver
+/// built through the shim, after the CLIF passes, the Vesper outliner's
+/// script is applied by `@vesper/cranelift-native`'s `outline_cold` on the
+/// function it replayed and by `clif_outline::apply_outline` on Cranelift's
+/// in a module that has declared [`FIRST_HELPER_INDEX`] functions. The
+/// parent and every helper must have the same words, names, signatures and
+/// external functions.
+#[test]
+fn cranelift_native_outlines_the_same_cold_regions() {
+    use vesper_cranelift_sys::{clif_outline, clif_words};
+    use vesper_cranelift_sys::{cranelift_module::default_libcall_names, cranelift_object};
+    let native = check_harness::Package::load(CRANELIFT_NATIVE).entry("clif_outline_trace", true);
+    let schedule_entry = check_harness::Package::load("packages/vesper-native-clif-opt")
+        .entry("clif_opt_pass_steps_words", true);
+    let steps = check_harness::Package::load("packages/vesper-native-clif-opt")
+        .entry("clif_opt_run_words", true);
+    let vectorize = check_harness::Package::load("packages/vesper-native-vectorize")
+        .entry("vectorize_words", true);
+    let outliner = check_harness::Package::load("packages/vesper-native-cold-outline")
+        .entry("outline_words", true);
+    let schedule = schedule_entry.words(&[]);
+    let isa = x86_isa(&[]);
+    let ptr = isa.pointer_type();
+    let only = std::env::var("VESPER_WORDS_ONLY").ok();
+    let (mut functions, mut outlined, mut helpers_made) = (0, 0, 0);
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        if only.as_deref().is_some_and(|o| o != *library) {
+            continue;
+        }
+        let Ok((_, record)) = rust_build_passes_on(library, source) else {
+            continue;
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        for (n, t) in traced.iter().enumerate() {
+            let fail = |why: String| format!("{library} function {n}: {why}");
+            functions += 1;
+            let (stages, after) = match clif_pass_scripts(&t.func, &schedule, &steps, &vectorize) {
+                Ok(x) => x,
+                Err(why) => {
+                    failures.push(fail(format!("Cranelift's replay of the scripts: {why}")));
+                    continue;
+                }
+            };
+            let script = outliner.words(&clif_words::encode_with(&after, false, Some(ptr)));
+            // Cranelift's side.
+            let mut module = cranelift_object::ObjectModule::new(
+                cranelift_object::ObjectBuilder::new(isa.clone(), "cold", default_libcall_names())
+                    .expect("an object builder"),
+            );
+            for _ in 0..FIRST_HELPER_INDEX {
+                let sig = module.make_signature();
+                module
+                    .declare_anonymous_function(&sig)
+                    .expect("an anonymous function");
+            }
+            let mut parent = after.clone();
+            let made = match clif_outline::apply_outline(&mut module, "f", &mut parent, &script) {
+                Ok(made) => made,
+                Err(why) => {
+                    failures.push(fail(format!("Cranelift's outliner: {why}")));
+                    continue;
+                }
+            };
+            let mut expected = vec![made.len() as u64];
+            expected.extend(function_block(&parent));
+            for (_, _, helper) in made.iter().rev() {
+                expected.extend(function_block(helper));
+            }
+            // The Vesper side: the trace, the pass scripts, the outline
+            // script, the first helper's index and the words' flags.
+            let mut input: Vec<u64> = vec![t.calls.len() as u64];
+            input.extend(&t.calls);
+            input.push(stages.len() as u64);
+            for stage in &stages {
+                input.push(stage.script.len() as u64);
+                input.extend(&stage.script);
+            }
+            input.push(script.len() as u64);
+            input.extend(&script);
+            input.push(FIRST_HELPER_INDEX);
+            input.push(words_flags::SIMD);
+            let bytes: Vec<u8> = input.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let answer = native.words(&bytes);
+            if answer.first() != Some(&cranelift_native::REPLAYED) {
+                failures.push(fail(format!("the replay answered {:?}", answer.first())));
+                continue;
+            }
+            let split = (1 + stages.len()).min(answer.len());
+            let (passes, rest) = answer[1..].split_at(split - 1);
+            if passes.iter().any(|&s| s != 0) || rest.is_empty() {
+                failures.push(fail(format!("a pass script failed: {passes:?}")));
+                continue;
+            }
+            if rest[0] != 0 {
+                failures.push(fail(format!(
+                    "outline_cold failed with code {} at word {}; Cranelift outlined {}",
+                    rest[0] & EDIT_ERROR_MASK,
+                    rest[0] >> EDIT_ERROR_BITS,
+                    made.len()
+                )));
+                continue;
+            }
+            if let Some(d) = first_word_difference(&rest[1..], &expected) {
+                failures.push(fail(format!("the outlined functions: {d}")));
+                continue;
+            }
+            if !made.is_empty() {
+                outlined += 1;
+                helpers_made += made.len();
+            }
+        }
+    }
+    eprintln!(
+        "cranelift-native cold outliner: {functions} functions, {outlined} outlined into {helpers_made} helpers, {} differ",
+        failures.len()
+    );
+    assert!(
+        functions > 0,
+        "the driver built no functions through the shim"
+    );
+    failures.truncate(EDITS_REPORTED);
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    assert!(
+        only.is_some() || helpers_made > 0,
+        "the corpus outlines nothing, so the differential checks nothing"
+    );
 }
 
 /// The target bits of @vesper/cranelift-native's machine differential
