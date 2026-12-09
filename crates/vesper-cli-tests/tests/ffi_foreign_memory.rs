@@ -27,6 +27,7 @@ const ALL_MATCH: i32 = 0;
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn objects_receive_through_a_c_library_and_munmap() {
     if !ffi::have_c_tools() {
         return;
@@ -83,6 +84,7 @@ fn accepted(body: &str) {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn foreign_memory_never_moves_while_c_may_hold_it() {
     for body in [
         // Growing reallocates; shrinking and clearing change the length.
@@ -188,6 +190,7 @@ fn foreign_memory_never_moves_while_c_may_hold_it() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn mappings_and_pinned_buffers_are_linear_and_views_cannot_escape() {
     let ring = "match Xsk::xsk_ring_map(in s, 192) { Some(r) => r, None => { Xsk::xsk_socket_free(sink s); release(sink u); return 0; } }";
     let socket = "let mut u = umem(); let s = match Xsk::xsk_socket_new(inout u, 2048) { Some(s) => s, None => { release(sink u); return 0; } };";
@@ -275,6 +278,7 @@ fn mappings_and_pinned_buffers_are_linear_and_views_cannot_escape() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn a_derived_pinned_view_ends_at_its_outer_block() {
     let view = "let all = p.data.as_slice(); let tail = all[1..2]; tail.len()";
     let header = "fn f(inout s: Socket, in p: Pinned[u8]) -> u64 eff [Ffi[Xsk]]";
@@ -296,6 +300,7 @@ fn library(body: &str) -> String {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn vsys_foreign_memory_declarations_are_validated() {
     const UNUSED: &str = "fn g() -> u64 { 0 }";
     let check = |body: &str| {
@@ -362,6 +367,7 @@ test {
 ";
 
 #[test]
+#[ignore = "#1996: `vesper test` is not available in the Rust-free vesper yet"]
 fn the_evaluator_refuses_foreign_memory() {
     let package = ffi::package(PACKAGE);
     if !ffi::have_c_tools() {

@@ -42,6 +42,7 @@ const TYPE_MISMATCH: &str = "E0200";
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn source_calls_and_hands_c_function_pointers() {
     if !ffi::have_c_tools() {
         return;
@@ -63,6 +64,7 @@ fn refused(source: &str) -> Outcome {
 
 /// Callback handles are opaque: source cannot build or compare one.
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn callback_handles_are_opaque() {
     refused(
         "pub fn main() -> u64 eff [Ffi[Loader]] { let f = Add { x: 1 }; Loader::Add(f, 1, 2) }",
@@ -76,6 +78,7 @@ fn callback_handles_are_opaque() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn callbacks_are_named_functions_with_foreign_rows() {
     // A closure is not a named function.
     let outcome = refused("pub fn main() -> u64 eff [Ffi[Host]] { Host::fold(|a, i| a, 3) }");

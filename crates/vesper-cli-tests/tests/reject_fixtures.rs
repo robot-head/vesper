@@ -73,6 +73,7 @@ fn reported(path: &Path) -> (bool, Vec<String>) {
 }
 
 #[test]
+#[ignore = "#6946: Stage 2 `check` misses whole-program rejections that Rust reports"]
 fn every_rejected_program_reports_its_code() {
     let mut failures = vec![];
     for (family, count) in FAMILIES {

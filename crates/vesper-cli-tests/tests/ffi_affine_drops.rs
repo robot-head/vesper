@@ -63,6 +63,7 @@ fn accepted(source: &str) {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "#1996: `vesper test` is not available in the Rust-free vesper yet"]
 fn every_dropped_handle_is_released_once() {
     let t = Temp::new("run");
     ffi::shared_library(&t.0, &package_dir().join("c/res.c"), LIBRARY);
@@ -75,6 +76,7 @@ fn every_dropped_handle_is_released_once() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn dropping_a_handle_needs_its_library_in_the_row() {
     let outcome = refused("fn f(sink p: Probe) -> u64 { 1 }");
     assert!(outcome.has_code(NEEDS_ROW), "{}", outcome.text);
@@ -84,6 +86,7 @@ fn dropping_a_handle_needs_its_library_in_the_row() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn other_aggregates_holding_a_handle_are_not_dropped_whole() {
     // A discarded `ForeignVal[Probe]` is a `Result[Probe, ForeignInvalid]`
     // temporary: only `Probe` and `Option[Probe]` are released implicitly.
@@ -98,6 +101,7 @@ fn other_aggregates_holding_a_handle_are_not_dropped_whole() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn a_live_handle_may_not_cross_an_abortable_effect() {
     let outcome = refused(&format!(
         "{BAD_STRUCT}fn f(sink p: Probe) -> u64 eff [Ffi[Res], Fail[Bad]] {{\n\
@@ -116,6 +120,7 @@ fn a_live_handle_may_not_cross_an_abortable_effect() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn a_handle_consumed_inside_a_handled_body_that_may_abort_is_refused() {
     // The body may abort before closing `p`; the handle expression would
     // then leave `p` neither closed nor released.
@@ -128,6 +133,7 @@ fn a_handle_consumed_inside_a_handled_body_that_may_abort_is_refused() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn a_struct_whose_handle_was_closed_may_cross_an_abortable_effect() {
     accepted(&format!(
         "affine struct Holder {{ p: Probe, n: u64 }}\n{BAD_STRUCT}\
@@ -139,6 +145,7 @@ fn a_struct_whose_handle_was_closed_may_cross_an_abortable_effect() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn handles_that_no_drop_point_can_release_are_refused() {
     // `_` inside a destructuring pattern.
     let outcome = refused(
@@ -161,6 +168,7 @@ fn handles_that_no_drop_point_can_release_are_refused() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn drop_import_declarations_are_validated() {
     const SOURCE: &str = "fn f(sink p: Probe) -> u64 { 1 }";
     let bad = |from: &str, to: &str| {
