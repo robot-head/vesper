@@ -25,9 +25,9 @@ tests check that the embedded bytes equal what the port encodes today:
 `VESPER_SIMD_BLESS=1 cargo test -p vesper-simd` rewrites them after a change to
 the program. The same feature runs the scalar arm of every `vvec` operation
 (`vesper/src/vvec.ves`) in Vesper, on lane and mask buffers lent in place; the
-SVE and RVV arms stay Rust `asm!`. The code is x86-64 System V and AArch64
-(Linux, macOS); Windows x64 has none yet because the backend declines vectors
-in a Windows frame, so a Windows host reports `UnsupportedHost`.
+SVE and RVV arms stay Rust `asm!`. The code is x86-64 System V, Windows x64
+and AArch64 (Linux, macOS). The tests run the Windows code on any x86-64 Unix
+host through `extern "win64"` and check that it keeps xmm6 through xmm15.
 
 `Baseline128Capability` has a private constructor and can be obtained only after
 runtime feature detection. On x86_64 detection checks SSE3, SSSE3, SSE4.1, and
