@@ -13,11 +13,11 @@ use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-lower-input::{
-    TensorModule, checked_all, checked_all_of, emit_ir_input_words_of, lean_lower_input_words_lowered_of,
-    lean_lower_input_words_of, optimizer_types, optimizer_types_lowered, run_lower_input_words_of,
-    tensor_diagnostics_debug, tensor_module_of
+    TensorModule, checked_all, checked_all_of, emit_ir_input_words_of,
+    lean_lower_input_words_lowered_of, lean_lower_input_words_of, optimizer_types,
+    optimizer_types_lowered, run_lower_input_words_of, tensor_diagnostics_debug, tensor_module_of
 };
-use @vesper/check-collect::{decls_bytes_of, has_generator};
+use @vesper/check-collect::{decls_bytes_of, has_generator, name_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
@@ -73,6 +73,10 @@ const INPUT_PRODUCED: u64 = 1;
 // when the session's text holds it (`EMIT_LEAN_LOWER_RESULT`).
 const EMIT_LEAN_LOWER_INPUT: u8 = 1;
 const EMIT_LEAN_LOWER_RESULT: i64 = 1;
+// The same, for a module with generators: Stage 2 lowers them to its own
+// frames, so the extraction may refuse what Rust's does not, and the command
+// answers that as a decline.
+const EMIT_LEAN_GENERATOR_RESULT: i64 = 2;
 
 // The session: a pass's text, the source the load read, the package graph
 // the load read (the `Graph` step's argument) and whether it is the
@@ -610,6 +614,9 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
     EMIT_IR_LOWER_INPUT
 }
 
+// The frame field prefix of a lowered `linear gen fn`'s owned captures.
+const LINEAR_CAPTURE_PREFIX: Str = "$generator_linear_capture_";
+
 // `EmitLean`: the lowering input of @vesper/lean-extract for the session's
 // module, as `driver_lean_lower_input` encodes the Rust world; `NOT_YET`
 // when the checker or the lowering declines it. A request that does not ask
@@ -624,7 +631,14 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
         Lowering::LowerDeclined => return not_yet(inout s),
     };
-    let words = if has_generator(in parsed) {
+    let generators = has_generator(in parsed);
+    // A linear generator's frame holds its owned values in `Option` captures
+    // that its `next` takes with a one-armed `match`; the model of that is not
+    // a Lean term yet (the extraction would write a match with no `none` case).
+    if generators && has_linear_capture(in parsed) {
+        return not_yet(inout s);
+    }
+    let words = if generators {
         lean_lower_input_words_lowered_of(in text.as_str(), in parsed)
     } else {
         lean_lower_input_words_of(in text.as_str(), in parsed)
@@ -634,7 +648,33 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     }
     s.text.clear();
     push_word_bytes(inout s.text, in words, 1);
+    if generators {
+        return EMIT_LEAN_GENERATOR_RESULT;
+    }
     EMIT_LEAN_LOWER_RESULT
+}
+
+// Whether a lowered generator keeps an owned value in a linear capture slot
+// (`$generator_linear_capture_N`, the frame field of a `linear gen fn`).
+fn has_linear_capture(in a: Ast) -> bool {
+    for i in 0..a.names.len() {
+        let text = name_text(in a, wrapping_u32(i));
+        if text.as_bytes().len() >= LINEAR_CAPTURE_PREFIX.as_bytes().len()
+            && starts_with_prefix(in text.as_bytes(), in LINEAR_CAPTURE_PREFIX.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_prefix(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
+    for i in 0..prefix.len() {
+        if text.try_get(i) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
 }
 
 const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";

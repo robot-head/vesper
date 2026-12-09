@@ -1610,6 +1610,28 @@ fn assert_emitted_ir(
 
 /// Declines print only the CLI's refusal. Source diagnostics can contain the
 /// same words in a displayed source line or path.
+/// `emit --emit lean` of a source with a generator, answered by both: the Lean
+/// text differs by design. Stage 2 lowers a generator to its own frame (slot
+/// names, slots, block numbers; `tests/self_host_ast.rs` states the
+/// difference), and the models it writes are replayed with Lean and Logos
+/// against proofs written for that layout (`aspect ci replay-logos-models`,
+/// #6944), so the shipped compiler's text is not the reference.
+fn generator_lean_layout(args: &[String], cwd: &Path, ours: &Answer, theirs: &Answer) -> bool {
+    let [command, source, flag, format, ..] = args else {
+        return false;
+    };
+    command == "emit"
+        && flag == "--emit"
+        && format == "lean"
+        && ours.code == 0
+        && theirs.code == 0
+        && std::fs::read_to_string(cwd.join(source))
+            .is_ok_and(|text| text.contains(GENERATOR_KEYWORDS))
+}
+
+/// The words that make a source declare a generator.
+const GENERATOR_KEYWORDS: &str = "gen fn";
+
 fn is_decline(answer: &Answer, args: &[String]) -> bool {
     if answer.code != 1 || !answer.stdout.is_empty() {
         return false;
@@ -2429,7 +2451,10 @@ fn cli_front_answers_as_the_shipped_compiler() {
                     .any(|t| args.iter().any(|a| a == t));
             // A tie may differ in the HIR on stdout only.
             let same_status = ours.code == theirs.code && ours.stderr == theirs.stderr;
-            if ours != theirs && !(tie && same_status) {
+            if ours != theirs
+                && !(tie && same_status)
+                && !generator_lean_layout(&args, cwd, &ours, &theirs)
+            {
                 mismatches += 1;
                 if shown.len() < MAX_SHOWN {
                     shown.push(format!(
@@ -2543,5 +2568,78 @@ fn cli_check_certifies_every_valid_program() {
             fixed.is_empty(),
             "now certify, remove from CHECK_VALID_DECLINES: {fixed:#?}"
         );
+    });
+}
+
+/// The `lean_extract` fixtures with generators that `emit --emit lean` answers
+/// in the Rust-free `vesper` (#6944): each answer is a Lean module.
+const LEAN_GENERATOR_ANSWERS: &[&str] = &[
+    "failing_generator",
+    "generator_division",
+    "generator_effect_row",
+    "generator_integer_casts",
+    "generator_labeled_row",
+    "generator_narrowing",
+    "generator_negation",
+    "generator_open_row",
+    "generator_overflow",
+    "generator_saturating_casts",
+    "generator_try",
+];
+
+/// The fixtures with generators it still declines: callbacks that the
+/// extraction has no model for yet, a trait-bound generator that needs the
+/// Pact front end, and linear generators whose frames hold owned captures.
+const LEAN_GENERATOR_DECLINES: &[&str] = &[
+    "generator_captured_callback",
+    "generator_residual_callback",
+    "generator_residual_helper",
+    "linear_generator",
+    "owned_effect_branch",
+    "owned_effect_nested",
+    "owned_effect_trace",
+];
+
+/// The first line of every Lean module the extraction writes.
+const LEAN_MODULE_HEAD: &str = "import «Std»";
+
+#[test]
+fn cli_emit_lean_answers_generator_fixtures() {
+    with_large_stack(|| {
+        let repo = repo();
+        let dir = fresh("cli-lean-generators");
+        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let emit = |name: &str| {
+            let path = format!("tests/fixtures/lean_extract/{name}.ves");
+            let argv: Vec<String> = ["vesper", "emit", &path, "--emit", "lean"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+            let answer = cli
+                .prepared
+                .answer(&argv, &repo)
+                .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
+            (argv, answer)
+        };
+        let mut wrong = Vec::new();
+        for name in LEAN_GENERATOR_ANSWERS {
+            let (_, answer) = emit(name);
+            if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
+                wrong.push(format!("{name} should answer:\n{}", show(&answer)));
+            }
+        }
+        for name in LEAN_GENERATOR_DECLINES {
+            let (argv, answer) = emit(name);
+            if !is_decline(&answer, &argv[1..]) {
+                wrong.push(format!("{name} should decline:\n{}", show(&answer)));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     });
 }
