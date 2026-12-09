@@ -60,6 +60,34 @@ pub const FINDING_UNKNOWN_EFFECT: u8 = 3;
 // A type name written in an argument of an unknown effect: `valid_effects`
 // reads none of its arguments, so the name is no row (`name`).
 pub const FINDING_UNREAD: u8 = 4;
+// E0101 for a type name written with the wrong number of arguments: `other` is
+// the arity the name takes, `count` the arguments found and the type node
+// (`ARITY_NODE_SHIFT`). `FINDING_SEQ_ARITY` is `valid_seq_type`'s spelling of it
+// for `ChunkSeq` and `Slice` ("1 type argument").
+pub const FINDING_ARITY: u8 = 5;
+pub const FINDING_SEQ_ARITY: u8 = 6;
+// The type node of an arity finding sits above the argument count.
+const ARITY_NODE_SHIFT: u64 = 32;
+const ARITY_COUNT_MASK: u64 = 4294967295;
+
+// The arguments an arity finding found.
+pub fn arity_found(count: u64) -> u64 {
+    count & ARITY_COUNT_MASK
+}
+
+// The type node an arity finding is about.
+fn arity_node(count: u64) -> u32 {
+    wrapping_u32(count >> ARITY_NODE_SHIFT)
+}
+
+fn arity_finding(kind: u8, n: TypeNode, arity: u64, args: u64, t: u32) -> TypeFinding {
+    TypeFinding {
+        kind: kind,
+        name: n.a,
+        other: wrapping_u32(arity),
+        count: args | (widen_u64(t) << ARITY_NODE_SHIFT)
+    }
+}
 
 pub copy struct TypeFinding {
     kind: u8,
@@ -353,15 +381,20 @@ pub fn type_names(
         }
         if known == k.chunk_seq || known == k.slice {
             if args != SEQ_ARGS {
-                return false;
+                found.push(arity_finding(FINDING_SEQ_ARITY, n, SEQ_ARGS, args, t));
             }
-            let element = list_at(in a, n.b, 0);
-            if type_at(in a, element).kind == TYPE_FUNCTION
-                || mentions_slice(in a, in ck, element)
-            {
-                return false;
+            for i in 0..args {
+                let element = list_at(in a, n.b, i);
+                if type_at(in a, element).kind == TYPE_FUNCTION
+                    || mentions_slice(in a, in ck, element)
+                {
+                    return false;
+                }
+                if !type_names(in a, in ck, element, generics, inout found) {
+                    return false;
+                }
             }
-            return type_names(in a, in ck, element, generics, inout found);
+            return true;
         }
         if known == k.region_box || known == k.watermark {
             return handle_names(in a, in ck, n, known == k.region_box, generics, inout found);
@@ -372,16 +405,17 @@ pub fn type_names(
         }
         let adt = ck.ctx.world.lookup(known);
         if adt != NO_ADT {
-            if widen_u64(ck.ctx.world.adt(adt).gn) != args {
-                return false;
+            let arity = widen_u64(ck.ctx.world.adt(adt).gn);
+            if arity != args {
+                found.push(arity_finding(FINDING_ARITY, n, arity, args, t));
             }
             return type_args(in a, in ck, n.b, generics, inout found);
         }
         if k.is_scalar(known) || known == k.string || known == k.str_ {
             if args != 0 {
-                return false;
+                found.push(arity_finding(FINDING_ARITY, n, 0, args, t));
             }
-            return true;
+            return type_args(in a, in ck, n.b, generics, inout found);
         }
     }
     if declares(in a, generics, n.a, false, true) {
@@ -727,6 +761,7 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
     }
     let bytes = source.as_bytes();
     let mut explained = ChunkSeq::new[u32]();
+    let mut arity_nodes = ChunkSeq::new[u32]();
     for i in 0..found.len() {
         let finding = found
             .try_get(i)
@@ -738,6 +773,12 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
             });
         // The spelling that must appear nowhere else: the unknown type, or
         // the label of a handle. An arity error counts no name.
+        if finding.kind == FINDING_ARITY || finding.kind == FINDING_SEQ_ARITY {
+            let spelled = name_text(in a, finding.name);
+            explained.push(ck.ctx.names.intern(in spelled.as_bytes()));
+            arity_nodes.push(arity_node(finding.count));
+            continue;
+        }
         let sym = counted_name(finding);
         if finding.kind == FINDING_UNREAD {
             let unread = name_text(in a, finding.name);
@@ -775,7 +816,52 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
         // scope guards look for.
         explained.push(ck.ctx.names.intern(in text.as_bytes()));
     }
+    // A name the walk found with the wrong arity is explained wherever it is
+    // written: so every wrong-arity node of the module must be a site it visited.
+    if arity_nodes.len() != 0 && !arity_nodes_cover(in a, in ck, in arity_nodes) {
+        return Option::None;
+    }
     Option::Some(explained)
+}
+
+// Whether every type node of `a` that names a known type with the wrong number
+// of arguments is one of `visited` (the nodes the declared-site walk found it at).
+fn arity_nodes_cover(in a: Ast, in ck: Ck, in visited: ChunkSeq[u32]) -> bool {
+    let k = ck.ctx.world.k;
+    for i in 0..a.types.len() {
+        let node = type_at(in a, wrapping_u32(i));
+        if node.kind != TYPE_NAMED || node.a == none() {
+            continue;
+        }
+        let known = ck_name(in a, in ck, node.a);
+        if known == NONE32 {
+            continue;
+        }
+        let args = list_len(in a, node.b);
+        let adt = ck.ctx.world.lookup(known);
+        let wrong = if adt != NO_ADT {
+            widen_u64(ck.ctx.world.adt(adt).gn) != args
+        } else if known == k.chunk_seq || known == k.slice {
+            args != SEQ_ARGS
+        } else if k.is_scalar(known) || known == k.string || known == k.str_ {
+            args != 0
+        } else {
+            false
+        };
+        if wrong && !has_node(in visited, wrapping_u32(i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_node(in nodes: ChunkSeq[u32], node: u32) -> bool {
+    for i in 0..nodes.len() {
+        if nodes.try_get(i).unwrap_or(none()) == node {
+            return true;
+        }
+    }
+    false
 }
 
 // A parameter passed `in` or `inout` (`Pass::In`, `Pass::Inout`).

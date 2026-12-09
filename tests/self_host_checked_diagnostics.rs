@@ -2526,8 +2526,15 @@ const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
     ("fn bad(in x: T) -> u64 { true }", true),
     ("enum O[T] { S(T) } fn bad(in x: T) -> u64 { true }", true),
     ("fn bad(in x: Option[T]) -> u64 { true }", true),
-    ("fn main(x: ChunkSeq[Absent, i64]) {}", false),
-    ("fn main(x: i64[u8]) {}", false),
+    ("fn main(x: ChunkSeq[Absent, i64]) {}", true),
+    ("fn main(x: i64[u8]) {}", true),
+    // A wrong number of arguments of an ADT, a sequence or a scalar.
+    ("struct Pair[T] { a: T } fn f(p: Pair) -> u64 { 0 }", true),
+    (
+        "struct Pair[T] { a: T } fn f(p: Pair[u64, u64]) -> u64 { 0 }",
+        true,
+    ),
+    ("fn f(p: u64[u8]) -> u64 { let x: u64[u8] = 1; x }", true),
     ("fn main(x: Vec[u8, 3]) {}", false),
     // Rows of several functions come in name order.
     ("fn f(x: Absent) {} fn g(y: Absent2) {}", false),
@@ -2540,7 +2547,7 @@ const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
 ];
 
 /// The least of [`UNKNOWN_TYPE_SOURCES`] the chain answers.
-const MIN_UNKNOWN_TYPE_ANSWERED: usize = 27;
+const MIN_UNKNOWN_TYPE_ANSWERED: usize = 32;
 
 #[test]
 fn unknown_type_rows_match_rust_or_decline() {
