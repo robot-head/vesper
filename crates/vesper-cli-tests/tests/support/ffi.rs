@@ -19,7 +19,7 @@ use std::{
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// The C compiler flags every fixture library is built with.
-const C_FLAGS: [&str; 3] = ["-std=c11", "-Wall", "-Werror"];
+const C_FLAGS: [&str; 4] = ["-std=c11", "-D_DEFAULT_SOURCE", "-Wall", "-Werror"];
 
 /// A scratch directory, removed on drop.
 pub struct Temp(pub PathBuf);
@@ -154,10 +154,10 @@ impl Outcome {
     }
 }
 
-/// Checks a copy of `package` (its `Loom.toml` and `sys/` files) in which
+/// A scratch copy of `package` (its `Loom.toml` and `sys/` files) in which
 /// each `(path, text)` of `overrides` is written over, or added to, the copy.
-pub fn check_copy(package: &Path, overrides: &[(&str, &str)]) -> Outcome {
-    let t = Temp::new("check");
+pub fn copy_package(package: &Path, overrides: &[(&str, &str)]) -> Temp {
+    let t = Temp::new("copy");
     t.write(
         "Loom.toml",
         &fs::read_to_string(package.join("Loom.toml")).unwrap(),
@@ -170,6 +170,12 @@ pub fn check_copy(package: &Path, overrides: &[(&str, &str)]) -> Outcome {
     for (path, text) in overrides {
         t.write(path, text);
     }
+    t
+}
+
+/// `vesper check --json` on a copy of `package` (see `copy_package`).
+pub fn check_copy(package: &Path, overrides: &[(&str, &str)]) -> Outcome {
+    let t = copy_package(package, overrides);
     let out = support::vesper()
         .arg("check")
         .arg(&t.0)
