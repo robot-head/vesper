@@ -16,7 +16,7 @@ use self::exprs::{
     Arg, Ck, Ex, actual_arg, mode, note, binding, expect_type, expr, expr_expected, field_path,
     fn_index, fn_generics, is_named, lookup, named, place_of, record, constrain_literals,
     literal_unconstrained, trait_call_index, trait_method, join, TRAIT_REPORTED, integer,
-    mark_shared_view_operand, E_BYTE_STRING
+    mark_shared_view_operand, note_place_marker, E_BYTE_STRING, drop_unchecked_expr
 };
 use self::report::{error, fail};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
@@ -333,6 +333,36 @@ fn text_view_call(inout ck: Ck, e: u32, op: u8) -> bool {
     }
     let base_ty = text_receiver_type(inout ck, callee.x);
     !ck.skip && is_text(in ck, base_ty)
+}
+
+// Whether the initializer `e` of a `let` is a text view Rust refuses
+// (`Checker::bind_view`): any view bound by a `let mut` or a pattern, or the
+// view of a call result, which is no place that outlives the binding and is
+// no static text (a literal, or a call of a function that returns `Str`).
+pub fn loose_text_view(inout ck: Ck, e: u32, plain_binding: bool) -> bool {
+    let view = text_view_call(inout ck, e, OP_AS_STR) || text_view_call(inout ck, e, OP_AS_BYTES);
+    if !view {
+        return false;
+    }
+    if !plain_binding {
+        return true;
+    }
+    let call = ck.ex(e);
+    let base_id = ck.ex(call.x).x;
+    if is_place(in ck, base_id) {
+        return false;
+    }
+    let base = ck.ex(base_id);
+    if base.kind == E_STRING {
+        return false;
+    }
+    if base.kind == E_CALL && ck.ex(base.x).kind == E_NAME {
+        let index = fn_index(in ck, ck.ex(base.x).x);
+        if index != NONE32 && is_str(in ck, ck.fsig(index).result) {
+            return false;
+        }
+    }
+    true
 }
 
 // Types the receiver `base` of a string method. A text view there
@@ -1122,7 +1152,9 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if ex.n != arity {
         error(inout ck, "E0207", ex.start, ex.end);
     }
-    if c == SEQ_LEN && ex.n == 0 && ck.ex(base).kind == E_NAME {
+    // A read of a named place (`b.len()`, `b.try_get(0)`) is a shared loan of
+    // it, as a bound view's uses must be.
+    if !seq_mutates(op) && element_view != P_INOUT && ck.ex(base).kind == E_NAME {
         let set = ck.shared_view_args.try_set(w(base), true);
     }
     if view != NONE32 {
@@ -1171,7 +1203,14 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             let int_ty = wide_type(inout ck, op);
             arg_of_type(inout ck, arg.expr, int_ty);
         } else if i < w(arity) {
-            arg_of_type(inout ck, arg.expr, elem_ty);
+            let ty = expr_expected(inout ck, arg.expr, elem_ty);
+            if !arg.explicit && (c == SEQ_PUSH || c == SEQ_SET || c == SEQ_TRY_SET) {
+                note_place_marker(inout ck, arg.expr, ex, ty);
+            }
+            if !ck.skip {
+                let arg_ex = ck.ex(arg.expr);
+                expect_type(inout ck, elem_ty, ty, arg_ex.start, arg_ex.end);
+            }
         } else {
             expr(inout ck, arg.expr);
         }
@@ -1234,6 +1273,17 @@ fn slice_view(inout ck: Ck, base: u32, lo: u32, hi: u32) -> u32 {
     let known = ck.ctx.world.k;
     let base_ty = peek_type(inout ck, base);
     let whole_ok = lo != NONE32 || is_seq(in ck, base_ty);
+    if lo != NONE32 && base_ty == hole && is_place(in ck, base) {
+        // A view of a value of no type (`Checker::slice_view`): the base is
+        // read, the bounds are never checked, the view has no type.
+        expr(inout ck, base);
+        if ck.skip {
+            return hole;
+        }
+        drop_unchecked_expr(inout ck, lo);
+        drop_unchecked_expr(inout ck, hi);
+        return hole;
+    }
     if !whole_ok || !is_seq_or_slice(in ck, base_ty) || !is_place(in ck, base) {
         ck.skip = true;
         return hole;
@@ -1399,6 +1449,9 @@ pub fn seq_finish(inout ck: Ck, ex: Ex) -> u32 {
             error(inout ck, "E0308", arg_ex.start, arg_ex.end);
         }
         let ty = expr(inout ck, arg.expr);
+        if i == 0 && !arg.explicit {
+            note_place_marker(inout ck, arg.expr, ex, ty);
+        }
         if ck.skip {
             return hole;
         }
