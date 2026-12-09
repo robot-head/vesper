@@ -313,8 +313,8 @@ pub fn lexical_trip(in text: Str, in limits: GuardLimits) -> u64 {
 // ------------------------------------------------------- printed types
 
 // The printed byte length of a type (`Display of Type`), cut off at one past
-// `cap`; `PRINT_UNKNOWN` for a row type (printed through `Debug` of its
-// effects).
+// `cap`; `PRINT_UNKNOWN` for a row type whose effects take arguments
+// (printed through `Debug` of its effects).
 const PRINT_UNKNOWN: u64 = 18446744073709551615;
 const PRINT_DYN: Str = "dyn";
 const PRINT_DYN_PREFIX_BYTES: u64 = 4;
@@ -323,6 +323,19 @@ const PRINT_SEPARATOR_BYTES: u64 = 2;
 const PRINT_FN_OPEN_BYTES: u64 = 3;
 const PRINT_FN_CLOSE_BYTES: u64 = 5;
 const PRINT_INFER_BYTES: u64 = 1;
+// A row type prints as `eff ` and the derived `Debug` of its `Effects`:
+// `Effects { instances: [..], tail: None }`, each `Effect { label: None, name:
+// "N", args: [] }`; a `Some("x")` adds its name inside `Some("` and `")`.
+const PRINT_ROW_PREFIX_BYTES: u64 = 4;
+const DEBUG_EFFECTS_OPEN_BYTES: u64 = 22;
+const DEBUG_EFFECTS_TAIL_BYTES: u64 = 9;
+const DEBUG_EFFECTS_CLOSE_BYTES: u64 = 2;
+const DEBUG_EFFECT_LABEL_BYTES: u64 = 16;
+const DEBUG_EFFECT_NAME_BYTES: u64 = 9;
+const DEBUG_EFFECT_ARGS_BYTES: u64 = 10;
+const DEBUG_EFFECT_CLOSE_BYTES: u64 = 3;
+const DEBUG_NONE_BYTES: u64 = 4;
+const DEBUG_SOME_BYTES: u64 = 8;
 
 fn symbol_bytes(in ast: Ast, sym: u32, inout scratch: String) -> u64 {
     scratch.clear();
@@ -381,6 +394,44 @@ fn print_list(
     total
 }
 
+// The derived `Debug` byte length of the `Effects` `id`, cut off at one past
+// `cap`; `PRINT_UNKNOWN` for an effect with arguments (their `Debug` is
+// `Type`'s, not `Display`'s).
+fn debug_effects_len(in ast: Ast, id: u32, cap: u64, inout scratch: String) -> u64 {
+    let node = effects_at(in ast, id);
+    let mut total = wrapping_add(DEBUG_EFFECTS_OPEN_BYTES, DEBUG_EFFECTS_TAIL_BYTES);
+    total = wrapping_add(total, DEBUG_EFFECTS_CLOSE_BYTES);
+    for i in 0..list_len(in ast, node.instances) {
+        let effect = effect_at(in ast, list_at(in ast, node.instances, i));
+        if list_len(in ast, effect.args) != 0 {
+            return PRINT_UNKNOWN;
+        }
+        if i != 0 {
+            total = wrapping_add(total, PRINT_SEPARATOR_BYTES);
+        }
+        total = wrapping_add(total, DEBUG_EFFECT_LABEL_BYTES);
+        total = wrapping_add(total, debug_name_len(in ast, effect.label, inout scratch));
+        total = wrapping_add(total, DEBUG_EFFECT_NAME_BYTES);
+        total = wrapping_add(total, symbol_bytes(in ast, effect.name, inout scratch));
+        total = wrapping_add(
+            total,
+            wrapping_add(DEBUG_EFFECT_ARGS_BYTES, DEBUG_EFFECT_CLOSE_BYTES)
+        );
+        if total > cap {
+            return wrapping_add(cap, 1);
+        }
+    }
+    wrapping_add(total, debug_name_len(in ast, node.tail, inout scratch))
+}
+
+// The `Debug` of an `Option<String>` name: `None`, or `Some("name")`.
+fn debug_name_len(in ast: Ast, sym: u32, inout scratch: String) -> u64 {
+    if sym == none() {
+        return DEBUG_NONE_BYTES;
+    }
+    wrapping_add(DEBUG_SOME_BYTES, symbol_bytes(in ast, sym, inout scratch))
+}
+
 fn print_len(in ast: Ast, type_id: u32, cap: u64, inout scratch: String) -> u64 {
     let node = type_at(in ast, type_id);
     let over = wrapping_add(cap, 1);
@@ -422,8 +473,14 @@ fn print_len(in ast: Ast, type_id: u32, cap: u64, inout scratch: String) -> u64 
         );
     } else if node.kind == TYPE_INFER {
         total = PRINT_INFER_BYTES;
+    } else if node.kind == TYPE_ROW {
+        let row = debug_effects_len(in ast, node.a, cap, inout scratch);
+        if row == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
+        total = wrapping_add(PRINT_ROW_PREFIX_BYTES, row);
     } else {
-        // A row, or an integer literal type that no source writes.
+        // An integer literal type that no source writes.
         return PRINT_UNKNOWN;
     }
     if total > cap {

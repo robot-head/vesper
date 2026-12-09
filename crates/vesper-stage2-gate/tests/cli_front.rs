@@ -1949,6 +1949,16 @@ const SHOT_WHOLE_SPAN: usize = 1 << 20;
 const TOOL_FACTS_PACKAGES: &[&str] = &["@demo/corpus", "std/demo"];
 /// At least this many `tool-facts` cases must answer (not decline).
 const MIN_TOOL_FACTS_ANSWERS: usize = 1000;
+/// Valid sources that once declined in `tool-facts` (#6820): `nested_functions`
+/// has a function-typed binding whose printed type the editor guard could not
+/// measure (an effect row), and `handlers` was typed through the old
+/// check-then-post-checks path that declines what the host's `check` answers.
+/// Their `chroma` case must be answered (`shot` of a clean source declines by
+/// design).
+const TOOL_FACTS_VALID_SOURCES: &[&str] = &[
+    "tests/fixtures/regions/nested_functions.ves",
+    "tests/fixtures/runtime_resource_trace/handlers.ves",
+];
 
 /// The fixtures [`TOOL_FACTS_CASES`] name, in `dir`.
 fn tool_facts_fixtures(dir: &Path) {
@@ -2238,6 +2248,13 @@ fn check_tool_facts(cli: &Compiler, exe: &Path, repo: &Path, dir: &Path) {
             assert!(
                 !refusals.contains(&args),
                 "vesper {args:?} declined a refusal the shipped compiler answers"
+            );
+            assert!(
+                args.get(1).is_none_or(|kind| kind != "chroma")
+                    || !TOOL_FACTS_VALID_SOURCES
+                        .iter()
+                        .any(|rel| args.iter().any(|a| a.ends_with(rel))),
+                "vesper {args:?} declined a valid source the Vesper checker answers (#6820)"
             );
             declined += 1;
             continue;
