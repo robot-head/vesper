@@ -289,7 +289,7 @@ fn decommit_zeroes_pages_and_returns_them() {
     let engine = vesper_stage2_runner::threads::build_engine(&options()).unwrap();
     let slabs = wasmtime::SharedMemory::new(
         &engine,
-        wasmtime::MemoryType::shared(FILL_PAGES as u32, FILL_PAGES as u32 * 2),
+        wasmtime::MemoryType::shared(FILL_PAGES as u32, FILL_PAGES as u32 * 2).unwrap(),
     )
     .unwrap();
     let env = SharedEnv {
