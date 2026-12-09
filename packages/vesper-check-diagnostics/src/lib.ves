@@ -61,7 +61,9 @@ use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{add, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
+};
 use @vesper/check-pact::{
     MonoDiags, ST_ERR, ST_OK, declaration_diagnostics, mono_code_text, resolve_trait_call,
     session_is_ok, session_open
@@ -3306,10 +3308,68 @@ fn typed_first(
     FirstRun::Built(ck, input_types)
 }
 
-// The module `a` with each `?` core typing recorded in `ck` rewritten.
-fn rewritten_of(sink ck: Ck, in a: Ast) -> Ast {
-    let after = option_try_after(in a, in ck);
-    desugar_option_tries(in a, in ck.option_tries, after)
+// What `scouted_tries` carries out of the first typing run of a module with a
+// `?`: the verdict (`SCOUT_*`), `after`, then the recorded tries.
+const SCOUT_REWRITE: u64 = 1;
+// The first run did not reach the checker, or it holds nothing Rust rewrites.
+const SCOUT_KEEP: u64 = 0;
+const SCOUT_WORDS: u64 = 2;
+// `stage2_heap_mark` where Stage 2's heap is not in use.
+const NO_HEAP_MARK: u64 = 0;
+
+// The verdict and tries of the first typing run of `a`, with the heap the run
+// held freed again: the rewrite re-checks the whole module, and both runs
+// would not fit the heap of a large package. Nothing the run did survives but
+// the words returned (the run reports into a scratch `Diags`, so the caller's
+// rows are untouched; a module that did not reach the checker is typed again
+// by the caller).
+fn scouted_tries(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> ChunkSeq[u64] {
+    let from = stage2_heap_mark();
+    let words = scout_words(in source, in a, plain, in original, resolving);
+    let top = stage2_heap_mark();
+    let high = copy_words(in words);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || need > wrapping_sub(top, from) {
+        return high;
+    }
+    stage2_heap_reset(from);
+    copy_words(in high)
+}
+
+fn scout_words(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> ChunkSeq[u64] {
+    let mut scratch = diags_new();
+    let mut words = ChunkSeq::new[u64]();
+    match typed_first(in source, in a, plain, in original, resolving, inout scratch) {
+        FirstRun::Built(ck, _) => {
+            if ck.option_tries.len() != 0 && option_try_rewritable(in ck) {
+                words.push(SCOUT_REWRITE);
+                words.push(option_try_after(in a, in ck));
+                words.extend(in ck.option_tries.as_slice());
+                return words;
+            }
+        }
+        FirstRun::Finished(_) => (),
+    }
+    words.push(SCOUT_KEEP);
+    words
+}
+
+fn copy_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::with_capacity[u64](seq.len());
+    r#out.extend(in seq.as_slice());
+    r#out
 }
 
 // `checked_of` once the Pact declarations passed. `plain`: `a` is a
@@ -3327,6 +3387,44 @@ fn checked_typed(
     second: bool,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    // Rust checks the module again with each early-returning `?` as a match
+    // and return; its first round's diagnostics are dropped. A Pact module's
+    // first pass runs the same loop (`check_core_for_pact`) and hands the
+    // rewritten module on to pass 2; the instances' own `?` (pass 2) are not
+    // rewritten here.
+    if !second && has_try(in a) {
+        let scouted = scouted_tries(in source, in a, plain, in original, resolving);
+        if u64_at(in scouted, 0) == SCOUT_REWRITE {
+            let after = u64_at(in scouted, 1);
+            let mut tries = ChunkSeq::new[u64]();
+            for k in SCOUT_WORDS..scouted.len() {
+                tries.push(u64_at(in scouted, k));
+            }
+            let rewritten = desugar_option_tries(in a, in tries, after);
+            if !plain && !resolving {
+                return checked_typed(
+                    in source,
+                    in rewritten,
+                    false,
+                    in rewritten,
+                    false,
+                    scan_len,
+                    false,
+                    inout d
+                );
+            }
+            return checked_typed(
+                in source,
+                in rewritten,
+                plain,
+                in original,
+                resolving,
+                scan_len,
+                false,
+                inout d
+            );
+        }
+    }
     let (first, input_types) = match typed_first(
         in source,
         in a,
@@ -3339,38 +3437,6 @@ fn checked_typed(
         FirstRun::Finished(reason) => return reason,
     };
     let mut ck = first;
-    // Rust checks the module again with each early-returning `?` as a match
-    // and return; its first round's diagnostics are dropped. A Pact module's
-    // first pass runs the same loop (`check_core_for_pact`) and hands the
-    // rewritten module on to pass 2; the instances' own `?` (pass 2) are not
-    // rewritten here.
-    if ck.option_tries.len() != 0 && option_try_rewritable(in ck) && !second {
-        // The first run's state goes out of scope before the module is
-        // checked again: both would not fit the heap of a large package.
-        let rewritten = rewritten_of(sink ck, in a);
-        if !plain && !resolving {
-            return checked_typed(
-                in source,
-                in rewritten,
-                false,
-                in rewritten,
-                false,
-                scan_len,
-                false,
-                inout d
-            );
-        }
-        return checked_typed(
-            in source,
-            in rewritten,
-            plain,
-            in original,
-            resolving,
-            scan_len,
-            false,
-            inout d
-        );
-    }
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
