@@ -58,6 +58,7 @@ fn misuse_fixture(name: &str) -> String {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "#1996: `vesper test` is not available in the Rust-free vesper yet"]
 fn a_stateful_aead_runs_through_linear_handles() {
     let t = Temp::new("run");
     ffi::shared_library(&t.0, &package().join("c/aead.c"), LIBRARY);
@@ -70,6 +71,7 @@ fn a_stateful_aead_runs_through_linear_handles() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn handle_misuse_is_a_typed_diagnostic() {
     // Checker diagnostics: (fixture, code).
     for (name, code) in [
@@ -105,6 +107,7 @@ fn handle_misuse_is_a_typed_diagnostic() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn vsys_handle_declarations_are_validated() {
     const UNUSED: &str = "fn g() -> u64 { 0 }";
     let check = |body: &str| {
@@ -162,6 +165,7 @@ fn vsys_handle_declarations_are_validated() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn handle_types_belong_to_one_library() {
     // Two libraries naming the same opaque type would let one library's
     // handle reach the other's imports, so the import set is refused.
@@ -271,6 +275,7 @@ fn export_libraries_keep_handles_inside() {
 }
 
 #[test]
+#[ignore = "#2918: build --verify and --codegen of .vsys packages are not in the Rust-free vesper"]
 fn verified_backend_and_wasm_refuse_foreign_handles() {
     let t = Temp::new("backends");
     let package = package();

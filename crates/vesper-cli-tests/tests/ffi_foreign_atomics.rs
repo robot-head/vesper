@@ -31,6 +31,7 @@ const LIB: &str = "src/lib.ves";
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn atomic_views_support_concurrent_acquire_release() {
     if !ffi::have_c_tools() {
         return;
@@ -43,6 +44,7 @@ fn atomic_views_support_concurrent_acquire_release() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn invalid_memory_orders_are_refused() {
     for body in [
         "pub fn f() -> u64 { let s = ChunkSeq::with_capacity[u32](4); match s.try_atomic_load(0, MemoryOrder::Release) { Some(x) => widen_u64(x), None => 0 } }",

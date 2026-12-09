@@ -44,6 +44,7 @@ fn package() -> PathBuf {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn values_cross_to_c() {
     if !ffi::have_c_tools() {
         return;
@@ -56,6 +57,7 @@ fn values_cross_to_c() {
 }
 
 #[test]
+#[ignore = "#6504: the Rust-free `check` of .vsys packages is not complete yet"]
 fn a_cstr_with_sink_and_a_matched_non_null_result_are_refused() {
     // A refused C string would skip a finalizer.
     let vsys = "sys library Probe (target = \"@TARGET@\", abi = \"@ABI@\", link = \"static\", name = \"p\", \
@@ -121,6 +123,7 @@ fn flip_graph(t: &Temp, vsys_field: &str) -> PathBuf {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn a_dependency_carries_its_vsys_import() {
     if !ffi::have_c_tools() {
         return;

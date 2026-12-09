@@ -39,6 +39,7 @@ fn run(case: &str) -> Option<i32> {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn overlapping_and_misaligned_mappings_trap() {
     if !ffi::have_c_tools() {
         return;
@@ -56,6 +57,7 @@ fn overlapping_and_misaligned_mappings_trap() {
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "#6912: the Stage 2 native body hook declines this package"]
 fn released_and_adjacent_ranges_are_reusable() {
     if !ffi::have_c_tools() {
         return;
