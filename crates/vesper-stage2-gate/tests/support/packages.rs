@@ -614,6 +614,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
     ),
     (
+        "vesper-tool-audit",
+        "@vesper/tool-audit, `vesper-audit` in Vesper (#6647, #6810): the offline dependency audit over @vesper/loom-audit with serde_json-exact readers, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-json",
         "@vesper/tool-json, `vesper-json` in Vesper (#6647): the bounded JSON check over @vesper/serde's Doc, built by the shipped compiler and compared with the Rust tool on 36 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
