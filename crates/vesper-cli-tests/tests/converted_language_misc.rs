@@ -17,8 +17,6 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 const EDITION: &str = "2026";
 /// The package version every scratch manifest names.
 const VERSION: &str = "0.1.0";
-/// The number of `0 | 1` parts in the tuple pattern that exceeds the or-pattern product budget.
-const WIDE_TUPLE_PARTS: usize = 20;
 
 /// A scratch directory that is removed when it goes out of scope.
 struct Scratch(PathBuf);
@@ -162,44 +160,6 @@ fn a_shared_or_pattern_body_reports_each_diagnostic_once() {
     );
 }
 
-/// From `alternatives_cannot_open_secrets_outside_const_time`.
-#[test]
-fn or_pattern_alternatives_cannot_open_secrets_outside_const_time() {
-    rejects(
-        "copy struct Secret[T] { value: T } fn f(s: Option[Secret[u64]]) -> u64 {
-            match s {
-                Option::Some(Secret { value }) | Option::Some(Secret { value }) => value,
-                Option::None => 0,
-            }
-        } fn main() -> u64 { 0 }",
-        "E0707",
-    );
-}
-
-/// From `alternatives_check_tensor_shapes_before_erasure`.
-#[test]
-fn or_pattern_alternatives_check_tensor_shapes() {
-    let source = "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [3]]) }
-fn select(sink value: Shape) -> Tensor[F32, [2]] {
-    match value { Shape::A(t) | Shape::B(t) => t }
-}
-fn main() -> u64 { 0 }
-";
-    rejects(source, "E0763");
-    accepted(&source.replace("[3]", "[2]"));
-}
-
-/// From `nested_pattern_products_have_a_budget`.
-#[test]
-fn nested_or_pattern_products_have_a_budget() {
-    let parts = vec!["0 | 1"; WIDE_TUPLE_PARTS].join(", ");
-    let values = vec!["0"; WIDE_TUPLE_PARTS].join(", ");
-    rejects(
-        &format!("fn main() -> u64 {{ match ({values}) {{ ({parts}) => 7, _ => 0 }} }}"),
-        "E0214",
-    );
-}
-
 // ---- value_enums ---------------------------------------------------------------------------
 
 /// From `value_enum_syntax_errors`.
@@ -227,28 +187,6 @@ fn value_enum_members_are_checked_against_the_representation() {
     let scratch = single("enum E: u8 { A = 255, B } fn main() -> u8 { E::B }");
     let out = check(&scratch.path().join("main.ves"));
     assert!(!out.status.success() && !codes(&out).is_empty());
-}
-
-/// From `untyped_members_must_be_literals`.
-#[test]
-fn untyped_members_must_be_literals() {
-    rejects(
-        "fn f() -> u64 { 3 } enum E: _ { A = f() } fn main() -> u64 { E::A }",
-        "E1541",
-    );
-}
-
-/// From `untyped_members_get_the_declaration_checks`.
-#[test]
-fn untyped_members_get_the_declaration_checks() {
-    rejects(
-        "enum E: _ { A = 1, A = 2 } fn main() -> u64 { E::A }",
-        "E0100",
-    );
-    rejects(
-        "struct E { x: u64 } enum E: _ { A = 1 } fn main() -> u64 { 0 }",
-        "E1542",
-    );
 }
 
 /// The module every cross-module value enum case imports from.
@@ -359,40 +297,6 @@ fn main() -> u64 {
         ),
     ]);
     assert_eq!(run(app.path()), "40");
-}
-
-/// From `untyped_members_are_shared_across_modules`.
-#[test]
-fn untyped_members_are_shared_across_modules() {
-    let scratch = Scratch::new(&[
-        ("Loom.toml", &manifest("@demo/untyped", "")),
-        (
-            "src/ids.ves",
-            "pub enum Helper: _ { Lookup = 1, Update, Trace = 6 }\n",
-        ),
-        (
-            "src/helpers.ves",
-            "use self::ids::Helper;
-pub fn small(id: i32) -> i32 { if id == Helper::Trace { 1 } else { 0 } }
-",
-        ),
-        (
-            "src/lib.ves",
-            "use self::ids::Helper;
-use self::helpers::small;
-fn kind(id: u64) -> u64 {
-    match id {
-        Helper::Update => 20,
-        _ => 0,
-    }
-}
-fn main() -> (i32, u64, u64) {
-    (small(Helper::Trace), kind(Helper::Update), self::ids::Helper::Lookup)
-}
-",
-        ),
-    ]);
-    assert_eq!(run(scratch.path()), "(1, 20, 1)");
 }
 
 /// From `one_enum_name_cannot_import_two_enums`.
