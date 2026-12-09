@@ -2883,6 +2883,7 @@ const TOOLS: &[Tool] = &[
         rust: env!("CARGO_BIN_EXE_vesper-simd"),
         package: "vesper-tool-simd",
         cases: SIMD_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "audit",
