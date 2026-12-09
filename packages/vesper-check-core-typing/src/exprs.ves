@@ -40,7 +40,8 @@ use self::methods::{
 use self::vectors::{vector_call};
 use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call};
 use self::report::{
-    bound_error, ctor_word, error, escape_error, fail, literal_range, mismatch, reported
+    annotation_site, bound_error, ctor_word, error, escape_error, fail, literal_range, mismatch,
+    reported
 };
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
@@ -160,6 +161,8 @@ const E_CLOSURE: u8 = 24;
 // (i, v))`: y = whether it is compound, x = the array, z = the operand
 // pair (spanning `a[i]`, or `a.set` for `a.set(i, v)`).
 const E_ARRAY_WRITE: u8 = 25;
+// The operands of an element write: the index and the value.
+const ELEMENT_WRITE_OPERANDS: u32 = 2;
 const NO_MODE: u32 = 0;
 // `latent_capability`'s closure origin `c<start>`.
 const CLOSURE_ORIGIN: u8 = 99;
@@ -1245,6 +1248,26 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         ex.y = n32(reader.word(in bytes));
         ex.x = read_expr(inout reader, in bytes, inout ck);
         ex.z = read_expr(inout reader, in bytes, inout ck);
+        let target = ck.ex(ex.x);
+        if target.kind == E_INDEX && target.y == 0 {
+            // `a[i] op= v` is an element write (`arrays::lower_world`'s form):
+            // the array, and the operand pair `(i, v)` spanning `a[i]`. The
+            // index node becomes the pair.
+            let mut pair = target;
+            pair.kind = E_TUPLE;
+            pair.a = n32(ck.kids.len());
+            pair.n = ELEMENT_WRITE_OPERANDS;
+            pair.x = 0;
+            pair.z = 0;
+            ck.kids.push(target.z);
+            ck.field_names.push(0);
+            ck.kids.push(ex.z);
+            ck.field_names.push(0);
+            let kept = ck.exs.try_set(w(ex.x), pair);
+            ex.kind = E_ARRAY_WRITE;
+            ex.z = ex.x;
+            ex.x = target.x;
+        }
     } else if kind == E_FOR {
         // The pattern, the iterable, the body.
         ex.y = read_xpat(inout reader, in bytes, inout ck);
@@ -2999,6 +3022,9 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
             };
             note(inout ck, ann);
             let value_ex = ck.ex(stmt.value);
+            if stmt.ty != hole {
+                annotation_site(inout ck, value_ex.start, value_ex.end);
+            }
             // A text view that no `let` binds as a view is E1531 where it is
             // typed.
             let plain_binding = !stmt.mutable && ck.pats.pat(stmt.pat).kind == P_BIND;
@@ -5173,6 +5199,36 @@ fn for_field_place(inout ck: Ck, ex: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
+// A `for` over an interval view of a field path (`g.ops[a..b]`): a view of
+// the sequence place with copy elements (`Plan::View`).
+fn for_field_view(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, iter.x, inout path);
+    if root == NONE32 || lookup(in ck, root) == NONE32 {
+        ck.skip = true;
+        return hole;
+    }
+    let actual = expr(inout ck, ex.x);
+    if ck.skip {
+        return hole;
+    }
+    let place = u32_at(in ck.ex_types, w(iter.x));
+    if place == NONE32 || !is_seq(in ck, place) {
+        ck.skip = true;
+        return hole;
+    }
+    let element = seq_elem(in ck, place);
+    if unresolved(in ck.ctx.types, element)
+        || mode(inout ck, element) != TyMode::Copy
+        || actual != slice_of(inout ck, element)
+    {
+        ck.skip = true;
+        return hole;
+    }
+    for_body(inout ck, ex, element)
+}
+
 // A `for` over a shared whole view of a place: the view's copy elements
 // are read by index (`Plan::View`); the place is lent for the loop.
 fn for_view(inout ck: Ck, ex: Ex) -> u32 {
@@ -5337,6 +5393,9 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     // A whole view of a place (`v.as_slice()`, `s.as_bytes()`).
     if iter.kind == E_CALL {
         return for_view(inout ck, ex);
+    }
+    if iter.kind == E_INDEX && iter.y != 0 && base.kind == E_FIELD {
+        return for_field_view(inout ck, ex, iter);
     }
     let slot = if base.kind == E_NAME {
         lookup(in ck, base.x)
