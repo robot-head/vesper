@@ -405,6 +405,40 @@ pub fn lint_world_of(in source: Str, in a: Ast, inout code: u64) -> Option[LintW
     })
 }
 
+// What the editor tools read of a module the Vesper checker accepts
+// (`vesper tool-facts chroma`, the language server's hover): the context of
+// its checked world (`ctx.names`, `ctx.types` and `ctx.world`, whose
+// `expr_types` are `Checked::expression_types`, rows sorted by span) and the
+// collected world (the declarations, `w.c`).
+pub struct EditorFacts {
+    ctx: Ctx,
+    w: Collected
+}
+
+// The type id the checker recorded for the expression at exactly
+// `start..end`, or `EDITOR_NO_TYPE`.
+pub const EDITOR_NO_TYPE: u32 = 4294967295;
+
+// The checker's facts for the module `a` (parsed from `source`), or None
+// with the decline code in `code`: the module has diagnostics, or the
+// Vesper checker declines it, exactly as the other consumers of `typed_of`.
+pub fn editor_facts_of(in source: Str, in a: Ast, inout code: u64) -> Option[EditorFacts] {
+    let t = typed_of(in source, in a, inout code)?;
+    Option::Some(EditorFacts { ctx: t.ck.ctx, w: t.w })
+}
+
+// `checked.expression_types.get(&(start, end))`.
+pub fn editor_type_at(in f: EditorFacts, start: u64, end: u64) -> u32 {
+    let at = find_span(in f.ctx.world.expr_types, start, end);
+    if at >= f.ctx.world.expr_types.len() {
+        return EDITOR_NO_TYPE;
+    }
+    match f.ctx.world.expr_types.try_get(at) {
+        Option::Some(row) => row.ty,
+        Option::None => EDITOR_NO_TYPE,
+    }
+}
+
 // `typed` over the module `a` the caller lowered (a package graph's merged
 // module), `source` being the text its spans index.
 fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
@@ -436,6 +470,7 @@ fn typed_from(
         verification,
         verification_regions,
         false,
+        false,
         in answers,
         in answer_texts,
         inout code
@@ -451,6 +486,7 @@ fn typed_from_in(
     verification: bool,
     verification_regions: bool,
     with_errors: bool,
+    with_skipped: bool,
     in answers: ChunkSeq[u64],
     in answer_texts: ChunkSeq[u8],
     inout code: u64
@@ -471,7 +507,7 @@ fn typed_from_in(
     check_exprs(inout reader, in bytes, inout ck);
     let text = copy_seq(in ck.r#out);
     let rows = read_rows(in ck.ctx, in text);
-    if rows.skipped != 0 || (rows.diagnostics != 0 && !with_errors) {
+    if (rows.skipped != 0 && !with_skipped) || (rows.diagnostics != 0 && !with_errors) {
         code = DECLINED_TYPING;
         return Option::None;
     }
@@ -1198,7 +1234,17 @@ fn typed_injected(in m: InjectedModule, inout code: u64) -> Option[Typed] {
     let (answers, answer_texts) = injected_answers(in m, in typing);
     // The front end found the module clean: the rows it dropped (coverage rows
     // of generated code, `generated_coverage`) are not diagnostics.
-    typed_from_in(sink w, in typing, false, false, true, in answers, in answer_texts, inout code)
+    typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        true,
+        false,
+        in answers,
+        in answer_texts,
+        inout code
+    )
 }
 
 // The post-checks of a source the `Telemetrable` prelude is appended to: the
@@ -1389,6 +1435,7 @@ pub fn error_world_rows(in source: Str, in a: Ast) -> CheckedFields {
         false,
         false,
         true,
+        false,
         in answers,
         in answer_texts,
         inout code
@@ -1970,6 +2017,93 @@ pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] 
         Option::None => return Option::None,
     };
     optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)
+}
+
+// `expression_type_rows`' tags: a type the rows do not spell, a named type
+// (its name's start and length in `text`, its argument count, then the
+// arguments) and a tuple (its element count, then the elements).
+pub const TYPE_ROW_UNKNOWN: u64 = 0;
+pub const TYPE_ROW_NAMED: u64 = 1;
+pub const TYPE_ROW_TUPLE: u64 = 2;
+
+// The types of expressions as trees of words: `words` holds one tree per
+// queried span, in order, and `text` the bytes of the names.
+pub struct TypeRows {
+    words: ChunkSeq[u64],
+    text: ChunkSeq[u8],
+}
+
+fn put_type_tree(inout ctx: Ctx, ty: u32, inout rows: TypeRows) {
+    let node = ctx.types.node(ty);
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        rows.words.push(TYPE_ROW_UNKNOWN);
+        return;
+    }
+    if node.kind == TyKind::Named {
+        let start = rows.text.len();
+        ctx.names.write(node.name, inout rows.text);
+        rows.words.push(TYPE_ROW_NAMED);
+        rows.words.push(start);
+        rows.words.push(wrapping_sub(rows.text.len(), start));
+    } else {
+        rows.words.push(TYPE_ROW_TUPLE);
+    }
+    rows.words.push(widen_u64(node.n));
+    for i in 0..widen_u64(node.n) {
+        let arg = ctx.types.arg(ty, i);
+        put_type_tree(inout ctx, arg, inout rows);
+    }
+}
+
+// The types the checker gives the expressions at `spans` (start and end of
+// each) of the module `a`, whose spans index `source`: `None` when the module
+// does not type; a span with no checked expression is an unknown type.
+pub fn expression_type_rows(
+    in source: Str,
+    in a: Ast,
+    in spans: ChunkSeq[u64]
+) -> Option[TypeRows] {
+    let mut code = PRODUCED;
+    // The first Bridge pass leaves a call's slice arguments open, so the
+    // checker reports them and skips the functions that call them; it still
+    // types the arguments it reaches (`check::check`'s `expression_types`
+    // do too). A lowered generator is typed as the diagnostics type it.
+    let typing = checked_typing_input_words_of(in source, in a);
+    if word_at(in typing, 0) != PRODUCED {
+        return Option::None;
+    }
+    let w = checked_collected_of(in a);
+    let answers = ChunkSeq::new[u64]();
+    let answer_texts = ChunkSeq::new[u8]();
+    let mut t = match typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        true,
+        true,
+        in answers,
+        in answer_texts,
+        inout code
+    ) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let mut rows = TypeRows { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
+    let queries = spans.len() / 2;
+    for q in 0..queries {
+        let start = spans.try_get(wrapping_mul(q, 2)).unwrap_or(0);
+        let end = spans.try_get(wrapping_add(wrapping_mul(q, 2), 1)).unwrap_or(0);
+        let row = t.ck.ctx.world.expr_type_index(start, end);
+        if row >= t.ck.ctx.world.expr_types.len() {
+            rows.words.push(TYPE_ROW_UNKNOWN);
+            continue;
+        }
+        let found = t.ck.ctx.world.expr_type(start, end);
+        let defaulted = default_type(inout t.ck.ctx.types, found);
+        put_type_tree(inout t.ck.ctx, defaulted, inout rows);
+    }
+    Option::Some(rows)
 }
 
 // No upper span: every checked expression belongs to the module.
