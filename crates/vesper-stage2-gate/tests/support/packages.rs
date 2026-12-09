@@ -630,7 +630,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-attest",
-        "@vesper/tool-attest, `vesper-attest verify` in Vesper (#6809, part of #6647): built with `--link-search` for the crypto library by the shipped compiler and compared with the Rust tool on 47 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build and `import` are next slices",
+        "@vesper/tool-attest, `vesper-attest verify and import` in Vesper (#6809, part of #6647): built with `--link-search` for the crypto library by the shipped compiler and compared with the Rust tool on 50 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-json",
