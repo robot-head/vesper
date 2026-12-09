@@ -813,7 +813,7 @@ const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["
 /// What the Rust-free `vesper` prints for a command it does not answer yet.
 const SCRIPT_NOT_YET_TEXT: &str = "not yet in the Rust-free vesper";
 /// The least script cases that the Rust-free `vesper` must answer (not decline).
-const SCRIPT_MIN_COMPARED: usize = 35;
+const SCRIPT_MIN_COMPARED: usize = 45;
 /// Dependency-free scripts (#6624): exit status, output and the launcher's
 /// errors match the Rust compiler's.
 const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
@@ -926,6 +926,57 @@ const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
         "dep_undeclared.ves",
         b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 { two() }\n",
     ),
+    // Locks (slice 4): inline and companion, by source digest (the
+    // interface digest of a lock that `resolve --embed` writes is left to
+    // the Rust launcher).
+    (
+        "lock_nomif.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"inline\"\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "lock_src_bad.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"inline\"\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"b2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "lock_short.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"inline\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "lock_name.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"other.lock\"\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "comp.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "comp.ves.lock",
+        b"[lock.\"@x/one\"]\nsource_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n\n[lock.\"@x/two\"]\nsource_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n",
+    ),
+    (
+        "comp_bad.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "comp_bad.ves.lock",
+        b"[lock.\"@x/one\"]\nsource_blake3 = \"b2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n\n[lock.\"@x/two\"]\nsource_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n",
+    ),
+    (
+        "comp_both.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"comp_both.ves.lock\"\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "comp_both.ves.lock",
+        b"[lock.\"@x/one\"]\nsource_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n\n[lock.\"@x/two\"]\nsource_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n",
+    ),
+    (
+        "lock_embed.ves",
+        b"//! ```loom\n//! [dependencies.\"@x/one\"]\n//! version = \"^0.1.0\"\n//! effects = []\n//! optional = false\n//! features = []\n//! path = \"deps/lib1\"\n//!\n//! [script]\n//! lock = \"inline\"\n//!\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! interface_mif = \"mif:blake3:1e098a0fd36497a2d94b8b6e526fd4c2ef8cb1e4501e6cf18b1ba18b7edb664b\"\n//!\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! interface_mif = \"mif:blake3:e36d0509380f51237296245342564117addfc4a13cf19eaf9b2211dde0b63680\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "lock_nodep.ves",
+        b"//! ```loom\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
     (
         "dep_effect.ves",
         b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"0.1.0\", path = \"deps/lib2\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 eff [Alloc] { two() }\n",
@@ -1003,6 +1054,19 @@ const SCRIPT_CASES: &[&[&str]] = &[
     &["dep_undeclared.ves"],
     &["run", "--locked", "dep_undeclared.ves"],
     &["dep_effect.ves"],
+    &["lock_nomif.ves"],
+    &["lock_src_bad.ves"],
+    &["lock_short.ves"],
+    &["lock_name.ves"],
+    &["comp.ves"],
+    &["comp_bad.ves"],
+    &["comp_both.ves"],
+    &["lock_embed.ves"],
+    &["lock_nodep.ves"],
+    &["run", "--locked", "comp.ves"],
+    &["run", "--locked", "lock_nomif.ves"],
+    &["run", "--locked", "lock_short.ves"],
+    &["run", "--locked", "dep_unused.ves"],
 ];
 
 /// Sources for `vesper jit FILE` (#6757): `main` values of each kind, an entry
