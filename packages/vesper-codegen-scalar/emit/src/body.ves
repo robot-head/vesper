@@ -54,7 +54,7 @@ use @vesper/cranelift::{
     ins_srem, ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary, ins_urem, ins_ushr, inst_result,
     invalid, is_invalid, seal_block, set_srcloc, switch_to_block, trap_user, ty_f32, ty_f64,
     ty_i128, ty_i32, ty_i64, ty_i8, use_var, vals1, value_type, create_stack_slot, ins_iadd_imm,
-    ins_load, ins_stack_addr, ins_stack_load, ins_stack_store, ins_store, module_pointer_type, ins_imul_imm, ins_uload8, ins_uload16,
+    ins_load, ins_stack_addr, ins_stack_load, ins_stack_store, ins_store, module_pointer_type, ins_imul_imm, ins_umulhi, ins_uload8, ins_uload16,
     ins_uload32, mem_can_move, mem_readonly, mem_trusted, intern_readonly_data, import_data,
     ins_symbol_value, ins_func_addr, Slot, ins_istore8, ins_istore16, ins_istore32, module_get_function,
     isa_profile_enabled, module_jit, module_kind, set_cold_block, module_get_data, call_conv_default,
@@ -616,6 +616,10 @@ const OP_CONT: u64 = 1;
 const OP_STATE: u64 = 2;
 const OP_PARAMS: u64 = 3;
 const OP_ENTRY_WORDS: u64 = 4;
+// `mul_wide` (@vesper/codegen-scalar's `INST_MUL_WIDE`): the product's low
+// word, then its high word, stored as the pair result.
+const INST_MUL_WIDE: u64 = 149;
+const MUL_WIDE_BYTES: u64 = 16;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
 const INST_READ_COPY: u64 = 35;
@@ -7603,6 +7607,29 @@ impl Body {
             self.copy_words(inout b, receiver_value, receiver, receiver_size);
             let handle = ins_load(inout b, ty_i64(), mem_trusted(), receiver, 0);
             ins_load(inout b, ty_i64(), mem_trusted(), handle, HEADER_DATA)
+        } else if kind == INST_MUL_WIDE {
+            // `call_function_into`'s intercept of `mul_wide`: the arguments'
+            // `ir_temp`s, the result's storage (the caller's own when it is the
+            // result's home, else zeroed fresh storage, `Codegen::alloc`), each
+            // argument read back, `imul` and `umulhi`, then the low and high
+            // words stored.
+            let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            for k in 0..n {
+                temps.push(temp(inout b, self.value(at64(in ops, k))).id);
+            }
+            let home = self.home_pointer(inout b, in m, dest);
+            let lhs = body_operand(inout b, Var { id: at32(in temps, 0) }, w.next(), self.optimize);
+            let rhs = body_operand(inout b, Var { id: at32(in temps, 1) }, w.next(), self.optimize);
+            let low = ins_imul(inout b, lhs, rhs);
+            let high = ins_umulhi(inout b, lhs, rhs);
+            let ptr = if !is_invalid(home) {
+                home
+            } else {
+                self.zeroed(inout b, in m, MUL_WIDE_BYTES)
+            };
+            ins_store(inout b, PLAIN, low, ptr, 0);
+            ins_store(inout b, PLAIN, high, ptr, wrapping_i32(WORD_BYTES));
+            ptr
         } else if kind == INST_DYN_BOX_NEW {
             // `Codegen::dyn_box_new` (#3987): the block (header and value),
             // the vtable's address stored at its start, then `store` of the
