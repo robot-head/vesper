@@ -233,6 +233,19 @@ const REPLACE: Str = "replace";
 const STREAM_NEXT: Str = "next";
 const STREAM_INTO: Str = "into_stream";
 const STREAM_OPTION: Str = "Option";
+// The trait queries of a `for` over a stream are keyed at its `for` keyword,
+// where no other call sits: `next` of the iterable, `into_stream` of it, and
+// `next` of the stream it converts to (Rust's `stream_plan` asks all three at
+// the iterable's span, which a call iterable's own query could share).
+const QUERY_NEXT_SLOT: u64 = 0;
+const QUERY_INTO_SLOT: u64 = 1;
+const QUERY_CONVERTED_SLOT: u64 = 2;
+// Whether the trait query at `start..end` is a stream query: no call is that
+// narrow. Rust drops the diagnostic and the absence of such a method alike,
+// so the driver answers both silently (`answer_queries`).
+pub fn stream_query(start: u64, end: u64) -> bool {
+    end >= start && wrapping_sub(end, start) <= QUERY_CONVERTED_SLOT
+}
 // `ChunkSeq::finish(s)`: consumes an empty sequence.
 const SEQ_FINISH: Str = "ChunkSeq::finish";
 // The fip prelude's box constructors (`fip::BOX_NEW`, `BOX_NEW_IN_CALLER`).
@@ -293,6 +306,11 @@ const EXTRA_ROW_WIDTH: u64 = 3;
 // is the error the resolver reports at the call (`Err(d)` of `trait_call`):
 // the operands are the offset and length of its `CODE START END MESSAGE`
 // text in `Ck::answer_text`.
+// The words of one `Ck.let_views` row.
+pub const LET_VIEW_WIDTH: u64 = 3;
+pub const LET_VIEW_PLACE: u64 = 0;
+pub const LET_VIEW_LET_END: u64 = 1;
+pub const LET_VIEW_BLOCK_END: u64 = 2;
 pub const ANSWER_START: u64 = 0;
 pub const ANSWER_END: u64 = 1;
 pub const ANSWER_KIND: u64 = 2;
@@ -644,6 +662,11 @@ pub struct Ck {
     // A resolved shared operand or the initializer of a bounded shared
     // byte view.
     shared_view_args: ChunkSeq[bool],
+    // Per immutable `let` of a view of a place that is not a bounded byte
+    // view (`let v = s.as_slice();`, `let v = s[a..b];`): the place's
+    // expression, where the initializer ends and where the block ends. A
+    // write or move of the place in between is Rust's E1531.
+    let_views: ChunkSeq[u64],
     // The next `for` binds its loop variable as an `in` element view.
     lent_loop: bool,
     skip: bool,
@@ -837,6 +860,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_sites: ChunkSeq::new[u64](),
         region_ops: ChunkSeq::new[u64](),
         shared_view_args: ChunkSeq::new[bool](),
+        let_views: ChunkSeq::new[u64](),
         lent_loop: false,
         skip: false,
         lent_element: NONE64,
@@ -3101,6 +3125,23 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                     let set = ck.env.try_set(j, local);
                 }
             }
+            if !bound_view && !stmt.mutable && ck.pats.pat(stmt.pat).kind == P_BIND {
+                // `v[a..b]` or `s.as_slice()`: a view of the place read through the
+                // binding, never a write of the place.
+                let place = if value_ex.kind == E_INDEX && value_ex.y != 0 {
+                    value_ex.x
+                } else {
+                    shared_view_base(in ck, stmt.value)
+                };
+                if place != NONE32 && is_slice(in ck, let_ty) {
+                    if value_ex.kind == E_CALL {
+                        let set = ck.shared_view_args.try_set(w(stmt.value), true);
+                    }
+                    ck.let_views.push(widen_u64(place));
+                    ck.let_views.push(value_ex.end);
+                    ck.let_views.push(ex.end);
+                }
+            }
             if bound_view {
                 let bound = lookup(in ck, pat_extra.name);
                 let mut view = binding(in ck, bound);
@@ -5307,10 +5348,23 @@ fn not_iterable(inout ck: Ck, ty: u32) -> bool {
     }
     let next = ck.ctx.names.intern(in STREAM_NEXT.as_bytes());
     let into = ck.ctx.names.intern(in STREAM_INTO.as_bytes());
+    let inherent_next = inherent_index(inout ck, ty, next);
+    let inherent_into = inherent_index(inout ck, ty, into);
+    if ck.ctx.types.kind(ty) == TyKind::Named {
+        // `for_expr` asked `stream_item` first: both stream methods were
+        // looked up, the trait ones through the resolver, and none gave a
+        // stream. A generic inherent one is inferred in Rust, not here.
+        if ck.skip {
+            return false;
+        }
+        let generic_next = inherent_next != NONE32 && ck.fsig(inherent_next).generic_count != 0;
+        let generic_into = inherent_into != NONE32 && ck.fsig(inherent_into).generic_count != 0;
+        return !generic_next && !generic_into;
+    }
     if trait_method(in ck, next) || trait_method(in ck, into) {
         return false;
     }
-    inherent_index(inout ck, ty, next) == NONE32 && inherent_index(inout ck, ty, into) == NONE32
+    inherent_next == NONE32 && inherent_into == NONE32
 }
 
 // Whether the tuple literal `iter` holds only string literals
@@ -5445,7 +5499,12 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     let interval = iter.kind == E_INDEX && iter.y != 0;
     let seq_place = (iter.kind == E_NAME || (interval && is_seq(in ck, b.ty)))
         && (is_seq(in ck, b.ty) || array_element(in ck, b.ty) != NONE32);
-    if !seq_place && (b.pass != P_IN || b.pat != NONE32 || !is_slice(in ck, b.ty)) {
+    // A slice local bound by an immutable `let` (`let v = s.as_slice();`) is
+    // read by index like the parameter: the hidden loop reads `v.len()` and
+    // `v.try_get(i)` of it.
+    let slice_local = b.pat != NONE32 && !b.mutable;
+    let slice_param = b.pat == NONE32 && b.pass == P_IN;
+    if !seq_place && (!(slice_local || slice_param) || !is_slice(in ck, b.ty)) {
         ck.skip = true;
         return hole;
     }
@@ -5478,30 +5537,78 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     for_body(inout ck, ex, element)
 }
 
-// The item type of a stream type: it has the inherent method
-// `next(inout self) -> Option[T]` (a generator frame), or NONE32.
-fn next_item(inout ck: Ck, ty: u32) -> u32 {
+// The result type of the stream method `method` (`next(inout self)` or
+// `into_stream(sink self)`) of a value of type `ty`, as
+// `Checker::stream_method_result` finds it: the inherent function, else the
+// one the trait resolver answers for the query keyed at the loop header
+// (`loop_start`, offset `slot`). NONE32 when there is none, the resolver
+// reports on the call (silently, as Rust drops it) or the parameter is not
+// the one expected; an unanswered query skips the function until it is.
+fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, slot: u64) -> u32 {
     if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Named {
         return NONE32;
     }
-    let next = ck.ctx.names.intern(in STREAM_NEXT.as_bytes());
-    let f = inherent_index(inout ck, ty, next);
+    let mut f = inherent_index(inout ck, ty, method);
+    let mut inherent = true;
     if f == NONE32 {
-        return NONE32;
+        // A sequence, slice or array is iterated before any stream is looked for.
+        if is_seq(in ck, ty) || is_slice(in ck, ty) || array_element(in ck, ty) != NONE32 {
+            return NONE32;
+        }
+        inherent = false;
+        f = trait_call_index(
+            inout ck,
+            ty,
+            method,
+            loop_start,
+            wrapping_add(loop_start, slot),
+            false,
+            false
+        );
+        if f == TRAIT_REPORTED {
+            return NONE32;
+        }
+        if f == NONE32 {
+            if trait_method(in ck, method) {
+                ck.skip = true;
+            }
+            return NONE32;
+        }
     }
     let sig = ck.fsig(f);
-    if sig.param_count != 1 || sig.generic_count != 0 {
+    if sig.param_count != 1 || (inherent && sig.generic_count != 0) {
         return NONE32;
     }
-    let param = ck.params.try_get(w(sig.param_start));
-    let inout_self = match param {
-        Option::Some(p) => p.pass == P_INOUT,
-        Option::None => false,
-    };
-    let result = sig.result;
+    let param = ck.param(w(sig.param_start));
+    if param.pass != pass {
+        return NONE32;
+    }
+    if sig.generic_count == 0 {
+        return sig.result;
+    }
+    let generics = fn_generics(in ck, sig);
+    let mut vars = vars_new();
+    let known = ck.ctx.world.k;
+    infer(inout ck.ctx.types, known, param.ty, ty, in generics, inout vars);
+    for i in 0..generics.len() {
+        if vars.get(u32_at(in generics, i)) == NONE32 {
+            return NONE32;
+        }
+    }
+    substitute(inout ck.ctx.types, sig.result, in vars)
+}
+
+// The item type of a stream type: it has the method
+// `next(inout self) -> Option[T]` (a generator frame, or a trait's), or
+// NONE32.
+fn next_item(inout ck: Ck, ty: u32, loop_start: u64, slot: u64) -> u32 {
+    let next = ck.ctx.names.intern(in STREAM_NEXT.as_bytes());
+    let result = stream_method(inout ck, ty, next, P_INOUT, loop_start, slot);
+    if result == NONE32 {
+        return NONE32;
+    }
     let node = ck.ctx.types.node(result);
-    if !inout_self
-        || node.kind != TyKind::Named
+    if node.kind != TyKind::Named
         || node.name != ck.ctx.names.intern(in STREAM_OPTION.as_bytes())
         || node.n != 1
     {
@@ -5510,46 +5617,32 @@ fn next_item(inout ck: Ck, ty: u32) -> u32 {
     ck.ctx.types.arg(result, 0)
 }
 
-// The stream an iterable of type `ty` converts to: its inherent
-// `into_stream(sink self) -> S`, or NONE32 (`Checker::stream_plan`'s
+// The stream an iterable of type `ty` converts to: its `into_stream(sink self)
+// -> S` (inherent or a trait's), or NONE32 (`Checker::stream_plan`'s
 // conversion).
-fn stream_conversion(inout ck: Ck, ty: u32) -> u32 {
-    if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Named {
-        return NONE32;
-    }
+fn stream_conversion(inout ck: Ck, ty: u32, loop_start: u64) -> u32 {
     let into = ck.ctx.names.intern(in STREAM_INTO.as_bytes());
-    let f = inherent_index(inout ck, ty, into);
-    if f == NONE32 {
+    let result = stream_method(inout ck, ty, into, P_SINK, loop_start, QUERY_INTO_SLOT);
+    if result == NONE32 || ck.ctx.types.kind(result) != TyKind::Named {
         return NONE32;
     }
-    let sig = ck.fsig(f);
-    if sig.param_count != 1 || sig.generic_count != 0 {
-        return NONE32;
-    }
-    let sink_self = match ck.params.try_get(w(sig.param_start)) {
-        Option::Some(p) => p.pass == P_SINK,
-        Option::None => false,
-    };
-    if !sink_self || ck.ctx.types.kind(sig.result) != TyKind::Named {
-        return NONE32;
-    }
-    sig.result
+    result
 }
 
 // The item type of a stream: the iterable is a bare binding whose type is a
 // stream, or converts to one with `into_stream`; NONE32 for any other
 // iterable.
-fn stream_item(inout ck: Ck, iter: Ex, e: u32) -> u32 {
+fn stream_item(inout ck: Ck, loop_start: u64, iter: Ex, e: u32) -> u32 {
     if iter.kind != E_NAME || iter.y != 0 {
         return NONE32;
     }
     let ty = peek_type(inout ck, e);
-    let item = next_item(inout ck, ty);
+    let item = next_item(inout ck, ty, loop_start, QUERY_NEXT_SLOT);
     if item != NONE32 {
         return item;
     }
-    let source = stream_conversion(inout ck, ty);
-    next_item(inout ck, source)
+    let source = stream_conversion(inout ck, ty, loop_start);
+    next_item(inout ck, source, loop_start, QUERY_CONVERTED_SLOT)
 }
 
 // A `for` over an owned stream: the loop variable binds each item.
@@ -5560,9 +5653,9 @@ fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     let actual = expr(inout ck, ex.x);
     let mut item = known_item;
     if known_item == NONE32 && !ck.skip {
-        let converted = stream_conversion(inout ck, actual);
-        item = if next_item(inout ck, actual) == NONE32 {
-            next_item(inout ck, converted)
+        let converted = stream_conversion(inout ck, actual, ex.start);
+        item = if next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT) == NONE32 {
+            next_item(inout ck, converted, ex.start, QUERY_CONVERTED_SLOT)
         } else {
             NONE32
         };
@@ -5576,10 +5669,10 @@ fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     // A converted stream (`into_stream`) must itself be a plain affine value:
     // a linear one needs the witness rows below, a linear iterable moves
     // into the conversion.
-    let source = stream_conversion(inout ck, actual);
+    let source = stream_conversion(inout ck, actual, ex.start);
     if !ck.skip
         && source != NONE32
-        && next_item(inout ck, actual) == NONE32
+        && next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT) == NONE32
         && (mode(inout ck, source) != TyMode::Affine || mode(inout ck, actual) != TyMode::Affine)
     {
         ck.skip = true;
@@ -5621,7 +5714,7 @@ fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
         return for_stream(inout ck, ex, NONE32);
     }
     if iter.kind != E_RANGE {
-        let item = stream_item(inout ck, iter, ex.x);
+        let item = stream_item(inout ck, ex.start, iter, ex.x);
         if item != NONE32 {
             return for_stream(inout ck, ex, item);
         }
