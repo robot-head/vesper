@@ -55,7 +55,7 @@ use @vesper/check-core-typing::exprs::{
     ANSWER_DIAGNOSTIC, ANSWER_FUNCTION, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD,
     QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH, answered_diagnostic, answered_function,
     check_exprs, ck_new, ex_site, fn_index, frozen_fact, FROZEN_CAPABILITY_CALLEE,
-    FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE
+    FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE, place_of
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -174,6 +174,8 @@ const FAIL_UNWIND_MESSAGE: Str = "potentially abortable effect 'Fail' may discar
 const ABORT_EFFECT_START: Str = "potentially abortable effect '";
 const ABORT_EFFECT_END: Str = "' may discard live linear value '";
 const NAME_QUOTE: Str = "'";
+// Separates the fields of a place's name.
+const PATH_SEPARATOR: u8 = 46;
 const LIVE_BINDING: Str = "live linear binding introduced here";
 const KEPT_MESSAGE_START: Str = "linear value '";
 const KEPT_MESSAGE_END: Str = "' is consumed inside a handled body that may abort before consuming it";
@@ -1819,9 +1821,9 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 fn report_loop_place(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut text = ChunkSeq::new[u8]();
     text.extend(in LOAN_ACTIVE_START.as_bytes());
-    ck.ctx.names.write(unwind.name, inout text);
+    write_place(in ck, unwind.name, inout text);
     text.extend(in LOOP_PLACE_MIDDLE.as_bytes());
-    ck.ctx.names.write(unwind.name, inout text);
+    write_place(in ck, unwind.effect, inout text);
     text.extend(in NAME_QUOTE.as_bytes());
     let mut row = new_diag(
         inout d,
@@ -1838,6 +1840,18 @@ fn report_loop_place(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     row.help_a = help_a;
     row.help_b = help_b;
     d.rows.push(row);
+}
+
+// The name of the place expression `e`: its binding and field path
+// (`Place::display`).
+fn write_place(in ck: Ck, e: u32, inout text: ChunkSeq[u8]) {
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let root = place_of(in ck, e, inout path);
+    ck.ctx.names.write(root, inout text);
+    for i in 0..path.len() {
+        text.push(PATH_SEPARATOR);
+        ck.ctx.names.write(u32_at(in path, i), inout text);
+    }
 }
 
 // The row for an access that conflicts with an active argument loan.
@@ -3851,6 +3865,16 @@ pub fn checked_markers_deferred(in source: Str) -> (DeferredFields, ChunkSeq[u64
     (deferred_of(sink reason, sink d), markers)
 }
 
+// `checked_markers_deferred` over a package's merged module `a` the caller
+// lowered, `source` being the joined text its spans index.
+pub fn checked_markers_deferred_of(in source: Str, in a: Ast) -> (DeferredFields, ChunkSeq[u64]) {
+    let mut d = diags_new();
+    d.defer_world = true;
+    let reason = checked_package(in source, in a, inout d);
+    let markers = resolved_markers(in d, source.len());
+    (deferred_of(sink reason, sink d), markers)
+}
+
 fn deferred_of(sink reason: ChunkSeq[u8], sink d: Diags) -> DeferredFields {
     let pending = d.world_pending.len() != 0;
     let why = copy_text(in d.world_pending.as_slice());
@@ -3937,11 +3961,18 @@ fn checked_package_injected(
             modules.push(sink extra);
             let mut merged = ast_merge(in modules);
             ast_merge_public(inout merged, in a.names, in a.m_public);
+            // A prelude with no `Ordering` item (the `Telemetrable` trait alone)
+            // has no builtin items.
+            let builtin_from = if extra_from == NO_BUILTINS {
+                NO_BUILTINS
+            } else {
+                wrapping_add(own_items, extra_from)
+            };
             let reason = checked_core(
                 in text,
                 in merged,
                 true,
-                wrapping_add(own_items, extra_from),
+                builtin_from,
                 injection.user_len,
                 inout d
             );
