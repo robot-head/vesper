@@ -22,7 +22,7 @@ use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_OK, RUN_DECLINED};
 use @vesper/run-input::{lowered_entry_error, run_checked};
 use super::ir::{IrStatus, optimize_program};
-use super::world::{run_entry_error, world_of};
+use super::world::{any_effects, run_entry_error, world_of};
 use @vesper/optimize::{optimize_checked};
 use @vesper/ast::{Ast, StmtNode, ast_clone_in_heap, none, type_at};
 use @vesper/ast::lower::{lower_source};
@@ -141,6 +141,12 @@ pub fn dh_set_quiet(inout s: HostSession) {
 // Record that the loaded package carries `.vsys` libraries.
 pub fn dh_set_vsys(inout s: HostSession) {
     s.vsys = true;
+}
+
+// Whether the loaded package expanded local sugar: its spans index the
+// expansion, not the files' own text.
+pub fn dh_has_sugar(in s: HostSession) -> bool {
+    s.sugar.len() != 0
 }
 
 // Whether the loaded package carries `.vsys` libraries.
@@ -586,17 +592,24 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
 const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
 
 fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, true)
+    run_program_with(inout s, true, false)
 }
 
 // The evaluator's answer of the session's entry, without printing it: `Done`
 // with the answer's text in the session's text, or the pass's failure. The
 // script launcher (`vesper script.ves`) exits with the entry's value.
 pub fn dh_run_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false)
+    run_program_with(inout s, false, false)
 }
 
-fn run_program_with(inout s: HostSession, print: bool) -> i64 eff [Ffi[StdFs]] {
+// `dh_run_value` of a program whose world the collector gives and leaves no
+// effect unhandled in a signature; any other program is `NOT_YET`. A script
+// with dependencies runs here: its capability ceiling excludes effects.
+pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    run_program_with(inout s, false, true)
+}
+
+fn run_program_with(inout s: HostSession, print: bool, pure: bool) -> i64 eff [Ffi[StdFs]] {
     let (text, parsed) = match lowering_module(in s) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
@@ -609,6 +622,9 @@ fn run_program_with(inout s: HostSession, print: bool) -> i64 eff [Ffi[StdFs]] {
     match decls_bytes_of(in text.as_str(), sink parsed) {
         Option::Some(d) => {
             let w = world_of(sink d);
+            if pure && any_effects(in w) {
+                return not_yet(inout s);
+            }
             let message = run_entry_error(in w, in s.entry.as_slice());
             if message.len() != 0 {
                 s.text.clear();
@@ -617,7 +633,11 @@ fn run_program_with(inout s: HostSession, print: bool) -> i64 eff [Ffi[StdFs]] {
             }
             entry_checked = true;
         },
-        Option::None => {},
+        Option::None => {
+            if pure {
+                return not_yet(inout s);
+            }
+        },
     }
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return not_yet(inout s);
@@ -931,6 +951,19 @@ fn graph_file(in graph: Slice[u8], file: u64) -> GraphFile {
 // root package's, in the graph's module order), as a count and then each
 // name's length and bytes: the files `vesper test` runs the tests of
 // (`root_package_files` of src/packages.rs).
+// The files of the loaded graph (`DiagnosticFiles`): their count, then each
+// one's base in the joined source, its shown path and its text, the last two
+// with their length first.
+pub fn dh_graph_files(in s: HostSession) -> ChunkSeq[u8] {
+    graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles)
+}
+
+// The displays of the files whose local sugar the loader expanded: their
+// joined text differs from the text on disk.
+pub fn dh_expanded_files(in s: HostSession) -> ChunkSeq[u8] {
+    graph_text(in s.graph.as_slice(), GraphText::ExpandedFiles)
+}
+
 pub fn dh_root_files(in s: HostSession) -> ChunkSeq[u8] {
     let graph = s.graph.as_slice();
     let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1138,7 +1171,8 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
 // the file's base).
 copy enum GraphText {
     DiagnosticFiles,
-    JoinedSource
+    JoinedSource,
+    ExpandedFiles
 }
 
 // The text of every file of the graph the session kept, from the input's
@@ -1222,16 +1256,30 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
         }
     }
     let originals = read_word(in graph, inout tail);
+    let mut expanded: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for _ in 0..originals {
         let original = read_word(in graph, inout tail);
         let (start, end) = read_range(in graph, inout tail);
         let row = wrapping_mul(original, GRAPH_FILE_ROW);
         if original < files {
+            expanded.push(original);
             let _ = table.try_set(wrapping_add(row, GRAPH_TEXT_START), start);
             let _ = table.try_set(wrapping_add(row, GRAPH_TEXT_END), end);
         }
     }
     let mut result = ChunkSeq::new[u8]();
+    if kind == GraphText::ExpandedFiles {
+        // The displays of the files whose sugar the loader expanded.
+        put_u64(inout result, expanded.len());
+        for k in 0..expanded.len() {
+            let f = expanded.try_get(k).unwrap_or(0);
+            let row = wrapping_mul(f, GRAPH_FILE_ROW);
+            let display_start = table.try_get(row).unwrap_or(0);
+            let display_end = table.try_get(wrapping_add(row, 1)).unwrap_or(0);
+            put_len_bytes(inout result, in graph[display_start..display_end]);
+        }
+        return result;
+    }
     let joined = kind == GraphText::JoinedSource;
     if !joined {
         put_u64(inout result, files);
