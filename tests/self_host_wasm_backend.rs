@@ -2323,7 +2323,8 @@ fn run_threaded(core: &[u8]) -> (String, usize) {
     assert!(ty.is_shared(), "the memory import is not shared");
     let memory = SharedMemory::new(
         &engine,
-        MemoryType::shared(ty.minimum() as u32, ty.maximum().expect("a maximum") as u32),
+        MemoryType::shared(ty.minimum() as u32, ty.maximum().expect("a maximum") as u32)
+            .expect("shared memory type"),
     )
     .expect("shared memory");
     let mut linker = Linker::<()>::new(&engine);
