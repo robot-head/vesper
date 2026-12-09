@@ -296,6 +296,16 @@ impl Goldens {
         self.rows.len()
     }
 
+    /// The recorded row of `case`.
+    pub fn row(&self, case: &str) -> Option<&Row> {
+        self.rows.get(case)
+    }
+
+    /// Every recorded case, in order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.rows.keys().map(String::as_str)
+    }
+
     /// Compares `ours` with the recorded row of `case`. `Some(report)` is a
     /// mismatch; in bless mode a differing or missing row is rewritten
     /// instead and the answer is `None`.
