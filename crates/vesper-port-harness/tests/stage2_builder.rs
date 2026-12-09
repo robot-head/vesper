@@ -1,7 +1,8 @@
 //! The Stage 2 port builder against `vesper build --lib` (bootstrap switch
 //! slice 3, lane E, #2666): every library a port crate links
 //! (tests/self_host_codegen_export/ports.rs), and every hybrid module
-//! (crates/vesper-hybrid/modules/*, slice 4d, #2902), is built by the Rust compiler
+//! (crates/vesper-hybrid/modules/*, slice 4d, #2902, and the two that moved
+//! to packages, #6811), is built by the Rust compiler
 //! and by `vesper-port-builder.wasm` under the pinned wasmtime CLI, as the
 //! harness builds it, and the test counts, per output, the libraries whose
 //! file is byte-identical, differs, or was declined (with why).
@@ -40,6 +41,18 @@
 //! also the size of both lists of stage2_objects.bzl, so the listed-library
 //! check of each shard covers it exactly (the hosted check skips the
 //! scheduled `hybrid_driver`, which stage2-builder-scheduled.yml checks).
+//!
+//! [`BACKEND_ENV`] (`VESPER_STAGE2_BACKEND=sh7`, the SH7 switch gate, #6826)
+//! says the builder emits machine code with the Vesper backend, whose
+//! objects can never equal Cranelift's. The interface and binding are
+//! still compared byte for byte (the backend does not touch them), and the
+//! object is judged by coverage instead: every library of the list that
+//! the run covers must build, since the SH7 path has no per-function
+//! Cranelift fallback, and a library the builder declines fails the test.
+//! The objects' behaviour is checked where they run: the port crates' tests
+//! and `stage2_executable` (scripts/ci/flip-gate/sh7-backend.json). The
+//! sizes against the Cranelift objects and the declines are recorded in
+//! the report [`COVERAGE_REPORT_ENV`] names.
 #[allow(dead_code)]
 #[path = "../../../tests/common/corpus_shard.rs"]
 mod corpus_shard;
@@ -54,6 +67,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vesper_port_harness::stage2;
+use vesper_port_harness::stage2::backend::{BACKEND_ENV, Backend, COVERAGE_REPORT_ENV, Coverage};
 
 /// Libraries whose interface and binding must be identical.
 const MIN_EXPORTS: usize = 87;
@@ -109,6 +123,13 @@ const HYBRID_CRATE: &str = "vesper-hybrid";
 const HYBRID_MODULES: &str = "modules";
 const HYBRID_BINDINGS: &str = "port";
 const HYBRID_PREFIX: &str = "hybrid_";
+/// The hybrid modules that live in packages (crates/vesper-hybrid/build.rs's
+/// EXTERNAL_MODULES, #6811): module name and package directory, relative to
+/// the hybrid crate. Their bindings are `port/<name>.rs` like the others.
+const HYBRID_EXTERNAL_MODULES: &[(&str, &str)] = &[
+    ("native_backend", "../../packages/vesper-native-backend"),
+    ("parse", "../../packages/vesper-parse-words"),
+];
 const MANIFEST: &str = "Loom.toml";
 /// Why @vesper/port-builder declines the object (`OBJECT_*`).
 const OBJECT_DECLINES: &[&str] = &[
@@ -145,7 +166,17 @@ fn all_ports(repo: &Path) -> Vec<Port> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     dirs.sort();
-    for dir in dirs {
+    let mut modules: Vec<(String, String)> = dirs
+        .into_iter()
+        .map(|dir| (dir.clone(), format!("{HYBRID_MODULES}/{dir}")))
+        .collect();
+    modules.extend(
+        HYBRID_EXTERNAL_MODULES
+            .iter()
+            .map(|(name, package)| (name.to_string(), package.to_string())),
+    );
+    modules.sort();
+    for (dir, package) in modules {
         let library = format!("{HYBRID_PREFIX}{dir}");
         if all.iter().any(|p| p.1 == library) {
             continue;
@@ -154,7 +185,7 @@ fn all_ports(repo: &Path) -> Vec<Port> {
         all.push((
             HYBRID_CRATE,
             leak(library),
-            ports::Source::Path(leak(format!("{HYBRID_MODULES}/{dir}"))),
+            ports::Source::Path(leak(package)),
             None,
             leak(format!("{HYBRID_BINDINGS}/{dir}.rs")),
         ));
@@ -365,6 +396,7 @@ fn stage2_port_builder_matches_rust() {
         );
         return;
     };
+    let backend = Backend::from_environment().unwrap_or_else(|e| panic!("{e}"));
     let wasmtime = stage2::wasmtime();
     let wasmtime = std::fs::canonicalize(&wasmtime).unwrap_or(wasmtime);
     let repo = repo();
@@ -373,6 +405,9 @@ fn stage2_port_builder_matches_rust() {
     let _ = std::fs::remove_dir_all(&scratch);
     let (mut interface, mut binding, mut object) =
         (Tally::default(), Tally::default(), Tally::default());
+    // What the builder did with each object, for a backend whose objects
+    // are not compared byte for byte.
+    let mut coverage = Coverage::default();
     let cache = cache_dir(&repo);
     // The part of the cache key every library shares.
     let shared_key = cache.as_ref().map(|_| {
@@ -461,6 +496,7 @@ fn stage2_port_builder_matches_rust() {
                 interface.decline(library, BUILDER_DID_NOT_RUN);
                 binding.decline(library, BUILDER_DID_NOT_RUN);
                 object.decline(library, BUILDER_DID_NOT_RUN);
+                coverage.record_declined(library, BUILDER_DID_NOT_RUN);
                 refusals.push((library, e.lines().next().unwrap_or("").to_string()));
                 continue;
             }
@@ -474,7 +510,14 @@ fn stage2_port_builder_matches_rust() {
             binding.decline(library, why);
         }
         if outcome.object == 0 {
-            object.compare(library, &rust.object, &ours.object);
+            if backend.objects_equal_rust() {
+                object.compare(library, &rust.object, &ours.object);
+            } else {
+                // Not byte-comparable: the sizes are recorded, and the
+                // object counts as covered.
+                let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+                coverage.record_built(library, size(&rust.object), size(&ours.object));
+            }
         } else {
             object.decline(library, reason(OBJECT_DECLINES, outcome.object));
             // A refused object's path holds native-lib's error, or why
@@ -499,6 +542,12 @@ fn stage2_port_builder_matches_rust() {
             if !first.is_empty() {
                 refusals.push((library, first.to_string()));
             }
+            let why = if first.is_empty() {
+                reason(OBJECT_DECLINES, outcome.object)
+            } else {
+                first
+            };
+            coverage.record_declined(library, why);
         }
         // Free this library's scratch (inputs, requests, outputs) now.
         let _ = std::fs::remove_dir_all(&dir);
@@ -506,7 +555,24 @@ fn stage2_port_builder_matches_rust() {
     let _ = std::fs::remove_dir_all(&scratch);
     interface.report("interfaces", ports.len());
     binding.report("bindings", ports.len());
-    object.report("objects", ports.len());
+    if backend.objects_equal_rust() {
+        object.report("objects", ports.len());
+    } else {
+        eprintln!(
+            "stage2 port builder objects ({} backend): {} built, {} declined of {}",
+            backend.name(),
+            coverage.built(),
+            coverage.declined().len(),
+            ports.len()
+        );
+        for (reason, count) in coverage.reasons() {
+            eprintln!("  {count} declined: {reason}");
+        }
+        if let Some(path) = std::env::var_os(COVERAGE_REPORT_ENV).filter(|p| !p.is_empty()) {
+            std::fs::write(&path, coverage.report())
+                .unwrap_or_else(|e| panic!("{COVERAGE_REPORT_ENV}: {e}"));
+        }
+    }
     for (library, error) in &refusals {
         eprintln!("  {library}: {error}");
     }
@@ -530,6 +596,39 @@ fn stage2_port_builder_matches_rust() {
     // them with the Rust compiler.
     let mut listed = stage2::default_objects();
     listed.extend(stage2::scheduled_objects());
+    if !backend.objects_equal_rust() {
+        // The Vesper backend has no per-function Cranelift fallback: the
+        // listed libraries are the compiler's own objects, and each must
+        // build. (A library outside the list may decline; it is reported.)
+        let unbuilt = coverage.unbuilt(&listed);
+        assert!(
+            unbuilt.is_empty(),
+            "{BACKEND_ENV}={}: {} listed libraries did not build (no Cranelift fallback \
+             on this path): {unbuilt:?}",
+            backend.name(),
+            unbuilt.len()
+        );
+        if ports.len() == all.len() {
+            let exports = interface.same.min(binding.same);
+            assert!(
+                exports >= MIN_EXPORTS,
+                "only {exports} interfaces and bindings identical"
+            );
+            assert!(
+                coverage.built() >= MIN_OBJECTS,
+                "only {} of {MIN_OBJECTS} objects built",
+                coverage.built()
+            );
+        } else if shard.total > 1 {
+            let export_misses = ports.len() - interface.same.min(binding.same);
+            assert!(
+                export_misses <= all.len().saturating_sub(MIN_EXPORTS),
+                "{export_misses} of this shard's {} libraries lack an identical interface or binding",
+                ports.len()
+            );
+        }
+        return;
+    }
     let unlisted: Vec<_> = object
         .identical
         .iter()
