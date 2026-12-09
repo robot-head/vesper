@@ -144,6 +144,8 @@ pub fn build_and_run(package: &Path, exe: &Path, link_dir: &Path) -> Option<i32>
 pub struct Outcome {
     pub ok: bool,
     pub codes: Vec<String>,
+    /// Each diagnostic as `CODE message`.
+    pub messages: Vec<String>,
     /// Standard output and error together: some refusals are plain text.
     pub text: String,
 }
@@ -176,9 +178,14 @@ pub fn copy_package(package: &Path, overrides: &[(&str, &str)]) -> Temp {
 /// `vesper check --json` on a copy of `package` (see `copy_package`).
 pub fn check_copy(package: &Path, overrides: &[(&str, &str)]) -> Outcome {
     let t = copy_package(package, overrides);
+    check_dir(&t.0)
+}
+
+/// `vesper check --json` on the package at `dir`.
+pub fn check_dir(dir: &Path) -> Outcome {
     let out = support::vesper()
         .arg("check")
-        .arg(&t.0)
+        .arg(dir)
         .arg("--json")
         .output()
         .unwrap();
@@ -191,6 +198,18 @@ pub fn check_copy(package: &Path, overrides: &[(&str, &str)]) -> Outcome {
             .into_iter()
             .flatten()
             .filter_map(|d| d["code"].as_str().map(str::to_string))
+            .collect(),
+        messages: diagnostics
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| {
+                format!(
+                    "{} {}",
+                    d["code"].as_str().unwrap_or(""),
+                    d["message"].as_str().unwrap_or("")
+                )
+            })
             .collect(),
         text: text(&out),
     }
