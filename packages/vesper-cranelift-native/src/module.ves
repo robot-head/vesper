@@ -14,9 +14,10 @@
 // The object is not Cranelift's byte for byte (SH7 is a different
 // backend); its gate is that linked programs behave the same.
 //
-// Mach-O and COFF objects are later slices of #6824.
+// `module_new_format` picks Mach-O objects (macOS); COFF is a later slice
+// of #6824.
 
-use @vesper/native-backend::{aarch64_elf_object, x86_64_elf_object};
+use @vesper/native-backend::{aarch64_elf_object, macho_object, x86_64_elf_object};
 use self::builder::{Builder, new_builder};
 use self::encode::{encode_hosted};
 use self::func::{AbiParam, Func, NONE, SigData, n32, w};
@@ -84,6 +85,44 @@ const ASCII_ZERO: u8 = 48;
 // The alignment of a function in .text.
 const X86_FUNCTION_ALIGNMENT: u64 = 16;
 const AARCH64_FUNCTION_ALIGNMENT: u64 = 4;
+
+// The object file format a module writes.
+pub const FORMAT_ELF: u64 = 0;
+pub const FORMAT_MACHO: u64 = 1;
+
+// The Mach-O request's tags (packages/vesper-native-backend/src/macho.ves).
+const MACHO_ARM64: u64 = 0;
+const MACHO_X86_64: u64 = 1;
+const MACHO_SUBSECTIONS_VIA_SYMBOLS: u64 = 8192;
+const MACHO_SECTION_REGULAR: u64 = 0;
+const MACHO_SECTION_CODE: u64 = 1;
+const MACHO_SECTION_BSS: u64 = 2;
+const MACHO_LOCAL: u64 = 0;
+const MACHO_EXPORT: u64 = 1;
+const MACHO_HIDDEN: u64 = 2;
+const MACHO_UNDEFINED: u64 = 3;
+const MACHO_RELOC_PCREL: u64 = 1;
+const MACHO_RELOC_LENGTH_SHIFT: u32 = 1;
+const MACHO_RELOC_EXTERN: u64 = 8;
+const MACHO_RELOC_TYPE_SHIFT: u32 = 4;
+const MACHO_LENGTH_WORD: u64 = 2;
+const MACHO_LENGTH_POINTER: u64 = 3;
+const MACHO_ARM64_BRANCH26: u64 = 2;
+const MACHO_ARM64_GOT_PAGE21: u64 = 5;
+const MACHO_ARM64_GOT_PAGEOFF12: u64 = 6;
+const MACHO_X86_SIGNED: u64 = 1;
+const MACHO_X86_BRANCH: u64 = 2;
+const MACHO_X86_GOT_LOAD: u64 = 3;
+const MACHO_UNSIGNED: u64 = 0;
+const MACHO_SYMBOL_PREFIX: Str = "_";
+const MACHO_TEXT_SEGMENT: Str = "__TEXT";
+const MACHO_DATA_SEGMENT: Str = "__DATA";
+const MACHO_TEXT_SECTION: Str = "__text";
+const MACHO_CONST_SECTION: Str = "__const";
+const MACHO_DATA_SECTION: Str = "__data";
+const MACHO_BSS_SECTION: Str = "__bss";
+const BITS_PER_BYTE: u64 = 8;
+const MACHO_RELOC_WORDS: u64 = 4;
 
 // One parameter or return of a signature, in declaration order.
 copy struct SigItem {
@@ -173,6 +212,7 @@ impl Data {
 }
 
 pub struct Module {
+    format: u64,
     aarch64: bool,
     target: Target,
     name: ChunkSeq[u8],
@@ -192,6 +232,14 @@ pub struct Module {
 // A module for the target the bits of machine_cfg.ves name (TARGET_*):
 // the object file's name is `name`.
 pub fn module_new(in name: Slice[u8], target_bits: u64) -> Option[Module] {
+    module_new_format(in name, target_bits, FORMAT_ELF)
+}
+
+// A module that writes `format` (FORMAT_*) objects.
+pub fn module_new_format(in name: Slice[u8], target_bits: u64, format: u64) -> Option[Module] {
+    if format != FORMAT_ELF && format != FORMAT_MACHO {
+        return Option::None;
+    }
     let t = self::machine_cfg::target_flags(target_bits);
     if t.aarch64 == t.x86 {
         return Option::None;
@@ -199,6 +247,7 @@ pub fn module_new(in name: Slice[u8], target_bits: u64) -> Option[Module] {
     let mut n = ChunkSeq::new[u8]();
     n.extend(in name);
     Option::Some(Module {
+        format: format,
         aarch64: t.aarch64,
         target: t,
         name: n,
@@ -377,6 +426,111 @@ fn push_symbol(
     words.push(section);
     let to = wrapping_add(from, length);
     names.extend(in source[from..to]);
+}
+
+// A symbol of a Mach-O request, before the request orders it.
+copy struct MachSymbol {
+    name: u64,
+    name_len: u64,
+    kind: u64,
+    section: u64,
+    value: u64,
+}
+
+// The request's kind of a symbol's linkage.
+fn macho_symbol_kind(linkage: u32) -> u64 {
+    if linkage == LINKAGE_IMPORT {
+        MACHO_UNDEFINED
+    } else if linkage == LINKAGE_LOCAL {
+        MACHO_LOCAL
+    } else if linkage == LINKAGE_HIDDEN {
+        MACHO_HIDDEN
+    } else {
+        MACHO_EXPORT
+    }
+}
+
+// Whether the name at `left` sorts before the one at `right`, byte by byte.
+fn name_before(in names: Slice[u8], left: u64, left_len: u64, right: u64, right_len: u64) -> bool {
+    let common = if left_len < right_len {
+        left_len
+    } else {
+        right_len
+    };
+    for index in 0..common {
+        let a = names.try_get(wrapping_add(left, index)).unwrap_or(0);
+        let b = names.try_get(wrapping_add(right, index)).unwrap_or(0);
+        if a != b {
+            return a < b;
+        }
+    }
+    left_len < right_len
+}
+
+// Sorts symbol ids by the names of those symbols (a stable merge sort).
+fn sort_by_name(in names: Slice[u8], in syms: Slice[MachSymbol], inout ids: ChunkSeq[u64]) {
+    let count = ids.len();
+    let mut merged = ChunkSeq::new[u64]();
+    merged.resize(count, 0);
+    let mut width = 1;
+    while width < count {
+        let mut low = 0;
+        while low < count {
+            let middle = if wrapping_add(low, width) < count {
+                wrapping_add(low, width)
+            } else {
+                count
+            };
+            let high = if wrapping_add(middle, width) < count {
+                wrapping_add(middle, width)
+            } else {
+                count
+            };
+            let mut left = low;
+            let mut right = middle;
+            let mut next = low;
+            while next < high {
+                let left_id = ids.try_get(left).unwrap_or(0);
+                let right_id = ids.try_get(right).unwrap_or(0);
+                let take_right = if left >= middle {
+                    true
+                } else if right >= high {
+                    false
+                } else {
+                    let l = syms.try_get(left_id)
+                        .unwrap_or(MachSymbol {
+                            name: 0,
+                            name_len: 0,
+                            kind: 0,
+                            section: 0,
+                            value: 0
+                        });
+                    let r = syms.try_get(right_id)
+                        .unwrap_or(MachSymbol {
+                            name: 0,
+                            name_len: 0,
+                            kind: 0,
+                            section: 0,
+                            value: 0
+                        });
+                    name_before(in names, r.name, r.name_len, l.name, l.name_len)
+                };
+                if take_right {
+                    merged[? next] = right_id;
+                    right = wrapping_add(right, 1);
+                } else {
+                    merged[? next] = left_id;
+                    left = wrapping_add(left, 1);
+                }
+                next = wrapping_add(next, 1);
+            }
+            low = high;
+        }
+        for k in 0..count {
+            ids[? k] = merged.try_get(k).unwrap_or(0);
+        }
+        width = wrapping_mul(width, 2);
+    }
 }
 
 impl Module {
@@ -628,41 +782,49 @@ impl Module {
         true
     }
 
-    // The ELF object: empty (and `error_text`) when a declaration is not
-    // defined or the backend declines the request.
-    pub fn finish(sink self) -> ChunkSeq[u8] {
+    // Lays every defined function and data object out and reserves symbols
+    // for the libcalls the code names: the number of libcalls named, or
+    // NO_SECTION when a declaration is not defined or a packet is malformed.
+    fn place_all(
+        in self,
+        inout layout: Layout,
+        inout func_at: ChunkSeq[u64],
+        inout data_section: ChunkSeq[u64],
+        inout data_at: ChunkSeq[u64],
+        inout libcall_index: ChunkSeq[u64]
+    ) -> u64 {
         let nfuncs = self.funcs.len();
-        let ndatas = self.datas.len();
-        // Symbols: the file, the functions, the data objects, then the
-        // libcalls the code names (first use first).
         let data_base = wrapping_add(1, nfuncs);
-        let libcall_base = wrapping_add(data_base, ndatas);
-        let mut libcall_index = ChunkSeq::new[u64]();
+        let libcall_base = wrapping_add(data_base, self.datas.len());
+
         for k in 0..LIBCALL_COUNT {
             libcall_index.push(NO_SECTION);
         }
         let mut libcalls_used = 0;
         for f in self.funcs.as_slice() {
             if f.linkage != LINKAGE_IMPORT && !f.defined {
-                return ChunkSeq::new[u8]();
+                return NO_SECTION;
             }
             for r in 0..f.relocs {
                 let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
                 let kind = self.func_relocs.try_get(wrapping_add(at, 1)).unwrap_or(0);
                 let target = self.func_relocs.try_get(wrapping_add(at, 2)).unwrap_or(0);
                 let named = kind == PACKET_PLT_LIBCALL || kind == PACKET_ARM64_LIBCALL;
-                if named
-                    && target < LIBCALL_COUNT
-                    && libcall_index.try_get(target).unwrap_or(0) == NO_SECTION
-                {
-                    libcall_index[? target] = wrapping_add(libcall_base, libcalls_used);
-                    libcalls_used = wrapping_add(libcalls_used, 1);
+                if named && target < LIBCALL_COUNT {
+                    libcall_index[? target] = 0;
                 }
+            }
+        }
+        // Their symbols follow in libcall order.
+        for k in 0..LIBCALL_COUNT {
+            if libcall_index.try_get(k).unwrap_or(NO_SECTION) != NO_SECTION {
+                libcall_index[? k] = wrapping_add(libcall_base, libcalls_used);
+                libcalls_used = wrapping_add(libcalls_used, 1);
             }
         }
         for d in self.datas.as_slice() {
             if d.linkage != LINKAGE_IMPORT && !d.defined {
-                return ChunkSeq::new[u8]();
+                return NO_SECTION;
             }
         }
         let function_alignment = if self.aarch64 {
@@ -671,8 +833,6 @@ impl Module {
             X86_FUNCTION_ALIGNMENT
         };
         // Where each function and data object landed.
-        let mut layout = new_layout();
-        let mut func_at = ChunkSeq::new[u64]();
         for f in self.funcs.as_slice() {
             if f.linkage == LINKAGE_IMPORT {
                 func_at.push(0);
@@ -690,8 +850,6 @@ impl Module {
                 );
             }
         }
-        let mut data_section = ChunkSeq::new[u64]();
-        let mut data_at = ChunkSeq::new[u64]();
         for d in self.datas.as_slice() {
             if d.linkage == LINKAGE_IMPORT {
                 data_section.push(NO_SECTION);
@@ -703,6 +861,379 @@ impl Module {
                 data_section.push(section);
                 data_at.push(layout.place(section, d.align, d.size, in source, d.bytes, copied));
             }
+        }
+        libcalls_used
+    }
+
+    // The Mach-O object for the layout `place_all` made: sections (empty
+    // ones left out), `_`-prefixed symbols with the externals and the
+    // undefined ones each in name order, and the relocations by section.
+    fn write_macho_object(
+        in self,
+        inout layout: Layout,
+        in func_at: Slice[u64],
+        in data_section: Slice[u64],
+        in data_at: Slice[u64],
+        in libcall_index: Slice[u64]
+    ) -> ChunkSeq[u8] {
+        let nfuncs = self.funcs.len();
+        let data_base = nfuncs;
+        let libcall_base = wrapping_add(data_base, self.datas.len());
+        let symbol_end = wrapping_add(libcall_base, LIBCALL_COUNT);
+
+        // Which of the layout's sections the object keeps.
+        let mut used = ChunkSeq::new[bool]();
+        for s in 0..SECTION_COUNT {
+            used.push(s == SECTION_TEXT || layout.size(s) != 0);
+        }
+        for s in data_section {
+            if s != NO_SECTION {
+                used[? s] = true;
+            }
+        }
+        let payload_size = wrapping_add(
+            wrapping_add(layout.text.len(), layout.rodata.len()),
+            wrapping_add(layout.relro.len(), layout.data.len())
+        );
+
+        // Sections: the request's words and where the layout's sections landed.
+        let mut labels = ChunkSeq::new[u8]();
+        let mut macho_of = ChunkSeq::new[u64]();
+        let mut section_words = ChunkSeq::new[u64]();
+        let mut kept = 0;
+        let mut payload_at = 0;
+        for s in 0..SECTION_COUNT {
+            if !used.try_get(s).unwrap_or(false) {
+                macho_of.push(NO_SECTION);
+                continue;
+            }
+            macho_of.push(kept);
+            kept = wrapping_add(kept, 1);
+            let segment = if s == SECTION_TEXT || s == SECTION_RODATA {
+                MACHO_TEXT_SEGMENT
+            } else {
+                MACHO_DATA_SEGMENT
+            };
+            let name = if s == SECTION_TEXT {
+                MACHO_TEXT_SECTION
+            } else if s == SECTION_RODATA || s == SECTION_RELRO {
+                MACHO_CONST_SECTION
+            } else if s == SECTION_DATA {
+                MACHO_DATA_SECTION
+            } else {
+                MACHO_BSS_SECTION
+            };
+            section_words.push(wrapping_add(payload_size, labels.len()));
+            section_words.push(segment.as_bytes().len());
+            labels.extend(in segment.as_bytes());
+            section_words.push(wrapping_add(payload_size, labels.len()));
+            section_words.push(name.as_bytes().len());
+            labels.extend(in name.as_bytes());
+            let size = layout.size(s);
+            section_words.push(payload_at);
+            section_words.push(size);
+            section_words.push(layout.align(s));
+            if s == SECTION_TEXT {
+                section_words.push(MACHO_SECTION_CODE);
+                payload_at = wrapping_add(payload_at, size);
+            } else if s == SECTION_BSS {
+                section_words.push(MACHO_SECTION_BSS);
+            } else {
+                section_words.push(MACHO_SECTION_REGULAR);
+                payload_at = wrapping_add(payload_at, size);
+            }
+        }
+
+        // Symbols, in declaration order: the functions, the data objects,
+        // then the libcalls the code names. Names are kept in `texts`.
+        let mut texts = ChunkSeq::new[u8]();
+        let mut syms = ChunkSeq::new[MachSymbol]();
+        let mut i = 0;
+        for f in self.funcs.as_slice() {
+            let imported = f.linkage == LINKAGE_IMPORT;
+            let at = texts.len();
+            texts.extend(in MACHO_SYMBOL_PREFIX.as_bytes());
+            let declared = self.names.as_slice();
+            let to = wrapping_add(f.name, f.name_len);
+            texts.extend(in declared[f.name..to]);
+            syms.push(MachSymbol {
+                name: at,
+                name_len: wrapping_add(1, f.name_len),
+                kind: macho_symbol_kind(f.linkage),
+                section: if imported {
+                    NO_SECTION
+                } else {
+                    macho_of.try_get(SECTION_TEXT).unwrap_or(NO_SECTION)
+                },
+                value: if imported {
+                    0
+                } else {
+                    func_at.try_get(i).unwrap_or(0)
+                },
+            });
+            i = wrapping_add(i, 1);
+        }
+        let mut j = 0;
+        for d in self.datas.as_slice() {
+            let imported = d.linkage == LINKAGE_IMPORT;
+            let at = texts.len();
+            texts.extend(in MACHO_SYMBOL_PREFIX.as_bytes());
+            let declared = self.names.as_slice();
+            let to = wrapping_add(d.name, d.name_len);
+            texts.extend(in declared[d.name..to]);
+            let placed = data_section.try_get(j).unwrap_or(NO_SECTION);
+            syms.push(MachSymbol {
+                name: at,
+                name_len: wrapping_add(1, d.name_len),
+                kind: macho_symbol_kind(d.linkage),
+                section: if imported || placed == NO_SECTION {
+                    NO_SECTION
+                } else {
+                    macho_of.try_get(placed).unwrap_or(NO_SECTION)
+                },
+                value: if imported {
+                    0
+                } else {
+                    data_at.try_get(j).unwrap_or(0)
+                },
+            });
+            j = wrapping_add(j, 1);
+        }
+        for k in 0..LIBCALL_COUNT {
+            if libcall_index.try_get(k).unwrap_or(NO_SECTION) != NO_SECTION {
+                let name = if k == LIBCALL_MEMMOVE {
+                    "memmove"
+                } else if k == LIBCALL_MEMCPY {
+                    "memcpy"
+                } else {
+                    "memset"
+                };
+                let at = texts.len();
+                texts.extend(in MACHO_SYMBOL_PREFIX.as_bytes());
+                texts.extend(in name.as_bytes());
+                syms.push(MachSymbol {
+                    name: at,
+                    name_len: wrapping_add(1, name.as_bytes().len()),
+                    kind: MACHO_UNDEFINED,
+                    section: NO_SECTION,
+                    value: 0,
+                });
+            }
+        }
+        // The request's order: locals as declared, then the externals and
+        // the undefined symbols, each by name.
+        let mut locals = ChunkSeq::new[u64]();
+        let mut externals = ChunkSeq::new[u64]();
+        let mut undefined = ChunkSeq::new[u64]();
+        let mut id = 0;
+        for sym in syms.as_slice() {
+            if sym.kind == MACHO_LOCAL {
+                locals.push(id);
+            } else if sym.kind == MACHO_UNDEFINED {
+                undefined.push(id);
+            } else {
+                externals.push(id);
+            }
+            id = wrapping_add(id, 1);
+        }
+        sort_by_name(in texts.as_slice(), in syms.as_slice(), inout externals);
+        sort_by_name(in texts.as_slice(), in syms.as_slice(), inout undefined);
+        let mut order = ChunkSeq::new[u64]();
+        order.extend(in locals.as_slice());
+        order.extend(in externals.as_slice());
+        order.extend(in undefined.as_slice());
+        let mut request_of = ChunkSeq::new[u64]();
+        request_of.resize(syms.len(), NO_SECTION);
+        let symbol_names_at = wrapping_add(payload_size, labels.len());
+        let mut symbol_words = ChunkSeq::new[u64]();
+        let mut position = 0;
+        for sid in order.as_slice() {
+            let sym = match syms.try_get(sid) {
+                Option::Some(x) => x,
+                Option::None => return ChunkSeq::new[u8](),
+            };
+            request_of[? sid] = position;
+            position = wrapping_add(position, 1);
+            symbol_words.push(wrapping_add(symbol_names_at, sym.name));
+            symbol_words.push(sym.name_len);
+            symbol_words.push(sym.section);
+            symbol_words.push(sym.value);
+            symbol_words.push(sym.kind);
+        }
+
+        // Relocations: the code's, then the addresses in each data section.
+        // Addends of the data's addresses live in the section bytes.
+        let mut reloc_words = ChunkSeq::new[u64]();
+        let mut at_function = 0;
+        for f in self.funcs.as_slice() {
+            for r in 0..f.relocs {
+                let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
+                let offset = self.func_relocs.try_get(at).unwrap_or(0);
+                let kind = self.func_relocs.try_get(wrapping_add(at, 1)).unwrap_or(0);
+                let target = self.func_relocs.try_get(wrapping_add(at, 2)).unwrap_or(0);
+                let libcall = libcall_index.try_get(target).unwrap_or(NO_SECTION);
+                let mut symbol = target;
+                let mut wire_type = NO_SECTION;
+                let mut relative = MACHO_RELOC_PCREL;
+                if kind == PACKET_PLT_LIBCALL || kind == PACKET_ARM64_LIBCALL {
+                    symbol = wrapping_sub(libcall, 1);
+                } else if kind == PACKET_RELATIVE_DATA
+                    || kind == PACKET_GOT_DATA
+                    || kind == PACKET_ARM64_GOT_PAGE
+                    || kind == PACKET_ARM64_GOT_LOAD
+                {
+                    symbol = wrapping_add(data_base, target);
+                }
+                if self.aarch64 {
+                    if kind == PACKET_ARM64_CALL || kind == PACKET_ARM64_LIBCALL {
+                        wire_type = MACHO_ARM64_BRANCH26;
+                    } else if kind == PACKET_ARM64_GOT_PAGE
+                        || kind == PACKET_ARM64_FUNCTION_GOT_PAGE
+                    {
+                        wire_type = MACHO_ARM64_GOT_PAGE21;
+                    } else if kind == PACKET_ARM64_GOT_LOAD
+                        || kind == PACKET_ARM64_FUNCTION_GOT_LOAD
+                    {
+                        wire_type = MACHO_ARM64_GOT_PAGEOFF12;
+                        relative = 0;
+                    }
+                } else {
+                    if kind == PACKET_PLT_CALL || kind == PACKET_PLT_LIBCALL {
+                        wire_type = MACHO_X86_BRANCH;
+                    } else if kind == PACKET_RELATIVE_DATA {
+                        wire_type = MACHO_X86_SIGNED;
+                    } else if kind == PACKET_GOT_DATA || kind == PACKET_X86_FUNCTION_GOT {
+                        wire_type = MACHO_X86_GOT_LOAD;
+                    }
+                }
+                if wire_type == NO_SECTION || symbol >= symbol_end {
+                    return ChunkSeq::new[u8]();
+                }
+                let request = request_of.try_get(symbol).unwrap_or(NO_SECTION);
+                if request == NO_SECTION {
+                    return ChunkSeq::new[u8]();
+                }
+                reloc_words.push(macho_of.try_get(SECTION_TEXT).unwrap_or(NO_SECTION));
+                reloc_words.push(wrapping_add(func_at.try_get(at_function).unwrap_or(0), offset));
+                reloc_words.push(request);
+                reloc_words.push(
+                    wrapping_shl_u64(wire_type, MACHO_RELOC_TYPE_SHIFT)
+                        | wrapping_shl_u64(MACHO_LENGTH_WORD, MACHO_RELOC_LENGTH_SHIFT)
+                        | MACHO_RELOC_EXTERN
+                        | relative
+                );
+            }
+            at_function = wrapping_add(at_function, 1);
+        }
+        for s in SECTION_RODATA..SECTION_COUNT {
+            let mut at_data = 0;
+            for d in self.datas.as_slice() {
+                if data_section.try_get(at_data).unwrap_or(NO_SECTION) == s {
+                    for r in 0..d.relocs {
+                        let reloc = match self.data_relocs.try_get(wrapping_add(d.reloc, r)) {
+                            Option::Some(x) => x,
+                            Option::None => return ChunkSeq::new[u8](),
+                        };
+                        let symbol = if reloc.to_function {
+                            w(reloc.target)
+                        } else {
+                            wrapping_add(data_base, w(reloc.target))
+                        };
+                        let request = request_of.try_get(symbol).unwrap_or(NO_SECTION);
+                        let place = wrapping_add(
+                            data_at.try_get(at_data).unwrap_or(0),
+                            reloc.offset
+                        );
+                        if request == NO_SECTION || s == SECTION_BSS {
+                            return ChunkSeq::new[u8]();
+                        }
+                        // The in-place addend.
+                        for byte in 0..WORD_BYTES {
+                            let value = wrapping_u8(wrapping_shr_u64(
+                                reloc.addend,
+                                wrapping_u32(wrapping_mul(byte, BITS_PER_BYTE))
+                            ));
+                            let to = wrapping_add(place, byte);
+                            if s == SECTION_RELRO {
+                                layout.relro[? to] = value;
+                            } else if s == SECTION_DATA {
+                                layout.data[? to] = value;
+                            } else {
+                                layout.rodata[? to] = value;
+                            }
+                        }
+                        reloc_words.push(macho_of.try_get(s).unwrap_or(NO_SECTION));
+                        reloc_words.push(place);
+                        reloc_words.push(request);
+                        reloc_words.push(
+                            wrapping_shl_u64(MACHO_UNSIGNED, MACHO_RELOC_TYPE_SHIFT)
+                                | wrapping_shl_u64(MACHO_LENGTH_POINTER, MACHO_RELOC_LENGTH_SHIFT)
+                                | MACHO_RELOC_EXTERN
+                        );
+                    }
+                }
+                at_data = wrapping_add(at_data, 1);
+            }
+        }
+
+        let mut words = ChunkSeq::new[u64]();
+        words.push(
+            if self.aarch64 {
+                MACHO_ARM64
+            } else {
+                MACHO_X86_64
+            }
+        );
+        words.push(kept);
+        words.push(position);
+        words.push(reloc_words.len() / MACHO_RELOC_WORDS);
+        words.push(0);
+        words.push(MACHO_SUBSECTIONS_VIA_SYMBOLS);
+        words.extend(in section_words.as_slice());
+        words.extend(in symbol_words.as_slice());
+        words.extend(in reloc_words.as_slice());
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in layout.text.as_slice());
+        bytes.extend(in layout.rodata.as_slice());
+        bytes.extend(in layout.relro.as_slice());
+        bytes.extend(in layout.data.as_slice());
+        bytes.extend(in labels.as_slice());
+        bytes.extend(in texts.as_slice());
+        macho_object(in words.as_slice(), in bytes.as_slice())
+    }
+
+    // The ELF object: empty (and `error_text`) when a declaration is not
+    // defined or the backend declines the request.
+    pub fn finish(sink self) -> ChunkSeq[u8] {
+        let nfuncs = self.funcs.len();
+        let ndatas = self.datas.len();
+        // Symbols: the file, the functions, the data objects, then the
+        // libcalls the code names (first use first).
+        let data_base = wrapping_add(1, nfuncs);
+        let libcall_base = wrapping_add(data_base, ndatas);
+        let mut libcall_index = ChunkSeq::new[u64]();
+        let mut layout = new_layout();
+        let mut func_at = ChunkSeq::new[u64]();
+        let mut data_section = ChunkSeq::new[u64]();
+        let mut data_at = ChunkSeq::new[u64]();
+        let named = self.place_all(
+            inout layout,
+            inout func_at,
+            inout data_section,
+            inout data_at,
+            inout libcall_index
+        );
+        if named == NO_SECTION {
+            return ChunkSeq::new[u8]();
+        }
+        if self.format == FORMAT_MACHO {
+            return self.write_macho_object(
+                inout layout,
+                in func_at.as_slice(),
+                in data_section.as_slice(),
+                in data_at.as_slice(),
+                in libcall_index.as_slice()
+            );
         }
         let mut words = ChunkSeq::new[u64]();
         words.push(0);
@@ -949,7 +1480,11 @@ test {
     // `answer` returns 42 and `caller` calls it; a read-only table, a
     // table of function addresses and a zero-filled counter go with them.
     fn object_of(bits: u64) -> ChunkSeq[u8] {
-        let mut m = match module_new(in "t".as_bytes(), bits) {
+        object_in(bits, FORMAT_ELF)
+    }
+
+    fn object_in(bits: u64, format: u64) -> ChunkSeq[u8] {
+        let mut m = match module_new_format(in "t".as_bytes(), bits, format) {
             Option::Some(x) => x,
             Option::None => return ChunkSeq::new[u8](),
         };
@@ -1036,6 +1571,54 @@ test {
             && machine_of(in object) == EM_AARCH64
             && contains(in object.as_slice(), in "answer".as_bytes())
             && contains(in object.as_slice(), in "caller".as_bytes())
+    }
+
+    // `\xcf\xfa\xed\xfe`, little-endian.
+    const MACHO_MAGIC: u64 = 4277009103;
+    const CPU_TYPE_SHIFT: u32 = 32;
+    const CPU_X86_64: u64 = 16777223;
+    const CPU_ARM64: u64 = 16777228;
+
+    fn macho_cpu(in object: ChunkSeq[u8]) -> u64 {
+        let head = object.as_slice().try_read_u64_le(0).unwrap_or(0);
+        if head & LOW_32 != MACHO_MAGIC {
+            return 0;
+        }
+        wrapping_shr_u64(head, CPU_TYPE_SHIFT)
+    }
+
+    fn test_x86_64_object_is_a_macho_with_underscored_symbols() -> bool {
+        let object = object_in(TARGET_X86 | TARGET_HARDWARE_FAULTS, FORMAT_MACHO);
+        macho_cpu(in object) == CPU_X86_64
+            && contains(in object.as_slice(), in "_answer".as_bytes())
+            && contains(in object.as_slice(), in "_caller".as_bytes())
+            && contains(in object.as_slice(), in "_table".as_bytes())
+            && contains(in object.as_slice(), in "_counter".as_bytes())
+    }
+
+    fn test_aarch64_object_is_a_macho_with_underscored_symbols() -> bool {
+        let object = object_in(TARGET_AARCH64 | TARGET_HARDWARE_FAULTS, FORMAT_MACHO);
+        macho_cpu(in object) == CPU_ARM64
+            && contains(in object.as_slice(), in "_answer".as_bytes())
+            && contains(in object.as_slice(), in "_caller".as_bytes())
+    }
+
+    fn test_a_macho_module_with_an_undefined_function_fails_the_object() -> bool {
+        let mut m = match module_new_format(in "t".as_bytes(), TARGET_X86, FORMAT_MACHO) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = m.sig_new(CC_SYSTEM_V);
+        let _ = m.declare_function(in "never_defined".as_bytes(), LINKAGE_EXPORT, sig);
+        let object = m.finish();
+        object.len() == 0
+    }
+
+    fn test_an_unknown_format_makes_no_module() -> bool {
+        match module_new_format(in "t".as_bytes(), TARGET_X86, 99) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
     }
 
     fn test_an_undefined_function_fails_the_object() -> bool {
