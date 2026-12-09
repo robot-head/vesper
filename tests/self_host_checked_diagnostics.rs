@@ -6904,6 +6904,9 @@ fn literal_array_for_loops_match_rust_or_decline() {
     );
 }
 
+/// Calls with an `inout` field argument and another argument that evaluates a
+/// read of the same binding: Rust reserves the loan, so reads (`in`, copy
+/// field reads) are accepted and a write, move or `inout` lend is E0301.
 const READ_IN_ARGUMENT_PRELUDE: &str = "pub struct Db { pub a: ChunkSeq[u64], pub b: ChunkSeq[u64], pub rev: u64 } fn word_at(in s: ChunkSeq[u64], i: u64) -> u64 { match s.try_get(i) { Option::Some(x) => x, Option::None => 0 } } fn set_word(inout s: ChunkSeq[u64], i: u64, x: u64) { } fn bump(inout db: Db) -> u64 { 1 } fn eat(sink db: Db) -> u64 { 1 } fn peek(in db: Db) -> u64 { db.rev }";
 
 const READ_IN_ARGUMENT_SOURCES: &[(&str, bool)] = &[
