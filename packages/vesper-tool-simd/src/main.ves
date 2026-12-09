@@ -2,7 +2,9 @@
 // count a delimiter byte and XOR every byte of a file, and report the
 // Baseline128 scanner that does it (crates/vesper-tools/src/simd.rs).
 use @vesper-std/env::{os, os_linux, os_macos, os_windows};
-use @vesper-std/fs::{IoError, arch, arch_aarch64, arch_x86_64, error_text, read_path};
+use @vesper-std/fs::{
+    IoError, arch, arch_aarch64, arch_x86_64, close_reader, error_text, open_reader, read_chunk
+};
 use @vesper/tool-kit::{
     Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, json_member,
     json_string, print, push_decimal, report_error, same, starts_with_byte
@@ -23,6 +25,8 @@ const COLON: u8 = 58;
 const SPACE: u8 = 32;
 const QUOTE: u8 = 39;
 const SCHEMA_VERSION: u64 = 1;
+// The read size of a chunk of the file: 64 KiB, the Rust tool's buffer.
+const CHUNK_BYTES: u64 = 65536;
 const MAX_DELIMITER: u64 = 255;
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
@@ -300,7 +304,7 @@ fn host_target() -> Str {
     TARGET_AARCH64_LINUX
 }
 
-// The matches and XOR of every byte.
+// Count `data`'s delimiters and XOR its bytes into the running totals.
 fn scan(in data: Slice[u8], delimiter: u8, inout matches: u64, inout xor: u8) {
     for i in 0..data.len() {
         let b = match data.try_get(i) {
@@ -416,11 +420,27 @@ fn line(bytes: u64, delimiter: u8, matches: u64, xor: u8) -> ChunkSeq[u8] {
     r#out
 }
 
-// The file's bytes, or the I/O error.
-fn read_input(in path: Slice[u8], inout data: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+// Scan the file in chunks of `CHUNK_BYTES`: its length, matches and XOR, or
+// the I/O error. The reader is closed on every path.
+fn scan_file(
+    in path: Slice[u8],
+    delimiter: u8,
+    inout bytes: u64,
+    inout matches: u64,
+    inout xor: u8
+) -> Option[IoError] eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
-        let bytes = read_path(in path);
-        data.extend(in bytes.as_slice());
+        let mut reader = open_reader(in path);
+        let mut chunk: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        loop {
+            let n = read_chunk(inout reader, inout chunk, CHUNK_BYTES);
+            if n == 0 {
+                break;
+            }
+            bytes = wrapping_add(bytes, n);
+            scan(in chunk.as_slice(), delimiter, inout matches, inout xor);
+        }
+        close_reader(sink reader);
         let none: Option[IoError] = Option::None;
         none
     } with {
@@ -449,8 +469,16 @@ fn execute(in request: Scan) -> u64 eff [Ffi[StdFs]] {
     if unsupported_host() {
         return failed(in UNSUPPORTED_HOST.as_bytes());
     }
-    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    match read_input(in request.input.as_slice(), inout data) {
+    let mut bytes: u64 = 0;
+    let mut matches: u64 = 0;
+    let mut xor: u8 = 0;
+    match scan_file(
+        in request.input.as_slice(),
+        request.delimiter,
+        inout bytes,
+        inout matches,
+        inout xor
+    ) {
         Option::Some(e) => {
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
             message.extend(in request.input.as_slice());
@@ -462,14 +490,11 @@ fn execute(in request: Scan) -> u64 eff [Ffi[StdFs]] {
         },
         Option::None => (),
     }
-    let mut matches: u64 = 0;
-    let mut xor: u8 = 0;
-    scan(in data.as_slice(), request.delimiter, inout matches, inout xor);
     if request.json {
-        let text = report(data.len(), request.delimiter, matches, xor);
+        let text = report(bytes, request.delimiter, matches, xor);
         return printed(in text.as_slice());
     }
-    let text = line(data.len(), request.delimiter, matches, xor);
+    let text = line(bytes, request.delimiter, matches, xor);
     printed(in text.as_slice())
 }
 
