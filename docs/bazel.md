@@ -23,13 +23,13 @@ bazel build //:vesper_shipped && bazel-bin/shipped/vesper --help
 bazel run @rules_rust//:rustfmt                   # reformat every Rust target
 ```
 
-`//:vesper_shipped` is the hybrid by default. `--config=shipped_stage2` makes it
-the Rust-free `@vesper/cli` that Stage 2 builds (`//:vesper_shipped_stage2`, about
-48 minutes and 15 GiB), for every target that depends on it:
+`//:vesper_shipped` is the Rust-free `@vesper/cli` that Stage 2 builds
+(`//:vesper_shipped_stage2`, about 48 minutes and 15 GiB). `--config=shipped_hybrid`
+makes it the hybrid, the reference until E6, for every target that depends on it:
 
 ```sh
-bazel build --config=shipped_stage2 //:vesper_shipped
-bazel test --config=shipped_stage2 //crates/vesper-cli-tests/...
+bazel build --config=shipped_hybrid //:vesper_shipped
+bazel test --config=shipped_hybrid //crates/vesper-cli-tests/...
 ```
 
 The checklist of what the default switch changes is
@@ -214,8 +214,8 @@ takes a long time on 4 CPUs, so run targets, not `//...`:
 | --- | --- | --- |
 | any crate `crates/<name>/` | `bazel test --config=cloud //crates/<name>/...` (its tests, Clippy and rustfmt) and the crates that depend on it (`bazel query 'rdeps(//..., //crates/<name>)'`) | Test all targets |
 | root crate `src/`, `tests/<name>.rs` | `bazel test --config=cloud --config=ci_opt //:test/<name>` for the tests touched, plus `//:vesper_unit_test`, `//:clippy`, `//:rustfmt` | Test all targets |
-| `packages/vesper-<area>/` (a ported module) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` (and its `_jit`, `_pass`, ... siblings) | Self-host differentials (`self_host_part2` for `backend_checks`, `check*`; `self_host_part3` for `ir_*`, `lean_extract`, `proof_*`, `stage2_*`, `verif*`; `self_host_part4` for `proof_lens`) |
-| codegen or backend packages (`bounds_hoist`, `codegen_*`, `ebpf_backend`, `ffi_*`, `freestanding`, `native_walk*`, `walk_state`, `wasm_backend`) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` | Self-host codegen differentials (`self_host_codegen2`, in "Self-host codegen differentials 2", for `bounds_hoist*`, `ebpf_backend`, `ffi_*`, `freestanding`, `native_walk*`, `walk_state`, `wasm_backend`; `codegen_*` stay in the first) |
+| `packages/vesper-<area>/` (a ported module) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` (and its `_jit`, `_pass`, ... siblings) | Self-host differentials (`self_host_part2` for `backend_checks`, `check*`; `self_host_part6` for `check_pact`, `check_effects`, `check_data`, `check_fip`, `checked_*`; `self_host_part3` for `ir_*`, `lean_extract`, `proof_*`, `stage2_*`, `verif*`; `self_host_part4` for `proof_lens`; `self_host_part5` for `lsp_*`, `native_*`, `place_ir*`) |
+| codegen or backend packages (`bounds_hoist`, `codegen_*`, `ebpf_backend`, `ffi_*`, `freestanding`, `native_walk*`, `walk_state`, `wasm_backend`) | `bazel test --config=cloud --config=ci_opt //:test/self_host_<area>` | Self-host codegen differentials (`self_host_codegen2`, in "Self-host codegen differentials 2", for `bounds_hoist*`, `ebpf_backend`, `ffi_*`, `freestanding`, `wasm_backend`; `self_host_codegen3` for the `codegen_*` tests of `crates/vesper-codegen-swap-test`; `self_host_codegen4` for `native_walk*`, `walk_state`; the root package's `codegen_*` stay in the first) |
 | `.aspect/`, acceptance fixtures, CLI output | the matching `aspect acceptance test-<name>` tasks (`aspect acceptance --help`) and `aspect ci check-automation-policy -- --base origin/main` | Native and acceptance scripts |
 | Lean-facing paths (`.aspect/lean-replay-scope.axl`) | `aspect ci check-lean-models`; the Lean replays (`aspect ci test-lean-replay`) need Lean and several 6 GiB slots, so run one target at a time | Lean replay, Lean replay 2 |
 | Windows-only code (`scripts/windows/`, `cfg(windows)` Rust) | nothing runs Windows here; `cargo check --target x86_64-pc-windows-msvc -p <crate>` type-checks pure-Rust crates when that target's standard library is installed | Windows (x86_64 MSVC) |
