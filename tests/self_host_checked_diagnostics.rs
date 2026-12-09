@@ -54,7 +54,7 @@ const DECLINED_TAG: u8 = b'X';
 
 /// The fewest inputs whose every diagnostic matches Rust's, over the whole
 /// corpus (failing files and mutants).
-const MIN_MATCHED: usize = 119;
+const MIN_MATCHED: usize = 340;
 
 /// Whether `CHECK_HARNESS_STRIDE` samples the corpus: the coverage floor
 /// counts the whole corpus.
@@ -1902,7 +1902,7 @@ const LINEAR_ACCEPTED: &[&str] = &[
 ];
 
 /// How many of `LINEAR_REJECTED` match Rust's rows exactly.
-const LINEAR_REJECTED_MATCHED: usize = 1;
+const LINEAR_REJECTED_MATCHED: usize = 3;
 
 /// How many of `LINEAR_ACCEPTED` the linear proof follows to a match.
 const LINEAR_MIN_MATCHED: usize = 11;
@@ -1917,7 +1917,8 @@ fn linear_sources_match_or_decline() {
     rejected.report("linear rule broken");
     assert_eq!(rejected.unparsed, 0);
     assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
-    // Only the lent linear temporary (core typing's own row) answers.
+    // Only sources whose every row is core typing's own (the lent linear
+    // temporary) answer; the rest decline.
     assert_eq!(rejected.matched, LINEAR_REJECTED_MATCHED);
     let mut accepted = Tally::default();
     for (i, source) in LINEAR_ACCEPTED.iter().enumerate() {
@@ -5776,6 +5777,47 @@ fn unhandled_failure_effects_match_rust() {
     }
 }
 
+/// Failing operators in a function that declares `Fail` of another error:
+/// Rust reports the lexical capability mismatch (E0400), not E0401.
+const FAIL_ARGUMENT_SOURCES: &[&str] = &[
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[RuntimeError]] { a / b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[RuntimeError]] { a + b }",
+    "fn d(a: i64) -> i64 eff [Fail[RuntimeError]] { -a }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[RuntimeError]] { a % b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] { a / b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] { a + b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { a / b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ParseError]] { a / b }",
+    "fn d(a: i64, b: i64) -> i64 eff [Fail[ParseError]] { wrapping_add(a, b) }",
+    "fn d(a: i64, b: i64, c: i64) -> i64 eff [Fail[RuntimeError]] { (a + b) / c }",
+];
+
+/// How many of `FAIL_ARGUMENT_SOURCES` answer with Rust's exact rows.
+const FAIL_ARGUMENT_MIN_MATCHED: usize = 6;
+
+#[test]
+fn operators_under_other_fail_arguments_match_rust_or_decline() {
+    let mut matched = 0;
+    for source in FAIL_ARGUMENT_SOURCES {
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if rows.is_empty() {
+            assert!(
+                matches!(answer, Answer::Declined(_)),
+                "{answer:?} for {source}"
+            );
+        } else if answer == Answer::Rows(rows_of(&rows)) {
+            matched += 1;
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)),
+                "{answer:?} for {source}: {rows:?}"
+            );
+        }
+    }
+    assert!(matched >= FAIL_ARGUMENT_MIN_MATCHED, "{matched} matched");
+}
+
 /// Overlapping canonical impls (PACT0102, E0605 from the Pact session) and
 /// near misses: each must match Rust's rows or decline.
 const OVERLAP_SOURCES: &[&str] = &[
@@ -5960,6 +6002,31 @@ fn affine_moves_in_loops_certify_only_when_every_path_exits() {
         assert_rejected_exactly_or_declined(&source, "ownership-move");
     }
 }
+
+/// The fixtures checked without their `.vsys`: unknown effects, handles and
+/// types make Rust's rows a cascade (E0400 for `Ffi`, an E0201/E0206 pair per
+/// call, E0211/E0212, E0208, E0202 and E0302) interleaved with typing and
+/// ownership rows per function. Each must answer with Rust's exact rows.
+const FFI_CASCADE_FIXTURES: &[&str] = &[
+    "tests/fixtures/ffi_handles/aead.ves",
+    "tests/fixtures/ffi_lowering/bridge.ves",
+    "tests/fixtures/ffi_lowering/sandbox.ves",
+    "tests/fixtures/foreign_memory/xsk.ves",
+];
+
+#[test]
+fn ffi_cascade_fixtures_match_rust() {
+    let mut tally = Tally::default();
+    for file in FFI_CASCADE_FIXTURES {
+        let source = std::fs::read_to_string(repo().join(file)).unwrap();
+        tally.compare(file, &source);
+    }
+    tally.report("ffi cascade fixtures");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert_eq!(tally.matched, FFI_CASCADE_FIXTURES.len());
+}
+
 /// A field with a modality beside no declaration error is the ownership
 /// walk's: a `@@linear` field makes its struct linear (E0302 when dropped),
 /// and an argument past a callee's parameters (E0207) is never typed, so it
@@ -6040,6 +6107,14 @@ linear gen fn tickets(sink last: Ticket) -> Ticket {
     yield Ticket { amount: 20 };
     yield last;
 }
+affine struct Cur { value: u64 }
+impl Cur {
+    fn next(inout self) -> Option[u64] {
+        let value = self.value;
+        self.value = 0;
+        if value == 0 { Option::None } else { Option::Some(value) }
+    }
+}
 ";
 
 /// `for x in source` over an owned generator: `true` sources are valid (Rust
@@ -6090,6 +6165,34 @@ const STREAM_FOR_SOURCES: &[(&str, bool)] = &[
         "linear gen fn relay(sink last: Ticket) -> Ticket { yield from tickets(sink last); } fn main() -> u64 { 0 }",
         true,
     ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = wrapping_add(t, n); } t }",
+        true,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = n; } for n in c { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = n; break; } for n in c { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = n; } let d = c; t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for n in c { t = n; } for n in c { t = n; } for n in c { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let flag = true; let mut t: u64 = 0; if flag { for n in c { t = n; } } for n in c { t = n; } t }",
+        false,
+    ),
+    (
+        "fn main() -> u64 { let c = Cur { value: 3 }; let mut t: u64 = 0; for _ in 0..2 { for n in c { t = n; } } t }",
+        false,
+    ),
 ];
 
 #[test]
@@ -6133,10 +6236,18 @@ fn stream_for_loops_match_rust_or_decline() {
         certified >= MIN_STREAM_FOR_CERTIFIED,
         "{certified} certified"
     );
+    assert!(
+        tally.matched >= MIN_STREAM_FOR_MATCHED,
+        "{} match",
+        tally.matched
+    );
 }
 
 /// The valid sources of [`STREAM_FOR_SOURCES`].
-const MIN_STREAM_FOR_CERTIFIED: usize = 6;
+const MIN_STREAM_FOR_CERTIFIED: usize = 7;
+
+/// How many of `STREAM_FOR_SOURCES` answer with Rust's exact rows.
+const MIN_STREAM_FOR_MATCHED: usize = 7;
 
 const INTO_STREAM_PRELUDE: &str = "affine struct Cursor { value: u64 }
 impl Cursor {
@@ -6687,4 +6798,108 @@ fn missing_markers_match_rust() {
     }
     assert!(differ.is_empty(), "{} markers differ", differ.len());
     assert!(with_markers > 0, "no source exercised a marker");
+}
+
+/// `for b in [97, 255]`: unsuffixed elements take the kind of the loop
+/// variable's uses, else the default kind.
+const LITERAL_ARRAY_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn sum() -> u64 {
+    let mut n: u64 = 0;
+    for b in [97, 255, 195] { n = wrapping_add(n, b); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn signed() -> i64 {
+    let mut n: i64 = 0;
+    for i in [1, 0, 0, -1, 0] { n = wrapping_add(n, i); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn count() -> u64 {
+    let mut n: u64 = 0;
+    for b in [1, 2, 3] { n = wrapping_add(n, 1); }
+    n
+}",
+        true,
+    ),
+    (
+        "fn pick(x: u8) -> u8 {
+    let mut m: u8 = 0;
+    for b in [97, 255] { if b == x { m = b; } }
+    m
+}",
+        true,
+    ),
+    // A literal outside the use's kind, and a negative one for an unsigned
+    // use (Rust rejects both).
+    (
+        "fn wide() -> u8 {
+    let mut m: u8 = 0;
+    for b in [97, 300] { m = b; }
+    m
+}",
+        false,
+    ),
+    (
+        "fn negative() -> u64 {
+    let mut m: u64 = 0;
+    for b in [1, -1] { m = b; }
+    m
+}",
+        false,
+    ),
+    // A linear value consumed in the body repeats (E0312).
+    (
+        "linear struct Token { n: u64 }
+fn take(sink t: Token) -> u64 { t.n }
+fn run() -> u64 {
+    let t = Token { n: 1 };
+    let mut n: u64 = 0;
+    for a in [1, 2] { n = wrapping_add(n, take(t)); }
+    n
+}",
+        false,
+    ),
+];
+
+const MIN_LITERAL_ARRAY_CERTIFIED: usize = 4;
+
+#[test]
+fn literal_array_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (body, valid)) in LITERAL_ARRAY_SOURCES.iter().enumerate() {
+        let name = format!("literal array for {i}");
+        tally.compare(&name, body);
+        let Some(rows) = rust(body) else { continue };
+        let answer = vesper(body);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {body}: {rows:?}");
+            assert_eq!(answer, Answer::Declined(CERTIFIED.into()), "{name}: {body}");
+            certified += 1;
+        } else if rows.is_empty() {
+            assert!(matches!(answer, Answer::Declined(_)), "{name}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {body}"
+            );
+        }
+    }
+    tally.report("literal array for sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_LITERAL_ARRAY_CERTIFIED,
+        "{certified} certified"
+    );
 }
