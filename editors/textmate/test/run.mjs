@@ -35,7 +35,7 @@ const KEYWORDS = new Map(
   Object.entries({
     struct: "decl", enum: "decl", effect: "decl", impl: "decl", fn: "decl",
     let: "decl", eff: "contextual", mod: "modal", copy: "modal", affine: "modal",
-    linear: "modal", in: "mode", inout: "mode", sink: "mode", self: "self",
+    linear: "modal", in: "mode", inout: "mode", out: "mode", sink: "mode", self: "self",
     handle: "control", state: "contextual", with: "control", return: "control",
     match: "control", if: "control", else: "control", true: "bool", false: "bool",
   }),
@@ -49,7 +49,7 @@ const RULES = [
   ["string", /b"(?:[^"\\\r\n]|\\[^\r\n])*"/uy],
   ["comment", /\/\/[^\n]*/y],
   ["upper", /[A-Z][A-Za-z0-9_]*/y],
-  ["lower", /[a-z_][A-Za-z0-9_]*/y],
+  ["lower", /(?:r#)?[a-z_][A-Za-z0-9_]*/y],
   ["number", /(?:0[xX][0-9a-fA-F_]+|0[bB][01][01_]*|0[oO][0-7][0-7_]*|[0-9][0-9_]*)(?:[iu](?:128|64|32|16|8|size))/y],
   ["number", /[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?f(?:32|64)/y],
   ["number", /[0-9][0-9_]*\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?|[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/y],
@@ -202,6 +202,10 @@ for (const op of ["??", "!?"]) {
   assert(optionScopes.slice(start, start + op.length)
     .every((stack) => stack.includes("keyword.operator.question.vesper")), op);
 }
+const strongUpdateProbe = "fn update(inout v: Before ~> After) {}";
+const strongUpdateStart = strongUpdateProbe.indexOf("~>");
+assert(scopes(strongUpdateProbe).slice(strongUpdateStart, strongUpdateStart + "~>".length)
+  .every((stack) => stack.includes("keyword.operator.arrow.vesper")));
 const pathProbe = "@vesper-std::collections::flat_table";
 const pathScopes = scopes(pathProbe);
 const pathStart = pathProbe.lastIndexOf("::");

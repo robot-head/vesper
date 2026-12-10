@@ -123,6 +123,16 @@ fn adjacent_tags_and_dotted_and_pipe_operators_have_distinct_nodes() {
 }
 
 #[test]
+fn dotted_operator_keeps_a_strong_update_arrow_in_its_suffix() {
+    let root = surface("fn f() { a .+~> b }");
+    let operator = root
+        .descendants()
+        .find(|node| node.kind() == parser::SUGAR_OPERATOR)
+        .expect("dotted operator");
+    assert_eq!(operator.text().to_string(), ".+~>");
+}
+
+#[test]
 fn malformed_forms_produce_diagnostics_and_retain_all_source_text() {
     for source in [
         "sugar bad : expr {}",
