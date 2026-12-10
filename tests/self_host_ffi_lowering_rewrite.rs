@@ -190,6 +190,7 @@ impl Dump {
             }
             Type::Infer => self.line(d, "T _"),
             Type::IntLiteral(_) => self.line(d, "T int"),
+            Type::PartITerm(_) => panic!("gated Part I term in checked FFI types"),
         }
     }
 

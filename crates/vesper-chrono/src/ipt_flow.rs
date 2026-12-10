@@ -835,6 +835,7 @@ mod tests {
     #[test]
     #[ignore = "ABBA speed benchmark; run with --ignored --nocapture"]
     fn abba_chrono_geometry_and_segment() {
+        use crate::tracked_arena::TrackedArena;
         use std::hint::black_box;
         use std::time::Instant;
 
