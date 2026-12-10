@@ -1875,6 +1875,7 @@ fn parse_words_restores_cst_diagnostics_and_ast() {
         "gen fn values(in stop: bool) -> u64 { yield 1; if stop { return; } yield 2; }",
         "gen fn values(in stop: bool) { yield 1; if stop { return; } yield 2; }",
         "gen fn values(stop: bool) -> u64 { if stop { yield 1; return; } yield 2; }",
+        "fn accept(f: fn() -> u64) -> u64 { f() } gen fn values(stop: bool) -> u64 { if stop { yield 1; yield accept(|| { return 9; }); } yield 2; }",
         "gen fn values(sink input: ChunkSeq[u64]) -> u64 { let mut source: ChunkSeq[u64] = input; for item in source { yield item; source.push(item); } }",
         "gen fn values(inout n: u64) -> u64 { yield n; }",
         "gen fn values() -> u64 { yield from inout compute(); }",
