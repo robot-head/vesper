@@ -62,6 +62,12 @@ pub struct RunOptions {
     pub memory_reservation: Option<u64>,
     /// The wasm stack of each thread, in bytes, when set.
     pub max_wasm_stack: Option<usize>,
+    /// Whether a module that spawns threads is compiled with epoch checks,
+    /// which is how a trap stops the threads still running. The checks cost
+    /// about a fifth of a compiler's speed (ebpf's port build: 31.4 s with
+    /// them, 26.7 s without), so a trusted build may turn them off: after a
+    /// trap the other threads then end only when their current job does.
+    pub epoch_interrupts: bool,
 }
 
 impl Default for RunOptions {
@@ -75,6 +81,7 @@ impl Default for RunOptions {
             max_threads: DEFAULT_MAX_THREADS,
             memory_reservation: None,
             max_wasm_stack: None,
+            epoch_interrupts: true,
         }
     }
 }
@@ -117,7 +124,7 @@ pub fn build_engine(opts: &RunOptions, threaded: bool) -> wasmtime::Result<Engin
 /// Runs `module_bytes` (a core module, or text) to completion.
 pub fn run(module_bytes: &[u8], opts: &RunOptions) -> Result<RunReport, String> {
     let started = Instant::now();
-    let threaded = spawns_threads(module_bytes);
+    let threaded = spawns_threads(module_bytes) && opts.epoch_interrupts;
     let engine = build_engine(opts, threaded).map_err(|e| format!("engine: {e:?}"))?;
     let module = Module::new(&engine, module_bytes).map_err(|e| format!("module: {e:?}"))?;
     let mem_world = match shared_memory_for(&engine, &module, MEM_WORLD) {
