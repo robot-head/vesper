@@ -1568,6 +1568,22 @@ impl<'a> Parser<'a> {
             match &item {
                 Item::Adt(adt)
                     if !self.surface
+                        && adt.is_enum
+                        && adt.mode == Mode::Copy
+                        && adt.generics.is_empty()
+                        && adt.variants.iter().all(|variant| variant.fields.is_empty()) =>
+                {
+                    self.record_fields.insert(
+                        adt.name.clone(),
+                        RecordSignature {
+                            mode: adt.mode,
+                            parameters: Vec::new(),
+                            fields: Default::default(),
+                        },
+                    );
+                }
+                Item::Adt(adt)
+                    if !self.surface
                         && !adt.is_enum
                         && adt.generics.iter().all(|parameter| !parameter.row)
                         && let Some(variant) = adt.variants.first() =>
