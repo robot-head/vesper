@@ -5362,6 +5362,93 @@ fn vesper_bodies_with_foreign_calls_match() {
     });
 }
 
+/// Floats and validated results in foreign calls (#6912): floating-point
+/// arguments and results (spilled past the registers too), validated `bool`
+/// and wire enum results (an enum argument is copied, as `foreign_perform`
+/// does), a non-null handle result, and an `errno` pair around a validated
+/// result.
+const FFI_VALUES_VSYS: &str = r#"sys library Values (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "values",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    enum State: u32 { Idle = 3, Busy = 4, Done = 5 }
+    affine extern type Cell;
+    fn mix(a: f64, n: i32, b: f32) -> ForeignVal[f64];
+    fn sum10(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64, j: f64) -> ForeignVal[f64];
+    fn half(x: f32) -> ForeignVal[f32];
+    fn flip(b: bool) -> ForeignVal[bool];
+    fn flip_errno(b: bool) -> ForeignVal[bool] errno;
+    fn next(s: State) -> ForeignVal[State];
+    fn make(v: u64) -> ForeignVal[NonNull[Cell]];
+    fn get(in c: Cell) -> ForeignVal[u64];
+}
+"#;
+
+const FFI_VALUES_SOURCE: &str = r#"
+pub fn floats() -> u64 eff [Ffi[Values]] {
+    let a = to_bits_f64(Values::mix(1.5, 4, 0.25));
+    let b = to_bits_f64(Values::sum10(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5));
+    wrapping_add(a, wrapping_add(b, widen_u64(to_bits_f32(Values::half(3.0)))))
+}
+
+pub fn bools() -> u64 eff [Ffi[Values]] {
+    let a = match Values::flip(true) {
+        Result::Ok(b) => if b { 1 } else { 2 },
+        Result::Err(e) => wrapping_add(e.raw, 100),
+    };
+    let (r, _) = Values::flip_errno(false);
+    let b = match r {
+        Result::Ok(b) => if b { 10 } else { 20 },
+        Result::Err(_) => 30,
+    };
+    wrapping_add(a, b)
+}
+
+pub fn enums() -> u64 eff [Ffi[Values]] {
+    let a = match Values::next(State::Idle) {
+        Result::Ok(State::Busy) => 10,
+        Result::Ok(_) => 20,
+        Result::Err(e) => wrapping_add(e.raw, 300),
+    };
+    let s = State::Done;
+    let b = match Values::next(s) {
+        Result::Ok(_) => 1,
+        Result::Err(_) => 2,
+    };
+    wrapping_add(a, b)
+}
+
+pub fn handles() -> u64 eff [Ffi[Values]] {
+    let c = Values::make(41);
+    wrapping_add(Values::get(in c), 1)
+}
+
+pub fn main() -> u64 eff [Ffi[Values]] {
+    wrapping_add(wrapping_add(floats(), bools()), wrapping_add(enums(), handles()))
+}
+"#;
+
+/// The five functions of `FFI_VALUES_SOURCE` at both optimizer settings.
+const MIN_FFI_VALUES_EMITTED: u64 = 10;
+
+#[test]
+fn vesper_foreign_floats_and_validated_results_match() {
+    big_stack(|| {
+        let (total, emitted) = foreign_bodies(FFI_VALUES_VSYS, FFI_VALUES_SOURCE, "ffi_values");
+        eprintln!(
+            "foreign values: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_FFI_VALUES_EMITTED,
+            "only {emitted} foreign value bodies came from Vesper (expected >= {MIN_FFI_VALUES_EMITTED})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// Pinned buffers (#5959): imports taking a `Pinned[u8]` pass its
 /// sequence's `(data, len)`.
 const PINNED_VSYS: &str = r#"sys library Pin (
@@ -14212,6 +14299,54 @@ fn vesper_closure_body_calls_match() {
     });
 }
 
+/// Closures and function names bound to locals and called in the body's own
+/// graph (#6716): the call is a nested site of the request, listed with the
+/// calls of the closure it expands.
+const LOCAL_CLOSURE_SOURCE: &str = "
+fn bump(x: u64) -> u64 {
+    wrapping_add(x, 1)
+}
+fn scaled(x: u64) -> u64 {
+    let k: u64 = 3;
+    let f = |v: u64| wrapping_mul(bump(v), k);
+    f(x)
+}
+fn named(x: u64) -> u64 {
+    let g = bump;
+    g(g(x))
+}
+fn two(x: u64) -> u64 {
+    let base: u64 = 7;
+    let f = |v: u64| wrapping_add(v, base);
+    let h = |a: u64, b: u64| wrapping_add(a, b);
+    wrapping_add(f(x), h(x, 2))
+}
+fn main() -> u64 {
+    wrapping_add(scaled(2), wrapping_add(named(1), two(5)))
+}
+";
+
+#[test]
+fn vesper_local_closures_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(LOCAL_CLOSURE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("local_closures", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("local_closures: {}; emitted {names:?}", total.summary());
+        for function in ["scaled", "named", "two", "main"] {
+            assert!(
+                names.iter().any(|n| n == function),
+                "{function} should come from Vesper: {names:?}"
+            );
+        }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A `Never` local, as the `guard` sugar binds (`let rejected: Never`, lowered
 /// by Stage 2 since #5844), is a register: `first` is planned from Vesper.
 const GUARD_NEVER_SOURCE: &str = "
@@ -14427,5 +14562,288 @@ fn body_cost() {
                 })
             },
         );
+    });
+}
+
+/// `mul_wide` (`integer_widths`): destructured, whole, in a loop, and more
+/// calls in one function than the IR inliner expands, so the later ones reach
+/// the body hook (`INST_MUL_WIDE`, #6703) in both the optimized and the flat
+/// build.
+const SCALARS_MUL_WIDE: &str = "
+// `mul_wide(a, b)`, the reserved 64x64 -> 128-bit product, as `(low, high)`:
+// destructured, kept whole, returned, and used inside a loop.
+fn product(a: u64, b: u64) -> u64 {
+    let (lo, hi) = mul_wide(a, b);
+    wrapping_add(lo, wrapping_mul(hi, 3))
+}
+
+fn whole(a: u64, b: u64) -> (u64, u64) {
+    mul_wide(a, b)
+}
+
+fn parse(digits: Slice[u8]) -> Option[u64] {
+    let mut v: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= digits.len() {
+            break;
+        }
+        let byte = match digits.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => 48,
+        };
+        let d = wrapping_sub(widen_u64(byte), 48);
+        let (lo, hi) = mul_wide(v, 10);
+        if hi != 0 || d > wrapping_sub(18446744073709551615, lo) {
+            return Option::None;
+        }
+        v = wrapping_add(lo, d);
+        i = wrapping_add(i, 1);
+    }
+    Option::Some(v)
+}
+
+fn main() -> u64 {
+    let (lo, hi) = whole(18446744073709551615, 18446744073709551615);
+    let text = \"18446744073709551615\".as_bytes();
+    let parsed = match parse(text) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    wrapping_add(
+        wrapping_add(
+            wrapping_add(product(1234567890123, 98765432109), wrapping_add(lo, hi)),
+            parsed
+        ),
+        chain(0x9e3779b97f4a7c15, 0xc2b2ae3d27d4eb4f)
+    )
+}
+// More `mul_wide` calls in one function than the IR inliner expands (its
+// per-caller growth cap): the later ones reach the body hook as calls.
+fn chain(a: u64, b: u64) -> u64 {
+    let mut acc = a;
+    let (lo0, hi0) = mul_wide(acc, wrapping_add(b, 0));
+    acc = wrapping_add(lo0, hi0);
+    let (lo1, hi1) = mul_wide(acc, wrapping_add(b, 1));
+    acc = wrapping_add(lo1, hi1);
+    let (lo2, hi2) = mul_wide(acc, wrapping_add(b, 2));
+    acc = wrapping_add(lo2, hi2);
+    let (lo3, hi3) = mul_wide(acc, wrapping_add(b, 3));
+    acc = wrapping_add(lo3, hi3);
+    let (lo4, hi4) = mul_wide(acc, wrapping_add(b, 4));
+    acc = wrapping_add(lo4, hi4);
+    let (lo5, hi5) = mul_wide(acc, wrapping_add(b, 5));
+    acc = wrapping_add(lo5, hi5);
+    let (lo6, hi6) = mul_wide(acc, wrapping_add(b, 6));
+    acc = wrapping_add(lo6, hi6);
+    let (lo7, hi7) = mul_wide(acc, wrapping_add(b, 7));
+    acc = wrapping_add(lo7, hi7);
+    let (lo8, hi8) = mul_wide(acc, wrapping_add(b, 8));
+    acc = wrapping_add(lo8, hi8);
+    let (lo9, hi9) = mul_wide(acc, wrapping_add(b, 9));
+    acc = wrapping_add(lo9, hi9);
+    let (lo10, hi10) = mul_wide(acc, wrapping_add(b, 10));
+    acc = wrapping_add(lo10, hi10);
+    let (lo11, hi11) = mul_wide(acc, wrapping_add(b, 11));
+    acc = wrapping_add(lo11, hi11);
+    let (lo12, hi12) = mul_wide(acc, wrapping_add(b, 12));
+    acc = wrapping_add(lo12, hi12);
+    let (lo13, hi13) = mul_wide(acc, wrapping_add(b, 13));
+    acc = wrapping_add(lo13, hi13);
+    let (lo14, hi14) = mul_wide(acc, wrapping_add(b, 14));
+    acc = wrapping_add(lo14, hi14);
+    let (lo15, hi15) = mul_wide(acc, wrapping_add(b, 15));
+    acc = wrapping_add(lo15, hi15);
+    let (lo16, hi16) = mul_wide(acc, wrapping_add(b, 16));
+    acc = wrapping_add(lo16, hi16);
+    let (lo17, hi17) = mul_wide(acc, wrapping_add(b, 17));
+    acc = wrapping_add(lo17, hi17);
+    let (lo18, hi18) = mul_wide(acc, wrapping_add(b, 18));
+    acc = wrapping_add(lo18, hi18);
+    let (lo19, hi19) = mul_wide(acc, wrapping_add(b, 19));
+    acc = wrapping_add(lo19, hi19);
+    let (lo20, hi20) = mul_wide(acc, wrapping_add(b, 20));
+    acc = wrapping_add(lo20, hi20);
+    let (lo21, hi21) = mul_wide(acc, wrapping_add(b, 21));
+    acc = wrapping_add(lo21, hi21);
+    let (lo22, hi22) = mul_wide(acc, wrapping_add(b, 22));
+    acc = wrapping_add(lo22, hi22);
+    let (lo23, hi23) = mul_wide(acc, wrapping_add(b, 23));
+    acc = wrapping_add(lo23, hi23);
+    let (lo24, hi24) = mul_wide(acc, wrapping_add(b, 24));
+    acc = wrapping_add(lo24, hi24);
+    let (lo25, hi25) = mul_wide(acc, wrapping_add(b, 25));
+    acc = wrapping_add(lo25, hi25);
+    let (lo26, hi26) = mul_wide(acc, wrapping_add(b, 26));
+    acc = wrapping_add(lo26, hi26);
+    let (lo27, hi27) = mul_wide(acc, wrapping_add(b, 27));
+    acc = wrapping_add(lo27, hi27);
+    let (lo28, hi28) = mul_wide(acc, wrapping_add(b, 28));
+    acc = wrapping_add(lo28, hi28);
+    let (lo29, hi29) = mul_wide(acc, wrapping_add(b, 29));
+    acc = wrapping_add(lo29, hi29);
+    let (lo30, hi30) = mul_wide(acc, wrapping_add(b, 30));
+    acc = wrapping_add(lo30, hi30);
+    let (lo31, hi31) = mul_wide(acc, wrapping_add(b, 31));
+    acc = wrapping_add(lo31, hi31);
+    let (lo32, hi32) = mul_wide(acc, wrapping_add(b, 32));
+    acc = wrapping_add(lo32, hi32);
+    let (lo33, hi33) = mul_wide(acc, wrapping_add(b, 33));
+    acc = wrapping_add(lo33, hi33);
+    let (lo34, hi34) = mul_wide(acc, wrapping_add(b, 34));
+    acc = wrapping_add(lo34, hi34);
+    let (lo35, hi35) = mul_wide(acc, wrapping_add(b, 35));
+    acc = wrapping_add(lo35, hi35);
+    let (lo36, hi36) = mul_wide(acc, wrapping_add(b, 36));
+    acc = wrapping_add(lo36, hi36);
+    let (lo37, hi37) = mul_wide(acc, wrapping_add(b, 37));
+    acc = wrapping_add(lo37, hi37);
+    let (lo38, hi38) = mul_wide(acc, wrapping_add(b, 38));
+    acc = wrapping_add(lo38, hi38);
+    let (lo39, hi39) = mul_wide(acc, wrapping_add(b, 39));
+    acc = wrapping_add(lo39, hi39);
+    let (lo40, hi40) = mul_wide(acc, wrapping_add(b, 40));
+    acc = wrapping_add(lo40, hi40);
+    let (lo41, hi41) = mul_wide(acc, wrapping_add(b, 41));
+    acc = wrapping_add(lo41, hi41);
+    let (lo42, hi42) = mul_wide(acc, wrapping_add(b, 42));
+    acc = wrapping_add(lo42, hi42);
+    let (lo43, hi43) = mul_wide(acc, wrapping_add(b, 43));
+    acc = wrapping_add(lo43, hi43);
+    let (lo44, hi44) = mul_wide(acc, wrapping_add(b, 44));
+    acc = wrapping_add(lo44, hi44);
+    let (lo45, hi45) = mul_wide(acc, wrapping_add(b, 45));
+    acc = wrapping_add(lo45, hi45);
+    let (lo46, hi46) = mul_wide(acc, wrapping_add(b, 46));
+    acc = wrapping_add(lo46, hi46);
+    let (lo47, hi47) = mul_wide(acc, wrapping_add(b, 47));
+    acc = wrapping_add(lo47, hi47);
+    let (lo48, hi48) = mul_wide(acc, wrapping_add(b, 48));
+    acc = wrapping_add(lo48, hi48);
+    let (lo49, hi49) = mul_wide(acc, wrapping_add(b, 49));
+    acc = wrapping_add(lo49, hi49);
+    let (lo50, hi50) = mul_wide(acc, wrapping_add(b, 50));
+    acc = wrapping_add(lo50, hi50);
+    let (lo51, hi51) = mul_wide(acc, wrapping_add(b, 51));
+    acc = wrapping_add(lo51, hi51);
+    let (lo52, hi52) = mul_wide(acc, wrapping_add(b, 52));
+    acc = wrapping_add(lo52, hi52);
+    let (lo53, hi53) = mul_wide(acc, wrapping_add(b, 53));
+    acc = wrapping_add(lo53, hi53);
+    let (lo54, hi54) = mul_wide(acc, wrapping_add(b, 54));
+    acc = wrapping_add(lo54, hi54);
+    let (lo55, hi55) = mul_wide(acc, wrapping_add(b, 55));
+    acc = wrapping_add(lo55, hi55);
+    let (lo56, hi56) = mul_wide(acc, wrapping_add(b, 56));
+    acc = wrapping_add(lo56, hi56);
+    let (lo57, hi57) = mul_wide(acc, wrapping_add(b, 57));
+    acc = wrapping_add(lo57, hi57);
+    let (lo58, hi58) = mul_wide(acc, wrapping_add(b, 58));
+    acc = wrapping_add(lo58, hi58);
+    let (lo59, hi59) = mul_wide(acc, wrapping_add(b, 59));
+    acc = wrapping_add(lo59, hi59);
+    let (lo60, hi60) = mul_wide(acc, wrapping_add(b, 60));
+    acc = wrapping_add(lo60, hi60);
+    let (lo61, hi61) = mul_wide(acc, wrapping_add(b, 61));
+    acc = wrapping_add(lo61, hi61);
+    let (lo62, hi62) = mul_wide(acc, wrapping_add(b, 62));
+    acc = wrapping_add(lo62, hi62);
+    let (lo63, hi63) = mul_wide(acc, wrapping_add(b, 63));
+    acc = wrapping_add(lo63, hi63);
+    let (lo64, hi64) = mul_wide(acc, wrapping_add(b, 64));
+    acc = wrapping_add(lo64, hi64);
+    let (lo65, hi65) = mul_wide(acc, wrapping_add(b, 65));
+    acc = wrapping_add(lo65, hi65);
+    let (lo66, hi66) = mul_wide(acc, wrapping_add(b, 66));
+    acc = wrapping_add(lo66, hi66);
+    let (lo67, hi67) = mul_wide(acc, wrapping_add(b, 67));
+    acc = wrapping_add(lo67, hi67);
+    let (lo68, hi68) = mul_wide(acc, wrapping_add(b, 68));
+    acc = wrapping_add(lo68, hi68);
+    let (lo69, hi69) = mul_wide(acc, wrapping_add(b, 69));
+    acc = wrapping_add(lo69, hi69);
+    let (lo70, hi70) = mul_wide(acc, wrapping_add(b, 70));
+    acc = wrapping_add(lo70, hi70);
+    let (lo71, hi71) = mul_wide(acc, wrapping_add(b, 71));
+    acc = wrapping_add(lo71, hi71);
+    let (lo72, hi72) = mul_wide(acc, wrapping_add(b, 72));
+    acc = wrapping_add(lo72, hi72);
+    let (lo73, hi73) = mul_wide(acc, wrapping_add(b, 73));
+    acc = wrapping_add(lo73, hi73);
+    let (lo74, hi74) = mul_wide(acc, wrapping_add(b, 74));
+    acc = wrapping_add(lo74, hi74);
+    let (lo75, hi75) = mul_wide(acc, wrapping_add(b, 75));
+    acc = wrapping_add(lo75, hi75);
+    let (lo76, hi76) = mul_wide(acc, wrapping_add(b, 76));
+    acc = wrapping_add(lo76, hi76);
+    let (lo77, hi77) = mul_wide(acc, wrapping_add(b, 77));
+    acc = wrapping_add(lo77, hi77);
+    let (lo78, hi78) = mul_wide(acc, wrapping_add(b, 78));
+    acc = wrapping_add(lo78, hi78);
+    let (lo79, hi79) = mul_wide(acc, wrapping_add(b, 79));
+    acc = wrapping_add(lo79, hi79);
+    let (lo80, hi80) = mul_wide(acc, wrapping_add(b, 80));
+    acc = wrapping_add(lo80, hi80);
+    let (lo81, hi81) = mul_wide(acc, wrapping_add(b, 81));
+    acc = wrapping_add(lo81, hi81);
+    let (lo82, hi82) = mul_wide(acc, wrapping_add(b, 82));
+    acc = wrapping_add(lo82, hi82);
+    let (lo83, hi83) = mul_wide(acc, wrapping_add(b, 83));
+    acc = wrapping_add(lo83, hi83);
+    let (lo84, hi84) = mul_wide(acc, wrapping_add(b, 84));
+    acc = wrapping_add(lo84, hi84);
+    let (lo85, hi85) = mul_wide(acc, wrapping_add(b, 85));
+    acc = wrapping_add(lo85, hi85);
+    let (lo86, hi86) = mul_wide(acc, wrapping_add(b, 86));
+    acc = wrapping_add(lo86, hi86);
+    let (lo87, hi87) = mul_wide(acc, wrapping_add(b, 87));
+    acc = wrapping_add(lo87, hi87);
+    let (lo88, hi88) = mul_wide(acc, wrapping_add(b, 88));
+    acc = wrapping_add(lo88, hi88);
+    let (lo89, hi89) = mul_wide(acc, wrapping_add(b, 89));
+    acc = wrapping_add(lo89, hi89);
+    let (lo90, hi90) = mul_wide(acc, wrapping_add(b, 90));
+    acc = wrapping_add(lo90, hi90);
+    let (lo91, hi91) = mul_wide(acc, wrapping_add(b, 91));
+    acc = wrapping_add(lo91, hi91);
+    let (lo92, hi92) = mul_wide(acc, wrapping_add(b, 92));
+    acc = wrapping_add(lo92, hi92);
+    let (lo93, hi93) = mul_wide(acc, wrapping_add(b, 93));
+    acc = wrapping_add(lo93, hi93);
+    let (lo94, hi94) = mul_wide(acc, wrapping_add(b, 94));
+    acc = wrapping_add(lo94, hi94);
+    let (lo95, hi95) = mul_wide(acc, wrapping_add(b, 95));
+    acc = wrapping_add(lo95, hi95);
+    let (lo96, hi96) = mul_wide(acc, wrapping_add(b, 96));
+    acc = wrapping_add(lo96, hi96);
+    let (lo97, hi97) = mul_wide(acc, wrapping_add(b, 97));
+    acc = wrapping_add(lo97, hi97);
+    let (lo98, hi98) = mul_wide(acc, wrapping_add(b, 98));
+    acc = wrapping_add(lo98, hi98);
+    let (lo99, hi99) = mul_wide(acc, wrapping_add(b, 99));
+    acc = wrapping_add(lo99, hi99);
+    acc
+}
+";
+
+#[test]
+fn vesper_mul_wide_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SCALARS_MUL_WIDE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        if let Err(e) = build(&checked.world, "main", true) {
+            panic!("the mul_wide program does not build: {e}");
+        }
+        let before = EMITTED.load(Ordering::Relaxed);
+        let total = both("mul_wide", &checked.world, true);
+        let emitted = EMITTED.load(Ordering::Relaxed) - before;
+        eprintln!(
+            "mul_wide: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(emitted > 0, "the body hook never emitted");
+        assert!(total.is_clean(), "{}", total.summary());
     });
 }
