@@ -1871,6 +1871,7 @@ fn parse_words_restores_cst_diagnostics_and_ast() {
         "",
         "fn f(x: u64) -> u64 { /* retain trivia */ x + 1 }",
         "gen fn values() -> u64 { yield 1; }",
+        "enum A: _ { X = 1 } enum B: _ { Y = A::X, Z = B::Y + 1 } fn value() -> u64 { B::Z }",
         "fn f() { let x = ; }",
         "fn f(inout x: u64 /* before */ ~> /* after */ u8) {}",
         "type Update = fn(inout u64 ~> u8);",
