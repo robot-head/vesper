@@ -708,6 +708,10 @@ pub struct Ck {
     // checked and moves to the round's `markers` once it is checked.
     pub markers: ChunkSeq[u64],
     fn_markers: ChunkSeq[u64],
+    // The run collects the missing markers (`migrate --call-modes`): a call
+    // argument written without its marker takes no loan, as Rust's checker
+    // reserves loans only at an explicit `inout`.
+    pub migrating: bool,
     // The start of the iterable of each `for` over an owned stream.
     pub stream_iters: ChunkSeq[u64],
     // The start of each owned linear stream iterable without an exhaustion
@@ -880,6 +884,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         box_coercions: ChunkSeq::new[u64](),
         markers: ChunkSeq::new[u64](),
         fn_markers: ChunkSeq::new[u64](),
+        migrating: false,
         stream_iters: ChunkSeq::new[u64](),
         stream_failed: ChunkSeq::new[u64](),
         fn_box_coercions: ChunkSeq::new[u64](),
@@ -7752,6 +7757,35 @@ fn apply_args_loaned(
 // without a marker, needs `inout` (the parameter's pass) or, for a non-copy
 // place moved into a `sink` parameter, `sink`. `place`: the argument names a
 // bound place.
+// A row of `Ck::markers`: argument start and end, call start and end, pass.
+pub const CK_MARKER_WIDTH: u64 = 5;
+pub const CK_MARKER_ARG_START: u64 = 0;
+pub const CK_MARKER_ARG_END: u64 = 1;
+pub const CK_MARKER_CALL_START: u64 = 2;
+pub const CK_MARKER_CALL_END: u64 = 3;
+pub const CK_MARKER_PASS: u64 = 4;
+// `marker_pass_of` answer for an argument that needs no marker.
+pub const MARKER_NO_PASS: u8 = 255;
+// The pass of the missing marker recorded for the argument `arg`, or
+// `MARKER_NO_PASS` when the argument needs none: the pass Rust gives an
+// argument written without it.
+pub fn marker_pass_of(in ck: Ck, arg: u32) -> u8 {
+    let written = ck.ex(arg);
+    let rows = ck.markers.len() / CK_MARKER_WIDTH;
+    for i in 0..rows {
+        let at = wrapping_mul(i, CK_MARKER_WIDTH);
+        if ck.markers.try_get(wrapping_add(at, CK_MARKER_ARG_START)).unwrap_or(NONE64)
+            == written.start
+            && ck.markers.try_get(wrapping_add(at, CK_MARKER_ARG_END)).unwrap_or(NONE64)
+                == written.end
+        {
+            let pass = ck.markers.try_get(wrapping_add(at, CK_MARKER_PASS)).unwrap_or(NONE64);
+            return wrapping_u8(pass);
+        }
+    }
+    MARKER_NO_PASS
+}
+
 pub fn note_marker(inout ck: Ck, arg: u32, call: Ex, pass: u8, ty: u32, place: bool) {
     let written = ck.ex(arg);
     if !place || pass == P_IN || written.start == written.end {
