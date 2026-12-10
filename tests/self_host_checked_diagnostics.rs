@@ -2734,6 +2734,15 @@ const TENSOR_SOURCES: &[&str] = &[
     "fn r(x: Tensor[F32, [6]]) -> Tensor[F32, [2, 3]] eff [Tensor] { Tensor::reshape(x) }",
     "struct Pair[T, N: dim] { a: T, b: u64 } fn first[N: dim](p: Pair[u64, N]) -> bool { p.a }",
     "fn twice[M: dim](x: Tensor[F32, [M]]) -> (Tensor[F32, [M]], Tensor[F32, [M]]) { (x, x) } fn bad() -> u64 { twice }",
+    // Traits, conformances and bounds beside tensor types and wire structs
+    // are carried through the lowering unchanged.
+    "wire struct Pkt { a: u8 } trait Width { fn width(in self) -> u64; } impl Width for Pkt { fn width(in self) -> u64 { 1 } } fn main() -> u64 { let p = Pkt { a: 1 }; p.width() }",
+    "wire struct Pkt { a: u8 } trait Width { fn width(in self) -> u64; } impl Width for Pkt { fn width(in self) -> u64 { true } } fn main() -> u64 { 0 }",
+    "wire struct Pkt { a: u8 } trait Width { fn width(in self) -> u64; } impl Width for Pkt { fn width(in self) -> u64 { 1 } } fn main() -> u64 { let p = Pkt { a: 1 }; p.missing() }",
+    "wire struct Pkt { a: u8 } fn same[T: Eq](a: T, b: T) -> bool { a == b } fn main() -> bool { same(1, 2) }",
+    "wire struct Pkt { a: u8 } fn same[T: Eq](a: T, b: T) -> bool { a == b } fn main() -> u64 { same(1, 2) }",
+    "trait Norm { fn norm(in self) -> u64; } impl Norm for Tensor[F32, [2]] { fn norm(in self) -> u64 { 1 } } fn main() -> u64 { 0 }",
+    "trait Norm { fn norm(in self) -> u64; } struct Holder { n: u64 } impl Norm for Holder { fn norm(in self) -> u64 { self.n } } fn id[M: dim](x: Tensor[F32, [M]]) -> Tensor[F32, [M]] { x } fn main() -> u64 { Holder { n: 1 }.norm() }",
 ];
 
 #[test]
@@ -4571,6 +4580,105 @@ const LOAN_FINDING_SOURCES: &[(&str, bool)] = &[
         false,
     ),
 ];
+
+/// A record of fields a method call can read, write and view, for
+/// [`FIELD_LOAN_SOURCES`]: the body of each case goes after it.
+const FIELD_LOAN_PRELUDE: &str = "copy enum Mode { Idle, Busy }
+enum Kind { Plain, Fancy }
+struct Rig {
+    mode: Mode,
+    kind: Kind,
+    count: u64,
+    src: ChunkSeq[u8],
+    dst: ChunkSeq[u8],
+    name: Option[String],
+}
+impl Rig {
+    fn peek(in self, i: u64) -> u8 { self.src.try_get(i).unwrap_or(0) }
+    fn bump(inout self) -> u64 { self.count = wrapping_add(self.count, 1); self.count }
+    fn total(in self) -> u64 { self.count }
+}
+";
+
+/// Loans on field places, each with whether Rust accepts it (the accepted ones
+/// must certify): an `inout` receiver reserves its place while the arguments
+/// evaluate, so an argument that only reads, or views a disjoint field, is
+/// fine; a match borrows a non-copy scrutinee place, not a copy one.
+const FIELD_LOAN_SOURCES: &[(&str, bool)] = &[
+    ("fn run(inout r: Rig) { r.dst.push(r.peek(0)); }", true),
+    (
+        "fn run(inout r: Rig) { r.dst.push(r.peek(r.total())); }",
+        true,
+    ),
+    (
+        "fn run(inout r: Rig) { let _ = r.dst.try_copy_from(0, in r.src[0..2]); }",
+        true,
+    ),
+    (
+        "fn run(inout r: Rig) { match r.mode { Mode::Idle => { r.dst.push(1); }, Mode::Busy => { let _ = r.bump(); } } }",
+        true,
+    ),
+    (
+        "fn run(inout r: Rig) { match r.dst.try_get(0) { Option::Some(x) => { r.dst.push(x); }, Option::None => {} } }",
+        true,
+    ),
+    (
+        "fn run(inout r: Rig) { r.dst.push(wrapping_u8(r.bump())); }",
+        false,
+    ),
+    (
+        "fn run(inout r: Rig) { r.dst.push(r.peek(r.bump())); }",
+        false,
+    ),
+    (
+        "fn run(inout r: Rig) { let _ = r.dst.try_copy_from(0, in r.dst[0..2]); }",
+        false,
+    ),
+    (
+        "fn run(inout r: Rig) { match r.name { Option::Some(n) => { let _ = r.bump(); }, Option::None => {} } }",
+        false,
+    ),
+    (
+        "fn run(inout r: Rig) { match r.kind { Kind::Plain => { let _ = r.bump(); }, Kind::Fancy => {} } }",
+        false,
+    ),
+    (
+        "fn run(inout r: Rig) { match r.dst.try_get_mut(0) { Option::Some(x) => { r.dst.push(1); }, Option::None => {} } }",
+        false,
+    ),
+];
+
+#[test]
+fn field_loans_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (body, accepted)) in FIELD_LOAN_SOURCES.iter().enumerate() {
+        let source = format!("{FIELD_LOAN_PRELUDE}{body}");
+        let name = format!("field loan {i}");
+        tally.compare(&name, &source);
+        let rows = rust(&source).expect(&source);
+        assert_eq!(rows.is_empty(), *accepted, "{name}: {rows:?}");
+        let answer = vesper(&source);
+        if *accepted {
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+        }
+    }
+    tally.report("field loan sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
 
 #[test]
 fn loan_findings_match_rust_or_decline() {
@@ -8609,6 +8717,74 @@ fn arm_binding_moves_answer_e0305() {
         );
     }
     tally.report("arm move rows");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Sources whose handler clause holds a `return` core typing refuses (E0213),
+/// beside captures E0404 also reports.
+const CLAUSE_RETURN_SOURCES: &[&str] = &[
+    include_str!("fixtures/loops/reject/return_in_clause.ves"),
+    "effect Ask { fn ask() -> i64; }
+fn main(in v: Slice[u64]) -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return value => value,
+        ask(resume) => { let n = v.len(); return 3; },
+    }
+}",
+    "effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    let k = 7;
+    handle Ask in { Ask::ask() } with {
+        return value => value,
+        ask(resume) => { return k; },
+    }
+}",
+];
+
+#[test]
+fn returns_refused_in_clauses_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in CLAUSE_RETURN_SOURCES.iter().enumerate() {
+        tally.compare(&format!("clause return {i}"), source);
+    }
+    tally.report("clause return sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Lent `for` loops whose body writes the iterated sequence, in modules that
+/// also hold a rewrite Rust applies after the loops (`?`, a boxed object):
+/// the second E0301 row's span is the loops' own, from the module as it was
+/// before the rewrite.
+const LENT_REWRITE_SOURCES: &[&str] = &[
+    "pub affine struct V { pub name: String, pub number: u64 } fn g(in o: Option[u64]) -> Option[u64] { let v = o?; Option::Some(v) } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s { t = wrapping_add(t, v.number); s.clear(); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { let x = o?; for v in s { s.clear(); } Option::Some(x) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { let x = o?; let mut t: u64 = 0; for v in s { t = wrapping_add(t, v.number); s.clear(); } Option::Some(wrapping_add(x, t)) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { for v in s { s.clear(); } let x = o?; for w in s { s.clear(); } Option::Some(x) }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub trait Shape { fn area(in self) -> u64; } pub struct Sq { pub side: u64 } impl Shape for Sq { fn area(in self) -> u64 { self.side } } fn f(inout s: ChunkSeq[V]) -> u64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Sq { side: 2 }); for v in s { s.clear(); } b.area() }",
+];
+
+#[test]
+fn lent_loops_beside_later_rewrites_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in LENT_REWRITE_SOURCES.iter().enumerate() {
+        let name = format!("lent rewrite {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&rows)),
+            "{name}: {source}"
+        );
+    }
+    tally.report("lent rewrite sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }

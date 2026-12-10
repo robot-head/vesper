@@ -61,10 +61,11 @@ use @vesper/cranelift::{
     call_conv_default, declare_function, ext_none, ext_sext, ext_uext, linkage_import,
     linkage_local, module_freestanding, sig_new, sig_param, sig_return, sig_param_ext,
     sig_return_ext, ty_i16, SigId, import_signature, ins_call_indirect, SigRef, FuncRef, ins_jump0,
-    ins_trapz, ins_isub, ins_binary_imm, ins_isplit, ins_ishl_imm, ins_ushr_imm, ins_sshr_imm,
-    vals2, ins_bswap, ins_rotl, ins_rotr, Data, data_align, data_define, data_func_addr, data_new,
-    declare_data, define_data, append_block_params_for_function_params, block_param, builder_new,
-    define_function, linkage_preemptible, seal_all_blocks
+    ins_atomic_load, ins_atomic_store, ins_trapz, ins_isub, ins_binary_imm, ins_isplit,
+    ins_ishl_imm, ins_ushr_imm, ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr, Data,
+    data_align, data_define, data_func_addr, data_new, declare_data, define_data,
+    append_block_params_for_function_params, block_param, builder_new, define_function,
+    define_trampoline, linkage_preemptible, seal_all_blocks
 };
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
@@ -461,6 +462,13 @@ const SEQ_WIDE: u64 = 46;
 // A fixed-width integer write (`write_u64_be` and kin): `SEQ_WIDE`'s
 // words, then a checked write's raise; the value is the third operand.
 const SEQ_WIDE_WRITE: u64 = 56;
+// A sequence's atomic load or store (`SeqOp::AtomicLoad` and `AtomicStore`):
+// the receiver kind, access width (0 when typed by the elements), bits and
+// stride (and, for a load, the element's sign before the stride).
+const SEQ_ATOMIC_LOAD: u64 = 77;
+const SEQ_ATOMIC_STORE: u64 = 78;
+// The width word of an access typed by the sequence's elements.
+const ATOMIC_ELEMENT_WIDTH: u64 = 0;
 // `find_byte` or `find_either` of a byte slice or sequence (#2653): the
 // form, whether the receiver is a `ChunkSeq`, whether `find_either`, then
 // the `Option` words.
@@ -538,6 +546,9 @@ const ZEROED_CALL: u64 = 68719476736;
 // `codegen_swap::body::INLINE_CALL` (#5108): a callee the Rust walk expands
 // in its caller; the body declines until the inline arm exists.
 const INLINE_CALL: u64 = 17592186044416;
+// `codegen_swap::body::TRAMPOLINE_CALL`: the foreign call's callee word names
+// the function it hands to C as a trampoline (the low 32 bits are its id).
+const TRAMPOLINE_CALL: u64 = 35184372088832;
 // A `Fail` handler (#2657): its handled body and clauses as nested graphs.
 const INST_HANDLE: u64 = 60;
 // `codegen_swap::body::NESTED_CALLS_SHIFT` (#2657): the callee count word
@@ -645,6 +656,8 @@ const INST_ATOMIC: u64 = 136;
 const ATOMIC_BITS_8: u64 = 8;
 const ATOMIC_BITS_16: u64 = 16;
 const ATOMIC_BITS_32: u64 = 32;
+const ATOMIC_BITS_64: u64 = 64;
+const BITS_PER_BYTE: u64 = 8;
 // The offset of the element in a cell's sequence header `{len, cap, data}`
 // and of the header in the receiver (`atomic_call`'s two loads).
 const ATOMIC_HEADER_DATA: i32 = 16;
@@ -963,6 +976,9 @@ const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
 // A word field of a split local: its leaf's variable, coerced to the field's
 // kind.
 const FOREIGN_SOURCE_SPLIT: u64 = 12;
+// A function value handed to C: the call's index, whose callee word is the
+// target's id under `TRAMPOLINE_CALL`.
+const FOREIGN_SOURCE_FUNCTION: u64 = 14;
 const FOREIGN_PARAM_SCALAR_POINTER: u64 = 6;
 const FOREIGN_PARAM_PACKED_U32: u64 = 9;
 const FOREIGN_PARAM_ENUM: u64 = 10;
@@ -977,6 +993,9 @@ const FOREIGN_PARAM_MAPPING_SINK: u64 = 13;
 // A nullable pointer to a scalar: `Option[T]` in memory.
 const FOREIGN_PARAM_OPTION_POINTER: u64 = 14;
 const FOREIGN_PARAM_STRUCT_POINTER: u64 = 15;
+// A tuple (or an `Option` of one) marshalled element by element.
+const FOREIGN_PARAM_TUPLE_SLICE: u64 = 17;
+const SLICE_SCALAR: u64 = 0;
 // The field kinds of a wire layout's words (`body_wire`).
 const WIRE_INTEGER: u64 = 0;
 const WIRE_BYTES: u64 = 1;
@@ -988,6 +1007,13 @@ const WIRE_BYTES_HEAD_WORDS: u64 = 3;
 const WIRE_STRUCT_HEAD_WORDS: u64 = 3;
 const WIRE_PADDING_WORDS: u64 = 2;
 const WIRE_HEAD_WORDS: u64 = 2;
+// A function handed to C as a trampoline of a callback type: its word is the
+// callback's key, then come the callback's C signature words.
+const FOREIGN_PARAM_FUNCTION: u64 = 16;
+// Or-ed into a callback signature word of a float: the width is below it.
+const FOREIGN_CARRIER_FLOAT: u64 = 65536;
+// The width of a callback signature word's float bits.
+const FOREIGN_CARRIER_BITS_MASK: u64 = 65535;
 // Where a mapping result's word keeps the C argument index of its length,
 // over the element's bytes.
 const MAPPING_LENGTH_SHIFT: u32 = 8;
@@ -2859,6 +2885,65 @@ impl Body {
     // read at the call) and narrowed to its C carrier, the import of the C
     // symbol under its C signature (`foreign_import`), the call, then the
     // result widened back to a word (`foreign_result`).
+    // The address of the C-ABI trampoline of the function the foreign call
+    // `call_idx` hands to C (`foreign_trampoline`): the callback's C
+    // signature words follow in `w` (its parameters, then whether it returns
+    // and its result), and `key` is the callback type's. The shim defines
+    // the trampoline on first use (`define_trampoline`).
+    fn trampoline(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        call_idx: u64,
+        key: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let params = w.next();
+        let c_sig = sig_new(inout m, call_conv_default());
+        for _ in 0..params {
+            let word = w.next();
+            if (word & FOREIGN_CARRIER_FLOAT) != 0 {
+                sig_param_ext(
+                    inout m,
+                    c_sig,
+                    float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
+                    ext_none()
+                );
+            } else {
+                sig_param_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
+            }
+        }
+        let returns = w.next();
+        if returns != 0 {
+            let word = w.next();
+            if (word & FOREIGN_CARRIER_FLOAT) != 0 {
+                sig_return_ext(
+                    inout m,
+                    c_sig,
+                    float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
+                    ext_none()
+                );
+            } else {
+                sig_return_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
+            }
+        }
+        if call_idx >= self.callees.len() {
+            return Value { id: invalid() };
+        }
+        let word = at64(in self.callees, call_idx);
+        if (word & TRAMPOLINE_CALL) == 0 {
+            return Value { id: invalid() };
+        }
+        let target = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
+        match define_trampoline(inout m, target, key, c_sig) {
+            Option::Some(trampoline) => {
+                let f = import_function(inout b, inout m, trampoline);
+                ins_func_addr(inout b, module_pointer_type(in m), f)
+            }
+            Option::None => Value { id: invalid() },
+        }
+    }
+
     fn foreign(
         inout self,
         inout b: Builder,
@@ -2912,6 +2997,10 @@ impl Body {
         // 0 for a scalar.
         let mut copy_wires: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut wires: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // A copied-back tuple's words (`slice_words`), by index plus one, 0 for
+        // none: `[kind, n, element bytes, scalar or layout index, offsets...]`.
+        let mut copy_slices: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut slice_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut packed = ChunkSeq::new[PackedU32Argument]();
         // Each consumed mapping's header, data, length and stride
         // (`released`).
@@ -2924,6 +3013,8 @@ impl Body {
         let mut pad_at: u64 = 0;
         let mut pad_count: u64 = 0;
         let mut ti: u64 = 0;
+        // The call index of the function handed to C, if any.
+        let mut function_call: u64 = 0;
         for k in 0..nargs {
             // Argument `k`'s value is operand `k` (`ir_inline::operands`),
             // read before the call; a temporary source uses its copy.
@@ -3046,6 +3137,16 @@ impl Body {
                 let read = w.next();
                 let raw = use_var(inout b, leaf);
                 body_coerce(inout b, raw, read, self.optimize)
+            } else if source == FOREIGN_SOURCE_FUNCTION {
+                // `foreign_trampoline` evaluates the function value (its
+                // temporary is already made) and passes the address of the
+                // trampoline of its target instead.
+                function_call = w.next();
+                if ti >= temps.len() {
+                    return Value { id: invalid() };
+                }
+                ti = wrapping_add(ti, 1);
+                Value { id: invalid() }
             } else if source == FOREIGN_SOURCE_SCALAR_INOUT {
                 // `expr` of the local, then its address
                 // (`Codegen::address`: its own, or a scratch word holding
@@ -3149,6 +3250,14 @@ impl Body {
                     args.push(view.id);
                     args.push(len.id);
                 }
+            } else if form == FOREIGN_PARAM_FUNCTION {
+                // The callback's C signature, then its trampoline's address.
+                let trampoline = self.trampoline(inout b, inout m, inout w, function_call, scalar);
+                if is_invalid(trampoline) {
+                    return trampoline;
+                }
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                args.push(trampoline.id);
             } else if form == FOREIGN_PARAM_PINNED || form == FOREIGN_PARAM_MAPPING_SINK {
                 // `foreign_buffer` of the sequence header the `Pinned`
                 // struct (or the mapping handle) holds: its data, then its
@@ -3183,6 +3292,7 @@ impl Body {
                 copy_targets.push(at32(in lent_ptrs, wrapping_sub(lent_ptrs.len(), 1)));
                 copy_scalars.push(scalar);
                 copy_wires.push(0);
+                copy_slices.push(0);
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 args.push(buffer.id);
             } else if form == FOREIGN_PARAM_OPTION_POINTER {
@@ -3217,6 +3327,7 @@ impl Body {
                     copy_targets.push(payload.id);
                     copy_scalars.push(scalar);
                     copy_wires.push(0);
+                    copy_slices.push(0);
                 }
                 let null = ins_iconst(inout b, module_pointer_type(in m), 0);
                 let passed = ins_select(inout b, is_some, buffer, null);
@@ -3237,9 +3348,103 @@ impl Body {
                     copy_targets.push(value.id);
                     copy_scalars.push(0);
                     copy_wires.push(wrapping_add(layout_at, 1));
+                    copy_slices.push(0);
                 }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 args.push(buffer.id);
+            } else if form == FOREIGN_PARAM_TUPLE_SLICE {
+                // `foreign_option` and `foreign_slice` of a tuple: each
+                // element written into a zeroed C array (or the tuple lent
+                // in place when its elements already are in their C layout),
+                // `(NULL, 0)` for a `None`.
+                let nullable = w.next();
+                let some = w.next();
+                let some_offset = w.next();
+                let size = w.next();
+                let writes = w.next();
+                let identical = w.next();
+                let kind = w.next();
+                let count = w.next();
+                let element_scalar = if kind == SLICE_SCALAR { w.next() } else { 0 };
+                let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                for _ in 0..count {
+                    offsets.push(w.next());
+                }
+                let layout_at = wires.len();
+                if kind != SLICE_SCALAR && identical == 0 {
+                    read_wire(inout w, inout wires);
+                }
+                let element_bytes = scalar;
+                // The argument is evaluated by value, which copies it to
+                // storage of its own: an `in` argument is that copy, an
+                // `inout` one is the place itself and the copy is dead.
+                let copy = self.storage(inout b, in m, size);
+                self.copy_words(inout b, value, copy, size);
+                let place = if writes != 0 { value } else { copy };
+                let mut is_some = Value { id: invalid() };
+                let payload = if nullable != 0 {
+                    let tag = ins_load(inout b, ty_i64(), PLAIN, place, 0);
+                    is_some = ins_icmp_imm(inout b, cc_eq(), tag, wrapping_i64(some));
+                    ins_iadd_imm(inout b, place, wrapping_i64(some_offset))
+                } else {
+                    place
+                };
+                let mut pointer_arg = payload;
+                if identical == 0 {
+                    let buffer = self.zeroed(inout b, in m, wrapping_mul(count, element_bytes));
+                    for i in 0..count {
+                        let native = at64(in offsets, i);
+                        let at = wrapping_mul(i, element_bytes);
+                        if kind == SLICE_SCALAR {
+                            let word =
+                                ins_load(inout b, ty_i64(), PLAIN, payload, wrapping_i32(native));
+                            let narrowed = if foreign_bits(element_scalar) == WORD_BITS {
+                                word
+                            } else {
+                                ins_ireduce(inout b, foreign_carrier(element_scalar), word)
+                            };
+                            ins_store(inout b, PLAIN, narrowed, buffer, wrapping_i32(at));
+                        } else {
+                            let inner = ins_iadd_imm(inout b, payload, wrapping_i64(native));
+                            let _ = wire_write(inout b, in wires, layout_at, inner, buffer, at);
+                        }
+                    }
+                    if writes != 0 {
+                        copy_guards.push(is_some.id);
+                        copy_buffers.push(buffer.id);
+                        copy_targets.push(payload.id);
+                        copy_scalars.push(element_scalar);
+                        copy_wires.push(0);
+                        copy_slices.push(wrapping_add(slice_words.len(), 1));
+                        slice_words.push(kind);
+                        slice_words.push(count);
+                        slice_words.push(element_bytes);
+                        let detail = if kind == SLICE_SCALAR {
+                            element_scalar
+                        } else {
+                            layout_at
+                        };
+                        slice_words.push(detail);
+                        for i in 0..count {
+                            slice_words.push(at64(in offsets, i));
+                        }
+                    }
+                    pointer_arg = buffer;
+                }
+                let mut length_arg = Value { id: invalid() };
+                if nullable != 0 {
+                    let null = ins_iconst(inout b, module_pointer_type(in m), 0);
+                    pointer_arg = ins_select(inout b, is_some, pointer_arg, null);
+                    let len = ins_iconst(inout b, ty_i64(), wrapping_i64(count));
+                    let zero = ins_iconst(inout b, ty_i64(), 0);
+                    length_arg = ins_select(inout b, is_some, len, zero);
+                } else {
+                    length_arg = ins_iconst(inout b, ty_i64(), wrapping_i64(count));
+                }
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                args.push(pointer_arg.id);
+                args.push(length_arg.id);
             } else if form == FOREIGN_PARAM_PACKED_U32 {
                 let buffer = pack_u32_wire(inout b, in m, value, scalar);
                 packed.push(PackedU32Argument { native: value, buffer: buffer, bytes: scalar });
@@ -3484,7 +3689,38 @@ impl Body {
                 switch_to_block(inout b, then);
             }
             let wire = at64(in copy_wires, k);
-            if wire != 0 {
+            let slice = at64(in copy_slices, k);
+            if slice != 0 {
+                let at = wrapping_sub(slice, 1);
+                let kind = at64(in slice_words, at);
+                let count = at64(in slice_words, wrapping_add(at, 1));
+                let element_bytes = at64(in slice_words, wrapping_add(at, 2));
+                let detail = at64(in slice_words, wrapping_add(at, 3));
+                for i in 0..count {
+                    let native = at64(in slice_words, wrapping_add(wrapping_add(at, 4), i));
+                    let from = wrapping_mul(i, element_bytes);
+                    if kind == SLICE_SCALAR {
+                        let word = ins_load(
+                            inout b,
+                            foreign_carrier(detail),
+                            PLAIN,
+                            buffer,
+                            wrapping_i32(from)
+                        );
+                        let widened = if foreign_bits(detail) == WORD_BITS {
+                            word
+                        } else if (detail & FOREIGN_SIGNED) != 0 {
+                            ins_sextend(inout b, ty_i64(), word)
+                        } else {
+                            ins_uextend(inout b, ty_i64(), word)
+                        };
+                        ins_store(inout b, PLAIN, widened, ptr, wrapping_i32(native));
+                    } else {
+                        let inner = ins_iadd_imm(inout b, ptr, wrapping_i64(native));
+                        let _ = wire_read(inout b, in wires, detail, buffer, from, inner);
+                    }
+                }
+            } else if wire != 0 {
                 let _ = wire_read(inout b, in wires, wrapping_sub(wire, 1), buffer, 0, ptr);
             } else {
                 let word = ins_load(inout b, foreign_carrier(narrow), PLAIN, buffer, 0);
@@ -4800,6 +5036,12 @@ impl Body {
         if form == SEQ_WIDE_WRITE {
             return self.seq_wide_write(inout b, inout m, inout w, x, y, z, hoisted);
         }
+        if form == SEQ_ATOMIC_LOAD {
+            return self.seq_atomic_load(inout b, inout m, inout w, x, y, dest);
+        }
+        if form == SEQ_ATOMIC_STORE {
+            return self.seq_atomic_store(inout b, inout w, x, y, z);
+        }
         if form == SEQ_FINISH_EMPTY {
             let index = w.next();
             let size = w.next();
@@ -5289,6 +5531,114 @@ impl Body {
         ins_brif0(inout b, valid, yes, done);
         switch_to_block(inout b, yes);
         wide_store(inout b, addr, value, bytes, big);
+        let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_jump(inout b, done, in none.as_slice());
+        switch_to_block(inout b, done);
+        ins_uextend(inout b, ty_i64(), valid)
+    }
+
+    // `atomic_seq_target`: the view, whether `at` names an access that fits
+    // and is aligned, and its address. A fixed-width access is checked with
+    // `seq_fits` and addresses bytes; an element-typed one checks `at`
+    // against the length, addresses by the stride and, for elements wider
+    // than a byte, checks their alignment.
+    fn seq_atomic_target(
+        inout self,
+        inout b: Builder,
+        inout w: Words,
+        x: Value,
+        at: Value,
+        chunk: bool,
+        width: u64,
+        bits: u64
+    ) -> (Value, Value, u64) eff [Ffi[Cranelift]] {
+        let (handle, start, len) = if chunk {
+            self.chunk_view(inout b, x)
+        } else {
+            self.seq_view(inout b, x)
+        };
+        let align = if width == ATOMIC_ELEMENT_WIDTH {
+            bits / BITS_PER_BYTE
+        } else {
+            width
+        };
+        let mut valid = Value { id: invalid() };
+        if width == ATOMIC_ELEMENT_WIDTH {
+            valid = ins_icmp(inout b, cc_ult(), at, len);
+        } else {
+            let span = ins_iconst(inout b, ty_i64(), wrapping_i64(width));
+            let below = ins_icmp(inout b, cc_ule(), at, len);
+            let room = ins_isub(inout b, len, at);
+            let fits = ins_icmp(inout b, cc_ule(), span, room);
+            valid = ins_band(inout b, below, fits);
+        }
+        let stride = w.next();
+        let addr = self.seq_elem_addr(inout b, handle, start, at, stride);
+        if align > 1 {
+            let rem = ins_band_imm(inout b, addr, wrapping_i64(wrapping_sub(align, 1)));
+            let aligned = ins_icmp_imm(inout b, cc_eq(), rem, 0);
+            valid = ins_band(inout b, valid, aligned);
+        }
+        (valid, addr, stride)
+    }
+
+    // `SeqOp::AtomicLoad`: the loaded element (widened to a word by its
+    // sign) as the `Some` payload of the result, `None` when `atomic_seq_target`
+    // finds the access invalid.
+    fn seq_atomic_load(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        x: Value,
+        y: Value,
+        dest: u64
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let width = w.next();
+        let bits = w.next();
+        let signed = w.next() != 0;
+        let (valid, addr, _) = self.seq_atomic_target(inout b, inout w, x, y, chunk, width, bits);
+        let o = self.option_open(inout b, in m, inout w, dest, valid);
+        if is_invalid(o.r#out) {
+            return o.r#out;
+        }
+        let cell = atomic_cell_ty(bits);
+        let mut value = ins_atomic_load(inout b, cell, mem_trusted(), addr);
+        if bits != ATOMIC_BITS_64 {
+            value = if signed {
+                ins_sextend(inout b, ty_i64(), value)
+            } else {
+                ins_uextend(inout b, ty_i64(), value)
+            };
+        }
+        self.option_close(inout b, inout w, in o, value)
+    }
+
+    // `SeqOp::AtomicStore`: the value reduced to the access width and
+    // stored on a branch, the result whether the access was valid.
+    fn seq_atomic_store(
+        inout self,
+        inout b: Builder,
+        inout w: Words,
+        x: Value,
+        y: Value,
+        value: Value
+    ) -> Value eff [Ffi[Cranelift]] {
+        let chunk = w.next() != 0;
+        let width = w.next();
+        let bits = w.next();
+        let (valid, addr, _) = self.seq_atomic_target(inout b, inout w, x, y, chunk, width, bits);
+        let yes = create_block(inout b);
+        let done = create_block(inout b);
+        ins_brif0(inout b, valid, yes, done);
+        switch_to_block(inout b, yes);
+        let stored = if bits == ATOMIC_BITS_64 {
+            value
+        } else {
+            ins_ireduce(inout b, atomic_cell_ty(bits), value)
+        };
+        ins_atomic_store(inout b, mem_trusted(), stored, addr);
         let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_jump(inout b, done, in none.as_slice());
         switch_to_block(inout b, done);
