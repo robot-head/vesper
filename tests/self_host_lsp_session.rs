@@ -1400,3 +1400,127 @@ fn completion_and_inlay_hints_match_rust() {
         inlay.results
     );
 }
+
+/// `textDocument/codeAction` answered by the session: the negotiation error,
+/// every parameter error, empty answers (a kind filter selecting nothing, or
+/// a document with no lint finding) and the error of a rejected buffer. A
+/// document with a finding is declined (its candidate is the lint autofix's).
+#[test]
+fn code_actions_match_rust() {
+    use serde_json::json;
+    // The `initialize` capabilities and the session flag bit that negotiates
+    // literal actions with versioned document changes.
+    const SESSION_CODE_ACTIONS: u64 = 8;
+    let supported = json!({"workspace":{"workspaceEdit":{"documentChanges":true}},
+        "textDocument":{"codeAction":{"codeActionLiteralSupport":{}}}});
+    let uris = [
+        "file:///work/a.ves",
+        "file:///w k/ü\"x\\y.ves",
+        "untitled:Untitled-1",
+    ];
+    let contexts = [
+        json!({"diagnostics":[]}),
+        json!({"diagnostics":[],"only":["quickfix"]}),
+        json!({"diagnostics":[],"only":["source"]}),
+        json!({"diagnostics":[],"only":["source.fixAll.vesper","quickfix"]}),
+        json!({"diagnostics":[],"only":["refactor"]}),
+        json!({"diagnostics":[],"only":[""]}),
+    ];
+    let mut sweep = Sweep::default();
+    for (n, text) in lens_documents().iter().enumerate() {
+        let uri = uris[n % uris.len()];
+        let docs = [Open {
+            uri,
+            version: 1 + (n as i64 % 9),
+            text,
+        }];
+        let end = lsp_position(text, text.len());
+        for (start, stop) in [((0, 0), end), ((0, 0), (0, 0)), (end, end)] {
+            for context in &contexts {
+                sweep.compare(
+                    supported.clone(),
+                    SESSION_CODE_ACTIONS,
+                    &docs,
+                    "textDocument/codeAction",
+                    json!({"textDocument":{"uri":uri},"context":context,"range":{
+                        "start":{"line":start.0,"character":start.1},
+                        "end":{"line":stop.0,"character":stop.1}}}),
+                );
+            }
+        }
+    }
+    let text = "fn main() -> u64 { 0 }\n";
+    let docs = [Open {
+        uri: "file:///a.ves",
+        version: 3,
+        text,
+    }];
+    let doc = json!({"uri":"file:///a.ves"});
+    let zero = json!({"line":0,"character":0});
+    let range = json!({"start":zero,"end":zero});
+    let context = json!({"diagnostics":[]});
+    let only = |kinds: serde_json::Value| json!({"diagnostics":[],"only":kinds});
+    let many: Vec<String> = (0..17).map(|i| format!("k{i}")).collect();
+    let long = "x".repeat(129);
+    let with_range = |r: serde_json::Value| {
+        json!({"textDocument":doc,"range":r,"context":context})
+    };
+    let at = |l: serde_json::Value, c: serde_json::Value| {
+        with_range(json!({"start":{"line":l,"character":c},"end":zero}))
+    };
+    for params in [
+        json!({}),
+        json!({"textDocument":1}),
+        json!({"textDocument":{}}),
+        json!({"textDocument":{"uri":1}}),
+        json!({"textDocument":doc}),
+        json!({"textDocument":doc,"range":1}),
+        json!({"textDocument":doc,"range":{}}),
+        json!({"textDocument":doc,"range":{"start":zero}}),
+        json!({"textDocument":doc,"range":range}),
+        json!({"textDocument":doc,"range":range,"context":1}),
+        json!({"textDocument":{"uri":"file:///other.ves"},"range":range,"context":context}),
+        json!({"textDocument":doc,"range":range,"context":only(json!("quickfix"))}),
+        json!({"textDocument":doc,"range":range,"context":only(json!(many))}),
+        json!({"textDocument":doc,"range":range,"context":only(json!([1]))}),
+        json!({"textDocument":doc,"range":range,"context":only(json!([long]))}),
+        json!({"textDocument":doc,"range":range,"context":only(json!(["quickfix.x","source.fixAll"]))}),
+        json!({"textDocument":doc,"range":range,"context":only(json!([]))}),
+        at(json!(-1), json!(0)),
+        at(json!(0), json!("x")),
+        at(json!(1), json!(0)),
+        at(json!(2), json!(0)),
+        at(json!(0), json!(9999)),
+        with_range(json!({"start":{"line":0,"character":5},"end":zero})),
+        with_range(json!({"start":{"line":1,"character":0},"end":zero})),
+        with_range(json!({"start":zero,"end":{"line":0,"character":9999}})),
+    ] {
+        sweep.compare(
+            supported.clone(),
+            SESSION_CODE_ACTIONS,
+            &docs,
+            "textDocument/codeAction",
+            params,
+        );
+    }
+    // A client without literal actions or versioned edits gets the
+    // negotiation error whatever the parameters.
+    for capabilities in [
+        json!({}),
+        json!({"workspace":{"workspaceEdit":{"documentChanges":true}}}),
+        json!({"textDocument":{"codeAction":{"codeActionLiteralSupport":{}}}}),
+    ] {
+        for params in [json!({}), at(json!(0), json!(0))] {
+            sweep.compare(capabilities.clone(), 0, &docs, "textDocument/codeAction", params);
+        }
+    }
+    sweep.report("code actions");
+    assert!(
+        sweep.results >= MIN_ACTION_RESULTS,
+        "{} code action results",
+        sweep.results
+    );
+}
+
+/// The least number of identical code action results the sweep must see.
+const MIN_ACTION_RESULTS: usize = 100;
