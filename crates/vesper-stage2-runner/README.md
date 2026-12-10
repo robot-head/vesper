@@ -85,7 +85,9 @@ vesper-stage2-runner --report --memory-reservation 17179869184 \
 
 `tests/builder.rs` does this for `vesper-aegis` and compares with the
 component path (needs `VESPER_PORT_BUILDER`, `VESPER_PORT_BUILDER_COMPOSED`
-and `VESPER_WASMTIME`; skipped otherwise).
+and a `wasmtime` on the PATH or `VESPER_WASMTIME`; skipped otherwise). Under
+Bazel its `test/builder` target (tag `stage2_builder`) runs the threaded
+builder of `//:port_builder_threaded` against `//:port_builder` (#7080).
 
 Epoch interruption (needed so a trap in one thread stops the others) costs
 about 20% of single-threaded speed, so the engine enables it only for modules
@@ -98,8 +100,11 @@ A program asks for the threaded output at build time (#6984):
 - Stage 2: `VESPER_STAGE2_THREADS=N` writes a core module with `N` workers
   beside the main thread (`Facts::threads` of `@vesper/wasm-backend`). It
   imports its shared memory, so no component wraps it: the output is the
-  bare core module, as with `VESPER_STAGE2_CORE`. The memory is 32-bit, so the
-  heap stays at most 65536 pages (Stage 2's default).
+  bare core module, as with `VESPER_STAGE2_CORE`. Up to 65536 pages the
+  memory is a 32-bit shared one. Above that (the 8 GiB heap of `hybrid_driver`
+  and the cli) it is a shared memory64, and the canonical ABI window each
+  thread needs is a 32-bit memory of the instance itself, mirrored to and from
+  the heap around every host call (#6991).
 - The Rust-free `vesper build --target wasm32-wasip2`: `VESPER_WASM_THREADS=N`
   writes the same core module to `-o`.
 - Bazel: `stage2_port_builder(threads = N)` builds the Stage 2 output with no
