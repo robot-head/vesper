@@ -56,8 +56,9 @@ use @vesper/check-core-typing::exprs::{
     CK_MARKER_PASS, CK_MARKER_WIDTH, ANSWER_DIAGNOSTIC, ANSWER_END, ANSWER_FUNCTION, ANSWER_START,
     ANSWER_WIDTH, Arg, Ck, Ex, QUERY_ENCLOSING, QUERY_END, QUERY_METHOD, QUERY_PATH, QUERY_RECEIVER,
     QUERY_START, QUERY_WIDTH, answered_diagnostic, answered_function, stream_query, check_exprs,
-    ck_new, ex_site, fn_index, frozen_fact, FROZEN_CAPABILITY_CALLEE, FROZEN_MUTABLE_PLACE,
-    FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE, place_of
+    ck_new, ex_site, fn_index, marker_pass_of, MARKER_NO_PASS, frozen_fact,
+    FROZEN_CAPABILITY_CALLEE, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE,
+    place_of
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -250,6 +251,7 @@ const NO_INTERVAL: u32 = 0;
 // `pass_word(Pass::Inout)` of the stream.
 const PASS_IN: u8 = 0;
 const PASS_INOUT: u8 = 1;
+const PASS_SINK: u8 = 2;
 // `FailUnwind.use_start` of a frozen finding whose argument also carried a
 // pass-mode mismatch (E0308): Rust's row for it comes first.
 const FROZEN_AFTER_MISMATCH: u64 = 1;
@@ -614,6 +616,40 @@ fn witness_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
             {
                 return false;
             }
+        }
+    }
+    true
+}
+
+// Whether every finding of the proof is an E0307 write of a shared parameter
+// and no typing row comes from the function that holds one: Rust writes the
+// functions' rows one after the other, so the function's finding is placed
+// among them by the function alone.
+fn writes_apart(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    for u in 0..unwinds.len() {
+        let unwind = match unwinds.try_get(u) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        if unwind.kind != FINDING_SHARED_WRITE {
+            return false;
+        }
+        let mut holder = false;
+        for m in 0..d.marks.len() {
+            let mark = d.marks.try_get(m).unwrap_or(no_mark());
+            if mark.start > unwind.start || unwind.end > mark.end {
+                continue;
+            }
+            holder = true;
+            for i in 0..d.rows.len() {
+                let row = diag_at(in d.rows, i);
+                if row.start < mark.end && row.end > mark.start {
+                    return false;
+                }
+            }
+        }
+        if !holder {
+            return false;
         }
     }
     true
@@ -1666,6 +1702,10 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
         if !possibly_frozen(in ck, in frozen, arg.expr) {
             continue;
         }
+        if ck.migrating && !arg.explicit && marker_pass_of(in ck, arg.expr) == PASS_SINK {
+            // Rust records a missing `sink` marker here: a move, no lend.
+            continue;
+        }
         if arg.pass == PASS_INOUT || capability {
             return true;
         }
@@ -1727,7 +1767,20 @@ fn borrows_frozen(
                     continue;
                 }
                 let span = ck.ex(arg.expr);
-                let candidate = if arg.pass == PASS_INOUT && param_declared_inout(in ck, f, k) {
+                // An argument written without its marker takes the pass Rust
+                // records for it when the run collects markers.
+                let mut pass = arg.pass;
+                if ck.migrating && !arg.explicit {
+                    let recorded = marker_pass_of(in ck, arg.expr);
+                    if recorded == PASS_SINK {
+                        // A move is not a lend of the binding.
+                        continue;
+                    }
+                    if recorded != MARKER_NO_PASS {
+                        pass = recorded;
+                    }
+                }
+                let candidate = if pass == PASS_INOUT && param_declared_inout(in ck, f, k) {
                     frozen_finding(in ck, in binders, arg.expr, span.start, span.end)
                 } else if arg.explicit && arg.pass == PASS_IN && param_declared_inout(in ck, f, k) {
                     // `f(in x)` for an `inout` parameter: E0308, then the
@@ -2704,7 +2757,7 @@ pub fn injected_answers(
     let mut ck = first;
     for _ in 0..MAX_RESOLVE_RUNS {
         if ck.queries.len() == 0
-            || !answer_queries(in ck, in m.original, inout answers, inout texts)
+            || !answer_queries(in ck, in m.original, inout answers, inout texts, false)
         {
             break;
         }
@@ -3208,7 +3261,8 @@ fn generator_state_step(
     method: u32,
     receiver: u32,
     start: u64,
-    end: u64
+    end: u64,
+    migrating: bool
 ) -> u32 {
     let named_step = text_in(in ck.ctx.names, method, in STEP_PATH_EFF_STREAM)
         || text_in(in ck.ctx.names, method, in STEP_PATH_STREAM);
@@ -3262,7 +3316,9 @@ fn generator_state_step(
             idx_from_raw[ArgNode](list_at(in original, call.c, 0)),
             ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
         );
-        written = arg.explicit && arg.pass == PASS_INOUT;
+        // Collecting markers, a call written without its marker goes on as
+        // Rust's does after recording the missing one.
+        written = (arg.explicit && arg.pass == PASS_INOUT) || (migrating && !arg.explicit);
     }
     if !written {
         return NONE32;
@@ -3283,7 +3339,8 @@ fn answer_queries(
     in ck: Ck,
     in original: Ast,
     inout answers: ChunkSeq[u64],
-    inout texts: ChunkSeq[u8]
+    inout texts: ChunkSeq[u8],
+    migrating: bool
 ) -> bool {
     let words = match pact_session_input_words_of(in original) {
         Option::Some(words) => words,
@@ -3302,7 +3359,15 @@ fn answer_queries(
         let method = n32(u64_at(in ck.queries, add(row, QUERY_METHOD)));
         let receiver = n32(u64_at(in ck.queries, add(row, QUERY_RECEIVER)));
         if u64_at(in ck.queries, add(row, QUERY_PATH)) != 0 {
-            let step = generator_state_step(in ck, in original, method, receiver, start, end);
+            let step = generator_state_step(
+                in ck,
+                in original,
+                method,
+                receiver,
+                start,
+                end,
+                migrating
+            );
             if step != NONE32 {
                 answers.push(start);
                 answers.push(end);
@@ -3468,7 +3533,7 @@ fn typed_first(
     if resolving {
         for _ in 0..MAX_RESOLVE_RUNS {
             if ck.queries.len() == 0
-                || !answer_queries(in ck, in original, inout answers, inout texts)
+                || !answer_queries(in ck, in original, inout answers, inout texts, d.migrating)
             {
                 break;
             }
@@ -3794,17 +3859,18 @@ fn checked_typed(
     // go where `check::check` writes them among core typing's.
     let mut placed_unwinds = false;
     let mut telemetry_module = false;
-    if !clean
+    // The ownership walk runs separately from core typing. Mixed diagnostics
+    // need their original evaluation order before the driver can print them:
+    // `assemble_rows` places each finding in the function it belongs to.
+    let interleaved = !clean
         && found.len() == 0
         && unwinds.len() != 0
         && !mismatch_precedes(in d, in unwinds)
-        && !witness_precedes(in d, in unwinds)
-    {
-        // The ownership walk runs separately from core typing. Mixed diagnostics
-        // need their original evaluation order before the driver can print them.
+        && !witness_precedes(in d, in unwinds);
+    if interleaved && !writes_apart(in d, in unwinds) {
         return reason_text(in REASON_UNWIND_ORDER);
     }
-    if found.len() != 0 {
+    if found.len() != 0 || interleaved {
         let no_unwinds = ChunkSeq::new[FailUnwind]();
         let proof = copy_unwinds(in unwinds);
         if !assemble_rows(inout d, in a, in ck, in found, in proof, collect_end) {
@@ -4454,7 +4520,9 @@ pub fn pact_mono_computed_dump(in source: Str) -> ChunkSeq[u64] {
     let mut ck = first;
     let mut input_types = first_types;
     for _ in 0..MAX_RESOLVE_RUNS {
-        if ck.queries.len() == 0 || !answer_queries(in ck, in a, inout answers, inout texts) {
+        if ck.queries.len() == 0
+            || !answer_queries(in ck, in a, inout answers, inout texts, false)
+        {
             break;
         }
         let (next, next_types) = typed_run(in bytes, in answers, in texts);
