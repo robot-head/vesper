@@ -20,7 +20,7 @@ use std::{borrow::Cow, collections::HashMap};
 use vesper::ast::*;
 
 /// The format of the `parse_words` stream this writes the `ast` section of.
-pub const AST_WORDS_FORMAT: u64 = 1;
+pub const AST_WORDS_FORMAT: u64 = 2;
 
 const NONE: u64 = u32::MAX as u64;
 const TYPE_ALIAS_ARENA: u64 = u64::MAX;
@@ -42,6 +42,7 @@ fn pass(p: Pass) -> u64 {
         Pass::In => 0,
         Pass::Inout => 1,
         Pass::Sink => 2,
+        Pass::Out => Pass::OUT_WIRE_TAG,
     }
 }
 

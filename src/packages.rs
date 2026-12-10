@@ -3175,6 +3175,40 @@ impl Renamer<'_> {
                     *t = Type::Infer;
                 }
             }
+            Type::Named(n, _) if is_effect_grade(n) || n == GHOST_INDEX_EXPR => {}
+            Type::Named(n, args) if n == QUOTIENT_TYPE => {
+                if let [_, repr, ..] = args.as_mut_slice() {
+                    self.ty(repr, span);
+                }
+            }
+            Type::Named(n, args)
+                if matches!(
+                    n.as_str(),
+                    SUBSET_REFINEMENT_TYPE
+                        | PATTERN_REFINEMENT_TYPE
+                        | ENSURES_TYPE
+                        | PARAM_INDEX_SELECTOR
+                ) =>
+            {
+                if let Some(base) = args.first_mut() {
+                    self.ty(base, span);
+                }
+            }
+            Type::Named(n, args) if n == LATER_TYPE => {
+                if let [_, payload] = args.as_mut_slice() {
+                    self.ty(payload, span);
+                }
+            }
+            Type::Named(n, args)
+                if matches!(
+                    n.as_str(),
+                    STRONG_UPDATE_TYPE | GHOST_TYPE | GHOST_MEASURE_TYPE | MODE_SPEC_TYPE
+                ) =>
+            {
+                for argument in args {
+                    self.ty(argument, span);
+                }
+            }
             Type::Named(n, args) if n == PROJECTION_TYPE && args.len() == PROJECTION_ARITY => {
                 self.ty(&mut args[PROJECTION_SUBJECT], span);
                 if let Type::Named(trait_name, trait_args) = &mut args[PROJECTION_TRAIT] {
@@ -3351,6 +3385,13 @@ impl Renamer<'_> {
     }
     /// Resolve a trait reference in the scope of the occurrence.
     fn trait_ref(&mut self, t: &mut TraitRef) {
+        if matches!(
+            t.name.as_str(),
+            CLOCK_BOUND_TYPE | WHERE_PREDICATE | GHOST_DECL | GHOST_INDEX_BOUND | MODE_SPEC_TYPE
+        ) {
+            self.span(&mut t.span);
+            return;
+        }
         let span = t.span.clone();
         if let Some(streaming_trait) = t.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX) {
             if let Some(name) = self.resolver.streaming_name(streaming_trait, Kind::Trait) {

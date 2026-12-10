@@ -206,6 +206,35 @@ const strongUpdateProbe = "fn update(inout v: Before ~> After) {}";
 const strongUpdateStart = strongUpdateProbe.indexOf("~>");
 assert(scopes(strongUpdateProbe).slice(strongUpdateStart, strongUpdateStart + "~>".length)
   .every((stack) => stack.includes("keyword.operator.arrow.vesper")));
+const partOneProbe = "fn f[k: clock](ghost out dst: Later[k, u8] @ portable + lifo) { let portable = dst; let ghost = true; }";
+const partOneScopes = scopes(partOneProbe);
+for (const [word, scope] of [
+  ["clock", "storage.modifier.clock.vesper"],
+  ["ghost", "storage.modifier.ghost.vesper"],
+  ["out", "storage.modifier.mode.vesper"],
+  ["portable", "storage.modifier.modal.vesper"],
+  ["lifo", "storage.modifier.modal.vesper"],
+]) {
+  const start = partOneProbe.indexOf(word);
+  assert(partOneScopes.slice(start, start + word.length).every((stack) => stack.includes(scope)), word);
+}
+assert(!partOneScopes[partOneProbe.lastIndexOf("portable")].includes("storage.modifier.modal.vesper"));
+assert(!partOneScopes[partOneProbe.lastIndexOf("ghost")].includes("storage.modifier.ghost.vesper"));
+const declarationProbe = "portable + lifo quotient Key = repr u8 modulo Same {}\nghost  measure cost(in x: u8) -> u64 { 0 }\nfn run() eff [ConstTime @ exact, Stack @ <= 8] ensures true {}\n// @verify";
+const declarationScopes = scopes(declarationProbe);
+for (const [word, scope] of [
+  ["portable", "storage.modifier.modal.vesper"],
+  ["lifo", "storage.modifier.modal.vesper"],
+  ["quotient", "keyword.other.vesper"],
+  ["measure", "keyword.other.vesper"],
+  ["exact", "storage.modifier.grade.vesper"],
+  ["<=", "keyword.operator.comparison.vesper"],
+  ["ensures", "keyword.other.vesper"],
+  ["@verify", "storage.type.annotation.directive.vesper"],
+]) {
+  const start = declarationProbe.indexOf(word);
+  assert(declarationScopes.slice(start, start + word.length).every((stack) => stack.includes(scope)), word);
+}
 const pathProbe = "@vesper-std::collections::flat_table";
 const pathScopes = scopes(pathProbe);
 const pathStart = pathProbe.lastIndexOf("::");

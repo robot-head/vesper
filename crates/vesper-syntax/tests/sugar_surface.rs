@@ -133,6 +133,510 @@ fn dotted_operator_keeps_a_strong_update_arrow_in_its_suffix() {
 }
 
 #[test]
+fn strong_update_signatures_preserve_both_types_and_trivia() {
+    let source = "fn f(inout x: u64 /* before */ ~> /* after */ u8) {}";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let vesper_syntax::ast::Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected a function");
+    };
+    use vesper_syntax::ast::{STRONG_UPDATE_TYPE, Type};
+    assert_eq!(
+        function.params[0].ty,
+        Type::Named(
+            STRONG_UPDATE_TYPE.into(),
+            vec![Type::named("u64"), Type::named("u8")],
+        ),
+    );
+    let syntax = parsed.syntax();
+    assert_eq!(syntax.text().to_string(), source);
+    let transition = syntax
+        .descendants()
+        .find(|node| node.kind() == parser::STRONG_UPDATE)
+        .expect("strong-update node");
+    assert_eq!(transition.text().to_string(), "~> /* after */ u8");
+}
+
+#[test]
+fn later_type_preserves_clock_and_payload() {
+    use vesper_syntax::ast::{Item, LATER_TYPE, Type};
+
+    let source = "fn delayed(value: Later[k, /* payload */ u64]) {}";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected a function");
+    };
+    assert_eq!(
+        function.params[0].ty,
+        Type::Named(
+            LATER_TYPE.into(),
+            vec![Type::named("k"), Type::named("u64")],
+        ),
+    );
+    let syntax = parsed.syntax();
+    assert_eq!(syntax.text().to_string(), source);
+    assert!(
+        syntax
+            .descendants()
+            .any(|node| node.kind() == parser::CLOCK_INDEXED_TYPE)
+    );
+}
+
+#[test]
+fn ghost_calc_stays_tail_sugar_and_ghost_literal_is_an_expression() {
+    let calc = surface("fn proof() { ghost calc { true } }");
+    assert!(
+        calc.descendants()
+            .any(|node| node.kind() == parser::SUGAR_STMT)
+    );
+    assert!(
+        !calc
+            .descendants()
+            .any(|node| node.kind() == parser::GHOST_EXPRESSION)
+    );
+    let source = "fn proof() { ghost /* keep */ true }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == parser::GHOST_EXPRESSION)
+            .expect("ghost expression")
+            .text()
+            .to_string(),
+        "ghost /* keep */ true"
+    );
+}
+
+#[test]
+fn ghost_let_modifier_keeps_plain_ghost_bindings() {
+    let source = "fn proof() { let ghost /* keep */ value = true; let ghost = value; }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let syntax = parsed.syntax();
+    assert_eq!(syntax.text().to_string(), source);
+    assert_eq!(
+        syntax
+            .descendants()
+            .filter(|node| node.kind() == parser::GHOST_LET_MODIFIER)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn ghost_arguments_keep_pass_markers_and_full_operands() {
+    use vesper_syntax::ast::{ExprKind, GHOST_ARG_OPERATOR, Item, Pass, Statement};
+
+    let source = "fn proof() { target(ghost in true, ghost 1 + 2); }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected function");
+    };
+    let ExprKind::Block { statements, .. } = &function.body.as_ref().unwrap().kind else {
+        panic!("expected block");
+    };
+    let Statement::Expr(call) = &statements[0] else {
+        panic!("expected call statement");
+    };
+    let ExprKind::Call { args, .. } = &call.kind else {
+        panic!("expected call");
+    };
+    assert_eq!(args[0].pass, Pass::In);
+    assert!(args[0].explicit);
+    let ExprKind::Unary(operator, operand) = &args[1].expr.kind else {
+        panic!("expected ghost argument");
+    };
+    assert_eq!(operator, GHOST_ARG_OPERATOR);
+    assert!(matches!(operand.kind, ExprKind::Binary(..)));
+}
+
+#[test]
+fn ghost_measures_and_refinement_indices_survive_lowering() {
+    use vesper_syntax::ast::{GHOST_INDEX_BOUND, GHOST_INDEX_EXPR, GHOST_MEASURE_TYPE, Item, Type};
+
+    let source = "ghost measure size[T](in value: T) -> u64 { 0 } struct Proof[@slot: u32] {} fn retain(value: Proof[@(slot + 1)]) {}";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let [
+        Item::Function(measure),
+        Item::Adt(proof),
+        Item::Function(retain),
+    ] = parsed.module.items.as_slice()
+    else {
+        panic!("expected measure, indexed ADT, and function");
+    };
+    assert_eq!(measure.result.name(), GHOST_MEASURE_TYPE);
+    assert_eq!(proof.generics[0].name, "slot");
+    assert_eq!(
+        parsed.module.trait_bounds[0].trait_ref.name,
+        GHOST_INDEX_BOUND
+    );
+    assert_eq!(
+        retain.params[0].ty,
+        Type::Named(
+            "Proof".into(),
+            vec![Type::Named(
+                GHOST_INDEX_EXPR.into(),
+                vec![Type::named("slot + 1")]
+            )]
+        )
+    );
+}
+
+#[test]
+fn generic_mode_axes_coexist_with_trait_and_usage_bounds() {
+    use vesper_syntax::ast::{Item, MODE_LIFO, MODE_PORTABLE, MODE_SPEC_TYPE, Mode, Type};
+
+    let source = "fn isolate[T: copy + portable + Trait + lifo](value: T) {}";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected function");
+    };
+    assert_eq!(function.generics[0].bound, Mode::Copy);
+    let bounds = &parsed.module.trait_bounds;
+    assert_eq!(bounds.len(), 3);
+    assert_eq!(bounds[0].trait_ref.name, MODE_SPEC_TYPE);
+    assert_eq!(bounds[0].trait_ref.args, [Type::IntLiteral(MODE_PORTABLE)]);
+    assert_eq!(bounds[1].trait_ref.name, "Trait");
+    assert_eq!(bounds[2].trait_ref.args, [Type::IntLiteral(MODE_LIFO)]);
+}
+
+#[test]
+fn declaration_modes_retain_all_axes_and_the_legacy_usage() {
+    use vesper_syntax::ast::{
+        Item, MODE_CONTENDED, MODE_LIFO, MODE_LINEAR, MODE_PORTABLE, MODE_SPEC_TYPE, Mode, Type,
+    };
+
+    let source = "pub linear + portable + contended + lifo struct Handle { value: u8 } pinned enum Token { A } portable effect Sink { fn send(); }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    assert_eq!(parsed.module.public_items, ["Handle"]);
+    let Item::Adt(handle) = &parsed.module.items[0] else {
+        panic!("expected struct");
+    };
+    assert_eq!(handle.mode, Mode::Linear);
+    let bounds = &parsed.module.trait_bounds;
+    assert_eq!(bounds.len(), 3);
+    assert_eq!(bounds[0].trait_ref.name, MODE_SPEC_TYPE);
+    assert_eq!(
+        bounds[0].trait_ref.args,
+        [Type::IntLiteral(
+            MODE_LINEAR | MODE_PORTABLE | MODE_CONTENDED | MODE_LIFO
+        )]
+    );
+}
+
+#[test]
+fn ghost_declarations_and_fields_keep_contextual_names() {
+    use vesper_syntax::ast::{GHOST_DECL, GHOST_TYPE, Item, Type};
+
+    let source = "pub ghost linear struct Proof { pub ghost evidence: bool, ghost: u8 } ghost enum Witness { Present }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    assert_eq!(parsed.module.public_items, ["Proof"]);
+    assert_eq!(parsed.module.trait_bounds.len(), 2);
+    assert!(
+        parsed
+            .module
+            .trait_bounds
+            .iter()
+            .all(|bound| bound.trait_ref.name == GHOST_DECL)
+    );
+    let Item::Adt(proof) = &parsed.module.items[0] else {
+        panic!("expected an ADT");
+    };
+    let fields = &proof.variants[0].fields;
+    assert_eq!(fields[0].ty.name(), GHOST_TYPE);
+    assert_eq!(fields[1].name, "ghost");
+    assert_eq!(fields[1].ty, Type::named("u8"));
+}
+
+#[test]
+fn quotient_declaration_preserves_the_representation_relation_and_methods() {
+    use vesper_syntax::ast::{Item, MODE_COPY, MODE_PORTABLE, QUOTIENT_TYPE, Type};
+
+    let source =
+        "pub copy + portable quotient Key[T] = repr T modulo same { fn observe(x: T) -> T { x } }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    assert_eq!(parsed.module.public_items, ["Key"]);
+    let Item::Impl {
+        ty,
+        generics,
+        methods,
+    } = &parsed.module.items[0]
+    else {
+        panic!("expected quotient declaration");
+    };
+    assert_eq!(generics[0].name, "T");
+    assert_eq!(methods[0].name, "observe");
+    assert_eq!(
+        *ty,
+        Type::Named(
+            QUOTIENT_TYPE.into(),
+            vec![
+                Type::named("Key"),
+                Type::named("T"),
+                Type::named("same"),
+                Type::IntLiteral(MODE_COPY | MODE_PORTABLE)
+            ]
+        )
+    );
+}
+
+#[test]
+fn quotient_preserves_congruence_attributes_by_method() {
+    use vesper_syntax::ast::{Item, Type};
+
+    let source = "quotient Key = repr u8 modulo Relation::same { @respects pub fn observe(x: u8) -> u8 { x } fn helper() {} }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let Item::Impl {
+        ty: Type::Named(_, args),
+        methods,
+        ..
+    } = &parsed.module.items[0]
+    else {
+        panic!("expected quotient declaration");
+    };
+    assert_eq!(args[2], Type::named("Relation::same"));
+    assert_eq!(
+        args[4],
+        Type::Tuple(vec![
+            Type::Tuple(vec![Type::named("@respects")]),
+            Type::unit()
+        ])
+    );
+    assert!(source[methods[0].span.clone()].starts_with("@respects"));
+}
+
+#[test]
+fn mixed_where_clause_retains_trait_bounds_and_predicates() {
+    use vesper_syntax::ast::{Type, WHERE_PREDICATE};
+
+    let source = "fn refine[T](x: u8) where T: Bound, x > 0, ensures x < 8 {}";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let bounds = &parsed.module.trait_bounds;
+    assert_eq!(bounds.len(), 2);
+    assert_eq!(bounds[0].trait_ref.name, "Bound");
+    assert_eq!(bounds[1].trait_ref.name, WHERE_PREDICATE);
+    assert_eq!(bounds[1].trait_ref.args, [Type::named("x > 0")]);
+}
+
+#[test]
+fn ensures_clause_leaves_the_function_body_intact() {
+    use vesper_syntax::ast::{ENSURES_TYPE, Item, Type};
+
+    let source = "fn refine(x: u8) -> u8 ensures /* preserve */ x > 0 { x }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected function");
+    };
+    assert_eq!(
+        function.result,
+        Type::Named(
+            ENSURES_TYPE.into(),
+            vec![Type::named("u8"), Type::named("x > 0")]
+        )
+    );
+    assert_eq!(
+        &source[function.body.as_ref().unwrap().span.clone()],
+        "{ x }"
+    );
+    assert_eq!(parsed.syntax().text().to_string(), source);
+}
+
+#[test]
+fn refinement_types_preserve_the_binder_predicate_and_pattern() {
+    use vesper_syntax::ast::{Item, PATTERN_REFINEMENT_TYPE, SUBSET_REFINEMENT_TYPE, Type};
+
+    let source = "fn refine(x: { n: u8 | n > 0 }, y: Option[u8] is Some(_)) {}";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected function");
+    };
+    assert_eq!(
+        function.params[0].ty,
+        Type::Named(
+            SUBSET_REFINEMENT_TYPE.into(),
+            vec![Type::named("u8"), Type::named("n"), Type::named("n > 0")]
+        )
+    );
+    assert_eq!(
+        function.params[1].ty,
+        Type::Named(
+            PATTERN_REFINEMENT_TYPE.into(),
+            vec![
+                Type::Named("Option".into(), vec![Type::named("u8")]),
+                Type::named("Some(_)")
+            ]
+        )
+    );
+}
+
+#[test]
+fn effect_grades_keep_the_comparator_and_operand() {
+    use vesper_syntax::ast::{
+        BOUNDED_EFFECT_GRADE, EQUALITY_EFFECT_GRADE, EXACT_EFFECT_GRADE, Item, Type,
+    };
+
+    let source =
+        "fn budget[r: eff]() eff [ConstTime @ exact, Stack @ <= base + 8, Fuel @ == cap | r] {}";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected function");
+    };
+    assert_eq!(function.effects.tail.as_deref(), Some("r"));
+    let instances = &function.effects.instances;
+    assert_eq!(instances[0].args, [Type::named(EXACT_EFFECT_GRADE)]);
+    assert_eq!(
+        instances[1].args,
+        [Type::Named(
+            BOUNDED_EFFECT_GRADE.into(),
+            vec![Type::named("base + 8")]
+        )]
+    );
+    assert_eq!(
+        instances[2].args,
+        [Type::Named(
+            EQUALITY_EFFECT_GRADE.into(),
+            vec![Type::named("cap")]
+        )]
+    );
+}
+
+#[test]
+fn clock_binder_keeps_its_name_and_kind() {
+    use vesper_syntax::ast::{CLOCK_BOUND_TYPE, Item};
+
+    let source = "fn delayed[k: /* clock kind */ clock, T](v: Later[k, T]) {}";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected function");
+    };
+    assert_eq!(function.generics[0].name, "k");
+    assert!(!function.generics[0].row);
+    assert_eq!(
+        parsed.module.trait_bounds[0].trait_ref.name,
+        CLOCK_BOUND_TYPE
+    );
+    assert_eq!(parsed.module.trait_bounds[0].param, "k");
+    assert_eq!(
+        surface(source)
+            .descendants()
+            .find(|node| node.kind() == parser::CLOCK_BINDER)
+            .unwrap()
+            .text()
+            .to_string(),
+        "k: /* clock kind */ clock"
+    );
+}
+
+#[test]
+fn out_parameters_preserve_open_intervals_and_index_lists() {
+    use vesper_syntax::ast::{Item, PARAM_INDEX_SELECTOR, Pass, Type};
+
+    let source = "fn init(out head[..mid]: u8, out tail[mid..]: u8, out cell[1, 2]: u8) {}";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected function");
+    };
+    for (parameter, selector) in function.params.iter().zip(["..mid", "mid..", "1, 2"]) {
+        assert_eq!(parameter.pass, Pass::Out);
+        assert_eq!(
+            parameter.ty,
+            Type::Named(
+                PARAM_INDEX_SELECTOR.into(),
+                vec![Type::named("u8"), Type::named(selector)]
+            )
+        );
+    }
+}
+
+#[test]
+fn out_modes_survive_parameter_and_call_lowering() {
+    use vesper_syntax::ast::{ExprKind, Item, Pass, Statement};
+
+    let source =
+        "fn init(out result: u64) {} fn run(inout buffer: [u8; 8]) { init(out buffer[1..3]); }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert_eq!(parsed.syntax().text().to_string(), source);
+    let [Item::Function(init), Item::Function(run)] = parsed.module.items.as_slice() else {
+        panic!("expected two functions");
+    };
+    assert_eq!(init.params[0].pass, Pass::Out);
+    let ExprKind::Block { statements, .. } = &run.body.as_ref().unwrap().kind else {
+        panic!("expected block");
+    };
+    let Statement::Expr(call) = &statements[0] else {
+        panic!("expected call statement");
+    };
+    let ExprKind::Call { args, .. } = &call.kind else {
+        panic!("expected call");
+    };
+    assert_eq!(args[0].pass, Pass::Out);
+    assert!(args[0].explicit);
+}
+
+#[test]
+fn type_mode_spec_keeps_axis_names_contextual() {
+    use vesper_syntax::ast::{
+        Item, MODE_CONTENDED, MODE_LIFO, MODE_LINEAR, MODE_PORTABLE, MODE_SPEC_TYPE, Type,
+    };
+
+    let source = "fn f(portable: u8 @ linear + portable + contended + lifo) { portable; }";
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let Item::Function(function) = &parsed.module.items[0] else {
+        panic!("expected function");
+    };
+    assert_eq!(function.params[0].name, "portable");
+    assert_eq!(
+        function.params[0].ty,
+        Type::Named(
+            MODE_SPEC_TYPE.into(),
+            vec![
+                Type::named("u8"),
+                Type::IntLiteral(MODE_LINEAR | MODE_PORTABLE | MODE_CONTENDED | MODE_LIFO),
+            ],
+        )
+    );
+    assert_eq!(parsed.syntax().text().to_string(), source);
+}
+
+#[test]
+fn closure_mode_spec_is_lossless() {
+    let root = surface("fn f() { let closure = || @ portable + lifo { 1 }; }");
+    let node = root
+        .descendants()
+        .find(|node| node.kind() == parser::TYPE_MODE_SPEC)
+        .expect("closure mode spec");
+    assert_eq!(node.text().to_string(), "@ portable + lifo");
+}
+
+#[test]
 fn malformed_forms_produce_diagnostics_and_retain_all_source_text() {
     for source in [
         "sugar bad : expr {}",

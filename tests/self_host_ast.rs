@@ -77,6 +77,7 @@ fn pass(p: Pass) -> &'static str {
         Pass::In => "in",
         Pass::Inout => "inout",
         Pass::Sink => "sink",
+        Pass::Out => "out",
     }
 }
 
@@ -1851,10 +1852,7 @@ fn compare_parse_words(source: &str) -> Option<String> {
     }
     let rust_dump = dump_module(&rust.module);
     let crossed_dump = dump_module(&crossed.module);
-    let crossed = without_refused_bodies(&rust_dump, &crossed_dump, source);
-    let rust = canonical_generated(&rust_dump, source);
-    let crossed = canonical_generated(&crossed, source);
-    (rust != crossed).then(|| first_difference(&rust, &crossed))
+    (rust_dump != crossed_dump).then(|| first_difference(&rust_dump, &crossed_dump))
 }
 
 #[test]
@@ -1863,7 +1861,49 @@ fn parse_words_restores_cst_diagnostics_and_ast() {
         "",
         "fn f(x: u64) -> u64 { /* retain trivia */ x + 1 }",
         "fn f() { let x = ; }",
-        "fn f(inout x: u64 ~> u8) {}",
+        "fn f(inout x: u64 /* before */ ~> /* after */ u8) {}",
+        "type Update = fn(inout u64 ~> u8);",
+        "fn f(inout x: u64 ~>) {}",
+        "type UnexpectedTransition = u64 ~> u8;",
+        "fn delayed(in value: Later[k, /* payload */ u64]) {}",
+        "fn delayed[k: /* binder */ clock, T](in value: Later[k, T]) {}",
+        "fn delayed[k: clock extra]() {}",
+        "pub copy + portable quotient Key[T] = repr T modulo same { fn observe(x: T) -> T { x } }",
+        "pub quotient Key = repr u8 modulo Relation::same { @respects pub fn observe(x: u8) -> u8 { x } }",
+        "fn timed() eff [ConstTime @ /* grade */ exact] {}",
+        "fn budget[r: eff]() eff [Stack @ <= base + 8, Fuel @ == cap | r] {}",
+        "fn budget() eff [Stack @ <= ] {}",
+        "fn refine(x: { n: u8 | n > 0 }, y: Option[u8] is Some(_)) {}",
+        "fn refine(x: u8) -> u8 ensures /* preserve */ x > 0 { x }",
+        "fn refine[T](x: u8) where T: Bound, x > 0, ensures x < 8 {}",
+        "fn refine(x: [u8; 2]) where x[0] > 0 {}",
+        "fn delayed(in value: Later[k, ]) {}",
+        "struct Later[T] { value: T } fn nominal(in value: Later[u8]) {}",
+        "fn proof() { ghost /* retain */ true }",
+        "pub ghost linear struct Proof { pub ghost evidence: bool, ghost: u8 } ghost enum Witness { Present }",
+        "ghost measure size[T](in value: T) -> u64 { 0 } ghost linear struct Proof[@slot: u32] {} fn retain(value: Proof[@(slot + 1)]) {}",
+        "fn proof() { let ghost /* retain */ value = true; let ghost = value; }",
+        "fn proof(ghost in value: bool) -> ghost bool { value }",
+        "type Proof = fn(ghost in bool) -> ghost bool;",
+        "fn ordinary(in ghost: bool) -> bool { ghost }",
+        "fn ordinary(in ghost: bool) { if ghost { () } }",
+        "fn call() { target(ghost in true, ghost 1 + 2); }",
+        "fn isolate(portable: Capsule[u8] @ linear + portable + contended + lifo) {}",
+        "pub linear + portable + contended + lifo struct Handle { value: u8 } pinned enum Token { A } portable effect Sink { fn send(); }",
+        "fn isolate[T: copy + portable + Trait + lifo](value: T) {}",
+        "trait Modal[T: portable] { fn apply(value: T); }",
+        "fn isolate(value: u64 @ portable + Unknown) {}",
+        "struct Snapshot { pinned: u8 @@ portable + uncontended, legacy: u8 @@ copy }",
+        "fn f() { let closure = || @ portable + lifo { 1 }; }",
+        "fn f() { let closure = || @ copy { 1 }; }",
+        "type GuardedFn = fn @ portable + lifo(inout u64) -> bool;",
+        "type LegacyFn = fn @ copy(u64) -> bool;",
+        "fn init(out result: u64) {} type Init = fn(out u64);",
+        "fn init(out head[..mid]: [u8; 8], out tail[mid..]: [u8; 8], out cell[1, 2]: u8) {}",
+        "fn init(out result[]: u8) {}",
+        "fn run(inout buffer: [u8; 8]) { init(out buffer[1..3]); (out buffer).init(); }",
+        "fn init(result.{out value}: Output) {}",
+        "fn ghost(in x: bool) -> bool { x } fn call() -> bool { ghost(true) }",
     ] {
         assert_eq!(compare_parse_words(source), None, "{source:?}");
     }
