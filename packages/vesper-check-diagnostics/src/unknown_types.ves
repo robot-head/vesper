@@ -64,6 +64,9 @@ pub const FINDING_UNREAD: u8 = 4;
 // E1401 for a vector spelling that is no valid shape (`name` is the AST type
 // node, `count` its `VECTOR_BAD_*` status).
 pub const FINDING_VECTOR: u8 = 5;
+// E1404 for an `Isa` entry of an effect row that is no profile (`name` is the
+// AST effect node).
+pub const FINDING_ISA_ENTRY: u8 = 6;
 
 // `vector::is_vector_spelling` and `vector::type_error` of a type: no
 // vector spelling, a valid shape, a lane type that is none of the six
@@ -237,6 +240,43 @@ fn mentions_slice(in a: Ast, in ck: Ck, t: u32) -> bool {
     false
 }
 
+// `vector::Profile::from_name` spellings.
+const ISA_EFFECT: Str = "Isa";
+const ISA_PROFILE_ARGS: u64 = 1;
+
+// Whether the effect node `e` is an `Isa` entry.
+fn is_isa_entry(in a: Ast, e: EffectNode) -> bool {
+    e.name != none() && name_is(in a, e.name, ISA_EFFECT)
+}
+
+// `vector::profile_of`: whether the `Isa` entry `e` holds one profile name.
+fn isa_entry_valid(in a: Ast, e: EffectNode) -> bool {
+    if list_len(in a, e.args) != ISA_PROFILE_ARGS {
+        return false;
+    }
+    let profile = type_at(in a, list_at(in a, e.args, 0));
+    if profile.kind != TYPE_NAMED || profile.a == none() || list_len(in a, profile.b) != 0 {
+        return false;
+    }
+    name_is(in a, profile.a, "Baseline128")
+        || name_is(in a, profile.a, "Avx2")
+        || name_is(in a, profile.a, "Avx512")
+        || name_is(in a, profile.a, "Sve2")
+        || name_is(in a, profile.a, "Rvv1")
+}
+
+// How many `Isa` entries of the module's effect rows are no profile.
+pub fn invalid_isa_entries(in a: Ast) -> u64 {
+    let mut invalid: u64 = 0;
+    for i in 0..a.effect_nodes.len() {
+        let e = effect_at(in a, wrapping_u32(i));
+        if is_isa_entry(in a, e) && !isa_entry_valid(in a, e) {
+            invalid = wrapping_add(invalid, 1);
+        }
+    }
+    invalid
+}
+
 // The bits of a lane type (`Elem::bits`), or 0 for a name that is none of the
 // six.
 fn lane_bits(in a: Ast, sym: u32) -> u64 {
@@ -339,6 +379,26 @@ fn effect_names(
                 }
             }
             labels.push(inst.label);
+        }
+        // `capability_effects::row_entry`: an `Isa` entry holds one profile
+        // and its arguments are never read as types.
+        if is_isa_entry(in a, inst) {
+            if isa_entry_valid(in a, inst) {
+                continue;
+            }
+            let mut printed = ChunkSeq::new[u8]();
+            for j in 0..list_len(in a, inst.args) {
+                if !put_type(in a, list_at(in a, inst.args, j), inout printed) {
+                    return false;
+                }
+            }
+            found.push(TypeFinding {
+                kind: FINDING_ISA_ENTRY,
+                name: list_at(in a, effects.instances, i),
+                other: none(),
+                count: 0
+            });
+            continue;
         }
         let name = ck_name(in a, in ck, inst.name);
         if name == NONE32 || is_capability_effect(in ck, name) {
@@ -921,6 +981,18 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
         }
     }
     if vectors != invalid_vector_types(in a) {
+        return Option::None;
+    }
+    let mut entries: u64 = 0;
+    for i in 0..found.len() {
+        let seen = found
+            .try_get(i)
+            .unwrap_or(TypeFinding { kind: 0, name: none(), other: none(), count: 0 });
+        if seen.kind == FINDING_ISA_ENTRY {
+            entries = wrapping_add(entries, 1);
+        }
+    }
+    if entries != invalid_isa_entries(in a) {
         return Option::None;
     }
     let mut explained = ChunkSeq::new[u32]();
