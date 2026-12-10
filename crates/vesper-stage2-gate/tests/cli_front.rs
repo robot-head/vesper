@@ -1620,6 +1620,14 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     ),
     ("effects_only", "effect Only { fn go(x: u8) -> u8; }\n"),
     (
+        "effects_alloc_row",
+        "effect Alloc { fn alloc() -> i64; }\nfn f() -> i64 eff [Alloc] { Alloc::alloc() }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_cancel_row",
+        "effect Cancel { fn check() -> bool; }\nfn f() -> bool eff [Cancel] { Cancel::check() }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
         "effects_local_handle",
         "effect E { fn op(x: u64) -> u64; }\nstruct S { a: u8 }\nfn f(v: u64) -> u64 eff [E] { let x = E::op(v); handle E in { E::op(2) } with { return r => r, op(x, resume) => resume(x) } }\n",
     ),
