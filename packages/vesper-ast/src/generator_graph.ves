@@ -2,11 +2,11 @@
 use self::{
     Ast, ParamNode, PatNode, ExprNode, ArgNode, list_len, list_at, type_at, pat_at, none,
     TYPE_TUPLE, TYPE_NAMED, EX_BLOCK, EX_UNARY, EX_IF, EX_NAME, EX_LITERAL, EX_BINARY, EX_TUPLE,
-    EX_CALL, EX_FIELD
+    EX_CALL, EX_FIELD, LIT_BOOL, lit_at, FnNode
 };
 use self::lower::{
     L, ex, inc, w, n32, u32_at, integer_fold_bounds, mk, mark, push, list_from, expr_stmt, unit,
-    push_decimal, mkp, let_stmt, option_payload_patterns
+    push_decimal, mkp, let_stmt, option_payload_patterns, named
 };
 use self::generators::{
     GeneratorAction, GeneratorLoop, GeneratorStep, GENERATOR_MATCH_ARM_WORDS, GENERATOR_BODY,
@@ -14,7 +14,7 @@ use self::generators::{
     EX_RETURN, generator_statement, generator_number, generator_at, generator_capture_edges,
     collect_pattern_bindings, generator_binding, GeneratorLocal, generator_mentions_capture,
     INFERRED_TYPE, GeneratorFrame, generator_bind_pattern, generator_field, generator_name,
-    PAT_TUPLE, EX_ASSIGN
+    PAT_TUPLE, EX_ASSIGN, generator_local
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
@@ -244,7 +244,10 @@ pub fn lower_flat_generator_returns(inout l: L, in controls: ChunkSeq[u32]) {
 struct BranchLocal {
     pat: u32,
     step: u64,
-    statement: u64
+    statement: u64,
+    ty: u32,
+    mutable: bool,
+    outer: bool
 }
 
 struct BranchRead {
@@ -475,26 +478,31 @@ pub fn plan_generator_branches(
     }
 }
 
-// The scalar dispatch path can keep a binding in its state when all of
-// its reads follow the declaration in that same state. Reject scopes
-// we cannot prove here before changing any source nodes.
-pub fn rename_branch_locals(inout l: L, params: u32, in steps: ChunkSeq[GeneratorStep]) -> bool {
+// State-local bindings stay in their lexical block. Bindings declared in
+// the outer body can cross edges when their copy layout is known.
+pub fn plan_branch_locals(
+    inout l: L,
+    original: FnNode,
+    in steps: ChunkSeq[GeneratorStep]
+) -> Option[CopySlotPlan] {
     let mut locals = ChunkSeq::new[BranchLocal]();
     let mut names = ChunkSeq::new[u32]();
-    for i in 0..list_len(in l.ast, params) {
+    let root = ex(in l, original.body);
+    for i in 0..list_len(in l.ast, original.params) {
         if let Option::Some(param) = l.ast
             .params
-            .get(idx_from_raw[ParamNode](list_at(in l.ast, params, i)))
+            .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, i)))
         {
             names.push(param.name);
         }
     }
     for i in 0..steps.len() {
         let Option::Some(step) = steps.try_get(i) else {
-            return false;
+            return Option::None;
         };
         for j in 0..step.statements.len() {
-            let stmt = generator_statement(in l, u32_at(in step.statements, j));
+            let id = u32_at(in step.statements, j);
+            let stmt = generator_statement(in l, id);
             if stmt.kind != STMT_LET {
                 continue;
             }
@@ -502,57 +510,130 @@ pub fn rename_branch_locals(inout l: L, params: u32, in steps: ChunkSeq[Generato
             if l.ast.names.symbol_eq(symbol_from_id(pattern.a), in GENERATOR_BODY) {
                 continue;
             }
-            if pattern.kind != PAT_BIND || !scalar_generator_type(in l.ast, stmt.ty) {
-                return false;
+            if pattern.kind != PAT_BIND {
+                return Option::None;
             }
             for k in 0..names.len() {
                 if u32_at(in names, k) == pattern.a {
-                    return false;
+                    return Option::None;
                 }
             }
             names.push(pattern.a);
-            locals.push(BranchLocal { pat: stmt.pat, step: i, statement: j });
+            let mut outer = false;
+            for k in 0..list_len(in l.ast, root.a) {
+                if list_at(in l.ast, root.a, k) == id {
+                    outer = true;
+                    break;
+                }
+            }
+            let value = ex(in l, stmt.value);
+            let ty = if type_at(in l.ast, stmt.ty).kind == INFERRED_TYPE
+                && value.kind == EX_LITERAL
+                && lit_at(in l.ast, value.a).kind == LIT_BOOL
+            {
+                let boolean = l.ast.names.intern(in "bool").id();
+                named(inout l, boolean, 0)
+            } else {
+                stmt.ty
+            };
+            locals.push(BranchLocal {
+                pat: stmt.pat,
+                step: i,
+                statement: j,
+                ty,
+                mutable: stmt.mutable,
+                outer
+            });
         }
     }
+    if locals.len() == 0 {
+        return Option::Some(sink CopySlotPlan { locals: ChunkSeq::new[GeneratorLocal](), rows: 0 });
+    }
     let mut reads = ChunkSeq::new[BranchRead]();
+    let mut live = ChunkSeq::new[bool]();
     for i in 0..locals.len() {
         let Option::Some(local) = locals.try_get(i) else {
-            return false;
+            return Option::None;
         };
-        let name = pat_at(in l.ast, local.pat).a;
+        let binding = pat_at(in l.ast, local.pat);
+        let name = binding.a;
         let mut uses = ChunkSeq::new[u32]();
         for j in 0..steps.len() {
             let Option::Some(step) = steps.try_get(j) else {
-                return false;
+                return Option::None;
             };
+            let before = uses.len();
             for k in 0..step.statements.len() {
                 let stmt = generator_statement(in l, u32_at(in step.statements, k));
-                if !branch_local_reads(
-                    in l,
-                    stmt.value,
-                    name,
-                    j == local.step && k > local.statement,
-                    inout uses
-                ) {
-                    return false;
+                let in_scope = if j == local.step {
+                    k > local.statement
+                } else {
+                    local.outer && ex(in l, stmt.value).start > binding.start
+                };
+                if !branch_local_reads(in l, stmt.value, name, in_scope, inout uses) {
+                    return Option::None;
                 }
             }
             let value = match step.action {
                 GeneratorAction::SelectGenerator(select) => ex(in l, select).a,
                 _ => step.item,
             };
-            if !branch_local_reads(in l, value, name, j == local.step, inout uses) {
-                return false;
+            let in_scope = j == local.step
+                || (local.outer && ex(in l, value).start > binding.start);
+            if !branch_local_reads(in l, value, name, in_scope, inout uses) {
+                return Option::None;
             }
+            live.push(j != local.step && uses.len() > before);
         }
         for j in 0..uses.len() {
             reads.push(BranchRead { owner: i, expr: u32_at(in uses, j) });
         }
     }
+    let edges = mark(in l);
+    for pc in 0..steps.len() {
+        let step = steps.try_get(pc)?;
+        let targets = generator_capture_edges(inout l, step.action);
+        push(inout l, targets);
+    }
+    let edges = list_from(inout l, edges);
     for i in 0..locals.len() {
-        let Option::Some(local) = locals.try_get(i) else {
-            return false;
-        };
+        let local = locals.try_get(i)?;
+        loop {
+            let mut changed = false;
+            for pc in 0..steps.len() {
+                let at = i *% steps.len() +% pc;
+                if pc == local.step || live.try_get(at).unwrap_or(false) {
+                    continue;
+                }
+                let targets = list_at(in l.ast, edges, pc);
+                for j in 0..list_len(in l.ast, targets) {
+                    let target = w(list_at(in l.ast, targets, j));
+                    if live.try_get(i *% steps.len() +% target).unwrap_or(false) {
+                        if !scalar_generator_type(in l.ast, local.ty) {
+                            return Option::None;
+                        }
+                        live.try_set(at, true);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for pc in 0..steps.len() {
+            if live.try_get(i *% steps.len() +% pc).unwrap_or(false)
+                && !scalar_generator_type(in l.ast, local.ty)
+            {
+                return Option::None;
+            }
+        }
+    }
+    let mut symbols = ChunkSeq::new[u32]();
+    let mut order = ChunkSeq::new[u32]();
+    for i in 0..locals.len() {
+        let local = locals.try_get(i)?;
         let mut pattern = pat_at(in l.ast, local.pat);
         let mut ordinal: u64 = 0;
         for j in 0..locals.len() {
@@ -566,6 +647,8 @@ pub fn rename_branch_locals(inout l: L, params: u32, in steps: ChunkSeq[Generato
         l.buf.push_str(in GENERATOR_LOCAL_PREFIX);
         push_decimal(inout l.buf, ordinal);
         pattern.a = l.ast.names.intern(in l.buf.as_str()).id();
+        symbols.push(pattern.a);
+        order.push(n32(i));
         pattern.end = n32(generator_at(in l));
         l.ast.pats.set(idx_from_raw[PatNode](local.pat), pattern);
         for j in 0..reads.len() {
@@ -578,7 +661,63 @@ pub fn rename_branch_locals(inout l: L, params: u32, in steps: ChunkSeq[Generato
             }
         }
     }
-    true
+    // The Rust graph enumerates live symbols in lexical order.
+    for i in 1..order.len() {
+        let id = u32_at(in order, i);
+        let mut name = String::new();
+        l.ast.names.resolve_into(symbol_from_id(u32_at(in symbols, w(id))), inout name);
+        let mut at = i;
+        let mut previous = String::new();
+        while at != 0 {
+            let before = at -% 1;
+            let index = u32_at(in order, before);
+            previous.clear();
+            l.ast.names.resolve_into(symbol_from_id(u32_at(in symbols, w(index))), inout previous);
+            if name.as_str() >= previous.as_str() {
+                break;
+            }
+            order.try_set(at, index);
+            at = before;
+        }
+        order.try_set(at, id);
+    }
+    let mut saved = ChunkSeq::new[GeneratorLocal]();
+    let mut slots = ChunkSeq::new[u32]();
+    slots.resize(locals.len(), none());
+    let rows = mark(in l);
+    for pc in 0..steps.len() {
+        let row = mark(in l);
+        for j in 0..order.len() {
+            let i = w(u32_at(in order, j));
+            if !live.try_get(i *% steps.len() +% pc).unwrap_or(false) {
+                continue;
+            }
+            let mut slot = u32_at(in slots, i);
+            if slot == none() {
+                slot = n32(saved.len());
+                let local = locals.try_get(i)?;
+                let mut field = generator_local(
+                    inout l,
+                    local.ty,
+                    local.mutable,
+                    u32_at(in symbols, i),
+                    w(slot),
+                    0
+                );
+                l.buf.clear();
+                l.buf.push_str(in GENERATOR_SLOT_PREFIX);
+                push_decimal(inout l.buf, w(slot));
+                field.field = l.ast.names.intern(in l.buf.as_str()).id();
+                saved.push(field);
+                slots.try_set(i, slot);
+            }
+            push(inout l, slot);
+        }
+        let row = list_from(inout l, row);
+        push(inout l, row);
+    }
+    let rows = list_from(inout l, rows);
+    Option::Some(sink CopySlotPlan { rows, locals: saved })
 }
 
 fn branch_local_reads(
@@ -604,9 +743,26 @@ fn branch_local_reads(
         },
         EX_LITERAL => true,
         EX_UNARY => branch_local_reads(in l, node.b, name, allowed, inout uses),
-        EX_BINARY =>
+        EX_BINARY | EX_ASSIGN =>
             branch_local_reads(in l, node.b, name, allowed, inout uses)
                 && branch_local_reads(in l, node.c, name, allowed, inout uses),
+        EX_FIELD => branch_local_reads(in l, node.a, name, allowed, inout uses),
+        EX_CALL => {
+            if !branch_local_reads(in l, node.a, name, allowed, inout uses) {
+                return false;
+            }
+            for i in 0..list_len(in l.ast, node.c) {
+                if let Option::Some(arg) = l.ast
+                    .args
+                    .get(idx_from_raw[ArgNode](list_at(in l.ast, node.c, i)))
+                {
+                    if !branch_local_reads(in l, arg.expr, name, allowed, inout uses) {
+                        return false;
+                    }
+                }
+            }
+            true
+        },
         _ => false,
     }
 }
