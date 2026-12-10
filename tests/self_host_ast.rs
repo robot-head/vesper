@@ -22,6 +22,9 @@ use vesper_syntax::parser;
 #[path = "common/ast_words.rs"]
 mod ast_words;
 
+#[path = "common/parse_words.rs"]
+mod parse_words;
+
 const PACKAGE: &str = "packages/vesper-ast";
 
 fn root() -> PathBuf {
@@ -1813,6 +1816,78 @@ fn fuzzed_corpus_matches_the_rust_ast() {
 }
 
 // ---------------------------------------------------------------- crossing
+
+fn parse_words_entry() -> &'static native::WordFunction {
+    static PARSE_WORDS: OnceLock<native::WordFunction> = OnceLock::new();
+    PARSE_WORDS.get_or_init(|| {
+        let checked = load_checked(&root().join("packages/vesper-parse-words"));
+        native::WordFunction::compile(&checked.world, "parse_words", true)
+            .unwrap_or_else(|error| panic!("parse_words: {error}"))
+    })
+}
+
+fn compare_parse_words(source: &str) -> Option<String> {
+    let rust = parser::rust_parse(source);
+    let words = take_words(call(parse_words_entry(), source));
+    let crossed = parse_words::decode(&words);
+    let rust_events = parse_words::rust_cst_events(&rust.syntax());
+    if rust_events != crossed.events {
+        return Some(first_difference(
+            &format!("{:#?}", rust_events),
+            &format!("{:#?}", crossed.events),
+        ));
+    }
+    if rust.diagnostics != crossed.diagnostics {
+        return Some(format!(
+            "diagnostics differ: Rust {:?}, parse_words {:?}",
+            rust.diagnostics, crossed.diagnostics
+        ));
+    }
+    if rust.constants != crossed.constants {
+        return Some(format!(
+            "constant declarations differ: Rust {:?}, parse_words {:?}",
+            rust.constants, crossed.constants
+        ));
+    }
+    let rust_dump = dump_module(&rust.module);
+    let crossed_dump = dump_module(&crossed.module);
+    let crossed = without_refused_bodies(&rust_dump, &crossed_dump, source);
+    let rust = canonical_generated(&rust_dump, source);
+    let crossed = canonical_generated(&crossed, source);
+    (rust != crossed).then(|| first_difference(&rust, &crossed))
+}
+
+#[test]
+fn parse_words_restores_cst_diagnostics_and_ast() {
+    for source in [
+        "",
+        "fn f(x: u64) -> u64 { /* retain trivia */ x + 1 }",
+        "fn f() { let x = ; }",
+        "fn f(inout x: u64 ~> u8) {}",
+    ] {
+        assert_eq!(compare_parse_words(source), None, "{source:?}");
+    }
+}
+
+#[test]
+fn repository_sources_match_through_parse_words() {
+    let sources = repository_sources();
+    let minimum_sources = if under_bazel() { 300 } else { 800 };
+    assert!(
+        sources.len() >= minimum_sources,
+        "{} sources",
+        sources.len()
+    );
+    let failures: Vec<_> = sources
+        .iter()
+        .filter_map(|path| {
+            let source = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            compare_parse_words(&source).map(|diff| format!("{}: {diff}", path.display()))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
 
 /// `ast_words_dump`, compiled on first use (the checker AST crossing,
 /// #1910).
