@@ -1209,9 +1209,39 @@ fn a() -> i64 eff [Fail[RuntimeError]] { k!() }
         r#"fn s() -> u64 { 8 / 2 } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
 "#,
     ),
+    (
+        "macro_idq01",
+        r#"fn n() -> i64 { -1 } macro make() -> expr { quote { n() } } fn main() -> i64 { make!() }
+"#,
+    ),
+    (
+        "macro_idq02",
+        r#"fn s() -> u8 eff [Fail[ArithOverflow]] { 200 + 200 } macro make() -> expr { quote { s() } } fn main() -> u8 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_idq03",
+        r#"fn n(x: i64) -> i64 eff [Fail[ArithOverflow]] { -5 + x } macro make() -> expr { quote { n(2) } } fn main() -> i64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_idq04",
+        r#"fn s() -> u64 { 1 + 254 } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_idq06",
+        r#"fn s(x: i64) -> i64 eff [Fail[ArithOverflow]] { -x } macro make() -> expr { quote { s(2) } } fn main() -> i64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_idq07",
+        r#"fn s() -> i64 { let a = -7; a } macro make() -> expr { quote { s() } } fn main() -> i64 { make!() }
+"#,
+    ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 668;
+const MIN_FORGE_INPUT_ANSWERS: usize = 682;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/
