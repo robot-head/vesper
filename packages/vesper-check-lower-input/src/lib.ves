@@ -48,7 +48,11 @@
 // Rust's (`atomics_from_source` and its mutants).
 
 use @vesper/ast::lower::{lower_source};
-use @vesper/ast::{Ast, EffectNode, EffectsNode, ListRef, TypeNode, expr_at, none, type_at};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper/ast::{
+    AdtNode, Ast, EffectNode, EffectsNode, ListRef, TypeNode, ast_clone_in_heap, expr_at, none,
+    type_at
+};
 use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, lexical_regions_only, region_active
 };
@@ -87,8 +91,9 @@ use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
 use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::{Elaborated};
 use @vesper/check-world::{
-    checked_typing_input_words_of, plain_conformance_input_words_of, typing_input_words,
-    typing_input_words_of, verification_typing_input_words, without_generated_bodies
+    checked_typing_input_words_of, lowering_typing_input_words_of, plain_conformance_input_words_of,
+    plain_lowering_input_words_of, typing_input_words, typing_input_words_of,
+    verification_typing_input_words, without_generated_bodies
 };
 use @vesper/ir-check::{ir_check_task};
 use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
@@ -98,7 +103,9 @@ use self::chroma::{collect_chroma};
 use self::atomics::{
     atomics_as_written, atomics_cell, atomics_mutant_count, atomics_section, ir_section, preludes
 };
-use self::consts::{const_diagnostics};
+use self::consts::{const_diagnostics, member_rows};
+use self::editor_lens::{editor_lens_words};
+pub use self::editor_lens::{EditorLens, editor_lens_empty};
 use self::effects::{calls_words, effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks, sorted_syms};
@@ -108,7 +115,10 @@ pub use self::lint_input::{
     lint_name_bytes, lint_opaque_text, lint_param_name, lint_shorthand_candidates,
     lint_sorted_functions
 };
-pub use self::lint_surface::{lint_fn_node};
+pub use self::lint_surface::{
+    SURFACE_ADMITTED, SURFACE_UNKNOWN, interface_scalar_only, lint_fn_node, lint_surface_ok,
+    lint_surface_text, lint_surface_verdict
+};
 use self::markers::{markers_text};
 use self::regions::{
     regions_adt_mismatch, regions_as_written, regions_lined_up, regions_mutant_count,
@@ -235,6 +245,33 @@ pub fn run_lower_input_words_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     input.words
 }
 
+// A module the front end typed after pass 2 (bounded generics, `dyn`
+// parameters): the source its spans index, and the run input it lowers to.
+pub struct PassTwoRun {
+    pub text: String,
+    pub words: ChunkSeq[u64]
+}
+
+// `run_lower_input_words_of` for the module the front end typed last when
+// that is pass 2's (instances in place of the bounded functions), or None:
+// the front end did not type the module cleanly, or typed it as written.
+pub fn run_lower_input_pass_two_of(in source: Str, in a: Ast) -> Option[PassTwoRun] {
+    let mut m = match checked_fields_of_deferred(in source, in a) {
+        DeferredFields::CleanModule(m) => m,
+        _ => return Option::None,
+    };
+    if !m.second {
+        return Option::None;
+    }
+    let mut code = PRODUCED;
+    let mut t = typed_injected(in m, inout code)?;
+    let input = lower_typed(inout t);
+    if input.element_views {
+        return Option::None;
+    }
+    Option::Some(PassTwoRun { text: m.text, words: input.words })
+}
+
 // The input of the driver's `vesper emit --emit ir` (`emit_ir_json` of
 // @vesper/driver-passes) for `source`: `PRODUCED` and `lower_input_words`'
 // stream, then the JSON extras table (empty), or a decline code. A closure,
@@ -260,11 +297,133 @@ pub fn lean_lower_input_words(in source: Str) -> ChunkSeq[u64] {
 // `lean_lower_input_words` over the module `a` the caller lowered,
 // `source` being the text its spans index.
 pub fn lean_lower_input_words_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    lean_lower_input_words_kind(in source, in a, false)
+}
+
+// `lean_lower_input_words_of` of a module whose generators `lower_shells`
+// (@vesper/check-diagnostics) lowered: its frames and `next` bodies are typed
+// as the diagnostics type them (`checked_typing_input_words_of`), the
+// world Rust's `generator_callback_world` reads.
+pub fn lean_lower_input_words_lowered_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    lean_lower_input_words_kind(in source, in a, true)
+}
+
+fn lean_lower_input_words_kind(in source: Str, in a: Ast, generators: bool) -> ChunkSeq[u64] {
     let mut code = PRODUCED;
-    let mut t = match typed_of(in source, in a, inout code) {
+    let mut t = match typed_of_kind(in source, in a, generators, inout code) {
         Option::Some(t) => t,
         Option::None => return status(code),
     };
+    lean_lower_words_typed(inout t)
+}
+
+// The module the Pact front end ends with for the lowered module `a` of
+// `source` (its generators lowered by `lower_shells`): the instances that stand
+// in place of its bounded functions (pass 2), or its plain conformance module.
+// None when the front end finds a diagnostic, declines, or leaves a module
+// whose trait calls the resolver still has to rewrite.
+pub fn pact_lowering_module(in source: Str, in a: Ast) -> Option[InjectedModule] {
+    match checked_fields_of_deferred(in source, in a) {
+        DeferredFields::CleanModule(m) => {
+            if m.second || m.plain {
+                return Option::Some(m);
+            }
+            Option::None
+        },
+        DeferredFields::Complete(_) => Option::None,
+        DeferredFields::WorldPending(_, _, _) => Option::None,
+    }
+}
+
+// `ExprKind` of a `handle` block.
+const EX_HANDLE: u8 = 16;
+
+// Whether the handlers of the module can shadow one another: one is labelled,
+// or two handle the same effect. Rust's checked world then labels the effect
+// row of a call under them with the scope's handler (`$capN` in an instance's
+// key), evidence the instances here do not carry, so a generator created in
+// one scope and polled in another would read its handlers from the poll site.
+pub fn handler_scopes_ambiguous(in a: Ast) -> bool {
+    let mut seen = ChunkSeq::new[u32]();
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind != EX_HANDLE {
+            continue;
+        }
+        let effect = match a.effect_nodes.get(idx_from_raw[EffectNode](e.a)) {
+            Option::Some(node) => node,
+            Option::None => return true,
+        };
+        if effect.label != none() {
+            return true;
+        }
+        for j in 0..seen.len() {
+            if seen.try_get(j).unwrap_or(none()) == effect.name {
+                return true;
+            }
+        }
+        seen.push(effect.name);
+    }
+    false
+}
+
+// `m` with its module replaced by `module` (the optimizer's rewrite of it).
+pub fn pact_with_module(sink m: InjectedModule, sink module: Ast) -> InjectedModule {
+    let mut r = m;
+    r.module = module;
+    r
+}
+
+// The typed world of an elaborated module read for a lowering: every body is
+// typed, the lowered generators' glue included.
+fn typed_pact_lowering(in m: InjectedModule, inout code: u64) -> Option[Typed] {
+    let typing = if m.plain {
+        plain_lowering_input_words_of(in m.text.as_str(), in m.module)
+    } else {
+        lowering_typing_input_words_of(in m.text.as_str(), in m.module)
+    };
+    if word_at(in typing, 0) != PRODUCED {
+        code = DECLINED_WORLD;
+        return Option::None;
+    }
+    let w = checked_collected_of(in m.module);
+    let (answers, answer_texts) = injected_answers(in m, in typing);
+    typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        true,
+        false,
+        in answers,
+        in answer_texts,
+        inout code
+    )
+}
+
+// `lean_lower_input_words_lowered_of` of an elaborated module (`pact_lowering_module`).
+pub fn lean_lower_input_words_pact(in m: InjectedModule) -> ChunkSeq[u64] {
+    let mut code = PRODUCED;
+    let mut t = match typed_pact_lowering(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return status(code),
+    };
+    lean_lower_words_typed(inout t)
+}
+
+// `optimizer_types_lowered` of an elaborated module.
+pub fn optimizer_types_pact(in m: InjectedModule) -> Option[OptimizerTypes] {
+    let mut code = PRODUCED;
+    let mut t = match typed_pact_lowering(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let mut scratch = String::new();
+    let ast = ast_clone_in_heap(in m.module, inout scratch);
+    optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)
+}
+
+fn lean_lower_words_typed(inout t: Typed) -> ChunkSeq[u64] {
     let lower = lower_typed(inout t);
     if word_at(in lower.words, 0) != PRODUCED {
         return lower.words;
@@ -432,6 +591,15 @@ pub fn editor_facts_of(in source: Str, in a: Ast, inout code: u64) -> Option[Edi
     Option::Some(EditorFacts { ctx: t.ck.ctx, w: t.w })
 }
 
+// What the editor's Lens view reads of the module `a` (parsed from `source`):
+// the checker's context and its function and effect tables in the layout of
+// @vesper/lsp-features' `lens_view` input (editor_lens.ves), or None with the
+// decline code in `code`, as `editor_facts_of`.
+pub fn editor_lens_of(in source: Str, in a: Ast, inout code: u64) -> Option[EditorLens] {
+    let t = typed_of(in source, in a, inout code)?;
+    Option::Some(editor_lens_words(in t.ck))
+}
+
 // `checked.expression_types.get(&(start, end))`.
 pub fn editor_type_at(in f: EditorFacts, start: u64, end: u64) -> u32 {
     let at = find_span(in f.ctx.world.expr_types, start, end);
@@ -448,9 +616,27 @@ pub fn editor_type_at(in f: EditorFacts, start: u64, end: u64) -> u32 {
 // for the module `a` parsed from `source`, or None with the decline code in
 // `code` (the checker declines it, or a declared type is not spelled yet).
 pub fn editor_chroma_facts(in source: Str, in a: Ast, inout code: u64) -> Option[ChunkSeq[u8]] {
-    let t = typed_of(in source, in a, inout code)?;
+    // A `wire struct` only asks for the layout check the diagnostics already
+    // ran; the typed world declines it as an elaboration, so type the module
+    // without the flag (it changes no expression type, only the tensor
+    // prelude's effects `check::check` adds to the world: `wire`).
+    let mut scratch = String::new();
+    let mut plain = ast_clone_in_heap(in a, inout scratch);
+    let mut wire = false;
+    for k in 0..plain.adts.len() {
+        match plain.adts.at(k) {
+            Option::Some(adt) => {
+                wire = wire || adt.wire;
+                let mut unwired = adt;
+                unwired.wire = false;
+                let _ = plain.adts.set(idx_from_raw[AdtNode](wrapping_u32(k)), unwired);
+            },
+            Option::None => {},
+        }
+    }
+    let t = typed_of(in source, in plain, inout code)?;
     let ck = t.ck;
-    match collect_chroma(in source, in a, sink ck) {
+    match collect_chroma(in source, in a, sink ck, wire) {
         Option::Some(facts) => Option::Some(facts),
         Option::None => {
             code = DECLINED_WORLD;
@@ -462,7 +648,16 @@ pub fn editor_chroma_facts(in source: Str, in a: Ast, inout code: u64) -> Option
 // `typed` over the module `a` the caller lowered (a package graph's merged
 // module), `source` being the text its spans index.
 fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
-    let typing = typing_input_words_of(in source, in a);
+    typed_of_kind(in source, in a, false, inout code)
+}
+
+// `typed_of`, for a module whose generators were lowered when `generators`.
+fn typed_of_kind(in source: Str, in a: Ast, generators: bool, inout code: u64) -> Option[Typed] {
+    let typing = if generators {
+        lowering_typing_input_words_of(in source, in a)
+    } else {
+        typing_input_words_of(in source, in a)
+    };
     if word_at(in typing, 0) != PRODUCED {
         code = DECLINED_WORLD;
         return Option::None;
@@ -470,7 +665,20 @@ fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
     let w = checked_collected_of(in a);
     let answers = ChunkSeq::new[u64]();
     let answer_texts = ChunkSeq::new[u8]();
-    typed_from(sink w, in typing, false, false, in answers, in answer_texts, inout code)
+    // The front end found the module clean before a lowering is asked for: the
+    // lowered generators' own bodies may still report rows the diagnostics
+    // pass drops (a linear frame's continuation), whose types are the lowering's.
+    typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        generators,
+        false,
+        in answers,
+        in answer_texts,
+        inout code
+    )
 }
 
 // The typed world of the collected world `w` and its typing input
@@ -1518,8 +1726,96 @@ pub fn error_world_rows(in source: Str, in a: Ast) -> CheckedFields {
 // (`checked_fields`, which declines such a source): `Fields`, or the reason.
 // A source the front end finds clean answers `REASON_CLEAN`: its post-checks
 // are `checked_all`'s.
+// `fields` with the rows `arrays::untyped_members` adds after every other
+// row (the untyped value enum members' duplicates, name clashes and
+// non-literal initializers; their declarations are not in the checked module).
+fn with_member_rows(in a: Ast, sink fields: CheckedFields) -> CheckedFields {
+    let mut post = post_new();
+    member_rows(in a, inout post);
+    let (more, extra) = post.fields();
+    if more == 0 {
+        return fields;
+    }
+    match fields {
+        CheckedFields::Declined(reason) => CheckedFields::Declined(reason),
+        CheckedFields::Fields(count, bytes) => {
+            let total = wrapping_add(count, more);
+            let mut joined = ChunkSeq::new[u8]();
+            put_count(inout joined, total);
+            let kept = bytes.as_slice();
+            let added = extra.as_slice();
+            let skip = WORD_BYTES;
+            let kept_end = kept.len();
+            let added_end = added.len();
+            let kept_tail = kept[skip..kept_end];
+            let added_tail = added[skip..added_end];
+            joined.extend(in kept_tail);
+            joined.extend(in added_tail);
+            CheckedFields::Fields(total, joined)
+        },
+    }
+}
+
+// Whether `source` may declare an untyped value enum (`enum E: _ { .. }`): a
+// `:` then `_` standing alone.
+fn may_have_untyped_enum(in source: Str) -> bool {
+    let b = source.as_bytes();
+    for i in 0..b.len() {
+        if b.try_get(i) != Option::Some(COLON_BYTE) {
+            continue;
+        }
+        let mut j = wrapping_add(i, 1);
+        loop {
+            match b.try_get(j) {
+                Option::Some(c) => {
+                    if c == SPACE_BYTE || c == TAB_BYTE || c == NEWLINE_BYTE {
+                        j = wrapping_add(j, 1);
+                        continue;
+                    }
+                    if c == UNDERSCORE_BYTE {
+                        match b.try_get(wrapping_add(j, 1)) {
+                            Option::Some(n) => {
+                                if !is_identifier_byte(n) {
+                                    return true;
+                                }
+                            },
+                            Option::None => return true,
+                        }
+                    }
+                    break;
+                },
+                Option::None => break,
+            }
+        }
+    }
+    false
+}
+
+fn is_identifier_byte(b: u8) -> bool {
+    b == UNDERSCORE_BYTE
+        || (b >= LOWER_A_BYTE && b <= LOWER_Z_BYTE)
+        || (b >= UPPER_A_BYTE && b <= UPPER_Z_BYTE)
+        || (b >= ZERO_BYTE && b <= NINE_BYTE)
+}
+
+const COLON_BYTE: u8 = 58;
+const SPACE_BYTE: u8 = 32;
+const TAB_BYTE: u8 = 9;
+const NEWLINE_BYTE: u8 = 10;
+const UNDERSCORE_BYTE: u8 = 95;
+const LOWER_A_BYTE: u8 = 97;
+const LOWER_Z_BYTE: u8 = 122;
+const UPPER_A_BYTE: u8 = 65;
+const UPPER_Z_BYTE: u8 = 90;
+const ZERO_BYTE: u8 = 48;
+const NINE_BYTE: u8 = 57;
+
 pub fn checked_complete(in source: Str) -> CheckedFields {
-    completed(in source, checked_fields_deferred(in source))
+    let fields = completed(in source, checked_fields_deferred(in source));
+    if may_have_untyped_enum(in source) {
+        return with_member_rows(in lower_source(in source).ast, sink fields);
+    }
+    fields
 }
 
 // `deferred`, `source`'s `checked_fields_deferred`, with its world checks.
@@ -1536,13 +1832,14 @@ pub fn completed(in source: Str, sink deferred: DeferredFields) -> CheckedFields
 
 // `checked_complete` over the module `a` the caller lowered.
 pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
-    match checked_fields_of_deferred(in source, in a) {
+    let fields = match checked_fields_of_deferred(in source, in a) {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)
         },
         DeferredFields::CleanModule(_) => post_declined(REASON_CLEAN),
-    }
+    };
+    with_member_rows(in a, sink fields)
 }
 
 // `check::check(source).diagnostics`: the front end's rows, with the world
@@ -1551,26 +1848,31 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
 // the generator-lowered module of a `gen fn`). Declines with the reason when
 // a rule is not ported.
 pub fn checked_all(in source: Str) -> CheckedFields {
-    match checked_fields_deferred(in source) {
+    let fields = match checked_fields_deferred(in source) {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             let a = lower_source(in source).ast;
             world_after(in source, in a, count, sink bytes, sink why)
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
+    };
+    if may_have_untyped_enum(in source) {
+        return with_member_rows(in lower_source(in source).ast, sink fields);
     }
+    fields
 }
 
 // `checked_all` over the module `a` the caller lowered (a package graph's
 // merged module), `source` being the text its spans index.
 pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
-    match checked_fields_of_deferred(in source, in a) {
+    let fields = match checked_fields_of_deferred(in source, in a) {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
-    }
+    };
+    with_member_rows(in a, sink fields)
 }
 
 // The post-checks over the module a clean front end typed. A row of a module
@@ -2035,6 +2337,16 @@ fn first_row_from(in rows: ChunkSeq[SpanRow], start: u64) -> u64 {
 // its expressions keep, so the `let`s of the written module read the lowered
 // types (a tensor value is the plain `Tensor` struct there).
 pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
+    optimizer_types_kind(in source, sink ast, false)
+}
+
+// `optimizer_types` of a module whose generators `lower_shells` lowered (the
+// lowered frames and `next` bodies are typed by the diagnostics' stream).
+pub fn optimizer_types_lowered(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
+    optimizer_types_kind(in source, sink ast, true)
+}
+
+fn optimizer_types_kind(in source: Str, sink ast: Ast, generators: bool) -> Option[OptimizerTypes] {
     let mut code = PRODUCED;
     match elaborate_module(in ast) {
         TensorStage::TensorLowered(lowered) => {
@@ -2048,7 +2360,7 @@ pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] 
         TensorStage::TensorRefused => return Option::None,
         TensorStage::TensorDiagnosed(_) => return Option::None,
     }
-    let mut t = match typed_of(in source, in ast, inout code) {
+    let mut t = match typed_of_kind(in source, in ast, generators, inout code) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };

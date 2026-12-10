@@ -5449,6 +5449,48 @@ fn vesper_foreign_floats_and_validated_results_match() {
     });
 }
 
+/// The `tests/ffi` packages the body hook plans (#6912): each with its entry
+/// and the fewest functions that must come from Vesper, at both optimizer
+/// settings. Every package builds with 0 CLIF and 0 object differences; the
+/// floor rises as the hook covers more of the packages' foreign forms.
+const FFI_PACKAGES: &[(&str, &str, u64)] = &[
+    ("tests/ffi/floats", "main", MIN_FFI_FLOATS_EMITTED),
+    (
+        "tests/ffi/vsys_values",
+        "main",
+        MIN_FFI_VALUES_PACKAGE_EMITTED,
+    ),
+    ("tests/ffi/bridge", "main", MIN_FFI_BRIDGE_EMITTED),
+    ("tests/ffi/foreign_memory", "main", MIN_FFI_MEMORY_EMITTED),
+];
+
+/// `floats` without its callback and pointer cases.
+const MIN_FFI_FLOATS_EMITTED: u64 = 16;
+/// Every function of `vsys_values` but one.
+const MIN_FFI_VALUES_PACKAGE_EMITTED: u64 = 22;
+/// `bridge` without the struct pointer, slice, record and nullable cases.
+const MIN_FFI_BRIDGE_EMITTED: u64 = 14;
+/// Every function of `foreign_memory`: consumed mappings, mapping results
+/// and pinned buffers.
+const MIN_FFI_MEMORY_EMITTED: u64 = 32;
+
+#[test]
+fn vesper_ffi_test_packages_match() {
+    big_stack(|| {
+        for &(dir, entry, floor) in FFI_PACKAGES {
+            vesper();
+            let checked = foreign_package(&check_harness::repo(), dir);
+            let (total, emitted) = checked_bodies(&checked, entry, dir);
+            eprintln!("{dir}: {}; {emitted} emitted", total.summary());
+            assert!(
+                emitted >= floor,
+                "{dir}: only {emitted} bodies came from Vesper (expected >= {floor})"
+            );
+            assert!(total.is_clean(), "{dir}: {}", total.summary());
+        }
+    });
+}
+
 /// Pinned buffers (#5959): imports taking a `Pinned[u8]` pass its
 /// sequence's `(data, len)`.
 const PINNED_VSYS: &str = r#"sys library Pin (
@@ -14343,6 +14385,208 @@ fn vesper_local_closures_match() {
                 "{function} should come from Vesper: {names:?}"
             );
         }
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A function that returns a closure, expanded in its caller (#6716): the
+/// closure's capture is the callee's own parameter.
+const RETURNED_CLOSURE_SOURCE: &str = "
+fn make(sink a: i64) -> fn @copy(i64) -> i64 {
+    |v| wrapping_add(v, a)
+}
+fn main() -> i64 {
+    let f = make(3);
+    f(41)
+}
+";
+
+#[test]
+fn vesper_returned_closures_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(RETURNED_CLOSURE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("returned_closures", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("returned_closures: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == "main"),
+            "main should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A function value taken `sink` by an inlined callee has an empty home slot
+/// (`function_variance.ves`, #6716).
+const SINK_FUNCTION_SOURCE: &str = "
+fn plain() {}
+fn accept(sink callback: fn() eff [Fail[i64]]) {}
+fn main() {
+    accept(plain);
+}
+";
+
+#[test]
+fn vesper_sink_function_param_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(SINK_FUNCTION_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("sink_function", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+const TWO_CREATIONS_SOURCE: &str = "
+fn offset(sink amount: i64) -> fn @copy(i64) -> i64 {
+    |value| wrapping_add(value, amount)
+}
+fn main() -> i64 {
+    let a = offset(20);
+    let b = offset(3);
+    wrapping_add(a(1), b(2))
+}
+";
+
+#[test]
+fn vesper_two_creations_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(TWO_CREATIONS_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("two_creations", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+const WRAPPED_SOURCE: &str = "
+fn offset(sink amount: i64) -> fn @copy(i64) -> i64 {
+    |value| wrapping_add(value, amount)
+}
+fn wrap(sink inner: fn @copy(i64) -> i64) -> fn @copy(i64) -> i64 {
+    |value| inner(value)
+}
+fn main() -> i64 {
+    let t = wrap(offset(20));
+    t(2)
+}
+";
+
+#[test]
+fn vesper_wrapped_closure_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(WRAPPED_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let total = both("wrapped", &checked.world, true);
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// The fixtures that take or return function values, which the hook plans
+/// since a callee that returns a closure or takes a `sink` function is
+/// expanded in its caller (#6716). The whole-corpus test samples them thinly.
+const FUNCTION_FIXTURES: [&str; 12] = [
+    "tests/fixtures/contextual_eff.ves",
+    "tests/fixtures/self_host_check/function_value.ves",
+    "tests/fixtures/self_host_check/function_linear_drop.ves",
+    "tests/fixtures/self_host_check/callee_affine_in_arg.ves",
+    "tests/fixtures/self_host_check/function_variance.ves",
+    "tests/fixtures/self_host_check/callee_linear_in_arg_once.ves",
+    "tests/fixtures/native_handlers/returned_closures.ves",
+    "tests/fixtures/native_handlers/runtime_closures.ves",
+    "tests/fixtures/native_handlers/widened_function_value.ves",
+    "tests/fixtures/capability_effects/accept/closures.ves",
+    "tests/fixtures/lean_extract/recursive_values.ves",
+    "tests/fixtures/tensor_types/values.ves",
+];
+
+#[test]
+fn vesper_function_value_fixtures_match() {
+    big_stack(|| {
+        let mut total = Diff::default();
+        for path in FUNCTION_FIXTURES {
+            let src = std::fs::read_to_string(check_harness::repo().join(path))
+                .unwrap_or_else(|e| panic!("read {path}: {e}"));
+            let parsed = vesper::parser::parse(&src);
+            if !parsed.diagnostics.is_empty() {
+                continue;
+            }
+            let checked = vesper::check::check(&parsed.module);
+            if !checked.diagnostics.is_empty() || !checked.world.functions.contains_key("main") {
+                continue;
+            }
+            total.add(both(path, &checked.world, true));
+        }
+        assert!(total.worlds > 0, "no fixture compiled");
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// A closure that captures function values, called through them (#6716): the
+/// captured `first` and `second` are tags, each bound to the closure `offset`
+/// returned (made twice, so each call picks its creation's capture).
+const COMPOSED_CLOSURE_SOURCE: &str = "
+fn offset(sink amount: i64) -> fn @copy(i64) -> i64 {
+    |value| wrapping_add(value, amount)
+}
+fn compose(
+    sink first: fn @copy(i64) -> i64,
+    sink second: fn @copy(i64) -> i64,
+) -> fn @copy(i64) -> i64 {
+    |value| first(second(value))
+}
+fn main() -> i64 {
+    let transform = compose(offset(20), offset(3));
+    transform(2)
+}
+";
+
+#[test]
+fn vesper_composed_closures_match() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(COMPOSED_CLOSURE_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("composed_closures", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("composed_closures: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == "main"),
+            "main should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// `examples/closures.ves`: checked arithmetic in the closures, which raise to
+/// the handler around the call (#6716).
+#[test]
+fn vesper_examples_closures_match() {
+    big_stack(|| {
+        let src = std::fs::read_to_string(check_harness::repo().join("examples/closures.ves"))
+            .expect("read examples/closures.ves");
+        let parsed = vesper::parser::parse(&src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("examples_closures", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!("examples_closures: {}; emitted {names:?}", total.summary());
+        assert!(
+            names.iter().any(|n| n == "main"),
+            "main should come from Vesper: {names:?}"
+        );
         assert!(total.is_clean(), "{}", total.summary());
     });
 }
