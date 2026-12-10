@@ -24,10 +24,16 @@ use self::lens::{put_index_limits, put_word};
 use self::publish::{Standing, analyze};
 
 // How far past the module's last function the document may run for a prelude
-// function to be surely out of it: every prelude function starts after an
-// `impl`, `trait` or comment header, more than this many bytes into its text,
-// which is placed after the module's last item.
-const FOREIGN_GAP_LIMIT: u64 = 8;
+// method (`Type::method`) to be surely out of it, and for a top-level prelude
+// function. The prelude's text is placed one byte after the module's last
+// item. A method starts after its `impl` or `trait` header, more than
+// METHOD_GAP_LIMIT bytes into the text; a top-level function can be the
+// prelude's first byte (`load_sec_u64le`), so it is out of the document only
+// when nothing follows the module.
+const METHOD_GAP_LIMIT: u64 = 8;
+const FUNCTION_GAP_LIMIT: u64 = 1;
+// The separator of a method's name.
+const PATH_COLON: u8 = 58;
 // The error of a lens whose function span is outside the document
 // (`ServerError::internal`).
 const SPAN_INVALID_ERROR: Str = "{\"code\":-32603,\"message\":\"function span is invalid\"}";
@@ -138,6 +144,30 @@ fn mentions(in text: Slice[u8], in pattern: Slice[u8]) -> bool {
         }
     }
     false
+}
+
+fn has_colon(in names: Slice[u8], at: u64, len: u64) -> bool {
+    for i in 0..len {
+        if names.try_get(wrapping_add(at, i)).unwrap_or(0) == PATH_COLON {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the prelude function `f` surely starts past the document's end.
+fn surely_outside(in proof: EditorProof, f: u64, len: u64) -> bool {
+    if proof.last_end > len {
+        return false;
+    }
+    let at = proof.name_at.try_get(f).unwrap_or(0);
+    let size = proof.name_len.try_get(f).unwrap_or(0);
+    let limit = if has_colon(in proof.names.as_slice(), at, size) {
+        METHOD_GAP_LIMIT
+    } else {
+        FUNCTION_GAP_LIMIT
+    };
+    wrapping_sub(len, proof.last_end) < limit
 }
 
 fn lens_functions(in proof: EditorProof, in lean: Slice[u8], all: bool) -> ChunkSeq[u64] {
@@ -355,14 +385,9 @@ fn proof_lenses(
         // past the document: the lens cannot place it.
         for i in 0..picked.len() {
             let f = picked.try_get(i).unwrap_or(0);
-            if proof.start.try_get(f).unwrap_or(0) >= FOREIGN_START {
-                // The prelude's spans start after the module's last item;
-                // they are past the document only when little follows it.
-                if wrapping_sub(text.len(), proof.last_end) >= FOREIGN_GAP_LIMIT
-                    || proof.last_end > text.len()
-                {
-                    return Answer::AnsDeclined;
-                }
+            if proof.start.try_get(f).unwrap_or(0) >= FOREIGN_START
+                && surely_outside(in proof, f, text.len())
+            {
                 result.truncate(0);
                 result.extend(in SPAN_INVALID_ERROR.as_bytes());
                 return Answer::AnsError;
