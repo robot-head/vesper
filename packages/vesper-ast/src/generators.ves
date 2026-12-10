@@ -1,12 +1,12 @@
 // Lower the standalone generator subset to ordinary constructors and stream frames.
 use self::merge::{copy_function_into};
 use self::{
-    Ast, ast_new, expr_at, ExprNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
+    Ast, ast_new, expr_at, ExprNode, PatNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
     EffectDeclNode, FieldNode, VariantNode, AdtNode, FnNode, ImplNode, ItemNode, TraitRefNode,
     ConfNode, WhereNode, TypeNode, EffectsNode, EffectNode, none, list_len, list_at, pat_at,
     type_at, lit_at, LIT_INT, LIT_BOOL, TYPE_NAMED, TYPE_TUPLE, TYPE_ROW, EX_LITERAL, EX_NAME,
     EX_BLOCK, EX_CALL, EX_TUPLE, EX_IF, EX_FIELD, EX_UNARY, EX_BINARY, PAT_CONSTRUCTOR,
-    EXPLICIT_PASS_BASE
+    EXPLICIT_PASS_BASE, PAT_RANGE
 };
 use self::lower::{
     L, ValueBinding, GeneratorChild, inc, n32, w, u32_at, kind, cur_start, bump, eat, intern_buf,
@@ -4950,6 +4950,7 @@ fn generator_frame(
     captures: u32,
     capture_flow: u32
 ) -> u32 {
+    let extra_start = l.extra.len();
     let mut original = original;
     l.buf.clear();
     if method {
@@ -5124,7 +5125,210 @@ fn generator_frame(
             none()
         );
     l.ast.fns.set(idx_from_raw[FnNode](id), original);
+    let mut next = l.span_base;
+    generator_number_spans(inout l, original.body, original, inout next);
+    for i in extra_start..l.extra.len() {
+        if let Option::Some(item) = l.ast.items.get(idx_from_raw[ItemNode](u32_at(in l.extra, i))) {
+            if item.kind == IMPL_ITEM {
+                if let Option::Some(implementation) = l.ast
+                    .impls
+                    .get(idx_from_raw[ImplNode](item.node))
+                {
+                    generator_number_method_spans(
+                        inout l,
+                        implementation.methods,
+                        original,
+                        inout next
+                    );
+                }
+            } else if item.kind == CONFORMANCE_ITEM {
+                if let Option::Some(conformance) = l.ast
+                    .confs
+                    .get(idx_from_raw[ConfNode](item.node))
+                {
+                    generator_number_method_spans(
+                        inout l,
+                        conformance.methods,
+                        original,
+                        inout next
+                    );
+                }
+            }
+        }
+    }
     state_ty
+}
+
+// The Rust parser assigns generated keys in tree postorder. Arena allocation
+// order also includes unused nodes, so it cannot supply the published keys.
+fn generator_number_method_spans(inout l: L, methods: u32, origin: FnNode, inout next: u64) {
+    for i in 0..list_len(in l.ast, methods) {
+        let method = fn_at(in l, list_at(in l.ast, methods, i));
+        generator_number_spans(inout l, method.body, origin, inout next);
+    }
+}
+
+fn generator_number_list_spans(
+    inout l: L,
+    list: u32,
+    stride: u64,
+    origin: FnNode,
+    inout next: u64
+) {
+    for i in 0..(list_len(in l.ast, list) / stride) {
+        let expression = list_at(in l.ast, list, inc(i) *% stride -% 1);
+        generator_number_spans(inout l, expression, origin, inout next);
+    }
+}
+
+fn generator_number_pattern_spans(inout l: L, id: u32, origin: FnNode, inout next: u64) {
+    if id == none() {
+        return;
+    }
+    let mut pattern = pat_at(in l.ast, id);
+    if pattern.kind == PAT_TUPLE {
+        for i in 0..list_len(in l.ast, pattern.a) {
+            generator_number_pattern_spans(
+                inout l,
+                list_at(in l.ast, pattern.a, i),
+                origin,
+                inout next
+            );
+        }
+    } else if pattern.kind == PAT_CONSTRUCTOR {
+        for i in 0..(list_len(in l.ast, pattern.b) / NAMED_PATTERN_FIELD_WORDS) {
+            let child = list_at(in l.ast, pattern.b, inc(i *% NAMED_PATTERN_FIELD_WORDS));
+            generator_number_pattern_spans(inout l, child, origin, inout next);
+        }
+    } else if pattern.kind == PAT_RANGE {
+        generator_number_pattern_spans(inout l, pattern.a, origin, inout next);
+        generator_number_pattern_spans(inout l, pattern.b, origin, inout next);
+    }
+    if pattern.kind == PAT_BIND && w(pattern.end) > l.span_base {
+        next = inc(next);
+        pattern.start = origin.start;
+        pattern.end = n32(next);
+        l.ast.pats.set(idx_from_raw[PatNode](id), pattern);
+    } else if pattern.start == pattern.end && pattern.start == origin.start {
+        pattern.end = origin.end;
+        l.ast.pats.set(idx_from_raw[PatNode](id), pattern);
+    }
+}
+
+fn generator_number_spans(inout l: L, id: u32, origin: FnNode, inout next: u64) {
+    if id == none() {
+        return;
+    }
+    let mut node = expr_at(in l.ast, id);
+    let a = node.a;
+    let b = node.b;
+    let c = node.c;
+    match node.kind {
+        EX_TUPLE => generator_number_list_spans(inout l, a, 1, origin, inout next),
+        EX_STRUCT =>
+            generator_number_list_spans(inout l, b, NAMED_PATTERN_FIELD_WORDS, origin, inout next),
+        EX_BLOCK => {
+            for i in 0..list_len(in l.ast, a) {
+                if let Option::Some(statement) = l.ast
+                    .stmts
+                    .get(idx_from_raw[StmtNode](list_at(in l.ast, a, i)))
+                {
+                    generator_number_spans(inout l, statement.value, origin, inout next);
+                }
+            }
+            generator_number_spans(inout l, b, origin, inout next);
+            for i in 0..list_len(in l.ast, a) {
+                if let Option::Some(statement) = l.ast
+                    .stmts
+                    .get(idx_from_raw[StmtNode](list_at(in l.ast, a, i)))
+                {
+                    if statement.kind == STMT_LET {
+                        generator_number_pattern_spans(inout l, statement.pat, origin, inout next);
+                    }
+                }
+            }
+        },
+        EX_CALL => {
+            generator_number_spans(inout l, a, origin, inout next);
+            for i in 0..list_len(in l.ast, c) {
+                if let Option::Some(arg) = l.ast
+                    .args
+                    .get(idx_from_raw[ArgNode](list_at(in l.ast, c, i)))
+                {
+                    generator_number_spans(inout l, arg.expr, origin, inout next);
+                }
+            }
+        },
+        EX_FIELD | EX_TRY | EX_LOOP | EX_BREAK | EX_RETURN =>
+            generator_number_spans(inout l, a, origin, inout next),
+        EX_UNARY => generator_number_spans(inout l, b, origin, inout next),
+        EX_INDEX | EX_RANGE => {
+            generator_number_spans(inout l, a, origin, inout next);
+            generator_number_spans(inout l, b, origin, inout next);
+        },
+        EX_BINARY | EX_ASSIGN | EX_FOR => {
+            generator_number_spans(inout l, b, origin, inout next);
+            generator_number_spans(inout l, c, origin, inout next);
+            if node.kind == EX_FOR {
+                generator_number_pattern_spans(inout l, a, origin, inout next);
+            }
+        },
+        EX_IF => {
+            generator_number_spans(inout l, a, origin, inout next);
+            generator_number_spans(inout l, b, origin, inout next);
+            generator_number_spans(inout l, c, origin, inout next);
+        },
+        EX_MATCH => {
+            generator_number_spans(inout l, a, origin, inout next);
+            generator_number_list_spans(inout l, b, GENERATOR_MATCH_ARM_WORDS, origin, inout next);
+            for i in 0..(list_len(in l.ast, b) / GENERATOR_MATCH_ARM_WORDS) {
+                generator_number_pattern_spans(
+                    inout l,
+                    list_at(in l.ast, b, i *% GENERATOR_MATCH_ARM_WORDS),
+                    origin,
+                    inout next
+                );
+            }
+        },
+        EX_CLOSURE => generator_number_spans(inout l, node.e, origin, inout next),
+        EX_HANDLE => {
+            if b != none() {
+                generator_number_spans(inout l, c, origin, inout next);
+            }
+            generator_number_spans(inout l, node.d, origin, inout next);
+            for i in 0..list_len(in l.ast, node.e) {
+                if let Option::Some(clause) = l.ast
+                    .clauses
+                    .get(idx_from_raw[ClauseNode](list_at(in l.ast, node.e, i)))
+                {
+                    generator_number_spans(inout l, clause.body, origin, inout next);
+                }
+            }
+            generator_number_pattern_spans(inout l, b, origin, inout next);
+            for i in 0..list_len(in l.ast, node.e) {
+                if let Option::Some(clause) = l.ast
+                    .clauses
+                    .get(idx_from_raw[ClauseNode](list_at(in l.ast, node.e, i)))
+                {
+                    for j in 0..list_len(in l.ast, clause.pats) {
+                        generator_number_pattern_spans(
+                            inout l,
+                            list_at(in l.ast, clause.pats, j),
+                            origin,
+                            inout next
+                        );
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    if w(node.end) > l.span_base {
+        next = inc(next);
+        node.start = origin.start;
+        node.end = n32(next);
+        l.ast.exprs.set(idx_from_raw[ExprNode](id), node);
+    }
 }
 
 // ---------------------------------------------------------------- deferred shells

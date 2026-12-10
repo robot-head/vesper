@@ -225,7 +225,7 @@ impl Encoded {
                 self.words.push(4);
                 self.effects(effects);
             }
-            Type::Infer => self.words.push(5),
+            Type::Infer | Type::PartITerm(_) => self.words.push(5),
         }
     }
     fn types(&mut self, ts: &[Type]) {

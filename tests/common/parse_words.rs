@@ -9,7 +9,7 @@
 use vesper_syntax::ast::*;
 use vesper_syntax::parser::{ARRAY_LENGTH_MARKER, ConstantDecl, SyntaxNode};
 
-use super::ast_words::AST_WORDS_FORMAT;
+use super::ast_words::{AST_WORDS_FORMAT, TYPE_PART_I_EXPR, TYPE_PART_I_PATTERN};
 
 const NONE: u32 = u32::MAX;
 /// Diagnostic codes of the Vesper parser (`parse.ves`) beyond `E0001` to `E0003`.
@@ -442,6 +442,8 @@ impl<'a> Ast<'a> {
                 Literal::Int(n) => Type::IntLiteral(n),
                 other => panic!("vesper-hybrid: integer literal type {other:?}"),
             },
+            TYPE_PART_I_EXPR => Type::part_i_expr(self.expr(r[1])),
+            TYPE_PART_I_PATTERN => Type::part_i_pattern(self.pat(r[1])),
             other => panic!("vesper-hybrid: type kind {other}"),
         }
     }

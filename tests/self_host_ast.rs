@@ -156,6 +156,16 @@ impl Dump {
             }
             Type::Infer => self.line(d, "T _"),
             Type::IntLiteral(_) => self.line(d, "T int"),
+            Type::PartITerm(term) => match term.as_ref() {
+                PartITerm::Expr(expr) => {
+                    self.line(d, "T expr");
+                    self.expr(expr, d + 1);
+                }
+                PartITerm::Pattern(pattern) => {
+                    self.line(d, "T pattern");
+                    self.pat(pattern, d + 1);
+                }
+            },
         }
     }
 
@@ -1860,6 +1870,7 @@ fn parse_words_restores_cst_diagnostics_and_ast() {
     for source in [
         "",
         "fn f(x: u64) -> u64 { /* retain trivia */ x + 1 }",
+        "gen fn values() -> u64 { yield 1; }",
         "fn f() { let x = ; }",
         "fn f(inout x: u64 /* before */ ~> /* after */ u8) {}",
         "type Update = fn(inout u64 ~> u8);",

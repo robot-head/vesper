@@ -2361,11 +2361,9 @@ impl<'a> Parser<'a> {
             self.trivia();
             self.builder.start_node(ENSURES_CLAUSE);
             self.bump_token();
-            let start = self.start();
-            self.restricted();
-            let predicate = &self.source[start..self.end().max(start)];
+            let predicate = Type::part_i_expr(self.restricted());
             self.builder.finish_node();
-            Type::Named(ENSURES_TYPE.into(), vec![result, Type::named(predicate)])
+            Type::Named(ENSURES_TYPE.into(), vec![result, predicate])
         } else {
             result
         };
@@ -2640,10 +2638,7 @@ impl<'a> Parser<'a> {
                 Type::Infer
             };
             let ty = if let Some(selector) = selector {
-                Type::Named(
-                    PARAM_INDEX_SELECTOR.into(),
-                    vec![ty, Type::named(&selector)],
-                )
+                Type::Named(PARAM_INDEX_SELECTOR.into(), vec![ty, selector])
             } else {
                 ty
             };
@@ -2662,24 +2657,24 @@ impl<'a> Parser<'a> {
         out
     }
 
-    fn param_index(&mut self) -> String {
+    fn param_index(&mut self) -> Type {
         self.trivia();
         self.builder.start_node(PARAM_INDEX);
         self.bump_token();
-        let start = self.start();
-        if !self.at(K::DotDot) {
-            self.delimited_expr();
-        }
-        if self.eat(K::DotDot) {
-            if !self.at(K::RBracket) {
-                self.delimited_expr();
-            }
+        let start = (!self.at(K::DotDot)).then(|| Type::part_i_expr(self.delimited_expr()));
+        let selector = if self.eat(K::DotDot) {
+            let end = (!self.at(K::RBracket)).then(|| Type::part_i_expr(self.delimited_expr()));
+            Type::Named(
+                PARAM_INDEX_RANGE.into(),
+                vec![start.unwrap_or(Type::Infer), end.unwrap_or(Type::Infer)],
+            )
         } else {
+            let mut indices: Vec<_> = start.into_iter().collect();
             while self.eat(K::Comma) {
-                self.delimited_expr();
+                indices.push(Type::part_i_expr(self.delimited_expr()));
             }
-        }
-        let selector = self.source[start..self.end().max(start)].to_owned();
+            Type::Tuple(indices)
+        };
         self.expect(K::RBracket);
         self.builder.finish_node();
         selector
@@ -2738,14 +2733,9 @@ impl<'a> Parser<'a> {
             self.trivia();
             self.builder.start_node(PATTERN_REFINEMENT);
             self.bump_token();
-            let start = self.start();
-            self.pattern();
-            let pattern = &self.source[start..self.end().max(start)];
+            let pattern = Type::part_i_pattern(self.pattern());
             self.builder.finish_node();
-            Type::Named(
-                PATTERN_REFINEMENT_TYPE.into(),
-                vec![result, Type::named(pattern)],
-            )
+            Type::Named(PATTERN_REFINEMENT_TYPE.into(), vec![result, pattern])
         } else {
             result
         };
@@ -2962,14 +2952,12 @@ impl<'a> Parser<'a> {
             self.expect(K::Colon);
             let base = self.ty();
             self.expect(K::Pipe);
-            let start = self.start();
-            self.delimited_expr();
-            let predicate = self.source[start..self.end().max(start)].to_owned();
+            let predicate = Type::part_i_expr(self.delimited_expr());
             self.expect(K::RBrace);
             self.builder.finish_node();
             Type::Named(
                 SUBSET_REFINEMENT_TYPE.into(),
-                vec![base, Type::named(&binder), Type::Named(predicate, vec![])],
+                vec![base, Type::named(&binder), predicate],
             )
         } else if self.eat(K::Fn) {
             let modes = self
@@ -3284,9 +3272,8 @@ impl<'a> Parser<'a> {
             {
                 self.trivia();
                 self.builder.start_node(WHERE_PREDICATE_NODE);
-                self.restricted();
+                let predicate = Type::part_i_expr(self.restricted());
                 let end = self.end().max(start);
-                let predicate = Type::named(&self.source[start..end]);
                 self.builder.finish_node();
                 (
                     Type::named(WHERE_PREDICATE),
@@ -3560,15 +3547,10 @@ impl<'a> Parser<'a> {
                     self.builder.start_node(GHOST_INDEX_ARGUMENT);
                     self.bump_token();
                     self.bump_token();
-                    let start = self.start();
-                    self.delimited_expr();
-                    let expr = self.source[start..self.end().max(start)].to_owned();
+                    let expr = Type::part_i_expr(self.delimited_expr());
                     self.expect(K::RParen);
                     self.builder.finish_node();
-                    args.push(Type::Named(
-                        GHOST_INDEX_EXPR.into(),
-                        vec![Type::Named(expr, vec![])],
-                    ));
+                    args.push(Type::Named(GHOST_INDEX_EXPR.into(), vec![expr]));
                 } else if self.at(K::Int) || self.explicit_value_arg() {
                     // A decimal lane count, as in `Vec[u8, 16]` (§14.3). No
                     // identifier can spell an all-digit type name.
@@ -3662,11 +3644,9 @@ impl<'a> Parser<'a> {
                         self.bump_token();
                         EQUALITY_EFFECT_GRADE
                     };
-                    let start = self.start();
                     // An unparenthesized `|` ends the grade and starts the row tail.
-                    self.binary(14);
-                    let operand = &self.source[start..self.end().max(start)];
-                    args.push(Type::Named(name.into(), vec![Type::named(operand)]));
+                    let operand = Type::part_i_expr(self.binary(14));
+                    args.push(Type::Named(name.into(), vec![operand]));
                 } else {
                     self.error("expected an effect grade after '@'");
                 }
@@ -6514,7 +6494,7 @@ fn has_symbolic_array(ty: &Type) -> bool {
             .iter()
             .flat_map(|e| &e.args)
             .any(has_symbolic_array),
-        Type::Infer | Type::IntLiteral(_) => false,
+        Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => false,
     }
 }
 
@@ -6537,7 +6517,7 @@ pub fn type_expansion_nodes(t: &Type) -> usize {
                 effects.instances.iter().flat_map(|effect| &effect.args),
             )),
         Type::Row(effects) => count(effects.instances.iter().flat_map(|effect| &effect.args)),
-        Type::IntLiteral(_) | Type::Infer => 0,
+        Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => 0,
     };
     1usize.saturating_add(children)
 }

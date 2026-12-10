@@ -777,7 +777,7 @@ impl Enc {
                 words.push(4);
                 self.row(e, &mut words);
             }
-            Type::Infer => words.push(5),
+            Type::Infer | Type::PartITerm(_) => words.push(5),
         }
         let i = self.type_count;
         self.type_count += 1;
