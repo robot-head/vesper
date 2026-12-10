@@ -6,8 +6,8 @@
 //! arguments and standard input of each case. The standard output, standard
 //! error, exit status and written files must equal the checked-in answers of
 //! the Rust tool (`goldens/<tool>.answers`, see [`golden`]). A tool whose
-//! `rust` field is set (`attest`, not swapped yet) is compared with that Rust
-//! binary of this crate instead.
+//! `rust` field is set (`simd`) is compared with that Rust binary of this
+//! crate instead.
 //!
 //! The compiler is the one `vesper_tools::compiler::locate` finds
 //! (`VESPER_COMPILER`, else `vesper` on `PATH`). Without one the test says so
@@ -3385,10 +3385,1245 @@ const SIMD_CASES: &[Case] = &[
     ),
 ];
 
+/// The one source file of a `vesper-highlight` case.
+const HIGHLIGHT_FILE: &str = "a.ves";
+const HIGHLIGHT_OUTPUT: &str = "out.txt";
+
+/// Sources that parse and check (Tier 1 has facts), with a hover, a live linear
+/// binding, field leaves read and mutated, and linear and abortable effects.
+const HIGHLIGHT_ARITH: &[u8] = b"// demo\nfn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\nfn main() -> i64 {\n    let s = \"hi\";\n    add(1, 2)\n}\n";
+const HIGHLIGHT_LINEAR: &[u8] =
+    b"fn take(x: i64) {}\nfn good(sink f: fn @linear() -> i64) {\n    take(f());\n}\n";
+const HIGHLIGHT_FIELDS: &[u8] = b"copy struct Q {\n    a: i64\n}\ncopy struct P {\n    q: Q,\n    b: bool\n}\nfn bump(inout p: P) {\n    p.q.a = 7;\n}\nfn main() -> i64 {\n    let mut p = P { q: Q { a: 5 }, b: false };\n    bump(inout p);\n    p.q.a\n}\n";
+const HIGHLIGHT_EFFECTS: &[u8] = b"//! [Channel] has two genuine local declaration kinds.\ncopy struct Channel {}\nlinear effect Channel {\n    fn read() -> i64;\n}\neffect Clock {\n    fn tick() -> u64;\n}\nfn main() -> i64 {\n    42\n}\n";
+const HIGHLIGHT_SHADOW: &[u8] =
+    b"fn main() -> i64 {\n    let x = 1;\n    let x = wrapping_add(x, 1);\n    x\n}\n";
+/// Sources that do not parse or check: Tier 0 with a fallback reason.
+const HIGHLIGHT_SYNTAX: &[u8] = b"fn a( {";
+const HIGHLIGHT_CHECK: &[u8] = b"fn main() -> i64 { let x: i64 = \"s\"; x }\n";
+/// Text the HTML and JSON writers escape, and non-ASCII text.
+const HIGHLIGHT_SPECIAL: &[u8] =
+    "fn \u{e9}() -> i64 { \"<&>\\\"\" }\n// \u{1f600} <b>\t\u{1}\n".as_bytes();
+/// Line terminators: CRLF, lone CR, LF then CR, a mix, and none.
+const HIGHLIGHT_CRLF: &[u8] = b"fn a() {\r\n  let x = 1;\r\n}\r\n";
+const HIGHLIGHT_CR: &[u8] = b"fn a() {\r  let x = 1;\r}";
+const HIGHLIGHT_LF_CR: &[u8] = b"fn a() {\n\r  let x = 1;\n}\n\n\n";
+const HIGHLIGHT_MIXED: &[u8] = b"fn t() { // a\r\n// b\r}\n";
+const HIGHLIGHT_EMPTY: &[u8] = b"";
+const HIGHLIGHT_ONE_BYTE: &[u8] = b"x";
+const HIGHLIGHT_LONE_CR: &[u8] = b"\r";
+const HIGHLIGHT_LONE_CRLF: &[u8] = b"\r\n";
+const HIGHLIGHT_BLANK_LINES: &[u8] = b"\n\n\n";
+/// More than nine lines, so the line numbers are two digits wide.
+const HIGHLIGHT_TWELVE_LINES: &[u8] = b"fn a() -> i64 {\n    let b = 1;\n    let c = 2;\n    let d = 3;\n    let e = 4;\n    let f = 5;\n    let g = 6;\n    let h = 7;\n    let i = 8;\n    let j = 9;\n    b + c\n}\n";
+/// Not UTF-8.
+const HIGHLIGHT_NOT_UTF8: &[u8] = b"fn \xff() {}";
+
+/// The line numbers of a source of this many lines are three digits wide.
+const HIGHLIGHT_LONG_LINES: usize = 105;
+
+/// Each source in each way of writing it.
+const HIGHLIGHT_FORMATS: &[&[&str]] = &[
+    &["--html"],
+    &["--html", "--theme", "dawn", "--no-line-numbers"],
+    &["--ansi"],
+    &["--ansi", "--theme", "dawn", "--tier", "0"],
+    &["--json"],
+    &["--json", "--tier", "0", "--theme", "vesper-dawn"],
+    &["--html", "--tier", "0"],
+];
+
+/// The cases that vary in the source: every format over each source.
+fn highlight_generated() -> Vec<Case> {
+    let long: &'static [u8] = {
+        let mut text = String::new();
+        for line in 0..HIGHLIGHT_LONG_LINES {
+            text.push_str(&format!("fn f{line}() -> i64 {{ {line} }}\n"));
+        }
+        Box::leak(text.into_bytes().into_boxed_slice())
+    };
+    let sources: [&'static [u8]; 22] = [
+        HIGHLIGHT_ARITH,
+        HIGHLIGHT_LINEAR,
+        HIGHLIGHT_FIELDS,
+        HIGHLIGHT_EFFECTS,
+        HIGHLIGHT_SHADOW,
+        HIGHLIGHT_SYNTAX,
+        HIGHLIGHT_CHECK,
+        HIGHLIGHT_SPECIAL,
+        HIGHLIGHT_CRLF,
+        HIGHLIGHT_CR,
+        HIGHLIGHT_LF_CR,
+        HIGHLIGHT_MIXED,
+        HIGHLIGHT_EMPTY,
+        HIGHLIGHT_ONE_BYTE,
+        HIGHLIGHT_LONE_CR,
+        HIGHLIGHT_LONE_CRLF,
+        HIGHLIGHT_BLANK_LINES,
+        HIGHLIGHT_TWELVE_LINES,
+        HIGHLIGHT_NOT_UTF8,
+        long,
+        b"// only a comment",
+        b"fn main() -> i64 { 1 }",
+    ];
+    let mut cases = vec![];
+    for source in sources {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(HIGHLIGHT_FILE, source)]));
+        for format in HIGHLIGHT_FORMATS {
+            let mut args: Vec<&'static str> = format.to_vec();
+            args.push(HIGHLIGHT_FILE);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[]));
+        }
+    }
+    cases
+}
+
+const HIGHLIGHT_SOURCE_FILES: &[(&str, &[u8])] = &[(HIGHLIGHT_FILE, HIGHLIGHT_ARITH)];
+
+const HIGHLIGHT_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--help", "--bogus"]),
+    args(&["--bogus", "--help"]),
+    args(&["--html", "-h", "--tier", "9"]),
+    args(&[]),
+    args(&["--css"]),
+    args(&["--css", "--css"]),
+    args(&["--css", "--theme", "dawn"]),
+    args(&["--css", HIGHLIGHT_FILE]),
+    args(&["--css", "--html"]),
+    args(&["--html", "--ansi", HIGHLIGHT_FILE]),
+    args(&["--ansi", "--json", HIGHLIGHT_FILE]),
+    args(&["--json", "--css"]),
+    args(&["--html", "--html"]),
+    args(&["--theme"]),
+    args(&["--theme", "midnight", HIGHLIGHT_FILE]),
+    args(&["--theme", "dusk", "--theme", "dawn", HIGHLIGHT_FILE]),
+    args(&["--tier"]),
+    args(&["--tier", "2", HIGHLIGHT_FILE]),
+    args(&["--tier", "", HIGHLIGHT_FILE]),
+    args(&["-o"]),
+    args(&["--bogus"]),
+    args(&["-x", HIGHLIGHT_FILE]),
+    args(&["-"]),
+    args(&[HIGHLIGHT_FILE, "other.ves"]),
+    args(&["missing.ves"]),
+    args(&["--html", "missing.ves"]),
+    args(&["."]),
+    args(&[""]),
+    with_files(&["--css", "-o", HIGHLIGHT_OUTPUT], &[], &[HIGHLIGHT_OUTPUT]),
+    with_files(&["--css", "-o", "missing/dir/out.css"], &[], &[]),
+    with_files(
+        &["--html", "-o", HIGHLIGHT_OUTPUT, HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[HIGHLIGHT_OUTPUT],
+    ),
+    with_files(
+        &["-o", HIGHLIGHT_OUTPUT, "--json", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[HIGHLIGHT_OUTPUT],
+    ),
+    with_files(
+        &[
+            "--ansi",
+            "-o",
+            HIGHLIGHT_OUTPUT,
+            "--tier",
+            "0",
+            HIGHLIGHT_FILE,
+        ],
+        HIGHLIGHT_SOURCE_FILES,
+        &[HIGHLIGHT_OUTPUT],
+    ),
+    with_files(
+        &["--html", "-o", "", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(&[HIGHLIGHT_FILE], HIGHLIGHT_SOURCE_FILES, &[]),
+    with_files(
+        &["--ansi", HIGHLIGHT_FILE, "--theme", "dawn"],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(
+        &["--no-line-numbers", "--html", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(
+        &["--no-line-numbers", "--json", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(
+        &["--tier", "1", "--tier", "0", "--html", HIGHLIGHT_FILE],
+        HIGHLIGHT_SOURCE_FILES,
+        &[],
+    ),
+];
+
+/// The modules `vesper-fuzz` and `vesper-refute` run over: Crucible's
+/// integration fixtures and the native coverage ones (`tests/fixtures/fuzz`).
+const FUZZ_MODULE: &[u8] = include_bytes!("fixtures/fuzz/fuzz.ves");
+const MAGIC_MODULE: &[u8] = include_bytes!("fixtures/fuzz/magic.ves");
+/// A module that does not check, and a saved tape that overflows
+/// `midpoint(255, 255)`, one that does not parse and one that fails to start.
+const BROKEN_MODULE: &[u8] = b"fn broken( {\n";
+const OVERFLOW_TAPE: &[u8] = b"vesper-crucible-tape/1\nff\nff\n";
+const PASSING_TAPE: &[u8] = b"vesper-crucible-tape/1\n1\n2\n";
+const HEADERLESS_TAPE: &[u8] = b"ff\nff\n";
+const WRONG_HEADER_TAPE: &[u8] = b"vesper-crucible-tape/9\nff\n";
+const BAD_VALUE_TAPE: &[u8] = b"vesper-crucible-tape/1\nff\nxyz\n";
+const FUZZ_FILES: &[(&str, &[u8])] = &[("fuzz.ves", FUZZ_MODULE), ("magic.ves", MAGIC_MODULE)];
+const FUZZ_BROKEN_FILES: &[(&str, &[u8])] =
+    &[("fuzz.ves", FUZZ_MODULE), ("broken.ves", BROKEN_MODULE)];
+const FUZZ_CORPUS_FILES: &[(&str, &[u8])] = &[
+    ("fuzz.ves", FUZZ_MODULE),
+    ("corpus/0-passing.tape", PASSING_TAPE),
+    ("corpus/1-overflow.tape", OVERFLOW_TAPE),
+    ("corpus/ignored.txt", b"not a tape"),
+];
+const FUZZ_BAD_CORPUS_FILES: [&[(&str, &[u8])]; 4] = [
+    &[("fuzz.ves", FUZZ_MODULE), ("c/a.tape", HEADERLESS_TAPE)],
+    &[("fuzz.ves", FUZZ_MODULE), ("c/a.tape", WRONG_HEADER_TAPE)],
+    &[("fuzz.ves", FUZZ_MODULE), ("c/a.tape", BAD_VALUE_TAPE)],
+    &[("fuzz.ves", FUZZ_MODULE), ("c/a.tape/x", b"")],
+];
+
+/// The first run of a campaign, writing its corpus and a regression file.
+const FUZZ_FIRST_RUN: &[&str] = &[
+    "fuzz.ves",
+    "--target",
+    "midpoint_safe",
+    "--execs",
+    "300",
+    "--corpus",
+    "corpus",
+];
+const FUZZ_FIRST_FAILURE: &[&str] = &[
+    "fuzz.ves",
+    "--target",
+    "midpoint",
+    "--regressions",
+    "regressions.ves",
+];
+
+const FUZZ_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["fuzz.ves", "--help", "--bogus"]),
+    args(&["--bogus", "--help"]),
+    args(&[]),
+    with_files(&["fuzz.ves"], FUZZ_FILES, &[]),
+    with_files(&["--target", "midpoint"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--target"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "x"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "0"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "10000001"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "-5"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--seed", "zz"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--seed", "0x"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--seed",
+            "18446744073709551616",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--fuel", "0"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--fuel"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--bogus"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--target", "midpoint", "-"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "other.ves", "--target", "midpoint"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--native",
+            "--native-coverage",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--target", "nosuch"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--target", "takes_tuple"], FUZZ_FILES, &[]),
+    with_files(&["missing.ves", "--target", "midpoint"], FUZZ_FILES, &[]),
+    with_files(
+        &["broken.ves", "--target", "midpoint"],
+        FUZZ_BROKEN_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--differential",
+            "clamp",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--differential",
+            "nosuch",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--native"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves", "--target", "ignore", "--native", "--execs", "20",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--target", "midpoint"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--seed", "1"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--seed", "0x2a"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--random"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--execs", "3"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--fuel", "2"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint_safe", "--execs", "1500"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--execs",
+            "400",
+            "--random",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "min_is_at_most_a",
+            "--execs",
+            "500",
+            "--seed",
+            "7",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "not_magic", "--execs", "500"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--target", "positive"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--target", "square_is_nonnegative"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "small_square", "--execs", "400"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--differential",
+            "midpoint_drift",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--differential",
+            "midpoint_drift",
+            "--random",
+            "--execs",
+            "3000",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--differential",
+            "midpoint_safe",
+            "--execs",
+            "100",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves", "--target", "clamp", "--native", "--execs", "100",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "clamp",
+            "--native",
+            "--differential",
+            "clamp",
+            "--execs",
+            "50",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["magic.ves", "--target", "unlock", "--native-coverage"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "magic.ves",
+            "--target",
+            "gate",
+            "--native-coverage",
+            "--execs",
+            "3000",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "magic.ves",
+            "--target",
+            "unlock",
+            "--native-coverage",
+            "--random",
+            "--execs",
+            "300",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--native-coverage"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--native-coverage",
+            "--execs",
+            "300",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--differential",
+            "midpoint_drift",
+            "--native-coverage",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "magic.ves",
+            "--target",
+            "unlock",
+            "--native-coverage",
+            "--fuel",
+            "3",
+            "--execs",
+            "200",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(FUZZ_FIRST_FAILURE, FUZZ_FILES, &["regressions.ves"]),
+    after(
+        &[FUZZ_FIRST_FAILURE],
+        FUZZ_FIRST_FAILURE,
+        FUZZ_FILES,
+        &["regressions.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--regressions",
+            "broken.ves",
+        ],
+        FUZZ_BROKEN_FILES,
+        &["broken.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--regressions",
+            "nodir/regressions.ves",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--regressions", "."],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "clamp",
+            "--differential",
+            "clamp",
+            "--regressions",
+            "regressions.ves",
+        ],
+        FUZZ_FILES,
+        &["regressions.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--native-coverage",
+            "--regressions",
+            "native.ves",
+        ],
+        FUZZ_FILES,
+        &["native.ves"],
+    ),
+    with_files(FUZZ_FIRST_RUN, FUZZ_FILES, &[]),
+    after(&[FUZZ_FIRST_RUN], FUZZ_FIRST_RUN, FUZZ_FILES, &[]),
+    after(
+        &[FUZZ_FIRST_RUN],
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--execs",
+            "100",
+            "--corpus",
+            "corpus",
+            "--seed",
+            "3",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "corpus"],
+        FUZZ_CORPUS_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint",
+            "--corpus",
+            "corpus",
+            "--regressions",
+            "regressions.ves",
+        ],
+        FUZZ_CORPUS_FILES,
+        &["regressions.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--target",
+            "midpoint_safe",
+            "--corpus",
+            "corpus",
+            "--execs",
+            "50",
+        ],
+        FUZZ_CORPUS_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "c"],
+        FUZZ_BAD_CORPUS_FILES[0],
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "c"],
+        FUZZ_BAD_CORPUS_FILES[1],
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "c"],
+        FUZZ_BAD_CORPUS_FILES[2],
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "c"],
+        FUZZ_BAD_CORPUS_FILES[3],
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--target", "midpoint", "--corpus", "fuzz.ves"],
+        FUZZ_FILES,
+        &[],
+    ),
+];
+
+const REFUTE_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["fuzz.ves", "--help", "--bogus"]),
+    args(&[]),
+    with_files(&["fuzz.ves"], FUZZ_FILES, &[]),
+    with_files(&["--contract", "positive"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--contract"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--requires"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--bogus"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--native"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--random"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "other.ves", "--contract", "positive"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--execs", "0"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--seed", "nope"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--contract", "nosuch"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--contract", "clamp"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--contract", "takes_tuple"], FUZZ_FILES, &[]),
+    with_files(&["missing.ves", "--contract", "positive"], FUZZ_FILES, &[]),
+    with_files(
+        &["broken.ves", "--contract", "positive"],
+        FUZZ_BROKEN_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "not_magic",
+            "--requires",
+            "nosuch",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "not_magic", "--requires", "clamp"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "min_is_at_most_a"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--refute",
+            "--target",
+            "min_is_at_most_a",
+            "--execs",
+            "50",
+            "--seed",
+            "9",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--contract", "not_magic"], FUZZ_FILES, &[]),
+    with_files(&["fuzz.ves", "--contract", "positive"], FUZZ_FILES, &[]),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--seed", "0x2a"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "not_magic",
+            "--requires",
+            "positive",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "square_is_nonnegative"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(&["fuzz.ves", "--contract", "small_square"], FUZZ_FILES, &[]),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "small_square",
+            "--native-coverage",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "not_magic",
+            "--native-coverage",
+            "--execs",
+            "800",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "min_is_at_most_a",
+            "--native-coverage",
+            "--execs",
+            "300",
+        ],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &["fuzz.ves", "--contract", "positive", "--fuel", "2"],
+        FUZZ_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "refuted.ves",
+        ],
+        FUZZ_FILES,
+        &["refuted.ves"],
+    ),
+    after(
+        &[&[
+            "fuzz.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "refuted.ves",
+        ]],
+        &[
+            "fuzz.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "refuted.ves",
+        ],
+        FUZZ_FILES,
+        &["refuted.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "small_square",
+            "--regressions",
+            "refuted.ves",
+        ],
+        FUZZ_FILES,
+        &["refuted.ves"],
+    ),
+    with_files(
+        &[
+            "fuzz.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "broken.ves",
+        ],
+        FUZZ_BROKEN_FILES,
+        &["broken.ves"],
+    ),
+];
+
+/// The source file and the card of a `vesper-shot` case.
+const SHOT_FILE: &str = "a.ves";
+const SHOT_OUTPUT: &str = "out.svg";
+
+/// A program whose queries the checker answers (a binding site, from the
+/// hover table) and whose caret lines point at tokens.
+const SHOT_QUERY: &[u8] = b"fn add(a: u64, b: u64) -> u64 {\n    let c = wrapping_add(a, b);\n      //^?\n    c\n}\nfn main() -> u64 {\n    let x = add(1, 2);\n      //^?\n    x\n}\n";
+/// The checker answers nothing for `add`; the author's fallback is shown.
+const SHOT_FALLBACK: &[u8] = b"fn add(a: u64, b: u64) -> u64 {\n    wrapping_add(a, b)\n}\nfn main() -> u64 {\n    add(1, 2)\n//  ^? an author's fallback\n}\n";
+const SHOT_NOTES: &[u8] = b"@shot(title = 'notes <&>', theme = \"dawn\", dpi = 2,)\nfn main() -> u64 {\n    let x = 1; //^! trailing note\n    //  ^! a note under x\n    x\n}\n";
+const SHOT_COUNTER: &[u8] = b"@shot(title = 'counter.vsp \xe2\x80\x94 a linear effect with handler state')\nlinear effect Counter {\n    fn next() -> i64;\n}\n\nfn main() -> i64 {\n    handle Fail[ArithOverflow] in {\n        handle Counter state counter = 0 in {\n            Counter::next() + Counter::next()\n        } with {\n            return (value, counter) => value + counter,\n            next(counter, resume) => resume(counter, wrapping_add(counter, 1)), //^! one-shot resume\n        }\n    } with {\n        return value => value,\n        raise(overflow, resume) => -1,\n    }\n}\n";
+const SHOT_LIGATURES: &[u8] = b"fn f(a: i64, b: i64) -> bool {\n    a != b && a <= b || a >= b || a == b => a -> b :: c .. d |> e <- f /* g */ // h\n}\n";
+const SHOT_UNICODE: &[u8] = "fn \u{e9}\u{e8}() -> u64 {\n    // \u{a7} \u{2190} \u{ab} \u{bb} \u{1f980} \u{2227} \u{2192} \u{b7} \u{ac} \u{3b1}\n    let s = \"caf\u{e9} \u{1f600}\";\n    0\n}\n".as_bytes();
+const SHOT_TABS: &[u8] = b"fn main() {\n\tlet x = 1;\n\t\tlet y\t= 2;\n}\n";
+const SHOT_CRLF: &[u8] = b"fn main() {\r\n    let x = 1;\r\n    //  ^! note\r\n}\r\n";
+const SHOT_BLANKS: &[u8] = b"\n\n  \nfn a() {}\n\n\nfn b() {}\n\n\n";
+const SHOT_NO_NEWLINE: &[u8] = b"fn a() {}";
+const SHOT_CHECK_FAILS: &[u8] = b"fn main() -> i64 { let x: i64 = \"s\"; x }\n";
+const SHOT_SYNTAX_FAILS: &[u8] = b"fn a( {\n";
+const SHOT_VERIFY_OK: &[u8] = b"fn main() -> u64 {\n    0\n}\n";
+const SHOT_VERIFY_RUNTIME: &[u8] = b"fn main() -> u64 {\n    1\n}\n";
+const SHOT_VERIFY_FENCE: &[u8] = b"fn main() {\n  ```\n}\n";
+const SHOT_VERIFY_TILDE: &[u8] = b"fn main() {\n    ~~~\n}\n";
+const SHOT_STRING_DIRECTIVE: &[u8] = b"fn main() {\n    let s = \"\n    //^? not a directive\n\";\n    /* \n    //^! nor this\n    */\n}\n";
+const SHOT_NOT_UTF8: &[u8] = b"fn \xff() {}\n";
+
+/// The sources of the directive errors and their limits.
+const SHOT_BAD_SOURCES: &[&[u8]] = &[
+    b"",
+    b"\n\n",
+    b"@shot(title = 'only a header')\n",
+    b"@shot(title = 'a')\n@shot(title = 'b')\nfn a() {}\n",
+    b"fn a() {}\n@shot(title = 'late')\n",
+    b"@shot(\nfn a() {}\n",
+    b"@shot title = 'x')\nfn a() {}\n",
+    b"@shot(theme = \"midnight\")\nfn a() {}\n",
+    b"@shot(dpi = 0)\nfn a() {}\n",
+    b"@shot(dpi = 5)\nfn a() {}\n",
+    b"@shot(dpi = x)\nfn a() {}\n",
+    b"@shot(colour = 'red')\nfn a() {}\n",
+    b"@shot(title = unquoted)\nfn a() {}\n",
+    b"@shot(title = 'open)\nfn a() {}\n",
+    b"@shot(title = 'a', title = 'b')\nfn a() {}\n",
+    b"@shot(title = 'a' theme = 'dusk')\nfn a() {}\n",
+    b"@shot()\nfn a() {}\n",
+    b"@shot(title = 'esc \\' \\\\ \\n')\nfn a() {}\n",
+    b"//^! no code above\nfn a() {}\n",
+    b"fn a() {}\n\n//^! blank above\n",
+    b"fn a() {}\n   //^! beyond the end of the line above here\n",
+    b"fn a() {}\n//  ^! \n",
+    b"fn a() {}  //^? trailing query\n",
+    b"fn a() {}  //^!\n",
+    b"fn a() {}\n//^?\n",
+    b"fn a() {\n// ^?\n}\n",
+    b"fn a() {}\x01\n",
+    b"fn a() {}\x7f\n",
+    b"fn a() {}\n\xc2\x85\n",
+];
+
+/// Sources that run into a limit, built at run time.
+fn shot_limit_sources() -> Vec<&'static [u8]> {
+    let mut sources: Vec<&'static [u8]> = vec![];
+    let lines = |n: usize| -> String { (0..n).map(|i| format!("fn f{i}() {{}}\n")).collect() };
+    sources.push(Box::leak(lines(400).into_bytes().into_boxed_slice()));
+    sources.push(Box::leak(lines(401).into_bytes().into_boxed_slice()));
+    sources.push(Box::leak(
+        format!("{}\n", "x".repeat(320))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("{}\n", "x".repeat(321))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("{}\n", "\u{e9}".repeat(321))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    let notes = |n: usize| -> String {
+        let mut text = String::from("fn a() {}\n");
+        for _ in 0..n {
+            text.push_str("//  ^! note\n");
+        }
+        text
+    };
+    sources.push(Box::leak(notes(32).into_bytes().into_boxed_slice()));
+    sources.push(Box::leak(notes(33).into_bytes().into_boxed_slice()));
+    sources.push(Box::leak(
+        format!("fn a() {{}}\n//^! {}\n", "n".repeat(160))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("fn a() {{}}\n//^! {}\n", "n".repeat(161))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("@shot(title = '{}')\nfn a() {{}}\n", "t".repeat(160))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    sources.push(Box::leak(
+        format!("@shot(title = '{}')\nfn a() {{}}\n", "t".repeat(161))
+            .into_bytes()
+            .into_boxed_slice(),
+    ));
+    // The file size ceiling, 64 KiB: at it and one byte over.
+    let mut at_limit = vec![b'\n'; 65536];
+    at_limit[..9].copy_from_slice(b"fn a() {}");
+    sources.push(Box::leak(at_limit.into_boxed_slice()));
+    sources.push(Box::leak(vec![b'\n'; 65537].into_boxed_slice()));
+    sources
+}
+
+/// Each way of drawing a card that works from any source.
+const SHOT_FORMATS: &[&[&str]] = &[
+    &["--no-cache"],
+    &["--no-cache", "--json"],
+    &["--no-cache", "--theme", "dawn", "--embed-font"],
+    &[
+        "--no-cache",
+        "--dpi",
+        "2",
+        "--title",
+        "A <b> & \"c\"",
+        "--json",
+    ],
+];
+
+/// The cases that vary in the source: each format over the sources that
+/// render, and the sources that do not.
+fn shot_generated() -> Vec<Case> {
+    let drawn: [&'static [u8]; 15] = [
+        SHOT_QUERY,
+        SHOT_FALLBACK,
+        SHOT_NOTES,
+        SHOT_COUNTER,
+        SHOT_LIGATURES,
+        SHOT_UNICODE,
+        SHOT_TABS,
+        SHOT_CRLF,
+        SHOT_BLANKS,
+        SHOT_NO_NEWLINE,
+        SHOT_CHECK_FAILS,
+        SHOT_SYNTAX_FAILS,
+        SHOT_STRING_DIRECTIVE,
+        SHOT_VERIFY_OK,
+        SHOT_VERIFY_RUNTIME,
+    ];
+    let mut cases = vec![];
+    for source in drawn {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for format in SHOT_FORMATS {
+            let mut args: Vec<&'static str> = format.to_vec();
+            args.extend([SHOT_FILE, "-o", SHOT_OUTPUT]);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[SHOT_OUTPUT]));
+        }
+    }
+    // The doctest verdict: passing, failing the run, failing the check, and
+    // a fence in the example.
+    for source in [
+        SHOT_VERIFY_OK,
+        SHOT_VERIFY_RUNTIME,
+        SHOT_CHECK_FAILS,
+        SHOT_SYNTAX_FAILS,
+        SHOT_VERIFY_FENCE,
+        SHOT_VERIFY_TILDE,
+        SHOT_QUERY,
+        SHOT_FALLBACK,
+        SHOT_COUNTER,
+    ] {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for extra in [
+            &["--verify"][..],
+            &["--verify", "--json", "--theme", "dawn"][..],
+        ] {
+            let mut args: Vec<&'static str> = vec!["--no-cache"];
+            args.extend(extra);
+            args.extend([SHOT_FILE, "-o", SHOT_OUTPUT]);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[SHOT_OUTPUT]));
+        }
+    }
+    let mut bad: Vec<&'static [u8]> = SHOT_BAD_SOURCES.to_vec();
+    bad.extend(shot_limit_sources());
+    bad.push(SHOT_NOT_UTF8);
+    for source in bad {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        cases.push(with_files(
+            &["--no-cache", SHOT_FILE, "-o", SHOT_OUTPUT],
+            files,
+            &[SHOT_OUTPUT],
+        ));
+    }
+    cases
+}
+
+const SHOT_SOURCE_FILES: &[(&str, &[u8])] = &[(SHOT_FILE, SHOT_QUERY)];
+
+const SHOT_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--help", "--bogus"]),
+    args(&["--bogus", "--help"]),
+    args(&["--theme", "midnight", "-h"]),
+    args(&[]),
+    args(&["-o"]),
+    args(&["-o", "a.svg"]),
+    args(&[SHOT_FILE]),
+    args(&[SHOT_FILE, "-o"]),
+    args(&["-o", "a.svg", "-o", "b.svg", SHOT_FILE]),
+    args(&["--theme"]),
+    args(&["--theme", "midnight", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi"]),
+    args(&["--dpi", "0", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi", "5", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi", "-1", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi", "x", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--dpi", "", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--title"]),
+    args(&["--store"]),
+    args(&["--store", "s", "--no-cache", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--no-cache", "--store", "s", SHOT_FILE, "-o", "x.svg"]),
+    args(&["--bogus", SHOT_FILE]),
+    args(&["-x"]),
+    args(&["-"]),
+    args(&[SHOT_FILE, "other.ves", "-o", "x.svg"]),
+    args(&["missing.ves", "-o", "x.svg"]),
+    args(&["--no-cache", "missing.ves", "-o", "x.svg"]),
+    args(&["--no-cache", ".", "-o", "x.svg"]),
+    args(&["--no-cache", "", "-o", "x.svg"]),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x.png.txt"],
+        SHOT_SOURCE_FILES,
+        &["x.png.txt"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x"],
+        SHOT_SOURCE_FILES,
+        &["x"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", ".svg"],
+        SHOT_SOURCE_FILES,
+        &[".svg"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x.SVG"],
+        SHOT_SOURCE_FILES,
+        &["x.SVG"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x.svg/"],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "missing/dir/x.svg"],
+        SHOT_SOURCE_FILES,
+        &[],
+    ),
+    with_files(
+        &["--no-cache", SHOT_FILE, "-o", "x.svg", "--theme", "dawn"],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["-o", "x.svg", "--no-cache", "--embed-font", SHOT_FILE],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", "--output", "x.svg", SHOT_FILE, "--dpi", "3"],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", "--title", "", SHOT_FILE, "-o", "x.svg"],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &[
+            "--no-cache",
+            "--title",
+            "t",
+            "--title",
+            "u",
+            SHOT_FILE,
+            "-o",
+            "x.svg",
+        ],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &[
+            "--no-cache",
+            "--theme",
+            "dusk",
+            "--theme",
+            "dawn",
+            SHOT_FILE,
+            "-o",
+            "x.svg",
+        ],
+        SHOT_SOURCE_FILES,
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", "dir/a.ves", "-o", "x.svg"],
+        &[("dir/a.ves", SHOT_QUERY)],
+        &["x.svg"],
+    ),
+    with_files(
+        &["--no-cache", "dir/", "-o", "x.svg"],
+        &[("dir/a.ves", SHOT_QUERY)],
+        &["x.svg"],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
     Tool {
+        name: "fuzz",
+        rust: None,
+        package: "vesper-tool-fuzz",
+        cases: FUZZ_CASES,
+        generated: no_generated,
+    },
+    Tool {
+        name: "refute",
+        rust: None,
+        package: "vesper-tool-refute",
+        cases: REFUTE_CASES,
+        generated: no_generated,
+    },
+    Tool {
         name: "simd",
-        rust: Some(env!("CARGO_BIN_EXE_vesper-simd")),
+        rust: None,
         package: "vesper-tool-simd",
         cases: SIMD_CASES,
         generated: no_generated,
@@ -3457,8 +4692,22 @@ const TOOLS: &[Tool] = &[
         generated: no_generated,
     },
     Tool {
+        name: "shot",
+        rust: None,
+        package: "vesper-tool-shot",
+        cases: SHOT_CASES,
+        generated: shot_generated,
+    },
+    Tool {
+        name: "highlight",
+        rust: None,
+        package: "vesper-tool-highlight",
+        cases: HIGHLIGHT_CASES,
+        generated: highlight_generated,
+    },
+    Tool {
         name: "attest",
-        rust: Some(env!("CARGO_BIN_EXE_vesper-attest")),
+        rust: None,
         package: "vesper-tool-attest",
         cases: ATTEST_CASES,
         generated: no_generated,
@@ -3553,6 +4802,33 @@ fn without_staging_names(bytes: &[u8]) -> Vec<u8> {
             .take_while(|b| b.is_ascii_hexdigit() || **b == b'-')
             .count();
         rest = &rest[end + unique..];
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// What `vesper-shot --json` prints for how long the render took, which
+/// differs every run.
+const RENDER_TIME_KEY: &[u8] = b"\"render_us\":";
+const RENDER_TIME_ZERO: &[u8] = b"0";
+
+/// `bytes` with the digits after each [`RENDER_TIME_KEY`] replaced by
+/// [`RENDER_TIME_ZERO`].
+fn without_render_time(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    let mut rest = bytes;
+    while let Some(at) = rest
+        .windows(RENDER_TIME_KEY.len())
+        .position(|window| window == RENDER_TIME_KEY)
+    {
+        let end = at + RENDER_TIME_KEY.len();
+        out.extend_from_slice(&rest[..end]);
+        out.extend_from_slice(RENDER_TIME_ZERO);
+        let digits = rest[end..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        rest = &rest[end + digits..];
     }
     out.extend_from_slice(rest);
     out
@@ -3821,7 +5097,7 @@ fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
     let output = child.wait_with_output().unwrap();
     Outcome {
         status: output.status.code(),
-        stdout: without_run_dir(&output.stdout, dir),
+        stdout: without_render_time(&without_run_dir(&output.stdout, dir)),
         stderr: without_run_dir(&without_staging_names(&output.stderr), dir),
         outputs: case
             .outputs
@@ -3923,10 +5199,11 @@ mod replay {
         RedactionPolicy,
     };
 
-    const KEY: [u8; 32] = [7; 32];
+    pub const KEY: [u8; 32] = [7; 32];
     const OTHER_KEY: [u8; 32] = [9; 32];
-    const KEY_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
-    const OTHER_KEY_HEX: &str = "0909090909090909090909090909090909090909090909090909090909090909";
+    pub const KEY_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+    pub const OTHER_KEY_HEX: &str =
+        "0909090909090909090909090909090909090909090909090909090909090909";
     const PLACE: u64 = 0xab;
     const MAC_BYTES: usize = 32;
     const MAGIC_BYTES: usize = 8;
@@ -3945,15 +5222,15 @@ mod replay {
         BundleKey::new(KEY)
     }
 
-    fn recorder() -> FlightRecorder {
+    pub fn recorder() -> FlightRecorder {
         FlightRecorder::new(RecorderConfig::small()).unwrap()
     }
 
-    fn export(rec: &FlightRecorder, policy: &RedactionPolicy, metadata: &[u8]) -> Vec<u8> {
+    pub fn export(rec: &FlightRecorder, policy: &RedactionPolicy, metadata: &[u8]) -> Vec<u8> {
         Bundle::export(rec, policy, metadata, &key()).unwrap()
     }
 
-    fn plain() -> Vec<u8> {
+    pub fn plain() -> Vec<u8> {
         let mut rec = recorder();
         rec.record_effect(0, 10, 1, 2, b"first").unwrap();
         rec.record_effect(1, 20, 3, 4, b"").unwrap();
@@ -3962,7 +5239,7 @@ mod replay {
         export(&rec, &RedactionPolicy::new(), b"meta")
     }
 
-    fn lineage(finish: Option<HopKind>) -> Vec<u8> {
+    pub fn lineage(finish: Option<HopKind>) -> Vec<u8> {
         let mut rec = recorder();
         let txn = rec.mint_obligation(0, 1, 10, None).unwrap();
         rec.record_inout_write(0, 2, PLACE, 5).unwrap();
@@ -4050,7 +5327,7 @@ mod replay {
     }
 
     /// The parsed bundle, changed, sealed again under the same key.
-    fn changed(bytes: &[u8], change: impl FnOnce(&mut Bundle)) -> Vec<u8> {
+    pub fn changed(bytes: &[u8], change: impl FnOnce(&mut Bundle)) -> Vec<u8> {
         let mut bundle = Bundle::open(bytes, &key(), &BundleLimits::default()).unwrap();
         change(&mut bundle);
         bundle.seal(&key()).unwrap()
@@ -4082,7 +5359,7 @@ mod replay {
     /// A name, the bundle it starts from and the change that breaks it.
     type Damage<'a> = (&'a str, &'a [u8], fn(&mut Bundle));
 
-    fn files() -> Vec<(String, Vec<u8>)> {
+    pub fn files() -> Vec<(String, Vec<u8>)> {
         let lineage_open = lineage(Some(HopKind::SinkMove));
         let lineage_leak = lineage(Some(HopKind::Leak));
         let lineage_done = lineage(Some(HopKind::UnpackDischarge));
@@ -4407,7 +5684,12 @@ mod replay {
         cases
     }
 
-    fn run_owned(exe: &Path, args: &[String], files: &[(String, Vec<u8>)], dir: &Path) -> Outcome {
+    pub fn run_owned(
+        exe: &Path,
+        args: &[String],
+        files: &[(String, Vec<u8>)],
+        dir: &Path,
+    ) -> Outcome {
         let _ = fs::remove_dir_all(dir);
         fs::create_dir_all(dir).unwrap();
         for (name, bytes) in files {
@@ -4474,6 +5756,614 @@ mod replay {
             );
         }
         goldens.finish("replay", &mut differences);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            differences.is_empty(),
+            "{} of {compared} differ:\n{}",
+            differences.len(),
+            differences.join("\n")
+        );
+        // The table must exercise both outcomes, or an empty comparison passes.
+        assert!(
+            succeeded >= MIN_OK_CASES && failed >= MIN_FAILED_CASES,
+            "{succeeded} ok, {failed} failed"
+        );
+    }
+}
+
+/// `vesper-top`: reads traces, Chrono bundles and modules. The traces are
+/// written here, the bundles come from `vesper_chrono` (those of the replay
+/// tests, and scheduler recordings), the modules are small sources. A run of a
+/// module measures its own time, so the digits of its output are masked.
+mod top {
+    use super::replay::{self, KEY_HEX};
+    use super::*;
+    use vesper_chrono::{
+        Bundle, HopKind, RedactionPolicy,
+        simpulse::{SimPulseTap, TraceEvent},
+    };
+
+    /// How many of the cases succeed and fail, at least.
+    const MIN_OK_CASES: usize = 60;
+    const MIN_FAILED_CASES: usize = 60;
+    /// The reserved effect id of a scheduler record.
+    const EFFECT_SCHEDULER: u16 = 0xFFF3;
+    /// What stands for a run of digits in a masked output.
+    const MASKED_DIGITS: u8 = b'#';
+
+    fn fiber(
+        id: u64,
+        status: &str,
+        (run, idle): (u64, u64),
+        wake: &str,
+        effects: &str,
+        obligations: &str,
+        wait: &str,
+    ) -> String {
+        format!(
+            r#"{{"fiber_id":{id},"worker_core":{core},"status":"{status}","run_ns":{run},"idle_ns":{idle},"wake_to_poll_ns":[{wake}],"effect_stack":[{effects}],"obligations":[{obligations}]{wait}}}"#,
+            core = id % 3
+        )
+    }
+
+    fn snapshot(source: &str, extra: &str, fibers: &[String]) -> Vec<u8> {
+        format!(
+            r#"{{"schema_version":1,"source":"{source}"{extra},"fibers":[{}]}}"#,
+            fibers.join(",")
+        )
+        .into_bytes()
+    }
+
+    fn traces() -> Vec<(String, Vec<u8>)> {
+        let cyc = [
+            fiber(
+                1,
+                "parked",
+                (1000, 9000),
+                "10,900,2000,50000,3000000",
+                r#""Net","Fs""#,
+                r#"{"obligation_id":7,"kind":"Socket","parked":true,"waiting_on_obligation":8}"#,
+                "",
+            ),
+            fiber(
+                2,
+                "parked",
+                (300, 100),
+                "5",
+                "",
+                r#"{"obligation_id":8,"kind":"Lock","parked":true,"waiting_on_fiber":1},{"obligation_id":9,"kind":"File"}"#,
+                r#","waiting_on_fiber":3"#,
+            ),
+            fiber(
+                3,
+                "running",
+                (0, 0),
+                "",
+                r#""Clock""#,
+                "",
+                r#","waiting_on_fiber":2"#,
+            ),
+            fiber(
+                4,
+                "completed",
+                (7, 0),
+                "999,1000,9999,10000,99999,100000,999999,1000000",
+                "",
+                "",
+                "",
+            ),
+        ];
+        let quiet = [
+            fiber(10, "runnable", (400, 600), "1,2,3", "", "", ""),
+            fiber(2, "completed", (5, 5), "", r#""A","B","C""#, "", ""),
+        ];
+        let mut out: Vec<(String, Vec<u8>)> = vec![
+            ("cycle.json".into(), snapshot("demo", "", &cyc)),
+            ("quiet.json".into(), snapshot("demo", "", &quiet)),
+            ("truncated.json".into(), snapshot("demo", r#","observer_truncated":true"#, &quiet)),
+            ("nosource.json".into(), snapshot("", "", &quiet)),
+            ("empty.json".into(), snapshot("none", "", &[])),
+            (
+                "unicode.json".into(),
+                snapshot(
+                    "caf\u{e9} \\\"q\\\" \\u0001",
+                    "",
+                    &[fiber(
+                        1,
+                        "parked",
+                        (1, 1),
+                        "",
+                        r#""éffect","tab\there""#,
+                        r#"{"obligation_id":1,"kind":"kéy\\n","parked":true}"#,
+                        "",
+                    )],
+                ),
+            ),
+            (
+                "selfwait.json".into(),
+                snapshot(
+                    "self",
+                    "",
+                    &[fiber(1, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":1"#)],
+                ),
+            ),
+            (
+                "two_cycles.json".into(),
+                snapshot(
+                    "two",
+                    "",
+                    &[
+                        fiber(1, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":2"#),
+                        fiber(2, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":1"#),
+                        fiber(3, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":4"#),
+                        fiber(4, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":5"#),
+                        fiber(5, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":3"#),
+                        fiber(6, "parked", (1, 1), "", "", "", r#","waiting_on_fiber":3"#),
+                    ],
+                ),
+            ),
+            (
+                "dense.json".into(),
+                snapshot(
+                    "dense",
+                    "",
+                    &(1..=5)
+                        .map(|id| {
+                            let others: Vec<String> = (1..=5u64)
+                                .filter(|o| *o != id)
+                                .map(|o| {
+                                    format!(
+                                        r#"{{"obligation_id":{},"kind":"L","parked":true,"waiting_on_fiber":{o}}}"#,
+                                        id * 10 + o
+                                    )
+                                })
+                                .collect();
+                            fiber(id, "parked", (10, 10), "", "", &others.join(","), "")
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            (
+                "dup_ids.json".into(),
+                snapshot(
+                    "dup",
+                    "",
+                    &[
+                        fiber(2, "parked", (1, 1), "", "", r#"{"obligation_id":5,"kind":"A"}"#, ""),
+                        fiber(1, "parked", (2, 2), "", "", r#"{"obligation_id":5,"kind":"B","waiting_on_obligation":5}"#, ""),
+                        fiber(2, "completed", (3, 3), "", "", "", ""),
+                    ],
+                ),
+            ),
+            (
+                "maxnum.json".into(),
+                snapshot(
+                    "max",
+                    "",
+                    &[
+                        fiber(u64::MAX, "running", (u64::MAX, u64::MAX), "18446744073709551615,0", "", "", ""),
+                        fiber(1, "running", (u64::MAX, 1), "", "", "", ""),
+                    ],
+                ),
+            ),
+        ];
+        let text = |name: &str, body: &str| (name.to_string(), body.as_bytes().to_vec());
+        out.extend([
+            text("bad_syntax.json", "{"),
+            text("bad_empty.json", ""),
+            text("bad_array.json", "[]"),
+            text("bad_version.json", r#"{"schema_version":2,"fibers":[]}"#),
+            text("bad_version0.json", r#"{"schema_version":0,"fibers":[]}"#),
+            text("bad_version_big.json", r#"{"schema_version":4294967296,"fibers":[]}"#),
+            text("bad_missing.json", r#"{"schema_version":1}"#),
+            text("bad_missing_fiber.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1}]}"#),
+            text("bad_unknown.json", r#"{"schema_version":1,"fibers":[],"extra":1}"#),
+            text("bad_unknown_fiber.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"zzz":0}]}"#),
+            text("bad_status.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"sleeping","run_ns":1,"idle_ns":1}]}"#),
+            text("bad_status_type.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":3,"run_ns":1,"idle_ns":1}]}"#),
+            text("bad_core.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"worker_core":65536,"status":"parked","run_ns":1,"idle_ns":1}]}"#),
+            text("bad_negative.json", r#"{"schema_version":1,"fibers":[{"fiber_id":-1,"status":"parked","run_ns":1,"idle_ns":1}]}"#),
+            text("bad_float.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1.5,"status":"parked","run_ns":1,"idle_ns":1}]}"#),
+            text("bad_type.json", r#"{"schema_version":"1","fibers":[]}"#),
+            text("bad_dup.json", r#"{"schema_version":1,"schema_version":1,"fibers":[]}"#),
+            text("bad_trailing.json", r#"{"schema_version":1,"fibers":[]} x"#),
+            text("bad_wake.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"wake_to_poll_ns":[1,"a"]}]}"#),
+            text("bad_effect.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"effect_stack":[1]}]}"#),
+            text("bad_ob.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"obligations":[{"obligation_id":1}]}]}"#),
+            text("bad_ob_unknown.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"obligations":[{"obligation_id":1,"kind":"k","q":1}]}]}"#),
+            text("bad_null.json", r#"{"schema_version":1,"fibers":null}"#),
+            text("bad_option.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"waiting_on_fiber":"x"}]}"#),
+            text("null_option.json", r#"{"schema_version":1,"fibers":[{"fiber_id":1,"status":"parked","run_ns":1,"idle_ns":1,"waiting_on_fiber":null}]}"#),
+            text("spaced.json", " \n{ \"schema_version\" : 1 , \"source\" : \"s\" , \"fibers\" : [ ] }\n"),
+            ("bad_utf8.json".into(), b"{\"schema_version\":1,\"source\":\"\xff\",\"fibers\":[]}".to_vec()),
+        ]);
+        out
+    }
+
+    fn sources() -> Vec<(String, Vec<u8>)> {
+        let text = |name: &str, body: &str| (name.to_string(), body.as_bytes().to_vec());
+        vec![
+            text("ok.ves", "fn main() -> u64 {\n    7\n}\n"),
+            text(
+                "other.ves",
+                "fn go() -> u64 {\n    1\n}\nfn main() -> u64 {\n    2\n}\n",
+            ),
+            text("syntax.ves", "fn main( {\n"),
+            text("semantic.ves", "fn main() -> u64 {\n    missing\n}\n"),
+            text("args.ves", "fn main(x: u64) -> u64 {\n    x\n}\n"),
+            text(
+                "linear.ves",
+                "linear struct Ticket {}\nfn main() -> Ticket {\n    Ticket {}\n}\n",
+            ),
+            ("bad_utf8.ves".into(), b"fn main() {\xff}\n".to_vec()),
+            (
+                "incomplete_utf8.ves".into(),
+                b"fn main() { \xe2\x82".to_vec(),
+            ),
+        ]
+    }
+
+    fn event(json: &str) -> TraceEvent {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn scheduler_bundle() -> Vec<u8> {
+        let mut rec = replay::recorder();
+        let steps: &[(u64, &str)] = &[
+            (0, r#"{"Spawn":{"task":1,"at_ns":0}}"#),
+            (0, r#"{"Spawn":{"task":2,"at_ns":0}}"#),
+            (0, r#"{"Spawn":{"task":3,"at_ns":0}}"#),
+            (5, r#"{"Dispatch":{"task":1,"at_ns":5,"round":1}}"#),
+            (100, r#"{"Yield":{"task":1,"at_ns":100}}"#),
+            (2000, r#"{"Dispatch":{"task":1,"at_ns":2000,"round":2}}"#),
+            (
+                2500,
+                r#"{"Sleep":{"task":1,"completion":1,"deadline_ns":9000}}"#,
+            ),
+            (3000, r#"{"Dispatch":{"task":2,"at_ns":3000,"round":3}}"#),
+            (
+                3500,
+                r#"{"SubmitIo":{"task":2,"completion":2,"scheduled":null}}"#,
+            ),
+            (9000, r#"{"ClockAdvance":{"from_ns":3500,"to_ns":9000}}"#),
+            (
+                9000,
+                r#"{"TimerElapsed":{"task":1,"completion":1,"at_ns":9000}}"#,
+            ),
+            (
+                9000,
+                r#"{"IoCompleted":{"task":2,"completion":2,"at_ns":9000,"result":{"Success":{"bytes":3}}}}"#,
+            ),
+            (9100, r#"{"Dispatch":{"task":1,"at_ns":9100,"round":4}}"#),
+            (9200, r#"{"CancelRequested":{"task":3,"at_ns":9200}}"#),
+            (9300, r#"{"Dispatch":{"task":3,"at_ns":9300,"round":5}}"#),
+            (20000, r#"{"Finish":{"task":3,"at_ns":20000}}"#),
+            (
+                50000,
+                r#"{"Sleep":{"task":4,"completion":3,"deadline_ns":99}}"#,
+            ),
+            (50001, r#"{"ClockAdvance":{"from_ns":30000,"to_ns":40000}}"#),
+            (50002, r#"{"Spawn":{"task":4,"at_ns":40000}}"#),
+            (
+                12_000_000,
+                r#"{"Dispatch":{"task":4,"at_ns":12040000,"round":6}}"#,
+            ),
+            (
+                12_100_000,
+                r#"{"Dispatch":{"task":4,"at_ns":12100000,"round":7}}"#,
+            ),
+            (
+                12_200_000,
+                r#"{"SubmitIo":{"task":4,"completion":4,"scheduled":[5,{"Error":{"code":-3}}]}}"#,
+            ),
+            (
+                12_300_000,
+                r#"{"IoCompleted":{"task":4,"completion":4,"at_ns":12300000,"result":"Cancelled"}}"#,
+            ),
+            (12_400_000, r#"{"Finish":{"task":2,"at_ns":12400000}}"#),
+        ];
+        for (time_ns, json) in steps {
+            SimPulseTap::record_event(&mut rec, *time_ns, &event(json)).unwrap();
+        }
+        rec.record_effect(7, 13_000_000, 0x1234, 1, b"io").unwrap();
+        rec.record_effect(7, 13_000_001, 0x0001, 1, b"io").unwrap();
+        rec.record_inout_write(8, 13_000_002, 0xab, 9).unwrap();
+        let open = rec.mint_obligation(7, 13_000_003, 1, None).unwrap();
+        rec.record_obligation_hop(
+            7,
+            13_000_004,
+            open,
+            HopKind::ChannelHandoff { to_fiber: 3 },
+            2,
+        )
+        .unwrap();
+        let moved = rec.mint_obligation(9, 13_000_005, 3, None).unwrap();
+        rec.record_obligation_hop(9, 13_000_006, moved, HopKind::SinkMove, 4)
+            .unwrap();
+        let done = rec.mint_obligation(1, 13_000_007, 5, None).unwrap();
+        rec.record_obligation_hop(1, 13_000_008, done, HopKind::UnpackDischarge, 6)
+            .unwrap();
+        replay::export(&rec, &RedactionPolicy::new(), b"sched")
+    }
+
+    /// `base` with the payload of its first scheduler record replaced.
+    fn with_payload(base: &[u8], payload: &[u8]) -> Vec<u8> {
+        replay::changed(base, |b: &mut Bundle| {
+            let record = b
+                .records
+                .iter_mut()
+                .find(|r| r.effect_id == EFFECT_SCHEDULER)
+                .unwrap();
+            record.payload = payload.to_vec();
+        })
+    }
+
+    fn bundles() -> Vec<(String, Vec<u8>)> {
+        let base = scheduler_bundle();
+        let mut out: Vec<(String, Vec<u8>)> = vec![("sched.vchrono".into(), base.clone())];
+        for (name, payload) in [
+            ("garbage", &b"not json"[..]),
+            ("missing", br#"{"Spawn":{"task":1}}"#),
+            ("unknown", br#"{"Spawn":{"task":1,"at_ns":2,"x":3}}"#),
+            ("duplicate", br#"{"Spawn":{"task":1,"task":2,"at_ns":2}}"#),
+            ("seqform", br#"{"Spawn":[1,2]}"#),
+            ("seqshort", br#"{"Spawn":[1]}"#),
+            ("variant", br#"{"Wake":{"task":1,"at_ns":2}}"#),
+            ("two_keys", br#"{"Spawn":{"task":1,"at_ns":2},"Yield":{"task":1,"at_ns":2}}"#),
+            ("float", br#"{"Spawn":{"task":1,"at_ns":2.5}}"#),
+            ("negative", br#"{"Spawn":{"task":-1,"at_ns":2}}"#),
+            ("clock", br#"{"ClockAdvance":{"from_ns":1,"to_ns":2}}"#),
+            ("scheduled_bad", br#"{"SubmitIo":{"task":1,"completion":1,"scheduled":[5]}}"#),
+            ("result_bad", br#"{"IoCompleted":{"task":1,"completion":1,"at_ns":5,"result":{"Error":{"code":4294967296}}}}"#),
+            ("result_unit", br#"{"IoCompleted":{"task":1,"completion":1,"at_ns":5,"result":{"Cancelled":null}}}"#),
+            ("trailing", br#"{"Spawn":{"task":1,"at_ns":2}} x"#),
+            ("empty", b""),
+        ] {
+            out.push((format!("sched_{name}.vchrono"), with_payload(&base, payload)));
+        }
+        out
+    }
+
+    fn files() -> Vec<(String, Vec<u8>)> {
+        let mut files = replay::files();
+        files.extend(traces());
+        files.extend(sources());
+        files.extend(bundles());
+        files
+    }
+
+    fn cases() -> Vec<Vec<String>> {
+        let mut cases: Vec<Vec<String>> = Vec::new();
+        let mut add = |args: &[&str]| cases.push(args.iter().map(|s| (*s).to_owned()).collect());
+        for (name, _) in traces() {
+            add(&["--trace", &name]);
+            add(&["--trace", &name, "--json"]);
+            add(&["--no-banner", "--trace", &name]);
+        }
+        for name in [
+            "cycle.json",
+            "two_cycles.json",
+            "dense.json",
+            "selfwait.json",
+            "quiet.json",
+        ] {
+            add(&["--trace", name, "--fail-on-cycle", "--no-banner"]);
+            add(&["--json", "--fail-on-cycle", "--trace", name]);
+        }
+        for (name, _) in bundles() {
+            add(&["--chrono", &name, "--key", KEY_HEX, "--no-banner"]);
+            add(&["--chrono", &name, "--key", KEY_HEX, "--json"]);
+        }
+        for (name, _) in replay::files() {
+            if name.ends_with(".vchrono") {
+                add(&["--chrono", &name, "--key-file", "key.raw", "--no-banner"]);
+            }
+        }
+        add(&["--chrono", "plain.vchrono", "--key", KEY_HEX, "--json"]);
+        add(&[
+            "--chrono",
+            "open.vchrono",
+            "--key-file",
+            "key.hex",
+            "--fail-on-cycle",
+        ]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "key.upper"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "key.short"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "key.nbsp"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "key.latin1"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "other.raw"]);
+        add(&["--chrono", "plain.vchrono", "--key-file", "missing.key"]);
+        add(&["--chrono", "plain.vchrono"]);
+        add(&["--chrono", "missing.vchrono", "--key", KEY_HEX]);
+        add(&["--chrono", ".", "--key", KEY_HEX]);
+        add(&["--chrono", "plain.vchrono", "--key", "zz"]);
+        add(&[
+            "--chrono",
+            "plain.vchrono",
+            "--key",
+            &replay::OTHER_KEY_HEX.to_uppercase(),
+        ]);
+        add(&[
+            "--chrono",
+            "plain.vchrono",
+            "--key",
+            &format!(" {KEY_HEX}\t"),
+        ]);
+        add(&["--chrono", "plain.vchrono", "--key", replay::OTHER_KEY_HEX]);
+        add(&["--chrono", "plain.vchrono", "--key"]);
+        add(&["--chrono"]);
+        add(&["--chrono", "a", "--chrono", "b"]);
+        add(&["--trace", "a", "--trace", "b"]);
+        add(&["--trace"]);
+        add(&["--key-file"]);
+        add(&["--write-trace"]);
+        add(&["--entry"]);
+        add(&["--fuel"]);
+        add(&["--fuel", "x"]);
+        add(&["--fuel", "-1"]);
+        add(&["--fuel", "+5", "ok.ves"]);
+        add(&["--fuel", "18446744073709551616", "ok.ves"]);
+        add(&["--help"]);
+        add(&["-h", "--bogus"]);
+        add(&["--bogus", "--help"]);
+        add(&["--bogus"]);
+        add(&["-x"]);
+        add(&["-"]);
+        add(&[]);
+        add(&["a.ves", "b.ves"]);
+        add(&["--trace", "quiet.json", "ok.ves"]);
+        add(&[
+            "--trace",
+            "quiet.json",
+            "--chrono",
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+        ]);
+        add(&["--trace", "missing.json"]);
+        add(&["--trace", "."]);
+        add(&["--trace", "quiet.json", "--write-trace", "copy.json"]);
+        add(&[
+            "--trace",
+            "cycle.json",
+            "--write-trace",
+            "copy.json",
+            "--json",
+        ]);
+        add(&["--trace", "nosource.json", "--write-trace", "copy.json"]);
+        add(&["--trace", "truncated.json", "--write-trace", "copy.json"]);
+        add(&["--trace", "unicode.json", "--write-trace", "copy.json"]);
+        add(&["--trace", "maxnum.json", "--write-trace", "copy.json"]);
+        add(&["--trace", "null_option.json", "--write-trace", "copy.json"]);
+        add(&[
+            "--chrono",
+            "sched.vchrono",
+            "--key",
+            KEY_HEX,
+            "--write-trace",
+            "copy.json",
+        ]);
+        add(&[
+            "--trace",
+            "quiet.json",
+            "--write-trace",
+            "no_such_dir/copy.json",
+        ]);
+        for source in [
+            "ok.ves",
+            "other.ves",
+            "syntax.ves",
+            "semantic.ves",
+            "args.ves",
+            "linear.ves",
+            "bad_utf8.ves",
+            "incomplete_utf8.ves",
+            "missing.ves",
+            ".",
+        ] {
+            add(&[source, "--no-banner"]);
+            add(&[source, "--json"]);
+            add(&[source, "--entry", "go", "--json"]);
+            add(&[source, "--entry", "nope"]);
+            add(&[
+                source,
+                "--fuel",
+                "3",
+                "--json",
+                "--write-trace",
+                "copy.json",
+            ]);
+        }
+        cases
+    }
+
+    /// The digits of `bytes` masked, for output that carries a measured time.
+    fn masked(bytes: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for &b in bytes {
+            if b.is_ascii_digit() {
+                if out.last() != Some(&MASKED_DIGITS) {
+                    out.push(MASKED_DIGITS);
+                }
+            } else {
+                out.push(b);
+            }
+        }
+        out
+    }
+
+    fn outcome(exe: &Path, args: &[String], files: &[(String, Vec<u8>)], dir: &Path) -> Outcome {
+        let mut run = replay::run_owned(exe, args, files, dir);
+        let module = args.iter().any(|a| a.ends_with(".ves"));
+        // The banner names the host the tool runs on.
+        let host = format!(
+            "target: {}-{} (",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        );
+        run.stdout = String::from_utf8_lossy(&run.stdout)
+            .replace(&host, "target: <host> (")
+            .into_bytes();
+        // A failed write names its staging file, which carries the process id.
+        if args.iter().any(|a| a == "no_such_dir/copy.json") {
+            run.stderr = masked(&run.stderr);
+        }
+        if module {
+            run.stdout = masked(&run.stdout);
+            run.stderr = masked(&run.stderr);
+        }
+        // The files a case writes are part of its answer.
+        run.outputs = vec![
+            fs::read(dir.join("copy.json"))
+                .ok()
+                .map(|b| if module { masked(&b) } else { b }),
+        ];
+        run
+    }
+
+    #[test]
+    fn vesper_top_matches_its_answers() {
+        let compiler = match vesper_tools::compiler::locate() {
+            Ok(path) => path,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("TEST_SRCDIR").is_none(),
+                    "no shipped compiler under Bazel: {e}"
+                );
+                eprintln!("skipped: no shipped compiler ({e})");
+                return;
+            }
+        };
+        let dir = scratch("top");
+        let exe = dir.join(format!("vesper-top{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new(&compiler)
+            .arg("build")
+            .arg(packages().join("vesper-tool-top"))
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "vesper build vesper-tool-top: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let files = files();
+        let mut differences = vec![];
+        let mut compared = 0;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        let mut goldens = golden::Goldens::load("top");
+        for (index, args) in cases().into_iter().enumerate() {
+            let vesper = outcome(&exe, &args, &files, &dir.join("vesper"));
+            compared += 1;
+            match vesper.status {
+                Some(0) => succeeded += 1,
+                _ => failed += 1,
+            }
+            goldens.expect("top", golden::row(index, &args, &vesper), &mut differences);
+        }
+        goldens.finish("top", &mut differences);
         let _ = fs::remove_dir_all(&dir);
         assert!(
             differences.is_empty(),

@@ -625,8 +625,40 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper sim-host` of the Rust-free `vesper` (#6622): the JSON line protocol of src/sim_host.rs (`load` as the Rust host answers it, the requests that need no machine), built under Stage 2 inside @vesper/cli and compared with src/sim_host.rs's `serve` by tests/self_host_sim_host.rs; its machine requests wait for the evaluator's suspension at external operations (#2053)",
     ),
     (
+        "vesper-tool-fuzz",
+        "@vesper/tool-fuzz, `vesper-fuzz` in Vesper (#7074, part of #6647): the command line, corpus and regression files over @vesper/tool-fuzz-kit, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs against the compiler's `tool-facts fuzz-serve`; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-tool-fuzz-kit",
+        "@vesper/tool-fuzz-kit, what `vesper-fuzz` and `vesper-refute` in Vesper share (#7074): the client of `vesper tool-facts fuzz-serve`, the choice source and probe, the campaign and shrink loops over @vesper/crucible's step machines and the regression writer; run through those tools by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-refute",
+        "@vesper/tool-refute, `vesper-refute` in Vesper (#7074, part of #6647): the search for a counterexample to a bool contract over @vesper/tool-fuzz-kit, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-grammar",
         "@vesper/tool-grammar, `vesper-grammar` in Vesper (#6805, part of #6647): Protobuf, DER and Arrow IPC checks over @vesper/grammar and @vesper/serde, built by the shipped compiler and compared with the Rust tool on every invocation of GRAMMAR_CASES in crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-chroma-kit",
+        "@vesper/chroma-kit, what `vesper-highlight` and `vesper-shot` written in Vesper share (#7072, part of #6647): the Tier 1 facts read from the shipped compiler's answers, the palettes and the process boundary to that compiler, built into each of them by `vesper build` and compared with the recorded answers of the Rust tools by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-shot-core",
+        "@vesper/shot-core, the card font shaper, `@shot` directive reader, card layout, SVG writer and cache key of `vesper-shot` in Vesper (#7072, part of #6647): built into that tool by `vesper build` and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-shot",
+        "@vesper/tool-shot, `vesper-shot` in Vesper (#7072, part of #6647): SVG code cards (no PNG yet) over @vesper/shot-core, with the Tier 1 facts and callout answers asked of the shipped compiler as the Rust tool does, built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; it is not in _VESPER_TOOLS until it writes PNG",
+    ),
+    (
+        "vesper-tool-highlight",
+        "@vesper/tool-highlight, `vesper-highlight` in Vesper (#7072, part of #6647): Chroma highlighting (html, ansi, json, css) over @vesper/highlight's Tier 0 classes, with the Tier 1 facts asked of the shipped compiler as the Rust tool does, built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-audit-core",
+        "@vesper/audit-core, the staged dependency audit shared by `vesper-audit` and `vesper publish` (#7073, #6647): built into vesper-audit by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-audit",
@@ -642,7 +674,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-attest",
-        "@vesper/tool-attest, `vesper-attest verify and import` in Vesper (#6809, part of #6647): built with `--link-search` for the crypto library by the shipped compiler and compared with the Rust tool on 50 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+        "@vesper/tool-attest, `vesper-attest verify and import` in Vesper (#6809, part of #6647): built with `--link-search` for the crypto library by the shipped compiler (`//:vesper_tool_attest`, shipped in `_VESPER_TOOLS` except on Windows) and checked against the recorded answers of the Rust tool on 50 invocations by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-json",
@@ -655,6 +687,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-tool-replay",
         "@vesper/tool-replay, `vesper-replay` in Vesper (#6804, #6647): the bundle reader, timeline and lineage of @vesper/chrono with the Rust tool's output texts, built by the shipped compiler and compared with the Rust tool on generated bundles by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-semver-core",
+        "@vesper/semver-core, the interface reader (serde_json's texts and positions over the Interface schema, the word-stream encoder) and the text and JSON reports of `vesper semver` and the release gate of `vesper publish` (#7073, #6647): built into vesper-tool-semver and checked through it by crates/vesper-tools/tests/vesper_tools.rs",
     ),
     (
         "vesper-tool-semver",
@@ -677,6 +713,18 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-cas, `vesper-cas` in Vesper (#6808, #6647): put-blob, put-tree, verify and materialize over @vesper/cas-store; built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-tool-chrono",
+        "@vesper/tool-chrono, what `vesper-top` shares of the Chrono bundle handling of `vesper-replay` (#7073, #6647): the bundle key, file reads and the texts of a bundle that does not open; built into vesper-top by the shipped compiler",
+    ),
+    (
+        "vesper-tool-facts",
+        "@vesper/tool-facts, the compiler services of the tools written in Vesper (crates/vesper-tools/src/compiler.rs, #7073, #6647): asks the shipped `vesper tool-facts`; built into vesper-top by the shipped compiler",
+    ),
+    (
+        "vesper-tool-top",
+        "@vesper/tool-top, `vesper-top` in Vesper (#7073, #6647): the Pulse fiber telemetry and live linear obligation inspector, built by the shipped compiler and compared with the recorded answers of the Rust tool (goldens/top.answers) by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-resolve",
         "@vesper/tool-resolve, `vesper-resolve` in Vesper (#6807): offline Loom resolution and locked validation over @vesper/loom-calculus and @vesper/loom-solver, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
@@ -691,6 +739,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-tool-traceparent",
         "@vesper/tool-traceparent, `vesper-traceparent` in Vesper (#6647): built by the shipped compiler and compared with the Rust tool on 38 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-vesperw",
+        "@vesper/vesperw, the Windows GUI-subsystem launcher in Vesper (#7036): a Windows-only executable (`windows_subsystem = \"windows\"`), built by the shipped compiler for x86_64-pc-windows-msvc; not part of the Stage 2 corpus",
     ),
     (
         "vesper-msvc",

@@ -205,6 +205,7 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
         lent.builder,
         &mut *lent.module,
         lent.readonly_data,
+        lent.trampolines,
         codegen_swap::body::FUNCTION,
         &args,
         |call| {
@@ -5449,12 +5450,102 @@ fn vesper_foreign_floats_and_validated_results_match() {
     });
 }
 
+/// Pointers to wire structs and nullable scalars (#6912): a struct marshalled
+/// through a buffer in its C layout (big-endian, narrow, signed, byte-array
+/// and nested fields; `in`, `inout` and `out`), and an `Option` of a scalar
+/// passed as `NULL` or a scratch word.
+const FFI_POINTERS_VSYS: &str = r#"sys library Ptrs (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "ptrs",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    wire struct Pair { lo: u32, hi: u32 }
+    wire struct Hdr { magic: u32be, version: u8, tag: ByteArray[3], length: u64 }
+    wire struct Inner { a: i16, b: i8, gap: ZeroPad[1] }
+    wire struct Outer { id: u32be, inner: Inner, last: u64 }
+    fn split(value: u64, nocapture out out: Pair) -> ForeignVal[i32];
+    fn hdr_sum(nocapture in h: Hdr) -> ForeignVal[u64];
+    fn hdr_bump(nocapture inout h: Hdr) -> ForeignVal[Unit];
+    fn outer_bump(nocapture inout o: Outer) -> ForeignVal[Unit];
+    fn opt_get(nocapture in p: Option[u32]) -> ForeignVal[u32];
+    fn opt_bump(nocapture inout p: Option[u32]) -> ForeignVal[Unit];
+    fn opt_narrow(nocapture inout p: Option[i16]) -> ForeignVal[Unit];
+}
+"#;
+
+const FFI_POINTERS_SOURCE: &str = r#"
+pub fn structs() -> u64 eff [Ffi[Ptrs]] {
+    let mut pair = Pair { lo: 0, hi: 0 };
+    let ok = Ptrs::split(77309411333, inout pair);
+    let mut h = Hdr { magic: 16909060, version: 5, tag: (1, 2, 3), length: 1000 };
+    let sum = Ptrs::hdr_sum(in h);
+    Ptrs::hdr_bump(inout h);
+    let (t0, _, t2) = h.tag;
+    let mut o = Outer { id: 7, inner: Inner { a: -2, b: 3 }, last: 9 };
+    Ptrs::outer_bump(inout o);
+    let high = wrapping_add(widen_u64(pair.lo), widen_u64(pair.hi));
+    let low = wrapping_add(widen_u64(h.magic), widen_u64(h.version));
+    let tags = wrapping_add(widen_u64(t0), widen_u64(t2));
+    let nested = wrapping_add(widen_u64(o.id), o.last);
+    wrapping_add(wrapping_add(high, low), wrapping_add(wrapping_add(tags, nested), wrapping_add(sum, h.length)))
+}
+
+pub fn options() -> u64 eff [Ffi[Ptrs]] {
+    let mut p: Option[u32] = Some(41);
+    let mut q: Option[u32] = None;
+    let mut r: Option[i16] = Some(-5);
+    let x = Ptrs::opt_get(in p);
+    let y = Ptrs::opt_get(in q);
+    Ptrs::opt_bump(inout p);
+    Ptrs::opt_bump(inout q);
+    Ptrs::opt_narrow(inout r);
+    let after: u32 = match p {
+        Some(v) => v,
+        None => 0,
+    };
+    let gone: u64 = match q {
+        Some(_) => 1,
+        None => 2,
+    };
+    wrapping_add(widen_u64(wrapping_add(x, y)), wrapping_add(widen_u64(after), gone))
+}
+
+pub fn main() -> u64 eff [Ffi[Ptrs]] {
+    wrapping_add(structs(), options())
+}
+"#;
+
+const MIN_FFI_POINTERS_EMITTED: u64 = 2;
+
+#[test]
+fn vesper_foreign_struct_and_option_pointers_match() {
+    big_stack(|| {
+        let (total, emitted) =
+            foreign_bodies(FFI_POINTERS_VSYS, FFI_POINTERS_SOURCE, "ffi_pointers");
+        eprintln!(
+            "foreign pointers: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert_eq!(total.worlds, 2, "{}", total.summary());
+        assert!(
+            emitted >= MIN_FFI_POINTERS_EMITTED,
+            "only {emitted} pointer bodies came from Vesper (expected >= {MIN_FFI_POINTERS_EMITTED})"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
+/// Separates the entries of one `FFI_PACKAGES` row.
+const FFI_ENTRY_SEPARATOR: char = ',';
+
 /// The `tests/ffi` packages the body hook plans (#6912): each with its entry
-/// and the fewest functions that must come from Vesper, at both optimizer
-/// settings. Every package builds with 0 CLIF and 0 object differences; the
+/// (or comma-separated entries) and the fewest functions that must come
+/// from Vesper over all its entries, at both optimizer settings. Every package builds with 0 CLIF and 0 object differences; the
 /// floor rises as the hook covers more of the packages' foreign forms.
 const FFI_PACKAGES: &[(&str, &str, u64)] = &[
     ("tests/ffi/floats", "main", MIN_FFI_FLOATS_EMITTED),
+    ("tests/ffi/callbacks", "main", MIN_FFI_CALLBACKS_EMITTED),
+    ("tests/ffi/threads", "main", MIN_FFI_THREADS_EMITTED),
     (
         "tests/ffi/vsys_values",
         "main",
@@ -5462,14 +5553,38 @@ const FFI_PACKAGES: &[(&str, &str, u64)] = &[
     ),
     ("tests/ffi/bridge", "main", MIN_FFI_BRIDGE_EMITTED),
     ("tests/ffi/foreign_memory", "main", MIN_FFI_MEMORY_EMITTED),
+    ("tests/ffi/foreign_atomics", "main", MIN_FFI_ATOMICS_EMITTED),
+    (
+        "tests/ffi/handles",
+        FFI_HANDLES_ENTRIES,
+        MIN_FFI_HANDLES_EMITTED,
+    ),
 ];
 
-/// `floats` without its callback and pointer cases.
-const MIN_FFI_FLOATS_EMITTED: u64 = 16;
+/// Every function of `foreign_atomics`: the sequence atomics, the mapping
+/// and the pinned buffer.
+const MIN_FFI_ATOMICS_EMITTED: u64 = 18;
+/// The public functions of `handles` (a library with no `main`), comma
+/// separated: each is built as its own entry.
+const FFI_HANDLES_ENTRIES: &str =
+    "roundtrip,tampered,paths,churn,seal_many,seal_many_stateless,empty";
+/// The functions the entries of `handles` reach, added up: 34 at the two
+/// optimizer settings together.
+const MIN_FFI_HANDLES_EMITTED: u64 = 34;
+
+/// Every function of `floats`: its callback and pointer cases hand C a
+/// trampoline (#7069) or a plain pointer.
+const MIN_FFI_FLOATS_EMITTED: u64 = 20;
+/// Every function of `callbacks`: host callbacks, the loader's function
+/// handles and signal handlers, at both optimizer settings.
+const MIN_FFI_CALLBACKS_EMITTED: u64 = 16;
+/// `threads` without `spawn`, whose `pthread_create` also takes an
+/// `Option[u64]` out pointer.
+const MIN_FFI_THREADS_EMITTED: u64 = 8;
 /// Every function of `vsys_values` but one.
 const MIN_FFI_VALUES_PACKAGE_EMITTED: u64 = 22;
-/// `bridge` without the struct pointer, slice, record and nullable cases.
-const MIN_FFI_BRIDGE_EMITTED: u64 = 14;
+/// `bridge` without the slice, record and nullable-slice cases.
+const MIN_FFI_BRIDGE_EMITTED: u64 = 16;
 /// Every function of `foreign_memory`: consumed mappings, mapping results
 /// and pinned buffers.
 const MIN_FFI_MEMORY_EMITTED: u64 = 32;
@@ -5480,14 +5595,206 @@ fn vesper_ffi_test_packages_match() {
         for &(dir, entry, floor) in FFI_PACKAGES {
             vesper();
             let checked = foreign_package(&check_harness::repo(), dir);
-            let (total, emitted) = checked_bodies(&checked, entry, dir);
-            eprintln!("{dir}: {}; {emitted} emitted", total.summary());
+            let mut emitted = 0;
+            for entry in entry.split(FFI_ENTRY_SEPARATOR) {
+                let (total, entry_emitted) = checked_bodies(&checked, entry, dir);
+                eprintln!(
+                    "{dir} {entry}: {}; {entry_emitted} emitted",
+                    total.summary()
+                );
+                assert!(total.is_clean(), "{dir} {entry}: {}", total.summary());
+                emitted += entry_emitted;
+            }
             assert!(
                 emitted >= floor,
                 "{dir}: only {emitted} bodies came from Vesper (expected >= {floor})"
             );
-            assert!(total.is_clean(), "{dir}: {}", total.summary());
         }
+    });
+}
+
+/// `tests/ffi/foreign_alias`'s cases (#6912): each is built as the
+/// package's `src/main.ves`, over the package's own `Loom.toml` and `.vsys`.
+const FFI_ALIAS_CASES: &[&str] = &[
+    "overlap_mappings",
+    "overlap_mapping_and_pinned",
+    "misaligned_mapping",
+    "reuse_after_release",
+    "adjacent_to_pinned",
+];
+
+/// The functions the five cases build from Vesper, added up: 2, 4, 2, 4
+/// and 4 at the two optimizer settings together.
+const MIN_FFI_ALIAS_EMITTED: u64 = 16;
+
+#[test]
+fn vesper_ffi_alias_cases_match() {
+    big_stack(|| {
+        let repo = check_harness::repo();
+        let package = repo.join("tests/ffi/foreign_alias");
+        let mut emitted = 0;
+        for case in FFI_ALIAS_CASES {
+            let copy = std::env::temp_dir()
+                .join(format!("vesper-ffi-alias-{}-{case}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&copy);
+            std::fs::create_dir_all(copy.join("src")).expect("make the package copy");
+            std::fs::create_dir_all(copy.join("sys")).expect("make the package copy");
+            std::fs::copy(package.join("Loom.toml"), copy.join("Loom.toml"))
+                .expect("copy Loom.toml");
+            std::fs::copy(package.join("sys/alias.vsys"), copy.join("sys/alias.vsys"))
+                .expect("copy the .vsys");
+            std::fs::copy(
+                package.join(format!("cases/{case}.ves")),
+                copy.join("src/main.ves"),
+            )
+            .expect("copy the case");
+            vesper();
+            let dir = copy.to_str().expect("a UTF-8 temp path");
+            let checked = foreign_package(&repo, dir);
+            let (total, case_emitted) = checked_bodies(&checked, "main", case);
+            let _ = std::fs::remove_dir_all(&copy);
+            eprintln!("{case}: {}; {case_emitted} emitted", total.summary());
+            assert!(total.is_clean(), "{case}: {}", total.summary());
+            emitted += case_emitted;
+        }
+        assert!(
+            emitted >= MIN_FFI_ALIAS_EMITTED,
+            "only {emitted} alias case bodies came from Vesper (expected >= {MIN_FFI_ALIAS_EMITTED})"
+        );
+    });
+}
+
+/// A library the sequence atomics fixture names and never calls: `foreign_bodies`
+/// takes one to check the source against.
+const SEQ_ATOMICS_VSYS: &str = r#"sys library Idle (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "idle", artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    fn idle_ping() -> ForeignVal[u32];
+}
+"#;
+
+/// Atomic loads and stores of slices and sequences (`SeqOp::AtomicLoad` and
+/// `AtomicStore`, #6912): fixed-width accesses of bytes (in bounds, past the
+/// end, misaligned) and element-typed accesses of every one-word width and
+/// both signs.
+const SEQ_ATOMICS_SOURCE: &str = "
+fn bytes() -> u64 {
+    let mut b: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](16);
+    b.resize(16, 0);
+    let stored = b.try_atomic_store_u32(4, 7, MemoryOrder::Release);
+    let wide = b.try_atomic_store_u64(8, 99, MemoryOrder::SeqCst);
+    let torn = b.try_atomic_store_u32(2, 1, MemoryOrder::Release);
+    let past = b.try_atomic_store_u64(12, 1, MemoryOrder::Release);
+    let low = match b.try_atomic_load_u32(4, MemoryOrder::Acquire) {
+        Some(v) => widen_u64(v),
+        None => 1000,
+    };
+    let high = match b.as_slice().try_atomic_load_u64(8, MemoryOrder::SeqCst) {
+        Some(v) => v,
+        None => 2000,
+    };
+    let lost = match b.try_atomic_load_u32(14, MemoryOrder::Relaxed) {
+        Some(v) => widen_u64(v),
+        None => 3000,
+    };
+    let mut r = wrapping_add(wrapping_add(low, high), lost);
+    if stored && wide && !torn && !past {
+        r = wrapping_add(r, 1);
+    }
+    r
+}
+fn unsigned_elements() -> u64 {
+    let mut a: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](4);
+    a.resize(4, 0);
+    let mut b: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](4);
+    b.resize(4, 0);
+    let mut c: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](4);
+    c.resize(4, 0);
+    let one = a.try_atomic_store(3, 250, MemoryOrder::SeqCst);
+    let four = b.try_atomic_store(1, 4000000000, MemoryOrder::SeqCst);
+    let eight = c.try_atomic_store(2, 18000000000000000000, MemoryOrder::Release);
+    let past = a.try_atomic_store(4, 1, MemoryOrder::Release);
+    let x = match a.as_slice().try_atomic_load(3, MemoryOrder::Acquire) {
+        Some(v) => widen_u64(v),
+        None => 1,
+    };
+    let y = match b.try_atomic_load(1, MemoryOrder::Acquire) {
+        Some(v) => widen_u64(v),
+        None => 2,
+    };
+    let z = match c.try_atomic_load(2, MemoryOrder::Relaxed) {
+        Some(v) => v,
+        None => 3,
+    };
+    let none = match b.as_slice().try_atomic_load(4, MemoryOrder::Relaxed) {
+        Some(v) => widen_u64(v),
+        None => 5,
+    };
+    let mut r = wrapping_add(wrapping_add(x, y), wrapping_add(z, none));
+    if one && four && eight && !past {
+        r = wrapping_add(r, 1);
+    }
+    r
+}
+fn signed_elements() -> i64 {
+    let mut a: ChunkSeq[i8] = ChunkSeq::with_capacity[i8](4);
+    a.resize(4, 0);
+    let mut b: ChunkSeq[i16] = ChunkSeq::with_capacity[i16](4);
+    b.resize(4, 0);
+    let mut c: ChunkSeq[i32] = ChunkSeq::with_capacity[i32](4);
+    c.resize(4, 0);
+    let mut d: ChunkSeq[i64] = ChunkSeq::with_capacity[i64](4);
+    d.resize(4, 0);
+    let one = a.try_atomic_store(1, -5, MemoryOrder::SeqCst);
+    let two = b.try_atomic_store(2, -300, MemoryOrder::SeqCst);
+    let four = c.try_atomic_store(3, -70000, MemoryOrder::Release);
+    let eight = d.try_atomic_store(0, -5000000000, MemoryOrder::Release);
+    let w = match a.try_atomic_load(1, MemoryOrder::Acquire) {
+        Some(v) => widen_i64(v),
+        None => 1,
+    };
+    let x = match b.as_slice().try_atomic_load(2, MemoryOrder::Acquire) {
+        Some(v) => widen_i64(v),
+        None => 2,
+    };
+    let y = match c.try_atomic_load(3, MemoryOrder::SeqCst) {
+        Some(v) => widen_i64(v),
+        None => 3,
+    };
+    let z = match d.try_atomic_load(0, MemoryOrder::SeqCst) {
+        Some(v) => v,
+        None => 4,
+    };
+    let mut r = wrapping_add(wrapping_add(w, x), wrapping_add(y, z));
+    if one && two && four && eight {
+        r = wrapping_add(r, 1);
+    }
+    r
+}
+fn main() -> u64 {
+    let s = signed_elements();
+    wrapping_add(wrapping_add(bytes(), unsigned_elements()), wrapping_u64(s))
+}
+";
+
+/// `bytes`, `unsigned_elements`, `signed_elements` and `main`, at the two
+/// optimizer settings.
+const MIN_SEQ_ATOMICS_EMITTED: u64 = 8;
+
+#[test]
+fn vesper_sequence_atomics_match() {
+    big_stack(|| {
+        let (total, emitted) = foreign_bodies(SEQ_ATOMICS_VSYS, SEQ_ATOMICS_SOURCE, "seq_atomics");
+        eprintln!(
+            "sequence atomics: {}; {emitted} functions emitted from Vesper",
+            total.summary()
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+        assert!(
+            emitted >= MIN_SEQ_ATOMICS_EMITTED,
+            "only {emitted} sequence atomics bodies came from Vesper (expected >= {MIN_SEQ_ATOMICS_EMITTED})"
+        );
     });
 }
 
