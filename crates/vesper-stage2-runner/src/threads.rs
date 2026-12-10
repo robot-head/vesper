@@ -8,7 +8,7 @@
 //! idempotent (or use none) and use passive data segments for the shared
 //! memories, because every thread instantiates it again.
 
-use crate::ctl::{CTL_SHUTDOWN, WASM_PAGE_BYTES};
+use crate::ctl::{CTL_EPOCH, CTL_POOL_STOP, CTL_SHUTDOWN, WASM_PAGE_BYTES};
 use crate::shared::{
     ABORT_NUDGE_MS, DECOMMIT_IMPORT, DEFAULT_MAX_THREADS, ENV_MODULE, EPOCH_TRAP_TICKS,
     FIRST_WORKER_TID, MEM_SINGLE, MEM_SLABS, MEM_WORLD, POOL_STOP_EXPORT, SHUTDOWN_GRACE_MS,
@@ -339,6 +339,16 @@ fn spawn_worker(rt: &Arc<Runtime>, start_arg: i32) -> i32 {
 fn shutdown_workers(shared: &Arc<SharedEnv>) {
     if let Some(flag) = shared.ctl_word(CTL_SHUTDOWN) {
         flag.store(1, Ordering::SeqCst);
+    }
+    // What the wasm backend's `vesper_pool_stop` does, for a run whose thread 0
+    // trapped before it could call it: the pool's workers wait on the epoch
+    // word and leave only when it changes with the stop word set. Without
+    // epoch checks nothing else would ever stop them.
+    if let Some(stop) = shared.ctl_word(CTL_POOL_STOP) {
+        stop.store(1, Ordering::SeqCst);
+    }
+    if let Some(epoch) = shared.ctl_word(CTL_EPOCH) {
+        epoch.fetch_add(1, Ordering::SeqCst);
     }
     shared.wake_all();
     let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);
