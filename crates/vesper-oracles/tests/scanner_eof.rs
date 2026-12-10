@@ -70,11 +70,13 @@ fn root() -> PathBuf {
 }
 
 fn compiler() -> PathBuf {
-    let path = std::env::var_os(COMPILER_ENV)
-        .or_else(|| std::env::var_os(PORT_COMPILER_ENV))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("vesper"));
-    std::path::absolute(&path).unwrap_or(path)
+    let Some(path) = std::env::var_os(COMPILER_ENV).or_else(|| std::env::var_os(PORT_COMPILER_ENV))
+    else {
+        // A bare name stays one, so `PATH` (Bazel's `//:vesper_shipped`)
+        // finds it.
+        return PathBuf::from("vesper");
+    };
+    std::path::absolute(&path).unwrap_or_else(|_| path.into())
 }
 
 /// The front end's sources, joined as the Rust differential reads them.
