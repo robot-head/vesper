@@ -1079,9 +1079,104 @@ macro k() -> expr { quote { { let a = t(1); n(a) } } }
 fn main() -> i64 eff [Fail[ArithOverflow]] { k!() }
 "#,
     ),
+    (
+        "macro_ibo01",
+        r#"// leading comment
+fn helper(a: u64) -> u64 { a }
+
+macro twice(
+    $x: expr,
+    $y: expr
+) -> expr {
+    quote {
+        helper($x)
+    }
+}
+
+// between
+fn main() -> u64 {
+    twice!(
+        1,
+        2
+    )
+}
+"#,
+    ),
+    (
+        "macro_ibo02",
+        r#"macro  k ( $x : expr )  ->  expr  {  quote  {  wrapping_add( $x , 1 )  }  }
+fn main() -> u64 { k!( 5 ) }"#,
+    ),
+    (
+        "macro_ibo03",
+        r#"macro k($x: expr) -> expr { quote { $x } } // trailing
+/* block */ macro j() -> expr { quote { 1 } }
+fn main() -> u64 { k!(j!()) }
+"#,
+    ),
+    (
+        "macro_ibo04",
+        r#"macro a($x: expr, $y: expr, $z: expr) -> expr { quote { wrapping_add($x, wrapping_mul($y, $z)) } }
+macro unused() -> expr { quote { 7 } }
+fn f() -> u64 { a!(1, 2, 3) }
+fn g() -> u64 { a!(4, 5, 6) }
+"#,
+    ),
+    (
+        "macro_ibo05",
+        "macro k($x: expr) -> expr { quote { $x } }\r\nfn main() -> u64 { k!(1) }\r\n",
+    ),
+    (
+        "macro_ibo06",
+        r#"macro k() -> expr {
+    quote {
+        // inside comment
+        1
+    }
+}
+fn main() -> u64 { k!() }
+"#,
+    ),
+    (
+        "macro_ibm01",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+macro k() -> expr { quote { { let a = f(1); f(a) } } }
+fn main() -> i64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibm02",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+macro k() -> expr { quote { f(1) } }
+fn a() -> i64 eff [Fail[RuntimeError]] { k!() }
+fn b() -> i64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibm03",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError], Fail[ArithOverflow]] { x }
+macro k() -> expr { quote { f(1) } }
+fn a() -> i64 eff [Fail[RuntimeError], Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibm04",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+macro k($y: expr) -> expr { quote { f($y) } }
+fn a() -> i64 eff [Fail[RuntimeError]] { k!(f(2)) }
+"#,
+    ),
+    (
+        "macro_ibm05",
+        r#"fn g(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { g(x) }
+macro k() -> expr { quote { f(1) } }
+fn a() -> i64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 590;
+const MIN_FORGE_INPUT_ANSWERS: usize = 666;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/
