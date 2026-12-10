@@ -9,13 +9,15 @@
 use vesper_syntax::ast::*;
 use vesper_syntax::parser::{ARRAY_LENGTH_MARKER, ConstantDecl, SyntaxNode};
 
-use super::ast_words::{AST_WORDS_FORMAT, TYPE_PART_I_EXPR, TYPE_PART_I_PATTERN};
+use super::ast_words::{TYPE_PART_I_EXPR, TYPE_PART_I_PATTERN};
 
+const PARSE_WORDS_FORMAT: u64 = 4;
 const NONE: u32 = u32::MAX;
 /// Diagnostic codes of the Vesper parser (`parse.ves`) beyond `E0001` to `E0003`.
 const GENERATOR_RETURN_DIAGNOSTIC: u64 = 220;
 const YIELD_CONTEXT_DIAGNOSTIC: u64 = 222;
 const GENERATOR_BORROW_DIAGNOSTIC: u64 = 320;
+const SEQUENCE_LOAN_DIAGNOSTIC: u64 = 301;
 const TYPE_ALIAS_ARENA: u64 = u64::MAX;
 const TYPE_ALIAS_WORDS: usize = 5;
 const TYPE_KIND: usize = 0;
@@ -45,10 +47,11 @@ fn rust_ast_round_trip() {
     let source = "const N: u64 = 2; fn f(x: u64) -> u64 { x + N }";
     let parsed = vesper_syntax::parser::rust_parse(source);
     let mut words = vec![
-        AST_WORDS_FORMAT,
+        PARSE_WORDS_FORMAT,
         2,
         (TAG_START << TAG_SHIFT) | u64::from(vesper_syntax::parser::MODULE.0),
         TAG_FINISH << TAG_SHIFT,
+        0,
         0,
         AST_PRESENT,
     ];
@@ -150,7 +153,7 @@ pub struct DecodedParse {
 pub fn decode(words: &[u64]) -> DecodedParse {
     let mut r = Words { w: words, at: 0 };
     let format = r.next();
-    assert_eq!(format, AST_WORDS_FORMAT, "parse_words format");
+    assert_eq!(format, PARSE_WORDS_FORMAT, "parse_words format");
     let event_count = r.count();
     let mut events = Vec::with_capacity(event_count);
     for _ in 0..event_count {
@@ -180,6 +183,7 @@ pub fn decode(words: &[u64]) -> DecodedParse {
             3 => "E0003",
             GENERATOR_RETURN_DIAGNOSTIC => "E0220",
             YIELD_CONTEXT_DIAGNOSTIC => "E0222",
+            SEQUENCE_LOAN_DIAGNOSTIC => "E0301",
             GENERATOR_BORROW_DIAGNOSTIC => "E0320",
             other => panic!("parse_words diagnostic code {other}"),
         };
@@ -188,6 +192,17 @@ pub fn decode(words: &[u64]) -> DecodedParse {
         let len = r.count();
         let message = String::from_utf8(r.bytes(len)).expect("diagnostic message is UTF-8");
         diagnostics.push(Diagnostic::new(code, message, start..end));
+    }
+    for _ in 0..r.count() {
+        let diagnostic = r.count();
+        let start = r.count();
+        let end = r.count();
+        let len = r.count();
+        let message = String::from_utf8(r.bytes(len)).expect("diagnostic label is UTF-8");
+        diagnostics[diagnostic].related.push(DiagnosticLabel {
+            span: start..end,
+            message,
+        });
     }
     let module = match r.next() {
         AST_ABSENT => Module::default(),
