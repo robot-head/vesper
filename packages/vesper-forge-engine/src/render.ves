@@ -1492,6 +1492,8 @@ fn function_scan(
 }
 
 const FLOAT_TYPE: Str = "f64";
+const SIGNED_I32: Str = "i32";
+const SIGNED_I64: Str = "i64";
 const DIGIT_ZERO_BYTE: u8 = 48;
 const DIGIT_NINE_BYTE: u8 = 57;
 const UNDERSCORE_BYTE: u8 = 95;
@@ -1633,6 +1635,28 @@ fn next_to_group(in t: Toks, in range: SigRange, k: u64) -> bool {
     false
 }
 
+// Whether the header of the function whose row is `row` (up to `body_s`)
+// names a signed integer type.
+fn header_names_signed(
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    row: u64,
+    body_s: u64
+) -> bool {
+    let header = sig_range(in t, word(in w, wrapping_add(row, FUN_SPAN)), body_s);
+    for k in 0..header.count {
+        let token = field(t.sig, wrapping_add(header.first, k));
+        let text = src[field(t.start, token)..field(t.end, token)];
+        if bytes_equal(in text, in SIGNED_I32.as_bytes())
+            || bytes_equal(in text, in SIGNED_I64.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // The requirements the operators of function `fi`'s body carry: `+`, `-` and
 // `*` (and a unary `-`) can overflow; `/` and `%` fail unless the divisor is
 // a decimal literal other than zero. `NONE` for a body or header the port
@@ -1645,14 +1669,22 @@ fn direct_reqs(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: 
     let mut mask: u64 = 0;
     let mut any_folded = false;
     let mut grouped = false;
+    let mut has_let = false;
     for k in 0..range.count {
         let token = field(t.sig, wrapping_add(range.first, k));
         let kind = field(t.kind, token);
+        if kind == widen_u64(k_let()) {
+            has_let = true;
+        }
         if kind == widen_u64(k_plus())
             || kind == widen_u64(k_minus())
             || kind == widen_u64(k_star())
         {
             if kind == widen_u64(k_minus()) && negates_literal(in src, in t, in range, k) {
+                // Safe only for a signed result: an unsigned negation fails.
+                if !header_names_signed(in w, in src, in t, row, body_s) {
+                    return NONE;
+                }
                 continue;
             }
             let folded = literal_operation(in src, in t, in range, k);
@@ -1686,6 +1718,11 @@ fn direct_reqs(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: 
     }
     // A folded pair beside a parenthesized operand may fold further.
     if any_folded && grouped {
+        return NONE;
+    }
+    // The checker keeps constant facts on `let` bindings, so an operator in a
+    // body with locals may need nothing: decline instead of guessing.
+    if has_let && (mask & REQ_OVERFLOW) != 0 {
         return NONE;
     }
     if mask != 0 {
