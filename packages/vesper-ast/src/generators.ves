@@ -1,5 +1,6 @@
 // Lower the standalone generator subset to ordinary constructors and stream frames.
 use self::merge::{copy_function_into};
+use self::generator_loans::{check_generator_sequence_loans};
 use self::generator_graph::{
     scalar_generator_parameters, append_branch_step, plan_generator_branches, merge_branch_jumps,
     rename_branch_locals, lower_flat_generator_returns, plan_copy_slots, restore_copy_slots
@@ -81,15 +82,15 @@ const FN_ITEM: u8 = 2;
 const IMPL_ITEM: u8 = 4;
 const CONFORMANCE_ITEM: u8 = 6;
 const EX_STRUCT: u8 = 4;
-const EX_INDEX: u8 = 8;
-const EX_TRY: u8 = 9;
+pub const EX_INDEX: u8 = 8;
+pub const EX_TRY: u8 = 9;
 pub const EX_ASSIGN: u8 = 12;
 pub const EX_MATCH: u8 = 14;
-const EX_CLOSURE: u8 = 15;
+pub const EX_CLOSURE: u8 = 15;
 const EX_HANDLE: u8 = 16;
 pub const EX_LOOP: u8 = 17;
 pub const EX_FOR: u8 = 18;
-const EX_RANGE: u8 = 19;
+pub const EX_RANGE: u8 = 19;
 pub const EX_BREAK: u8 = 20;
 pub const EX_RETURN: u8 = 21;
 pub const EX_CONTINUE: u8 = 22;
@@ -104,6 +105,7 @@ const GENERATOR_SPAN_STRIDE: u64 = 2;
 const GENERATOR_BOUND_ARM_WORDS: u64 = 3;
 const GENERATOR_CAPTURE_WORDS: u64 = 3;
 const NAMED_PATTERN_FIELD_WORDS: u64 = 2;
+const NAMED_PATTERN_FIELDS: u32 = 1;
 const OPTION_TYPE: Str = "Option";
 const EFFECT_OPERATION_SEPARATOR: Str = "::";
 pub const OPTION_ABSENT: Str = "Option::None";
@@ -706,6 +708,10 @@ fn lower_generator(
             jumps = inc(jumps);
             control_nodes.push(node);
         }
+    }
+    if !check_generator_sequence_loans(inout l, constructor, in control_nodes) {
+        discard_generator_body(inout l, id, constructor);
+        return false;
     }
     let mut locals = ChunkSeq::new[GeneratorLocal]();
     let mut flat = supported;
@@ -5075,8 +5081,20 @@ fn generator_drain_caught(
     mk(inout l, EX_MATCH, start, generator_at(in l), outcome, arms, none())
 }
 
-fn generator_drain_body(inout l: L, frame: GeneratorFrame, ty: u32, failure: u32) -> u32 {
+fn generator_drain_body(
+    inout l: L,
+    frame: GeneratorFrame,
+    ty: u32,
+    failure: u32,
+    simple: bool
+) -> u32 {
     let start = frame.start;
+    if simple {
+        let wild = mkp(inout l, PAT_WILD, start, start, none(), none(), none());
+        let owner = generator_name(inout l, start, frame.receiver);
+        let discard = mk(inout l, EX_TUPLE, start, generator_at(in l), 0, none(), none());
+        return mk(inout l, EX_FOR, start, generator_at(in l), wild, owner, discard);
+    }
     let cursor = l.ast.names.intern(in GENERATOR_DRAIN_CURSOR).id();
     let next = l.ast.names.intern(in GENERATOR_NEXT).id();
     let stmts = mark(in l);
@@ -5163,7 +5181,15 @@ fn generator_exhaust_body(
         }
     }
     let bind_fields = list_from(inout l, bind_fields);
-    let frame_pattern = mkp(inout l, PAT_CONSTRUCTOR, start, start, frame_name, bind_fields, 0);
+    let frame_pattern = mkp(
+        inout l,
+        PAT_CONSTRUCTOR,
+        start,
+        start,
+        frame_name,
+        bind_fields,
+        NAMED_PATTERN_FIELDS
+    );
     let value = generator_name(inout l, start, frame.receiver);
     if exact {
         let done = mk(inout l, EX_TUPLE, start, generator_at(in l), 0, none(), none());
@@ -5191,7 +5217,7 @@ fn generator_consuming_method(
         projection_passes: 0,
         ty,
         start,
-        end: start
+        end: n32(l.last)
     });
     let params = mark(in l);
     push(inout l, receiver.raw());
@@ -5455,7 +5481,11 @@ fn generator_frame(
         if generator_copy_capture(in l.ast, original.generics, original.result) {
             let drain = l.ast.names.intern(in GENERATOR_DRAIN).id();
             let failure = generator_fail_effect(in l, original.effects);
-            let body = generator_drain_body(inout l, frame, state_ty, failure);
+            let simple = !structured
+                && captures == 0
+                && locals.len() == 0
+                && generator_pure(in l.ast, original.effects);
+            let body = generator_drain_body(inout l, frame, state_ty, failure, simple);
             let method = generator_consuming_method(
                 inout l,
                 frame,
