@@ -15,17 +15,37 @@ const ZERO_DIGIT: u8 = 48;
 const NINE_DIGIT: u8 = 57;
 const DECIMAL: u64 = 10;
 const NO_LIMIT_OVERRIDE: u64 = 0;
+const BYTE_MASK: u64 = 255;
+const BYTE_BITS: u32 = 8;
 
 // The tables' header: the status word (0 when the recovery parse produced
 // them), the counts of declarations and sites, then the tree report's counts
 // of leaves, nodes and diagnostics.
 const TABLES_OK: u64 = 0;
+const HEADER_STATUS: u64 = 0;
+const HEADER_DECLARATIONS: u64 = 1;
+const HEADER_SITES: u64 = 2;
+const HEADER_LEAVES: u64 = 3;
+const HEADER_NODES: u64 = 4;
+const HEADER_DIAGNOSTICS: u64 = 5;
 const HEADER_WORDS: u64 = 6;
 const LEAF_WORDS: u64 = 4;
 const NODE_WORDS: u64 = 4;
 const DIAGNOSTIC_HEAD_WORDS: u64 = 4;
+// A diagnostic row: code, start, end, then the length of its text.
+const DIAGNOSTIC_START: u64 = 1;
+const DIAGNOSTIC_END: u64 = 2;
+const DIAGNOSTIC_TEXT_LEN: u64 = 3;
 const DECLARATION_WORDS: u64 = 12;
 const SITE_HEAD_WORDS: u64 = 4;
+// A site row: start, end, kind, owner; then the receiver root's words.
+const SITE_START: u64 = 0;
+const SITE_END: u64 = 1;
+const SITE_OWNER: u64 = 3;
+// A projection is a start and an end.
+const PROJECTION_WORDS: u64 = 2;
+// A diagnostic span in the repair input: start and end.
+const SPAN_WORDS: u64 = 2;
 const SITE_ROOT_ABSENT_WORDS: u64 = 1;
 const SITE_ROOT_HEAD_WORDS: u64 = 3;
 
@@ -69,6 +89,8 @@ const EDITOR_MAX_DIAGNOSTICS: u64 = 64;
 const ROW_REGION: u8 = 71;
 const ROW_TEXT: u8 = 84;
 const ROW_UNAVAILABLE: u8 = 85;
+// A row's tag and the tab after it.
+const ROW_TAG_BYTES: u64 = 2;
 const REGION_FIELDS: u64 = 10;
 const FIELD_NAME: u64 = 0;
 const FIELD_KIND: u64 = 1;
@@ -111,8 +133,8 @@ fn word_at(in rows: ChunkSeq[u64], i: u64) -> u64 {
 fn put_word(inout o: ChunkSeq[u8], value: u64) {
     let mut word = value;
     for _ in 0..WORD_BYTES {
-        o.push(wrapping_u8(word & 255));
-        word = word >> 8;
+        o.push(wrapping_u8(word & BYTE_MASK));
+        word = word >> BYTE_BITS;
     }
 }
 
@@ -135,14 +157,14 @@ fn repair_kind(table_kind: u64) -> u64 {
 // The input of `lens_repair_bytes` for the tables of `source`, or None when
 // the recovery parse produced none or the parse failure is a resource refusal.
 fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] {
-    if word_at(in rows, 0) != TABLES_OK {
+    if word_at(in rows, HEADER_STATUS) != TABLES_OK {
         return Option::None;
     }
-    let declarations = word_at(in rows, 1);
-    let sites = word_at(in rows, 2);
-    let leaves = word_at(in rows, 3);
-    let nodes = word_at(in rows, 4);
-    let diagnostics = word_at(in rows, 5);
+    let declarations = word_at(in rows, HEADER_DECLARATIONS);
+    let sites = word_at(in rows, HEADER_SITES);
+    let leaves = word_at(in rows, HEADER_LEAVES);
+    let nodes = word_at(in rows, HEADER_NODES);
+    let diagnostics = word_at(in rows, HEADER_DIAGNOSTICS);
     if diagnostics > EDITOR_MAX_DIAGNOSTICS {
         return Option::None;
     }
@@ -154,11 +176,14 @@ fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] 
     );
     let mut spans = ChunkSeq::new[u64]();
     for _ in 0..diagnostics {
-        spans.push(word_at(in rows, wrapping_add(at, 1)));
-        spans.push(word_at(in rows, wrapping_add(at, 2)));
+        spans.push(word_at(in rows, wrapping_add(at, DIAGNOSTIC_START)));
+        spans.push(word_at(in rows, wrapping_add(at, DIAGNOSTIC_END)));
         at = wrapping_add(
             at,
-            wrapping_add(DIAGNOSTIC_HEAD_WORDS, word_at(in rows, wrapping_add(at, 3)))
+            wrapping_add(
+                DIAGNOSTIC_HEAD_WORDS,
+                word_at(in rows, wrapping_add(at, DIAGNOSTIC_TEXT_LEN))
+            )
         );
     }
     put_word(inout input, declarations);
@@ -175,9 +200,9 @@ fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] 
     put_word(inout input, sites);
     for _ in 0..sites {
         // start, end, kind, owner; then the receiver root's words.
-        put_word(inout input, word_at(in rows, wrapping_add(at, 3)));
-        put_word(inout input, word_at(in rows, at));
-        put_word(inout input, word_at(in rows, wrapping_add(at, 1)));
+        put_word(inout input, word_at(in rows, wrapping_add(at, SITE_OWNER)));
+        put_word(inout input, word_at(in rows, wrapping_add(at, SITE_START)));
+        put_word(inout input, word_at(in rows, wrapping_add(at, SITE_END)));
         let root = word_at(in rows, wrapping_add(at, SITE_HEAD_WORDS));
         if root == NONE64 {
             at = wrapping_add(at, wrapping_add(SITE_HEAD_WORDS, SITE_ROOT_ABSENT_WORDS));
@@ -186,15 +211,15 @@ fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] 
                 at,
                 wrapping_add(
                     wrapping_add(SITE_HEAD_WORDS, SITE_ROOT_HEAD_WORDS),
-                    wrapping_mul(root, 2)
+                    wrapping_mul(root, PROJECTION_WORDS)
                 )
             );
         }
     }
     put_word(inout input, diagnostics);
     for i in 0..diagnostics {
-        put_word(inout input, word_at(in spans, wrapping_mul(i, 2)));
-        put_word(inout input, word_at(in spans, wrapping_add(wrapping_mul(i, 2), 1)));
+        put_word(inout input, word_at(in spans, wrapping_mul(i, SPAN_WORDS)));
+        put_word(inout input, word_at(in spans, wrapping_add(wrapping_mul(i, SPAN_WORDS), 1)));
     }
     put_word(inout input, LENS_MAX_SOURCE_BYTES);
     put_word(inout input, LENS_MAX_DIAGNOSTICS);
@@ -338,7 +363,7 @@ pub fn repaired_view(in source: Str) -> Option[Repaired] {
         // The row is `G`, a tab, then the fields.
         if !region_row(
             in bytes,
-            wrapping_add(at, 2),
+            wrapping_add(at, ROW_TAG_BYTES),
             stop,
             inout regions,
             inout extras,
