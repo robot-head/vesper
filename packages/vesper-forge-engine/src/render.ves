@@ -1507,6 +1507,74 @@ fn nonzero_decimal(in src: Slice[u8], s: u64, e: u64) -> u64 {
     nonzero
 }
 
+// Whether the operator at significant token `k` of `range` is a sum or a
+// product of two small decimal literals alone in their expression, which the
+// compiler folds and which needs nothing: 1; 0 for any other operator; `NONE`
+// for a difference of literals or a literal the port does not read.
+fn literal_operation(in src: Slice[u8], in t: Toks, in range: SigRange, k: u64) -> u64 {
+    if k == 0 || wrapping_add(k, 1) >= range.count {
+        return 0;
+    }
+    let prev = field(t.sig, wrapping_sub(wrapping_add(range.first, k), 1));
+    let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
+    if field(t.kind, prev) != widen_u64(k_int()) || field(t.kind, next) != widen_u64(k_int()) {
+        return 0;
+    }
+    let op = field(t.kind, field(t.sig, wrapping_add(range.first, k)));
+    if op == widen_u64(k_minus()) {
+        return NONE;
+    }
+    let small = nonzero_decimal(in src, field(t.start, prev), field(t.end, prev)) != NONE
+        && nonzero_decimal(in src, field(t.start, next), field(t.end, next)) != NONE
+        && wrapping_sub(field(t.end, prev), field(t.start, prev)) <= MAX_FOLDED_DIGITS
+        && wrapping_sub(field(t.end, next), field(t.start, next)) <= MAX_FOLDED_DIGITS;
+    if !small {
+        return NONE;
+    }
+    // The tokens around the pair must not extend the expression.
+    if k >= 2 {
+        let before = field(t.kind, field(t.sig, wrapping_sub(wrapping_add(range.first, k), 2)));
+        if before != widen_u64(k_l_paren())
+            && before != widen_u64(k_l_brace())
+            && before != widen_u64(k_comma())
+            && before != widen_u64(k_semi())
+            && before != widen_u64(k_eq())
+        {
+            return NONE;
+        }
+    }
+    if wrapping_add(k, 2) < range.count {
+        let after = field(t.kind, field(t.sig, wrapping_add(wrapping_add(range.first, k), 2)));
+        if after != widen_u64(k_r_paren())
+            && after != widen_u64(k_r_brace())
+            && after != widen_u64(k_comma())
+            && after != widen_u64(k_semi())
+        {
+            return NONE;
+        }
+    }
+    1
+}
+
+const MAX_FOLDED_DIGITS: u64 = 9;
+
+// Whether a parenthesis touches the operator at significant token `k`.
+fn next_to_group(in t: Toks, in range: SigRange, k: u64) -> bool {
+    if k > 0 {
+        let prev = field(t.sig, wrapping_sub(wrapping_add(range.first, k), 1));
+        if field(t.kind, prev) == widen_u64(k_r_paren()) {
+            return true;
+        }
+    }
+    if wrapping_add(k, 1) < range.count {
+        let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
+        if field(t.kind, next) == widen_u64(k_l_paren()) {
+            return true;
+        }
+    }
+    false
+}
+
 // The requirements the operators of function `fi`'s body carry: `+`, `-` and
 // `*` (and a unary `-`) can overflow; `/` and `%` fail unless the divisor is
 // a decimal literal other than zero. `NONE` for a body or header the port
@@ -1517,6 +1585,8 @@ fn direct_reqs(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: 
     let body_e = word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)));
     let range = sig_range(in t, body_s, body_e);
     let mut mask: u64 = 0;
+    let mut any_folded = false;
+    let mut grouped = false;
     for k in 0..range.count {
         let token = field(t.sig, wrapping_add(range.first, k));
         let kind = field(t.kind, token);
@@ -1524,7 +1594,18 @@ fn direct_reqs(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: 
             || kind == widen_u64(k_minus())
             || kind == widen_u64(k_star())
         {
-            mask = mask | REQ_OVERFLOW;
+            let folded = literal_operation(in src, in t, in range, k);
+            if folded == NONE {
+                return NONE;
+            }
+            if folded == 0 {
+                mask = mask | REQ_OVERFLOW;
+            } else {
+                any_folded = true;
+            }
+            if next_to_group(in t, in range, k) {
+                grouped = true;
+            }
         } else if kind == widen_u64(k_slash()) || kind == widen_u64(k_percent()) {
             let mut literal = false;
             if wrapping_add(k, 1) < range.count {
@@ -1541,6 +1622,10 @@ fn direct_reqs(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: 
                 mask = mask | REQ_RUNTIME;
             }
         }
+    }
+    // A folded pair beside a parenthesized operand may fold further.
+    if any_folded && grouped {
+        return NONE;
     }
     if mask != 0 {
         // A float operator needs nothing: the port reads integers only.
