@@ -19,7 +19,7 @@ use self::scope::{
 };
 use @vesper/front::kinds::{
     k_colon_colon, k_comma, k_eq, k_l_brace, k_l_paren, k_let, k_lower, k_r_brace, k_r_paren, k_fn,
-    k_semi, k_int, k_string, k_upper
+    k_semi, k_int, k_string, k_upper, k_plus, k_minus, k_star, k_slash, k_percent
 };
 
 // The edits of `render`: what a span of the source is replaced with.
@@ -111,8 +111,21 @@ pub struct Expanded {
     // `ERR_UNBOUND` the first token of the name in its body and the name.
     pub err: u64,
     pub err_token: u64,
-    pub err_name: ChunkSeq[u8]
+    pub err_name: ChunkSeq[u8],
+    // The authority violations of the generated calls, sorted: the token,
+    // the expansion, the definition number of the callee, the requirement
+    // (`REQ_*`) and the witness path (definition numbers) of each.
+    pub viol_token: ChunkSeq[u64],
+    pub viol_exp: ChunkSeq[u64],
+    pub viol_item: ChunkSeq[u64],
+    pub viol_req: ChunkSeq[u64],
+    pub viol_path_first: ChunkSeq[u64],
+    pub viol_path_count: ChunkSeq[u64],
+    pub viol_path: ChunkSeq[u64]
 }
+
+pub const REQ_OVERFLOW: u64 = 1;
+pub const REQ_RUNTIME: u64 = 2;
 
 pub const ERR_NONE: u64 = 0;
 pub const ERR_CATEGORY: u64 = 1;
@@ -156,7 +169,14 @@ fn failed() -> Expanded {
         ex_fn: ChunkSeq::new[u64](),
         err: ERR_NONE,
         err_token: 0,
-        err_name: ChunkSeq::new[u8]()
+        err_name: ChunkSeq::new[u8](),
+        viol_token: ChunkSeq::new[u64](),
+        viol_exp: ChunkSeq::new[u64](),
+        viol_item: ChunkSeq::new[u64](),
+        viol_req: ChunkSeq::new[u64](),
+        viol_path_first: ChunkSeq::new[u64](),
+        viol_path_count: ChunkSeq::new[u64](),
+        viol_path: ChunkSeq::new[u64]()
     }
 }
 
@@ -659,7 +679,7 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
             }
             if generated && field(defs.pkg, def) != PACKAGE_BUILTIN {
                 if field(defs.kind, def) != D_FUNCTION
-                    || !function_pure(in w, in src, in t, in r, in defs, field(defs.item, def), 0)
+                    || !function_scan(in w, in src, in t, in r, in defs, field(defs.item, def), 0)
                 {
                     return failed();
                 }
@@ -835,6 +855,9 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
     x.op_exp_first.extend(in g_op_exp_first.as_slice());
     x.op_exp_count.extend(in g_op_exp_count.as_slice());
     x.op_exps.extend(in g_op_exps.as_slice());
+    if !put_violations(inout x, in w, in src, in t, in r, in defs) {
+        return failed();
+    }
     let mut cursor: u64 = 0;
     // Which body (by position) each body edit is, to find its pieces.
     let mut body_at: u64 = 0;
@@ -915,6 +938,248 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
     x
 }
 
+// The authority violations of the generated calls (the macros emit nothing
+// and the caller's ceiling grants nothing): for each, the requirements of
+// the callee found as `authority.rs` finds them, by a breadth-first walk of
+// the call edges, the first function that needs one giving its path.
+fn put_violations(
+    inout x: Expanded,
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    in r: Rows,
+    in defs: Defs
+) -> bool {
+    let mut v_fn: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_token: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_exp: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_item: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_req: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_path_first: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_path_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_path: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let ops = x.op_fn.len();
+    for o in 0..ops {
+        if field(x.op_exp_count, o) == 0 || field(x.op_pkg, o) != PACKAGE_SOURCE {
+            continue;
+        }
+        let callee = field(x.op_item, o);
+        // `seen[f]`: 0 unvisited, 1 the root, else the parent plus 2.
+        let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..r.funs {
+            seen.push(0);
+        }
+        let mut queue: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        queue.push(callee);
+        seen.try_set(callee, 1);
+        let mut head: u64 = 0;
+        // The path (functions) of each requirement, in bit order.
+        let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut path_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut path_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut paths: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..REQ_KINDS {
+            found.push(0);
+            path_at.push(0);
+            path_len.push(0);
+        }
+        loop {
+            if head >= queue.len() {
+                break;
+            }
+            let d = field(queue, head);
+            head = wrapping_add(head, 1);
+            let mask = direct_reqs(in w, in src, in t, in r, d);
+            if mask == NONE {
+                return false;
+            }
+            for bit in 0..REQ_KINDS {
+                if mask & (1 << bit) != 0 && field(found, bit) == 0 {
+                    found.try_set(bit, 1);
+                    path_at.try_set(bit, paths.len());
+                    // Root to `d`: collect backwards, then reverse.
+                    let mut chain: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    let mut cur = d;
+                    loop {
+                        chain.push(cur);
+                        let up = field(seen, cur);
+                        if up <= 1 {
+                            break;
+                        }
+                        cur = wrapping_sub(up, 2);
+                    }
+                    let mut i = chain.len();
+                    loop {
+                        if i == 0 {
+                            break;
+                        }
+                        i = wrapping_sub(i, 1);
+                        paths.push(field(x.fn_item, field(chain, i)));
+                    }
+                    path_len.try_set(bit, chain.len());
+                }
+            }
+            let edges = scan_edges(in w, in src, in t, in r, in defs, d);
+            for e in 0..edges.len() {
+                let next = field(edges, e);
+                if next < r.funs && field(seen, next) == 0 {
+                    seen.try_set(next, wrapping_add(d, 2));
+                    queue.push(next);
+                }
+            }
+        }
+        for bit in 0..REQ_KINDS {
+            if field(found, bit) == 0 {
+                continue;
+            }
+            for q in 0..field(x.op_exp_count, o) {
+                let exp = field(x.op_exps, wrapping_add(field(x.op_exp_first, o), q));
+                v_fn.push(field(x.op_fn, o));
+                v_token.push(field(x.op_token, o));
+                v_exp.push(exp);
+                v_item.push(field(x.fn_item, callee));
+                v_req.push(wrapping_add(bit, 1));
+                v_path_first.push(v_path.len());
+                v_path_count.push(field(path_len, bit));
+                for k in 0..field(path_len, bit) {
+                    v_path.push(field(paths, wrapping_add(field(path_at, bit), k)));
+                }
+            }
+        }
+    }
+    // Sort by (token, expansion, definition, requirement), dropping repeats.
+    let n = v_token.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        order.push(i);
+    }
+    for i in 1..n {
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let a = field(order, wrapping_sub(j, 1));
+            let b = field(order, j);
+            if !violation_before(in v_token, in v_exp, in v_item, in v_req, b, a) {
+                break;
+            }
+            order.try_set(wrapping_sub(j, 1), b);
+            order.try_set(j, a);
+            j = wrapping_sub(j, 1);
+        }
+    }
+    // Rust stops at the first function (in source order) with a violation.
+    let mut first_fn = NONE;
+    for i in 0..n {
+        if first_fn == NONE || field(v_fn, i) < first_fn {
+            first_fn = field(v_fn, i);
+        }
+    }
+    let mut last = NONE;
+    for i in 0..n {
+        let at = field(order, i);
+        if field(v_fn, at) != first_fn {
+            continue;
+        }
+        if last != NONE
+            && !violation_before(in v_token, in v_exp, in v_item, in v_req, last, at)
+            && !violation_before(in v_token, in v_exp, in v_item, in v_req, at, last)
+        {
+            continue;
+        }
+        last = at;
+        x.viol_token.push(field(v_token, at));
+        x.viol_exp.push(field(v_exp, at));
+        x.viol_item.push(field(v_item, at));
+        x.viol_req.push(field(v_req, at));
+        x.viol_path_first.push(x.viol_path.len());
+        x.viol_path_count.push(field(v_path_count, at));
+        for k in 0..field(v_path_count, at) {
+            x.viol_path.push(field(v_path, wrapping_add(field(v_path_first, at), k)));
+        }
+    }
+    true
+}
+
+const REQ_KINDS: u64 = 2;
+
+// The source functions function `fi`'s body calls, in the order the calls
+// complete (arguments before the call), one entry per call.
+fn scan_edges(
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    in r: Rows,
+    in defs: Defs,
+    fi: u64
+) -> ChunkSeq[u64] {
+    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+    let range = sig_range(
+        in t,
+        word(in w, wrapping_add(row, FUN_BODY)),
+        word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)))
+    );
+    let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // One entry per open parenthesis: the callee it belongs to, or `NONE`.
+    let mut open: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..range.count {
+        let token = field(t.sig, wrapping_add(range.first, k));
+        let kind = field(t.kind, token);
+        if kind == widen_u64(k_l_paren()) {
+            let mut callee = NONE;
+            if k > 0 {
+                let before = field(t.sig, wrapping_sub(wrapping_add(range.first, k), 1));
+                let bk = field(t.kind, before);
+                if bk == widen_u64(k_lower()) || bk == widen_u64(k_upper()) {
+                    let def = def_find(
+                        in defs,
+                        in src[field(t.start, before)..field(t.end, before)]
+                    );
+                    if def != NONE
+                        && field(defs.pkg, def) == PACKAGE_SOURCE
+                        && field(defs.kind, def) == D_FUNCTION
+                    {
+                        callee = field(defs.item, def);
+                    }
+                }
+            }
+            open.push(callee);
+        } else if kind == widen_u64(k_r_paren()) {
+            let n = open.len();
+            if n > 0 {
+                let callee = field(open, wrapping_sub(n, 1));
+                open.truncate(wrapping_sub(n, 1));
+                if callee != NONE {
+                    edges.push(callee);
+                }
+            }
+        }
+    }
+    edges
+}
+
+// Whether violation `a` sorts before `b`.
+fn violation_before(
+    in token: ChunkSeq[u64],
+    in exp: ChunkSeq[u64],
+    in item: ChunkSeq[u64],
+    in req: ChunkSeq[u64],
+    a: u64,
+    b: u64
+) -> bool {
+    if field(token, a) != field(token, b) {
+        return field(token, a) < field(token, b);
+    }
+    if field(exp, a) != field(exp, b) {
+        return field(exp, a) < field(exp, b);
+    }
+    if field(item, a) != field(item, b) {
+        return field(item, a) < field(item, b);
+    }
+    field(req, a) < field(req, b)
+}
+
 fn push_map(inout x: Expanded, es: u64, ee: u64, os: u64, oe: u64, kind: u64, inv: u64) {
     x.m_es.push(es);
     x.m_ee.push(ee);
@@ -950,7 +1215,7 @@ fn swap_edit(
     arg.try_set(b, aa);
 }
 
-// The deepest chain of calls `function_pure` follows.
+// The deepest chain of calls `function_scan` follows.
 const MAX_PURE_DEPTH: u64 = 16;
 
 // Whether the body of source function `fi` provably needs no effect: only
@@ -958,7 +1223,7 @@ const MAX_PURE_DEPTH: u64 = 16;
 // every call goes to a builtin arithmetic function or another such function
 // (an operator, a path, a method or a type annotation may need `Fail` or an
 // effect, which the derived authority graph would report).
-fn function_pure(
+fn function_scan(
     in w: Slice[u64],
     in src: Slice[u8],
     in t: Toks,
@@ -1000,7 +1265,7 @@ fn function_pure(
                         return false;
                     }
                 } else if field(defs.kind, callee) != D_FUNCTION
-                    || !function_pure(
+                    || !function_scan(
                         in w,
                         in src,
                         in t,
@@ -1023,11 +1288,89 @@ fn function_pure(
             && kind != widen_u64(k_comma())
             && kind != widen_u64(k_semi())
             && kind != widen_u64(k_eq())
+            && kind != widen_u64(k_plus())
+            && kind != widen_u64(k_minus())
+            && kind != widen_u64(k_star())
+            && kind != widen_u64(k_slash())
+            && kind != widen_u64(k_percent())
         {
             return false;
         }
     }
-    true
+    direct_reqs(in w, in src, in t, in r, fi) != NONE
+}
+
+const FLOAT_TYPE: Str = "f64";
+const DIGIT_ZERO_BYTE: u8 = 48;
+const DIGIT_NINE_BYTE: u8 = 57;
+const UNDERSCORE_BYTE: u8 = 95;
+
+// 1 for a decimal literal with a digit other than 0, 0 for one of zeros,
+// `NONE` for anything else (a prefix, a suffix).
+fn nonzero_decimal(in src: Slice[u8], s: u64, e: u64) -> u64 {
+    let mut nonzero: u64 = 0;
+    for i in s..e {
+        let c = src.try_get(i).unwrap_or(0);
+        if c >= DIGIT_ZERO_BYTE && c <= DIGIT_NINE_BYTE {
+            if c != DIGIT_ZERO_BYTE {
+                nonzero = 1;
+            }
+        } else if c != UNDERSCORE_BYTE {
+            return NONE;
+        }
+    }
+    nonzero
+}
+
+// The requirements the operators of function `fi`'s body carry: `+`, `-` and
+// `*` (and a unary `-`) can overflow; `/` and `%` fail unless the divisor is
+// a decimal literal other than zero. `NONE` for a body or header the port
+// does not read (a float type, a literal that is not plain decimal).
+fn direct_reqs(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: u64) -> u64 {
+    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
+    let body_s = word(in w, wrapping_add(row, FUN_BODY));
+    let body_e = word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)));
+    let range = sig_range(in t, body_s, body_e);
+    let mut mask: u64 = 0;
+    for k in 0..range.count {
+        let token = field(t.sig, wrapping_add(range.first, k));
+        let kind = field(t.kind, token);
+        if kind == widen_u64(k_plus())
+            || kind == widen_u64(k_minus())
+            || kind == widen_u64(k_star())
+        {
+            mask = mask | REQ_OVERFLOW;
+        } else if kind == widen_u64(k_slash()) || kind == widen_u64(k_percent()) {
+            let mut literal = false;
+            if wrapping_add(k, 1) < range.count {
+                let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
+                if field(t.kind, next) == widen_u64(k_int()) {
+                    let digits = nonzero_decimal(in src, field(t.start, next), field(t.end, next));
+                    if digits == NONE {
+                        return NONE;
+                    }
+                    literal = digits == 1;
+                }
+            }
+            if !literal {
+                mask = mask | REQ_RUNTIME;
+            }
+        }
+    }
+    if mask != 0 {
+        // A float operator needs nothing: the port reads integers only.
+        let header = sig_range(in t, word(in w, wrapping_add(row, FUN_SPAN)), body_s);
+        for k in 0..header.count {
+            let token = field(t.sig, wrapping_add(header.first, k));
+            if bytes_equal(
+                in src[field(t.start, token)..field(t.end, token)],
+                in FLOAT_TYPE.as_bytes()
+            ) {
+                return NONE;
+            }
+        }
+    }
+    mask
 }
 
 // Whether the name at `[ts, te)` is also a parameter of the function whose

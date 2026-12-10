@@ -924,9 +924,164 @@ fn main(__forge_local_1: i64, b: i64) -> i64 { let __forge_local_0 = k!(b); __fo
 fn main(a: i64, b: i64) -> i64 { let __forge_local_2 = k!(a); let __forge_local_0 = k!(b); __forge_local_2 }
 "#,
     ),
+    (
+        "macro_iag01",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro bump() -> expr { quote { inc(41) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { bump!() }
+"#,
+    ),
+    (
+        "macro_iag02",
+        r#"fn f(x: i64) -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x / 2 + 1 }
+macro k() -> expr { quote { f(3) } }
+fn main() -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag04",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k() -> expr { quote { { let a = inc(1); inc(a) } } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag05",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k($x: expr) -> expr { quote { inc($x) } }
+fn a() -> u64 eff [Fail[ArithOverflow]] { k!(1) }
+fn b() -> u64 eff [Fail[ArithOverflow]] { let q = k!(2); k!(q) }
+"#,
+    ),
+    (
+        "macro_iag06",
+        r#"fn neg(x: i64) -> i64 eff [Fail[ArithOverflow]] { -x }
+macro k() -> expr { quote { neg(3) } }
+fn main() -> i64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag07",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn two(x: u64) -> u64 eff [Fail[ArithOverflow]] { inc(inc(x)) }
+macro k() -> expr { quote { two(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag09",
+        r#"fn m(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x * 2 - 1 % 3 }
+macro k() -> expr { quote { m(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah01",
+        r#"fn d(x: u64, y: u64) -> u64 eff [Fail[RuntimeError]] { x / y }
+macro k() -> expr { quote { d(4, 2) } }
+fn main() -> u64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah02",
+        r#"fn m(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn l(x: u64) -> u64 eff [Fail[ArithOverflow]] { m(x) }
+fn r(x: u64) -> u64 eff [Fail[ArithOverflow]] { m(x) }
+fn top(x: u64) -> u64 eff [Fail[ArithOverflow]] { l(x); r(x) }
+macro k() -> expr { quote { top(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah03",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x + 1 }
+fn b(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { a(x) / x }
+macro k() -> expr { quote { b(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah04",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k($v: expr) -> expr { quote { a($v) } }
+macro j() -> expr { quote { a(7) } }
+fn one() -> u64 eff [Fail[ArithOverflow]] { k!(1) }
+fn two() -> u64 eff [Fail[ArithOverflow]] { j!() }
+"#,
+    ),
+    (
+        "macro_iah05",
+        r#"fn z(x: u64) -> u64 eff [Fail[RuntimeError]] { x / 0 }
+macro k() -> expr { quote { z(3) } }
+fn main() -> u64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah06",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { x - 1 }
+macro k() -> expr { quote { { let a = s(2); let b = s(a); b } } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah07",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { x * 1 }
+macro k($x: expr) -> expr { quote { s($x) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!(s(2)) }
+"#,
+    ),
+    (
+        "macro_iah09",
+        r#"fn f(x: u64) -> u64 { x }
+fn g(x: u64) -> u64 eff [Fail[ArithOverflow]] { f(x) + 1 }
+macro k() -> expr { quote { g(0) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah10",
+        r#"fn s(x: u64) -> u64 eff [Fail[RuntimeError]] { x % 7 / 2 }
+macro k() -> expr { quote { s(2) } }
+fn main() -> u64 { k!() }
+"#,
+    ),
+    (
+        "macro_iai01",
+        r#"fn g(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn f(x: u64, y: u64) -> u64 eff [Fail[RuntimeError]] { x / y }
+fn top(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { f(g(x), x) }
+macro k() -> expr { quote { top(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iai02",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn b(x: u64) -> u64 eff [Fail[ArithOverflow]] { x * 2 }
+fn top(x: u64) -> u64 eff [Fail[ArithOverflow]] { b(a(x)) }
+macro k() -> expr { quote { top(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iai03",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k($x: expr, $y: expr) -> expr { quote { { let p = a($x); a($y) } } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!(1, 2) }
+fn other() -> u64 eff [Fail[ArithOverflow]] { k!(3, 4) }
+"#,
+    ),
+    (
+        "macro_iai04",
+        r#"fn n(x: i64) -> i64 eff [Fail[ArithOverflow]] { 0 - x }
+fn t(x: i64) -> i64 { x }
+macro k() -> expr { quote { { let a = t(1); n(a) } } }
+fn main() -> i64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 510;
+const MIN_FORGE_INPUT_ANSWERS: usize = 590;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/
