@@ -1528,3 +1528,58 @@ fn code_actions_match_rust() {
 
 /// The least number of identical code action results the sweep must see.
 const MIN_ACTION_RESULTS: usize = 100;
+
+/// `textDocument/codeLens` answered by the session: the parameter errors, a
+/// buffer the checker rejects and a checked module with no function give the
+/// Rust server's answer; a module with functions is declined.
+#[test]
+fn code_lenses_match_rust() {
+    use serde_json::json;
+    let uris = [
+        "file:///work/a.ves",
+        "file:///w k/ü\"x\\y.ves",
+        "untitled:Untitled-1",
+    ];
+    let mut sweep = Sweep::default();
+    for (n, text) in lens_documents().iter().enumerate() {
+        let uri = uris[n % uris.len()];
+        let docs = [Open {
+            uri,
+            version: 1 + (n as i64 % 9),
+            text,
+        }];
+        sweep.compare(
+            json!({}),
+            0,
+            &docs,
+            "textDocument/codeLens",
+            json!({"textDocument":{"uri":uri}}),
+        );
+    }
+    let types_only = "struct Point { x: u64, y: u64 }\neffect Log { fn note(n: u64) -> u64 }\n";
+    let docs = [Open {
+        uri: "file:///a.ves",
+        version: 3,
+        text: types_only,
+    }];
+    for params in [
+        json!({}),
+        json!({"textDocument":1}),
+        json!({"textDocument":{}}),
+        json!({"textDocument":{"uri":1}}),
+        json!({"textDocument":{"uri":"file:///other.ves"}}),
+        json!({"textDocument":{"uri":"file:///a.ves"}}),
+        json!({"textDocument":{"uri":"file:///a.ves"},"extra":1}),
+    ] {
+        sweep.compare(json!({}), 0, &docs, "textDocument/codeLens", params);
+    }
+    sweep.report("code lenses");
+    assert!(
+        sweep.results >= MIN_LENS_ANSWERS,
+        "{} code lens results",
+        sweep.results
+    );
+}
+
+/// The least number of identical code lens results the sweep must see.
+const MIN_LENS_ANSWERS: usize = 50;
