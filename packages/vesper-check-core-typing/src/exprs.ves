@@ -635,6 +635,8 @@ pub struct Ck {
     // the words of its annotation (`record_try`): Rust rewrites the module to a
     // match and checks that again (`@vesper/ast::try_option`).
     option_tries: ChunkSeq[u64],
+    // The `return`s E0213 refuses inside a handler clause, by start.
+    clause_returns: ChunkSeq[u64],
     // The spans (start, end) of each struct update (`C { a: 1, ..base }`):
     // Rust rewrites the module to a destructuring `let` and a plain
     // construction, and checks that again.
@@ -671,6 +673,9 @@ pub struct Ck {
     // A resolved shared operand or the initializer of a bounded shared
     // byte view.
     shared_view_args: ChunkSeq[bool],
+    // The first span the struct-update rewrite made up: a function-less
+    // expression from here on belongs to a function body.
+    synthetic_from: u64,
     // Per use of a moved place with more than one earlier move it overlaps
     // (E0303): the use's start and end, then the start and end of each cause
     // after the first, which the finding itself carries.
@@ -860,6 +865,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         view_base_end: NONE64,
         early_try: false,
         option_tries: ChunkSeq::new[u64](),
+        clause_returns: ChunkSeq::new[u64](),
         struct_updates: ChunkSeq::new[u64](),
         inout_loans: 0,
         loop_floor: 0,
@@ -874,6 +880,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_sites: ChunkSeq::new[u64](),
         region_ops: ChunkSeq::new[u64](),
         shared_view_args: ChunkSeq::new[bool](),
+        synthetic_from: NONE64,
         extra_move_causes: ChunkSeq::new[u64](),
         let_views: ChunkSeq::new[u64](),
         lent_loop: false,
@@ -5532,6 +5539,7 @@ fn return_expr(inout ck: Ck, ex: Ex) -> u32 {
     };
     if barrier == BARRIER_CLAUSE || (barrier == BARRIER_REGION && !ck.verification_region_returns) {
         if barrier == BARRIER_CLAUSE {
+            ck.clause_returns.push(ex.start);
             error(inout ck, "E0213 'return' cannot leave a handler clause", ex.start, ex.end);
         } else {
             error(inout ck, "E0213 'return' cannot leave a region block", ex.start, ex.end);
@@ -7809,21 +7817,26 @@ fn op_call(inout ck: Ck, ex: Ex, sig: FnSig) -> u32 {
     if ck.skip {
         return hole;
     }
-    if ck.frames.len() != 0 || handler_observing(in ck) {
-        let start = n32(ck.inst_args.len());
-        for i in 0..w(sig.generic_count) {
-            let generic = ck.gen(add(w(sig.generic_start), i));
-            let bound = vars.get(generic.name);
-            ck.inst_args.push(if bound == NONE32 { hole } else { bound });
-        }
-        let request = Inst {
-            name: sig.effect,
-            label: 0,
-            arg_start: start,
-            arg_count: sig.generic_count
-        };
-        set_request(inout ck, ex);
+    let nested = ck.frames.len() != 0 || handler_observing(in ck);
+    let start = n32(ck.inst_args.len());
+    for i in 0..w(sig.generic_count) {
+        let generic = ck.gen(add(w(sig.generic_start), i));
+        let bound = vars.get(generic.name);
+        ck.inst_args.push(if bound == NONE32 { hole } else { bound });
+    }
+    let request = Inst {
+        name: sig.effect,
+        label: 0,
+        arg_start: start,
+        arg_count: sig.generic_count
+    };
+    set_request(inout ck, ex);
+    if nested {
         require_effect(inout ck, request);
+    } else if !is_capability_effect(in ck, request.name) {
+        // Outside a closure and a handler the function's own row must
+        // declare the effect (`Checker::require_effect`'s E0401).
+        unhandled_at(inout ck, request, ex.start, ex.end);
     }
     result
 }
@@ -8379,10 +8392,10 @@ pub fn mark_shared_view_operand(inout ck: Ck, e: u32, ty: u32) {
         if ck.ex(value.x).kind == E_NAME {
             source = value.x;
         }
-    } else if value.kind == E_CALL {
-        if immutable_bytes_source(inout ck, value) || shared_whole_sequence(in ck, value) {
-            source = e;
-        }
+    } else if value.kind == E_CALL
+        && (immutable_bytes_source(inout ck, value) || shared_whole_sequence(in ck, value))
+    {
+        source = e;
     }
     if source != NONE32 {
         let set = ck.shared_view_args.try_set(w(source), true);
@@ -8730,11 +8743,13 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
             let end = u64_at(in spans, inc(wrapping_mul(i, 2)));
             check_function(inout ck, name, start, end, u32_at(in bodies, i), u32_at(in firsts, i));
             let sig_index = fn_index(in ck, name);
-            if !ck.skip && sig_index != NONE32 && ck.fn_actual != NONE32 {
-                if ck.fsig(sig_index).inferred != ck.fn_actual {
-                    updates.push(sig_index);
-                    updates.push(ck.fn_actual);
-                }
+            if !ck.skip
+                && sig_index != NONE32
+                && ck.fn_actual != NONE32
+                && ck.fsig(sig_index).inferred != ck.fn_actual
+            {
+                updates.push(sig_index);
+                updates.push(ck.fn_actual);
             }
         }
         let rows_changed = rows_differ(in ck);

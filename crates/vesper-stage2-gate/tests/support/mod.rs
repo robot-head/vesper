@@ -648,11 +648,12 @@ impl Compiler {
         Ok(bytes)
     }
 
-    /// Like `next`, with the next compiler's heap widened to
-    /// [`WIDE_HEAP_PAGES`] pages: a build of `@vesper/cli` needs more than
-    /// 4 GiB of its compiler's heap (Bazel's `//:stage2_compiler` has the
-    /// same heap).
-    pub fn next_wide(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
+    /// `@vesper/stage2` built by this compiler into `<dir>/<name>`, as the
+    /// next compiler of the chain, with a heap of [`WIDE_HEAP_PAGES`] pages
+    /// (Bazel's `//:stage2_compiler` has the same heap). A compiler's heap is
+    /// fixed when it is built: a 4 GiB compiler cannot build today's sources
+    /// once they outgrow 4 GiB, nor `@vesper/cli` (#7082).
+    pub fn next(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
         let out = dir.join(name);
         let guest: &'static str = Box::leak(format!("/out/{name}").into_boxed_str());
         let bytes = self
@@ -663,17 +664,6 @@ impl Compiler {
                 Output::Component,
                 Some(WIDE_HEAP_PAGES),
             )
-            .unwrap_or_else(|e| panic!("{} building @vesper/stage2:\n{e}", self.label));
-        Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
-    }
-
-    /// `@vesper/stage2` built by this compiler into `<dir>/<name>`, as the
-    /// next compiler of the chain.
-    pub fn next(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
-        let out = dir.join(name);
-        let guest: &'static str = Box::leak(format!("/out/{name}").into_boxed_str());
-        let bytes = self
-            .build(dir, &[STAGE2_PACKAGE, guest], &out)
             .unwrap_or_else(|e| panic!("{} building @vesper/stage2:\n{e}", self.label));
         Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
     }
@@ -718,6 +708,22 @@ pub fn seed() -> Compiler {
 /// Stage A: today's Stage 2 built by the committed seed.
 pub fn stage_a(dir: &Path) -> Compiler {
     seed().next(dir, "stage2_a.wasm", "stage A (built by the seed)")
+}
+
+/// Stage A with the default heap (just under 4 GiB), built by the committed
+/// seed into `<dir>/stage2_a_narrow.wasm`. [`Compiler::next`] gives every
+/// stage of the chain the wide heap, which the frozen C runner `vwasm`
+/// (bootstrap/seed) cannot load: it reports "multiple memories are not
+/// supported".
+pub fn narrow_stage_a(dir: &Path) -> Compiler {
+    const NAME: &str = "stage2_a_narrow.wasm";
+    let out = dir.join(NAME);
+    let guest: &'static str = Box::leak(format!("/out/{NAME}").into_boxed_str());
+    let label = "stage A, default heap (built by the seed)";
+    let bytes = seed()
+        .build(dir, &[STAGE2_PACKAGE, guest], &out)
+        .unwrap_or_else(|e| panic!("{label} building @vesper/stage2:\n{e}"));
+    Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
 }
 
 /// Builds the chain in `dir`; with a stale seed, checks B == C.
