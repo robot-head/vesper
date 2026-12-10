@@ -261,6 +261,26 @@ fn main() -> u64 {
     c.first +% c.second
 }";
 
+const PROBE_REJECTED: &str = "copy struct Cell[T: copy] { first: T, second: T }
+fn make[T: copy](x: T) -> Cell[T] { Cell { first: x, second: x } }
+fn main() -> u64 {
+    let c = Cell { first: 5u16, ..make(1u64) };
+    widen_u64(c.first)
+}";
+
+const BLOCK_BASE: &str = "copy struct Cell[T: copy] { first: T, second: T }
+fn main() -> u64 {
+    let c = Cell { first: 7, ..{ let inner = Cell { first: 1u8, second: 2u8 }; inner } };
+    widen_u64(c.first) +% widen_u64(c.second)
+}";
+
+const NESTED_PROBES: &str = "copy struct Cell[T: copy] { first: T, second: T }
+fn make[T: copy](x: T) -> Cell[T] { Cell { first: x, second: x } }
+fn main() -> u64 {
+    let c = Cell { first: 4u64, ..Cell { second: 9, ..make(3u64) } };
+    c.first +% c.second
+}";
+
 const WRONG_BASE_TYPE: &str = "copy struct Cell { value: u64 }
 copy struct Other { value: u64 }
 fn main() -> u64 {
@@ -282,11 +302,14 @@ const CASES: &[(&str, &str, bool)] = &[
     ("plain_linear", PLAIN_LINEAR, false),
     ("in_methods", IN_METHODS, true),
     ("base_field_of_call", BASE_FIELD_OF_CALL, true),
-    ("generic_call_base", GENERIC_CALL_BASE, false),
+    ("generic_call_base", GENERIC_CALL_BASE, true),
+    ("probe_rejected", PROBE_REJECTED, true),
+    ("block_base", BLOCK_BASE, true),
+    ("nested_probes", NESTED_PROBES, true),
     ("wrong_base_type", WRONG_BASE_TYPE, true),
     ("partial_base_field_use", PARTIAL_BASE_FIELD_USE, true),
     ("ordered", ORDERED, true),
-    ("arbitrary_bases", ARBITRARY_BASES, false),
+    ("arbitrary_bases", ARBITRARY_BASES, true),
     ("linear", LINEAR, false),
     ("simple", SIMPLE, true),
     ("affine", AFFINE, true),
