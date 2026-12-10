@@ -8226,6 +8226,25 @@ fn wrong(n: u64) -> Result[u64, u64] {
 "##,
         false,
     ),
+    (
+        r##"// `break`, `continue` and `return` inside the arguments of a call that holds
+// an `inout` loan: E0402 each, as in Rust.
+fn put(inout acc: ChunkSeq[u64], x: u64) {
+    acc.push(x);
+}
+
+fn jumps(in v: Slice[u64]) -> u64 {
+    let mut acc = ChunkSeq::new[u64]();
+    for i in 0..v.len() {
+        put(inout acc, if i == 0 { break } else { i });
+        put(inout acc, if i == 1 { continue } else { i });
+    }
+    put(inout acc, if v.len() == 0 { return 0 } else { 1 });
+    acc.len()
+}
+"##,
+        false,
+    ),
 ];
 
 /// How many of `TRY_SOURCES` the chain must certify.
