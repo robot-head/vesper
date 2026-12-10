@@ -23,6 +23,21 @@ fn verify(source: &str) -> String {
     result.output
 }
 #[test]
+fn part_one_syntax_is_idempotent_and_preserves_comments() {
+    for source in [
+        "portable/*keep*/+lifo struct Handle{value:Capsule[u8]@@pinned}",
+        "ghost /*keep*/ measure size(in x:u8)->u64{0}",
+        "fn init(out head[0/*keep*/..4]:[u8;4]){}",
+        "fn f(x:{n:u8|n>0})->u8 where x>0 ensures /*keep*/ x<8{x}",
+        "fn f()eff[Stack @ /*keep*/ <= 64]{}",
+        "fn f[k:/*keep*/clock](x:Later[k,u8]){}",
+        "quotient Key=repr u8 modulo Relations::same{@respects /*keep*/ fn get(x:u8)->u8{x}}",
+    ] {
+        verify(source);
+    }
+}
+
+#[test]
 fn canonical_simple_program_and_empty() {
     assert_eq!(
         verify("fn main( )->u64{let x=1;x}"),

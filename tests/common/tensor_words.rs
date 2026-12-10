@@ -113,6 +113,7 @@ impl AstEnc {
             Pass::In => 0,
             Pass::Inout => 1,
             Pass::Sink => 2,
+            Pass::Out => Pass::OUT_WIRE_TAG as _,
         }
     }
 

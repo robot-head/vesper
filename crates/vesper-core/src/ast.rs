@@ -73,17 +73,21 @@ pub enum Pass {
     In,
     Inout,
     Sink,
+    Out,
 }
 impl Pass {
+    pub const OUT_WIRE_TAG: u64 = 3;
+
     pub fn receiver_marker(self) -> &'static str {
         match self {
             Self::In => "$receiver_in",
             Self::Inout => "$receiver_inout",
             Self::Sink => "$receiver_sink",
+            Self::Out => "$receiver_out",
         }
     }
     pub fn from_receiver_marker(marker: &str) -> Option<Self> {
-        [Self::In, Self::Inout, Self::Sink]
+        [Self::In, Self::Inout, Self::Sink, Self::Out]
             .into_iter()
             .find(|pass| pass.receiver_marker() == marker)
     }
@@ -511,6 +515,54 @@ pub const PROJECTION_MEMBER: usize = 2;
 /// (`vesper::dyn_trait`) admits it only as an `in`, `inout` or `sink`
 /// parameter type.
 pub const DYN_TYPE: &str = "dyn";
+
+/// The pre- and post-types of a strong-update parameter.
+pub const STRONG_UPDATE_TYPE: &str = "$strong_update";
+pub const SUBSET_REFINEMENT_TYPE: &str = "$subset_refinement";
+pub const PATTERN_REFINEMENT_TYPE: &str = "$pattern_refinement";
+pub const ENSURES_TYPE: &str = "$ensures";
+pub const WHERE_PREDICATE: &str = "$where_predicate";
+pub const PARAM_INDEX_SELECTOR: &str = "$param_index_selector";
+
+/// A guarded type with a clock name followed by its delayed type.
+pub const LATER_TYPE: &str = "$later";
+pub const CLOCK_BOUND_TYPE: &str = "$clock";
+pub const QUOTIENT_TYPE: &str = "$quotient";
+pub const EXACT_EFFECT_GRADE: &str = "$effect_grade_exact";
+pub const BOUNDED_EFFECT_GRADE: &str = "$effect_grade_bounded";
+pub const EQUALITY_EFFECT_GRADE: &str = "$effect_grade_equality";
+
+pub fn is_effect_grade(name: &str) -> bool {
+    matches!(
+        name,
+        EXACT_EFFECT_GRADE | BOUNDED_EFFECT_GRADE | EQUALITY_EFFECT_GRADE
+    )
+}
+
+/// AST unary operator for an expression in an erased context.
+pub const GHOST_EXPR_OPERATOR: &str = "$ghost";
+/// AST unary operator marking the initializer of a ghost declaration.
+pub const GHOST_LET_OPERATOR: &str = "$ghost_let";
+/// AST unary operator marking an erased call argument.
+pub const GHOST_ARG_OPERATOR: &str = "$ghost_arg";
+/// A parameter or result type marked as erased.
+pub const GHOST_TYPE: &str = "$ghost_type";
+pub const GHOST_DECL: &str = "$ghost_decl";
+pub const GHOST_MEASURE_TYPE: &str = "$ghost_measure";
+pub const GHOST_INDEX_BOUND: &str = "$ghost_index_bound";
+pub const GHOST_INDEX_EXPR: &str = "$ghost_index_expr";
+/// A base type followed by the bit set of its explicit mode qualifiers.
+pub const MODE_SPEC_TYPE: &str = "$mode_spec";
+
+pub const MODE_COPY: i128 = 1 << 0;
+pub const MODE_AFFINE: i128 = 1 << 1;
+pub const MODE_LINEAR: i128 = 1 << 2;
+pub const MODE_PORTABLE: i128 = 1 << 3;
+pub const MODE_PINNED: i128 = 1 << 4;
+pub const MODE_UNCONTENDED: i128 = 1 << 5;
+pub const MODE_CONTENDED: i128 = 1 << 6;
+pub const MODE_UNORDERED: i128 = 1 << 7;
+pub const MODE_LIFO: i128 = 1 << 8;
 
 /// A shared OS-byte parameter that accepts a text view by coercion.
 pub const OS_STR_VIEW_TYPE: &str = "OsStrView";

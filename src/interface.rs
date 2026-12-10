@@ -88,6 +88,7 @@ fn pass(pass: ast::Pass) -> api::Pass {
         ast::Pass::In => api::Pass::In,
         ast::Pass::Inout => api::Pass::Inout,
         ast::Pass::Sink => api::Pass::Sink,
+        ast::Pass::Out => unreachable!("out destinations cannot reach interface export"),
     }
 }
 fn resumption(linear: bool) -> api::Resumption {

@@ -325,6 +325,7 @@ fn pass_name(pass: Pass) -> &'static str {
         Pass::In => "",
         Pass::Inout => "inout ",
         Pass::Sink => "sink ",
+        Pass::Out => "out ",
     }
 }
 pub(crate) fn param_name(pass: Pass, ty: &Type) -> String {
