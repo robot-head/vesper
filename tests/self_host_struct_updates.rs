@@ -300,7 +300,7 @@ fn main() -> u64 {
 
 /// Every source: whether the chain must answer it (not decline).
 const CASES: &[(&str, &str, bool)] = &[
-    ("plain_affine_reuse", PLAIN_AFFINE_REUSE, false),
+    ("plain_affine_reuse", PLAIN_AFFINE_REUSE, true),
     ("plain_linear", PLAIN_LINEAR, false),
     ("in_methods", IN_METHODS, true),
     ("base_field_of_call", BASE_FIELD_OF_CALL, true),
@@ -314,8 +314,8 @@ const CASES: &[(&str, &str, bool)] = &[
     ("linear_result_dropped", LINEAR_RESULT_DROPPED, true),
     ("simple", SIMPLE, true),
     ("affine", AFFINE, true),
-    ("affine_reuse", AFFINE_REUSE, false),
-    ("affine_replaced_label", AFFINE_REPLACED_LABEL, false),
+    ("affine_reuse", AFFINE_REUSE, true),
+    ("affine_replaced_label", AFFINE_REPLACED_LABEL, true),
     ("generic", GENERIC, true),
     ("nested", NESTED, true),
     ("not_a_struct_base", NOT_A_STRUCT_BASE, true),
