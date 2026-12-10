@@ -3,6 +3,7 @@
 // checker's facts, lay out the card and write it.
 use self::args::Args;
 use self::cache::{cache_key, key_hex};
+use self::store::{Cache, cache_empty, open_cache, publish_cache};
 use self::facts::{highlight_and_pins, highlighted_empty};
 use @vesper-std/fs::{IoError, error_text};
 use @vesper-std/process::monotonic_nanos;
@@ -39,8 +40,22 @@ const DOT: u8 = 46;
 const FORMAT_SVG: u64 = 1;
 const FORMAT_PNG: u64 = 2;
 const CACHE_OFF: Str = "off";
+const CACHE_HIT: Str = "hit";
+const CACHE_MISS: Str = "miss";
+const JSON_NULL: Str = "null";
 const THEME_ID_DUSK: Str = "vesper-dusk";
 const THEME_ID_DAWN: Str = "vesper-dawn";
+
+// `hit`, `miss` (a store was in use and the card was drawn) or `off`.
+fn cache_state(in cache: Cache) -> Str {
+    if cache.hit {
+        CACHE_HIT
+    } else if cache.on {
+        CACHE_MISS
+    } else {
+        CACHE_OFF
+    }
+}
 
 fn byte(in b: Slice[u8], at: u64) -> u8 {
     match b.try_get(at) {
@@ -139,7 +154,7 @@ fn theme_id(theme: u64) -> Str {
 pub fn render_card(
     in args: Args,
     inout failure: ChunkSeq[u8]
-) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CasSys], Ffi[Blake3]] {
     let output = args.output.as_slice();
     let mut ext_from: u64 = 0;
     let mut ext_to: u64 = 0;
@@ -249,41 +264,60 @@ pub fn render_card(
         args.embed_font,
         in font
     );
-    // No store yet: every render is a cache-off render.
+    let mut key_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    key_hex(in key, inout key_text);
+    let mut cache = cache_empty();
+    if !open_cache(
+        in args,
+        in doc.display.as_slice(),
+        format == FORMAT_PNG,
+        in key_text.as_slice(),
+        inout cache,
+        inout failure
+    ) {
+        return false;
+    }
     let started = match monotonic_nanos() {
         Option::Some(t) => t,
         Option::None => 0,
     };
     let mut scene = scene_empty();
-    if !build_code_card_scene(
-        in title.as_slice(),
-        in doc.display.as_slice(),
-        in doc.line_starts,
-        in highlighted.spans,
-        in highlighted.live,
-        in pins,
-        theme,
-        dpi,
-        in font,
-        inout scene,
-        inout failure
-    ) {
-        return false;
-    }
     let mut image = ChunkSeq::new[u8]();
-    if format == FORMAT_PNG {
-        let pixels = wrapping_mul(
-            wrapping_mul(scene.width_px, dpi),
-            wrapping_mul(scene.height_px, dpi)
-        );
-        if pixels > MAX_RASTER_PIXELS {
-            failure.extend(in "shot limit exceeded: raster pixels".as_bytes());
+    if cache.hit {
+        image.extend(in cache.image.as_slice());
+    } else {
+        if !build_code_card_scene(
+            in title.as_slice(),
+            in doc.display.as_slice(),
+            in doc.line_starts,
+            in highlighted.spans,
+            in highlighted.live,
+            in pins,
+            theme,
+            dpi,
+            in font,
+            inout scene,
+            inout failure
+        ) {
             return false;
         }
-        let pm = paint_scene(in scene, in font, dpi);
-        image = encode_png(in pm.data.as_slice(), pm.width, pm.height);
-    } else {
-        image = render_svg(in scene, in font, args.embed_font);
+        if format == FORMAT_PNG {
+            let pixels = wrapping_mul(
+                wrapping_mul(scene.width_px, dpi),
+                wrapping_mul(scene.height_px, dpi)
+            );
+            if pixels > MAX_RASTER_PIXELS {
+                failure.extend(in "shot limit exceeded: raster pixels".as_bytes());
+                return false;
+            }
+            let pm = paint_scene(in scene, in font, dpi);
+            image = encode_png(in pm.data.as_slice(), pm.width, pm.height);
+        } else {
+            image = render_svg(in scene, in font, args.embed_font);
+        }
+        if !publish_cache(in cache, in image.as_slice(), inout failure) {
+            return false;
+        }
     }
     let elapsed = match monotonic_nanos() {
         Option::Some(t) => wrapping_sub(t, started),
@@ -302,20 +336,25 @@ pub fn render_card(
         line.extend(in "{\"bytes\":".as_bytes());
         push_decimal(inout line, image.len());
         line.extend(in ",\"cache\":\"".as_bytes());
-        line.extend(in CACHE_OFF.as_bytes());
+        line.extend(in cache_state(in cache).as_bytes());
         line.extend(in "\",\"callouts\":".as_bytes());
         push_decimal(inout line, pins.lines.len());
         if format == FORMAT_PNG {
             line.extend(in ",\"dpi\":".as_bytes());
             push_decimal(inout line, dpi);
             line.extend(in ",\"format\":\"png\",\"height\":".as_bytes());
-            push_decimal(inout line, wrapping_mul(scene.height_px, dpi));
         } else {
             line.extend(in ",\"dpi\":null,\"format\":\"svg\",\"height\":".as_bytes());
+        }
+        if cache.hit {
+            line.extend(in JSON_NULL.as_bytes());
+        } else if format == FORMAT_PNG {
+            push_decimal(inout line, wrapping_mul(scene.height_px, dpi));
+        } else {
             push_decimal(inout line, scene.height_px);
         }
         line.extend(in ",\"key\":\"".as_bytes());
-        key_hex(in key, inout line);
+        line.extend(in key_text.as_slice());
         line.extend(in "\",\"output\":".as_bytes());
         json_string(inout line, in output);
         line.extend(in ",\"render_us\":".as_bytes());
@@ -325,7 +364,9 @@ pub fn render_card(
         line.extend(in "\",\"verified\":".as_bytes());
         json_bool(inout line, args.verify);
         line.extend(in ",\"width\":".as_bytes());
-        if format == FORMAT_PNG {
+        if cache.hit {
+            line.extend(in JSON_NULL.as_bytes());
+        } else if format == FORMAT_PNG {
             push_decimal(inout line, wrapping_mul(scene.width_px, dpi));
         } else {
             push_decimal(inout line, scene.width_px);
@@ -337,7 +378,7 @@ pub fn render_card(
         line.extend(in " (".as_bytes());
         push_decimal(inout line, image.len());
         line.extend(in " bytes, cache ".as_bytes());
-        line.extend(in CACHE_OFF.as_bytes());
+        line.extend(in cache_state(in cache).as_bytes());
         if args.verify {
             line.extend(in ", verified".as_bytes());
         }
