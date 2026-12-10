@@ -1492,8 +1492,13 @@ fn function_scan(
 }
 
 const FLOAT_TYPE: Str = "f64";
+const FLOAT32_TYPE: Str = "f32";
+const SIGNED_I8: Str = "i8";
+const SIGNED_I16: Str = "i16";
 const SIGNED_I32: Str = "i32";
 const SIGNED_I64: Str = "i64";
+const SIGNED_I128: Str = "i128";
+const SIGNED_ISIZE: Str = "isize";
 const DIGIT_ZERO_BYTE: u8 = 48;
 const DIGIT_NINE_BYTE: u8 = 57;
 const UNDERSCORE_BYTE: u8 = 95;
@@ -1636,7 +1641,26 @@ fn next_to_group(in t: Toks, in range: SigRange, k: u64) -> bool {
 }
 
 // Whether the header of the function whose row is `row` (up to `body_s`)
-// names a signed integer type.
+// spells `name` as a token.
+fn header_has(
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    row: u64,
+    body_s: u64,
+    in name: Slice[u8]
+) -> bool {
+    let header = sig_range(in t, word(in w, wrapping_add(row, FUN_SPAN)), body_s);
+    for k in 0..header.count {
+        let token = field(t.sig, wrapping_add(header.first, k));
+        if bytes_equal(in src[field(t.start, token)..field(t.end, token)], in name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the header names a signed integer type.
 fn header_names_signed(
     in w: Slice[u64],
     in src: Slice[u8],
@@ -1644,17 +1668,24 @@ fn header_names_signed(
     row: u64,
     body_s: u64
 ) -> bool {
-    let header = sig_range(in t, word(in w, wrapping_add(row, FUN_SPAN)), body_s);
-    for k in 0..header.count {
-        let token = field(t.sig, wrapping_add(header.first, k));
-        let text = src[field(t.start, token)..field(t.end, token)];
-        if bytes_equal(in text, in SIGNED_I32.as_bytes())
-            || bytes_equal(in text, in SIGNED_I64.as_bytes())
-        {
-            return true;
-        }
-    }
-    false
+    header_has(in w, in src, in t, row, body_s, in SIGNED_I8.as_bytes())
+        || header_has(in w, in src, in t, row, body_s, in SIGNED_I16.as_bytes())
+        || header_has(in w, in src, in t, row, body_s, in SIGNED_I32.as_bytes())
+        || header_has(in w, in src, in t, row, body_s, in SIGNED_I64.as_bytes())
+        || header_has(in w, in src, in t, row, body_s, in SIGNED_I128.as_bytes())
+        || header_has(in w, in src, in t, row, body_s, in SIGNED_ISIZE.as_bytes())
+}
+
+// Whether the header names a float type.
+fn header_names_float(
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in t: Toks,
+    row: u64,
+    body_s: u64
+) -> bool {
+    header_has(in w, in src, in t, row, body_s, in FLOAT_TYPE.as_bytes())
+        || header_has(in w, in src, in t, row, body_s, in FLOAT32_TYPE.as_bytes())
 }
 
 // The requirements the operators of function `fi`'s body carry: `+`, `-` and
@@ -1709,9 +1740,16 @@ fn direct_reqs(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: 
                         return NONE;
                     }
                     literal = digits == 1;
+                } else if field(t.kind, next) != widen_u64(k_lower()) {
+                    // A parenthesized or signed divisor may carry facts.
+                    return NONE;
                 }
             }
             if !literal {
+                // Signed division can also overflow (`MIN / -1`).
+                if header_names_signed(in w, in src, in t, row, body_s) {
+                    return NONE;
+                }
                 mask = mask | REQ_RUNTIME;
             }
         }
@@ -1722,20 +1760,13 @@ fn direct_reqs(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: 
     }
     // The checker keeps constant facts on `let` bindings, so an operator in a
     // body with locals may need nothing: decline instead of guessing.
-    if has_let && (mask & REQ_OVERFLOW) != 0 {
+    if has_let && mask != 0 {
         return NONE;
     }
     if mask != 0 {
         // A float operator needs nothing: the port reads integers only.
-        let header = sig_range(in t, word(in w, wrapping_add(row, FUN_SPAN)), body_s);
-        for k in 0..header.count {
-            let token = field(t.sig, wrapping_add(header.first, k));
-            if bytes_equal(
-                in src[field(t.start, token)..field(t.end, token)],
-                in FLOAT_TYPE.as_bytes()
-            ) {
-                return NONE;
-            }
+        if header_names_float(in w, in src, in t, row, body_s) {
+            return NONE;
         }
     }
     mask
