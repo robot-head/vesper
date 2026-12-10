@@ -1307,3 +1307,13 @@ fn a_parenthesized_operand_hugs_its_parentheses_like_rustfmt() {
 "
     );
 }
+#[test]
+fn generator_ownership_does_not_prevent_formatting() {
+    let source = "gen fn values(inout x:u64)->u64{yield x;}";
+    let formatted = format_source(source, Limits::default()).unwrap().output;
+    assert_eq!(
+        formatted,
+        "gen fn values(inout x: u64) -> u64 {\n    yield x;\n}\n",
+    );
+    assert!(format_source("gen fn values() -> u64 { yield 1;", Limits::default()).is_err());
+}
