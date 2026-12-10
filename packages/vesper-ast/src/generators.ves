@@ -19,7 +19,8 @@ use self::lower::{
 use self::generator_types::{
     same_generator_type, generator_copy_generics, generator_owned_generics, generator_copy_capture,
     generator_linear_item, generator_linear_capture, generator_owned_capture,
-    generator_sequence_type, generator_local_mode, generator_slot_owner_type, generator_string_type
+    generator_sequence_type, generator_local_mode, generator_slot_owner_type, generator_string_type,
+    generator_affine_parameter
 };
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD, GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD,
@@ -562,6 +563,7 @@ fn lower_generator(
     defer: bool
 ) -> bool {
     let mut constructor = constructor;
+    l.generator_generics = constructor.generics;
     let start = w(constructor.start);
     let linear = written_mode == LINEAR_AST_MODE;
     let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
@@ -839,7 +841,11 @@ fn defer_generator(
     let tuple_mark = mark(in l);
     for i in 0..GENERATOR_SHELL_FIELDS {
         let field = if i == 0 {
-            w(widen_u32(written_mode))
+            if source_names_try_next(in l) {
+                w(widen_u32(written_mode)) | SHELL_TRY_NEXT_FLAG
+            } else {
+                w(widen_u32(written_mode))
+            }
         } else if i == 1 {
             body_range.first
         } else {
@@ -1253,7 +1259,12 @@ fn generator_local(
     } else if generator_slot_owner_type(in l.ast, ty) {
         AFFINE_AST_MODE
     } else {
-        generator_local_mode(in l.ast, 0, ty)
+        let mode = generator_local_mode(in l.ast, 0, ty);
+        if mode == NO_AST_MODE && generator_affine_parameter(in l.ast, l.generator_generics, ty) {
+            AFFINE_AST_MODE
+        } else {
+            mode
+        }
     };
     let linear = mode == LINEAR_AST_MODE;
     let tracked = linear || mode == AFFINE_AST_MODE;
@@ -5101,7 +5112,10 @@ fn generator_frame(
     // step, as `Stream::next` applies `next`; the conformances themselves
     // stay out of the checked world. Only a module that names `try_next`
     // gets the step, so other generators keep their exact items.
-    if !linear && !method && source_names_try_next(in l) {
+    if !linear && !method
+        && generator_pure(in l.ast, original.effects)
+        && (l.try_next_deferred || source_names_try_next(in l))
+    {
         let step = fn_at(in l, next);
         if let Option::Some(try_step) = generator_try_step(inout l, state_ty, frame.item, step) {
             let try_step = l.ast.fns.alloc(try_step);
@@ -5197,6 +5211,9 @@ fn generator_frame(
 const GENERATOR_UNSUPPORTED_MESSAGE: Str = "E0002 this standalone generator requires supported affine suspension points";
 const GENERATOR_INFER_MESSAGE: Str = "E0200 cannot infer a common generator item type; add a result type to the generator";
 const SHELL_MODE_FIELD: u64 = 0;
+// The mode word also records whether the module names `try_next`.
+const SHELL_TRY_NEXT_FLAG: u64 = 256;
+const SHELL_MODE_MASK: u64 = 255;
 const SHELL_FIRST_FIELD: u64 = 1;
 const SHELL_END_FIELD: u64 = 2;
 // Each nested inline body adds its first and end expressions: the extra
@@ -5226,6 +5243,9 @@ pub copy struct GeneratorShell {
     pub first: u64,
     pub end: u64,
     pub body: u32,
+    // The module named `try_next` when the generator was deferred, which the
+    // deferred lowering (it has no source text) needs for the step.
+    pub try_next: bool,
     // The marker's field list, which also holds the nested inline bodies'
     // (first, end) pairs after the fixed fields; none for a copied proxy.
     pub fields: u32
@@ -5274,10 +5294,11 @@ pub fn generator_shell(in ast: Ast, id: u32) -> Option[GeneratorShell] {
     let end = lit_at(in ast, expr_at(in ast, list_at(in ast, fields.a, SHELL_END_FIELD)).a).bits;
     Option::Some(GeneratorShell {
         id,
-        mode: wrapping_u8(mode),
+        mode: wrapping_u8(mode & SHELL_MODE_MASK),
         first,
         end,
         body: block.b,
+        try_next: mode & SHELL_TRY_NEXT_FLAG != 0,
         fields: fields.a
     })
 }
@@ -5428,6 +5449,7 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
             children: base
         };
         let diagnostics = l.p.d.code.len();
+        l.try_next_deferred = shell.try_next;
         let lowered = lower_generator(
             inout l,
             shell.id,
@@ -5438,6 +5460,7 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
             false
         );
         l.generator_children.truncate(base);
+        l.try_next_deferred = false;
         if !lowered {
             let infer = l.p.d.code.len() > diagnostics
                 && match l.p.d.code.try_get(wrapping_sub(l.p.d.code.len(), 1))
@@ -6036,6 +6059,7 @@ fn clone_delegate(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
         first: 0,
         end: 0,
         body: none(),
+        try_next: false,
         fields: none()
     };
     for i in 0..env.shells.len() {
@@ -6459,6 +6483,7 @@ pub fn import_push_shells(
                 first: 0,
                 end: 0,
                 body: proxy.body,
+                try_next: proxy.try_next,
                 fields: none()
             });
         } else {
