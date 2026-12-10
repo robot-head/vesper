@@ -6,7 +6,7 @@ use self::{
     ConfNode, WhereNode, TypeNode, EffectsNode, EffectNode, none, list_len, list_at, pat_at,
     type_at, lit_at, LIT_INT, LIT_BOOL, TYPE_NAMED, TYPE_TUPLE, TYPE_ROW, EX_LITERAL, EX_NAME,
     EX_BLOCK, EX_CALL, EX_TUPLE, EX_IF, EX_FIELD, EX_UNARY, EX_BINARY, PAT_CONSTRUCTOR,
-    EXPLICIT_PASS_BASE, PAT_RANGE
+    EXPLICIT_PASS_BASE, PAT_RANGE, DYN_TYPE_NAME
 };
 use self::lower::{
     L, ValueBinding, GeneratorChild, inc, n32, w, u32_at, kind, cur_start, bump, eat, intern_buf,
@@ -28,7 +28,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{TyPass};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
-use @vesper/front::diag::{diag_push_limit, GENERATOR_BORROW_DIAG};
+use @vesper/front::diag::{diag_push_limit, GENERATOR_BORROW_DIAG, YIELD_CONTEXT_DIAGNOSTIC};
 use @vesper/front::kinds::{k_inout, k_arrow};
 
 pub const GENERATOR_KEYWORD_NODE: u32 = 229;
@@ -42,7 +42,7 @@ const GENERATOR_STRING_NEW: Str = "String::new";
 const GENERATOR_TARGET: Str = "$generator_target";
 pub const GENERATOR_YIELD: Str = "$generator_yield";
 pub const GENERATOR_DELEGATE: Str = "$generator_yield_from";
-pub const GENERATOR_BORROW_DELEGATE: Str = "$generator_yield_from_borrowed";
+pub const GENERATOR_BORROW_DELEGATE: Str = "$generator_yield_from_inout";
 const GENERATOR_DELEGATE_BINDING: Str = "$generator_delegate";
 // The binding that marks a deferred generator shell: the first statement of
 // its body, bound to `(written mode, first expression, end expression)`.
@@ -248,6 +248,10 @@ pub fn generator_function(inout l: L, start: u64) -> u32 {
         generator_surface_function(inout l, id, constructor, body_range);
         return item;
     }
+    if reject_generator_context(inout l, id, constructor) {
+        l.generator_children.truncate(body_range.children);
+        return item;
+    }
     lower_generator(
         inout l,
         id,
@@ -297,6 +301,10 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
     }
     if l.p.surface {
         generator_surface_function(inout l, id, constructor, body_range);
+        return id;
+    }
+    if reject_generator_context(inout l, id, constructor) {
+        l.generator_children.truncate(body_range.children);
         return id;
     }
     lower_generator(
@@ -545,7 +553,10 @@ fn lower_generator(
         for i in 0..list_len(in l.ast, constructor.params) {
             let id_param = list_at(in l.ast, constructor.params, i);
             if let Option::Some(param) = l.ast.params.get(idx_from_raw[ParamNode](id_param)) {
-                if param.pass == TyPass::Inout || param.projections != 0 {
+                if param.pass == TyPass::Inout
+                    || param.projections != 0
+                    || generator_view_type(in l.ast, param.ty)
+                {
                     reject_generator_borrow(
                         inout l,
                         id,
@@ -703,6 +714,20 @@ fn lower_generator(
         inout flat_returns
     );
     let structured = supported && (steps.len() != inc(expected) || flat_returns != returns);
+    if !structured && !flat && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE {
+        if let Option::Some(view) = suspended_view_binding(in l, in steps) {
+            let pattern = pat_at(in l.ast, view);
+            reject_generator_borrow(
+                inout l,
+                id,
+                constructor,
+                w(pattern.start),
+                w(pattern.end),
+                in "a local crossing a generator control-flow edge needs a known, owned type with a supported usage mode"
+            );
+            return false;
+        }
+    }
     let mut entry = Option::None;
     if structured
         && !linear && !method
@@ -866,6 +891,134 @@ fn generator_borrow_place(in l: L, id: u32) -> bool {
     node.kind == EX_NAME || (node.kind == EX_FIELD && generator_borrow_place(in l, node.a))
 }
 
+fn generator_view_type(in ast: Ast, id: u32) -> bool {
+    let ty = type_at(in ast, id);
+    let args = if ty.kind == TYPE_TUPLE {
+        ty.a
+    } else if ty.kind == TYPE_NAMED {
+        let symbol = symbol_from_id(ty.a);
+        if ast.names.symbol_eq(symbol, in "Slice")
+            || ast.names.symbol_eq(symbol, in "Str")
+            || ast.names.symbol_eq(symbol, in "OsStrView")
+            || ast.names.symbol_eq(symbol, in DYN_TYPE_NAME)
+        {
+            return true;
+        }
+        if ast.names.symbol_eq(symbol, in "Box") && list_len(in ast, ty.b) == 1 {
+            let inner = type_at(in ast, list_at(in ast, ty.b, 0));
+            if inner.kind == TYPE_NAMED
+                && ast.names.symbol_eq(symbol_from_id(inner.a), in DYN_TYPE_NAME)
+            {
+                return false;
+            }
+        }
+        ty.b
+    } else {
+        return false;
+    };
+    for i in 0..list_len(in ast, args) {
+        if generator_view_type(in ast, list_at(in ast, args, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn suspended_view_binding(in l: L, in steps: ChunkSeq[GeneratorStep]) -> Option[u32] {
+    for i in 0..steps.len() {
+        if let Option::Some(step) = steps.try_get(i) {
+            for j in 0..step.statements.len() {
+                let stmt = generator_statement(in l, u32_at(in step.statements, j));
+                if stmt.kind == STMT_LET && generator_view_type(in l.ast, stmt.ty) {
+                    let pattern = pat_at(in l.ast, stmt.pat);
+                    if pattern.kind != PAT_BIND {
+                        continue;
+                    }
+                    let mut shadowed = false;
+                    for k in inc(j)..step.statements.len() {
+                        let later = generator_statement(in l, u32_at(in step.statements, k));
+                        if generator_binds_name(in l, later, pattern.a) {
+                            shadowed = true;
+                            break;
+                        }
+                    }
+                    if !shadowed && generator_steps_use(in l, in steps, inc(i), pattern.a) {
+                        return Option::Some(stmt.pat);
+                    }
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn generator_steps_use(in l: L, in steps: ChunkSeq[GeneratorStep], begin: u64, name: u32) -> bool {
+    for i in begin..steps.len() {
+        if let Option::Some(step) = steps.try_get(i) {
+            for j in 0..step.statements.len() {
+                let stmt = generator_statement(in l, u32_at(in step.statements, j));
+                if direct_generator_use(in l, stmt.value, name) {
+                    return true;
+                }
+                if generator_binds_name(in l, stmt, name) {
+                    return false;
+                }
+            }
+            if direct_generator_use(in l, step.item, name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn generator_binds_name(in l: L, stmt: StmtNode, name: u32) -> bool {
+    if stmt.kind == STMT_LET {
+        let mut bindings = ChunkSeq::new[u32]();
+        collect_pattern_bindings(in l.ast, stmt.pat, inout bindings);
+        for i in 0..bindings.len() {
+            if u32_at(in bindings, i) == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Follow use sites that do not introduce another lexical scope. Calls and
+// projections can use a view as their receiver or as an argument.
+fn direct_generator_use(in l: L, id: u32, name: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let node = ex(in l, id);
+    if node.kind == EX_NAME {
+        return node.a == name;
+    }
+    if node.kind == EX_FIELD || node.kind == EX_TRY {
+        return direct_generator_use(in l, node.a, name);
+    }
+    if node.kind == EX_UNARY {
+        return direct_generator_use(in l, node.b, name);
+    }
+    if node.kind == EX_CALL {
+        if direct_generator_use(in l, node.a, name) {
+            return true;
+        }
+        for i in 0..list_len(in l.ast, node.c) {
+            if let Option::Some(arg) = l.ast
+                .args
+                .get(idx_from_raw[ArgNode](list_at(in l.ast, node.c, i)))
+            {
+                if direct_generator_use(in l, arg.expr, name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn reject_generator_borrow(
     inout l: L,
     id: u32,
@@ -874,10 +1027,7 @@ fn reject_generator_borrow(
     end: u64,
     in message: Str
 ) {
-    let mut rejected = constructor;
-    rejected.body = none();
-    rejected.effects = effects_node(inout l, 0, none());
-    l.ast.fns.set(idx_from_raw[FnNode](id), rejected);
+    discard_generator_body(inout l, id, constructor);
     diag_push_limit(
         inout l.p.d,
         GENERATOR_BORROW_DIAG,
@@ -886,6 +1036,26 @@ fn reject_generator_borrow(
         in message.as_bytes(),
         l.p.max_diag
     );
+}
+
+fn discard_generator_body(inout l: L, id: u32, constructor: FnNode) {
+    let mut rejected = constructor;
+    rejected.body = none();
+    rejected.effects = effects_node(inout l, 0, none());
+    l.ast.fns.set(idx_from_raw[FnNode](id), rejected);
+}
+
+fn reject_generator_context(inout l: L, id: u32, constructor: FnNode) -> bool {
+    for i in 0..l.p.d.code.len() {
+        if l.p.d.code.try_get(i) == Option::Some(YIELD_CONTEXT_DIAGNOSTIC)
+            && constructor.start <= u32_at(in l.p.d.start, i)
+            && u32_at(in l.p.d.end, i) <= constructor.end
+        {
+            discard_generator_body(inout l, id, constructor);
+            return true;
+        }
+    }
+    false
 }
 
 // Branch-only generators never save a local across suspension. Plan these

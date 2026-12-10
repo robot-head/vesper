@@ -10,6 +10,7 @@ const FROM: &str = "from";
 const YIELD_MARKER: &str = "$generator_yield";
 const DELEGATE_MARKER: &str = "$generator_yield_from";
 const BORROW_DELEGATE_MARKER: &str = "$generator_yield_from_inout";
+const YIELD_CONTEXT_DIAGNOSTIC: &str = "E0222";
 const RECEIVER: &str = "$generator_self";
 const STATE: &str = GENERATOR_STATE_FIELD;
 const PC: &str = "$generator_pc";
@@ -436,7 +437,7 @@ impl Parser<'_> {
         let span = start..self.end();
         match &mut self.generator_suspensions {
             None => self.diagnostic(Diagnostic::new(
-                "E0222",
+                YIELD_CONTEXT_DIAGNOSTIC,
                 "`yield` is only allowed in a generator body outside closures and handlers",
                 span.clone(),
             )),
@@ -484,6 +485,15 @@ impl Parser<'_> {
             body: None,
             span: span.clone(),
         };
+        if !self.surface
+            && self.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == YIELD_CONTEXT_DIAGNOSTIC
+                    && span.start <= diagnostic.span.start
+                    && diagnostic.span.end <= span.end
+            })
+        {
+            return constructor;
+        }
         self.lower_generator(constructor, generator, owner, &bounds)
     }
 
