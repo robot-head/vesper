@@ -57,6 +57,93 @@ const JIT_ENGINE: &str = "jit";
 const EVALUATOR_ENGINE: &str = "evaluator";
 const FALLBACK_KEY: &str = ",\"fallback_reason\":\"";
 
+/// Sources whose answers are not the Rust compiler's, which had the bug each
+/// one covers (so they have no recorded answer): the source's name, its text
+/// and the stdout `vesper test` prints for it (all tests pass).
+const FIXED_SOURCES: &[(&str, &str, &str)] = &[
+    // 128-bit parameters and results: the shipped compiler's JIT panicked on
+    // them; the Rust-free `vesper` runs them on the evaluator.
+    (
+        "wide.ves",
+        r#"
+fn widen(x: i128) -> i128 {
+    wrapping_add(x, x)
+}
+
+fn ident(x: u128) -> u128 {
+    x
+}
+
+test {
+    @test
+    fn test_widen() -> bool {
+        widen(21) == 42
+    }
+
+    @test
+    fn test_ident() -> bool {
+        ident(7) == 7
+    }
+}
+"#,
+        "wide.ves:11:5: PASS test_widen (ok) [evaluator]\nwide.ves:16:5: PASS test_ident (ok) [evaluator]\ntests: 2 passed, 0 failed (0 file error(s))\n",
+    ),
+    // A tuple literal beside a typed tuple takes its element types: the
+    // shipped compiler compared `(u8, u8)` with `(i64, i64)` and said false.
+    (
+        "tuple_bytes.ves",
+        r#"
+fn pair(x: u8) -> (u8, u8) {
+    (x, wrapping_add(x, 1))
+}
+
+fn wide(x: i64) -> (i64, i64) {
+    (x, wrapping_add(x, 1))
+}
+
+test {
+    @test
+    fn test_pair() -> bool {
+        pair(1) == (1, 2)
+    }
+
+    @test
+    fn test_pair_differs() -> bool {
+        pair(1) != (1, 3)
+    }
+
+    @test
+    fn test_annotated() -> bool {
+        let t: (u8, u8) = (1, 2);
+        pair(1) == t
+    }
+
+    @test
+    fn test_suffixed() -> bool {
+        pair(1) == (1u8, 2u8)
+    }
+
+    @test
+    fn test_destructured() -> bool {
+        let (a, b) = pair(1);
+        a == 1 && b == 2
+    }
+
+    @test
+    fn test_left_literal() -> bool {
+        (1, 2) == pair(1)
+    }
+
+    @test
+    fn test_wide_tuple() -> bool {
+        wide(1) == (1, 2)
+    }
+}
+"#,
+        "tuple_bytes.ves:11:5: PASS test_pair (ok) [evaluator]\ntuple_bytes.ves:16:5: PASS test_pair_differs (ok) [evaluator]\ntuple_bytes.ves:21:5: PASS test_annotated (ok) [evaluator]\ntuple_bytes.ves:27:5: PASS test_suffixed (ok) [evaluator]\ntuple_bytes.ves:32:5: PASS test_destructured (ok) [evaluator]\ntuple_bytes.ves:38:5: PASS test_left_literal (ok) [evaluator]\ntuple_bytes.ves:43:5: PASS test_wide_tuple (ok) [evaluator]\ntests: 7 passed, 0 failed (0 file error(s))\n",
+    ),
+];
+
 /// A package-free source and its name.
 const SOURCES: &[(&str, &str)] = &[
     (
@@ -126,6 +213,17 @@ fn test_passing() -> bool {
     (
         "number.ves",
         "fn test_value() -> i64 { wrapping_add(40, 2) }\n",
+    ),
+    (
+        // Bounded generics: the module the checker typed after pass 2 runs.
+        "bounded.ves",
+        "trait Shape {\n    fn area(in self) -> i64;\n}\n\nstruct Sq {\n    s: i64,\n}\n\nstruct Rc {\n    w: i64,\n    h: i64,\n}\n\nimpl Shape for Sq {\n    fn area(in self) -> i64 {\n        wrapping_mul(self.s, self.s)\n    }\n}\n\nimpl Shape for Rc {\n    fn area(in self) -> i64 {\n        wrapping_mul(self.w, self.h)\n    }\n}\n\nfn total[T: Shape](in a: T, in b: T) -> i64 {\n    wrapping_add(a.area(), b.area())\n}\n\nfn main() -> i64 {\n    wrapping_add(total(in Sq { s: 2 }, in Sq { s: 3 }), total(in Rc { w: 2, h: 5 }, in Rc { w: 1, h: 1 }))\n}\n\ntest {\n    @test\n    fn test_bounded_total() -> bool {\n        main() == 24\n    }\n\n    @test\n    fn test_bounded_wrong() -> bool {\n        main() == 25\n    }\n}\n",
+    ),
+    (
+        // A `Box` world runs on its unoptimized IR (the optimizer's `@fip`
+        // facts come from the session).
+        "boxed.ves",
+        "struct N {\n    v: i64,\n}\n\nfn make(v: i64) -> Box[N] {\n    Box::new(N { v: v })\n}\n\nfn open(sink b: Box[N]) -> i64 {\n    match b {\n        Box(n) => n.v,\n    }\n}\n\nfn main() -> i64 {\n    wrapping_add(open(sink make(40)), open(sink make(2)))\n}\n\ntest {\n    @test\n    fn test_box_sum() -> bool {\n        main() == 42\n    }\n\n    @test\n    fn test_box_wrong() -> bool {\n        main() == 41\n    }\n}\n",
     ),
     (
         "block.ves",
@@ -435,6 +533,25 @@ fn cli_test_engine_answers_as_recorded() {
                     shown.push(format!("vesper {report}\n=== ours\n{}", show(&ours)));
                 }
             }
+        }
+        for (name, source, stdout) in FIXED_SOURCES {
+            if only
+                .as_ref()
+                .is_some_and(|only| !name.contains(only.as_str()))
+            {
+                continue;
+            }
+            std::fs::write(work.join(name), source).unwrap();
+            let argv = ["vesper", "test", name].map(String::from).to_vec();
+            let ours = cli
+                .prepared
+                .answer(&argv, &work)
+                .unwrap_or_else(|e| panic!("vesper test {name} trapped: {e}"));
+            assert!(
+                ours.code == 0 && ours.stdout == stdout.as_bytes() && ours.stderr.is_empty(),
+                "vesper test {name} answered:\n{}\nexpected stdout:\n{stdout}",
+                show(&ours)
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
         for (label, (yes, no)) in &by_label {
