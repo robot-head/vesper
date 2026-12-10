@@ -603,7 +603,7 @@ impl Parser<'_> {
                 .collect(),
         );
         let straight = if constructor.params.iter().all(|p| {
-            is_copy_scalar_or_tuple(&p.ty)
+            is_direct_generator_capture(&p.ty, &constructor.generics, &self.record_fields)
                 || (mode == Mode::Affine && is_copy_generator_capture(&p.ty, &constructor.generics))
         }) {
             split_steps(body.clone(), suspensions)
@@ -668,7 +668,10 @@ impl Parser<'_> {
             &slots,
             entry,
             &span,
-            |ty| straight_captures || is_copy_scalar_or_tuple(ty),
+            |ty| {
+                straight_captures
+                    || is_direct_generator_capture(ty, &constructor.generics, &self.record_fields)
+            },
         );
         adt.generics = constructor.generics.clone();
         self.function_results
@@ -804,6 +807,24 @@ fn is_copy_scalar_or_tuple(ty: &Type) -> bool {
     match ty {
         Type::Named(name, args) => args.is_empty() && vesper_core::numeric::is_scalar_name(name),
         Type::Tuple(types) => types.iter().all(is_copy_scalar_or_tuple),
+        _ => false,
+    }
+}
+
+fn is_direct_generator_capture(ty: &Type, generics: &[Generic], records: &RecordFields) -> bool {
+    match ty {
+        Type::Named(name, args) if args.is_empty() => {
+            vesper_core::numeric::is_scalar_name(name)
+                || (!generics.iter().any(|generic| generic.name == *name)
+                    && records.get(name).is_some_and(|record| {
+                        record.mode == Mode::Copy
+                            && record.fields.is_empty()
+                            && record.parameters.is_empty()
+                    }))
+        }
+        Type::Tuple(items) => items
+            .iter()
+            .all(|item| is_direct_generator_capture(item, generics, records)),
         _ => false,
     }
 }

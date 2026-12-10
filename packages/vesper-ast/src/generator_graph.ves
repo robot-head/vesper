@@ -1,8 +1,8 @@
 // Build scalar generator dispatch graphs and plan the copy slots they save.
 use self::{
-    Ast, ParamNode, PatNode, ExprNode, ArgNode, list_len, list_at, type_at, pat_at, none,
-    TYPE_TUPLE, TYPE_NAMED, EX_BLOCK, EX_UNARY, EX_IF, EX_NAME, EX_LITERAL, EX_BINARY, EX_TUPLE,
-    EX_CALL, EX_FIELD, LIT_BOOL, lit_at, FnNode
+    Ast, AdtNode, VariantNode, ParamNode, PatNode, ExprNode, ArgNode, list_len, list_at, type_at,
+    pat_at, none, TYPE_TUPLE, TYPE_NAMED, EX_BLOCK, EX_UNARY, EX_IF, EX_NAME, EX_LITERAL, EX_BINARY,
+    EX_TUPLE, EX_CALL, EX_FIELD, LIT_BOOL, lit_at, FnNode
 };
 use self::lower::{
     L, ex, inc, w, n32, u32_at, integer_fold_bounds, mk, mark, push, list_from, expr_stmt, unit,
@@ -14,8 +14,9 @@ use self::generators::{
     EX_RETURN, generator_statement, generator_number, generator_at, generator_capture_edges,
     collect_pattern_bindings, generator_binding, GeneratorLocal, generator_mentions_capture,
     INFERRED_TYPE, GeneratorFrame, generator_bind_pattern, generator_field, generator_name,
-    PAT_TUPLE, EX_ASSIGN, generator_local
+    PAT_TUPLE, EX_ASSIGN, EX_TRY, EX_INDEX, generator_local
 };
+use self::generator_types::{COPY_AST_MODE};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 
@@ -132,34 +133,8 @@ pub fn plan_copy_slots(
 }
 
 fn copy_slot_expression(in l: L, id: u32) -> bool {
-    if id == none() {
-        return true;
-    }
-    let node = ex(in l, id);
-    match node.kind {
-        EX_NAME | EX_LITERAL => true,
-        EX_FIELD => copy_slot_expression(in l, node.a),
-        EX_UNARY => copy_slot_expression(in l, node.b),
-        EX_BINARY | EX_ASSIGN =>
-            copy_slot_expression(in l, node.b) && copy_slot_expression(in l, node.c),
-        EX_CALL => {
-            if !copy_slot_expression(in l, node.a) {
-                return false;
-            }
-            for i in 0..list_len(in l.ast, node.c) {
-                if let Option::Some(arg) = l.ast
-                    .args
-                    .get(idx_from_raw[ArgNode](list_at(in l.ast, node.c, i)))
-                {
-                    if !copy_slot_expression(in l, arg.expr) {
-                        return false;
-                    }
-                }
-            }
-            true
-        },
-        _ => false,
-    }
+    let mut unused = ChunkSeq::new[u32]();
+    branch_local_reads(in l, id, none(), false, inout unused)
 }
 
 pub fn restore_copy_slots(
@@ -258,16 +233,55 @@ struct BranchRead {
 // Branch-only generators never save a local across suspension. Plan these
 // states from the continuation back to the entry, as the Rust flow graph
 // does, so either compiler emits identical dispatch edges and frame state.
-pub fn scalar_generator_parameters(in l: L, params: u32) -> bool {
+pub fn scalar_generator_parameters(in l: L, params: u32, generics: u32) -> bool {
     for i in 0..list_len(in l.ast, params) {
         let id = list_at(in l.ast, params, i);
         if let Option::Some(param) = l.ast.params.get(idx_from_raw[ParamNode](id)) {
-            if !scalar_generator_type(in l.ast, param.ty) {
+            if !scalar_generator_type(in l.ast, param.ty)
+                && (generics != 0 || !empty_copy_adt(in l.ast, param.ty))
+            {
                 return false;
             }
         }
     }
     true
+}
+
+fn empty_copy_adt(in ast: Ast, id: u32) -> bool {
+    let ty = type_at(in ast, id);
+    if ty.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, ty.a) {
+            let item = list_at(in ast, ty.a, i);
+            if !scalar_generator_type(in ast, item) && !empty_copy_adt(in ast, item) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ty.kind != TYPE_NAMED || ty.b != 0 {
+        return false;
+    }
+    for i in 0..ast.adts.len() {
+        if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](n32(i))) {
+            if adt.name != ty.a {
+                continue;
+            }
+            if adt.mode != COPY_AST_MODE || adt.generics != 0 {
+                return false;
+            }
+            for j in 0..list_len(in ast, adt.variants) {
+                if let Option::Some(variant) = ast.variants
+                    .get(idx_from_raw[VariantNode](list_at(in ast, adt.variants, j)))
+                {
+                    if variant.fields != 0 {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn scalar_generator_type(in ast: Ast, id: u32) -> bool {
@@ -733,7 +747,7 @@ fn branch_local_reads(
     let node = ex(in l, id);
     match node.kind {
         EX_NAME => {
-            if node.a != name {
+            if name == none() || node.a != name {
                 return true;
             }
             if allowed {
@@ -746,7 +760,51 @@ fn branch_local_reads(
         EX_BINARY | EX_ASSIGN =>
             branch_local_reads(in l, node.b, name, allowed, inout uses)
                 && branch_local_reads(in l, node.c, name, allowed, inout uses),
-        EX_FIELD => branch_local_reads(in l, node.a, name, allowed, inout uses),
+        EX_IF =>
+            branch_local_reads(in l, node.a, name, allowed, inout uses)
+                && branch_local_reads(in l, node.b, name, allowed, inout uses)
+                && branch_local_reads(in l, node.c, name, allowed, inout uses),
+        EX_BLOCK => node.a == 0 && branch_local_reads(in l, node.b, name, allowed, inout uses),
+        EX_TUPLE => {
+            for i in 0..list_len(in l.ast, node.a) {
+                if !branch_local_reads(
+                    in l,
+                    list_at(in l.ast, node.a, i),
+                    name,
+                    allowed,
+                    inout uses
+                ) {
+                    return false;
+                }
+            }
+            true
+        },
+        EX_FIELD | EX_TRY => branch_local_reads(in l, node.a, name, allowed, inout uses),
+        EX_INDEX =>
+            branch_local_reads(in l, node.a, name, allowed, inout uses)
+                && branch_local_reads(in l, node.b, name, allowed, inout uses),
+        EX_MATCH => {
+            if !branch_local_reads(in l, node.a, name, allowed, inout uses) {
+                return false;
+            }
+            for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+                let at = i *% GENERATOR_MATCH_ARM_WORDS;
+                let mut bindings = ChunkSeq::new[u32]();
+                collect_pattern_bindings(in l.ast, list_at(in l.ast, node.b, at), inout bindings);
+                if bindings.len() != 0
+                    || !branch_local_reads(
+                        in l,
+                        list_at(in l.ast, node.b, inc(at)),
+                        name,
+                        allowed,
+                        inout uses
+                    )
+                {
+                    return false;
+                }
+            }
+            true
+        },
         EX_CALL => {
             if !branch_local_reads(in l, node.a, name, allowed, inout uses) {
                 return false;
