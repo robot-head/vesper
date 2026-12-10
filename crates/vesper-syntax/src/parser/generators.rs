@@ -602,16 +602,16 @@ impl Parser<'_> {
                 })
                 .collect(),
         );
-        let straight = if constructor
-            .params
-            .iter()
-            .all(|p| is_copy_scalar_or_tuple(&p.ty))
-        {
+        let straight = if constructor.params.iter().all(|p| {
+            is_copy_scalar_or_tuple(&p.ty)
+                || (mode == Mode::Affine && is_copy_generator_capture(&p.ty, &constructor.generics))
+        }) {
             split_steps(body.clone(), suspensions)
                 .and_then(|mut steps| plan_slots(&mut steps).ok().map(|slots| (steps, slots)))
         } else {
             None
         };
+        let straight_captures = straight.is_some();
         let lowered = if let Some((steps, slots)) = straight {
             let next = next_method(
                 state_type.clone(),
@@ -661,7 +661,15 @@ impl Parser<'_> {
         } else {
             &constructor.params
         };
-        let (mut adt, mut initial) = state(&state_name, mode, frame_params, &slots, entry, &span);
+        let (mut adt, mut initial) = state(
+            &state_name,
+            mode,
+            frame_params,
+            &slots,
+            entry,
+            &span,
+            |ty| straight_captures || is_copy_scalar_or_tuple(ty),
+        );
         adt.generics = constructor.generics.clone();
         self.function_results
             .known
@@ -790,6 +798,23 @@ fn is_copy_scalar_or_tuple(ty: &Type) -> bool {
     match ty {
         Type::Named(name, args) => args.is_empty() && vesper_core::numeric::is_scalar_name(name),
         Type::Tuple(types) => types.iter().all(is_copy_scalar_or_tuple),
+        _ => false,
+    }
+}
+
+fn is_copy_generator_capture(ty: &Type, generics: &[Generic]) -> bool {
+    match ty {
+        Type::Function { mode, .. } => *mode == Mode::Copy,
+        Type::Named(name, args) => {
+            args.is_empty()
+                && (vesper_core::numeric::is_scalar_name(name)
+                    || generics
+                        .iter()
+                        .any(|g| !g.row && g.name == *name && g.bound == Mode::Copy))
+        }
+        Type::Tuple(types) => types
+            .iter()
+            .all(|ty| is_copy_generator_capture(ty, generics)),
         _ => false,
     }
 }
@@ -1221,6 +1246,7 @@ fn state(
     slots: &[Slot],
     entry: i128,
     span: &Span,
+    direct_capture: impl Fn(&Type) -> bool,
 ) -> (Adt, Expr) {
     let mut fields = vec![Field {
         name: STATE.into(),
@@ -1229,7 +1255,7 @@ fn state(
         temperature: None,
     }];
     let mut initial = vec![(STATE.into(), integer(entry, span))];
-    for param in params.iter().filter(|p| is_copy_scalar_or_tuple(&p.ty)) {
+    for param in params.iter().filter(|p| direct_capture(&p.ty)) {
         fields.push(Field {
             name: param.name.clone(),
             ty: param.ty.clone(),
@@ -1249,7 +1275,7 @@ fn state(
         // the same name is uninitialized until the body reaches its let.
         let value = if params
             .iter()
-            .any(|param| param.name == slot.name && !is_copy_scalar_or_tuple(&param.ty))
+            .any(|param| param.name == slot.name && !direct_capture(&param.ty))
         {
             some(name(&slot.name, span), slot.ty.clone(), span)
         } else {
